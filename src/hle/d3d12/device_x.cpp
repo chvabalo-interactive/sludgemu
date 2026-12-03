@@ -144,8 +144,7 @@ static HRESULT WINAPI device_create_placed_resource1(ConsoleDevice* self, Consol
                                         iid, out);
 }
 
-// Desktop textures needing views in other formats are created typeless, so castable formats don't
-// carry over (see device_create_committed_resource3).
+// Castable formats don't carry over: sludgemu picks them itself (see device_create_committed_resource3).
 static HRESULT WINAPI device_create_placed_resource2(ConsoleDevice* self, ConsoleHeap* heap, UINT64 offset,
                                                      const D3D12_RESOURCE_DESC1* desc,
                                                      D3D12_BARRIER_LAYOUT layout,

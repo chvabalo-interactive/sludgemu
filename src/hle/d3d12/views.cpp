@@ -346,7 +346,7 @@ static BufferViewPlan title_buffer_plan(ShadowViewKind made, DXGI_FORMAT format,
 // than leaving the slot stale.
 
 // The desktop format of a texture view the title made in console format `view` (UNKNOWN: the
-// texture's own); false if desktop can't show the texture that way.
+// texture's own); false if desktop can't show the texture that way. Call once its desktop texture exists.
 static bool texture_view_format(const ConsoleResource* r, DXGI_FORMAT view, bool shader_read,
                                 DXGI_FORMAT* out) {
     if (!format_view_compatible(r->desc.Format, view)) {
@@ -363,7 +363,9 @@ static bool texture_view_format(const ConsoleResource* r, DXGI_FORMAT view, bool
         return true;
     }
     *out = shader_read ? format_desktop_shader_read(f) : format_desktop(f);
-    return *out != DXGI_FORMAT_UNKNOWN;
+    // A texture created with castable formats takes views only in those (and its own): any other is invalid
+    // on desktop, where an invalid view can remove the device.
+    return *out != DXGI_FORMAT_UNKNOWN && console_texture_view_listed(r, *out);
 }
 
 // Planes of a desktop format (depth and stencil, or video luma and chroma), asked once per format.

@@ -194,8 +194,9 @@ static HRESULT WINAPI device_create_committed_resource(ConsoleDevice* self, cons
                                              clear, iid, out);
 }
 
-// Console titles have no protected content, and desktop textures that need views in other formats
-// are created typeless, so the session and castable formats don't carry over.
+// Console titles have no protected content, so the session doesn't carry over. Nor do the castable
+// formats: sludgemu derives them from the console description when it creates the desktop texture
+// (texture_casts in resource.cpp).
 static HRESULT WINAPI device_create_committed_resource3(
     ConsoleDevice* self, const D3D12_HEAP_PROPERTIES* heap, D3D12_HEAP_FLAGS heap_flags,
     const D3D12_RESOURCE_DESC1* desc, D3D12_BARRIER_LAYOUT layout, const D3D12_CLEAR_VALUE* clear,

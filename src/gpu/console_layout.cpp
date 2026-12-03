@@ -140,9 +140,6 @@ static ADDR2_SURFACE_FLAGS surface_flags(const ConsoleTextureDesc& d, const Form
     return f;
 }
 
-// Console resource flag: the texture may use delta color compression.
-#define CONSOLE_RESOURCE_FLAG_ALLOW_DCC 0x400000u
-
 // The console runtime's choice, which differs from addrlib's own preference: small standard
 // swizzled pages for textures that are only sampled, 64 KiB render-target swizzles for anything the
 // GPU renders to or compresses, depth swizzles for depth, and for UAVs whichever page size fits the
@@ -272,9 +269,9 @@ static bool image_plane(const ConsoleTextureDesc& d, const FormatInfo& info, Add
     return true;
 }
 
-// Console resource flags that keep compression metadata away from a texture.
-#define CONSOLE_RESOURCE_FLAG_DENY_COLOR_COMPRESSION_DATA 0x100000u
-#define CONSOLE_RESOURCE_FLAG_DENY_DEPTH_STENCIL_HTILE    0x80000000u
+// Console resource flag that keeps compression metadata away from a depth texture (the colour one is in
+// the header).
+#define CONSOLE_RESOURCE_FLAG_DENY_DEPTH_STENCIL_HTILE 0x80000000u
 
 // A metadata plane: its size and alignment, recorded on the first mip as well, with the swizzle
 // mode the metadata itself is laid out in.

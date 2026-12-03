@@ -82,3 +82,11 @@ DXGI_FORMAT format_cast_family(DXGI_FORMAT format);
 // texture's own), with no castable formats given at creation: the texture's own format, or any of its
 // family if it was created typeless (as depth textures are).
 bool format_viewable_uncast(DXGI_FORMAT resource, u32 resource_flags, DXGI_FORMAT view);
+
+// The fully typed colour formats with `bytes` per element (1, 2, 4, 8 or 16) that a texture holding plain
+// texels may be cast to across format families (desktop relaxed format casting): the typed members of
+// the standard families plus the packed ones (R10G10B10A2, R11G11B10, R9G9B9E5, B8G8R8A8/X8). Never
+// depth-plane, palette, video or other special formats. Writes at most `capacity` into `out` and returns
+// how many it wrote; FORMAT_CAST_LIST_MAX holds every list.
+#define FORMAT_CAST_LIST_MAX 32
+u32 format_cast_allow_list(u32 bytes, DXGI_FORMAT* out, u32 capacity);

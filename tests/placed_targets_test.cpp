@@ -33,7 +33,28 @@ static D3D12_RESOURCE_DESC1 view_of(const D3D12_RESOURCE_DESC1& written) {
 static PlacedTargetMatch match(const D3D12_RESOURCE_DESC1& written, const D3D12_RESOURCE_DESC1& view,
                                DXGI_FORMAT view_format) {
     return placed_target_match(written, placed_target_swizzle(written), view, placed_target_swizzle(view),
-                               view_format);
+                               view_format, nullptr, 0);
+}
+
+// The castable formats a device that loads every format gives `written` (count of them in `out`).
+static u32 casts_of(const D3D12_RESOURCE_DESC1& written, DXGI_FORMAT* out) {
+    u32 bytes = placed_target_cast_size(written);
+    return bytes ? format_cast_allow_list(bytes, out, FORMAT_CAST_LIST_MAX) : 0;
+}
+
+static PlacedTargetMatch match_cast(const D3D12_RESOURCE_DESC1& written, const D3D12_RESOURCE_DESC1& view,
+                                    DXGI_FORMAT view_format) {
+    DXGI_FORMAT casts[FORMAT_CAST_LIST_MAX];
+    u32 count = casts_of(written, casts);
+    return placed_target_match(written, placed_target_swizzle(written), view, placed_target_swizzle(view),
+                               view_format, count ? casts : nullptr, count);
+}
+
+static bool listed(const DXGI_FORMAT* list, u32 count, DXGI_FORMAT f) {
+    for (u32 i = 0; i < count; i++)
+        if (list[i] == f)
+            return true;
+    return false;
 }
 
 static void test_cast_families() {
@@ -161,8 +182,119 @@ static void test_depth_targets() {
     CHECK(match(w16, v16, CONSOLE_FORMAT_X16_TYPELESS_G8_UINT) == PLACED_TARGET_STENCIL);
 }
 
+static void test_cast_lists() {
+    DXGI_FORMAT list[FORMAT_CAST_LIST_MAX];
+    u32 sizes[] = {1, 2, 4, 8, 16};
+    for (u32 s = 0; s < ARRAY_COUNT(sizes); s++) {
+        u32 n = format_cast_allow_list(sizes[s], list, FORMAT_CAST_LIST_MAX);
+        CHECK(n > 0 && n <= FORMAT_CAST_LIST_MAX);
+        for (u32 i = 0; i < n; i++) {
+            FormatInfo f = format_info(list[i]);
+            CHECK(f.kind == FORMAT_KIND_COLOR && f.bytes_per_element == sizes[s]);
+            CHECK(format_cast_family(list[i]) != list[i] || list[i] == DXGI_FORMAT_R11G11B10_FLOAT ||
+                  list[i] == DXGI_FORMAT_R9G9B9E5_SHAREDEXP); // typed, never a typeless root
+            CHECK(!format_has_stand_in(list[i]));
+        }
+        // Depth-plane read formats, palette formats and the odd ones are never cast to.
+        CHECK(!listed(list, n, DXGI_FORMAT_R24_UNORM_X8_TYPELESS));
+        CHECK(!listed(list, n, DXGI_FORMAT_X24_TYPELESS_G8_UINT));
+        CHECK(!listed(list, n, DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS));
+        CHECK(!listed(list, n, DXGI_FORMAT_X32_TYPELESS_G8X24_UINT));
+        CHECK(!listed(list, n, DXGI_FORMAT_D32_FLOAT));
+        CHECK(!listed(list, n, DXGI_FORMAT_R32_TYPELESS));
+        CHECK(!listed(list, n, DXGI_FORMAT_A8P8));
+        CHECK(!listed(list, n, DXGI_FORMAT_P8));
+        CHECK(!listed(list, n, DXGI_FORMAT_AI44));
+        CHECK(!listed(list, n, DXGI_FORMAT_IA44));
+        CHECK(!listed(list, n, DXGI_FORMAT_R1_UNORM));
+        CHECK(!listed(list, n, DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM));
+        CHECK(!listed(list, n, DXGI_FORMAT_R8G8_B8G8_UNORM));
+        CHECK(!listed(list, n, DXGI_FORMAT_BC1_UNORM));
+    }
+    CHECK(format_cast_allow_list(12, list, FORMAT_CAST_LIST_MAX) == 0);
+    CHECK(format_cast_allow_list(4, list, 3) == 3); // never more than it wrote
+    u32 n4 = format_cast_allow_list(4, list, FORMAT_CAST_LIST_MAX);
+    CHECK(listed(list, n4, DXGI_FORMAT_R9G9B9E5_SHAREDEXP) && listed(list, n4, DXGI_FORMAT_R32_UINT) &&
+          listed(list, n4, DXGI_FORMAT_R11G11B10_FLOAT) &&
+          listed(list, n4, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) && listed(list, n4, DXGI_FORMAT_R16G16_FLOAT) &&
+          listed(list, n4, DXGI_FORMAT_B8G8R8X8_UNORM));
+    u32 n8 = format_cast_allow_list(8, list, FORMAT_CAST_LIST_MAX);
+    CHECK(listed(list, n8, DXGI_FORMAT_R16G16B16A16_FLOAT) && listed(list, n8, DXGI_FORMAT_R32G32_UINT));
+
+    // Which written textures get a list: a UAV whose memory is never compressed does.
+    const u32 uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    const u32 rt = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    // Titles deny colour and stencil compression data together (the stencil half is 0x200000).
+    const u32 deny_stencil_compression = 0x200000u;
+    const u32 deny = CONSOLE_RESOURCE_FLAG_DENY_COLOR_COMPRESSION_DATA | deny_stencil_compression;
+    D3D12_RESOURCE_DESC1 light =
+        texture_2d(1920, 1080, 1, 1, DXGI_FORMAT_R32_UINT, (D3D12_RESOURCE_FLAGS)(uav | deny));
+    DXGI_FORMAT casts[FORMAT_CAST_LIST_MAX];
+    u32 n = casts_of(light, casts);
+    CHECK(placed_target_cast_size(light) == 4);
+    CHECK(listed(casts, n, DXGI_FORMAT_R9G9B9E5_SHAREDEXP) && listed(casts, n, DXGI_FORMAT_R32_UINT));
+    D3D12_RESOURCE_DESC1 uav_only =
+        texture_2d(256, 256, 1, 1, DXGI_FORMAT_R16G16_FLOAT, (D3D12_RESOURCE_FLAGS)uav);
+    CHECK(placed_target_cast_size(uav_only) == 4); // no render target access: no compression metadata
+    // Render targets only when the title denies colour compression.
+    D3D12_RESOURCE_DESC1 target =
+        texture_2d(256, 256, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, (D3D12_RESOURCE_FLAGS)rt);
+    CHECK(placed_target_cast_size(target) == 0);
+    target.Flags = (D3D12_RESOURCE_FLAGS)(rt | CONSOLE_RESOURCE_FLAG_DENY_COLOR_COMPRESSION_DATA);
+    CHECK(placed_target_cast_size(target) == 4);
+    // DCC is a separate opt-in the deny flag doesn't turn off: no list.
+    target.Flags = (D3D12_RESOURCE_FLAGS)(rt | CONSOLE_RESOURCE_FLAG_DENY_COLOR_COMPRESSION_DATA |
+                                          CONSOLE_RESOURCE_FLAG_ALLOW_DCC);
+    CHECK(placed_target_cast_size(target) == 0);
+    D3D12_RESOURCE_DESC1 uav_dcc = uav_only;
+    uav_dcc.Flags = (D3D12_RESOURCE_FLAGS)(uav | CONSOLE_RESOURCE_FLAG_ALLOW_DCC);
+    CHECK(placed_target_cast_size(uav_dcc) == 0);
+    // Writable R9G9B9E5 has a stand-in of another size: no list.
+    D3D12_RESOURCE_DESC1 e5 =
+        texture_2d(256, 256, 1, 1, DXGI_FORMAT_R9G9B9E5_SHAREDEXP, (D3D12_RESOURCE_FLAGS)(uav | deny));
+    CHECK(placed_target_cast_size(e5) == 0);
+    // Nor do console-only formats with stand-ins, depth, multisampled or sampled-only textures.
+    D3D12_RESOURCE_DESC1 f7e3 =
+        texture_2d(256, 256, 1, 1, CONSOLE_FORMAT_R10G10B10_7E3_A2_FLOAT, (D3D12_RESOURCE_FLAGS)uav);
+    CHECK(placed_target_cast_size(f7e3) == 0);
+    D3D12_RESOURCE_DESC1 depth =
+        texture_2d(256, 256, 1, 1, DXGI_FORMAT_D32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+    CHECK(placed_target_cast_size(depth) == 0);
+    D3D12_RESOURCE_DESC1 msaa = uav_only;
+    msaa.SampleDesc.Count = 4;
+    CHECK(placed_target_cast_size(msaa) == 0);
+    D3D12_RESOURCE_DESC1 sampled = texture_2d(256, 256, 1, 1, DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_NONE);
+    CHECK(placed_target_cast_size(sampled) == 0);
+
+    // Matching: the light texture read as R9G9B9E5 shows the texture through a cast.
+    D3D12_RESOURCE_DESC1 v = view_of(light);
+    CHECK(match_cast(light, v, DXGI_FORMAT_R9G9B9E5_SHAREDEXP) == PLACED_TARGET_CAST);
+    CHECK(match_cast(light, v, DXGI_FORMAT_R32_UINT) == PLACED_TARGET_SAME);
+    CHECK(match_cast(light, v, DXGI_FORMAT_R16G16_FLOAT) == PLACED_TARGET_CAST);
+    CHECK(match(light, v, DXGI_FORMAT_R9G9B9E5_SHAREDEXP) ==
+          PLACED_TARGET_OTHER_FORMAT); // created without a list
+    // A compressed render target gets no list: other formats keep textures of their own.
+    D3D12_RESOURCE_DESC1 rt_plain =
+        texture_2d(1920, 1080, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, (D3D12_RESOURCE_FLAGS)rt);
+    CHECK(match_cast(rt_plain, view_of(rt_plain), DXGI_FORMAT_R32_UINT) == PLACED_TARGET_OTHER_FORMAT);
+    D3D12_RESOURCE_DESC1 rt_raw = rt_plain;
+    rt_raw.Flags = (D3D12_RESOURCE_FLAGS)(rt | CONSOLE_RESOURCE_FLAG_DENY_COLOR_COMPRESSION_DATA);
+    CHECK(match_cast(rt_raw, view_of(rt_raw), DXGI_FORMAT_R32_UINT) == PLACED_TARGET_CAST);
+    // Console stand-in formats aren't cast to, and other element sizes or layouts stay other shapes.
+    CHECK(match_cast(light, v, CONSOLE_FORMAT_R10G10B10_7E3_A2_FLOAT) == PLACED_TARGET_OTHER_FORMAT);
+    D3D12_RESOURCE_DESC1 wide = v;
+    wide.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    CHECK(match_cast(light, wide, DXGI_FORMAT_UNKNOWN) == PLACED_TARGET_OTHER_SHAPE);
+    D3D12_RESOURCE_DESC1 unswizzled = light;
+    unswizzled.Flags = D3D12_RESOURCE_FLAG_NONE;
+    CHECK(match_cast(light, unswizzled, DXGI_FORMAT_R9G9B9E5_SHAREDEXP) == PLACED_TARGET_OTHER_SHAPE);
+    // Depth read as colour stays another format.
+    CHECK(match_cast(depth, view_of(depth), DXGI_FORMAT_R16G16_UNORM) == PLACED_TARGET_OTHER_FORMAT);
+}
+
 void test_placed_targets() {
     test_cast_families();
+    test_cast_lists();
     test_colour_targets();
     test_depth_targets();
 }

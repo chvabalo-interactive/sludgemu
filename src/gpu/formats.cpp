@@ -398,3 +398,63 @@ bool format_viewable_uncast(DXGI_FORMAT resource, u32 resource_flags, DXGI_FORMA
     // format that is its own family is typeless or alone in it).
     return format_cast_family(created) == created && format_cast_family(shown) == created;
 }
+
+// Listed by hand rather than derived from the format tables: a cast list only takes formats whose bits a
+// shader reads as plain texels, and the tables also hold depth-plane, palette and video formats of the
+// same sizes.
+static const DXGI_FORMAT k_cast_1[] = {DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8_UINT, DXGI_FORMAT_R8_SNORM,
+                                       DXGI_FORMAT_R8_SINT};
+static const DXGI_FORMAT k_cast_2[] = {DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8G8_UINT, DXGI_FORMAT_R8G8_SNORM,
+                                       DXGI_FORMAT_R8G8_SINT,  DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R16_UNORM,
+                                       DXGI_FORMAT_R16_UINT,   DXGI_FORMAT_R16_SNORM, DXGI_FORMAT_R16_SINT};
+static const DXGI_FORMAT k_cast_4[] = {DXGI_FORMAT_R8G8B8A8_UNORM,
+                                       DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+                                       DXGI_FORMAT_R8G8B8A8_UINT,
+                                       DXGI_FORMAT_R8G8B8A8_SNORM,
+                                       DXGI_FORMAT_R8G8B8A8_SINT,
+                                       DXGI_FORMAT_R16G16_FLOAT,
+                                       DXGI_FORMAT_R16G16_UNORM,
+                                       DXGI_FORMAT_R16G16_UINT,
+                                       DXGI_FORMAT_R16G16_SNORM,
+                                       DXGI_FORMAT_R16G16_SINT,
+                                       DXGI_FORMAT_R32_FLOAT,
+                                       DXGI_FORMAT_R32_UINT,
+                                       DXGI_FORMAT_R32_SINT,
+                                       DXGI_FORMAT_R10G10B10A2_UNORM,
+                                       DXGI_FORMAT_R10G10B10A2_UINT,
+                                       DXGI_FORMAT_R11G11B10_FLOAT,
+                                       DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+                                       DXGI_FORMAT_B8G8R8A8_UNORM,
+                                       DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+                                       DXGI_FORMAT_B8G8R8X8_UNORM,
+                                       DXGI_FORMAT_B8G8R8X8_UNORM_SRGB};
+static const DXGI_FORMAT k_cast_8[] = {DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_UNORM,
+                                       DXGI_FORMAT_R16G16B16A16_UINT,  DXGI_FORMAT_R16G16B16A16_SNORM,
+                                       DXGI_FORMAT_R16G16B16A16_SINT,  DXGI_FORMAT_R32G32_FLOAT,
+                                       DXGI_FORMAT_R32G32_UINT,        DXGI_FORMAT_R32G32_SINT};
+static const DXGI_FORMAT k_cast_16[] = {DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32G32B32A32_UINT,
+                                        DXGI_FORMAT_R32G32B32A32_SINT};
+
+u32 format_cast_allow_list(u32 bytes, DXGI_FORMAT* out, u32 capacity) {
+    struct List {
+        u32 bytes;
+        const DXGI_FORMAT* formats;
+        u32 count;
+    };
+    static const List k_lists[] = {{1, k_cast_1, (u32)ARRAY_COUNT(k_cast_1)},
+                                   {2, k_cast_2, (u32)ARRAY_COUNT(k_cast_2)},
+                                   {4, k_cast_4, (u32)ARRAY_COUNT(k_cast_4)},
+                                   {8, k_cast_8, (u32)ARRAY_COUNT(k_cast_8)},
+                                   {16, k_cast_16, (u32)ARRAY_COUNT(k_cast_16)}};
+    static_assert(ARRAY_COUNT(k_cast_4) <= FORMAT_CAST_LIST_MAX,
+                  "FORMAT_CAST_LIST_MAX holds the longest list");
+    for (u32 l = 0; l < ARRAY_COUNT(k_lists); l++) {
+        if (k_lists[l].bytes != bytes)
+            continue;
+        u32 n = k_lists[l].count < capacity ? k_lists[l].count : capacity;
+        for (u32 i = 0; i < n; i++)
+            out[i] = k_lists[l].formats[i];
+        return n;
+    }
+    return 0;
+}

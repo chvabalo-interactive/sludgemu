@@ -22,6 +22,12 @@
 #define CONSOLE_LAYOUT_SWIZZLE      0x100u
 #define CONSOLE_LAYOUT_SWIZZLE_MASK 0x11Fu
 
+// Console resource flags. DENY_COLOR_COMPRESSION_DATA: no fast-clear or multisample compression metadata
+// (CMask, FMask) for a render target. ALLOW_DCC: the render target may use delta colour compression, a
+// separate opt-in the deny flag isn't documented to turn off.
+#define CONSOLE_RESOURCE_FLAG_DENY_COLOR_COMPRESSION_DATA 0x100000u
+#define CONSOLE_RESOURCE_FLAG_ALLOW_DCC                   0x400000u
+
 enum ConsolePlaneUsage : u32 {
     CONSOLE_PLANE_UNUSED = 0,
     CONSOLE_PLANE_DEFAULT = 1,

@@ -15,6 +15,8 @@ static IDXGIAdapter3* g_adapter = nullptr; // for memory budgets
 static INIT_ONCE g_init_once = INIT_ONCE_STATIC_INIT;
 static bool g_int64_image_atomics = false;
 static bool g_typed_uav_load[256]; // by DXGI format
+static bool g_texture_view[256];   // by DXGI format
+static bool g_relaxed_format_casting = false;
 
 void gpu_set_options(const GpuOptions& options) {
     g_options = options;
@@ -40,6 +42,9 @@ static bool check_features(ID3D12Device* device) {
         LOG_E("gpu", "adapter lacks enhanced barriers");
         return false;
     }
+    // Optional: castable formats across format families of the same element size (hle/d3d12/resource.cpp
+    // gives them to textures whose memory is never compressed on console, and logs the outcome once).
+    g_relaxed_format_casting = o12.RelaxedFormatCastingSupported != FALSE;
     D3D12_FEATURE_DATA_D3D12_OPTIONS7 o7 = {};
     if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &o7, sizeof(o7))) ||
         o7.MeshShaderTier == D3D12_MESH_SHADER_TIER_NOT_SUPPORTED) {
@@ -61,11 +66,13 @@ static bool check_features(ID3D12Device* device) {
     u32 loads = 0;
     for (u32 f = 1; f < ARRAY_COUNT(g_typed_uav_load); f++) {
         D3D12_FEATURE_DATA_FORMAT_SUPPORT s = {(DXGI_FORMAT)f};
-        g_typed_uav_load[f] =
-            SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &s, sizeof(s))) &&
-            (s.Support1 & D3D12_FORMAT_SUPPORT1_BUFFER) &&
-            (s.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW) &&
-            (s.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD);
+        bool asked = SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &s, sizeof(s)));
+        g_texture_view[f] =
+            asked && (s.Support1 & (D3D12_FORMAT_SUPPORT1_SHADER_LOAD | D3D12_FORMAT_SUPPORT1_RENDER_TARGET |
+                                    D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW));
+        g_typed_uav_load[f] = asked && (s.Support1 & D3D12_FORMAT_SUPPORT1_BUFFER) &&
+                              (s.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW) &&
+                              (s.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD);
         loads += g_typed_uav_load[f];
     }
     LOG_I("gpu", "%u formats load through typed unordered access views", loads);
@@ -78,6 +85,14 @@ bool gpu_int64_image_atomics() {
 
 bool gpu_typed_uav_load(DXGI_FORMAT format) {
     return (u32)format < ARRAY_COUNT(g_typed_uav_load) && g_typed_uav_load[format];
+}
+
+bool gpu_format_texture_viewable(DXGI_FORMAT format) {
+    return (u32)format < ARRAY_COUNT(g_texture_view) && g_texture_view[format];
+}
+
+bool gpu_relaxed_format_casting() {
+    return g_relaxed_format_casting;
 }
 
 // The wave sizes the device runs, for shader translation: compute programs run console waves lane for

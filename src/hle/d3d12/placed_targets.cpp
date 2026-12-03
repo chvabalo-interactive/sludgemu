@@ -37,7 +37,7 @@ static bool same_shape(const D3D12_RESOURCE_DESC1& written, u32 written_swizzle,
 
 PlacedTargetMatch placed_target_match(const D3D12_RESOURCE_DESC1& written, u32 written_swizzle,
                                       const D3D12_RESOURCE_DESC1& view, u32 view_swizzle,
-                                      DXGI_FORMAT view_format) {
+                                      DXGI_FORMAT view_format, const DXGI_FORMAT* casts, u32 cast_count) {
     if (!same_shape(written, written_swizzle, view, view_swizzle))
         return PLACED_TARGET_OTHER_SHAPE;
     if (written.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
@@ -46,9 +46,44 @@ PlacedTargetMatch placed_target_match(const D3D12_RESOURCE_DESC1& written, u32 w
         view_format = view.Format;
     if (format_info(view_format).kind == FORMAT_KIND_STENCIL)
         return PLACED_TARGET_STENCIL;
-    if (!format_viewable_uncast(written.Format, written.Flags, view_format))
+    if (format_viewable_uncast(written.Format, written.Flags, view_format))
+        return PLACED_TARGET_SAME;
+    // A castable format: the texture's own must be one too (a list makes a texture take only listed views),
+    // and the view's must read the console bits as they are (no stand-in).
+    if (format_has_stand_in(view_format))
         return PLACED_TARGET_OTHER_FORMAT;
-    return PLACED_TARGET_SAME;
+    DXGI_FORMAT created = format_desktop_target(written.Format, written.Flags);
+    DXGI_FORMAT shown = format_desktop_shader_read(view_format);
+    bool created_listed = false, shown_listed = false;
+    for (u32 i = 0; i < cast_count; i++) {
+        created_listed = created_listed || casts[i] == created;
+        shown_listed = shown_listed || casts[i] == shown;
+    }
+    return created_listed && shown_listed ? PLACED_TARGET_CAST : PLACED_TARGET_OTHER_FORMAT;
+}
+
+u32 placed_target_cast_size(const D3D12_RESOURCE_DESC1& d) {
+    const u32 written = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    if (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || !(d.Flags & written) ||
+        (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) || d.SampleDesc.Count != 1)
+        return 0;
+    // Render targets may carry compression metadata on console (CMask, FMask): their memory isn't plain
+    // texels in every layout unless the title denies it. DCC is allowed separately and may stay in place
+    // where shaders read the texture, so a texture allowed it never gets a list.
+    if ((d.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) &&
+        !(d.Flags & CONSOLE_RESOURCE_FLAG_DENY_COLOR_COMPRESSION_DATA))
+        return 0;
+    if (d.Flags & CONSOLE_RESOURCE_FLAG_ALLOW_DCC)
+        return 0;
+    FormatInfo f = format_info(d.Format);
+    if (f.kind != FORMAT_KIND_COLOR || format_has_stand_in(d.Format))
+        return 0;
+    // Writable formats desktop can't write get a stand-in of another size (R9G9B9E5 as R16G16B16A16_FLOAT).
+    DXGI_FORMAT created = format_desktop_target(d.Format, d.Flags);
+    if (created == DXGI_FORMAT_UNKNOWN || created != format_desktop_resource(d.Format) ||
+        format_info(created).bytes_per_element != f.bytes_per_element)
+        return 0;
+    return f.bytes_per_element;
 }
 
 u32 placed_target_swizzle(const D3D12_RESOURCE_DESC1& desc) {

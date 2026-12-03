@@ -381,6 +381,9 @@ struct ConsoleResource {
     // textures over the same title memory (hle/d3d12/target_tiles.h).
     struct TargetTexture* target;
     GpuSlots slots; // the desktop texture is small, placed in these slots of the tile pool
+    // The desktop texture was created castable to its list (texture_casts in resource.cpp), so it takes
+    // views in each of them (and only in them besides its own). Set before the texture is published.
+    bool cast_views;
     // The console mip the desktop texture's first mip is (textures of placed memory only): titles
     // streaming textures view only the mips they have loaded, and the desktop texture holds just those.
     u32 first_mip;
@@ -458,6 +461,11 @@ HRESULT console_create_closed_command_list(ConsoleDevice* device, D3D12_COMMAND_
 // what the GPU wrote, and its layouts follow the title's barriers on it. Tell them apart by placed_view.
 ConsoleResource* console_placed_texture(u64 gpu_address, const D3D12_RESOURCE_DESC1& desc, u32 first_mip,
                                         DXGI_FORMAT view_format);
+
+// Whether the desktop texture of `resource` takes a view in desktop format `view`: always unless it was
+// created with castable formats (cast_views), whose list then bounds its views. A refused view is counted
+// and logged once (console_memory_report); call after its desktop texture exists.
+bool console_texture_view_listed(const ConsoleResource* resource, DXGI_FORMAT view);
 
 // The desktop resource backing `resource` (created on first use) and the offset of the title
 // resource's first byte in it; `access` says whether the GPU work at hand may write a buffer. nullptr

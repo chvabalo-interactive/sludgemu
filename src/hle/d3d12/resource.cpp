@@ -227,6 +227,134 @@ static ID3D12Resource* create_small_texture(ConsoleResource* r, const D3D12_RESO
     return texture;
 }
 
+// --- castable formats ---------------------------------------------------------------------------------
+//
+// Written colour textures whose console memory never holds compression metadata get castable formats:
+// every format of their element size the device views textures in (placed_target_cast_size). Views of
+// placed memory reading such a texture in another format then show the texture itself (PLACED_TARGET_CAST)
+// instead of a texture of their own that never sees what the GPU wrote. Only with relaxed format casting:
+// without it a list can't cross format families. The lists are a function of the console description and
+// the device (and of the lists desktop refused so far), so a view made before the desktop texture mostly
+// agrees with how it will be created; placed_target checks the texture once it exists.
+
+static struct {
+    DXGI_FORMAT formats[5][FORMAT_CAST_LIST_MAX]; // by log2 of the element size: 1, 2, 4, 8, 16 bytes
+    u32 counts[5];
+    // By desktop format: desktop refused the list for a texture of it, so later ones go without (not
+    // asking again for each, and views of their memory in other formats keep textures of their own).
+    volatile u8 refused_format[256];
+    volatile long textures;      // written textures created with their list
+    volatile long refused;       // written textures desktop refused the list for (created without)
+    volatile long views_refused; // views of a castable texture in a format outside its list (null views)
+} g_casts;
+
+static void init_cast_lists() {
+    if (!gpu_relaxed_format_casting()) {
+        LOG_I("d3d12", "relaxed format casting: no; views of written textures in other formats keep "
+                       "textures of their own");
+        return;
+    }
+    // Every format desktop views textures in at all, not only those shaders load: a list bounds all views
+    // of the texture (render target and unordered access ones too), its own format family included.
+    for (u32 i = 0; i < ARRAY_COUNT(g_casts.counts); i++) {
+        DXGI_FORMAT allowed[FORMAT_CAST_LIST_MAX];
+        u32 n = format_cast_allow_list(1u << i, allowed, FORMAT_CAST_LIST_MAX);
+        u32 kept = 0;
+        for (u32 k = 0; k < n; k++)
+            if (gpu_format_texture_viewable(allowed[k]))
+                g_casts.formats[i][kept++] = allowed[k];
+        g_casts.counts[i] = kept;
+    }
+    LOG_I("d3d12",
+          "relaxed format casting: yes; castable formats for never-compressed written textures: "
+          "%u/%u/%u/%u/%u of 1/2/4/8/16 bytes",
+          g_casts.counts[0], g_casts.counts[1], g_casts.counts[2], g_casts.counts[3], g_casts.counts[4]);
+}
+
+// The castable formats of console description `desc` (count of them); nullptr for none. The texture's own
+// desktop format must be listed: a texture with a list takes views only in listed formats.
+static const DXGI_FORMAT* cast_list(const D3D12_RESOURCE_DESC1& desc, u32* count) {
+    *count = 0;
+    u32 bytes = placed_target_cast_size(desc);
+    u32 index = 0;
+    while (index < ARRAY_COUNT(g_casts.counts) && (1u << index) != bytes)
+        index++;
+    if (index == ARRAY_COUNT(g_casts.counts))
+        return nullptr;
+    const DXGI_FORMAT* list = g_casts.formats[index];
+    DXGI_FORMAT created = format_desktop_target(desc.Format, desc.Flags);
+    for (u32 i = 0; i < g_casts.counts[index]; i++) {
+        if (list[i] == created) {
+            *count = g_casts.counts[index];
+            return list;
+        }
+    }
+    return nullptr;
+}
+
+// The castable formats a desktop texture of console description `desc` is created with now: its list,
+// unless desktop refused that list before.
+static const DXGI_FORMAT* texture_casts(const D3D12_RESOURCE_DESC1& desc, u32* count) {
+    const DXGI_FORMAT* list = cast_list(desc, count);
+    u32 created = (u32)format_desktop_target(desc.Format, desc.Flags);
+    if (list && created < ARRAY_COUNT(g_casts.refused_format) && g_casts.refused_format[created]) {
+        *count = 0;
+        return nullptr;
+    }
+    return list;
+}
+
+bool console_texture_view_listed(const ConsoleResource* r, DXGI_FORMAT view) {
+    if (!r->cast_views || view == format_desktop_target(r->desc.Format, r->desc.Flags))
+        return true;
+    u32 count;
+    const DXGI_FORMAT* list = cast_list(r->desc, &count); // the list it was created with
+    for (u32 i = 0; i < count; i++)
+        if (list[i] == view)
+            return true;
+    InterlockedIncrement(&g_casts.views_refused);
+    LOG_W_ONCE(
+        "d3d12",
+        "view of a castable texture (format %d, flags 0x%x) in desktop format %d, which isn't one of its "
+        "castable formats; writing null views",
+        r->desc.Format, r->desc.Flags, view);
+    return false;
+}
+
+// Desktop refuses some creations with E_INVALIDARG without saying which input it refused. Of those that may
+// be, the castable formats and the clear value, the clear value goes first: without it only clears are
+// slower, without the list views of other formats need textures of their own. Attempts in order; one
+// naming an input the creation doesn't have is skipped.
+struct CreateAttempt {
+    bool casts;
+    bool clear;
+};
+
+static const CreateAttempt k_create_attempts[] = {{true, true}, {true, false}, {false, true}, {false, false}};
+
+static bool create_attempt_skipped(const CreateAttempt& a, const DXGI_FORMAT* casts,
+                                   const D3D12_CLEAR_VALUE* clear) {
+    return (a.casts && !casts) || (a.clear && !clear);
+}
+
+// A desktop texture for `r` was created with attempt `a`: records whether it took its castable formats.
+static void note_created(ConsoleResource* r, const CreateAttempt& a, const DXGI_FORMAT* casts) {
+    r->cast_views = a.casts;
+    if (a.casts) {
+        InterlockedIncrement(&g_casts.textures);
+    } else if (casts) {
+        u32 created = (u32)format_desktop_target(r->desc.Format, r->desc.Flags);
+        if (created < ARRAY_COUNT(g_casts.refused_format))
+            g_casts.refused_format[created] = 1;
+        InterlockedIncrement(&g_casts.refused);
+        LOG_W_ONCE(
+            "d3d12",
+            "castable formats refused for a texture of format %d (flags 0x%x); views of its memory in other "
+            "formats get textures of their own",
+            r->desc.Format, r->desc.Flags);
+    }
+}
+
 // Render target, depth and UAV textures over title memory get reserved desktop textures whose tiles are
 // those of the memory (see target_tiles): textures the title aliases share video memory. nullptr where
 // that can't be.
@@ -236,12 +364,20 @@ static ID3D12Resource* create_target_texture(ConsoleResource* r, const D3D12_RES
         return nullptr;
     D3D12_RESOURCE_DESC reserved = desc0_from_desc1(desc);
     reserved.Layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
+    u32 cast_count;
+    const DXGI_FORMAT* casts = texture_casts(r->desc, &cast_count);
     ID3D12Resource* texture = nullptr;
-    HRESULT hr = gpu_device()->CreateReservedResource2(&reserved, layout, clear, nullptr, 0, nullptr,
-                                                       IID_PPV_ARGS(&texture));
-    if (hr == E_INVALIDARG && clear) // see create_texture
-        hr = gpu_device()->CreateReservedResource2(&reserved, layout, nullptr, nullptr, 0, nullptr,
+    HRESULT hr = E_INVALIDARG;
+    CreateAttempt made = {};
+    for (u32 i = 0; i < ARRAY_COUNT(k_create_attempts) && hr == E_INVALIDARG; i++) {
+        const CreateAttempt& a = k_create_attempts[i];
+        if (create_attempt_skipped(a, casts, clear))
+            continue;
+        hr = gpu_device()->CreateReservedResource2(&reserved, layout, a.clear ? clear : nullptr, nullptr,
+                                                   a.casts ? cast_count : 0, a.casts ? casts : nullptr,
                                                    IID_PPV_ARGS(&texture));
+        made = a;
+    }
     if (FAILED(hr)) {
         if (!gpu_device_lost(hr))
             LOG_W_ONCE("d3d12",
@@ -254,6 +390,7 @@ static ID3D12Resource* create_target_texture(ConsoleResource* r, const D3D12_RES
         texture->Release(); // never used
         return nullptr;
     }
+    note_created(r, made, casts);
     return texture;
 }
 
@@ -292,17 +429,24 @@ static ID3D12Resource* create_texture(ConsoleResource* r) {
         count_texture(r, desc);
         return texture;
     }
-    HRESULT hr = gpu_device()->CreateCommittedResource3(&heap, D3D12_HEAP_FLAG_NONE, &desc, layout, clear,
-                                                        nullptr, 0, nullptr, IID_PPV_ARGS(&texture));
-    if (hr == E_INVALIDARG && clear) {
-        // The clear value only tells the driver which clears are fast; desktop is stricter about
-        // its format (never typeless), so do without one it refuses.
-        hr = gpu_device()->CreateCommittedResource3(&heap, D3D12_HEAP_FLAG_NONE, &desc, layout, nullptr,
-                                                    nullptr, 0, nullptr, IID_PPV_ARGS(&texture));
-        if (SUCCEEDED(hr))
-            LOG_W_ONCE("d3d12", "texture clear value format %d refused; creating textures without it",
-                       r->clear_value.Format);
+    // The clear value only tells the driver which clears are fast; desktop is stricter about its format
+    // (never typeless), so do without one it refuses (see k_create_attempts).
+    u32 cast_count;
+    const DXGI_FORMAT* casts = texture_casts(r->desc, &cast_count);
+    HRESULT hr = E_INVALIDARG;
+    CreateAttempt made = {};
+    for (u32 i = 0; i < ARRAY_COUNT(k_create_attempts) && hr == E_INVALIDARG; i++) {
+        const CreateAttempt& a = k_create_attempts[i];
+        if (create_attempt_skipped(a, casts, clear))
+            continue;
+        hr = gpu_device()->CreateCommittedResource3(
+            &heap, D3D12_HEAP_FLAG_NONE, &desc, layout, a.clear ? clear : nullptr, nullptr,
+            a.casts ? cast_count : 0, a.casts ? casts : nullptr, IID_PPV_ARGS(&texture));
+        made = a;
     }
+    if (SUCCEEDED(hr) && clear && !made.clear)
+        LOG_W_ONCE("d3d12", "texture clear value format %d refused; creating textures without it",
+                   r->clear_value.Format);
     if (FAILED(hr)) {
         LOG_E("d3d12",
               "cannot create the desktop texture for 0x%llx (dim %d, %llux%ux%u, mips %u, format %d, "
@@ -314,6 +458,7 @@ static ID3D12Resource* create_texture(ConsoleResource* r) {
             g_texture_out_of_memory = true; // reported by the next check (locks are held here)
         return nullptr;
     }
+    note_created(r, made, casts);
     count_texture(r, desc);
     gpu_set_name(texture, "%s at 0x%llx (dim %d, %llux%ux%u, format %d)",
                  r->placed_view ? "texture of placed memory" : "texture", r->gpu_address, r->desc.Dimension,
@@ -518,6 +663,7 @@ void console_resource_init() {
     g_resource_table =
         console_build_table("ID3D12Resource", k_resource_entries, ARRAY_COUNT(k_resource_entries),
                             k_resource_impl, ARRAY_COUNT(k_resource_impl));
+    init_cast_lists();
 }
 
 // Creates the object for a resource at `gpu_address`; the caller hands it to the title.
@@ -643,6 +789,7 @@ static struct {
 // (console_memory_report).
 static struct {
     volatile long shared;       // show the texture at their address
+    volatile long cast;         // of those, through one of its castable formats
     volatile long ambiguous;    // of those, views an older texture at the address matched too
     volatile long other_format; // the same layout in a format desktop can't show it in (or not readable)
     volatile long other_shape;  // at a texture's address, described otherwise
@@ -773,7 +920,7 @@ static void shadow_written_textures(u64 start, u64 end) {
 static ConsoleResource* placed_target(u64 address, const D3D12_RESOURCE_DESC1& desc, DXGI_FORMAT view_format) {
     u32 view_swizzle = 0; // asked only if a texture starts at the address
     ConsoleResource* shown = nullptr;
-    bool ambiguous = false, other = false, stencil = false, inside = false;
+    bool ambiguous = false, other = false, stencil = false, inside = false, cast = false;
     PlacedTargetMatch why = PLACED_TARGET_SAME;
     D3D12_RESOURCE_DESC1 seen = {}; // the written texture it didn't show, for the log
     u32 seen_swizzle = 0;
@@ -788,17 +935,22 @@ static ConsoleResource* placed_target(u64 address, const D3D12_RESOURCE_DESC1& d
         const WrittenTexture& e = g_written.entries[i];
         if (e.shadowed)
             continue;
-        PlacedTargetMatch m = placed_target_match(e.resource->desc, e.swizzle, desc, view_swizzle, view_format);
+        u32 cast_count;
+        const DXGI_FORMAT* casts = texture_casts(e.resource->desc, &cast_count);
+        PlacedTargetMatch m = placed_target_match(e.resource->desc, e.swizzle, desc, view_swizzle,
+                                                  view_format, casts, cast_count);
+        bool shows = m == PLACED_TARGET_SAME || m == PLACED_TARGET_CAST;
         if (shown) {
-            ambiguous = ambiguous || m == PLACED_TARGET_SAME;
+            ambiguous = ambiguous || shows;
             continue;
         }
         // One being destroyed (released by the title and by every view) is left to go.
-        if (m == PLACED_TARGET_SAME && console_try_add_ref(e.resource)) {
+        if (shows && console_try_add_ref(e.resource)) {
             shown = e.resource;
+            cast = m == PLACED_TARGET_CAST;
             continue;
         }
-        if (!other && m != PLACED_TARGET_SAME) {
+        if (!other && !shows) {
             other = true;
             why = m;
             seen = e.resource->desc;
@@ -819,8 +971,29 @@ static ConsoleResource* placed_target(u64 address, const D3D12_RESOURCE_DESC1& d
     }
     ReleaseSRWLockShared(&g_written.lock);
 
+    // A cast view is valid only if the desktop texture really took its castable formats (desktop may refuse
+    // them): else the view keeps a texture of its own, as without castable formats. Creating the desktop
+    // texture here is what its first view would do anyway. Once desktop refused the list for a format,
+    // texture_casts names none for it and the scan above passes such textures by, so this only happens to
+    // the texture whose creation found out (or one that can't be created); an older texture the scan
+    // skipped as ambiguous is lost for that one view.
+    if (shown && cast) {
+        u64 offset;
+        if (!console_resource_desktop(shown, &offset, GPU_READ) || !shown->cast_views) {
+            other = true;
+            why = PLACED_TARGET_OTHER_FORMAT;
+            seen = shown->desc;
+            seen_swizzle = placed_target_swizzle(seen);
+            console_release(shown);
+            shown = nullptr;
+            ambiguous = false;
+        }
+    }
+
     if (shown) {
         InterlockedIncrement(&g_placed_targets.shared);
+        if (cast)
+            InterlockedIncrement(&g_placed_targets.cast);
         if (ambiguous)
             InterlockedIncrement(&g_placed_targets.ambiguous);
     } else if (other && why == PLACED_TARGET_OTHER_SHAPE) {
@@ -847,7 +1020,7 @@ static ConsoleResource* placed_target(u64 address, const D3D12_RESOURCE_DESC1& d
                   address, seen.Format, seen.Flags, view_format,
                   why == PLACED_TARGET_STENCIL      ? "a stencil format (not supported yet)"
                   : why == PLACED_TARGET_UNREADABLE ? "the texture denies shader reads"
-                                                    : "desktop can't show it so without castable formats");
+                                                    : "desktop can't show it so (no castable format fits)");
     } else if (stencil) {
         InterlockedIncrement(&g_placed_targets.stencil);
         LOG_W_ONCE("d3d12",
@@ -1195,11 +1368,14 @@ void console_memory_report(const char* why) {
           targets.textures, targets.shared >> 20, targets.own >> 20, targets.referenced >> 20);
     LOG_I("d3d12",
           "memory:   views of placed memory at render target, depth and UAV textures (so far): %ld show the "
-          "texture (%ld of them matched an older one too), %ld at one in a format it can't be shown in, %ld at "
-          "one described otherwise, %ld at a stencil plane, %ld inside one; %ld textures shadowed",
-          g_placed_targets.shared, g_placed_targets.ambiguous, g_placed_targets.other_format,
-          g_placed_targets.other_shape, g_placed_targets.stencil, g_placed_targets.inside,
-          g_placed_targets.shadowed);
+          "texture (%ld through castable formats, %ld matched an older one too), %ld at one in a format it "
+          "can't be shown in, %ld at one described otherwise, %ld at a stencil plane, %ld inside one; %ld "
+          "textures shadowed; castable written textures %ld (%ld refused the list), views refused by a "
+          "list %ld",
+          g_placed_targets.shared, g_placed_targets.cast, g_placed_targets.ambiguous,
+          g_placed_targets.other_format, g_placed_targets.other_shape, g_placed_targets.stencil,
+          g_placed_targets.inside, g_placed_targets.shadowed, g_casts.textures, g_casts.refused,
+          g_casts.views_refused);
     if (!spans)
         return;
 

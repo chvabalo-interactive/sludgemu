@@ -28,6 +28,12 @@ bool gpu_int64_image_atomics();
 // Whether the device loads `format` through typed unordered access views (after gpu_device()): typed buffer
 // views of other formats stay shader resource views (see BufferViewPlan in hle/d3d12/descriptor_shadow.h).
 bool gpu_typed_uav_load(DXGI_FORMAT format);
+// Whether the device views textures of `format` at all: shaders load them, render to them or write them
+// as typed unordered access views (after gpu_device()).
+bool gpu_format_texture_viewable(DXGI_FORMAT format);
+// Whether the device takes castable formats of other format families with the same element size
+// (D3D12 relaxed format casting; after gpu_device()).
+bool gpu_relaxed_format_casting();
 
 // The device's driver: a hash of the adapter's model (vendor, device, subsystem, revision) and the user
 // mode driver's version, which changes with every driver update (after gpu_device(); 0 without one).
