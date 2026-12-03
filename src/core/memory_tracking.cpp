@@ -1174,7 +1174,8 @@ struct DeviceWrites {
     HANDLE done;
     MemSpan* spans;
     u32 count;
-    u64 lo, hi; // bounds of the spans
+    u64 lo, hi; // bounds of the address spans
+    bool frames; // some spans are frame spans
 };
 
 static struct {
@@ -1185,11 +1186,15 @@ static struct {
 } g_device = {nullptr, 0, 0, SRWLOCK_INIT};
 
 void mem_expect_device_writes(void* done, const MemSpan* spans, u32 count) {
-    DeviceWrites g = {done, (MemSpan*)malloc((usize)count * sizeof(MemSpan)), count, UINT64_MAX, 0};
+    DeviceWrites g = {done, (MemSpan*)malloc((usize)count * sizeof(MemSpan)), count, UINT64_MAX, 0, false};
     if (!g.spans)
         FATAL("out of memory for device writes");
     memcpy(g.spans, spans, (usize)count * sizeof(MemSpan));
     for (u32 i = 0; i < count; i++) {
+        if (spans[i].frames) {
+            g.frames = true;
+            continue;
+        }
         g.lo = spans[i].base < g.lo ? spans[i].base : g.lo;
         g.hi = spans[i].base + spans[i].size > g.hi ? spans[i].base + spans[i].size : g.hi;
     }
@@ -1219,7 +1224,24 @@ bool mem_device_writes_pending(u64 base, u64 size) {
         if (g.lo >= end || g.hi <= base)
             continue;
         for (u32 k = 0; k < g.count && !pending; k++)
-            pending = g.spans[k].base < end && g.spans[k].base + g.spans[k].size > base;
+            pending = !g.spans[k].frames && g.spans[k].base < end && g.spans[k].base + g.spans[k].size > base;
+    }
+    ReleaseSRWLockShared(&g_device.lock);
+    return pending;
+}
+
+bool mem_device_writes_pending_frame(u64 pfn) {
+    bool pending = false;
+    AcquireSRWLockShared(&g_device.lock);
+    for (u32 i = 0; i < g_device.count && !pending; i++) {
+        const DeviceWrites& g = g_device.groups[i];
+        if (!g.frames)
+            continue;
+        for (u32 k = 0; k < g.count && !pending; k++) {
+            const MemSpan& sp = g.spans[k];
+            u64 pages = (sp.size + MEM_PAGE_SIZE - 1) / MEM_PAGE_SIZE << MEM_PAGE_NUMBER_SHIFT;
+            pending = sp.frames && pfn >= sp.base && pfn < sp.base + pages;
+        }
     }
     ReleaseSRWLockShared(&g_device.lock);
     return pending;
@@ -1246,7 +1268,8 @@ void mem_poll_device_writes() {
             return;
         CloseHandle(finished.done);
         for (u32 k = 0; k < finished.count; k++)
-            notify_write(finished.spans[k].base, finished.spans[k].size, MEM_DEVICE_WROTE);
+            notify_write(finished.spans[k].base, finished.spans[k].size,
+                         finished.spans[k].frames ? MEM_DEVICE_WROTE_FRAMES : MEM_DEVICE_WROTE);
         free(finished.spans);
     }
 }

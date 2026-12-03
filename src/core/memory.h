@@ -192,6 +192,8 @@ enum MemWriteKind {
     MEM_DEVICE_WROTE, // a device finished writing [base, base + size) (see mem_expect_device_writes)
     MEM_WATCH_DROPPED, // other memory was mapped where the watch over [base, base + size) was: it ended
                        // without a write (the memory it watched may be written unseen from now on)
+    MEM_DEVICE_WROTE_FRAMES, // a device finished writing page frames: `size` bytes from the frame with page
+                             // number `base` (a frame span, see MemSpan), wherever they show
 };
 typedef void (*MemWriteListener)(u64 base, u64 size, MemWriteKind kind); // called without memory locks held
 void mem_add_write_listener(MemWriteListener listener);
@@ -208,14 +210,20 @@ void mem_end_write_watches(const void* base, u64 size);
 // Device writes: title memory that something other than the CPU writes (DirectStorage requests),
 // finishing when `done` is signaled. Until then mem_device_writes_pending reports the memory; once
 // mem_poll_device_writes finds `done` signaled (and closes it), the spans are reported to the write
-// listener (MEM_DEVICE_WROTE). Spans are title addresses.
+// listener (MEM_DEVICE_WROTE). Spans are title addresses, or with `frames` set page frames: `base` the
+// page number of the first frame, `size` bytes of consecutive frames. Devices writing frames through
+// our view of physical memory name the frames: wherever the title shows them, then or later, they were
+// written (MEM_DEVICE_WROTE_FRAMES).
 struct MemSpan {
     u64 base;
     u64 size;
+    bool frames;
 };
 void mem_expect_device_writes(void* done, const MemSpan* spans, u32 count);
 // Whether device writes into [base, base + size) haven't finished. Doesn't report finished ones.
 bool mem_device_writes_pending(u64 base, u64 size);
+// Whether device writes into the page frame with page number `pfn` haven't finished.
+bool mem_device_writes_pending_frame(u64 pfn);
 // Whether device writes are outstanding at all; cheap.
 bool mem_device_writes_outstanding();
 // Reports the device writes that finished.

@@ -503,7 +503,7 @@ class ConsoleQueue final : public IUnknown {
     void process_locked();
     void log_failures();
     void send(const ConsoleRequest* r);
-    void add_write(u64 base, u64 size);
+    void add_write(u64 base, u64 size, bool frames = false);
     void finish_writes();
     bool auto_submit() const { return !(m_desc.options & QUEUE_OPTION_NO_AUTO_SUBMIT); }
 
@@ -581,7 +581,7 @@ void ConsoleQueue::process_locked() {
     WakeAllConditionVariable(&m_drained);
 }
 
-void ConsoleQueue::add_write(u64 base, u64 size) {
+void ConsoleQueue::add_write(u64 base, u64 size, bool frames) {
     if (m_write_count == m_write_capacity) {
         u32 capacity = m_write_capacity ? m_write_capacity * 2 : 256;
         MemSpan* grown = (MemSpan*)realloc(m_writes, capacity * sizeof(MemSpan));
@@ -590,7 +590,7 @@ void ConsoleQueue::add_write(u64 base, u64 size) {
         m_writes = grown;
         m_write_capacity = capacity;
     }
-    m_writes[m_write_count++] = {base, size};
+    m_writes[m_write_count++] = {base, size, frames};
 }
 
 // Memory the requests passed on write is the memory system's device writes until an event queued
@@ -646,10 +646,13 @@ void ConsoleQueue::send(const ConsoleRequest* r) {
     if (destination && !(r->options & OPT_DESTINATION_PAGES)) {
         add_write((u64)destination, r->destination_size);
     } else if (destination || scatter.pages) {
-        // Page frames, written through our view of physical memory: tracked where the title sees them.
+        // Page frames, written through our view of physical memory: tracked by frame, which reaches
+        // every address showing one now or later (titles load pages before they map them), and where the
+        // title sees them now.
         u64 pages = (r->destination_page_offset + (u64)r->destination_size + CONSOLE_PAGE_SIZE - 1) /
                     CONSOLE_PAGE_SIZE;
         for (u64 i = 0; i < pages; i++) {
+            add_write(r->destination_pages[i], CONSOLE_PAGE_SIZE, true);
             u64 vas[8];
             u32 n = mem_frame_addresses(r->destination_pages[i], vas, ARRAY_COUNT(vas));
             // Frames the GPU holds the newer copy of (taken pages) come back before our view writes

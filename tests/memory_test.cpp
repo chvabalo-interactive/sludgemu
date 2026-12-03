@@ -804,6 +804,19 @@ static void test_device_writes() {
     CHECK(g_write_reports == 2 && g_write_base == 0x50000 && g_write_size == 0x2000);
     CHECK(!mem_device_writes_outstanding() && !mem_device_writes_pending(0x10800, 0x10));
 
+    // Frame spans: pending by frame (two 64 KiB frames from page number 0x40), not by address; reported as
+    // frames.
+    done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    MemSpan frames = {0x40, 2 * PAGE, true};
+    mem_expect_device_writes(done, &frames, 1);
+    CHECK(mem_device_writes_pending_frame(0x40) && mem_device_writes_pending_frame(0x50));
+    CHECK(!mem_device_writes_pending_frame(0x60) && !mem_device_writes_pending(0x40, 0x10));
+    g_write_reports = 0;
+    SetEvent(done);
+    mem_poll_device_writes();
+    CHECK(g_write_reports == 1 && g_write_base == 0x40 && g_write_size == 2 * PAGE);
+    CHECK(!mem_device_writes_pending_frame(0x40));
+
     MemAddressLimits limits = {};
     u8* a = (u8*)mem_reserve_placeholder(2 * PAGE, limits, 0, PAGE_READWRITE, 0);
     u8* b = (u8*)mem_reserve_placeholder(2 * PAGE, limits, 0, PAGE_READWRITE, 0);

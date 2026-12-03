@@ -721,6 +721,8 @@ static Unit* tiled_unit_at(u64 va, u64* key) {
 
 // CPU writes to pages with tiles: uploaded at the next submission. Write watches report the range armed
 // (several ended at once may come merged into one report), devices what they wrote.
+static u64 frame_address(u64 key);
+
 static void on_written(u64 base, u64 size, MemWriteKind kind) {
     if (!g_pt.live)
         return;
@@ -737,6 +739,26 @@ static void on_written(u64 base, u64 size, MemWriteKind kind) {
                 u->va = 0;
                 list_unit(u, key);
             }
+        }
+    } else if (kind == MEM_DEVICE_WROTE_FRAMES) {
+        // A device wrote frames through our view of physical memory, perhaps while no address showed them:
+        // their tiles are older now, wherever they're mapped (or will be). A taken one's GPU writes are
+        // older than the device's, and a return copying it back would overwrite the device's data.
+        u64 first = base >> MEM_PAGE_NUMBER_SHIFT;
+        u64 count = (size + MEM_PAGE_SIZE - 1) / MEM_PAGE_SIZE;
+        for (u64 id = first; id < first + count && id < g_pt.frame_count; id++) {
+            Unit* u = &g_pt.frames[id];
+            if (u->tile == GPU_NO_TILE)
+                continue;
+            u64 key = FRAME_KEY | id;
+            if (u->flags & UNIT_TAKEN) {
+                u->flags &= ~UNIT_TAKEN;
+                u64 va = frame_address(key);
+                if (va)
+                    mem_give_pages((const void*)va, MEM_PAGE_SIZE);
+            }
+            u->flags |= UNIT_DIRTY;
+            list_unit(u, key);
         }
     } else if (kind == MEM_WATCH_ENDED) {
         for (u64 va = ALIGN_UP(base, MEM_PAGE_SIZE); va + MEM_PAGE_SIZE <= base + size; va += MEM_PAGE_SIZE) {
@@ -914,7 +936,10 @@ static bool record_units(ID3D12GraphicsCommandList* list) {
         if ((key & FRAME_KEY) && !u->va)
             u->va = frame_address(key); // 0 while mapped nowhere: listed again when the GPU reaches it
         bool cpu = (u->flags & UNIT_CPU) && u->va;
-        if (cpu && mem_device_writes_pending(u->va, MEM_PAGE_SIZE)) {
+        bool device = cpu && mem_device_writes_pending(u->va, MEM_PAGE_SIZE);
+        device = device || ((key & FRAME_KEY) &&
+                            mem_device_writes_pending_frame((key & ~FRAME_KEY) << MEM_PAGE_NUMBER_SHIFT));
+        if (device) {
             // A device (a file read, DirectStorage) writes it now, which fails on a watched or taken page
             // instead of faulting; its report brings the data. Meanwhile the GPU reads zeros, not
             // whatever the tile held before.

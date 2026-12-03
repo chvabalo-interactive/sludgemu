@@ -332,8 +332,9 @@ static void on_written(u64 base, u64 size, MemWriteKind kind) {
         texture_sync_mark(base, size);
         return;
     }
-    if (kind == MEM_WATCH_DROPPED)
-        return; // other memory mapped there: the mapping listener marks the textures
+    if (kind == MEM_WATCH_DROPPED || kind == MEM_DEVICE_WROTE_FRAMES)
+        return; // other memory mapped there: the mapping listener marks the textures (frames written show
+                // in device writes by address where they're mapped, and in mapping changes where not)
     AcquireSRWLockExclusive(&g_sync.lock);
     for (u32 i = lower_bound(base); i < g_sync.count && g_sync.entries[i].start == base; i++) {
         SyncEntry& e = g_sync.entries[i];
