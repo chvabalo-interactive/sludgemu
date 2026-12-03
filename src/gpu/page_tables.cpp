@@ -447,18 +447,23 @@ static bool page_ready(u32 entry, GpuAccess access) {
 
 // Memory both CPU and GPU use is served by windows over title memory (gpu/gpu_window.h): the GPU reads
 // and writes the CPU's memory in place, coherent with its caches line by line, as on console. That is
-// the title's own graphics allocations (one block of memory each), write-combined memory (what the CPU
-// writes for the GPU to read once) and physical memory something has written. Memory the CPU can't
-// access, and physical memory nothing has written yet (render target memory, buffers the GPU fills),
-// gets tiles of video memory instead and no system memory. One page of the first kind is enough: the CPU
-// uses that buffer, and tiles under the rest of it would have every CPU access after a GPU write copy the
-// page back (the window binds the other frames too, see gpu_translate). Page tables lock held.
+// the title's coherent graphics allocations (one block of memory each) and physical memory something has
+// written. GPU memory gets tiles of video memory instead and no system memory: memory the CPU can't
+// access, write-combined graphics memory the console GPU doesn't keep coherent and may cache
+// (MEM_RANGE_GPU_LOCAL: the CPU only fills it; fence and command memory marked uncached, coherent memory
+// and CPU-cached memory are excluded; served from system memory, every GPU access would cross the bus)
+// and physical memory nothing has written yet (render target memory, buffers the GPU fills). One page of
+// the first kind is enough: the CPU uses that buffer, and tiles under the rest of it would have every CPU
+// access after a GPU write copy the page back (the window binds the other frames too, see gpu_translate).
+// Page tables lock held.
 static bool prefers_window(u64 address, u64 size) {
     for (u64 va = ALIGN_DOWN(address, MEM_PAGE_SIZE); va < address + size; va += MEM_PAGE_SIZE) {
         MemRange range;
         if (!mem_query_range((const void*)va, &range) || !(range.flags & MEM_RANGE_CPU_ACCESS))
             return false;
-        if ((range.protect & PAGE_WRITECOMBINE) || !(range.flags & MEM_RANGE_PLACEHOLDER))
+        if (range.flags & MEM_RANGE_GPU_LOCAL)
+            return false;
+        if (!(range.flags & MEM_RANGE_PLACEHOLDER))
             return true;
         u64 pfn = MEM_INVALID_PFN;
         if (mem_frames_at((const void*)va, 1, &pfn) && pfn != MEM_INVALID_PFN && mem_physical_bound(pfn))

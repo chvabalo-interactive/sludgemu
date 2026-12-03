@@ -36,6 +36,9 @@ enum MemRangeFlags : u32 {
     MEM_RANGE_OWNS_PAGES = 1u << 3,  // physical pages were allocated with the range; freed on release
     MEM_RANGE_LAZY = 1u << 4,        // committed by the title but reserved here, committed when touched
     MEM_RANGE_SECTION = 1u << 5, // a section the GPU sees through a view of its own (see mem_alloc_virtual)
+    // Graphics memory the CPU writes but never reads back (on the console: write-combined, GPU
+    // noncoherent, GPU-cached). Its GPU copy lives in video memory (see gpu/page_tables.cpp).
+    MEM_RANGE_GPU_LOCAL = 1u << 6,
 };
 
 // Description of a tracked range. Ranges can be released by another thread at any time, so they

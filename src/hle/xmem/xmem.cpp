@@ -63,6 +63,17 @@ void* xmem_virtual_alloc(void* base, usize size, u32 alloc_type, u64 xflags, u32
     bool gpu = (xflags & XMEMF_GPU) || (protect & XMEM_PROT_GRAPHICS_MASK);
     u32 range_flags =
         (gpu ? MEM_RANGE_GPU : 0) | ((cpu_prot & 0xFF) != PAGE_NOACCESS ? MEM_RANGE_CPU_ACCESS : 0);
+    // Graphics memory the CPU never reads back (MEM_RANGE_GPU_LOCAL): write-combined memory the GPU
+    // doesn't keep coherent, which the CPU only fills (its reads there are uncached and slow on the
+    // console too). Memory the GPU must not cache (fence writebacks, command buffers:
+    // PAGE_GRAPHICS_NOCACHE), CPU-uncached memory, coherent memory and CPU-cached memory are all read
+    // by the CPU after GPU writes: served from video memory, each such read would copy the page back.
+    // Memory without CPU access needs no flag: the page tables never give it a window anyway.
+    const u32 cpu_reads = PAGE_GRAPHICS_COHERENT | PAGE_GRAPHICS_NOCACHE | PAGE_NOCACHE;
+    bool gpu_local =
+        (protect & PAGE_WRITECOMBINE) && (protect & XMEM_PROT_GRAPHICS_MASK) && !(protect & cpu_reads);
+    if (gpu_local)
+        range_flags |= MEM_RANGE_GPU_LOCAL;
     MemAddressLimits limits = limits_from_flags(gpu ? (xflags | XMEMF_GPU) : xflags, alloc_type);
 
     void* p = nullptr;
@@ -72,6 +83,12 @@ void* xmem_virtual_alloc(void* base, usize size, u32 alloc_type, u64 xflags, u32
         // ranges split per page on demand, so a piece only needs its protection recorded.
         MemRange r;
         if (mem_query_range(base, &r) && (r.flags & MEM_RANGE_PLACEHOLDER)) {
+            // Pieces share the range's flags, routing included: a piece the CPU reads inside a range
+            // served from video memory copies pages back after GPU writes.
+            if (gpu_local != ((r.flags & MEM_RANGE_GPU_LOCAL) != 0))
+                LOG_W_ONCE("xmem", "placeholder piece at %p: protection 0x%x would route it %s video memory, "
+                                   "but pieces are routed as their range is",
+                           base, protect, gpu_local ? "to" : "away from");
             if ((cpu_prot & 0xFF) != PAGE_NOACCESS)
                 mem_set_range_protect(base, cpu_prot);
             p = base;
