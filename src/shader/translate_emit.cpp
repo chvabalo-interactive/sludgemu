@@ -742,8 +742,11 @@ static bool emit_instruction(Translator& t, const RdnaInst& in) {
         case OP_S_DECPERFLEVEL:
             return true; // scheduling, waits and modes: nothing to do on the desktop
         case OP_S_BARRIER:
+            // Programs writing memory other waves read also fence it (see the IR front end's s_barrier);
+            // HLSL's only such barrier with a sync fences at device scope.
             if (t.info->stage == SHADER_COMPUTE || t.info->stage == SHADER_MESH)
-                emit(t, "GroupMemoryBarrierWithGroupSync();");
+                emit(t, t.writes_memory ? "AllMemoryBarrierWithGroupSync();"
+                                        : "GroupMemoryBarrierWithGroupSync();");
             return true;
         case OP_S_SENDMSG:
             // Mesh shaders tell the hardware how many vertices and primitives the group outputs (m0:
@@ -802,6 +805,8 @@ bool whole_wave(const Translator& t, const RdnaInst& in) {
     case OP_V_READLANE_B32:
     case OP_V_WRITELANE_B32:
     case OP_V_READFIRSTLANE_B32:
+    case OP_BUFFER_GL0_INV: // the wave's caches, not its lanes: one fence (is_cache_invalidation)
+    case OP_BUFFER_GL1_INV:
         return true;
     case OP_DS_APPEND:
     case OP_DS_CONSUME:
@@ -1188,6 +1193,17 @@ u32 program_lds_bytes(const Translator& t) {
     return t.info->lds_bytes ? t.info->lds_bytes : 65536;
 }
 
+// The last g_lds element LDS accesses reach (lds_at). Console hardware reads 0 past the group's LDS and drops
+// writes there; an index past a groupshared array is undefined behaviour on desktop, which can hang the GPU.
+// Where the group has room for it (and for the wave counter), a dword past the program's LDS takes the
+// accesses out of range, so they never reach its data, else its last dword does. Containment only: the IR
+// front end reads 0 and drops writes out of range, as the hardware does.
+static u32 lds_last(const Translator& t) {
+    u32 bytes = program_lds_bytes(t);
+    u32 limit = t.info->stage == SHADER_MESH ? DESKTOP_MAX_MESH_LDS_BYTES : DESKTOP_MAX_LDS_BYTES;
+    return bytes + 8 <= limit ? bytes / 4 : bytes / 4 - 1;
+}
+
 // Compute with exact lanes (see translate.h): desktop groups of whole desktop waves of 32, one console
 // wave each. Which threads a driver puts in a wave is its business, so waves take console wave numbers
 // from a counter, and console thread IDs follow from the wave and lane.
@@ -1277,7 +1293,8 @@ static void write_declarations(Translator& t, Text& h) {
             continue;
         const UserDataParameter& p = info.parameters[i];
         if (p.kind == USER_DATA_ROOT_UAV)
-            h.put("RWByteAddressBuffer g_root%u : register(u%u, space100);\n", i, p.root_register);
+            h.put("%sRWByteAddressBuffer g_root%u : register(u%u, space100);\n", coherence(t), i,
+                  p.root_register);
         else
             h.put("ByteAddressBuffer g_root%u : register(t%u, space100);\n", i, p.root_register);
     }
@@ -1300,14 +1317,30 @@ static void write_declarations(Translator& t, Text& h) {
         // at heap byte address a comes after the kinds of the a / 32 slots before it.
         h.put("ByteAddressBuffer g_descriptor_info : register(t0, space%d);\n",
               SHADER_DESCRIPTOR_SHADOW_SPACE);
-        h.put("uint shadow_at(uint a) { return a + a / %uu * %uu; }\n", SHADER_SHADOW_DESCRIPTOR_BYTES,
+        // Addresses from the null slot on read its record (see ti_shadow_at).
+        h.put("uint shadow_at(uint a) { a = min(a, %uu); return a + a / %uu * %uu; }\n",
+              SHADER_HEAP_NULL_SLOT * SHADER_SHADOW_DESCRIPTOR_BYTES, SHADER_SHADOW_DESCRIPTOR_BYTES,
               SHADER_SHADOW_RECORD_BYTES - SHADER_SHADOW_DESCRIPTOR_BYTES);
     }
+    if (t.needs_indexed_offset) {
+        // The byte offset of an indexed heap buffer access, or one past every desktop view where the
+        // console's bounds put it out of range (see indexed_offset in translate_ir_memory.cpp).
+        h.put("uint indexed_offset(uint i, uint s, uint o, uint records, uint d3) {\n"
+              "    uint high = (i >> 16) * s + (((i & 0xFFFFu) * s) >> 16);\n" // s has 14 bits: 32-bit math
+              "    uint b = i * s + o, oob = (d3 >> 28) & 3u;\n"
+              "    bool bytes_ok = b < records, index_ok = i < records;\n"
+              "    bool ok = oob == 3u ? bytes_ok : oob == 2u ? records != 0u : oob == 1u ? index_ok : "
+              "index_ok && o < s;\n"
+              "    return (high >> 16) == 0u && b >= o && (s == 0u ? bytes_ok : ok) ? b : 0x%xu;\n"
+              "}\n",
+              SHADER_RAW_VIEW_OFFSET_LIMIT);
+    }
+    if (t.out->uses_miss_record)
+        h.put("RWByteAddressBuffer g_directory_misses : register(u0, space%d);\n", SHADER_DIRECTORY_SPACE);
     if (t.out->uses_address_directory) {
         // See translate.h. Addresses past the granules take the extra granule dword, which is 0: entry
         // reads stay inside the directory (a root view has no bounds) and give the null view.
         h.put("ByteAddressBuffer g_directory : register(t0, space%d);\n", SHADER_DIRECTORY_SPACE);
-        h.put("RWByteAddressBuffer g_directory_misses : register(u0, space%d);\n", SHADER_DIRECTORY_SPACE);
         h.put("uint directory_entry(uint lo, uint hi) {\n"
               "    uint granule = hi < %uu ? (hi << 1) | (lo >> 31) : %uu;\n"
               "    uint block = g_directory.Load(%uu + granule * 4u);\n"
@@ -1330,12 +1363,30 @@ static void write_declarations(Translator& t, Text& h) {
               "    return b.Load(((e & 0xffffu) << 16) | (a & 0xfffcu));\n"
               "}\n");
     }
+    if (t.needs_write_miss) {
+        // The program's miss record entry for stores through views registered read-only (see
+        // SHADER_WRITE_MISS_OFFSET and note_read_only_store in translate_ir_memory.cpp).
+        u32 entry = write_miss_entry(t);
+        h.put("void note_read_only_store(uint slot, uint site) {\n"
+              "    if (!WaveIsFirstLane()) return;\n"
+              "    uint owner, old;\n"
+              "    g_directory_misses.InterlockedCompareExchange(%uu, 0u, %uu, owner);\n"
+              "    bool mine = owner == 0u || owner == %uu;\n"
+              "    uint empty = mine ? 0u : 0xffffffffu;\n"
+              "    g_directory_misses.InterlockedCompareExchange(%uu, empty, slot + 1u, old);\n"
+              "    g_directory_misses.InterlockedAdd(%uu, mine ? 1u : 0u);\n"
+              "    g_directory_misses.InterlockedCompareExchange(%uu, empty, site + 1u, old);\n"
+              "}\n",
+              entry, t.code_tag, t.code_tag, entry + 4, entry + 8, entry + 12);
+    }
     for (u32 i = 0; i < t.out->sampler_count; i++)
         h.put("%s g_sampler%u : register(s%u, space%d);\n",
               t.sampler_compare & (1u << i) ? "SamplerComparisonState" : "SamplerState", i, i,
               SHADER_INLINE_SAMPLER_SPACE);
-    if (t.uses_lds)
-        h.put("groupshared uint g_lds[%u];\n", program_lds_bytes(t) / 4);
+    if (t.uses_lds) {
+        h.put("groupshared uint g_lds[%u];\n", lds_last(t) + 1);
+        h.put("uint lds_at(uint i) { return min(i, %uu); }\n", lds_last(t));
+    }
     h.put("struct CbArray { uint4 c[4096]; };\n");
 
     if (info.stage == SHADER_VERTEX || info.stage == SHADER_MESH) {

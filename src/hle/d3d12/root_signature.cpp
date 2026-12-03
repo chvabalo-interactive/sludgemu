@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include "common/log.h"
+#include "gpu/address_directory.h"
 #include "gpu/gpu.h"
 #include "hle/d3d12/d3d12_objects.h"
 #include "hle/d3d12/d3d12_tables.h"
@@ -315,32 +316,32 @@ static HRESULT create_desktop_signature(ConsoleRootSignature* rs, const SamplerS
               "programs read it fail to build",
               dwords);
     }
-    // The address directory (filled by the page tables' queue, maybe while work runs) and its miss record,
-    // for programs reading memory at addresses they compute; at the same place in every variant, as the
-    // shadow.
-    if (dwords + 4 <= 64) {
-        D3D12_ROOT_PARAMETER1& d = params[count];
-        d.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
-        d.Descriptor.ShaderRegister = 0;
-        d.Descriptor.RegisterSpace = SHADER_DIRECTORY_SPACE;
-        d.Descriptor.Flags = D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE;
-        d.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-        D3D12_ROOT_PARAMETER1& m = params[count + 1];
-        m.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
-        m.Descriptor.ShaderRegister = 0;
-        m.Descriptor.RegisterSpace = SHADER_DIRECTORY_SPACE;
-        m.Descriptor.Flags = D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE;
-        m.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-        rs->directory_parameter = (s8)count;
-        count += 2;
-        dwords += 4;
-    } else {
-        rs->directory_parameter = -1;
-        LOG_E("d3d12",
-              "root signature: no room for the address directory (%u dwords); pipelines whose programs read "
-              "memory at addresses they compute fail to build",
-              dwords);
+    // The address directory's miss record, then the directory (filled by the page tables' queue, maybe while
+    // work runs), at the same place in every variant, as the shadow. Separate parameters, the record first:
+    // most programs using either only note stores through views registered read-only in the record, and
+    // still build where only it fits. Without a directory (it failed to start; logged) neither is declared,
+    // so pipelines whose programs use them fail to build rather than reach unbound root views.
+    bool directory = gpu_directory_address() != 0;
+    rs->misses_parameter = rs->directory_parameter = -1;
+    for (u32 k = 0; k < 2 && directory && dwords + 2 <= 64; k++) {
+        D3D12_ROOT_PARAMETER1& p = params[count];
+        p.ParameterType = k == 0 ? D3D12_ROOT_PARAMETER_TYPE_UAV : D3D12_ROOT_PARAMETER_TYPE_SRV;
+        p.Descriptor.ShaderRegister = 0;
+        p.Descriptor.RegisterSpace = SHADER_DIRECTORY_SPACE;
+        p.Descriptor.Flags = D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE;
+        p.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        if (k == 0)
+            rs->misses_parameter = (s8)count++;
+        else
+            rs->directory_parameter = (s8)count++;
+        dwords += 2;
     }
+    if (directory && rs->directory_parameter < 0)
+        LOG_E("d3d12",
+              "root signature: no room for the address directory%s (%u dwords); pipelines whose programs "
+              "read memory at addresses they compute%s fail to build",
+              rs->misses_parameter < 0 ? " and its miss record" : "", dwords,
+              rs->misses_parameter < 0 ? " or note stores in the record" : "");
     D3D12_STATIC_SAMPLER_DESC1 samplers[64 + 3 * SHADER_MAX_INLINE_SAMPLERS];
     u32 sampler_count = desc.NumStaticSamplers < 64 ? desc.NumStaticSamplers : 64;
     for (u32 i = 0; i < sampler_count; i++) {

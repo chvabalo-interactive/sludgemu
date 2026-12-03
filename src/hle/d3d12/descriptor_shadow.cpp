@@ -333,24 +333,53 @@ void shadow_texture_uav(const D3D12_RESOURCE_DESC1& texture, u64 address,
 }
 
 // --- records -----------------------------------------------------------------------------------------
+//
+// A shadow record holds what the console GPU would read from the slot's memory, so that programs reading
+// descriptor memory as values (translate.h) see the console bytes:
+//   dwords 0-3  the slot's first 16 bytes: a buffer descriptor whole, an image descriptor's first half. Our
+//               marker hides them in slots of views we made: there they are the view record's dwords 0-3,
+//               zeros (a null view's) where the record is gone.
+//   dwords 4-7  the slot's last 16 bytes, verbatim: titles keep their own data after a buffer descriptor
+//               (16 bytes) and read it back. Only an image view's slot takes them from its view record (an
+//               image descriptor fills the slot), zeros where the record is gone.
+//   dword 8     the desktop view's kind (ShadowViewKind, bits 0-7), a raw view's bias (from
+//               SHADER_SHADOW_BIAS_SHIFT, the base's low bits) and SHADER_SHADOW_READ_ONLY.
+// The kind and bias: a constant buffer view the title wrote is a raw unordered access view, biased by its
+// base; a slot of a view we made takes them from its marker; anything else (zeros, data, descriptors we
+// don't decode) gets the null raw unordered access view the mirror writes there, unbiased.
+// SHADER_SHADOW_READ_ONLY marks the buffer views whose memory the host registers for GPU reads only, as
+// the view's desktop view was made: constant buffer views the title wrote (the mirror makes them reading),
+// and our buffer views the title made to read (DESCRIPTOR_MARKER_READ_ONLY) while their record lives. A
+// gone record leaves a null view, which nothing writes through.
 
-void shadow_record(const u8* slot, const u32* image_words, u32 record[SHADER_SHADOW_RECORD_BYTES / 4]) {
-    memset(record, 0, SHADER_SHADOW_RECORD_BYTES);
+void shadow_record(const u8* slot, const u32* view, u32 record[SHADER_SHADOW_RECORD_BYTES / 4]) {
+    static_assert(SHADER_SHADOW_DESCRIPTOR_BYTES == 32 &&
+                      SHADER_SHADOW_KIND_OFFSET == SHADER_SHADOW_DESCRIPTOR_BYTES,
+                  "a record is a console resource slot (32 bytes), then the kind");
+    memcpy(record, slot, SHADER_SHADOW_DESCRIPTOR_BYTES);
     u64 q0, q1;
     memcpy(&q0, slot, 8);
     memcpy(&q1, slot + 8, 8);
-    // A raw view's bias: the base's low bits (dword 0), where the view starts rounded down.
+    u32 type_word = (u32)(q0 >> 32);
+    u32 kind = SHADOW_VIEW_UAV;
+    u32 bias = 0;
+    u32 read_only = 0;
     if ((q0 >> 48) == NATIVE_CBV_STRIDE_BITS && (q1 >> 32) == NATIVE_CBV_FORMAT_BITS) {
-        // A raw unordered access view, as every untyped buffer view (see BufferViewPlan).
-        memcpy(record, slot, 16);
-        u32 bias = record[0] & SHADER_RAW_VIEW_BIAS_MASK;
-        record[SHADER_SHADOW_KIND_OFFSET / 4] = SHADOW_VIEW_UAV | bias << SHADER_SHADOW_BIAS_SHIFT;
-    } else if ((u32)q0 == DESCRIPTOR_MARKER_MAGIC) {
-        u32 type_word = (u32)(q0 >> 32);
-        memcpy(record, slot + DESCRIPTOR_MARKER_BITS, 16);
-        if ((type_word & DESCRIPTOR_MARKER_IMAGE) && image_words)
-            memcpy(record + 4, image_words, 16);
-        u32 bias = type_word & DESCRIPTOR_MARKER_RAW_VIEW ? record[0] & SHADER_RAW_VIEW_BIAS_MASK : 0;
-        record[SHADER_SHADOW_KIND_OFFSET / 4] = ((type_word >> 8) & 0xFF) | bias << SHADER_SHADOW_BIAS_SHIFT;
+        bias = record[0] & SHADER_RAW_VIEW_BIAS_MASK;
+        read_only = SHADER_SHADOW_READ_ONLY;
+    } else if ((u32)q0 == DESCRIPTOR_MARKER_MAGIC &&
+               (type_word & 0xFF) == (u32)D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
+               (type_word & DESCRIPTOR_MARKER_RECORD)) {
+        u32 hidden = (type_word & DESCRIPTOR_MARKER_IMAGE ? 8 : 4) * sizeof(u32);
+        if (view)
+            memcpy(record, view, hidden);
+        else
+            memset(record, 0, hidden);
+        kind = (type_word >> 8) & 0xFF;
+        if (view && (type_word & DESCRIPTOR_MARKER_RAW_VIEW))
+            bias = record[0] & SHADER_RAW_VIEW_BIAS_MASK;
+        if (view && !(type_word & DESCRIPTOR_MARKER_IMAGE) && (type_word & DESCRIPTOR_MARKER_READ_ONLY))
+            read_only = SHADER_SHADOW_READ_ONLY;
     }
+    record[SHADER_SHADOW_KIND_OFFSET / 4] = kind | bias << SHADER_SHADOW_BIAS_SHIFT | read_only;
 }

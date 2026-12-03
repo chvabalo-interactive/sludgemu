@@ -449,10 +449,13 @@ static DxilResource directory_resource(bool misses) {
     return r;
 }
 
-static DxilResource root_resource(const Translator& t, u32 parameter) {
+// `coherent`: IrTranslator::coherent_views, which root UAVs follow as heap ones do (the declaration and the
+// handle's annotation must agree).
+static DxilResource root_resource(const Translator& t, u32 parameter, bool coherent) {
     const UserDataParameter& p = t.info->parameters[parameter];
     DxilResource r = {};
     r.resource_class = p.kind == USER_DATA_ROOT_UAV ? DXIL_CLASS_UAV : DXIL_CLASS_SRV;
+    r.globally_coherent = coherent && r.resource_class == DXIL_CLASS_UAV;
     r.kind = DXIL_KIND_RAW_BUFFER;
     r.space = 100;
     r.lower_bound = p.root_register;
@@ -495,7 +498,18 @@ IrVal ti_shadow_at(IrTranslator& x, IrVal address) {
     // The dword at heap byte address a comes after the kinds of the a / 32 slots before it (shadow_at).
     static_assert(SHADER_SHADOW_DESCRIPTOR_BYTES == 32 && SHADER_SHADOW_RECORD_BYTES == 36,
                   "the shifts below assume 32-byte descriptors and a dword of kind after each");
-    return x.add(address, x.shli(x.lshri(address, 5u), 2u));
+    // Addresses past the null slot's start read its first dword (reads of a descriptor's dwords from there
+    // stay in its record): the shadow has no bounds, and large addresses would wrap past 32 bits below.
+    const u32 limit = SHADER_HEAP_NULL_SLOT * SHADER_SHADOW_DESCRIPTOR_BYTES;
+    IrVal a = x.sel(x.icmp(IR_ICMP_ULT, address, x.k(limit)), address, x.k(limit));
+    return x.add(a, x.shli(x.lshri(a, 5u), 2u));
+}
+
+// A select rather than umin: plain arithmetic is numbered and moved like the shifts around it (dx.op calls
+// stay where they are), so a descriptor's handle and shadow reads still share one slot value.
+IrVal ti_heap_slot(IrTranslator& x, IrVal address) {
+    IrVal slot = x.lshri(address, 5u);
+    return x.sel(x.icmp(IR_ICMP_ULT, slot, x.k(SHADER_HEAP_NULL_SLOT)), slot, x.k(SHADER_HEAP_NULL_SLOT));
 }
 
 // The shadow is filled by the host only: its reads are numbered across blocks (ir_dxop_invariant), so a
@@ -527,18 +541,20 @@ IrVal ti_directory_dword(IrTranslator& x, IrVal offset) {
 }
 
 IrVal ti_directory_misses(IrTranslator& x) {
-    x.t.out->uses_address_directory = true;
+    x.t.out->uses_miss_record = true;
     return binding_handle(x, directory_resource(true));
 }
 
 IrVal ti_root_handle(IrTranslator& x, u32 parameter) {
     x.t.root_used |= 1ull << parameter;
-    return binding_handle(x, root_resource(x.t, parameter));
+    return binding_handle(x, root_resource(x.t, parameter, x.coherent_views));
 }
 
 IrVal ti_heap_handle(IrTranslator& x, IrVal index, const DxilResource& shape, bool nonuniform) {
     IrVal handle = x.dx(DXOP_CreateHandleFromHeap, IR_VOID, index, x.kbool(false), x.kbool(nonuniform));
-    return annotate(x, handle, shape);
+    DxilResource r = shape;
+    r.globally_coherent = x.coherent_views && r.resource_class == DXIL_CLASS_UAV;
+    return annotate(x, handle, r);
 }
 
 IrVal ti_heap_sampler(IrTranslator& x, IrVal index, bool comparison, bool nonuniform) {
@@ -661,6 +677,38 @@ static bool analyze_scc(IrTranslator& x) {
     return true;
 }
 
+// --- memory ordering ---------------------------------------------------------------------------------
+
+// DXIL barrier modes (DXIL.rst, BarrierMode): bits to combine. Graphics stages take BARRIER_UAV_DEVICE alone;
+// syncing, group-scope fences and groupshared memory are for stages with groups.
+enum : u32 {
+    BARRIER_SYNC_GROUP = 1,
+    BARRIER_UAV_DEVICE = 2,
+    BARRIER_UAV_GROUP = 4,
+    BARRIER_GROUPSHARED = 8,
+};
+
+static bool has_groups(const Translator& t) {
+    return t.info->stage == SHADER_COMPUTE || t.info->stage == SHADER_MESH;
+}
+
+// The fence bits and view coherence the program's memory ordering needs (t.writes_memory and friends, see
+// find_memory_ordering): waves of a group see each other's stores after a barrier only through a fence on
+// unordered access memory, of group scope unless the program also invalidates L1 (console code does that
+// to see stores of other groups), then of device scope. Graphics stages have only device-scope fences.
+static void plan_memory_ordering(IrTranslator& x) {
+    const Translator& t = x.t;
+    x.uav_fence = !t.writes_memory                   ? 0u
+                  : has_groups(t) && !t.device_scope ? (u32)BARRIER_UAV_GROUP
+                                                     : (u32)BARRIER_UAV_DEVICE;
+    x.coherent_views = t.coherent_loads;
+}
+
+void ti_emit_cache_invalidation(IrTranslator& x) {
+    if (x.uav_fence && !follows_fence(x.t, x.t.inst_index, has_groups(x.t)))
+        x.dx(DXOP_Barrier, IR_VOID, x.k(x.uav_fence));
+}
+
 // --- instructions ------------------------------------------------------------------------------------
 
 bool ti_emit_instruction(IrTranslator& x, const RdnaInst& in) {
@@ -684,10 +732,12 @@ bool ti_emit_instruction(IrTranslator& x, const RdnaInst& in) {
         case OP_S_DECPERFLEVEL:
             return true; // scheduling, waits and modes: nothing to do on the desktop
         case OP_S_BARRIER:
-            // GroupMemoryBarrierWithGroupSync: sync the group, fence groupshared memory (graphics stages
-            // have no groups to sync).
-            if (t.info->stage == SHADER_COMPUTE || t.info->stage == SHADER_MESH)
-                x.dx(DXOP_Barrier, IR_VOID, x.k(9));
+            // Sync the group, fence groupshared memory, and unordered access memory where the program writes
+            // any: console code makes its stores visible to the group's other waves with a wait before the
+            // barrier (and a near-cache invalidation after it), which DXIL only orders with a fence (graphics
+            // stages have no groups to sync).
+            if (has_groups(t))
+                x.dx(DXOP_Barrier, IR_VOID, x.k(BARRIER_SYNC_GROUP | BARRIER_GROUPSHARED | x.uav_fence));
             return true;
         case OP_S_SENDMSG:
             // Mesh shaders tell the hardware how many vertices and primitives the group outputs (m0:
@@ -1042,8 +1092,10 @@ static void emit_prologue(IrTranslator& x) {
 
     x.lane = ir_dxop(m, DXOP_WaveGetLaneIndex, IR_VOID, nullptr, 0);
     u32 lds_bytes = program_lds_bytes(t);
-    if (lds_bytes)
+    if (lds_bytes) {
         x.lds = ir_array(m, IR_ARRAY_GROUPSHARED, lds_bytes / 4);
+        x.lds_dwords = lds_bytes / 4;
+    }
     IrVal wave_index = x.k(0);
     // Mesh shaders always number their waves: the outputs go by thread index.
     if (t.group_waves > 1 && (mesh || thread_ids_read(t))) {
@@ -1222,7 +1274,7 @@ static bool describe(IrTranslator& x) {
     const Translator& t = x.t;
     IrShaderDesc& d = *x.desc;
     u32 n = 0;
-    bool raw = x.uses_shadow || t.root_used != 0 || t.out->uses_address_directory;
+    bool raw = x.uses_shadow || t.root_used != 0 || t.out->uses_address_directory || t.out->uses_miss_record;
     // The prologue reads every user SGPR: the buffer is declared only if a read survives ir_optimize.
     bool reads_user_data = false;
     u64 flags = 0;
@@ -1233,13 +1285,13 @@ static bool describe(IrTranslator& x) {
     if (x.uses_shadow) {
         d.resources[n++] = shadow_resource();
     }
-    if (t.out->uses_address_directory) {
+    if (t.out->uses_address_directory)
         d.resources[n++] = directory_resource(false);
+    if (t.out->uses_miss_record)
         d.resources[n++] = directory_resource(true);
-    }
     for (u32 i = 0; i < t.info->parameter_count && i < SHADER_MAX_ROOT_PARAMETERS; i++)
         if (t.root_used & (1ull << i))
-            d.resources[n++] = root_resource(t, i);
+            d.resources[n++] = root_resource(t, i, x.coherent_views);
     for (u32 i = 0; i < SHADER_MAX_INLINE_SAMPLERS; i++)
         if (x.inline_samplers_used & (1u << i))
             d.resources[n++] = sampler_resource(i, (t.sampler_compare >> i) & 1);
@@ -1285,6 +1337,7 @@ static bool build(IrTranslator& x) {
         return false;
     }
     t.uses_lds = t.exact && program_uses_lds(t);
+    plan_memory_ordering(x);
     // (Mesh shaders' smaller limit is check_mesh_program's, after building, as in the HLSL.)
     if (t.info->stage != SHADER_MESH && program_lds_bytes(t) > DESKTOP_MAX_LDS_BYTES) {
         free(rpo);

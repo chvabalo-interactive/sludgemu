@@ -92,6 +92,14 @@ struct IrTranslator {
     IrVal lane;      // WaveGetLaneIndex
     IrVal thread[2]; // the console flat thread index of each half's lane
     IrArray lds;     // groupshared memory, program_lds_bytes / 4 dwords; ~0u without LDS
+    u32 lds_dwords;  // its size, which LDS accesses are bounded to (see translate_ir_memory.cpp)
+
+    // How the program orders memory between waves (plan_memory_ordering, before building): the DXIL
+    // barrier bits that fence unordered access memory where the program syncs or invalidates caches (0 when
+    // it writes no such memory: no other wave of the dispatch can then change what it reads), and whether
+    // its read-write views are globally coherent (it reads past the near caches somewhere, glc/dlc).
+    u32 uav_fence;
+    bool coherent_views;
 
     // SCC liveness (see ti_scc_needed): per instruction, whether SCC is read after it before it is written.
     u8* scc_live_after;
@@ -259,6 +267,10 @@ bool ti_emit_instruction(IrTranslator& x, const RdnaInst& in);
 // Program instruction `i` with all the bookkeeping around it (lane analysis, halves, tags after it), as
 // a block emits it.
 void ti_emit_one(IrTranslator& x, u32 i);
+// buffer_gl0_inv, buffer_gl1_inv, s_dcache_inv and s_gl1_inv (the instruction being emitted): what the wave
+// reads after them may be what other waves wrote, so a fence on unordered access memory where the program
+// writes any (x.uav_fence).
+void ti_emit_cache_invalidation(IrTranslator& x);
 
 // --- operands (translate_ir.cpp) ---------------------------------------------------------------------
 
@@ -328,8 +340,12 @@ IrVal ti_user_data(IrTranslator& x, u32 slot);
 IrVal ti_shadow_dword(IrTranslator& x, IrVal address);
 // The descriptor shadow at shadow byte offset `offset` (no shadow_at): for the kind dword of a record.
 IrVal ti_shadow_raw(IrTranslator& x, IrVal offset);
-// shadow_at: the shadow byte offset of the dword at console heap byte address `address`.
+// shadow_at: the shadow byte offset of the dword at console heap byte address `address`, addresses from the
+// slot SHADER_HEAP_NULL_SLOT on reading its (zero) record.
 IrVal ti_shadow_at(IrTranslator& x, IrVal address);
+// The resource heap slot of the descriptor at console heap byte address `address`: address / 32, bounded to
+// SHADER_HEAP_NULL_SLOT (see translate.h). Plain arithmetic, so that equal addresses give one value.
+IrVal ti_heap_slot(IrTranslator& x, IrVal address);
 // The shadow's dwords from console heap byte address `address` on (mask: a bit per dword, which must stay
 // in one slot's descriptor): a ResRet.i32, as ti_raw_load.
 IrVal ti_shadow_load(IrTranslator& x, IrVal address, u32 mask);

@@ -37,6 +37,7 @@ struct ShaderProgram {
     volatile long worker; // the job building it (gpu_job_worker), 0 while none
     ShaderStage stage;
     u64 key;
+    u32 code_tag; // shader_code_tag of the code: how translated programs name themselves to the host
 
     ShaderBinary binary; // ready programs
 
@@ -65,6 +66,11 @@ bool shader_programs_init(ID3D12Device* device, const ShaderTarget& target, cons
 // The program for `code` translated with `info`: an existing one, or a new one queued for building.
 // Programs live until shutdown. Returns nullptr only when out of memory.
 ShaderProgram* shader_program_get(const void* code, u32 code_size, const ShaderInfo& info);
+
+// How many programs have code tag `tag` (shader_code_tag; programs of the same code translated with
+// different inputs share it), with the key of one of them in `*key` (0 if none). Walks every program: for
+// reports, not for hot paths.
+u32 shader_programs_of_code_tag(u32 tag, u64* key);
 
 // A title thread's wait for what one draw needs (programs, its desktop pipeline), on the budget of
 // gpu/shader_schedule.h. Not for worker threads (jobs use shader_program_then).

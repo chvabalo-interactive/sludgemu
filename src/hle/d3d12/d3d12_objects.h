@@ -517,8 +517,9 @@ struct ConsoleDescriptorHeap {
     u64 visible_cpu_start;
     u64 visible_gpu_start;
     // Shader-visible heaps: per shader-visible slot, what a mirror last wrote there (a constant buffer
-    // descriptor the title wrote itself, a buffer view, a view record's view), so mirroring the slot
-    // again with the same view does nothing (see console_descriptor_mirror).
+    // descriptor the title wrote itself, a buffer view, a view record's view, or the null view of a slot
+    // holding no descriptor we know: records SEEN_DATA, address a fingerprint of its bytes), so mirroring
+    // the slot again with the same view does nothing (see console_descriptor_mirror).
     struct NativeView {
         u64 address;
         u64 records;
@@ -660,7 +661,8 @@ struct ConsoleRootSignature {
     u8 user_sgpr[ROOT_MAX_PARAMETERS];         // each parameter's first user SGPR
     s8 desktop_parameter[ROOT_MAX_PARAMETERS]; // root descriptors: their desktop root parameter
     s8 shadow_parameter;                       // the descriptor shadow's root SRV, or -1 (no room)
-    s8 directory_parameter;                    // the address directory's root SRV, then its miss record's UAV
+    s8 directory_parameter;                    // the address directory's root SRV, or -1
+    s8 misses_parameter;                       // the directory's miss record's root UAV, or -1
 
     // Desktop signatures that also carry pipelines' inline samplers: one per distinct set of sampler
     // sets, found by hash and told apart by the sets themselves (kept flattened, see

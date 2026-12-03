@@ -2576,6 +2576,20 @@ static bool has_bvh_intersection(const Program& p) {
     return false;
 }
 
+// 32-bit FNV-1a: cheap next to a translation, and the host computes the same once per program.
+u32 shader_code_tag(const void* code, u32 size) {
+    const u8* p = (const u8*)code;
+    u32 h = 0x811C9DC5u;
+    for (u32 i = 0; i < size; i++)
+        h = (h ^ p[i]) * 0x01000193u;
+    return h ? h : 1; // 0 marks an empty entry
+}
+
+u32 write_miss_entry(const Translator& t) {
+    u32 entry = (t.code_tag * SHADER_DIRECTORY_MISS_HASH) >> (32 - SHADER_WRITE_MISS_ENTRY_BITS);
+    return SHADER_WRITE_MISS_OFFSET + entry * SHADER_WRITE_MISS_ENTRY_BYTES;
+}
+
 bool translate_prepare(Translator& t, const void* code, u32 size, const ShaderInfo& info,
                        const ShaderTarget& target, TranslatedShader* out, bool keep_exec_guards) {
     t.info = &info;
@@ -2583,6 +2597,7 @@ bool translate_prepare(Translator& t, const void* code, u32 size, const ShaderIn
     t.out = out;
     t.code = (const u8*)code;
     t.code_size = size;
+    t.code_tag = shader_code_tag(code, size);
     t.keep_exec_guards = keep_exec_guards;
     bool ok = decode_program(code, size, t.program, out->error, sizeof(out->error)) &&
               build_blocks(t.program, out->error, sizeof(out->error)) &&
@@ -2595,8 +2610,10 @@ bool translate_prepare(Translator& t, const void* code, u32 size, const ShaderIn
         detect_wave_size(t);
         ok = choose_lanes(t) && analyze_tags(t);
     }
-    if (ok)
+    if (ok) {
         find_slot_uses(t);
+        find_memory_ordering(t);
+    }
     if (ok && t.ray_tracing) {
         ok = find_acceleration_structures(t);
         out->empty_acceleration_structure = ok;

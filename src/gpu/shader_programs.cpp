@@ -1449,6 +1449,24 @@ ShaderSchedule shader_programs_schedule() {
     return g_schedule;
 }
 
+u32 shader_programs_of_code_tag(u32 tag, u64* key) {
+    *key = 0;
+    if (!g_ready)
+        return 0;
+    u32 count = 0;
+    AcquireSRWLockShared(&g_program_lock);
+    for (u32 i = 0; i < PROGRAM_TABLE_SIZE; i++) {
+        const ShaderProgram* p = g_programs[i];
+        if (p && p->code_tag == tag) {
+            if (!count)
+                *key = p->key;
+            count++;
+        }
+    }
+    ReleaseSRWLockShared(&g_program_lock);
+    return count;
+}
+
 ShaderProgram* shader_program_get(const void* code, u32 code_size, const ShaderInfo& info) {
     if (!g_ready)
         return nullptr;
@@ -1475,6 +1493,7 @@ ShaderProgram* shader_program_get(const void* code, u32 code_size, const ShaderI
             p->info = info;
             p->stage = info.stage;
             p->key = key;
+            p->code_tag = shader_code_tag(code, code_size);
             g_programs[slot] = p;
             g_program_count++;
         } else {

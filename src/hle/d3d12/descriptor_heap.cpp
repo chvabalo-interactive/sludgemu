@@ -167,8 +167,10 @@ struct RecordTable {
 
 static RecordTable g_records[2]; // resource views, samplers
 
-// Null views for copies whose record is gone, by kind and dimension (see null_descriptor).
+// Null views for copies whose record is gone, by kind and dimension (see null_descriptor), and in resource
+// heaps one more after them for slots holding nothing we know as a descriptor (see null_data_descriptor).
 #define NULL_DIMENSIONS 16
+#define NULL_RAW_VIEW   (2 * NULL_DIMENSIONS)
 static ID3D12DescriptorHeap* g_null_views[2];
 static u64 g_null_cpu[2];
 
@@ -209,7 +211,8 @@ static bool record_chunk_ready(RecordTable* t, u32 index) {
     return t->cpu[chunk] != 0;
 }
 
-// The null view of the kind and dimension a record marker's type word names.
+// The null view of the kind and dimension a record marker's type word names. A raw buffer view's is the
+// null raw view: its slot's view was raw, as the handles translated programs use for it.
 static D3D12_CPU_DESCRIPTOR_HANDLE null_descriptor(D3D12_DESCRIPTOR_HEAP_TYPE type, u32 type_word) {
     u32 table = type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER ? 1 : 0;
     u32 at = 0;
@@ -217,8 +220,22 @@ static D3D12_CPU_DESCRIPTOR_HANDLE null_descriptor(D3D12_DESCRIPTOR_HEAP_TYPE ty
         u32 dimension = (type_word >> DESCRIPTOR_MARKER_DIMENSION_SHIFT) & 0xFF;
         bool unordered = ((type_word >> 8) & 0xFF) == SHADOW_VIEW_UAV;
         at = (unordered ? NULL_DIMENSIONS : 0) + (dimension < NULL_DIMENSIONS ? dimension : 0);
+        // Buffer markers name the buffer dimension of shader resource views, whatever their kind.
+        if (unordered && dimension == D3D12_SRV_DIMENSION_BUFFER && (type_word & DESCRIPTOR_MARKER_RAW_VIEW))
+            at = NULL_RAW_VIEW;
     }
     return {g_null_cpu[table] + (u64)at * g_desktop_stride[type]};
+}
+
+// The view of a slot holding nothing we know as a descriptor (zeros, title data, a descriptor we don't
+// decode): what a console null descriptor does, reads of zeros and dropped writes, whatever a program does
+// through it. In resource heaps a raw unordered access view, the view every buffer view is (translated
+// programs reach buffers through read-write raw handles, see BufferViewPlan), so the commonest accesses
+// match its type; in sampler heaps the default sampler.
+static D3D12_CPU_DESCRIPTOR_HANDLE null_data_descriptor(D3D12_DESCRIPTOR_HEAP_TYPE type) {
+    if (type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)
+        return {g_null_cpu[1]};
+    return {g_null_cpu[0] + (u64)NULL_RAW_VIEW * g_desktop_stride[type]};
 }
 
 static void init_view_records() {
@@ -230,15 +247,19 @@ static void init_view_records() {
         t->type = k_types[i];
         t->stride = g_desktop_stride[k_types[i]];
         InitializeSRWLock(&t->heap_lock);
-        u32 count = i == 0 ? 2 * NULL_DIMENSIONS : 1;
+        u32 count = i == 0 ? NULL_RAW_VIEW + 1 : 1;
         g_null_views[i] = create_cpu_heap(k_types[i], count);
         if (!g_null_views[i])
             FATAL("cannot create the null descriptors");
         g_null_cpu[i] = g_null_views[i]->GetCPUDescriptorHandleForHeapStart().ptr;
         for (u32 at = 0; at < count; at++) {
+            D3D12_CPU_DESCRIPTOR_HANDLE dest = {g_null_cpu[i] + (u64)at * g_desktop_stride[k_types[i]]};
+            if (i == 0 && at == NULL_RAW_VIEW) {
+                write_constant_buffer_view(0, 0, dest); // a buffer view of no memory: the null raw view
+                continue;
+            }
             u32 kind = at >= NULL_DIMENSIONS ? SHADOW_VIEW_UAV : SHADOW_VIEW_SRV;
-            write_null_view(k_types[i], kind, at % NULL_DIMENSIONS,
-                            {g_null_cpu[i] + (u64)at * g_desktop_stride[k_types[i]]});
+            write_null_view(k_types[i], kind, at % NULL_DIMENSIONS, dest);
         }
     }
 }
@@ -382,13 +403,13 @@ void console_descriptor_tick() {
 
 // --- descriptor shadow ---------------------------------------------------------------------------------
 
-// The shadow of a resource heap with `visible_count` shader-visible slots, mapped for good (upload heap
-// memory is write-combined: written, never read back). Created zeroed: no view in any slot.
-static ID3D12Resource* create_shadow(u32 visible_count, u8** mapped) {
+// A descriptor shadow buffer of `bytes`, mapped for good (upload heap memory is write-combined: written,
+// never read back). Created zeroed: no view in any slot.
+static ID3D12Resource* create_shadow_buffer(u64 bytes, u8** mapped) {
     D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_UPLOAD};
     D3D12_RESOURCE_DESC1 desc = {};
     desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    desc.Width = (u64)visible_count * SHADER_SHADOW_RECORD_BYTES;
+    desc.Width = bytes;
     desc.Height = 1;
     desc.DepthOrArraySize = 1;
     desc.MipLevels = 1;
@@ -406,111 +427,218 @@ static ID3D12Resource* create_shadow(u32 visible_count, u8** mapped) {
         }
     }
     if (FAILED(hr)) {
-        LOG_E("d3d12", "cannot create the %llu KiB descriptor shadow of a heap of %u slots (0x%08lx)",
-              desc.Width >> 10, visible_count, (unsigned long)hr);
+        LOG_E("d3d12", "cannot create a %llu KiB descriptor shadow (0x%08lx)", bytes >> 10, (unsigned long)hr);
         return nullptr;
     }
-    gpu_set_name(shadow, "descriptor shadow (%u slots)", visible_count);
     return shadow;
 }
 
-// Writes the record of shader-visible slot `desktop_index` (with the descriptor copied there, and an image
-// view's dwords 4-7, see shadow_record).
-static void write_shadow(ConsoleDescriptorHeap* heap, u32 desktop_index, const u8* console,
-                         const u32* image_words) {
+// Translated programs read a heap's shadow records up to SHADER_HEAP_NULL_SLOT's, where they send heap slots
+// past the title's (the shadow is a root view without bounds), and that record must stay zero, a null
+// view's. A heap of a few thousand slots writes only its own few records, though, so small heaps share one
+// buffer rather than taking that span each: their records sit in its first SHARED_SHADOW_BYTES, and every
+// one of them reaches its null record in the zero part after those (SHARED_SHADOW_BYTES is far below the
+// null record's offset). A garbage slot of one small heap may read another's record there instead of a zero
+// one; the desktop heap holds no view of that heap's at that slot either way, and nothing faults.
+#define SHARED_SHADOW_BYTES   MiB(4)
+#define SHARED_SHADOW_LARGEST MiB(1) // the largest shadow (of visible slots) shared
+#define SHARED_SHADOW_GRAIN   KiB(4)
+#define SHARED_SHADOW_REGIONS 64
+static_assert(SHARED_SHADOW_BYTES <= (u64)SHADER_HEAP_NULL_SLOT * SHADER_SHADOW_RECORD_BYTES,
+              "small heaps' null records must lie past every shared record");
+
+struct SharedShadowRegion {
+    u64 offset;
+    u64 size;
+    bool used;
+    GpuRetirePoint freed; // a region given back is reused once the GPU is done with work that read it
+};
+
+static struct {
+    SRWLOCK lock;
+    ID3D12Resource* buffer; // made with the first small heap, kept for good
+    u8* mapped;
+    u64 top; // bytes handed out from the start
+    u32 region_count;
+    SharedShadowRegion regions[SHARED_SHADOW_REGIONS];
+} g_shared_shadow = {SRWLOCK_INIT};
+
+// A region of `bytes` of the shared shadow buffer, zeroed; false if there is no room.
+static bool shared_shadow_take(u64 bytes, u64* offset) {
+    bool found = false;
+    AcquireSRWLockExclusive(&g_shared_shadow.lock);
+    if (!g_shared_shadow.buffer)
+        g_shared_shadow.buffer = create_shadow_buffer(
+            SHARED_SHADOW_BYTES + (u64)(SHADER_HEAP_NULL_SLOT + 1) * SHADER_SHADOW_RECORD_BYTES,
+            &g_shared_shadow.mapped);
+    for (u32 i = 0; g_shared_shadow.buffer && !found && i < g_shared_shadow.region_count; i++) {
+        SharedShadowRegion& r = g_shared_shadow.regions[i];
+        if (!r.used && r.size >= bytes && gpu_retire_point_reached(r.freed)) {
+            r.used = found = true;
+            *offset = r.offset;
+            memset(g_shared_shadow.mapped + r.offset, 0, r.size); // the last heap's records
+        }
+    }
+    if (g_shared_shadow.buffer && !found && g_shared_shadow.top + bytes <= SHARED_SHADOW_BYTES &&
+        g_shared_shadow.region_count < SHARED_SHADOW_REGIONS) {
+        SharedShadowRegion& r = g_shared_shadow.regions[g_shared_shadow.region_count++];
+        r = {};
+        r.offset = *offset = g_shared_shadow.top;
+        r.size = bytes;
+        r.used = found = true;
+        g_shared_shadow.top += bytes;
+    }
+    ReleaseSRWLockExclusive(&g_shared_shadow.lock);
+    return found;
+}
+
+static void shared_shadow_give(u64 offset) {
+    AcquireSRWLockExclusive(&g_shared_shadow.lock);
+    for (u32 i = 0; i < g_shared_shadow.region_count; i++) {
+        SharedShadowRegion& r = g_shared_shadow.regions[i];
+        if (r.used && r.offset == offset) {
+            r.used = false;
+            gpu_retire_point(&r.freed);
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_shared_shadow.lock);
+}
+
+// The shadow of a resource heap with `visible_count` shader-visible slots: its buffer (holding a reference),
+// where its records start in it, and its GPU address. Records up to SHADER_HEAP_NULL_SLOT's are readable,
+// and that one stays zero (see SHARED_SHADOW_BYTES): a heap's own buffer holds them, as records past
+// visible_count are never written.
+static ID3D12Resource* create_shadow(u32 visible_count, u8** mapped, u64* gpu) {
+    u64 own = (u64)visible_count * SHADER_SHADOW_RECORD_BYTES;
+    u64 offset;
+    bool fits_shared = own <= SHARED_SHADOW_LARGEST;
+    if (fits_shared && shared_shadow_take(ALIGN_UP(own ? own : 1, SHARED_SHADOW_GRAIN), &offset)) {
+        ID3D12Resource* shadow = g_shared_shadow.buffer;
+        shadow->AddRef();
+        *mapped = g_shared_shadow.mapped + offset;
+        *gpu = shadow->GetGPUVirtualAddress() + offset;
+        return shadow;
+    }
+    if (fits_shared)
+        LOG_W_ONCE("d3d12", "no room left in the shared descriptor shadow; small heaps take %llu MiB each",
+                   ((u64)(SHADER_HEAP_NULL_SLOT + 1) * SHADER_SHADOW_RECORD_BYTES) >> 20);
+    u32 records = visible_count > SHADER_HEAP_NULL_SLOT ? visible_count : SHADER_HEAP_NULL_SLOT + 1;
+    ID3D12Resource* shadow = create_shadow_buffer((u64)records * SHADER_SHADOW_RECORD_BYTES, mapped);
+    if (!shadow)
+        return nullptr;
+    gpu_set_name(shadow, "descriptor shadow (%u slots)", visible_count);
+    *gpu = shadow->GetGPUVirtualAddress();
+    return shadow;
+}
+
+// Lets go of a heap's shadow: a shared one's region is reused once work using it is done.
+static void release_shadow(ConsoleDescriptorHeap* heap) {
+    if (!heap->shadow)
+        return;
+    if (heap->shadow == g_shared_shadow.buffer)
+        shared_shadow_give(heap->shadow_gpu - g_shared_shadow.buffer->GetGPUVirtualAddress());
+    gpu_retire(heap->shadow); // unmapped with its release (the shared buffer keeps a reference)
+}
+
+// Writes the shadow record of shader-visible slot `desktop_index` from console slot `console` (see
+// shadow_record): `view` is the console descriptor of the view record the slot's marker names, nullptr if
+// it names none or the record is gone.
+static void write_shadow(ConsoleDescriptorHeap* heap, u32 desktop_index, const u8* console, const u32* view) {
     if (!heap->shadow_cpu)
         return;
     u32 record[SHADER_SHADOW_RECORD_BYTES / 4];
-    shadow_record(console, image_words, record);
+    shadow_record(console, view, record);
     memcpy(heap->shadow_cpu + (u64)desktop_index * SHADER_SHADOW_RECORD_BYTES, record, sizeof(record));
 }
 
-// Writes the record of shader-visible slot `desktop_index` for a slot whose marker (type word `type_word`)
-// names a view record with console descriptor `bits` (8 dwords), or nullptr for a null view of the kind
-// (the record is gone): the record the view's own slot has, whichever slot the copy is in.
-static void write_record_shadow(ConsoleDescriptorHeap* heap, u32 desktop_index, u32 type_word,
-                                const u32* bits) {
+// Writes dwords 4-7 of the shadow record of shader-visible slot `desktop_index` from the console slot: the
+// title's own bytes after a buffer descriptor, which it may change without touching the descriptor (and so
+// without changing the slot's view).
+static void write_shadow_tail(ConsoleDescriptorHeap* heap, u32 desktop_index, const u8* console) {
     if (!heap->shadow_cpu)
         return;
-    u8 slot[CONSOLE_DESCRIPTOR_SIZE_RESOURCE] = {};
-    u64 q0 = DESCRIPTOR_MARKER_MAGIC | (u64)(bits ? type_word : type_word & ~DESCRIPTOR_MARKER_IMAGE) << 32;
-    memcpy(slot, &q0, sizeof(q0));
-    if (bits)
-        memcpy(slot + DESCRIPTOR_MARKER_BITS, bits, 16);
-    write_shadow(heap, desktop_index, slot, bits ? bits + 4 : nullptr);
-}
-
-void console_descriptor_publish(const DescriptorSlot& slot, u32 count) {
-    if (!slot.visible_cpu.ptr)
-        return;
-    gpu_device()->CopyDescriptorsSimple(count, slot.visible_cpu, slot.cpu, slot.type);
-    if (slot.heap->shadow_cpu) {
-        ViewRecords* records = &record_table(slot.type)->records;
-        for (u32 i = 0; i < count; i++) {
-            const u8* console = slot.console + (u64)i * slot.heap->stride;
-            u32 type_word;
-            u64 names;
-            if (slot_marker(slot.heap, console, &type_word, &names) &&
-                (type_word & DESCRIPTOR_MARKER_RECORD)) {
-                // The slot holds a reference to the record (written or copied through the API).
-                const ViewRecord* r = view_records_use(records, names);
-                write_record_shadow(slot.heap, slot.index + i, type_word, r ? r->key.bits : nullptr);
-            } else {
-                write_shadow(slot.heap, slot.index + i, console, nullptr);
-            }
-        }
-    }
-    if (slot.heap->native)
-        for (u32 i = 0; i < count; i++)
-            slot.heap->native[slot.index + i].generation = 0;
+    memcpy(heap->shadow_cpu + (u64)desktop_index * SHADER_SHADOW_RECORD_BYTES + DESCRIPTOR_MARKER_BYTES,
+           console + DESCRIPTOR_MARKER_BYTES, SHADER_SHADOW_DESCRIPTOR_BYTES - DESCRIPTOR_MARKER_BYTES);
 }
 
 // Titles build descriptor tables by copying descriptor memory themselves. A slot copied that way
 // carries the marker of the descriptor it came from (see views.cpp) and keeps that view, whatever the
-// source slot holds since: the view comes from the view record the marker names (see view_records.h). Mirrored on every call: the
-// title may have written the table since.
+// source slot holds since: the view comes from the view record the marker names (see view_records.h).
+// Mirrored on every call: the title may have written the table since.
 //
 // Constant buffer views are written by the title itself (the console runtime inlines their
 // creation): a hardware buffer descriptor whose first quadword is the buffer address with a 16-byte
 // stride in its top bits, and whose second is the size in 16-byte records with a fixed format word
 // on top. Their desktop views are made here, and remade only when the descriptor or the memory
 // windows change.
+//
+// Any other slot holds nothing we know as a descriptor (zeros, title data, a descriptor we don't decode):
+// it gets a null view, and its bytes go to the shadow as they are, for programs that read them as data.
+
+// A constant buffer view the title wrote in a resource heap's slot: its address and size in 16-byte records.
+static bool native_constant_buffer(const ConsoleDescriptorHeap* heap, const u8* console, u64* address,
+                                   u64* records) {
+    u64 q0, q1;
+    memcpy(&q0, console, 8);
+    memcpy(&q1, console + 8, 8);
+    if (heap->desktop_type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ||
+        (q0 >> 48) != NATIVE_CBV_STRIDE_BITS || (q1 >> 32) != NATIVE_CBV_FORMAT_BITS)
+        return false;
+    *address = q0 & NATIVE_CBV_ADDRESS_MASK;
+    *records = (u32)q1;
+    return true;
+}
 
 static void mirror_native_constant_buffer(ConsoleDescriptorHeap* heap, u32 desktop_index, const u8* console,
                                           u64 address, u64 records) {
-    ConsoleDescriptorHeap::NativeView& seen = heap->native[desktop_index];
+    ConsoleDescriptorHeap::NativeView* seen = heap->native ? &heap->native[desktop_index] : nullptr;
     u32 generation = gpu_window_generation();
-    if (seen.generation == generation && seen.address == address && seen.records == records)
-        return; // the slot and its shadow record hold this view (other writes of the slot reset `seen`)
+    if (seen && seen->generation == generation && seen->address == address && seen->records == records) {
+        // The slot holds this view (other writes of the slot reset `seen`); the title's bytes after the
+        // descriptor may be new.
+        write_shadow_tail(heap, desktop_index, console);
+        return;
+    }
     D3D12_CPU_DESCRIPTOR_HANDLE dst = {heap->visible_cpu_start + (u64)desktop_index * heap->desktop_stride};
     write_constant_buffer_view(address, records * 16, dst);
     write_shadow(heap, desktop_index, console, nullptr);
-    seen.address = address;
-    seen.records = records;
-    seen.generation = generation;
+    if (seen) {
+        seen->address = address;
+        seen->records = records;
+        seen->generation = generation;
+    }
 }
 
 // What NativeView::records holds for a slot holding a view record's view (with the id as the address):
 // no constant buffer or buffer view key has every bit set.
 #define SEEN_RECORD ~0ull
+// What NativeView::records holds for a slot left a null view because it holds nothing we know as a
+// descriptor (with slot_fingerprint of its bytes as the address): constant buffer views count records in 32
+// bits, so none has this many.
+#define SEEN_DATA (~0ull - 1)
 
 // A slot naming a view record (the view was made there, or the slot is a copy) takes the record's view: the
 // view made then, whatever the slot it was made in holds since. A record no longer alive (no slot held it
 // and no copy was mirrored for a while) leaves a null view of the same kind, and a null view's shadow record.
 // Records never change while they live, so a shader-visible slot that holds one's view keeps it until the
 // slot is written otherwise: noted per slot of resource heaps like constant buffer views.
-static void mirror_record_view(ConsoleDescriptorHeap* heap, u32 slot, u32 desktop_index, u32 type_word,
-                               u64 id) {
+static void mirror_record_view(ConsoleDescriptorHeap* heap, u32 slot, u32 desktop_index, const u8* console,
+                               u32 type_word, u64 id) {
     RecordTable* t = record_table(heap->desktop_type);
     const ViewRecord* r = view_records_use(&t->records, id); // keeps it alive while copies use it
     ConsoleDescriptorHeap::NativeView* seen = heap->native ? &heap->native[desktop_index] : nullptr;
-    if (r && seen && seen->generation && seen->address == id && seen->records == SEEN_RECORD)
+    if (r && seen && seen->generation && seen->address == id && seen->records == SEEN_RECORD) {
+        // A buffer descriptor is half the slot: the title's bytes after it may be new.
+        if (!(type_word & DESCRIPTOR_MARKER_IMAGE))
+            write_shadow_tail(heap, desktop_index, console);
         return;
+    }
     D3D12_CPU_DESCRIPTOR_HANDLE dst = {heap->visible_cpu_start + (u64)desktop_index * heap->desktop_stride};
     if (r) {
         gpu_device()->CopyDescriptorsSimple(1, dst, record_descriptor(t, view_record_index(id)),
                                             heap->desktop_type);
-        write_record_shadow(heap, desktop_index, type_word, r->key.bits);
+        write_shadow(heap, desktop_index, console, r->key.bits);
     } else {
         LOG_W_ONCE(
             "d3d12",
@@ -518,13 +646,103 @@ static void mirror_record_view(ConsoleDescriptorHeap* heap, u32 slot, u32 deskto
             slot, type_word, id);
         gpu_device()->CopyDescriptorsSimple(1, dst, null_descriptor(heap->desktop_type, type_word),
                                             heap->desktop_type);
-        write_record_shadow(heap, desktop_index, type_word, nullptr);
+        write_shadow(heap, desktop_index, console, nullptr);
     }
     if (seen) {
         seen->address = id;
         seen->records = SEEN_RECORD;
         seen->generation = r ? 1 : 0; // a null view is written again, the record may be named anew
     }
+}
+
+// A fingerprint of a resource slot's bytes, which notes what the shadow record of a slot holding data has.
+// Each step maps the running value one to one, so slots that differ in one quadword always differ; others
+// collide with odds of 2^-64 (the record would keep the older bytes until the slot changes again).
+static u64 slot_fingerprint(const u8* console) {
+    u64 q[CONSOLE_DESCRIPTOR_SIZE_RESOURCE / 8];
+    memcpy(q, console, sizeof(q));
+    u64 h = 0x9E3779B97F4A7C15ull;
+    for (u32 i = 0; i < ARRAY_COUNT(q); i++) {
+        h = (h ^ q[i]) * 0xBF58476D1CE4E5B9ull;
+        h ^= h >> 31;
+    }
+    return h;
+}
+
+// A slot holding nothing we know as a descriptor: a null view (written once while the slot keeps holding
+// such bytes), and its bytes in the shadow (written when they change). Titles keep data in table slots and
+// leave slots zeroed; a descriptor the title put together itself in a form we don't decode reads as null
+// too, which the warning points out.
+static void mirror_data_slot(ConsoleDescriptorHeap* heap, u32 slot, u32 desktop_index, const u8* console) {
+    ConsoleDescriptorHeap::NativeView* seen = heap->native ? &heap->native[desktop_index] : nullptr;
+    u64 fingerprint = heap->shadow_cpu ? slot_fingerprint(console) : 0; // sampler heaps have no shadow
+    bool null_view = seen && seen->generation && seen->records == SEEN_DATA;
+    if (null_view && seen->address == fingerprint)
+        return;
+    if (!null_view) {
+        u64 q0, q1;
+        memcpy(&q0, console, 8);
+        memcpy(&q1, console + 8, 8);
+        if (q0 | q1)
+            LOG_W_ONCE("d3d12",
+                       "descriptor slot %u holds no descriptor we made or decode (0x%016llx 0x%016llx): null "
+                       "view; programs reading the slot as data see its bytes",
+                       slot, q0, q1);
+        D3D12_CPU_DESCRIPTOR_HANDLE dst = {heap->visible_cpu_start +
+                                           (u64)desktop_index * heap->desktop_stride};
+        gpu_device()->CopyDescriptorsSimple(1, dst, null_data_descriptor(heap->desktop_type),
+                                            heap->desktop_type);
+    }
+    write_shadow(heap, desktop_index, console, nullptr);
+    if (seen) {
+        seen->address = fingerprint;
+        seen->records = SEEN_DATA;
+        seen->generation = 1;
+    }
+}
+
+void console_descriptor_publish(const DescriptorSlot& slot, u32 count) {
+    if (!slot.visible_cpu.ptr)
+        return;
+    ConsoleDescriptorHeap* heap = slot.heap;
+    gpu_device()->CopyDescriptorsSimple(count, slot.visible_cpu, slot.cpu, slot.type);
+    // Published slots keep their index in the shader-visible heap (see console_descriptor_slots).
+    ViewRecords* records = &record_table(slot.type)->records;
+    for (u32 i = 0; i < count; i++) {
+        u32 index = slot.index + i;
+        const u8* console = slot.console + (u64)i * heap->stride;
+        if (heap->native)
+            heap->native[index].generation = 0; // the copy above replaced what a mirror wrote
+        u32 type_word;
+        u64 names, address, size;
+        if (slot_marker(heap, console, &type_word, &names) && (type_word & DESCRIPTOR_MARKER_RECORD)) {
+            // The slot holds a reference to the record (written or copied through the API), whose view the
+            // CPU-only descriptor copied above has.
+            if (heap->shadow_cpu) {
+                const ViewRecord* r = view_records_use(records, names);
+                write_shadow(heap, index, console, r ? r->key.bits : nullptr);
+            }
+        } else if (native_constant_buffer(heap, console, &address, &size)) {
+            // Made from the descriptor itself: the CPU-only descriptor copied with it may predate it (the
+            // title wrote the source slot itself).
+            mirror_native_constant_buffer(heap, index, console, address, size);
+        } else {
+            // The CPU-only descriptor copied above isn't a view of these bytes.
+            mirror_data_slot(heap, index, index, console);
+        }
+    }
+}
+
+// Mirrors console slot `i` (its bytes copied to `console`) into shader-visible slot `d`.
+static void mirror_slot(ConsoleDescriptorHeap* heap, u32 i, u32 d, const u8* console) {
+    u32 type_word;
+    u64 names, address, records;
+    if (native_constant_buffer(heap, console, &address, &records))
+        mirror_native_constant_buffer(heap, d, console, address, records);
+    else if (slot_marker(heap, console, &type_word, &names) && (type_word & DESCRIPTOR_MARKER_RECORD))
+        mirror_record_view(heap, i, d, console, type_word, names);
+    else
+        mirror_data_slot(heap, i, d, console);
 }
 
 void console_descriptor_mirror(ConsoleDescriptorHeap* heap, u32 first, u32 count, u32 desktop_first) {
@@ -534,24 +752,23 @@ void console_descriptor_mirror(ConsoleDescriptorHeap* heap, u32 first, u32 count
         count = heap->desc.NumDescriptors - first;
     if (count > heap->visible_count - desktop_first)
         count = heap->visible_count - desktop_first;
+    // Mirrored from a copy of each slot, compared with the slot after its view is written: shader-visible
+    // slots are shared, tables may reach slots other title threads are filling meanwhile (past what the
+    // table's own ranges cover), and another thread may mirror the slot's new bytes before this one writes
+    // the view of its older ones. A slot that changed is mirrored again, so the last view written is of
+    // bytes the slot held after the other thread's. One still being written keeps changing: a few rounds,
+    // then the next mirror of it catches up.
+    u32 bytes = heap->stride < CONSOLE_DESCRIPTOR_SIZE_RESOURCE ? heap->stride
+                                                                 : CONSOLE_DESCRIPTOR_SIZE_RESOURCE;
     for (u32 k = 0; k < count; k++) {
         u32 i = first + k, d = desktop_first + k;
-        const u8* console = heap->memory + (u64)i * heap->stride;
-        u64 q0, q1;
-        memcpy(&q0, console, 8);
-        memcpy(&q1, console + 8, 8);
-        if (heap->desktop_type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && heap->native &&
-            (q0 >> 48) == NATIVE_CBV_STRIDE_BITS && (q1 >> 32) == NATIVE_CBV_FORMAT_BITS) {
-            mirror_native_constant_buffer(heap, d, console, q0 & NATIVE_CBV_ADDRESS_MASK, (u32)q1);
-            continue;
-        }
-        u32 type_word;
-        u64 names;
-        if (!slot_marker(heap, console, &type_word, &names))
-            continue; // not a descriptor of ours
-        if (type_word & DESCRIPTOR_MARKER_RECORD) {
-            mirror_record_view(heap, i, d, type_word, names);
-            continue;
+        const u8* live = heap->memory + (u64)i * heap->stride;
+        for (u32 round = 0; round < 4; round++) {
+            u8 console[CONSOLE_DESCRIPTOR_SIZE_RESOURCE] = {};
+            memcpy(console, live, bytes);
+            mirror_slot(heap, i, d, console);
+            if (memcmp(console, live, bytes) == 0)
+                break;
         }
     }
 }
@@ -689,7 +906,7 @@ static void descriptor_heap_destroy(void* object) {
         gpu_directory_remove_heap(heap->visible); // a no-op for heaps without its views
     gpu_retire(heap->cpu);
     gpu_retire(heap->visible);
-    gpu_retire(heap->shadow); // unmapped with its release
+    release_shadow(heap);
     free(heap->native);
     free(heap->relocation_owned);
     if (heap->records) {
@@ -821,8 +1038,9 @@ HRESULT console_create_descriptor_heap(ConsoleDevice* device, const D3D12_DESCRI
     // would read through an unbound root descriptor.
     ID3D12Resource* shadow = nullptr;
     u8* shadow_cpu = nullptr;
+    u64 shadow_gpu = 0;
     if (visible && d.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
-        shadow = create_shadow(visible_count, &shadow_cpu);
+        shadow = create_shadow(visible_count, &shadow_cpu, &shadow_gpu);
         if (!shadow) {
             cpu->Release();
             visible->Release();
@@ -842,6 +1060,8 @@ HRESULT console_create_descriptor_heap(ConsoleDevice* device, const D3D12_DESCRI
         cpu->Release();
         if (visible)
             visible->Release();
+        if (shadow && shadow == g_shared_shadow.buffer)
+            shared_shadow_give(shadow_gpu - shadow->GetGPUVirtualAddress());
         if (shadow)
             shadow->Release();
         return E_OUTOFMEMORY;
@@ -871,7 +1091,7 @@ HRESULT console_create_descriptor_heap(ConsoleDevice* device, const D3D12_DESCRI
     heap->visible = visible;
     heap->shadow = shadow;
     heap->shadow_cpu = shadow_cpu;
-    heap->shadow_gpu = shadow ? shadow->GetGPUVirtualAddress() : 0;
+    heap->shadow_gpu = shadow_gpu;
     heap->cpu_start = cpu->GetCPUDescriptorHandleForHeapStart().ptr;
     if (visible) {
         heap->visible_cpu_start = visible->GetCPUDescriptorHandleForHeapStart().ptr;

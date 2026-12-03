@@ -35,17 +35,17 @@
 //   desktop view ignores). Where a program reads a descriptor's dwords as values, translated code
 //   reads them from the descriptor shadow (below) for that address.
 // - The descriptor shadow: a record per desktop heap slot holding the console descriptor as console
-//   heap memory would (image descriptors' eight dwords, buffer descriptors' four), followed by the kind
-//   of the desktop view in the slot. Console buffer descriptors are the same whatever view the title made,
-//   so every buffer view is an unordered access view on desktop and buffer accesses read and write through
-//   read-write views (but formatted loads, see ShadowViewKind). A desktop raw view of a console buffer
-//   descriptor starts at the descriptor's base address rounded down to 16 bytes (desktop raw views start
-//   16-byte aligned, console buffers 4-byte aligned), so translated code adds the view's bias, which the
-//   shadow records with the kind, to every byte offset into a heap buffer (SHADER_SHADOW_BIAS_SHIFT). For
-//   images, root signature ranges don't say reliably what a slot holds (titles label them loosely, and
-//   console hardware never looks), so a program's own accesses decide: a slot written through is an
-//   unordered access view, one sampled through a shader resource view, and one only read takes the kind
-//   the shadow records.
+//   heap memory would (the slot's 32 bytes: image descriptors' eight dwords, buffer descriptors' four and
+//   the title's own bytes after them), followed by the kind of the desktop view in the slot. Console buffer
+//   descriptors are the same whatever view the title made, so every buffer view is an unordered access view
+//   on desktop and buffer accesses read and write through read-write views (but formatted loads, see
+//   ShadowViewKind). A desktop raw view of a console buffer descriptor starts at the descriptor's base
+//   address rounded down to 16 bytes (desktop raw views start 16-byte aligned, console buffers 4-byte
+//   aligned), so translated code adds the view's bias, which the shadow records with the kind, to every byte
+//   offset into a heap buffer (SHADER_SHADOW_BIAS_SHIFT). For images, root signature ranges don't say
+//   reliably what a slot holds (titles label them loosely, and console hardware never looks), so a program's
+//   own accesses decide: a slot written through is an unordered access view, one sampled through a shader
+//   resource view, and one only read takes the kind the shadow records.
 // - Root descriptors (buffer addresses in user data) become desktop root SRVs/UAVs read as raw
 //   buffers; registers holding their high address dword are tracked statically.
 // - Memory at a 64-bit address a program computes, or through a buffer descriptor whose dwords it only has
@@ -208,10 +208,12 @@ struct InlineSampler {
 #define SHADER_INLINE_SAMPLER_SPACE 103 // register s<i> holds inline sampler i
 
 // The descriptor shadow (see the model above): a raw buffer at register t0 of this space, a record per
-// desktop resource heap slot. Dwords 0-7: the console descriptor (an image descriptor whole; a buffer
-// descriptor in dwords 0-3, zeros after); dword 8: the desktop view's kind (ShadowViewKind, bits 0-7) and
-// its bias (bits 8-11, see SHADER_SHADOW_BIAS_SHIFT). The dword at console heap byte address A (a slot's 32
-// bytes, then the next slot's) is at A + A / 32 * 4 in the shadow.
+// desktop resource heap slot. Dwords 0-7: the slot's 32 bytes as console memory holds them (an image
+// descriptor whole; a buffer descriptor in dwords 0-3, then the title's own bytes; slots holding no
+// descriptor, their bytes as they are, with kind SHADOW_VIEW_UAV for the null view they get); dword 8: the
+// desktop view's kind (ShadowViewKind, bits 0-7), its bias (bits 8-11, see SHADER_SHADOW_BIAS_SHIFT) and
+// SHADER_SHADOW_READ_ONLY. The dword at console heap byte address A (a slot's 32 bytes, then the next
+// slot's) is at A + A / 32 * 4 in the shadow.
 #define SHADER_DESCRIPTOR_SHADOW_SPACE 101
 #define SHADER_SHADOW_DESCRIPTOR_BYTES 32
 #define SHADER_SHADOW_RECORD_BYTES     36
@@ -226,16 +228,30 @@ struct InlineSampler {
 // buffers), so its bias is 0, as are image views' and null views'.
 #define SHADER_RAW_VIEW_BIAS_MASK 15u
 #define SHADER_SHADOW_BIAS_SHIFT  8
+// In the kind dword: the buffer view's memory is registered with the host for GPU reads only (a view the
+// title made to read, a constant buffer view), so the host may keep its pages read-only to the GPU, where
+// GPU writes can be lost or overwritten from the CPU's copy. Console buffer descriptors carry no such
+// distinction and programs may store through any of them: translated programs test the bit before each
+// store or atomic through a heap buffer descriptor and note the ones that hit it in the miss record
+// (SHADER_WRITE_MISS_OFFSET), which the host logs. Never set for image views, null views or data slots.
+#define SHADER_SHADOW_READ_ONLY (1u << 12)
 // Console byte offsets into heap buffers clamp to this before the bias is added: an offset this large is
 // out of bounds on both sides (desktop buffer views hold at most 2^29 bytes), and clamping keeps a negative
 // offset from wrapping into the bias bytes before the base.
 #define SHADER_RAW_VIEW_OFFSET_LIMIT 0x80000000u
+// Heap slots translated programs compute from descriptor addresses are bounded before they reach a handle
+// or the shadow: the console reads a descriptor at any address, but a desktop heap index past the heap (or
+// a shadow read past its records, through a root view without bounds) can fault and hang the GPU. Slots
+// from this one on go to this one, which holds a null view in every shader-visible resource heap (the
+// address directory's view 0, gpu/address_directory.h: title slots stay below it) and a zero record in its
+// shadow, which therefore holds a record for it. Garbage descriptor addresses then read zeros.
+#define SHADER_HEAP_NULL_SLOT 995904u
 
 // Every buffer view is an unordered access view on desktop (constant buffer views too, as raw views), but
 // for typed views of formats the device can't load through one: translated programs read buffers through
 // read-write handles, and test the kind only for formatted buffer loads and image reads.
 enum ShadowViewKind : u32 {
-    SHADOW_VIEW_NONE = 0, // a null view or nothing written
+    SHADOW_VIEW_NONE = 0, // nothing written (slots holding data get a null UAV and SHADOW_VIEW_UAV)
     SHADOW_VIEW_SRV = 1,
     SHADOW_VIEW_UAV = 2,
 };
@@ -267,6 +283,23 @@ enum ShadowViewKind : u32 {
 #define SHADER_DIRECTORY_MISS_SLOTS     (1u << SHADER_DIRECTORY_MISS_SLOT_BITS)
 #define SHADER_DIRECTORY_MISS_HASH      0x9E3779B1u
 #define SHADER_DIRECTORY_MISS_BYTES     (SHADER_DIRECTORY_MISS_SLOTS * 4u)
+// The miss record's second part: stores and atomics through heap buffer descriptors whose shadow record
+// has SHADER_SHADOW_READ_ONLY. An entry of 4 dwords per program, at entry
+// (tag * SHADER_DIRECTORY_MISS_HASH) >> (32 - SHADER_WRITE_MISS_ENTRY_BITS), tag = shader_code_tag of its
+// code: dword 0 the tag (claimed by a compare-exchange from 0), dword 1 one more than the first desktop
+// heap slot noted, dword 2 how many waves noted one, dword 3 one more than the code offset of the first
+// store noted (0 stays "empty"). Only the first active lane of a wave notes, and only the program owning
+// the entry adds to it: programs colliding with one noted first wait for the next clear, as pages do.
+#define SHADER_WRITE_MISS_OFFSET      SHADER_DIRECTORY_MISS_BYTES
+#define SHADER_WRITE_MISS_ENTRY_BITS  4
+#define SHADER_WRITE_MISS_ENTRIES     (1u << SHADER_WRITE_MISS_ENTRY_BITS)
+#define SHADER_WRITE_MISS_ENTRY_BYTES 16u
+#define SHADER_MISS_RECORD_BYTES                                                                             \
+    (SHADER_WRITE_MISS_OFFSET + SHADER_WRITE_MISS_ENTRIES * SHADER_WRITE_MISS_ENTRY_BYTES)
+
+// A program's identity in the miss record: a hash of its code, never 0. The host finds the programs of a
+// tag it reads back (gpu/shader_programs.h) to name them.
+u32 shader_code_tag(const void* code, u32 size);
 
 // The translation's result: HLSL source plus what the pipeline needs to know about it.
 struct TranslatedShader {
@@ -292,8 +325,14 @@ struct TranslatedShader {
     // A ray tracing program, translated to run against an empty acceleration structure (until ray queries
     // are lifted onto desktop ones): reads of the structure's memory read 0, every intersection misses.
     bool empty_acceleration_structure;
-    // Reads title GPU memory through the address directory (SHADER_DIRECTORY_SPACE).
+    // Reads title GPU memory through the address directory (SHADER_DIRECTORY_SPACE): declares the
+    // directory's SRV.
     bool uses_address_directory;
+    // Notes misses in the directory's miss record (SHADER_DIRECTORY_SPACE): directory reads missing a page, and
+    // stores through views registered read-only (SHADER_WRITE_MISS_OFFSET); declares the record's UAV. A
+    // separate root parameter from the directory's, so that programs only noting stores still build where a
+    // root signature has room for the record alone.
+    bool uses_miss_record;
     // Vertex and mesh shaders: position exports after pos0 (bit N: posN) that ShaderInfo::vs_out_cntl places
     // no vector on, dropped as the hardware drops them. The console compiler enables a vector for every
     // position export it makes, so a drop means the register value doesn't match the program: worth a

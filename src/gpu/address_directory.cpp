@@ -1,10 +1,12 @@
 #include "gpu/address_directory.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "common/log.h"
 #include "gpu/page_tables.h"
+#include "gpu/shader_programs.h"
 #include "shader/translate.h"
 
 // --- layout ------------------------------------------------------------------------------------------
@@ -26,10 +28,15 @@ static_assert(GRANULE_DWORD + SHADER_DIRECTORY_GRANULES + 1 <= HEADER_DWORDS, "t
 
 // The miss record's copies for the CPU (see gpu_directory_report).
 #define REPORT_SLOTS       4
-#define REPORT_SLOT_BYTES  256
+#define REPORT_SLOT_BYTES  512
 #define REPORT_INTERVAL_MS 1000
 
-static_assert(SHADER_DIRECTORY_MISS_BYTES <= REPORT_SLOT_BYTES, "a copy of the miss record fits a slot");
+static_assert(SHADER_MISS_RECORD_BYTES <= REPORT_SLOT_BYTES, "a copy of the miss record fits a slot");
+// Translated programs bound heap slots to view 0 of the directory, the null view (SHADER_HEAP_NULL_SLOT).
+static_assert(GPU_DIRECTORY_VIEW_BASE == SHADER_HEAP_NULL_SLOT, "the heap's null slot is directory view 0");
+
+// Programs already reported for stores through views registered read-only (see report_write_misses).
+#define MAX_REPORTED_PROGRAMS 256
 
 struct View {
     ID3D12Resource* buffer; // a reference of ours, null for a free slot
@@ -67,6 +74,7 @@ static struct {
     // Reports.
     volatile s64 next_report;
     volatile long next_slot;
+    volatile long reported_tags[MAX_REPORTED_PROGRAMS]; // code tags, 0 where free
 } g_dir = {SRWLOCK_INIT};
 
 static ID3D12Resource* create_buffer(D3D12_HEAP_TYPE type, u64 size, D3D12_RESOURCE_FLAGS flags,
@@ -153,9 +161,24 @@ static void copy_view(ID3D12DescriptorHeap* heap, u32 slot) {
                                         D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 }
 
+// The null view at SHADER_HEAP_NULL_SLOT of a heap the directory doesn't serve (it failed to start): view 0
+// is where translated programs send heap slots past the title's, so it must hold a view even then.
+static void write_null_slot(ID3D12DescriptorHeap* heap) {
+    u32 stride = gpu_device()->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    D3D12_SHADER_RESOURCE_VIEW_DESC d = {};
+    d.Format = DXGI_FORMAT_R32_TYPELESS;
+    d.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    d.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+    u64 at = heap->GetCPUDescriptorHandleForHeapStart().ptr + (u64)SHADER_HEAP_NULL_SLOT * stride;
+    gpu_device()->CreateShaderResourceView(nullptr, &d, {at});
+}
+
 void gpu_directory_add_heap(ID3D12DescriptorHeap* heap) {
-    if (!g_dir.directory)
+    if (!g_dir.directory) {
+        write_null_slot(heap);
         return;
+    }
     AcquireSRWLockExclusive(&g_dir.lock);
     if (g_dir.heap_count < MAX_HEAPS) {
         g_dir.heaps[g_dir.heap_count++] = heap;
@@ -384,6 +407,57 @@ static void route_misses() {
         LOG_D("gpu", "address directory: %u pages missed since the last look", pages);
 }
 
+// Whether program tag `tag` is reported for the first time (noted, if there is room to remember it).
+static bool first_report(u32 tag) {
+    for (u32 i = 0; i < MAX_REPORTED_PROGRAMS; i++) {
+        long seen = g_dir.reported_tags[i];
+        if (!seen)
+            seen = InterlockedCompareExchange(&g_dir.reported_tags[i], (long)tag, 0);
+        if (!seen)
+            return true;
+        if ((u32)seen == tag)
+            return false;
+    }
+    LOG_W_ONCE("gpu",
+               "more than %u programs store through buffer views registered read-only; further ones "
+               "are not reported",
+               MAX_REPORTED_PROGRAMS);
+    return false;
+}
+
+// Logs, once per program, the stores and atomics the copies of the miss record noted through buffer views
+// whose memory is registered for GPU reads only (see SHADER_SHADOW_READ_ONLY), and clears them. The page
+// tables may keep such memory read-only to the GPU: what the program writes there can be lost, or
+// overwritten from the CPU's copy. The program is named by its key (gpu/shader_programs.h), which every
+// other shader log line uses.
+static void report_write_misses() {
+    for (u32 s = 0; s < REPORT_SLOTS; s++) {
+        volatile u32* copy = g_dir.copies + s * (REPORT_SLOT_BYTES / 4) + SHADER_WRITE_MISS_OFFSET / 4;
+        for (u32 e = 0; e < SHADER_WRITE_MISS_ENTRIES; e++) {
+            volatile u32* entry = copy + e * (SHADER_WRITE_MISS_ENTRY_BYTES / 4);
+            u32 tag = entry[0], slot = entry[1], waves = entry[2], site = entry[3];
+            if (!tag)
+                continue;
+            for (u32 i = 0; i < SHADER_WRITE_MISS_ENTRY_BYTES / 4; i++)
+                entry[i] = 0;
+            if (!first_report(tag))
+                continue;
+            u64 key = 0;
+            u32 programs = shader_programs_of_code_tag(tag, &key);
+            // Slot and offset are noted after the tag: a copy taken in between has them still at 0.
+            char where[48] = "slot and code offset not noted yet";
+            if (slot && site)
+                snprintf(where, sizeof(where), "heap slot %u, code offset 0x%x", slot - 1, site - 1);
+            LOG_W(
+                "gpu",
+                "shader %016llx (code tag %08x, %u program(s) with this code): stores through a buffer view "
+                "registered for GPU reads only (%s, %u waves since the last look); what it writes there may "
+                "be lost",
+                (unsigned long long)key, tag, programs, where, waves);
+        }
+    }
+}
+
 void gpu_directory_report(ID3D12GraphicsCommandList7* list, bool force) {
     if (!g_dir.directory)
         return;
@@ -393,16 +467,17 @@ void gpu_directory_report(ID3D12GraphicsCommandList7* list, bool force) {
         (now < due || InterlockedCompareExchange64(&g_dir.next_report, now + REPORT_INTERVAL_MS, due) != due))
         return;
     route_misses(); // from copies recorded before
+    report_write_misses();
     u32 slot = (u32)InterlockedIncrement(&g_dir.next_slot) % REPORT_SLOTS;
     buffer_barrier(list, g_dir.misses, D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
                    D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_SOURCE);
     list->CopyBufferRegion(g_dir.readback, (u64)slot * REPORT_SLOT_BYTES, g_dir.misses, 0,
-                           SHADER_DIRECTORY_MISS_BYTES);
+                           SHADER_MISS_RECORD_BYTES);
     // Cleared for the pages missed from now on. Lanes on other queues noting a page meanwhile may lose it:
     // it misses again later.
     buffer_barrier(list, g_dir.misses, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_SOURCE,
                    D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_DEST);
-    list->CopyBufferRegion(g_dir.misses, 0, g_dir.misses_zeros, 0, SHADER_DIRECTORY_MISS_BYTES);
+    list->CopyBufferRegion(g_dir.misses, 0, g_dir.misses_zeros, 0, SHADER_MISS_RECORD_BYTES);
     buffer_barrier(list, g_dir.misses, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_DEST,
                    D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
 }

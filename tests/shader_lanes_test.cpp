@@ -1515,7 +1515,7 @@ static bool make_directory(GpuBench& b) {
     b.memory = make_buffer(b.device, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE,
                            D3D12_RESOURCE_STATE_GENERIC_READ, DIRECTORY_MEMORY_BYTES);
     b.misses = make_buffer(b.device, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                           D3D12_RESOURCE_STATE_COMMON, 256);
+                           D3D12_RESOURCE_STATE_COMMON, SHADER_MISS_RECORD_BYTES);
     D3D12_DESCRIPTOR_HEAP_DESC hd = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, BIAS_VIEW_SLOT + 1,
                                      D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     u32* d = nullptr;
@@ -1575,13 +1575,14 @@ static bool make_shadow(GpuBench& b) {
     for (u32 i = 0; i < OUTPUT_BYTES / 4; i++)
         p[i] = UNWRITTEN;
     u8 slot[32] = {};
-    u64 marker = DESCRIPTOR_MARKER_MAGIC | (u64)(2 | SHADOW_VIEW_UAV << 8 | DESCRIPTOR_MARKER_RAW_VIEW) << 32;
+    u64 marker = DESCRIPTOR_MARKER_MAGIC | (u64)(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV | SHADOW_VIEW_UAV << 8 |
+                                                 DESCRIPTOR_MARKER_RAW_VIEW | DESCRIPTOR_MARKER_RECORD)
+                                               << 32;
     memcpy(slot, &marker, sizeof(marker));
     u32 bits[4];
     shadow_buffer_descriptor(0x123F00u | BIAS_VIEW_BIAS, 4, BIAS_VIEW_RECORDS, bits);
-    memcpy(slot + DESCRIPTOR_MARKER_BITS, bits, sizeof(bits));
     u32 record[SHADER_SHADOW_RECORD_BYTES / 4];
-    shadow_record(slot, nullptr, record);
+    shadow_record(slot, bits, record);
     memcpy(p + BIAS_VIEW_SLOT * SHADER_SHADOW_RECORD_BYTES / 4, record, sizeof(record));
     b.shadow->Unmap(0, nullptr);
     return true;

@@ -240,6 +240,7 @@ struct Translator {
     TranslatedShader* out;
     const u8* code;
     u32 code_size;
+    u32 code_tag; // shader_code_tag of the code: the program's name in the miss record
     Program program;
     TagState* block_entry; // tags at each block's start
     bool* block_reached;   // per block: control can get there (the others aren't emitted)
@@ -273,7 +274,15 @@ struct Translator {
     // Pixel shaders without a color or depth export: main returns nothing (see emit_program).
     bool ps_without_outputs;
     bool needs_descriptor_info;
+    bool needs_indexed_offset; // the HLSL helper indexed_offset (see buffer_bounds_readable)
+    bool needs_write_miss;     // the HLSL helper note_read_only_store (see SHADER_SHADOW_READ_ONLY)
     bool uses_lds;
+    // How the program orders memory between the waves of its dispatch (find_memory_ordering): whether it
+    // writes memory other waves read (stores and atomics through descriptors), invalidates L1 (gl1_inv:
+    // it wants stores of other groups, device scope), and loads past the near caches (glc/dlc).
+    bool writes_memory;
+    bool device_scope;
+    bool coherent_loads;
     bool wave32; // the console wave size
     // Console lanes map exactly onto desktop lanes (compute, see translate.h): masks are tracked as
     // masks or data and converted between, cross-lane operations reach the whole console wave. Without
@@ -708,6 +717,26 @@ static const u8 k_dim_grads[8] = {1, 2, 3, 2, 1, 2, 2, 2};
 // Whether an instruction writes its data registers to memory (stores and atomics), and the check that
 // none of them holds a loaded descriptor dword (translated code would store its heap address).
 bool stores_data(const RdnaInst& in);
+// buffer_gl0_inv, buffer_gl1_inv, s_dcache_inv, s_gl1_inv. Desktop caches need no invalidation, but what
+// the wave reads after one may be what other waves wrote: DXIL orders that only at a fence on unordered
+// access memory, which the front ends emit for them in programs that write such memory.
+bool is_cache_invalidation(RdnaOp op);
+// Sets t.writes_memory, t.device_scope and t.coherent_loads from the reached blocks (translate_prepare).
+void find_memory_ordering(Translator& t);
+// Whether a fence on unordered access memory comes right before program instruction `i` (only waits
+// between): an invalidation's, or the one an s_barrier carries in stages with groups (`group_barrier`).
+// Front ends emit one fence per run of invalidations, none right after a fenced barrier.
+bool follows_fence(const Translator& t, u32 i, bool group_barrier);
+// The HLSL qualifier of the program's read-write views: "globallycoherent " where it loads past the near
+// caches (t.coherent_loads), else "".
+const char* coherence(const Translator& t);
+// Whether the record count and OOB_SELECT dwords (2 and 3) of the buffer descriptor in `rsrc` can be read
+// as the program has them (plain values, or loaded from the resource heap on every path): indexed accesses
+// through heap descriptors then check the console's bounds (see indexed_offset in translate_ir_memory.cpp).
+bool buffer_bounds_readable(const Translator& t, u32 rsrc);
+// The byte offset in the miss record of the program's entry for stores through views registered read-only
+// (SHADER_WRITE_MISS_OFFSET): one per program, from its code tag.
+u32 write_miss_entry(const Translator& t);
 // A buffer access through a vertex buffer descriptor (TAG_VB_DESC): false (and fails) if its registers
 // hold dwords of different slots' descriptors. translate_memory.cpp
 bool vertex_descriptor_whole(Translator& t, const RdnaInst& in);

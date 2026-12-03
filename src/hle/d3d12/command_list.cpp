@@ -340,11 +340,9 @@ void list_build_user_data(ConsoleCommandList* self, bool graphics, UserData* out
     if (resources && resources->shadow)
         add_view(out, rs->shadow_parameter, false, resources->shadow_gpu);
     // The address directory and its miss record (gpu/address_directory.h), the same for every heap.
-    u64 directory = gpu_directory_address();
-    if (rs->directory_parameter >= 0 && directory) {
-        add_view(out, rs->directory_parameter, false, directory);
-        add_view(out, (s8)(rs->directory_parameter + 1), true, gpu_directory_misses_address());
-    }
+    // (Root signatures declare them only while the directory exists.)
+    add_view(out, rs->directory_parameter, false, gpu_directory_address());
+    add_view(out, rs->misses_parameter, true, gpu_directory_misses_address());
 }
 
 void list_emit_user_data(ID3D12GraphicsCommandList8* l, bool graphics, const UserData& u) {

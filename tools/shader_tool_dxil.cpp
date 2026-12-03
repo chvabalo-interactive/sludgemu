@@ -373,7 +373,7 @@ static bool dxc_compile(IDxcCompiler3* compiler, const Text& hlsl, IDxcBlob** ob
 // heaps. Console static samplers (space102) are left out: they don't change what the programs declare.
 static ID3D12RootSignature* program_root_signature(ID3D12Device* device, const ShaderInfo& info,
                                                    const TranslatedShader& t) {
-    D3D12_ROOT_PARAMETER1 params[2 + SHADER_MAX_ROOT_PARAMETERS] = {};
+    D3D12_ROOT_PARAMETER1 params[4 + SHADER_MAX_ROOT_PARAMETERS] = {};
     u32 count = 0, dwords = 0;
     u32 user_dwords = (info.user_sgprs + 3u) & ~3u; // programs read the user data as uint4s
     if (user_dwords) {
@@ -403,6 +403,16 @@ static ID3D12RootSignature* program_root_signature(ID3D12Device* device, const S
     shadow.Descriptor.Flags = D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE;
     shadow.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     dwords += 2;
+    // The address directory's miss record and the directory, as the emulator declares them.
+    for (u32 k = 0; k < 2; k++) {
+        D3D12_ROOT_PARAMETER1& p = params[count++];
+        p.ParameterType = k == 0 ? D3D12_ROOT_PARAMETER_TYPE_UAV : D3D12_ROOT_PARAMETER_TYPE_SRV;
+        p.Descriptor.ShaderRegister = 0;
+        p.Descriptor.RegisterSpace = SHADER_DIRECTORY_SPACE;
+        p.Descriptor.Flags = D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE;
+        p.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        dwords += 2;
+    }
     if (dwords > 64) {
         fprintf(stderr, "root signature over the desktop limit (%u dwords)\n", dwords);
         return nullptr;
@@ -460,6 +470,8 @@ static f64 create_compute_pipeline(ID3D12Device* device, ID3D12RootSignature* rs
     HRESULT hr = device->CreateComputePipelineState(&d, IID_PPV_ARGS(&pso));
     f64 elapsed = milliseconds_now() - t0;
     release_com(pso);
+    if (FAILED(hr))
+        fprintf(stderr, "pipeline creation failed (0x%08lx)\n", (unsigned long)hr);
     return SUCCEEDED(hr) ? elapsed : -1.0;
 }
 
@@ -862,7 +874,7 @@ static DXGI_FORMAT target_format(u32 f) {
 // both stages: their root parameters are the same, each stage's inline samplers visible to it alone).
 static ID3D12RootSignature* pipeline_root_signature(ID3D12Device* device, const GraphicsProgram& vs,
                                                     const GraphicsProgram& ps) {
-    D3D12_ROOT_PARAMETER1 params[2 + SHADER_MAX_ROOT_PARAMETERS] = {};
+    D3D12_ROOT_PARAMETER1 params[4 + SHADER_MAX_ROOT_PARAMETERS] = {};
     u32 count = 0;
     u32 user_sgprs = vs.info.user_sgprs > ps.info.user_sgprs ? vs.info.user_sgprs : ps.info.user_sgprs;
     if (user_sgprs) {
@@ -982,6 +994,8 @@ static f64 create_graphics_pipeline(ID3D12Device* device, ID3D12RootSignature* r
     HRESULT hr = device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&pso));
     f64 elapsed = milliseconds_now() - t0;
     release_com(pso);
+    if (FAILED(hr))
+        fprintf(stderr, "pipeline creation failed (0x%08lx)\n", (unsigned long)hr);
     return SUCCEEDED(hr) ? elapsed : -1.0;
 }
 

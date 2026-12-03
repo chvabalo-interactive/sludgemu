@@ -400,6 +400,7 @@ bool directory_address(const Translator& t, bool vector, u32 reg) {
 static void emit_directory_read(Translator& t, const char* lo, const char* hi, u32 dwords,
                                 const char* const* in_range, const char* record) {
     t.out->uses_address_directory = true;
+    t.out->uses_miss_record = true; // directory_miss
     u32 last = 4 * (dwords - 1);
     emit(t, "uint al_ = %s;", lo);
     emit(t, "uint ah_ = %s;", hi);
@@ -506,9 +507,19 @@ void note_table_reach(Translator& t, const RdnaInst& in) {
     }
 }
 
+// A cache invalidation (see is_cache_invalidation): DeviceMemoryBarrier, a device-scope fence without a
+// sync, legal in every stage (HLSL has no group-scope fence before shader model 6.8).
+static void emit_cache_invalidation(Translator& t) {
+    bool groups = t.info->stage == SHADER_COMPUTE || t.info->stage == SHADER_MESH;
+    if (t.writes_memory && !follows_fence(t, t.inst_index, groups))
+        emit(t, "DeviceMemoryBarrier();");
+}
+
 static bool emit_scalar_memory(Translator& t, const RdnaInst& in) {
-    if (in.op == OP_S_DCACHE_INV || in.op == OP_S_GL1_INV)
+    if (in.op == OP_S_DCACHE_INV || in.op == OP_S_GL1_INV) {
+        emit_cache_invalidation(t);
         return true;
+    }
     if (in.op == OP_S_MEMTIME || in.op == OP_S_MEMREALTIME) {
         write_sgpr(t, in.dst[0], 0, "0u");
         write_sgpr(t, in.dst[0], 1, "0u");
@@ -573,7 +584,8 @@ static bool emit_scalar_memory(Translator& t, const RdnaInst& in) {
              SHADER_RAW_VIEW_OFFSET_LIMIT, view_bias(t, base));
         t.depth++;
         // Constant buffers too are raw buffer views on desktop, unordered access views as every buffer view.
-        emit(t, "RWByteAddressBuffer b_ = ResourceDescriptorHeap[%s >> 5];", sgpr(t, base));
+        emit(t, "%sRWByteAddressBuffer b_ = ResourceDescriptorHeap[min(%s >> 5, %uu)];", coherence(t),
+             sgpr(t, base), SHADER_HEAP_NULL_SLOT);
         for (u32 i = 0; i < dwords; i++)
             write_sgpr(t, in.dst[0], i, fmt(t, "b_.Load(a_ + %uu)", 4 * i));
         t.depth--;
@@ -1205,8 +1217,8 @@ static bool emit_heap_buffer_access(Translator& t, const RdnaInst& in, bool read
     bool store = is_store(in.op);
     bool d16 = is_d16_format(in.op);
     if (comps) {
-        emit(t, "%s<float4> b_ = ResourceDescriptorHeap[%s];", read_write ? "RWBuffer" : "Buffer",
-             heap_index);
+        emit(t, "%s%s<float4> b_ = ResourceDescriptorHeap[%s];", read_write ? coherence(t) : "",
+             read_write ? "RWBuffer" : "Buffer", heap_index);
         if (store) {
             const char* c[4];
             for (u32 i = 0; i < 4; i++) {
@@ -1240,8 +1252,8 @@ static bool emit_heap_buffer_access(Translator& t, const RdnaInst& in, bool read
         }
         return true;
     }
-    emit(t, "%s b_ = ResourceDescriptorHeap[%s];", read_write ? "RWByteAddressBuffer" : "ByteAddressBuffer",
-         heap_index);
+    emit(t, "%s%s b_ = ResourceDescriptorHeap[%s];", read_write ? coherence(t) : "",
+         read_write ? "RWByteAddressBuffer" : "ByteAddressBuffer", heap_index);
     emit(t, "%s", address);
     if (is_buffer_atomic(in.op))
         return emit_buffer_atomic(t, in, "b_", "a_");
@@ -1306,8 +1318,10 @@ bool vertex_descriptor_whole(Translator& t, const RdnaInst& in) {
 }
 
 static bool emit_buffer(Translator& t, const RdnaInst& in) {
-    if (in.op == OP_BUFFER_GL0_INV || in.op == OP_BUFFER_GL1_INV)
+    if (in.op == OP_BUFFER_GL0_INV || in.op == OP_BUFFER_GL1_INV) {
+        emit_cache_invalidation(t);
         return true;
+    }
     u32 rsrc = in.src[1].reg;
     Tag lo = sgpr_tag(t, rsrc), hi = sgpr_tag(t, rsrc + 1);
     if (tag_kind(lo) == TAG_VB_DESC) {
@@ -1408,7 +1422,7 @@ static bool emit_buffer(Translator& t, const RdnaInst& in) {
         ViewAccess access = buffer_view_access(t, rsrc, typed && !store && !atomic);
         // Kept out of the scratch ring: a branch on the view kind emits the access twice.
         char heap_index[64], element[160], address[448] = {};
-        snprintf(heap_index, sizeof(heap_index), "(%s >> 5)", sgpr(t, rsrc));
+        snprintf(heap_index, sizeof(heap_index), "min(%s >> 5, %uu)", sgpr(t, rsrc), SHADER_HEAP_NULL_SLOT);
         snprintf(element, sizeof(element), "%s", index);
         u32 comps = 0;
         if (typed) {
@@ -1434,11 +1448,26 @@ static bool emit_buffer(Translator& t, const RdnaInst& in) {
             const char* stride = "0u";
             if (in.mem.idxen)
                 stride = fmt(t, "((%s >> 16) & 0x3fffu)", sgpr_data(t, rsrc + 1));
+            // Indexed accesses check the console's bounds (see indexed_offset in translate_ir_memory.cpp).
+            const char* at = fmt(t, "%s * %s + %s", index, stride, offset);
+            if (in.mem.idxen && buffer_bounds_readable(t, rsrc)) {
+                t.needs_indexed_offset = true;
+                at = fmt(t, "indexed_offset(%s, %s, %s, %s, %s)", index, stride, offset,
+                         sgpr_data(t, rsrc + 2), sgpr_data(t, rsrc + 3));
+            }
             // The offset into the desktop raw view: clamped, then the view's bias added (see view_offset in
             // translate_ir_memory.cpp).
-            if (snprintf(address, sizeof(address), "uint a_ = min(%s * %s + %s, 0x%xu) + %s;", index, stride,
-                         offset, SHADER_RAW_VIEW_OFFSET_LIMIT, view_bias(t, rsrc)) >= (int)sizeof(address))
+            if (snprintf(address, sizeof(address), "uint a_ = min(%s, 0x%xu) + %s;", at,
+                         SHADER_RAW_VIEW_OFFSET_LIMIT, view_bias(t, rsrc)) >= (int)sizeof(address))
                 translator_fail(t, "expression too long");
+        }
+        // Stores through a view the host registered for GPU reads only are noted (see note_read_only_store
+        // in translate_ir_memory.cpp).
+        if (store || atomic) {
+            t.needs_write_miss = true;
+            t.out->uses_miss_record = true;
+            emit(t, "if ((%s & 0x%xu) != 0u && (%s)) note_read_only_store(%s, %uu);",
+                 shadow_kind_dword(t, rsrc), SHADER_SHADOW_READ_ONLY, exec_cond(t), heap_index, in.offset);
         }
         emit(t, "{");
         t.depth++;
@@ -1898,7 +1927,8 @@ static bool emit_image_atomic(Translator& t, const RdnaInst& in, const ImageAddr
     if (wide)
         t.out->uses_int64_atomics = true;
     bool returns = m.glc;
-    emit(t, "{ %s<%s> tex_ = ResourceDescriptorHeap[%s];", k_rw_texture_types[m.dim], type, resource);
+    emit(t, "{ %s%s<%s> tex_ = ResourceDescriptorHeap[%s];", coherence(t), k_rw_texture_types[m.dim], type,
+         resource);
     t.depth++;
     emit(t, "uint%s at_ = %s;", coords > 1 ? fmt(t, "%u", coords) : "",
          address_vector(t, addr, false, coord_at, coords));
@@ -2121,7 +2151,7 @@ static bool emit_image(Translator& t, const RdnaInst& in) {
     bool by_shadow = access == VIEW_BY_SHADOW;
     bool resinfo = in.op == OP_IMAGE_GET_RESINFO;
     char resource[64];
-    snprintf(resource, sizeof(resource), "%s >> 5", sgpr(t, rsrc));
+    snprintf(resource, sizeof(resource), "min(%s >> 5, %uu)", sgpr(t, rsrc), SHADER_HEAP_NULL_SLOT);
     if (is_image_atomic(in.op)) // always through a read-write view (see view_access)
         return emit_image_atomic(t, in, addr, coord_at, coords, resource);
     emit(t, "{");
@@ -2135,7 +2165,8 @@ static bool emit_image(Translator& t, const RdnaInst& in) {
                 translator_fail(t, "storage image of dimension %u", m.dim);
                 return false;
             }
-            emit(t, "%s<float4> tex_ = ResourceDescriptorHeap[%s];", k_rw_texture_types[m.dim], resource);
+            emit(t, "%s%s<float4> tex_ = ResourceDescriptorHeap[%s];", coherence(t),
+                 k_rw_texture_types[m.dim], resource);
         } else {
             emit(t, "%s<float4> tex_ = ResourceDescriptorHeap[%s];", k_texture_types[m.dim], resource);
         }
@@ -2366,39 +2397,42 @@ static bool emit_lds(Translator& t, const RdnaInst& in) {
     const char* d0 = vgpr(t, in.src[1].reg);
     switch (in.op) {
     case OP_DS_WRITE_B32:
-        emit(t, "if (%s) g_lds[(%s + %uu) >> 2] = %s;", exec_cond(t), addr, offset, d0);
+        emit(t, "if (%s) g_lds[lds_at((%s + %uu) >> 2)] = %s;", exec_cond(t), addr, offset, d0);
         return true;
     case OP_DS_WRITE_B64:
-        emit(t, "if (%s) { g_lds[(%s + %uu) >> 2] = %s; g_lds[(%s + %uu) >> 2] = %s; }", exec_cond(t), addr,
-             offset, d0, addr, offset + 4, vgpr(t, in.src[1].reg + 1));
+        emit(t, "if (%s) { g_lds[lds_at((%s + %uu) >> 2)] = %s; g_lds[lds_at((%s + %uu) >> 2)] = %s; }",
+             exec_cond(t), addr, offset, d0, addr, offset + 4, vgpr(t, in.src[1].reg + 1));
         return true;
     case OP_DS_WRITE_B96:
         emit(t,
-             "if (%s) { uint a_ = (%s + %uu) >> 2; g_lds[a_] = %s; g_lds[a_ + 1u] = %s; g_lds[a_ + 2u] = "
+             "if (%s) { uint a_ = (%s + %uu) >> 2; g_lds[lds_at(a_)] = %s; g_lds[lds_at(a_ + 1u)] = %s; "
+             "g_lds[lds_at(a_ + 2u)] = "
              "%s; }",
              exec_cond(t), addr, offset, d0, vgpr(t, in.src[1].reg + 1), vgpr(t, in.src[1].reg + 2));
         return true;
     case OP_DS_WRITE_B128:
         emit(t,
-             "if (%s) { uint a_ = (%s + %uu) >> 2; g_lds[a_] = %s; g_lds[a_ + 1u] = %s; g_lds[a_ + 2u] = "
+             "if (%s) { uint a_ = (%s + %uu) >> 2; g_lds[lds_at(a_)] = %s; g_lds[lds_at(a_ + 1u)] = %s; "
+             "g_lds[lds_at(a_ + 2u)] = "
              "%s; "
-             "g_lds[a_ + 3u] = %s; }",
+             "g_lds[lds_at(a_ + 3u)] = %s; }",
              exec_cond(t), addr, offset, d0, vgpr(t, in.src[1].reg + 1), vgpr(t, in.src[1].reg + 2),
              vgpr(t, in.src[1].reg + 3));
         return true;
     case OP_DS_WRITE2_B32:
     case OP_DS_WRITE2ST64_B32: {
         u32 unit = in.op == OP_DS_WRITE2ST64_B32 ? 256 : 4;
-        emit(t, "if (%s) { g_lds[(%s + %uu) >> 2] = %s; g_lds[(%s + %uu) >> 2] = %s; }", exec_cond(t), addr,
-             off0 * unit, d0, addr, off1 * unit, vgpr(t, in.src[2].reg));
+        emit(t, "if (%s) { g_lds[lds_at((%s + %uu) >> 2)] = %s; g_lds[lds_at((%s + %uu) >> 2)] = %s; }",
+             exec_cond(t), addr, off0 * unit, d0, addr, off1 * unit, vgpr(t, in.src[2].reg));
         return true;
     }
     case OP_DS_WRITE2_B64:
     case OP_DS_WRITE2ST64_B64: {
         u32 unit = in.op == OP_DS_WRITE2ST64_B64 ? 512 : 8;
         emit(t,
-             "if (%s) { uint a0_ = (%s + %uu) >> 2, a1_ = (%s + %uu) >> 2; g_lds[a0_] = %s; g_lds[a0_ + "
-             "1u] = %s; g_lds[a1_] = %s; g_lds[a1_ + 1u] = %s; }",
+             "if (%s) { uint a0_ = (%s + %uu) >> 2, a1_ = (%s + %uu) >> 2; g_lds[lds_at(a0_)] = %s; "
+             "g_lds[lds_at(a0_ + "
+             "1u)] = %s; g_lds[lds_at(a1_)] = %s; g_lds[lds_at(a1_ + 1u)] = %s; }",
              exec_cond(t), addr, off0 * unit, addr, off1 * unit, d0, vgpr(t, in.src[1].reg + 1),
              vgpr(t, in.src[2].reg), vgpr(t, in.src[2].reg + 1));
         return true;
@@ -2416,15 +2450,17 @@ static bool emit_lds(Translator& t, const RdnaInst& in) {
         emit(t,
              "if (%s) { uint ba_ = %s + %uu; uint i_ = ba_ >> 2; uint sh_ = (ba_ & %uu) * 8u; uint m_ = "
              "0x%xu << "
-             "sh_; uint v_ = ((%s%s) & 0x%xu) << sh_; uint o_ = g_lds[i_]; [allow_uav_condition] for (;;) { "
+             "sh_; uint v_ = ((%s%s) & 0x%xu) << sh_; uint o_ = g_lds[lds_at(i_)]; [allow_uav_condition] for "
+             "(;;) { "
              "uint p_; "
-             "InterlockedCompareExchange(g_lds[i_], o_, (o_ & ~m_) | v_, p_); if (p_ == o_) break; o_ = p_; "
+             "InterlockedCompareExchange(g_lds[lds_at(i_)], o_, (o_ & ~m_) | v_, p_); if (p_ == o_) break; "
+             "o_ = p_; "
              "} }",
              exec_cond(t), addr, offset, is_16 ? 2u : 3u, mask, d0, hi ? " >> 16" : "", mask);
         return true;
     }
     case OP_DS_READ_B32:
-        write_vgpr(t, in, in.dst[0].reg, fmt(t, "g_lds[(%s + %uu) >> 2]", addr, offset));
+        write_vgpr(t, in, in.dst[0].reg, fmt(t, "g_lds[lds_at((%s + %uu) >> 2)]", addr, offset));
         return true;
     case OP_DS_READ_B64:
     case OP_DS_READ_B96:
@@ -2434,7 +2470,7 @@ static bool emit_lds(Translator& t, const RdnaInst& in) {
         t.depth++;
         // Read every dword before writing any: the destination may overlap the address.
         for (u32 i = 0; i < n; i++)
-            emit(t, "uint r%u_ = g_lds[a_ + %uu];", i, i);
+            emit(t, "uint r%u_ = g_lds[lds_at(a_ + %uu)];", i, i);
         for (u32 i = 0; i < n; i++)
             write_vgpr(t, in, in.dst[0].reg + i, fmt(t, "r%u_", i));
         t.depth--;
@@ -2444,8 +2480,8 @@ static bool emit_lds(Translator& t, const RdnaInst& in) {
     case OP_DS_READ2_B32:
     case OP_DS_READ2ST64_B32: {
         u32 unit = in.op == OP_DS_READ2ST64_B32 ? 256 : 4;
-        emit(t, "{ uint r0_ = g_lds[(%s + %uu) >> 2]; uint r1_ = g_lds[(%s + %uu) >> 2];", addr, off0 * unit,
-             addr, off1 * unit);
+        emit(t, "{ uint r0_ = g_lds[lds_at((%s + %uu) >> 2)]; uint r1_ = g_lds[lds_at((%s + %uu) >> 2)];",
+             addr, off0 * unit, addr, off1 * unit);
         t.depth++;
         write_vgpr(t, in, in.dst[0].reg, "r0_");
         write_vgpr(t, in, in.dst[0].reg + 1, "r1_");
@@ -2457,8 +2493,9 @@ static bool emit_lds(Translator& t, const RdnaInst& in) {
     case OP_DS_READ2ST64_B64: {
         u32 unit = in.op == OP_DS_READ2ST64_B64 ? 512 : 8;
         emit(t,
-             "{ uint a0_ = (%s + %uu) >> 2, a1_ = (%s + %uu) >> 2; uint r0_ = g_lds[a0_], r1_ = g_lds[a0_ "
-             "+ 1u], r2_ = g_lds[a1_], r3_ = g_lds[a1_ + 1u];",
+             "{ uint a0_ = (%s + %uu) >> 2, a1_ = (%s + %uu) >> 2; uint r0_ = g_lds[lds_at(a0_)], r1_ = "
+             "g_lds[lds_at(a0_ "
+             "+ 1u)], r2_ = g_lds[lds_at(a1_)], r3_ = g_lds[lds_at(a1_ + 1u)];",
              addr, off0 * unit, addr, off1 * unit);
         t.depth++;
         write_vgpr(t, in, in.dst[0].reg, "r0_");
@@ -2487,8 +2524,8 @@ static bool emit_lds(Translator& t, const RdnaInst& in) {
         bool d16_hi =
             in.op == OP_DS_READ_U8_D16_HI || in.op == OP_DS_READ_I8_D16_HI || in.op == OP_DS_READ_U16_D16_HI;
         u32 bits = is_16 ? 16u : 8u;
-        emit(t, "{ uint ba_ = %s + %uu; uint w_ = g_lds[ba_ >> 2]; uint sh_ = (ba_ & %uu) * 8u;", addr,
-             offset, is_16 ? 2u : 3u);
+        emit(t, "{ uint ba_ = %s + %uu; uint w_ = g_lds[lds_at(ba_ >> 2)]; uint sh_ = (ba_ & %uu) * 8u;",
+             addr, offset, is_16 ? 2u : 3u);
         t.depth++;
         const char* val = is_signed
                               ? fmt(t, "(uint)((int)(w_ << (32u - %uu - sh_)) >> %uu)", bits, 32u - bits)
@@ -2519,8 +2556,9 @@ static bool emit_lds(Translator& t, const RdnaInst& in) {
                     "uint f_ = b0_ != 0u ? firstbitlow(b0_) : firstbitlow(b1_); uint o_ = 0u;");
             t.depth++;
             emit(t,
-                 "if (n_ != 0u && WaveGetLaneIndex() == (f_ & 31u)) InterlockedAdd(g_lds[((s124 & 0xffffu) + "
-                 "%uu) >> 2], %s, o_);",
+                 "if (n_ != 0u && WaveGetLaneIndex() == (f_ & 31u)) InterlockedAdd(g_lds[lds_at(((s124 & "
+                 "0xffffu) + "
+                 "%uu) >> 2)], %s, o_);",
                  offset, delta);
             emit(t, "o_ = WaveReadLaneAt(o_, f_ & 31u);");
             emit(t, "if (EXEC0) %s = o_; if (EXEC1) %s = o_;", vgpr_half(t, in.dst[0].reg, 0),
@@ -2531,7 +2569,8 @@ static bool emit_lds(Translator& t, const RdnaInst& in) {
         }
         emit(t,
              "{ uint o_ = 0u; if (EXEC) { uint n_ = wave_count(s126); uint lane_ = wave_first(s126); "
-             "if (WaveGetLaneIndex() == lane_) InterlockedAdd(g_lds[((s124 & 0xffffu) + %uu) >> 2], %s, o_); "
+             "if (WaveGetLaneIndex() == lane_) InterlockedAdd(g_lds[lds_at(((s124 & 0xffffu) + %uu) >> 2)], "
+             "%s, o_); "
              "o_ = WaveReadLaneAt(o_, lane_); }",
              offset, delta);
         t.depth++;
@@ -2546,15 +2585,17 @@ static bool emit_lds(Translator& t, const RdnaInst& in) {
         // the buffer and global compare-swaps, whose data VGPRs hold the new value first).
         const char* d1 = vgpr(t, in.src[2].reg);
         if (in.op == OP_DS_CMPST_RTN_B32) {
-            emit(t, "{ uint o_ = 0u; if (%s) InterlockedCompareExchange(g_lds[(%s + %uu) >> 2], %s, %s, o_);",
+            emit(t,
+                 "{ uint o_ = 0u; if (%s) InterlockedCompareExchange(g_lds[lds_at((%s + %uu) >> 2)], %s, %s, "
+                 "o_);",
                  exec_cond(t), addr, offset, d0, d1);
             t.depth++;
             write_vgpr(t, in, in.dst[0].reg, "o_");
             t.depth--;
             emit(t, "}");
         } else {
-            emit(t, "if (%s) InterlockedCompareStore(g_lds[(%s + %uu) >> 2], %s, %s);", exec_cond(t), addr,
-                 offset, d0, d1);
+            emit(t, "if (%s) InterlockedCompareStore(g_lds[lds_at((%s + %uu) >> 2)], %s, %s);", exec_cond(t),
+                 addr, offset, d0, d1);
         }
         return true;
     }
@@ -2567,12 +2608,13 @@ static bool emit_lds(Translator& t, const RdnaInst& in) {
         // succeeds).
         bool rtn = in.op == OP_DS_MIN_RTN_I32 || in.op == OP_DS_MAX_RTN_I32;
         const char* fn = in.op == OP_DS_MIN_I32 || in.op == OP_DS_MIN_RTN_I32 ? "min" : "max";
-        emit(
-            t,
-            "{ uint o_ = 0u; if (%s) { uint a_ = (%s + %uu) >> 2; o_ = g_lds[a_]; [loop] for (;;) { uint r_; "
-            "InterlockedCompareExchange(g_lds[a_], o_, (uint)%s((int)o_, (int)%s), r_); if (r_ == o_) break; "
-            "o_ = r_; } }",
-            exec_cond(t), addr, offset, fn, d0);
+        emit(t,
+             "{ uint o_ = 0u; if (%s) { uint a_ = (%s + %uu) >> 2; o_ = g_lds[lds_at(a_)]; [loop] for (;;) { "
+             "uint r_; "
+             "InterlockedCompareExchange(g_lds[lds_at(a_)], o_, (uint)%s((int)o_, (int)%s), r_); if (r_ == "
+             "o_) break; "
+             "o_ = r_; } }",
+             exec_cond(t), addr, offset, fn, d0);
         if (rtn) {
             t.depth++;
             write_vgpr(t, in, in.dst[0].reg, "o_");
@@ -2632,14 +2674,14 @@ static bool emit_lds(Translator& t, const RdnaInst& in) {
             break;
         }
         if (rtn) {
-            emit(t, "{ uint o_ = 0u; if (%s) %s(g_lds[(%s + %uu) >> 2], %s, o_);", exec_cond(t), fn, addr,
-                 offset, d0);
+            emit(t, "{ uint o_ = 0u; if (%s) %s(g_lds[lds_at((%s + %uu) >> 2)], %s, o_);", exec_cond(t), fn,
+                 addr, offset, d0);
             t.depth++;
             write_vgpr(t, in, in.dst[0].reg, "o_");
             t.depth--;
             emit(t, "}");
         } else {
-            emit(t, "if (%s) %s(g_lds[(%s + %uu) >> 2], %s);", exec_cond(t), fn, addr, offset, d0);
+            emit(t, "if (%s) %s(g_lds[lds_at((%s + %uu) >> 2)], %s);", exec_cond(t), fn, addr, offset, d0);
         }
         return true;
     }
@@ -2839,6 +2881,71 @@ bool stores_data(const RdnaInst& in) {
         return is_store(in.op) || is_buffer_atomic(in.op);
     if (in.enc == ENC_MIMG)
         return image_form(in.op).store || is_image_atomic(in.op);
+    return false;
+}
+
+bool is_cache_invalidation(RdnaOp op) {
+    return op == OP_BUFFER_GL0_INV || op == OP_BUFFER_GL1_INV || op == OP_S_DCACHE_INV || op == OP_S_GL1_INV;
+}
+
+// A load whose cache policy reads past the near caches (glc: past L0 and the scalar cache, dlc: past L1),
+// which console code asks for to see what other waves write while it runs; HLSL's globallycoherent is what
+// the console compiler makes such loads of. Atomics take glc for "return the old value" instead: they go to
+// memory anyway, on desktop too.
+static bool coherent_load(const RdnaInst& in) {
+    switch (in.enc) {
+    case ENC_SMEM:
+    case ENC_MUBUF:
+    case ENC_MTBUF:
+    case ENC_MIMG:
+    case ENC_GLOBAL:
+        return (in.mem.glc || in.mem.dlc) && !stores_data(in) && !is_cache_invalidation(in.op);
+    default:
+        return false;
+    }
+}
+
+void find_memory_ordering(Translator& t) {
+    const Program& p = t.program;
+    for (u32 b = 0; b < p.block_count; b++) {
+        if (!t.block_reached[b])
+            continue;
+        for (u32 i = p.blocks[b].first; i < p.blocks[b].end; i++) {
+            const RdnaInst& in = p.insts[i];
+            t.writes_memory = t.writes_memory || stores_data(in);
+            t.device_scope = t.device_scope || in.op == OP_BUFFER_GL1_INV || in.op == OP_S_GL1_INV;
+            t.coherent_loads = t.coherent_loads || coherent_load(in);
+        }
+    }
+}
+
+bool buffer_bounds_readable(const Translator& t, u32 rsrc) {
+    for (u32 i = 2; i < 4; i++) {
+        Tag tag = sgpr_tag(t, rsrc + i);
+        bool loaded = heap_loaded(tag) && (tag_payload(tag) & (1 | HEAP_MODIFIED)) == HEAP_RESOURCES;
+        if (tag != TAG_NONE && !loaded)
+            return false;
+    }
+    return true;
+}
+
+const char* coherence(const Translator& t) {
+    return t.coherent_loads ? "globallycoherent " : "";
+}
+
+bool follows_fence(const Translator& t, u32 i, bool group_barrier) {
+    u32 first = t.program.blocks[t.program.block_of[i]].first;
+    while (i > first) {
+        const RdnaInst& p = t.program.insts[--i];
+        if (is_cache_invalidation(p.op))
+            return true;
+        if (p.op == OP_S_BARRIER)
+            return group_barrier;
+        bool wait = p.op == OP_S_WAITCNT || p.op == OP_S_NOP || p.op == OP_S_WAITCNT_DEPCTR ||
+                    (p.op >= OP_S_WAITCNT_VSCNT && p.op <= OP_S_WAITCNT_LGKMCNT);
+        if (!wait)
+            return false;
+    }
     return false;
 }
 

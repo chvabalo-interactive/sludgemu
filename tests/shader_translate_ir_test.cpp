@@ -191,6 +191,19 @@ static const u32 k_halves[] = {
     END,
 };
 
+// A load past the near caches (glc) through a heap buffer descriptor, then a store to the root UAV.
+static const u32 k_coherent[] = {
+    0xbe8c0302,             // s_mov_b32 s12, s2
+    0xbe8d0380,             // s_mov_b32 s13, 0
+    0xf4080406, 0xfa000000, // s_load_dwordx4 s[16:19], s[12:13], 0x0
+    0x34040082,             // v_lshlrev_b32_e32 v2, 2, v0
+    0xbf8cc07f,             // s_waitcnt lgkmcnt(0)
+    0xe0305000, 0x80040102, // buffer_load_dword v1, v2, s[16:19], 0 offen glc
+    0xbf8c3f70,             // s_waitcnt vmcnt(0)
+    0xe0701000, 0x80000102, // buffer_store_dword v1, v2, s[0:3], 0 offen
+    END,
+};
+
 // Two reads through one heap buffer descriptor, the second in a block the first dominates: both add the
 // view's bias (from the shadow's kind dword of the descriptor's slot), read once.
 static const u32 k_bias_dominated[] = {
@@ -465,6 +478,7 @@ static void test_memory(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out,
     CHECK(declares(desc, DXIL_CLASS_SRV, SHADER_DESCRIPTOR_SHADOW_SPACE) &&
           declares(desc, DXIL_CLASS_UAV, 100));
     CHECK(out.table_reach[1] == 1);
+    CHECK(count(dump, "i32 0xF3240") >= 1); // the slot bounded to the null slot (995904)
     CHECK(translate_with(ir, k_scalar_split, sizeof(k_scalar_split), wave32, false, &desc, &out, &dump));
     CHECK(count(dump, "br i1") == 0 && count(dump, "rawBufferLoad") == 3);
 
@@ -474,9 +488,10 @@ static void test_memory(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out,
     CHECK(count(dump, "rawBufferLoad") == 3 && count(dump, "and i32") == 1);
     CHECK(count(dump, "i32 0x80000000)") == 2); // each offset clamped before the bias is added
     CHECK(count(dump, "br i1") == 1);
-    // Indexed: the stride and the bias, two shadow reads for both accesses.
+    // Indexed: the stride, the bias, the record count and OOB_SELECT (for the console's bounds), four shadow
+    // reads for both accesses; out of range is a select, not a branch.
     CHECK(translate_with(ir, k_bias_indexed, sizeof(k_bias_indexed), wave32, false, &desc, &out, &dump));
-    CHECK(count(dump, "rawBufferLoad") == 4 && count(dump, "br i1") == 0);
+    CHECK(count(dump, "rawBufferLoad") == 6 && count(dump, "br i1") == 0);
 
     // A root read of four dwords: one load with all four components, no guard under the full EXEC.
     CHECK(translate_with(ir, k_root_load, sizeof(k_root_load), wave32, false, &desc, &out, &dump));
@@ -494,6 +509,26 @@ static void test_memory(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out,
     CHECK(translate_with(ir, k_lds, sizeof(k_lds), wave32, false, &desc, &out, &dump));
     CHECK(count(dump, "groupshared") == 1 && count(dump, "atomicrmw add") == 1);
     CHECK(count(dump, "barrier") == 1 && count(dump, "load i32") >= 2);
+    // The program stores to memory: its barrier also fences unordered access memory, at group scope (sync,
+    // group-scope UAV fence, groupshared fence). Every LDS access is provably in range (thread ids below 32,
+    // 64 dwords of LDS), so no bounds guard remains.
+    CHECK(count(dump, "@dx.op.barrier(i32 80, i32 13)") == 1);
+    CHECK(count(dump, "br i1") == 0);
+    // With 16 dwords of LDS the same accesses can fall outside it: the writes run under a bounds guard.
+    ShaderInfo small_lds = wave32;
+    small_lds.lds_bytes = 64;
+    CHECK(translate_with(ir, k_lds, sizeof(k_lds), small_lds, false, &desc, &out, &dump));
+    CHECK(count(dump, "br i1") >= 1);
+
+    // A glc load makes the program's read-write views globally coherent: the heap view and the root UAV.
+    CHECK(translate_with(ir, k_coherent, sizeof(k_coherent), wave32, false, &desc, &out, &dump));
+    CHECK(count(dump, "ResourceProperties { i32 20491, i32 0 }") == 2);
+    CHECK(count(dump, "ResourceProperties { i32 4107, i32 0 }") == 0);
+    bool coherent_root = false;
+    for (u32 i = 0; i < desc.desc.resource_count; i++)
+        if (desc.desc.resources[i].resource_class == DXIL_CLASS_UAV && desc.desc.resources[i].space == 100)
+            coherent_root = desc.desc.resources[i].globally_coherent;
+    CHECK(coherent_root);
 
     CHECK(translate_with(ir, k_atomic_inc, sizeof(k_atomic_inc), wave32, false, &desc, &out, &dump));
     CHECK(count(dump, "atomicCompareExchange") == 1 && count(dump, "phi") >= 1);
@@ -541,7 +576,8 @@ static void test_memory(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out,
                          &dump));
     CHECK(count(dump, "atomicrmw min") == 1);
     CHECK(shader_translate(k_signed_lds_atomic, sizeof(k_signed_lds_atomic), wave32, {32, 32}, &hlsl));
-    CHECK(hlsl.hlsl.data && strstr(hlsl.hlsl.data, "InterlockedCompareExchange(g_lds[a_]") != nullptr);
+    CHECK(hlsl.hlsl.data &&
+          strstr(hlsl.hlsl.data, "InterlockedCompareExchange(g_lds[lds_at(a_)]") != nullptr);
 
     // What the HLSL refuses fails here with the same reason.
     CHECK(!translate_with(ir, k_ray_tracing, sizeof(k_ray_tracing), wave32, false, &desc, &out, &dump));

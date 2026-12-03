@@ -25,8 +25,6 @@
 // The marker is all of a slot we rely on: a console buffer descriptor (and the constant buffer views titles
 // write) is the first half of a resource slot, and titles keep their own data in the second half.
 #define DESCRIPTOR_MARKER_BYTES 16
-// Where a slot image made for shadow_record holds the console descriptor's dwords 0-3, after the marker.
-#define DESCRIPTOR_MARKER_BITS 16
 // An image descriptor: its dwords 4-7 come with the view record's.
 #define DESCRIPTOR_MARKER_IMAGE 0x10000u // in the type word
 // Copies of a slot must keep its view whatever the title makes in the slot later. Views are made into a view
@@ -36,7 +34,8 @@
 #define DESCRIPTOR_MARKER_RECORD          0x20000u
 #define DESCRIPTOR_MARKER_DIMENSION_SHIFT 24
 // A buffer view the title made to read (a shader resource or constant buffer view), whatever kind of
-// desktop view it is (see BufferViewPlan): GPU work doesn't write its memory through it.
+// desktop view it is (see BufferViewPlan): GPU work doesn't write its memory through it. Its shadow record
+// says so (SHADER_SHADOW_READ_ONLY), so translated programs storing through it anyway get reported.
 #define DESCRIPTOR_MARKER_READ_ONLY 0x40000u
 // A buffer view whose desktop view is a raw view (raw, structured and constant buffer views; not typed
 // ones): it starts at the base rounded down to 16 bytes, so the shadow record gives it the base's low bits
@@ -93,11 +92,9 @@ void shadow_texture_srv(const D3D12_RESOURCE_DESC1& texture, u64 address,
 void shadow_texture_uav(const D3D12_RESOURCE_DESC1& texture, u64 address,
                         const D3D12_UNORDERED_ACCESS_VIEW_DESC& view, u32 out[8]);
 
-// The shadow record of the descriptor in a console resource slot (SHADER_SHADOW_RECORD_BYTES): a
-// title-written constant buffer view is a hardware descriptor already (a raw unordered access view on
-// desktop, as every untyped buffer view is), a slot image of one of our views (its marker, then the dwords
-// 0-3 its view record keeps, see DESCRIPTOR_MARKER_BITS) has them, image views their dwords 4-7 in
-// `image_words` (nullptr reads zeros), and anything
-// else (memory never written as a descriptor) has a record of zeros, a null view's. Raw views get their
-// bias next to the kind (DESCRIPTOR_MARKER_RAW_VIEW).
-void shadow_record(const u8* slot, const u32* image_words, u32 record[SHADER_SHADOW_RECORD_BYTES / 4]);
+// The shadow record (SHADER_SHADOW_RECORD_BYTES) of a console resource slot: its 32 bytes as the console
+// GPU would read them, then the kind of the desktop view the slot gets. `slot` is the console slot itself;
+// `view` the console descriptor (8 dwords) of the view record a marker in the slot names (see
+// DESCRIPTOR_MARKER_RECORD), nullptr where the record is gone, unused for other slots. The layout is in
+// descriptor_shadow.cpp.
+void shadow_record(const u8* slot, const u32* view, u32 record[SHADER_SHADOW_RECORD_BYTES / 4]);

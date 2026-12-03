@@ -86,7 +86,9 @@ static bool emit_append(IrTranslator& x, const RdnaInst& in, u32 offset) {
     IrVal index = x.lshri(x.add(x.band(ti_sgpr(x, SRC_M0), x.k(0xFFFF)), x.k(offset)), 2u);
     IrVar old = ir_var(x.m, IR_I32);
     ir_var_write(x.m, old, x.k(0));
-    ti_begin_guard(x, x.land(x.nonzero(count), x.eq(x.lane, first)));
+    // An address past the LDS allocation updates nothing and returns 0 (see lds_fits).
+    IrVal fits = x.icmp(IR_ICMP_ULT, index, x.k(x.lds_dwords));
+    ti_begin_guard(x, x.land(x.land(x.nonzero(count), x.eq(x.lane, first)), fits));
     ir_var_write(x.m, old, ir_atomic(x.m, IR_ATOMIC_ADD, x.lds, index, delta));
     ti_end_guard(x);
     IrVal value = ti_read_lane(x, ir_var_read(x.m, old), x.band(first, x.k(31)));

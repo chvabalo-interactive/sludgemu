@@ -117,17 +117,17 @@ static DxilResource raw_shape(bool read_write) {
     return view_shape(read_write, DXIL_KIND_RAW_BUFFER, DXIL_COMP_INVALID, 0);
 }
 
-// The desktop view of the heap descriptor in `reg` (translated code holds its heap byte address).
-// Descriptors are in scalar registers: uniform indices.
+// The desktop view of the heap descriptor in `reg` (translated code holds its heap byte address; its slot
+// is bounded, see ti_heap_slot). Descriptors are in scalar registers: uniform indices.
 static IrVal heap_view(IrTranslator& x, u32 reg, const DxilResource& shape) {
-    return ti_heap_handle(x, x.lshri(ti_sgpr(x, reg), 5), shape, false);
+    return ti_heap_handle(x, ti_heap_slot(x, ti_sgpr(x, reg)), shape, false);
 }
 
 // The shadow's kind dword of the slot of the loaded descriptor in `reg`: the desktop view's kind and bias. A
 // uniform read, invariant (one per descriptor where its uses are dominated). Found from the slot's index,
 // which the descriptor's handle takes too (the same value, numbered once).
 static IrVal shadow_kind_dword(IrTranslator& x, u32 reg) {
-    IrVal slot = x.lshri(ti_sgpr(x, reg), 5);
+    IrVal slot = ti_heap_slot(x, ti_sgpr(x, reg));
     return ti_shadow_raw(x,
                          x.add(x.mul(slot, x.k(SHADER_SHADOW_RECORD_BYTES)), x.k(SHADER_SHADOW_KIND_OFFSET)));
 }
@@ -146,6 +146,40 @@ static IrVal view_offset(IrTranslator& x, u32 reg, IrVal offset) {
                         ? x.k(k < SHADER_RAW_VIEW_OFFSET_LIMIT ? (u32)k : SHADER_RAW_VIEW_OFFSET_LIMIT)
                         : x.umin(offset, x.k(SHADER_RAW_VIEW_OFFSET_LIMIT));
     return x.add(clamped, bias);
+}
+
+// Before a store or atomic (at code offset `site`) through the heap buffer descriptor in `reg`: where the
+// slot's shadow record says the host registered the view's memory for GPU reads only
+// (SHADER_SHADOW_READ_ONLY) and a lane runs the instruction, the wave's first such lane notes the program
+// in its miss record entry (SHADER_WRITE_MISS_OFFSET). A uniform branch on a value the access mostly reads
+// anyway (the bias shares the dword); the noting itself only runs where the host's registration is wrong.
+static void note_read_only_store(IrTranslator& x, u32 reg, u32 site) {
+    IrVal read_only = x.ne(x.band(shadow_kind_dword(x, reg), x.k(SHADER_SHADOW_READ_ONLY)), x.k(0));
+    IrVal slot = ti_heap_slot(x, ti_sgpr(x, reg));
+    ti_begin_guard(x, x.land(read_only, ti_exec_cond(x)));
+    IrBlock first = ir_block(x.m), join = ir_block(x.m);
+    ir_cbr(x.m, ir_dxop(x.m, DXOP_WaveIsFirstLane, IR_VOID, nullptr, 0), first, join);
+    ir_seal(x.m, first);
+    ir_set_block(x.m, first);
+    IrVal handle = ti_directory_misses(x);
+    IrVal undef = undef_i(x);
+    u32 entry = write_miss_entry(x.t), tag = x.t.code_tag;
+    IrVal claim[6] = {handle, x.k(entry), undef, undef, x.k(0), x.k(tag)};
+    IrVal owner = ir_dxop(x.m, DXOP_AtomicCompareExchange, IR_I32, claim, 6);
+    // Another program's entry: the compare value ~0 never matches (slots and offsets are smaller), and adding
+    // 0 changes nothing, so no branch is needed.
+    IrVal mine = x.lor(x.eq(owner, x.k(0)), x.eq(owner, x.k(tag)));
+    IrVal empty = x.sel(mine, x.k(0), x.k(0xFFFFFFFFu));
+    IrVal first_slot[6] = {handle, x.k(entry + 4), undef, undef, empty, x.add(slot, x.k(1))};
+    ir_dxop(x.m, DXOP_AtomicCompareExchange, IR_I32, first_slot, 6);
+    IrVal count[6] = {handle, x.k(DX_ATOMIC_ADD), x.k(entry + 8), undef, undef, x.sel(mine, x.k(1), x.k(0))};
+    ir_dxop(x.m, DXOP_AtomicBinOp, IR_I32, count, 6);
+    IrVal first_site[6] = {handle, x.k(entry + 12), undef, undef, empty, x.k(site + 1)};
+    ir_dxop(x.m, DXOP_AtomicCompareExchange, IR_I32, first_site, 6);
+    ir_br(x.m, join);
+    ir_seal(x.m, join);
+    ir_set_block(x.m, join);
+    ti_end_guard(x);
 }
 
 // Every cube view is a cube array on desktop (see k_texture_types in translate_memory.cpp); read-write views
@@ -194,7 +228,8 @@ static IrVal region_kind_is_uav(IrTranslator& x, u32 reg, u32 block) {
 // Opens the branch on the slot's kind (`is_uav`): the current block is the read-write arm after it. The
 // arms annotate one handle (made here, where it dominates both; ir_optimize merges theirs into it).
 static void open_view_branch(IrTranslator& x, u32 reg, IrVal is_uav, IrBlock* read_only, IrBlock* join) {
-    x.dx(DXOP_CreateHandleFromHeap, IR_VOID, x.lshri(ti_sgpr(x, reg), 5), x.kbool(false), x.kbool(false));
+    IrVal slot = ti_heap_slot(x, ti_sgpr(x, reg));
+    x.dx(DXOP_CreateHandleFromHeap, IR_VOID, slot, x.kbool(false), x.kbool(false));
     IrBlock read_write = ir_block(x.m);
     *read_only = ir_block(x.m);
     *join = ir_block(x.m);
@@ -731,8 +766,10 @@ static bool code_pool_values(IrTranslator& x, const RdnaInst& in, s32 pool, u32 
 
 static bool emit_scalar_memory(IrTranslator& x, const RdnaInst& in) {
     Translator& t = x.t;
-    if (in.op == OP_S_DCACHE_INV || in.op == OP_S_GL1_INV)
+    if (in.op == OP_S_DCACHE_INV || in.op == OP_S_GL1_INV) {
+        ti_emit_cache_invalidation(x);
         return true;
+    }
     if (in.op == OP_S_MEMTIME || in.op == OP_S_MEMREALTIME) {
         ti_write_sgpr(x, in.dst[0], 0, x.k(0));
         ti_write_sgpr(x, in.dst[0], 1, x.k(0));
@@ -1087,10 +1124,43 @@ static bool emit_directory_buffer(IrTranslator& x, const RdnaInst& in) {
     return true;
 }
 
+// The byte offset of an indexed access through the heap buffer descriptor in `rsrc` (index * stride +
+// offset), checked against the console's bounds as emit_directory_buffer checks them: out of range, an
+// offset past every desktop view (SHADER_RAW_VIEW_OFFSET_LIMIT), so loads read 0 and stores and atomics
+// do nothing, as on console. The desktop view alone isn't enough: a structured buffer's view is records *
+// stride bytes, so an offset past the stride would reach the next record, and index * stride wraps at 32
+// bits back into the view. OOB_SELECT (dword 3) picks the check: 0 the index against the records and the
+// offset against the stride, 1 the index only, 2 none but an empty buffer, 3 the byte offset against the
+// records. The record's first byte decides (formatted accesses may be narrower than a dword); the desktop
+// view bounds the rest. A stride of 0 (which the shadow gives raw views, with OOB_SELECT 0 and records in
+// bytes) checks the byte offset.
+static IrVal indexed_offset(IrTranslator& x, u32 rsrc, IrVal index, IrVal stride, IrVal offset) {
+    IrVal records = ti_sgpr_data(x, rsrc + 2);
+    IrVal oob = x.band(x.lshri(ti_sgpr_data(x, rsrc + 3), 28), x.k(3));
+    // index * stride + offset must not wrap past 32 bits. The stride has 14 bits, so the product's high
+    // half is zero exactly when (index_hi * stride + (index_lo * stride >> 16)) fits in 16 bits; the add
+    // wraps exactly when the sum ends below the offset. 32-bit math only: NVIDIA's compiler refuses some
+    // programs (E_OUTOFMEMORY) whose bounds used a 64-bit product here.
+    IrVal low = x.mul(x.band(index, x.k(0xFFFFu)), stride);
+    IrVal high = x.add(x.mul(x.lshri(index, 16), stride), x.lshri(low, 16));
+    IrVal b = x.add(x.mul(index, stride), offset);
+    IrVal fits = x.land(x.eq(x.lshri(high, 16), x.k(0)), x.icmp(IR_ICMP_UGE, b, offset));
+    IrVal bytes_ok = x.icmp(IR_ICMP_ULT, b, records);
+    IrVal index_ok = x.icmp(IR_ICMP_ULT, index, records);
+    IrVal structured = x.land(index_ok, x.icmp(IR_ICMP_ULT, offset, stride));
+    IrVal by_mode = x.sel(
+        x.eq(oob, x.k(3)), bytes_ok,
+        x.sel(x.eq(oob, x.k(2)), x.ne(records, x.k(0)), x.sel(x.eq(oob, x.k(1)), index_ok, structured)));
+    IrVal ok = x.land(fits, x.sel(x.eq(stride, x.k(0)), bytes_ok, by_mode));
+    return x.sel(ok, b, x.k(SHADER_RAW_VIEW_OFFSET_LIMIT));
+}
+
 static bool emit_buffer(IrTranslator& x, const RdnaInst& in) {
     Translator& t = x.t;
-    if (in.op == OP_BUFFER_GL0_INV || in.op == OP_BUFFER_GL1_INV)
+    if (in.op == OP_BUFFER_GL0_INV || in.op == OP_BUFFER_GL1_INV) {
+        ti_emit_cache_invalidation(x);
         return true;
+    }
     u32 rsrc = in.src[1].reg;
     Tag lo = sgpr_tag(t, rsrc), hi = sgpr_tag(t, rsrc + 1);
     if (tag_kind(lo) == TAG_VB_DESC) {
@@ -1203,12 +1273,19 @@ static bool emit_buffer(IrTranslator& x, const RdnaInst& in) {
             }
         } else {
             // Indexed: the console's stride, from the descriptor's second dword as the program has it
-            // (the shadow's copy of the slot's while it is unchanged).
+            // (the shadow's copy of the slot's while it is unchanged), and the console's bounds.
             IrVal offset = x.add(x.add(voffset, x.k((u32)in.mem.offset)), soffset(x, in, 2));
             IrVal stride =
                 in.mem.idxen ? x.band(x.lshri(ti_sgpr_data(x, rsrc + 1), 16), x.k(0x3FFFu)) : x.k(0);
-            address = view_offset(x, rsrc, x.add(x.mul(index, stride), offset));
+            IrVal b;
+            if (in.mem.idxen && buffer_bounds_readable(t, rsrc))
+                b = indexed_offset(x, rsrc, index, stride, offset);
+            else
+                b = x.add(x.mul(index, stride), offset);
+            address = view_offset(x, rsrc, b);
         }
+        if (store || atomic)
+            note_read_only_store(x, rsrc, in.offset);
         for (ViewPass v = view_begin(x, access, rsrc); view_next(x, v);)
             if (!emit_heap_buffer_access(x, in, v.read_write, rsrc, index, address, dwords, comps))
                 return false;
@@ -1955,6 +2032,48 @@ static IrVal lds_index(IrTranslator& x, IrVal address, u32 offset) {
     return x.lshri(x.add(address, x.k(offset)), 2);
 }
 
+// LDS bounds: console hardware reads 0 at LDS addresses past the group's allocation and drops writes
+// there, while an index past a desktop groupshared array is undefined behaviour (which can hang the GPU).
+// An access of `dwords` dwords at dword `index` is checked whole: a partly outside one only comes from a
+// broken program, which then reads zeros (or writes nothing) for all of it.
+static IrVal lds_fits(IrTranslator& x, IrVal index, u32 dwords) {
+    if (x.lds_dwords < dwords)
+        return x.kbool(false);
+    return x.icmp(IR_ICMP_ULE, index, x.k(x.lds_dwords - dwords));
+}
+
+static bool known(IrTranslator& x, IrVal cond, bool value) {
+    u64 v;
+    return ir_const_value(x.m, cond, &v) && (v != 0) == value;
+}
+
+// Loads `dwords` dwords at dword `index` into `out`, zeros out of range. The array is read in every lane,
+// so at an index brought in range.
+static void lds_load(IrTranslator& x, IrVal index, u32 dwords, IrVal* out) {
+    IrVal fits = lds_fits(x, index, dwords);
+    bool always = known(x, fits, true);
+    if (known(x, fits, false)) {
+        for (u32 i = 0; i < dwords; i++)
+            out[i] = x.k(0);
+        return;
+    }
+    IrVal at = always ? index : x.sel(fits, index, x.k(0));
+    for (u32 i = 0; i < dwords; i++) {
+        IrVal v = ir_load(x.m, x.lds, x.add(at, x.k(i)));
+        out[i] = always ? v : x.sel(fits, v, x.k(0));
+    }
+}
+
+// Opens the guard of a write (or atomic) of `dwords` dwords at dword `index`: the lanes of EXEC whose access
+// is in range (begin_exec_guard). Returns whether one was opened.
+static bool begin_lds_guard(IrTranslator& x, IrVal index, u32 dwords) {
+    IrVal cond = x.land(ti_exec_cond(x), lds_fits(x, index, dwords));
+    if (known(x, cond, true))
+        return false;
+    ti_begin_guard(x, cond);
+    return true;
+}
+
 static bool emit_lds(IrTranslator& x, const RdnaInst& in) {
     Translator& t = x.t;
     if (in.mem.gds) {
@@ -1980,8 +2099,8 @@ static bool emit_lds(IrTranslator& x, const RdnaInst& in) {
                 : in.op == OP_DS_WRITE_B64 ? 2
                 : in.op == OP_DS_WRITE_B96 ? 3
                                            : 4;
-        bool guarded = begin_exec_guard(x);
         IrVal index = lds_index(x, addr, offset);
+        bool guarded = begin_lds_guard(x, index, n);
         for (u32 i = 0; i < n; i++)
             ir_store(m, x.lds, x.add(index, x.k(i)), ti_vgpr(x, d0r + i));
         end_exec_guard(x, guarded);
@@ -1995,13 +2114,21 @@ static bool emit_lds(IrTranslator& x, const RdnaInst& in) {
         bool st64 = in.op == OP_DS_WRITE2ST64_B32 || in.op == OP_DS_WRITE2ST64_B64;
         u32 unit = (b64 ? 8 : 4) * (st64 ? 64 : 1);
         u32 n = b64 ? 2 : 1;
-        bool guarded = begin_exec_guard(x);
-        // In order: where the two places overlap, the second one's data stays.
+        // In order: where the two places overlap, the second one's data stays. Each place is checked on its
+        // own, as the hardware checks each address.
         IrVal i0 = lds_index(x, addr, off0 * unit), i1 = lds_index(x, addr, off1 * unit);
+        IrVal v0[2], v1[2];
+        for (u32 i = 0; i < n; i++) {
+            v0[i] = ti_vgpr(x, d0r + i);
+            v1[i] = ti_vgpr(x, d1r + i);
+        }
+        bool guarded = begin_lds_guard(x, i0, n);
         for (u32 i = 0; i < n; i++)
-            ir_store(m, x.lds, x.add(i0, x.k(i)), ti_vgpr(x, d0r + i));
+            ir_store(m, x.lds, x.add(i0, x.k(i)), v0[i]);
+        end_exec_guard(x, guarded);
+        guarded = begin_lds_guard(x, i1, n);
         for (u32 i = 0; i < n; i++)
-            ir_store(m, x.lds, x.add(i1, x.k(i)), ti_vgpr(x, d1r + i));
+            ir_store(m, x.lds, x.add(i1, x.k(i)), v1[i]);
         end_exec_guard(x, guarded);
         return true;
     }
@@ -2014,9 +2141,9 @@ static bool emit_lds(IrTranslator& x, const RdnaInst& in) {
         u32 mask = is_16 ? 0xFFFFu : 0xFFu;
         // One compare-exchange per lane makes the store a single update: lanes writing the same bytes leave
         // one lane's value, and no other wave sees the bytes cleared halfway.
-        bool guarded = begin_exec_guard(x);
         IrVal byte_address = x.add(addr, x.k(offset));
         IrVal index = x.lshri(byte_address, 2);
+        bool guarded = begin_lds_guard(x, index, 1);
         IrVal shift = x.mul(x.band(byte_address, x.k(is_16 ? 2u : 3u)), x.k(8));
         IrVal d0 = ti_vgpr(x, d0r);
         IrVal field = x.shl(x.k(mask), shift);
@@ -2032,10 +2159,8 @@ static bool emit_lds(IrTranslator& x, const RdnaInst& in) {
     case OP_DS_READ_B128: {
         // Every dword read before any is written: the destination may overlap the address.
         u32 n = in.op == OP_DS_READ_B32 ? 1 : in.op == OP_DS_READ_B64 ? 2 : in.op == OP_DS_READ_B96 ? 3 : 4;
-        IrVal index = lds_index(x, addr, offset);
         IrVal r[4];
-        for (u32 i = 0; i < n; i++)
-            r[i] = ir_load(m, x.lds, x.add(index, x.k(i)));
+        lds_load(x, lds_index(x, addr, offset), n, r);
         for (u32 i = 0; i < n; i++)
             ti_write_vgpr(x, in, dst + i, r[i]);
         return true;
@@ -2048,12 +2173,9 @@ static bool emit_lds(IrTranslator& x, const RdnaInst& in) {
         bool st64 = in.op == OP_DS_READ2ST64_B32 || in.op == OP_DS_READ2ST64_B64;
         u32 unit = (b64 ? 8 : 4) * (st64 ? 64 : 1);
         u32 n = b64 ? 2 : 1;
-        IrVal i0 = lds_index(x, addr, off0 * unit), i1 = lds_index(x, addr, off1 * unit);
         IrVal r[4];
-        for (u32 i = 0; i < n; i++) {
-            r[i] = ir_load(m, x.lds, x.add(i0, x.k(i)));
-            r[n + i] = ir_load(m, x.lds, x.add(i1, x.k(i)));
-        }
+        lds_load(x, lds_index(x, addr, off0 * unit), n, r);
+        lds_load(x, lds_index(x, addr, off1 * unit), n, r + n);
         for (u32 i = 0; i < 2 * n; i++)
             ti_write_vgpr(x, in, dst + i, r[i]);
         return true;
@@ -2077,7 +2199,8 @@ static bool emit_lds(IrTranslator& x, const RdnaInst& in) {
             in.op == OP_DS_READ_U8_D16_HI || in.op == OP_DS_READ_I8_D16_HI || in.op == OP_DS_READ_U16_D16_HI;
         u32 bits = is_16 ? 16u : 8u;
         IrVal byte_address = x.add(addr, x.k(offset));
-        IrVal w = ir_load(m, x.lds, x.lshri(byte_address, 2));
+        IrVal w;
+        lds_load(x, x.lshri(byte_address, 2), 1, &w);
         IrVal shift = x.mul(x.band(byte_address, x.k(is_16 ? 2u : 3u)), x.k(8));
         IrVal value = is_signed ? x.ashri(x.shl(w, x.sub(x.k(32u - bits), shift)), 32u - bits)
                                 : x.band(x.lshr(w, shift), x.k((1u << bits) - 1u));
@@ -2093,11 +2216,16 @@ static bool emit_lds(IrTranslator& x, const RdnaInst& in) {
     case OP_DS_CMPST_RTN_B32: {
         // Compare and store: DATA0 is the value compared with, DATA1 the one stored (the opposite of the
         // buffer and global compare-swaps).
-        bool guarded = begin_exec_guard(x);
-        IrVal old = ir_cmpxchg(m, x.lds, lds_index(x, addr, offset), ti_vgpr(x, d0r), ti_vgpr(x, d1r));
-        if (in.op == OP_DS_CMPST_RTN_B32)
-            ti_write_vgpr(x, in, dst, old);
+        // Lanes whose address is out of range return 0.
+        IrVal index = lds_index(x, addr, offset);
+        IrVal compare = ti_vgpr(x, d0r), value = ti_vgpr(x, d1r);
+        IrVar old = ir_var(m, IR_I32);
+        ir_var_write(m, old, x.k(0));
+        bool guarded = begin_lds_guard(x, index, 1);
+        ir_var_write(m, old, ir_cmpxchg(m, x.lds, index, compare, value));
         end_exec_guard(x, guarded);
+        if (in.op == OP_DS_CMPST_RTN_B32)
+            ti_write_vgpr(x, in, dst, ir_var_read(m, old));
         return true;
     }
     case OP_DS_ADD_U32:
@@ -2163,12 +2291,16 @@ static bool emit_lds(IrTranslator& x, const RdnaInst& in) {
             op = IR_ATOMIC_XOR;
             break;
         }
-        bool guarded = begin_exec_guard(x);
+        // Lanes whose address is out of range return 0.
+        IrVal index = lds_index(x, addr, offset);
         IrVal d0 = ti_vgpr(x, d0r);
-        IrVal old = ir_atomic(m, op, x.lds, lds_index(x, addr, offset), negate ? x.sub(x.k(0), d0) : d0);
-        if (rtn)
-            ti_write_vgpr(x, in, dst, old);
+        IrVar old = ir_var(m, IR_I32);
+        ir_var_write(m, old, x.k(0));
+        bool guarded = begin_lds_guard(x, index, 1);
+        ir_var_write(m, old, ir_atomic(m, op, x.lds, index, negate ? x.sub(x.k(0), d0) : d0));
         end_exec_guard(x, guarded);
+        if (rtn)
+            ti_write_vgpr(x, in, dst, ir_var_read(m, old));
         return true;
     }
     default:

@@ -691,11 +691,15 @@ static void test_view_kinds() {
         a.mubuf_idxen(MUBUF_ATOMIC_ADD, 6, 5, 8);
         a.end();
         CHECK(translate(a, info));
-        CHECK(hlsl_has("RWByteAddressBuffer b_ = ResourceDescriptorHeap[(s8 >> 5)];"));
-        CHECK(hlsl_has("uint a_ = min(v5 * ((g_descriptor_info.Load(shadow_at(s9)) >> 16) & 0x3fffu)"));
+        CHECK(hlsl_has("RWByteAddressBuffer b_ = ResourceDescriptorHeap[min(s8 >> 5, 995904u)];"));
+        // Indexed: the console's bounds checked (records and OOB_SELECT from the shadow too).
+        CHECK(hlsl_has(
+            "uint a_ = min(indexed_offset(v5, ((g_descriptor_info.Load(shadow_at(s9)) >> 16) & 0x3fffu)"));
+        CHECK(hlsl_has("g_descriptor_info.Load(shadow_at(s10)), g_descriptor_info.Load(shadow_at(s11)))"));
+        CHECK(hlsl_has("uint indexed_offset(uint i, uint s, uint o, uint records, uint d3) {"));
         CHECK(hlsl_has("InterlockedAdd(a_, v6, o_)"));
         CHECK(hlsl_has("ByteAddressBuffer g_descriptor_info : register(t0, space101);"));
-        CHECK(hlsl_has("uint shadow_at(uint a) { return a + a / 32u * 4u; }"));
+        CHECK(hlsl_has("uint shadow_at(uint a) { a = min(a, 31868928u); return a + a / 32u * 4u; }"));
         CHECK(!hlsl_has(k_shadow_kind_branch));
     }
     {
@@ -790,7 +794,8 @@ static void test_descriptor_values() {
         CHECK(hlsl_has("(g_descriptor_info.Load(shadow_at(s10)) & 0x00003fffu)"));
         CHECK(hlsl_has("g_descriptor_info.Load(shadow_at(s11))"));
         CHECK(hlsl_has("(g_descriptor_info.Load(shadow_at(s12)) & 0x00001fffu)"));
-        CHECK(hlsl_has("ResourceDescriptorHeap[s8 >> 5]")); // the descriptor itself is unchanged
+        // The descriptor itself is unchanged.
+        CHECK(hlsl_has("ResourceDescriptorHeap[min(s8 >> 5, 995904u)]"));
     }
     {
         // Two neighbouring image descriptors loaded at once, as compilers do with s_load_dwordx16: the
@@ -809,8 +814,8 @@ static void test_descriptor_values() {
         CHECK(hlsl_has("s18 = a_ + 40u;"));
         CHECK(hlsl_has("(g_descriptor_info.Load(shadow_at(s18)) & 0x00003fffu)"));
         CHECK(hlsl_has("g_descriptor_info.Load(shadow_at(s11))"));
-        CHECK(hlsl_has("ResourceDescriptorHeap[s8 >> 5]"));
-        CHECK(hlsl_has("ResourceDescriptorHeap[s16 >> 5]"));
+        CHECK(hlsl_has("ResourceDescriptorHeap[min(s8 >> 5, 995904u)]"));
+        CHECK(hlsl_has("ResourceDescriptorHeap[min(s16 >> 5, 995904u)]"));
         u32 a40 = 40;
         CHECK(a40 + a40 / SHADER_SHADOW_DESCRIPTOR_BYTES * 4 == SHADER_SHADOW_RECORD_BYTES + 8);
     }
@@ -932,7 +937,7 @@ static void test_descriptor_values() {
         a.mubuf_idxen(MUBUF_LOAD_FORMAT_X, 7, 0, 16);
         a.end();
         CHECK(translate(a, info));
-        CHECK(hlsl_has("RWBuffer<float4> b_ = ResourceDescriptorHeap[(s16 >> 5)];"));
+        CHECK(hlsl_has("RWBuffer<float4> b_ = ResourceDescriptorHeap[min(s16 >> 5, 995904u)];"));
         CHECK(!hlsl_has("if ((g_descriptor_info.Load(shadow_at(s16 & ~31u) + 32u) & 0xffu) == 2u) {"));
     }
 }
@@ -1144,7 +1149,7 @@ static void test_image_atomics() {
         a.mimg_full(MIMG_ATOMIC_UMAX, 4, 0, 8, 0, 0x1, 1, false);
         a.end();
         CHECK(translate(a, info));
-        CHECK(hlsl_has("{ RWTexture2D<uint> tex_ = ResourceDescriptorHeap[s8 >> 5];"));
+        CHECK(hlsl_has("{ RWTexture2D<uint> tex_ = ResourceDescriptorHeap[min(s8 >> 5, 995904u)];"));
         CHECK(hlsl_has("uint2 at_ = uint2(v0, v1);"));
         CHECK(hlsl_has("if (EXEC) InterlockedMax(tex_[at_], v4);"));
         CHECK(!hlsl_has("if (EXEC) v4 = ") && !hlsl_has("v4 = select("));
@@ -1304,7 +1309,7 @@ static void test_descriptors_on_paths() {
         a.mimg(MIMG_LOAD, 4, 0, 8, 0, 0x1);
         a.end();
         CHECK(translate(a, info));
-        CHECK(hlsl_has("Texture2D<float4> tex_ = ResourceDescriptorHeap[s8 >> 5];"));
+        CHECK(hlsl_has("Texture2D<float4> tex_ = ResourceDescriptorHeap[min(s8 >> 5, 995904u)];"));
         CHECK(hlsl_has("if ((g_descriptor_info.Load(shadow_at(s8 & ~31u) + 32u) & 0xffu) == 2u) {"));
     }
     {
@@ -1338,7 +1343,7 @@ static void test_descriptors_on_paths() {
         a.end();
         CHECK(translate(a, info));
         CHECK(hlsl_has("uint r0_ = scc ? s8 : s16;"));
-        CHECK(hlsl_has("ResourceDescriptorHeap[s24 >> 5]"));
+        CHECK(hlsl_has("ResourceDescriptorHeap[min(s24 >> 5, 995904u)]"));
     }
     {
         // Between a buffer descriptor's dword and a constant it selects a value: the dword's.
@@ -1418,21 +1423,30 @@ static void test_descriptor_shadow_records() {
         }
     CHECK(mapped);
     {
-        // A raw view of 0x1234 bytes at 0x2_8000_0100: no stride, records count bytes.
-        u32 bits[4];
+        // A raw view of 0x1234 bytes at 0x2_8000_0100, made through a view record: no stride, records count
+        // bytes. The marker hides dwords 0-3, which come from the record; the title's own bytes after the
+        // buffer descriptor stay as they are.
+        u32 bits[8] = {};
         shadow_buffer_descriptor(0x280000100ull, 0, 0x1234, bits);
-        u64 marker[2] = {DESCRIPTOR_MARKER_MAGIC |
-                             (u64)(2 | SHADOW_VIEW_UAV << 8 | DESCRIPTOR_MARKER_RAW_VIEW) << 32,
+        u64 marker[2] = {DESCRIPTOR_MARKER_MAGIC | (u64)(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV |
+                                                         SHADOW_VIEW_UAV << 8 | DESCRIPTOR_MARKER_RAW_VIEW |
+                                                         DESCRIPTOR_MARKER_RECORD)
+                                                       << 32,
                          0x1000};
         memcpy(slot, marker, 16);
-        memcpy(slot + DESCRIPTOR_MARKER_BITS, bits, 16);
-        u32 stale[4] = {1, 2, 3, 4}; // what an image view left in the slot before: not an image now
-        shadow_record(slot, stale, record);
+        u32 title[4] = {0x45200000u, 0x44B40000u, 3, 4}; // 2560.0, 1440.0: data the title keeps there
+        memcpy(slot + 16, title, 16);
+        shadow_record(slot, bits, record);
         u64 base = record[0] | (u64)(record[1] & 0xFFFF) << 32;
         CHECK(base == 0x280000100ull);
         CHECK(((record[1] >> 16) & 0x3FFF) == 0);
         CHECK(record[2] == 0x1234 && (record[2] & ~15u) != 0);
-        CHECK(record[4] == 0 && record[5] == 0 && record[6] == 0 && record[7] == 0);
+        CHECK(memcmp(record + 4, title, 16) == 0);
+        CHECK(record[KIND_DWORD] == SHADOW_VIEW_UAV);
+        // The record gone: a null view's dwords 0-3, the title's bytes still after them.
+        shadow_record(slot, nullptr, record);
+        CHECK(record[0] == 0 && record[1] == 0 && record[2] == 0 && record[3] == 0);
+        CHECK(memcmp(record + 4, title, 16) == 0);
         CHECK(record[KIND_DWORD] == SHADOW_VIEW_UAV);
     }
     {
@@ -1447,38 +1461,56 @@ static void test_descriptor_shadow_records() {
         CHECK(bits[0] == 0xC9600040u);
     }
     {
-        // A constant buffer view the title wrote: the descriptor is its own record.
+        // A constant buffer view the title wrote: the descriptor is its own record, the title's bytes after
+        // it too.
         u64 native[2] = {0x80B3FF00ull | NATIVE_CBV_STRIDE_BITS << 48, 64 | NATIVE_CBV_FORMAT_BITS << 32};
         memcpy(slot, native, 16);
         memset(slot + 16, 0xEE, 16);
         shadow_record(slot, nullptr, record);
         CHECK(record[0] == 0x80B3FF00u && record[1] == 0x00100000u);
         CHECK(((record[1] >> 16) & 0x3FFF) == 16 && record[2] == 64);
-        CHECK(record[4] == 0 && record[KIND_DWORD] == SHADOW_VIEW_UAV); // as every buffer view
+        CHECK(record[4] == 0xEEEEEEEEu && record[7] == 0xEEEEEEEEu);
+        // As every buffer view, and registered for GPU reads only (the mirror makes it reading).
+        CHECK(record[KIND_DWORD] == (SHADOW_VIEW_UAV | SHADER_SHADOW_READ_ONLY));
     }
     {
-        // Memory never written as a descriptor: a null view's record.
+        // Memory never written as a descriptor (title data): its bytes as they are, with the kind of the
+        // null raw view the mirror gives the slot.
         memset(slot, 0x5A, sizeof(slot));
         shadow_record(slot, nullptr, record);
-        bool zero = true;
-        for (u32 i = 0; i < RECORD_DWORDS; i++)
-            zero &= record[i] == 0;
-        CHECK(zero);
+        bool verbatim = true;
+        for (u32 i = 0; i < 8; i++)
+            verbatim &= record[i] == 0x5A5A5A5Au;
+        CHECK(verbatim);
+        CHECK(record[KIND_DWORD] == SHADOW_VIEW_UAV);
+        // A marker of another heap type isn't one of this heap's views: data too.
+        u64 sampler_marker[2] = {
+            DESCRIPTOR_MARKER_MAGIC | (u64)(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER | DESCRIPTOR_MARKER_RECORD) << 32,
+            0x1000};
+        memcpy(slot, sampler_marker, 16);
+        shadow_record(slot, nullptr, record);
+        CHECK(memcmp(record, slot, 32) == 0 && record[KIND_DWORD] == SHADOW_VIEW_UAV);
     }
     {
-        // An image view's slot: dwords 0-3 after the marker, dwords 4-7 where the view was made.
+        // An image view's slot: all eight dwords from its view record, whatever the slot holds after the
+        // marker.
         u32 bits[8] = {0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17};
-        u64 marker[2] = {DESCRIPTOR_MARKER_MAGIC | (u64)(2 | SHADOW_VIEW_SRV << 8 | DESCRIPTOR_MARKER_IMAGE)
+        u64 marker[2] = {DESCRIPTOR_MARKER_MAGIC | (u64)(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV |
+                                                         SHADOW_VIEW_SRV << 8 | DESCRIPTOR_MARKER_IMAGE |
+                                                         DESCRIPTOR_MARKER_RECORD)
                                                        << 32,
                          0x1000};
         memcpy(slot, marker, 16);
-        memcpy(slot + DESCRIPTOR_MARKER_BITS, bits, 16);
-        shadow_record(slot, bits + 4, record);
+        memset(slot + 16, 0xEE, 16);
+        shadow_record(slot, bits, record);
         CHECK(memcmp(record, bits, sizeof(bits)) == 0);
         CHECK(record[KIND_DWORD] == SHADOW_VIEW_SRV);
-        // Where the dwords 4-7 are gone (the heap that made the view), they read as zeros.
+        // The record gone: a null view's eight dwords.
         shadow_record(slot, nullptr, record);
-        CHECK(record[3] == 0x13 && record[4] == 0 && record[7] == 0);
+        bool zero = true;
+        for (u32 i = 0; i < 8; i++)
+            zero &= record[i] == 0;
+        CHECK(zero && record[KIND_DWORD] == SHADOW_VIEW_SRV);
     }
 }
 
@@ -1510,28 +1542,31 @@ static void test_raw_view_bias() {
     u8 slot[32];
     u32 record[RECORD_DWORDS];
     shadow_buffer_descriptor(0x8B1EF384ull, 0, 64, bits);
-    u64 raw_marker[2] = {
-        DESCRIPTOR_MARKER_MAGIC | (u64)(2 | SHADOW_VIEW_UAV << 8 | DESCRIPTOR_MARKER_RAW_VIEW) << 32, 0x1000};
+    u64 raw_marker[2] = {DESCRIPTOR_MARKER_MAGIC | (u64)(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV |
+                                                         SHADOW_VIEW_UAV << 8 | DESCRIPTOR_MARKER_RAW_VIEW |
+                                                         DESCRIPTOR_MARKER_RECORD)
+                                                       << 32,
+                         0x1000};
     memcpy(slot, raw_marker, 16);
-    memcpy(slot + DESCRIPTOR_MARKER_BITS, bits, 16);
-    shadow_record(slot, nullptr, record);
+    shadow_record(slot, bits, record);
     CHECK(record[0] == 0x8B1EF384u);
     CHECK(record[KIND_DWORD] == (SHADOW_VIEW_UAV | 4u << SHADER_SHADOW_BIAS_SHIFT));
     // A typed view (R32_UINT, 4-byte elements) at the same base: it starts there.
     shadow_buffer_descriptor(0x8B1EF384ull, 4, 16, bits);
-    u64 typed_marker[2] = {DESCRIPTOR_MARKER_MAGIC |
-                               (u64)(2 | SHADOW_VIEW_UAV << 8 | DESCRIPTOR_MARKER_RECORD) << 32,
+    u64 typed_marker[2] = {DESCRIPTOR_MARKER_MAGIC | (u64)(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV |
+                                                           SHADOW_VIEW_UAV << 8 | DESCRIPTOR_MARKER_RECORD)
+                                                         << 32,
                            0x1000};
     memcpy(slot, typed_marker, 16);
-    memcpy(slot + DESCRIPTOR_MARKER_BITS, bits, 16);
-    shadow_record(slot, nullptr, record);
+    shadow_record(slot, bits, record);
     CHECK(record[0] == 0x8B1EF384u && record[KIND_DWORD] == SHADOW_VIEW_UAV);
     u64 native[2] = {0x80B3FF28ull | NATIVE_CBV_STRIDE_BITS << 48, 4 | NATIVE_CBV_FORMAT_BITS << 32};
     memcpy(slot, native, 16);
     memset(slot + 16, 0, 16);
     shadow_record(slot, nullptr, record);
     CHECK(record[0] == 0x80B3FF28u);
-    CHECK(record[KIND_DWORD] == (SHADOW_VIEW_UAV | 8u << SHADER_SHADOW_BIAS_SHIFT));
+    CHECK(record[KIND_DWORD] ==
+          (SHADOW_VIEW_UAV | 8u << SHADER_SHADOW_BIAS_SHIFT | SHADER_SHADOW_READ_ONLY));
 
     // Both front ends' heap buffer accesses (vector and scalar): the console offset clamped, the bias added.
     ShaderInfo info = compute_info();
@@ -1570,7 +1605,8 @@ static void test_buffer_view_plans() {
         BufferViewPlan plan = buffer_view_plan(c.made, c.typed, c.typed_uav_load);
         CHECK(plan.kind == c.kind && plan.gpu_writes == c.gpu_writes);
         // Through a slot marker's type word, with the other marker bits around it, and into the shadow.
-        u32 other = 2 | DESCRIPTOR_MARKER_RECORD | 1u << DESCRIPTOR_MARKER_DIMENSION_SHIFT;
+        u32 other = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV | DESCRIPTOR_MARKER_RECORD |
+                    1u << DESCRIPTOR_MARKER_DIMENSION_SHIFT;
         u32 type_word = other | buffer_marker_plan_bits(plan);
         BufferViewPlan back = buffer_marker_plan(type_word);
         CHECK(back.kind == plan.kind && back.gpu_writes == plan.gpu_writes);
@@ -1580,7 +1616,12 @@ static void test_buffer_view_plans() {
         memcpy(slot, marker, 16);
         u32 record[RECORD_DWORDS];
         shadow_record(slot, nullptr, record);
-        CHECK(record[KIND_DWORD] == (u32)c.kind);
+        CHECK(record[KIND_DWORD] == (u32)c.kind); // the record gone: a null view, nothing written through
+        // With its record alive, views made to read are registered for GPU reads only.
+        u32 bits[8] = {};
+        shadow_buffer_descriptor(0x1000, 0, 64, bits);
+        shadow_record(slot, bits, record);
+        CHECK(record[KIND_DWORD] == ((u32)c.kind | (c.gpu_writes ? 0u : SHADER_SHADOW_READ_ONLY)));
     }
 }
 
