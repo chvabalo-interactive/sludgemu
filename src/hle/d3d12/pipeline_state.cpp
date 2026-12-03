@@ -62,6 +62,8 @@ static const ConsoleClass k_pipeline_state_class = {
 static void* const* g_pipeline_state_table = nullptr;
 static ID3D12Device* g_device = nullptr;
 static ID3D12Device2* g_device2 = nullptr; // pipeline state streams (mesh pipelines)
+static bool g_logic_ops = false;            // the device has output merger logic operations
+static bool g_alpha_blend_factor = false;   // the blend constant's alpha can be a color factor
 
 static void unlist_pipeline(ConsolePipelineState* pso);
 
@@ -138,6 +140,13 @@ void console_pipeline_state_init() {
     g_device = gpu_device(); // opens the shader cache, which holds the variants drawn before
     if (FAILED(g_device->QueryInterface(IID_PPV_ARGS(&g_device2))))
         g_device2 = nullptr;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS o0 = {};
+    g_logic_ops = SUCCEEDED(g_device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &o0, sizeof(o0))) &&
+                  o0.OutputMergerLogicOp;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS13 o13 = {};
+    g_alpha_blend_factor =
+        SUCCEEDED(g_device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS13, &o13, sizeof(o13))) &&
+        o13.AlphaBlendFactorSupported;
     load_known_variants();
 }
 
@@ -313,11 +322,9 @@ static void decode_fixed_state(const u8* ctx, const u8* metadata, PipelineFixedS
         if (t.LogicOpEnable)
             t.BlendEnable = FALSE;
     }
-    // Dual-source blending is defined for the first target alone.
-    D3D12_BLEND src = b.RenderTarget[0].SrcBlend, dst = b.RenderTarget[0].DestBlend;
-    if ((src >= D3D12_BLEND_SRC1_COLOR && src <= D3D12_BLEND_INV_SRC1_ALPHA) ||
-        (dst >= D3D12_BLEND_SRC1_COLOR && dst <= D3D12_BLEND_INV_SRC1_ALPHA))
-        b.IndependentBlendEnable = FALSE;
+    // This is the console state as the hardware holds it, per target. The desktop rules (formats
+    // that can't blend, dual-source and logic operations shared by all targets) are applied when a
+    // variant is made for the formats drawn to: desktop_blend.
 }
 
 // --- creation ----------------------------------------------------------------------------------------
@@ -935,6 +942,207 @@ void console_pipeline_report_skip(ConsolePipelineState* pso, bool graphics) {
         LOG_W("d3d12", "%s with pipeline %p skipped: %s", what, (void*)pso, reason);
 }
 
+// --- blend state for the formats drawn to ------------------------------------------------------------
+
+static bool factor_reads_src1(D3D12_BLEND f) {
+    return f >= D3D12_BLEND_SRC1_COLOR && f <= D3D12_BLEND_INV_SRC1_ALPHA;
+}
+
+static bool target_reads_src1(const D3D12_RENDER_TARGET_BLEND_DESC& t) {
+    return t.BlendEnable && (factor_reads_src1(t.SrcBlend) || factor_reads_src1(t.DestBlend) ||
+                             factor_reads_src1(t.SrcBlendAlpha) || factor_reads_src1(t.DestBlendAlpha));
+}
+
+// Field by field: descriptions copied from titles carry their padding as it was.
+static bool same_target_state(const D3D12_RENDER_TARGET_BLEND_DESC& a,
+                              const D3D12_RENDER_TARGET_BLEND_DESC& b) {
+    return a.BlendEnable == b.BlendEnable && a.LogicOpEnable == b.LogicOpEnable &&
+           a.SrcBlend == b.SrcBlend && a.DestBlend == b.DestBlend && a.BlendOp == b.BlendOp &&
+           a.SrcBlendAlpha == b.SrcBlendAlpha && a.DestBlendAlpha == b.DestBlendAlpha &&
+           a.BlendOpAlpha == b.BlendOpAlpha && a.LogicOp == b.LogicOp &&
+           a.RenderTargetWriteMask == b.RenderTargetWriteMask;
+}
+
+// A factor desktop accepts at all (the hardware's two legacy "both" factors and values past the last
+// one have no desktop name).
+static bool factor_known(D3D12_BLEND f) {
+    return (f >= D3D12_BLEND_ZERO && f <= D3D12_BLEND_SRC_ALPHA_SAT) ||
+           (f >= D3D12_BLEND_BLEND_FACTOR && f <= D3D12_BLEND_INV_ALPHA_FACTOR);
+}
+
+// The factor for an alpha slot. The hardware reads the alpha channel of whatever a factor names
+// there, so a color factor means its alpha twin; desktop accepts only the alpha names in these slots.
+// The blend constant's alpha needs no extra device support in an alpha slot either.
+static D3D12_BLEND alpha_slot_factor(D3D12_BLEND f) {
+    switch (f) {
+    case D3D12_BLEND_SRC_COLOR:
+        return D3D12_BLEND_SRC_ALPHA;
+    case D3D12_BLEND_INV_SRC_COLOR:
+        return D3D12_BLEND_INV_SRC_ALPHA;
+    case D3D12_BLEND_DEST_COLOR:
+        return D3D12_BLEND_DEST_ALPHA;
+    case D3D12_BLEND_INV_DEST_COLOR:
+        return D3D12_BLEND_INV_DEST_ALPHA;
+    case D3D12_BLEND_SRC1_COLOR:
+        return D3D12_BLEND_SRC1_ALPHA;
+    case D3D12_BLEND_INV_SRC1_COLOR:
+        return D3D12_BLEND_INV_SRC1_ALPHA;
+    case D3D12_BLEND_ALPHA_FACTOR:
+        return g_alpha_blend_factor ? f : D3D12_BLEND_BLEND_FACTOR;
+    case D3D12_BLEND_INV_ALPHA_FACTOR:
+        return g_alpha_blend_factor ? f : D3D12_BLEND_INV_BLEND_FACTOR;
+    default:
+        return f;
+    }
+}
+
+static void check_color_factor(D3D12_BLEND f) {
+    if (!factor_known(f))
+        LOG_W_ONCE("d3d12", "blend factor %u has no desktop equivalent; pipelines using it fail", (u32)f);
+    else if ((f == D3D12_BLEND_ALPHA_FACTOR || f == D3D12_BLEND_INV_ALPHA_FACTOR) && !g_alpha_blend_factor)
+        LOG_W_ONCE("d3d12", "the blend constant's alpha as a color factor isn't supported by this device; "
+                            "pipelines using it fail");
+}
+
+// What the bound format allows on desktop. The runtime refuses pipelines whose targets can't do
+// what their blend state asks.
+static void target_format_support(DXGI_FORMAT format, bool* blendable, bool* logic_op) {
+    D3D12_FEATURE_DATA_FORMAT_SUPPORT s = {format, D3D12_FORMAT_SUPPORT1_NONE, D3D12_FORMAT_SUPPORT2_NONE};
+    if (FAILED(g_device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &s, sizeof(s)))) {
+        *blendable = false;
+        *logic_op = false;
+        return;
+    }
+    *blendable = (s.Support1 & D3D12_FORMAT_SUPPORT1_BLENDABLE) != 0;
+    *logic_op = g_logic_ops && (s.Support2 & D3D12_FORMAT_SUPPORT2_OUTPUT_MERGER_LOGIC_OP) != 0;
+}
+
+// The desktop blend description for a pipeline drawn to `o`'s formats. Console hardware takes blend
+// states the desktop runtime refuses (the whole pipeline then fails and its draws are skipped), so
+// each is rewritten to what the console hardware does with it. Runs once per variant, never per draw.
+// A description that needs nothing is returned as it came, so desktop pipelines (and the driver's
+// cache of them) stay the same for every state that was already valid.
+static D3D12_BLEND_DESC desktop_blend(const D3D12_BLEND_DESC& console, const PipelineOutputs& o) {
+    D3D12_BLEND_DESC b = console;
+    // Work per target: a shared description is the first target's state on every target.
+    if (!b.IndependentBlendEnable)
+        for (u32 i = 1; i < 8; i++)
+            b.RenderTarget[i] = b.RenderTarget[0];
+    b.IndependentBlendEnable = TRUE;
+
+    bool changed = false;
+    bool bound[8];
+    bool any_logic_op = false;
+    for (u32 i = 0; i < 8; i++) {
+        D3D12_RENDER_TARGET_BLEND_DESC& t = b.RenderTarget[i];
+        DXGI_FORMAT format =
+            i < o.render_target_count ? (DXGI_FORMAT)o.render_target_formats[i] : DXGI_FORMAT_UNKNOWN;
+        bound[i] = format != DXGI_FORMAT_UNKNOWN;
+        if (!bound[i]) {
+            // Nothing is written through this slot. A logic operation here would still make desktop
+            // ask for one state on all targets (below), so it goes.
+            if (t.LogicOpEnable) {
+                t.LogicOpEnable = FALSE;
+                changed = true;
+            }
+        } else {
+            bool blendable, logic_op;
+            target_format_support(format, &blendable, &logic_op);
+            if (t.BlendEnable && !blendable) {
+                // The color block can't blend integer data: it writes the shader's value as is,
+                // which is what blending off means.
+                t.BlendEnable = FALSE;
+                changed = true;
+                LOG_W_ONCE("d3d12", "blending on render target format %u (not blendable) turned off, as the "
+                                    "console hardware bypasses it",
+                           (u32)format);
+            }
+            if (t.LogicOpEnable && !logic_op) {
+                t.LogicOpEnable = FALSE;
+                changed = true;
+                LOG_W_ONCE("d3d12", "logic operation %u on render target format %u has no desktop support; "
+                                    "drawn as a copy",
+                           (u32)t.LogicOp, (u32)format);
+            }
+        }
+        // Factors are validated even while blending is off: alpha slots must use alpha names.
+        D3D12_BLEND src_alpha = alpha_slot_factor(t.SrcBlendAlpha);
+        D3D12_BLEND dst_alpha = alpha_slot_factor(t.DestBlendAlpha);
+        if (src_alpha != t.SrcBlendAlpha || dst_alpha != t.DestBlendAlpha) {
+            if (t.BlendEnable)
+                LOG_W_ONCE("d3d12", "a color blend factor in an alpha slot (%u, %u) is read as its alpha "
+                                    "factor",
+                           (u32)t.SrcBlendAlpha, (u32)t.DestBlendAlpha);
+            t.SrcBlendAlpha = src_alpha;
+            t.DestBlendAlpha = dst_alpha;
+            changed = true;
+        }
+        if (t.BlendEnable) {
+            check_color_factor(t.SrcBlend);
+            check_color_factor(t.DestBlend);
+            if (!factor_known(src_alpha) || !factor_known(dst_alpha))
+                LOG_W_ONCE("d3d12", "alpha blend factor %u/%u has no desktop equivalent; pipelines using it "
+                                    "fail",
+                           (u32)src_alpha, (u32)dst_alpha);
+        } else if (!factor_known(t.SrcBlend) || !factor_known(t.DestBlend) || !factor_known(src_alpha) ||
+                   !factor_known(dst_alpha)) {
+            // Unused, but still validated: the neutral factors.
+            t.SrcBlend = t.SrcBlendAlpha = D3D12_BLEND_ONE;
+            t.DestBlend = t.DestBlendAlpha = D3D12_BLEND_ZERO;
+            changed = true;
+        }
+        any_logic_op |= t.LogicOpEnable != FALSE;
+    }
+
+    // Desktop logic operations are one state for all targets: the first target's, with independent
+    // blending off. That holds the console state only when every bound target has the same one.
+    if (any_logic_op) {
+        u32 first = 8;
+        bool shared = true;
+        for (u32 i = 0; i < 8; i++) {
+            if (!bound[i])
+                continue;
+            if (first == 8)
+                first = i;
+            else if (!same_target_state(b.RenderTarget[i], b.RenderTarget[first]))
+                shared = false;
+        }
+        if (shared) {
+            b.RenderTarget[0] = b.RenderTarget[first];
+            if (!console.IndependentBlendEnable &&
+                same_target_state(b.RenderTarget[0], console.RenderTarget[0]))
+                return console;
+            b.IndependentBlendEnable = FALSE;
+            return b;
+        }
+        LOG_W_ONCE("d3d12", "a logic operation that differs between render targets has no desktop "
+                            "equivalent; drawn as a copy");
+        for (u32 i = 0; i < 8; i++)
+            b.RenderTarget[i].LogicOpEnable = FALSE;
+        changed = true;
+    }
+
+    // Dual-source blending reads the shader's second output for the first target; desktop allows it
+    // with independent blending off only, which gives every target the first target's state.
+    if (target_reads_src1(b.RenderTarget[0])) {
+        for (u32 i = 1; i < 8; i++)
+            if (bound[i] && !same_target_state(b.RenderTarget[i], b.RenderTarget[0]))
+                LOG_W_ONCE("d3d12", "dual-source blending with more render targets: the first target's "
+                                    "blend state applies to all");
+        if (!console.IndependentBlendEnable &&
+            same_target_state(b.RenderTarget[0], console.RenderTarget[0]))
+            return console;
+        b.IndependentBlendEnable = FALSE;
+        return b;
+    }
+    for (u32 i = 1; i < 8; i++)
+        if (target_reads_src1(b.RenderTarget[i]))
+            LOG_W_ONCE("d3d12", "dual-source blending on render target %u has no desktop equivalent; "
+                                "pipelines using it fail",
+                       i);
+    return changed ? b : console;
+}
+
 static ID3D12PipelineState* create_graphics(const ConsolePipelineState* pso, const PipelineOutputs& o,
                                             ID3D12RootSignature* signature) {
     const PipelineFixedState& f = pso->fixed;
@@ -951,7 +1159,7 @@ static ID3D12PipelineState* create_graphics(const ConsolePipelineState* pso, con
             return nullptr;
         d.GS = *gs;
     }
-    d.BlendState = f.blend;
+    d.BlendState = desktop_blend(f.blend, o);
     d.SampleMask = o.sample_mask_override ? o.sample_mask : f.sample_mask; // OMSetSampleMaskX replaces it
     d.RasterizerState = f.rasterizer;
     d.DepthStencilState = f.depth_stencil;
@@ -1023,7 +1231,7 @@ static ID3D12PipelineState* create_mesh(const ConsolePipelineState* pso, const P
     d.ms.value = {ms.dxil, ms.dxil_size};
     if (ps)
         d.ps.value = {ps->dxil, ps->dxil_size};
-    d.blend.value = f.blend;
+    d.blend.value = desktop_blend(f.blend, o);
     d.sample_mask.value = o.sample_mask_override ? o.sample_mask : f.sample_mask;
     d.rasterizer.value = f.rasterizer;
     d.depth_stencil.value = f.depth_stencil;
