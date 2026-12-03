@@ -555,11 +555,16 @@ bool gpu_translate_reach(u64 address, u64 reach, GpuAccess access, GpuAddress* o
     u64 segment_end = (index << PT_SEGMENT_SHIFT) + PT_SEGMENT_SIZE;
     end = end < range_end ? end : range_end;
     end = end < segment_end ? end : segment_end;
-    // Pages windows serve stay theirs (views over them see title memory).
+    // Pages windows serve stay theirs (views over them see title memory). So do pages not routed yet that
+    // windows would serve (memory the CPU uses), past the first page's worth of bytes the access surely
+    // reaches: the rest of the reach is a guess, and routing is for good, so tiles there would leave every
+    // CPU access after a GPU write copying the page back.
     AcquireSRWLockShared(&g_pt.lock);
     for (u64 va = ALIGN_DOWN(address, MEM_PAGE_SIZE) + MEM_PAGE_SIZE; va < end; va += MEM_PAGE_SIZE) {
         u32 page = (u32)((va - (index << PT_SEGMENT_SHIFT)) >> MEM_PAGE_SHIFT);
-        if ((page_entry(&g_pt.entries, (u32)index, page) & PT_ENTRY_VALUE) == PT_ENTRY_WINDOW) {
+        u32 entry = page_entry(&g_pt.entries, (u32)index, page);
+        if ((entry & PT_ENTRY_VALUE) == PT_ENTRY_WINDOW ||
+            (!entry && va >= address + MEM_PAGE_SIZE && prefers_window(va, 1))) {
             end = va;
             break;
         }

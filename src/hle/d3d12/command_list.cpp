@@ -20,6 +20,7 @@
 #include <string.h>
 
 #include "common/log.h"
+#include "core/memory.h"
 #include "gpu/address_directory.h"
 #include "gpu/gpu.h"
 #include "gpu/shader_programs.h"
@@ -115,19 +116,53 @@ static u64 desktop_address(u64 address, u64 size, GpuAccess access) {
     return out;
 }
 
-// Root descriptors carry no size: what the shader reads past the address must be mapped as well. A
-// constant buffer reaches at most 64 KiB (4096 vectors); raw buffers as far as the title's data goes,
-// which nothing states, so the same is assumed.
-#define ROOT_DESCRIPTOR_REACH KiB(64)
+// Root descriptors carry no size: what the shader reaches past the address must be mapped as well, and
+// desktop root views have no bounds either. A constant buffer reaches at most 64 KiB (4096 vectors).
+// Raw and structured buffers reach as far as the title's data goes, which nothing states: up to the end
+// of its memory range (gpu_translate_reach stops there, at the end of the segment, at windowed pages and
+// at pages windows would serve), capped so a view at the start of a large pool doesn't route all of it.
+// The cap is a few MiB: every page in reach gets a tile (and, for unordered views, is written back to the
+// CPU when it touches the page), so a larger one waits for measured tile and copy-back counts.
+#define ROOT_CBV_REACH  KiB(64)
+#define ROOT_VIEW_REACH MiB(4)
 
-static u64 root_address(u64 address, GpuAccess access) {
+// Root views resolved lately. Once resolved, pages stay served (the page tables resolve stale ones again
+// at their next flush, writable ones staying writable), so binding a view again only needs its first
+// page translated instead of a walk over the whole reach. An entry is one word: the view's page, the
+// epoch it was resolved in and whether for writing; read and written without locks (a torn or lost
+// entry only costs a full resolution). Any list reset starts a new epoch, so ranges released and
+// allocated again meanwhile are resolved again soon.
+#define ROOT_VIEW_CACHE_BITS 8
+#define ROOT_VIEW_EPOCH_BITS 27
+static volatile u64 g_root_views[1u << ROOT_VIEW_CACHE_BITS];
+static volatile long g_root_view_epoch;
+
+static u64 root_view_entry(u64 address, GpuAccess access) {
+    u64 epoch = (u64)g_root_view_epoch & ((1ull << ROOT_VIEW_EPOCH_BITS) - 1);
+    return (address >> MEM_PAGE_SHIFT) << (ROOT_VIEW_EPOCH_BITS + 1) | epoch << 1 | (access == GPU_WRITE);
+}
+
+static u64 root_address(u64 address, u64 reach, GpuAccess access) {
     GpuAddress a;
     if (!address)
         return 0;
-    if (!gpu_translate_reach(address, ROOT_DESCRIPTOR_REACH, access, &a)) {
+    volatile u64* cached = nullptr;
+    u64 entry = 0;
+    if (reach > ROOT_CBV_REACH) {
+        entry = root_view_entry(address, access);
+        u64 hash = (address >> MEM_PAGE_SHIFT) * 0x9E3779B97F4A7C15ull;
+        cached = &g_root_views[hash >> (64 - ROOT_VIEW_CACHE_BITS)];
+        u64 seen = *cached;
+        // Resolved for writing serves reading too.
+        if (seen == entry || (access == GPU_READ && seen == (entry | 1)))
+            reach = 1;
+    }
+    if (!gpu_translate_reach(address, reach, access, &a)) {
         LOG_W_ONCE("d3d12", "GPU address 0x%llx is outside GPU-visible memory", address);
         return 0;
     }
+    if (cached && reach > 1)
+        *cached = entry;
     return a.desktop_address;
 }
 
@@ -550,6 +585,7 @@ static HRESULT WINAPI list_reset_x(ConsoleCommandList* self, ConsoleCommandAlloc
     // A new recording: desktop D3D12 lets it run while the last one still does.
     self->submitted_slot = GPU_NO_QUEUE;
     self->open_queries = 0;
+    InterlockedIncrement(&g_root_view_epoch); // root views resolved before are resolved again
     memset(&self->state, 0, sizeof(self->state));
     self->table_count = 0;
     memset(self->relocations, 0, sizeof(self->relocations));
@@ -731,32 +767,32 @@ static void WINAPI list_set_graphics_root_32bit_constants(ConsoleCommandList* se
 }
 
 static void WINAPI list_set_compute_root_cbv(ConsoleCommandList* self, UINT index, UINT64 address) {
-    u64 a = root_address(address, GPU_READ);
+    u64 a = root_address(address, ROOT_CBV_REACH, GPU_READ);
     record_root_arg(self, false, index, ROOT_ARG_CBV, a);
 }
 
 static void WINAPI list_set_graphics_root_cbv(ConsoleCommandList* self, UINT index, UINT64 address) {
-    u64 a = root_address(address, GPU_READ);
+    u64 a = root_address(address, ROOT_CBV_REACH, GPU_READ);
     record_root_arg(self, true, index, ROOT_ARG_CBV, a);
 }
 
 static void WINAPI list_set_compute_root_srv(ConsoleCommandList* self, UINT index, UINT64 address) {
-    u64 a = root_address(address, GPU_READ);
+    u64 a = root_address(address, ROOT_VIEW_REACH, GPU_READ);
     record_root_arg(self, false, index, ROOT_ARG_SRV, a);
 }
 
 static void WINAPI list_set_graphics_root_srv(ConsoleCommandList* self, UINT index, UINT64 address) {
-    u64 a = root_address(address, GPU_READ);
+    u64 a = root_address(address, ROOT_VIEW_REACH, GPU_READ);
     record_root_arg(self, true, index, ROOT_ARG_SRV, a);
 }
 
 static void WINAPI list_set_compute_root_uav(ConsoleCommandList* self, UINT index, UINT64 address) {
-    u64 a = root_address(address, GPU_WRITE);
+    u64 a = root_address(address, ROOT_VIEW_REACH, GPU_WRITE);
     record_root_arg(self, false, index, ROOT_ARG_UAV, a);
 }
 
 static void WINAPI list_set_graphics_root_uav(ConsoleCommandList* self, UINT index, UINT64 address) {
-    u64 a = root_address(address, GPU_WRITE);
+    u64 a = root_address(address, ROOT_VIEW_REACH, GPU_WRITE);
     record_root_arg(self, true, index, ROOT_ARG_UAV, a);
 }
 
