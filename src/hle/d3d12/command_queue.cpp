@@ -83,32 +83,41 @@ static ID3D12CommandList* record_deferred(ConsoleCommandQueue* self, const Defer
     return recorded ? list : nullptr; // one not submitted is taken again by the next begin
 }
 
-// Takes the texture uploads waiting (texture_sync) into a closed list of the queue's own: nullptr if
-// nothing was recorded. Tile mappings of reserved textures change on the desktop queue right away, so
-// the queue's next submission must be this list, or a count alone while `sources` names textures to
-// keep (texture_sync_record). Queue lock held, nothing held back before it.
-static ID3D12CommandList* take_uploads(ConsoleCommandQueue* self, TextureUploadSources* sources, u32* entry) {
-    sources->count = 0;
-    if (!texture_sync_pending())
-        return nullptr;
-    ID3D12GraphicsCommandList8* list =
-        gpu_list_pool_begin(&self->uploaders, gpu_queue_completed(self->slot), entry);
-    if (!list)
-        return nullptr;
-    self->scratch.slot = self->staging.slot = self->slot;
-    self->staging.upload = true;
-    bool recorded = texture_sync_record(self->desktop, list, sources, &self->scratch, &self->staging);
-    return SUCCEEDED(list->Close()) && recorded ? list : nullptr; // one not submitted is taken again
-}
-
-// The list take_uploads returned was submitted as queue submission `number`.
-static void uploads_submitted(ConsoleCommandQueue* self, u32 entry, u64 number) {
-    gpu_list_pool_submitted(&self->uploaders, entry, number);
-    gpu_ring_submitted(&self->scratch, number);
-    gpu_ring_submitted(&self->staging, number);
-}
-
-static void retire_upload_sources(const TextureUploadSources& sources) {
+// Takes the texture uploads waiting (texture_sync) into a list of the queue's own and hands it to the
+// desktop queue as submission `number`: one reserved already (an upload held back in the backlog, which
+// runs even if nothing was recorded), or 0 to have texture_sync reserve one if there is anything to
+// submit. Either way the number is taken before the uploads are recorded or texture_sync lets other
+// threads go on, so a retire point they take meanwhile includes the uploads. Queue lock held, nothing
+// held back before it.
+static void run_uploads(ConsoleCommandQueue* self, u64 number) {
+    TextureUploadSources sources;
+    sources.count = 0;
+    u32 entry = 0;
+    ID3D12GraphicsCommandList8* list = nullptr;
+    bool recorded = false;
+    if (texture_sync_pending())
+        list = gpu_list_pool_begin(&self->uploaders, gpu_queue_completed(self->slot), &entry);
+    if (list) {
+        self->scratch.slot = self->staging.slot = self->slot;
+        self->staging.upload = true;
+        recorded = texture_sync_record(self->slot, &number, list, &sources, &self->scratch, &self->staging);
+        HRESULT hr = list->Close();
+        recorded = recorded && SUCCEEDED(hr); // one not submitted is taken again by the next begin
+    }
+    if (number) {
+        ID3D12CommandList* lists[1] = {list};
+        if (recorded) {
+            target_tiles_submit();
+            gpu_page_tables_submit(self->desktop); // uploads may read title memory through the page tables
+        }
+        gpu_queue_execute_reserved(self->desktop, self->slot, number, recorded ? 1 : 0, lists);
+        if (recorded)
+            gpu_list_pool_submitted(&self->uploaders, entry, number);
+        // Ring regions taken for a list that didn't close are free once this number is passed too.
+        gpu_ring_submitted(&self->scratch, number);
+        gpu_ring_submitted(&self->staging, number);
+    }
+    // (texture_sync reserved a number whenever it kept anything here)
     for (u32 i = 0; i < sources.count; i++)
         gpu_retire(sources.resources[i]);
 }
@@ -127,7 +136,7 @@ static void run_op(BacklogOp& op, void* queue) {
     switch (op.kind) {
     case BACKLOG_EXECUTE:
         if (op.count) {
-            target_tiles_submit(self->desktop); // textures recorded into the lists get their tiles first
+            target_tiles_submit(); // textures recorded into the lists get their tiles first
             gpu_page_tables_submit(self->desktop);
         }
         gpu_queue_execute_reserved(self->desktop, self->slot, op.number, op.count, op.lists);
@@ -144,7 +153,7 @@ static void run_op(BacklogOp& op, void* queue) {
         gpu_retire(op.fence);
         break;
     case BACKLOG_PRESENT: {
-        u64 done = presenter_present(self->desktop, op.planes, op.count);
+        u64 done = presenter_present(self->desktop, self->slot, op.number, op.planes, op.count);
         if (op.count)
             frame_on_present(op.token, done);
         for (u32 i = 0; i < op.count; i++)
@@ -155,7 +164,7 @@ static void run_op(BacklogOp& op, void* queue) {
         u32 entry;
         ID3D12CommandList* list = record_deferred(self, op.deferred, &entry);
         if (list) {
-            target_tiles_submit(self->desktop); // textures the dispatch uses get their tiles first
+            target_tiles_submit(); // textures the dispatch uses get their tiles first
             gpu_page_tables_submit(self->desktop);
         }
         gpu_queue_execute_reserved(self->desktop, self->slot, op.number, list ? 1 : 0, &list);
@@ -166,20 +175,9 @@ static void run_op(BacklogOp& op, void* queue) {
         deferred_dispatch_release(op.deferred);
         break;
     }
-    case BACKLOG_UPLOAD: { // everything before it is on the desktop queue: the list may be its next
-        TextureUploadSources sources;
-        u32 entry;
-        ID3D12CommandList* list = take_uploads(self, &sources, &entry);
-        if (list) {
-            target_tiles_submit(self->desktop);
-            gpu_page_tables_submit(self->desktop); // uploads may read title memory through the page tables
-        }
-        gpu_queue_execute_reserved(self->desktop, self->slot, op.number, list ? 1 : 0, &list);
-        if (list)
-            uploads_submitted(self, entry, op.number);
-        retire_upload_sources(sources);
+    case BACKLOG_UPLOAD: // everything before it is on the desktop queue: its number is the next
+        run_uploads(self, op.number);
         break;
-    }
     }
 }
 
@@ -322,7 +320,7 @@ static u64 submit(ConsoleCommandQueue* self, u32 count, ID3D12CommandList* const
     bool ready = after_slot == GPU_NO_QUEUE || gpu_queue_reached(after_slot, after_generation, after);
     if (!self->backlog.count && ready) {
         if (count) {
-            target_tiles_submit(self->desktop); // textures recorded into the lists get their tiles first
+            target_tiles_submit(); // textures recorded into the lists get their tiles first
             gpu_page_tables_submit(self->desktop);
         }
         return gpu_queue_execute(self->desktop, self->slot, count, lists);
@@ -332,7 +330,7 @@ static u64 submit(ConsoleCommandQueue* self, u32 count, ID3D12CommandList* const
         if (!ready)
             gpu_queue_wait(after_slot, after);
         if (count) {
-            target_tiles_submit(self->desktop); // textures recorded into the lists get their tiles first
+            target_tiles_submit(); // textures recorded into the lists get their tiles first
             gpu_page_tables_submit(self->desktop);
         }
         return gpu_queue_execute(self->desktop, self->slot, count, lists);
@@ -418,15 +416,7 @@ static void upload_textures(ConsoleCommandQueue* self) {
         }
         // out of memory to hold it back: the backlog was handed over, so it goes now
     }
-    TextureUploadSources sources;
-    u32 entry;
-    ID3D12CommandList* list = take_uploads(self, &sources, &entry);
-    if (list) // (submit() puts the page table work first: uploads may read title memory through it)
-        uploads_submitted(self, entry, submit(self, 1, &list, GPU_NO_QUEUE, 0, 0));
-    else if (sources.count)
-        submit(self, 0, nullptr, GPU_NO_QUEUE, 0, 0); // tile mapping changes alone: counted so their
-                                                      // textures stay
-    retire_upload_sources(sources);
+    run_uploads(self, 0); // nothing held back: its number, if it takes one, is the next
 }
 
 static HRESULT WINAPI queue_copy_page_mappings_x(ConsoleCommandQueue*, D3D12_GPU_VIRTUAL_ADDRESS destination,
@@ -782,6 +772,7 @@ static HRESULT WINAPI queue_present_x(ConsoleCommandQueue* self, UINT plane_coun
     BacklogOp* op = self->backlog.count ? hold_back(self) : nullptr;
     if (op) { // after the held-back work
         op->kind = BACKLOG_PRESENT;
+        op->number = gpu_queue_reserve(self->slot); // numbered in order with the held-back work
         op->count = plane_count;
         op->token = plane_count ? planes[0].token : 0;
         for (UINT i = 0; i < plane_count; i++) {
@@ -790,7 +781,7 @@ static HRESULT WINAPI queue_present_x(ConsoleCommandQueue* self, UINT plane_coun
                 out[i].texture->AddRef();
         }
     } else {
-        u64 done = presenter_present(self->desktop, out, plane_count);
+        u64 done = presenter_present(self->desktop, self->slot, 0, out, plane_count);
         if (plane_count)
             frame_on_present(planes[0].token, done);
     }
@@ -926,6 +917,9 @@ HRESULT console_create_command_queue(ConsoleDevice* device, const D3D12_COMMAND_
     queue->desktop = desktop;
     queue->slot = gpu_queue_register(desktop);
     queue->generation = gpu_queue_generation(queue->slot);
+    // Title work may use any reserved texture (uploads too, from lists of the queue's own): it runs after
+    // the tile mapping changes made before it, wherever they were made.
+    gpu_queue_follow_tiles(queue->slot);
     if (queue->slot != GPU_NO_QUEUE) {
         AcquireSRWLockExclusive(&g_slot_queues_lock);
         g_slot_queues[queue->slot] = queue;

@@ -14,7 +14,8 @@
 // memory are the texture's own.
 //
 // Tiles follow the title's mappings: a mapping change under a texture remaps its tiles before the GPU
-// next runs title work. Mapping runs on a queue of ours, which title submissions wait for.
+// next runs title work. Mapping runs on the tile queue (gpu_tile_queue), which title submissions wait for
+// (gpu_queue_follow_tiles).
 //
 // Desktop render target and depth textures need their compression metadata initialized (a clear, copy
 // or discard) before first use; console titles may draw into new targets without one. A new texture's
@@ -39,9 +40,10 @@ bool target_tiles_add(ConsoleResource* r, ID3D12Resource* texture, const D3D12_R
 // Before the resource is destroyed: its tiles go back (once the GPU is done with them).
 void target_tiles_remove(ConsoleResource* r);
 
-// Before a title submission on `queue`: maps the tiles of textures made or remapped since the last one,
-// and makes `queue` wait for that.
-void target_tiles_submit(ID3D12CommandQueue* queue);
+// Before a title submission: maps the tiles of textures made or remapped since the last one, and unmaps
+// those of removed textures, on the tile queue. The submission waits for that by itself (its queue follows
+// the tile queue, see gpu_queue_follow_tiles).
+void target_tiles_submit();
 
 struct TargetTileUsage {
     u32 textures;

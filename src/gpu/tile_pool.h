@@ -19,7 +19,9 @@
 bool gpu_tiles_alloc(u32 count, u32* tiles);
 
 // Tiles a reserved resource stopped using; handed out again once the GPU finished the work submitted
-// before this call.
+// before this call. Unmap them first on a queue that work counted later waits for (textures: the tile
+// queue, see gpu_tile_queue), and free them once that unmapping is counted: work recorded earlier and
+// submitted later then can't reach them through the old mapping.
 void gpu_tiles_free(u32 count, const u32* tiles);
 
 // The heap holding a tile and the tile's offset in it, in tiles (for UpdateTileMappings).

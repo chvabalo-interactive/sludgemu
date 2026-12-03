@@ -471,7 +471,18 @@ u64 presenter_completed() {
     return fence ? fence->GetCompletedValue() : UINT64_MAX;
 }
 
-u64 presenter_present(ID3D12CommandQueue* queue, const PresentPlane* planes, u32 count) {
+// Counts the present's submission on the queue's slot, with `list` or nothing (a present dropped still
+// signals a number reserved for it: later numbers would otherwise complete before it).
+static void submit_present(ID3D12CommandQueue* queue, u32 slot, u64 number, ID3D12CommandList* list) {
+    u32 count = list ? 1 : 0;
+    if (number)
+        gpu_queue_execute_reserved(queue, slot, number, count, &list);
+    else if (list)
+        gpu_queue_execute(queue, slot, count, &list);
+}
+
+u64 presenter_present(ID3D12CommandQueue* queue, u32 slot, u64 number, const PresentPlane* planes,
+                      u32 count) {
     Presenter* p = &g_presenter;
     AcquireSRWLockExclusive(&p->lock);
     if (!p->swap_chain && !p->failed && !setup(p, queue)) {
@@ -479,6 +490,7 @@ u64 presenter_present(ID3D12CommandQueue* queue, const PresentPlane* planes, u32
         p->failed = true;
     }
     if (p->failed) {
+        submit_present(queue, slot, number, nullptr);
         ReleaseSRWLockExclusive(&p->lock);
         return 0;
     }
@@ -492,6 +504,7 @@ u64 presenter_present(ID3D12CommandQueue* queue, const PresentPlane* planes, u32
     u32 frame = p->swap_chain->GetCurrentBackBufferIndex();
     if (!fit_window(p) || p->fence->GetCompletedValue() < p->frame_fence[frame]) {
         LOG_W_ONCE("present", "the GPU is behind the presents; presents are dropped until it catches up");
+        submit_present(queue, slot, number, nullptr);
         ReleaseSRWLockExclusive(&p->lock);
         return 0;
     }
@@ -535,14 +548,14 @@ u64 presenter_present(ID3D12CommandQueue* queue, const PresentPlane* planes, u32
     buffer_barrier(p->list, buffer, false);
     HRESULT hr = p->list->Close();
     if (SUCCEEDED(hr)) {
-        ID3D12CommandList* list = p->list;
-        queue->ExecuteCommandLists(1, &list);
+        submit_present(queue, slot, number, p->list);
         renderdoc_frame(); // called under the presenter lock
         hr = p->swap_chain->Present(1, 0);
         if (FAILED(hr) && !gpu_device_lost(hr))
             LOG_E("present", "Present failed (0x%08lx)", (unsigned long)hr);
     } else {
         LOG_E("present", "presentation list failed to close (0x%08lx)", (unsigned long)hr);
+        submit_present(queue, slot, number, nullptr);
     }
     queue->Signal(p->fence, ++p->fence_value);
     p->frame_fence[frame] = p->fence_value;

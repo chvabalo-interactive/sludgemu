@@ -23,7 +23,8 @@
 // streamed in so far. Desktop textures of such memory are reserved resources: their tiles get VRAM
 // (gpu/tile_pool.h) while the title memory their texels come from is mapped, and give it back when the
 // title unmaps it, so they take what the console's take. Linear textures (written by the CPU, copied
-// whole) are ordinary ones.
+// whole) are ordinary ones. Their tiles are mapped on the tile queue (gpu_tile_queue), which every title
+// queue waits for, as uploads on one queue and uses on another must both see the mappings.
 
 void texture_sync_init();
 
@@ -57,14 +58,22 @@ bool texture_sync_pending();
 #define TEXTURE_UPLOAD_SOURCES 256
 struct TextureUploadSources {
     ID3D12Resource* resources[TEXTURE_UPLOAD_SOURCES];
-    u32 count;
+    u32 count; // 0 before texture_sync_record
 };
 
-// Records the waiting uploads into `list` (a direct or compute list for `queue`), detiled on the GPU
-// into the queue's `scratch` ring; textures whose memory isn't one block for the GPU are copied into
-// its `staging` ring (an upload ring) first. Both rings get gpu_ring_submitted once the list is
-// submitted. Tile mappings of reserved textures change on `queue` right away, so the list must be the
-// queue's next, and the queue must count a submission after them even if nothing was recorded (their
-// textures are in `sources` then). Returns whether anything was recorded.
-bool texture_sync_record(ID3D12CommandQueue* queue, ID3D12GraphicsCommandList8* list,
+// Records the waiting uploads into `list` (a direct or compute list of the queue counted in `slot`),
+// detiled on the GPU into the queue's `scratch` ring; textures whose memory isn't one block for the GPU
+// are copied into its `staging` ring (an upload ring) first. Both rings get gpu_ring_submitted once the
+// list is submitted. Returns whether anything was recorded.
+//
+// `*number` is the queue submission the list will be: one reserved already (gpu_queue_reserve), or 0, in
+// which case one is reserved here if the list or `sources` hold anything, before other threads can let go
+// of the textures, so the retire points they take cover the uploads. The caller executes that number
+// (gpu_queue_execute_reserved) with the list, or with nothing if nothing was recorded, and then retires
+// `sources`.
+//
+// Tile mappings of reserved textures change on the tile queue (gpu_tile_queue) and are counted there
+// before this returns: the list's submission, and any other title submission counted after, waits for
+// them (gpu_queue_follow_tiles). Tiles unmapped there go back to the pool once that work finished.
+bool texture_sync_record(u32 slot, u64* number, ID3D12GraphicsCommandList8* list,
                          TextureUploadSources* sources, GpuRing* scratch, GpuRing* staging);

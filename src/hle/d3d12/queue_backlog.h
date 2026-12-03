@@ -42,7 +42,7 @@ struct BacklogOp {
     u32 after_slot;
     u32 after_generation;
     u64 after;
-    u64 number;         // EXECUTE, DEFERRED, UPLOAD: the queue submission reserved (gpu_queue_reserve)
+    u64 number; // EXECUTE, DEFERRED, UPLOAD, PRESENT: the queue submission reserved (gpu_queue_reserve)
     ID3D12Fence* fence; // SIGNAL / WAIT: referenced
     u64 value;
     DeferredDispatch* deferred; // DEFERRED: referenced

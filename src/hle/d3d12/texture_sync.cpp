@@ -26,13 +26,54 @@ struct SyncEntry {
     TextureTiles* tiles; // reserved desktop textures: their tiles (made at the first upload)
 };
 
+struct TextureTiles;
+struct RemovedTexture {
+    ID3D12Resource* texture;
+    TextureTiles* tiles;
+};
+
+// Tiles of a group whose title memory went away, unmapped once the work counted before that finished
+// (see defer_unmap).
+struct PendingUnmap {
+    ID3D12Resource* texture; // a reference of its own
+    D3D12_TILED_RESOURCE_COORDINATE at;
+    u32 count;
+    u32 first; // its tiles in g_sync.pending_tiles
+    GpuRetirePoint point;
+    bool cancelled; // the group was mapped again first: the new mapping replaced these tiles
+    bool issued;    // unmapped on the tile queue: goes once that is counted
+};
+
 static struct {
     SyncEntry* entries; // sorted by start; textures may overlap (aliasing)
     u32 count;
     u32 capacity;
     SRWLOCK lock;
     volatile long dirty; // entries marked and not uploaded yet
-} g_sync = {nullptr, 0, 0, SRWLOCK_INIT, 0};
+    // Removed textures whose tiles are still mapped (with a reference to each texture): the next
+    // texture_sync_record unmaps them on the tile queue, and they go after that submission.
+    RemovedTexture* removed;
+    volatile long removed_count;
+    u32 removed_capacity;
+    // The tile queue (gpu_tile_queue), where reserved textures' tile mappings change: title queues wait
+    // for its submissions (gpu_queue_follow_tiles), so uploads and uses on any queue see the mappings.
+    // Without it, textures are whole (texture_sync_tiles).
+    ID3D12CommandQueue* tile_queue;
+    u32 tile_slot;
+    bool tiles_changed; // mapping changes made on it and not counted yet (submit_tile_changes)
+    // Unmappings waiting for earlier work (defer_unmap), with their tiles. The tile queue never waits for
+    // other queues: every title queue follows it, so one slow queue would hold up all the others.
+    PendingUnmap* pending;
+    volatile long pending_count;
+    u32 pending_capacity;
+    u32* pending_tiles;
+    u32 pending_tiles_count;
+    u32 pending_tiles_capacity;
+    // Tiles the changes unmapped: back to the pool once they are counted.
+    u32* freed;
+    u32 freed_count;
+    u32 freed_capacity;
+} g_sync = {nullptr, 0, 0, SRWLOCK_INIT};
 
 static ConsoleTextureDesc layout_desc(const D3D12_RESOURCE_DESC1& d);
 
@@ -141,7 +182,7 @@ static bool linear_layout(const D3D12_RESOURCE_DESC1& desc) {
 }
 
 bool texture_sync_tiles(const D3D12_RESOURCE_DESC1& desc) {
-    return texture_sync_tracks(desc) && !linear_layout(desc);
+    return g_sync.tile_queue && texture_sync_tracks(desc) && !linear_layout(desc);
 }
 
 // The desktop texture's mips: the console texture's from ConsoleResource::first_mip on.
@@ -233,6 +274,8 @@ void texture_sync_add(ConsoleResource* r) {
 
 static void free_tiles(TextureTiles* t);
 
+static void retire_tiles(ID3D12Resource* texture, TextureTiles* t);
+
 void texture_sync_remove(ConsoleResource* r) {
     u64 start = 0, size = 0;
     AcquireSRWLockExclusive(&g_sync.lock);
@@ -243,7 +286,7 @@ void texture_sync_remove(ConsoleResource* r) {
         if (g_sync.entries[i].dirty)
             InterlockedDecrement(&g_sync.dirty);
         free(g_sync.entries[i].addressing);
-        free_tiles(g_sync.entries[i].tiles);
+        retire_tiles(r->texture, g_sync.entries[i].tiles);
         start = g_sync.entries[i].start;
         size = g_sync.entries[i].end - start;
         memmove(&g_sync.entries[i], &g_sync.entries[i + 1], (g_sync.count - i - 1) * sizeof(SyncEntry));
@@ -364,12 +407,23 @@ void texture_sync_init() {
         if (n >= sizeof(g_trace.dump_dir))
             g_trace.dump_dir[0] = 0;
     }
+    g_sync.tile_queue = gpu_tile_queue(); // (logged if there is none: textures are whole then)
+    g_sync.tile_slot = gpu_tile_queue_slot();
     mem_add_mapping_listener(on_mapping_changed);
     mem_add_write_listener(on_written);
 }
 
+static bool unmaps_due();
+
 bool texture_sync_pending() {
-    return g_sync.dirty != 0 || mem_device_writes_outstanding();
+    if (g_sync.dirty != 0 || g_sync.removed_count != 0 || mem_device_writes_outstanding())
+        return true;
+    if (!g_sync.pending_count)
+        return false;
+    AcquireSRWLockShared(&g_sync.lock);
+    bool due = unmaps_due();
+    ReleaseSRWLockShared(&g_sync.lock);
+    return due;
 }
 
 // --- uploads -----------------------------------------------------------------------------------------
@@ -599,6 +653,7 @@ struct TileGroup {
     u64 source;                         // title memory its texels come from, from the texture's start
     u64 source_size;
     bool mapped;
+    bool unmap_pending; // its old tiles may still wait in g_sync.pending (see defer_unmap)
 };
 
 struct TextureTiles {
@@ -609,6 +664,25 @@ struct TextureTiles {
     u32* mapped;       // per subresource: how many of its groups are mapped
     TileGroup groups[1];
 };
+
+// Tiles a texture lets go of: still mapped until the tile queue runs the unmapping just added, so they go
+// back to the pool once that is counted (submit_tile_changes). Sync lock held.
+static void add_freed(const u32* tiles, u32 count) {
+    if (g_sync.freed_count + count > g_sync.freed_capacity) {
+        u32 capacity = g_sync.freed_capacity ? g_sync.freed_capacity : 256;
+        while (capacity < g_sync.freed_count + count)
+            capacity *= 2;
+        u32* grown = (u32*)realloc(g_sync.freed, capacity * sizeof(u32));
+        if (!grown) {
+            LOG_E_ONCE("d3d12", "out of memory freeing texture tiles; some are lost");
+            return; // lost rather than handed out while work may write them
+        }
+        g_sync.freed = grown;
+        g_sync.freed_capacity = capacity;
+    }
+    memcpy(g_sync.freed + g_sync.freed_count, tiles, count * sizeof(u32));
+    g_sync.freed_count += count;
+}
 
 static void free_tiles(TextureTiles* t) {
     if (!t)
@@ -692,7 +766,7 @@ static TextureTiles* make_tiles(const SyncEntry& e, ID3D12Resource* texture) {
                         tg.at = {x, y, z, sub};
                         tg.count = 1;
                         tg.first = first++;
-                        tg.mapped = false;
+                        tg.mapped = tg.unmap_pending = false;
                         if (paged) {
                             u64 at = console_subresource_offset(a, x * tw, y * th, z * td);
                             tg.source = ALIGN_DOWN(at, GPU_TILE_SIZE);
@@ -717,7 +791,7 @@ static TextureTiles* make_tiles(const SyncEntry& e, ID3D12Resource* texture) {
             tg.at = {0, 0, 0, s * mips + standard};
             tg.count = packed.NumTilesForPackedMips;
             tg.first = first;
-            tg.mapped = false;
+            tg.mapped = tg.unmap_pending = false;
             tg.source = lo;
             tg.source_size = hi - lo;
             first += packed.NumTilesForPackedMips;
@@ -748,9 +822,12 @@ struct TileBatch {
 
 static TileBatch s_map_batch, s_unmap_batch; // under g_sync.lock
 
-static void flush_tiles(ID3D12CommandQueue* queue, ID3D12Resource* texture, TileBatch* b) {
+// Changes the tile mappings gathered in `b` on the tile queue. Sync lock held.
+static void flush_tiles(ID3D12Resource* texture, TileBatch* b) {
     if (!b->regions)
         return;
+    ID3D12CommandQueue* queue = g_sync.tile_queue;
+    g_sync.tiles_changed = true;
     if (b->heap) {
         queue->UpdateTileMappings(texture, b->regions, b->at, b->sizes, b->heap, b->ranges, nullptr,
                                   b->offsets, b->counts, D3D12_TILE_MAPPING_FLAG_NONE);
@@ -765,10 +842,10 @@ static void flush_tiles(ID3D12CommandQueue* queue, ID3D12Resource* texture, Tile
 
 // Adds a group to a batch: mapped to `tiles` of `heap`, or unmapped (heap nullptr). The tiles of all
 // regions go to those of all ranges in order, so tiles following each other in a heap share a range.
-static void add_group(ID3D12CommandQueue* queue, ID3D12Resource* texture, TileBatch* b, ID3D12Heap* heap,
-                      const TileGroup& g, const u32* tiles) {
+static void add_group(ID3D12Resource* texture, TileBatch* b, ID3D12Heap* heap, const TileGroup& g,
+                      const u32* tiles) {
     if (b->regions && (b->heap != heap || b->regions == TILE_BATCH || b->ranges + g.count > TILE_BATCH))
-        flush_tiles(queue, texture, b);
+        flush_tiles(texture, b);
     b->heap = heap;
     b->at[b->regions] = g.at;
     b->sizes[b->regions] = {g.count, FALSE, 0, 0, 0};
@@ -786,6 +863,123 @@ static void add_group(ID3D12CommandQueue* queue, ID3D12Resource* texture, TileBa
     }
 }
 
+// A group whose title memory went away: the title orders such changes (ClearPageMappings,
+// CopyPageMappings) after its earlier work, which may still sample the texture there. So its tiles stay
+// mapped until the work counted until now (`point`, one per texture update) finished, and are unmapped
+// then (issue_unmaps), on the tile queue like every mapping change: the tile queue itself never waits for
+// title queues. Later work reads the old texels meanwhile, where the console would read memory the title
+// no longer uses. False if there was no memory to note it (the caller unmaps it now). Sync lock held.
+static bool defer_unmap(ID3D12Resource* texture, const TileGroup& g, const u32* tiles, const GpuRetirePoint& point) {
+    if ((u32)g_sync.pending_count == g_sync.pending_capacity) {
+        u32 capacity = g_sync.pending_capacity ? g_sync.pending_capacity * 2 : 64;
+        PendingUnmap* grown = (PendingUnmap*)realloc(g_sync.pending, capacity * sizeof(PendingUnmap));
+        if (!grown)
+            return false;
+        g_sync.pending = grown;
+        g_sync.pending_capacity = capacity;
+    }
+    if (g_sync.pending_tiles_count + g.count > g_sync.pending_tiles_capacity) {
+        u32 capacity = g_sync.pending_tiles_capacity ? g_sync.pending_tiles_capacity : 256;
+        while (capacity < g_sync.pending_tiles_count + g.count)
+            capacity *= 2;
+        u32* grown = (u32*)realloc(g_sync.pending_tiles, capacity * sizeof(u32));
+        if (!grown)
+            return false;
+        g_sync.pending_tiles = grown;
+        g_sync.pending_tiles_capacity = capacity;
+    }
+    PendingUnmap& p = g_sync.pending[g_sync.pending_count];
+    texture->AddRef();
+    p.texture = texture;
+    p.at = g.at;
+    p.count = g.count;
+    p.first = g_sync.pending_tiles_count;
+    p.point = point;
+    p.cancelled = p.issued = false;
+    memcpy(g_sync.pending_tiles + p.first, tiles, g.count * sizeof(u32));
+    g_sync.pending_tiles_count += g.count;
+    g_sync.pending_count = g_sync.pending_count + 1;
+    return true;
+}
+
+// A group with an unmapping pending is mapped again: it takes its old tiles back, which the GPU still maps
+// it to, so work that may still run keeps reading them, and the upload refills them in queue order. The
+// unmapping is dropped (it would undo the mapping). False if it has none left (issued already): the
+// caller maps new tiles. Sync lock held.
+static bool take_back_unmap(ID3D12Resource* texture, TileGroup& g, u32* tiles) {
+    g.unmap_pending = false;
+    for (long i = 0; i < g_sync.pending_count; i++) {
+        PendingUnmap& p = g_sync.pending[i];
+        if (p.texture != texture || p.cancelled || p.issued || p.at.Subresource != g.at.Subresource ||
+            p.at.X != g.at.X || p.at.Y != g.at.Y || p.at.Z != g.at.Z)
+            continue;
+        p.cancelled = true;
+        memcpy(tiles, g_sync.pending_tiles + p.first, p.count * sizeof(u32));
+        return true; // a group has one pending at most: it is mapped again before it can lose memory again
+    }
+    return false;
+}
+
+// Whether the oldest unmapping waiting can go: points are taken in order, so the others wait if it does.
+// Sync lock held (shared will do).
+static bool unmaps_due() {
+    for (long i = 0; i < g_sync.pending_count; i++) {
+        const PendingUnmap& p = g_sync.pending[i];
+        if (!p.cancelled && !p.issued)
+            return gpu_retire_point_reached(p.point);
+    }
+    return g_sync.pending_count != 0; // only dropped ones left
+}
+
+// Unmaps, on the tile queue, the groups whose earlier work finished, a texture's together; their tiles go
+// back to the pool once that is counted (submit_tile_changes). Sync lock held.
+static void issue_unmaps() {
+    TileBatch* b = &s_unmap_batch;
+    ID3D12Resource* batched = nullptr;
+    for (long i = 0; i < g_sync.pending_count; i++) {
+        PendingUnmap& p = g_sync.pending[i];
+        if (p.cancelled || p.issued)
+            continue;
+        if (!gpu_retire_point_reached(p.point))
+            break; // (later points aren't either)
+        if (batched && batched != p.texture)
+            flush_tiles(batched, b); // batches hold one texture
+        batched = p.texture;
+        TileGroup g = {};
+        g.at = p.at;
+        g.count = p.count;
+        add_group(p.texture, b, nullptr, g, g_sync.pending_tiles + p.first);
+        add_freed(g_sync.pending_tiles + p.first, p.count);
+        p.issued = true;
+    }
+    if (batched)
+        flush_tiles(batched, b);
+}
+
+// Lets go of the unmappings done with: issued ones after their submission was counted (the textures are
+// retired against a point that includes it), dropped ones at once. Sync lock held.
+static void drop_unmaps() {
+    long kept = 0;
+    u32 tiles_kept = 0;
+    for (long i = 0; i < g_sync.pending_count; i++) {
+        PendingUnmap p = g_sync.pending[i];
+        if (p.cancelled || p.issued) {
+            const PendingUnmap* next = i + 1 < g_sync.pending_count ? &g_sync.pending[i + 1] : nullptr;
+            if (next && next->texture == p.texture && (next->cancelled || next->issued))
+                p.texture->Release(); // the next one's reference is retired, and keeps it until then
+            else
+                gpu_retire(p.texture); // (hands over the reference defer_unmap took)
+            continue;
+        }
+        memmove(g_sync.pending_tiles + tiles_kept, g_sync.pending_tiles + p.first, p.count * sizeof(u32));
+        p.first = tiles_kept;
+        tiles_kept += p.count;
+        g_sync.pending[kept++] = p;
+    }
+    g_sync.pending_count = kept;
+    g_sync.pending_tiles_count = tiles_kept;
+}
+
 static void count_mapped(TextureTiles* t, const TileGroup& g, s32 change) {
     if (g.count == 1 && g.at.Subresource % t->mips < t->standard_mips) {
         t->mapped[g.at.Subresource] += change;
@@ -796,13 +990,14 @@ static void count_mapped(TextureTiles* t, const TileGroup& g, s32 change) {
         t->mapped[slice_start + m] += change;
 }
 
-// Maps the groups whose title memory is mapped now, on `queue`, and unmaps the others. A texture whose
-// mappings change is kept in `sources` until the queue passes the change. Returns whether any group is
-// mapped.
-static bool update_tiles(ID3D12CommandQueue* queue, TextureUploadSources* sources, SyncEntry& e,
-                         ID3D12Resource* texture) {
+// Maps the groups whose title memory is mapped now, on the tile queue, and unmaps the others. A texture
+// whose mappings change is kept in `sources`, so it outlives the change even if it is retired before the
+// change is counted (the list's submission comes after it). Returns whether any group is mapped. Sync
+// lock held.
+static bool update_tiles(TextureUploadSources* sources, SyncEntry& e, ID3D12Resource* texture) {
     TextureTiles* t = e.tiles;
-    bool any = false, changed = false;
+    bool any = false, changed = false, point_taken = false;
+    GpuRetirePoint point; // for the unmappings, taken at the first
     // Mips no view reads (more detailed than the first viewed one) get no tiles: their memory is
     // another texture's while the title streams this one (see ConsoleResource::view_first_mip).
     u32 first_mip = e.resource->view_first_mip == 0xFFFFFFFFu ? 0 : e.resource->view_first_mip;
@@ -814,12 +1009,26 @@ static bool update_tiles(ID3D12CommandQueue* queue, TextureUploadSources* source
         if (want != g.mapped) {
             u32* tiles = &t->tiles[g.first];
             if (want) {
-                if (g.count > TILE_BATCH || !gpu_tiles_alloc(g.count, tiles))
-                    continue; // without VRAM its texels read zero (the pool logged why)
-                add_group(queue, texture, &s_map_batch, gpu_tile_heap(tiles[0]), g, tiles);
+                if (g.unmap_pending && take_back_unmap(texture, g, tiles)) {
+                    // mapped to them still: no change
+                } else {
+                    if (g.count > TILE_BATCH || !gpu_tiles_alloc(g.count, tiles))
+                        continue; // without VRAM its texels read zero (the pool logged why)
+                    add_group(texture, &s_map_batch, gpu_tile_heap(tiles[0]), g, tiles);
+                }
             } else {
-                add_group(queue, texture, &s_unmap_batch, nullptr, g, tiles);
-                gpu_tiles_free(g.count, tiles);
+                if (!point_taken) {
+                    gpu_retire_point(&point);
+                    point_taken = true;
+                }
+                if (defer_unmap(texture, g, tiles, point)) {
+                    g.unmap_pending = true;
+                } else {
+                    LOG_E_ONCE("d3d12", "out of memory deferring tile unmappings; work still running may "
+                                        "read zeros from such textures");
+                    add_group(texture, &s_unmap_batch, nullptr, g, tiles);
+                    add_freed(tiles, g.count); // mapped until the unmapping runs
+                }
                 for (u32 k = 0; k < g.count; k++)
                     tiles[k] = GPU_NO_TILE;
             }
@@ -829,8 +1038,8 @@ static bool update_tiles(ID3D12CommandQueue* queue, TextureUploadSources* source
         }
         any |= g.mapped;
     }
-    flush_tiles(queue, texture, &s_map_batch);
-    flush_tiles(queue, texture, &s_unmap_batch);
+    flush_tiles(texture, &s_map_batch);
+    flush_tiles(texture, &s_unmap_batch);
     if (changed)
         keep_source(sources, texture); // room was checked before
     return any;
@@ -886,18 +1095,103 @@ static void scratch_barrier(ID3D12GraphicsCommandList8* list, ID3D12Resource* bu
     list->Barrier(1, &g);
 }
 
-bool texture_sync_record(ID3D12CommandQueue* queue, ID3D12GraphicsCommandList8* list,
+// A removed texture's tiles: copies into it may be recorded and not submitted yet, and write its tiles
+// when they run. Its tiles stay mapped until the next texture_sync_record unmaps them on the tile queue;
+// title work counted after that waits for it, so its writes go nowhere, and the tiles go back to the pool
+// once the work counted before it finished. Sync lock held.
+static void retire_tiles(ID3D12Resource* texture, TextureTiles* t) {
+    bool mapped = false;
+    for (u32 i = 0; t && i < t->group_count && !mapped; i++)
+        mapped = t->groups[i].mapped;
+    if (!mapped || !texture) {
+        free_tiles(t); // nothing mapped (or no texture to have mapped them)
+        return;
+    }
+    if ((u32)g_sync.removed_count == g_sync.removed_capacity) {
+        u32 capacity = g_sync.removed_capacity ? g_sync.removed_capacity * 2 : 64;
+        RemovedTexture* grown = (RemovedTexture*)realloc(g_sync.removed, capacity * sizeof(RemovedTexture));
+        if (!grown) {
+            LOG_E_ONCE("d3d12", "out of memory removing textures; their tiles are lost");
+            return; // lost rather than handed out while work may write them
+        }
+        g_sync.removed = grown;
+        g_sync.removed_capacity = capacity;
+    }
+    texture->AddRef();
+    g_sync.removed[g_sync.removed_count] = {texture, t};
+    g_sync.removed_count = g_sync.removed_count + 1;
+}
+
+// Unmaps the tiles of removed textures on the tile queue; the textures go once that is counted
+// (submit_tile_changes). Sync lock held.
+static void unmap_removed() {
+    for (long i = 0; i < g_sync.removed_count; i++) {
+        RemovedTexture& r = g_sync.removed[i];
+        if (!r.tiles)
+            continue; // unmapped already
+        for (u32 k = 0; k < r.tiles->group_count; k++) {
+            TileGroup& g = r.tiles->groups[k];
+            if (!g.mapped)
+                continue;
+            u32* tiles = &r.tiles->tiles[g.first];
+            add_group(r.texture, &s_unmap_batch, nullptr, g, tiles);
+            add_freed(tiles, g.count);
+            g.mapped = false;
+        }
+        flush_tiles(r.texture, &s_unmap_batch);
+        free(r.tiles);
+        r.tiles = nullptr;
+    }
+}
+
+// Counts the tile mapping changes made on the tile queue, so title submissions counted after this wait
+// for them (gpu_queue_follow_tiles), then lets go of what they unmapped: the tiles go back to the pool
+// and removed textures are retired, each reused or released once the work counted until now finished.
+// Sync lock held.
+static void submit_tile_changes() {
+    if (g_sync.tiles_changed)
+        gpu_queue_execute(g_sync.tile_queue, g_sync.tile_slot, 0, nullptr);
+    g_sync.tiles_changed = false;
+    gpu_tiles_free(g_sync.freed_count, g_sync.freed);
+    g_sync.freed_count = 0;
+    for (long i = 0; i < g_sync.removed_count; i++)
+        gpu_retire(g_sync.removed[i].texture); // (hands over the reference retire_tiles took)
+    g_sync.removed_count = 0;
+}
+
+static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSources* sources, GpuRing* scratch,
+                           GpuRing* staging);
+
+bool texture_sync_record(u32 slot, u64* number, ID3D12GraphicsCommandList8* list,
                          TextureUploadSources* sources, GpuRing* scratch, GpuRing* staging) {
-    sources->count = 0;
     mem_poll_device_writes(); // finished ones mark their textures
-    if (!g_sync.dirty)
+    if (!g_sync.removed_count && !g_sync.dirty && !g_sync.pending_count)
         return false;
+    AcquireSRWLockExclusive(&g_sync.lock);
+    issue_unmaps(); // before the uploads, whose mappings may map such a group again
+    unmap_removed();
+    bool recorded = g_sync.dirty && record_uploads(list, sources, scratch, staging);
+    submit_tile_changes();
+    drop_unmaps();
+    // Numbered before other threads go on: memory of a texture let go of meanwhile (texture_sync_remove
+    // waits for the lock, and comes before the texture's memory is retired) is then retired against a
+    // point that includes these uploads.
+    if (!*number && (recorded || sources->count))
+        *number = gpu_queue_reserve(slot);
+    ReleaseSRWLockExclusive(&g_sync.lock);
+    console_memory_check(); // textures made meanwhile, tiles mapped now
+    return recorded;
+}
+
+// Records the uploads of marked textures into `list`, mapping reserved textures' tiles on the way.
+// Returns whether anything was recorded. Sync lock held.
+static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSources* sources, GpuRing* scratch,
+                           GpuRing* staging) {
     Load loads[MAX_UPLOADS];
     u32 load_count = 0, copy_count = 0;
     u64 total = 0, staged_total = 0;
     bool copied = false;
 
-    AcquireSRWLockExclusive(&g_sync.lock);
     // Linear textures the GPU can copy from title memory are copied now; the others are detiled on
     // the GPU within the budget, and the rest wait for the next submission.
     for (u32 i = 0; i < g_sync.count; i++) {
@@ -948,7 +1242,7 @@ bool texture_sync_record(ID3D12CommandQueue* queue, ID3D12GraphicsCommandList8* 
             // Nothing to read yet: pages arrive with a later mapping, which marks it again. Tiles of
             // memory the title unmapped go now.
             if (e.tiles)
-                update_tiles(queue, sources, e, e.resource->texture);
+                update_tiles(sources, e, e.resource->texture);
             continue;
         }
         u64 unused;
@@ -965,7 +1259,7 @@ bool texture_sync_record(ID3D12CommandQueue* queue, ID3D12GraphicsCommandList8* 
         if (e.resource->reserved) {
             if (!e.tiles)
                 e.tiles = make_tiles(e, texture);
-            if (!e.tiles || !update_tiles(queue, sources, e, texture)) {
+            if (!e.tiles || !update_tiles(sources, e, texture)) {
                 if (traced)
                     LOG_I("d3d12", "texture trace: %p has no tile with memory", (void*)e.resource);
                 continue;
@@ -1008,11 +1302,8 @@ bool texture_sync_record(ID3D12CommandQueue* queue, ID3D12GraphicsCommandList8* 
         }
         load_count = 0;
     }
-    if (!load_count) {
-        ReleaseSRWLockExclusive(&g_sync.lock);
-        console_memory_check(); // textures made meanwhile, tiles mapped now
+    if (!load_count)
         return copied;
-    }
     keep_source(sources, scratch->buffer);
     if (staged_total) {
         keep_source(sources, staging->buffer);
@@ -1062,7 +1353,5 @@ bool texture_sync_record(ID3D12CommandQueue* queue, ID3D12GraphicsCommandList8* 
     }
     scratch_barrier(list, scratch->buffer, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_SOURCE,
                     D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_ACCESS_NO_ACCESS);
-    ReleaseSRWLockExclusive(&g_sync.lock);
-    console_memory_check();
     return true;
 }

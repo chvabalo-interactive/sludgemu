@@ -354,9 +354,11 @@ bool gpu_video_memory(GpuVideoMemory* out) {
 struct GpuQueueSlot {
     ID3D12CommandQueue* queue; // nullptr: free slot
     ID3D12Fence* fence;
-    u64 submitted;  // numbers handed out
-    u64 executed;   // the last number signaled on the queue
-    u32 generation; // counts the queues that held the slot
+    u64 submitted;      // numbers handed out
+    u64 executed;       // the last number signaled on the queue
+    u32 generation;     // counts the queues that held the slot
+    bool follows_tiles; // waits for the tile queue before running lists (gpu_queue_follow_tiles)
+    u64 tiles_waited;   // the tile queue submission it last waited for
 };
 
 struct RetiredObject {
@@ -385,6 +387,28 @@ static u32 g_queued_signal_count;
 static RetiredObject* g_retired = nullptr;
 static u32 g_retired_count = 0;
 static u32 g_retired_capacity = 0;
+
+// The tile queue (see gpu_tile_queue): its slot and its last counted submission. Under g_submit_lock.
+static ID3D12CommandQueue* g_tile_queue = nullptr;
+static u32 g_tile_slot = GPU_NO_QUEUE;
+static u64 g_tile_last = 0;
+static INIT_ONCE g_tile_once = INIT_ONCE_STATIC_INIT;
+
+// Before a follower runs lists: waits for the tile mapping changes counted so far (once per change: a
+// queue's later work is behind its earlier waits). The tile queue waits for nothing, so the wait ends
+// without the CPU (see gpu_fence_wait_covered). g_submit_lock held exclusively.
+static void follow_tiles_locked(GpuQueueSlot& q) {
+    if (!q.follows_tiles || g_tile_last <= q.tiles_waited)
+        return;
+    q.queue->Wait(g_queues[g_tile_slot].fence, g_tile_last);
+    q.tiles_waited = g_tile_last;
+}
+
+// Submission `number` was counted on `slot`. g_submit_lock held exclusively.
+static void note_tile_submission_locked(u32 slot, u64 number) {
+    if (slot == g_tile_slot && number > g_tile_last)
+        g_tile_last = number;
+}
 
 // Releases what no queue can still be using. Caller holds g_submit_lock.
 static void collect_locked() {
@@ -454,6 +478,7 @@ u64 gpu_queue_submitted(u32 slot) {
     u64 number = ++q.submitted;
     q.queue->Signal(q.fence, number);
     q.executed = number;
+    note_tile_submission_locked(slot, number);
     collect_locked();
     ReleaseSRWLockExclusive(&g_submit_lock);
     return number;
@@ -467,11 +492,14 @@ u64 gpu_queue_execute(ID3D12CommandQueue* queue, u32 slot, u32 count, ID3D12Comm
     }
     AcquireSRWLockExclusive(&g_submit_lock);
     GpuQueueSlot& q = g_queues[slot];
-    if (count)
+    if (count) {
+        follow_tiles_locked(q);
         q.queue->ExecuteCommandLists(count, lists);
+    }
     u64 number = ++q.submitted;
     q.queue->Signal(q.fence, number);
     q.executed = number;
+    note_tile_submission_locked(slot, number);
     collect_locked();
     ReleaseSRWLockExclusive(&g_submit_lock);
     return number;
@@ -495,10 +523,13 @@ void gpu_queue_execute_reserved(ID3D12CommandQueue* queue, u32 slot, u64 number,
     }
     AcquireSRWLockExclusive(&g_submit_lock);
     GpuQueueSlot& q = g_queues[slot];
-    if (count)
+    if (count) {
+        follow_tiles_locked(q);
         q.queue->ExecuteCommandLists(count, lists);
+    }
     q.queue->Signal(q.fence, number);
     q.executed = number;
+    note_tile_submission_locked(slot, number);
     collect_locked();
     ReleaseSRWLockExclusive(&g_submit_lock);
 }
@@ -554,6 +585,47 @@ ID3D12Fence* gpu_queue_fence(u32 slot) {
     ID3D12Fence* fence = g_queues[slot].fence;
     ReleaseSRWLockShared(&g_submit_lock);
     return fence;
+}
+
+static BOOL CALLBACK create_tile_queue(PINIT_ONCE, void*, void**) {
+    ID3D12Device13* device = gpu_device();
+    D3D12_COMMAND_QUEUE_DESC desc = {D3D12_COMMAND_LIST_TYPE_DIRECT};
+    ID3D12CommandQueue* queue = nullptr;
+    if (!device || FAILED(device->CreateCommandQueue(&desc, IID_PPV_ARGS(&queue)))) {
+        LOG_E("gpu", "cannot create the tile queue; textures can't have tiles of their own");
+        return TRUE;
+    }
+    gpu_set_name(queue, "tile mappings");
+    u32 slot = gpu_queue_register(queue);
+    if (slot == GPU_NO_QUEUE) {
+        // Without a submission fence other queues couldn't wait for the mappings.
+        LOG_E("gpu", "no queue slot for the tile queue; textures can't have tiles of their own");
+        queue->Release();
+        return TRUE;
+    }
+    AcquireSRWLockExclusive(&g_submit_lock);
+    g_tile_queue = queue;
+    g_tile_slot = slot;
+    ReleaseSRWLockExclusive(&g_submit_lock);
+    return TRUE;
+}
+
+ID3D12CommandQueue* gpu_tile_queue() {
+    InitOnceExecuteOnce(&g_tile_once, create_tile_queue, nullptr, nullptr);
+    return g_tile_queue;
+}
+
+u32 gpu_tile_queue_slot() {
+    InitOnceExecuteOnce(&g_tile_once, create_tile_queue, nullptr, nullptr);
+    return g_tile_slot;
+}
+
+void gpu_queue_follow_tiles(u32 slot) {
+    if (slot >= GPU_MAX_QUEUES)
+        return;
+    AcquireSRWLockExclusive(&g_submit_lock);
+    g_queues[slot].follows_tiles = true;
+    ReleaseSRWLockExclusive(&g_submit_lock);
 }
 
 // Caller holds g_submit_lock (any mode).

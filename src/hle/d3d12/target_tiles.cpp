@@ -54,11 +54,18 @@ static struct {
     u64* unused;
     volatile long unused_count;
     u32 unused_capacity;
-    // The queue tile mappings change on, and its last submission (which title work waits for).
+    // Textures' own tiles they let go of, and removed textures, whose tiles they still map: the tiles go
+    // back to the pool after the next submission, which unmaps them first (see target_tiles_remove).
+    u32* freed;
+    volatile long freed_count;
+    u32 freed_capacity;
+    TargetTexture** removed;
+    volatile long removed_count;
+    u32 removed_capacity;
+    // The tile queue (gpu_tile_queue), where tile mappings change; title queues wait for its submissions
+    // (gpu_queue_follow_tiles).
     ID3D12CommandQueue* queue;
     u32 slot;
-    ID3D12Fence* fence;
-    volatile u64 last;
     // Discards of new textures' fresh regions, run on the queue after the mappings.
     GpuListPool init_lists;
     ID3D12GraphicsCommandList8* init_list; // recording, or nullptr
@@ -105,8 +112,21 @@ static void release_tile(u64 key, u32 tile) {
         return;
     g_targets.references--;
     if (key == SHARED_TILE_PRIVATE) {
+        // Free once the submission remapping the texture ran: until then the texture maps the tile, and
+        // work writing the texture writes it.
         g_targets.own_tiles--;
-        gpu_tiles_free(1, &tile);
+        if ((u32)g_targets.freed_count == g_targets.freed_capacity) {
+            u32 capacity = g_targets.freed_capacity ? g_targets.freed_capacity * 2 : 1024;
+            u32* grown = (u32*)realloc(g_targets.freed, capacity * sizeof(u32));
+            if (!grown) {
+                LOG_E_ONCE("d3d12", "out of memory freeing render target tiles; some are lost");
+                return; // lost rather than handed out while work may write it
+            }
+            g_targets.freed = grown;
+            g_targets.freed_capacity = capacity;
+        }
+        g_targets.freed[g_targets.freed_count] = tile;
+        g_targets.freed_count = g_targets.freed_count + 1;
         return;
     }
     if (!shared_tile_unref(&g_targets.shared, key))
@@ -236,7 +256,7 @@ static void add_discard(const TargetTexture* t, const TargetRegion& r) {
 
 // --- resolving ---------------------------------------------------------------------------------------
 
-// Gives each tile of `t` the tile of what its page shows now, and maps the ones that changed on our
+// Gives each tile of `t` the tile of what its page shows now, and maps the ones that changed on the tile
 // queue. A new texture's regions without contents are discarded. Lock held.
 static void resolve(TargetTexture* t) {
     t->stale = false;
@@ -443,14 +463,44 @@ void target_tiles_remove(ConsoleResource* r) {
         g_targets.count--;
         break;
     }
-    if (t->stale)
+    if (t->stale) {
+        t->stale = false;
         InterlockedDecrement(&g_targets.stale);
-    for (u32 i = 0; i < t->tile_count; i++)
-        release_tile(t->keys[i], t->tiles[i]);
-    ReleaseSRWLockExclusive(&g_targets.lock);
-    gpu_retire(t->texture); // mappings queued for it may not have run yet
+    }
+    t->resource = nullptr;
     r->target = nullptr;
-    free(t);
+    // The title may let go of a texture while work writing it isn't submitted yet (on console the
+    // memory is what that work writes). Its tiles stay mapped until the next submission unmaps them:
+    // title work submitted after that waits for it (gpu_queue_follow_tiles), so its writes go nowhere.
+    if ((u32)g_targets.removed_count == g_targets.removed_capacity) {
+        u32 capacity = g_targets.removed_capacity ? g_targets.removed_capacity * 2 : 64;
+        TargetTexture** grown = (TargetTexture**)realloc(g_targets.removed, capacity * sizeof(TargetTexture*));
+        if (!grown) {
+            ReleaseSRWLockExclusive(&g_targets.lock);
+            LOG_E_ONCE("d3d12", "out of memory removing render target textures; their tiles are lost");
+            return; // the texture and its tiles stay ours rather than go while work may write them
+        }
+        g_targets.removed = grown;
+        g_targets.removed_capacity = capacity;
+    }
+    g_targets.removed[g_targets.removed_count] = t;
+    g_targets.removed_count = g_targets.removed_count + 1;
+    ReleaseSRWLockExclusive(&g_targets.lock);
+}
+
+// Unmaps the tiles of a removed texture on the tile queue and lets go of them. Lock held.
+static void unmap_removed(TargetTexture* t) {
+    for (u32 ri = 0; ri < t->region_count; ri++) {
+        const TargetRegion& r = t->regions[ri];
+        for (u32 n = r.first; n < r.first + r.count; n++) {
+            if (t->tiles[n] == GPU_NO_TILE)
+                continue;
+            add_tile(t->texture, &s_unmap, r, n, nullptr, GPU_NO_TILE);
+            release_tile(t->keys[n], t->tiles[n]);
+            t->tiles[n] = GPU_NO_TILE;
+        }
+    }
+    flush_batch(t->texture, &s_unmap);
 }
 
 // Textures over [base, base + size) show other memory now: resolved again before the next submission.
@@ -469,16 +519,20 @@ static void on_mapping_changed(const u8* base, u64 size) {
     ReleaseSRWLockExclusive(&g_targets.lock);
 }
 
-void target_tiles_submit(ID3D12CommandQueue* queue) {
+void target_tiles_submit() {
     if (!g_targets.queue)
         return;
-    if (g_targets.stale || g_targets.unused_count) {
+    if (g_targets.stale || g_targets.unused_count || g_targets.removed_count) {
         AcquireSRWLockExclusive(&g_targets.lock);
-        if (g_targets.stale) {
+        long removed = g_targets.removed_count;
+        if (g_targets.stale || removed) {
             for (u32 i = 0; i < g_targets.count; i++) {
                 if (g_targets.entries[i]->stale)
                     resolve(g_targets.entries[i]);
             }
+            // After resolving: a texture over the same memory took its shared tiles (and contents) again.
+            for (long i = 0; i < removed; i++)
+                unmap_removed(g_targets.removed[i]);
             flush_discards();
             ID3D12CommandList* lists[1];
             u32 count = 0;
@@ -489,14 +543,24 @@ void target_tiles_submit(ID3D12CommandQueue* queue) {
                 else if (!gpu_device_lost(hr))
                     LOG_E("d3d12", "cannot close the render target discards (0x%08lx)", (unsigned long)hr);
             }
-            // After the mappings (queue operations run in order).
-            g_targets.last = gpu_queue_execute(g_targets.queue, g_targets.slot, count, lists);
+            // After the mappings (queue operations run in order). Title submissions counted from now on
+            // wait for it (gpu_queue_follow_tiles).
+            u64 number = gpu_queue_execute(g_targets.queue, g_targets.slot, count, lists);
             if (count)
-                gpu_list_pool_submitted(&g_targets.init_lists, g_targets.init_entry, g_targets.last);
+                gpu_list_pool_submitted(&g_targets.init_lists, g_targets.init_entry, number);
             g_targets.init_list = nullptr;
-            // Only now: a submission on another queue seeing no stale textures must see the
+            // Only now: a submission on another queue seeing no stale textures must come after the
             // submission mapping them.
             g_targets.stale = 0;
+            // The submission unmapped them: the textures go once it ran, their own tiles with the
+            // other tiles they let go of (handed out again once the GPU passed it, see gpu_tiles_free).
+            for (long i = 0; i < removed; i++) {
+                gpu_retire(g_targets.removed[i]->texture);
+                free(g_targets.removed[i]);
+            }
+            g_targets.removed_count = 0;
+            gpu_tiles_free((u32)g_targets.freed_count, g_targets.freed);
+            g_targets.freed_count = 0;
         }
         // Tiles nothing took again since they lost their last reference.
         for (long i = 0; i < g_targets.unused_count; i++)
@@ -504,9 +568,6 @@ void target_tiles_submit(ID3D12CommandQueue* queue) {
         g_targets.unused_count = 0;
         ReleaseSRWLockExclusive(&g_targets.lock);
     }
-    u64 last = g_targets.last;
-    if (last && gpu_queue_completed(g_targets.slot) < last)
-        gpu_queue_wait_on(queue, g_targets.fence, last);
 }
 
 void target_tiles_usage(TargetTileUsage* out) {
@@ -531,23 +592,14 @@ void target_tiles_init() {
     gpu_device()->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &o, sizeof(o));
     if (o.ResourceHeapTier < D3D12_RESOURCE_HEAP_TIER_2)
         return;
-    // Direct: discards of render target and depth textures take a direct list.
-    D3D12_COMMAND_QUEUE_DESC qd = {D3D12_COMMAND_LIST_TYPE_DIRECT};
-    if (FAILED(gpu_device()->CreateCommandQueue(&qd, IID_PPV_ARGS(&g_targets.queue)))) {
-        LOG_E("d3d12", "cannot create the render target tile queue; render target textures are whole");
-        g_targets.queue = nullptr;
+    // Mappings change on the tile queue, shared with the other reserved textures, so title work waits
+    // for one queue; it is a direct queue, which discards of render target and depth textures need.
+    g_targets.queue = gpu_tile_queue();
+    if (!g_targets.queue) {
+        LOG_E("d3d12", "no tile queue; render target textures are whole");
         return;
     }
-    gpu_set_name(g_targets.queue, "render target tiles");
-    g_targets.slot = gpu_queue_register(g_targets.queue);
-    if (g_targets.slot == GPU_NO_QUEUE) {
-        // Without a submission fence title work couldn't wait for the mappings.
-        LOG_E("d3d12", "no queue slot for render target tiles; render target textures are whole");
-        g_targets.queue->Release();
-        g_targets.queue = nullptr;
-        return;
-    }
-    g_targets.fence = gpu_queue_fence(g_targets.slot);
+    g_targets.slot = gpu_tile_queue_slot();
     g_targets.init_lists.type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     g_targets.init_lists.name = "render target discards";
     mem_add_mapping_listener(on_mapping_changed);

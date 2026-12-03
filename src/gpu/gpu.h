@@ -87,6 +87,20 @@ void gpu_queue_wait(u32 slot, u64 number);
 // The fence counting the queue's submissions, for other queues to wait on (alive as long as the slot).
 ID3D12Fence* gpu_queue_fence(u32 slot);
 
+// Reserved resources (textures whose tiles follow title memory, see gpu/tile_pool.h) change their tile
+// mappings on one queue of ours, the tile queue, which waits for nothing: made on first use, nullptr
+// (logged) if it can't be. UpdateTileMappings is ordered only on the queue that calls it, so work on other
+// queues must wait for it: count each batch of mapping changes with gpu_queue_execute on the tile queue's
+// slot, and every submission with lists on a queue marked with gpu_queue_follow_tiles first waits for the
+// tile queue's submissions counted before it. That is decided under the submission lock, so the order is
+// exact: work is either counted before a tile queue submission (and so in every retire point taken after
+// it), or waits for it. A tile freed after the submission unmapping it (gpu_tiles_free) is then reused only
+// once the work counted before finished, and work counted later can't reach it through the old mapping.
+// The tile queue is a direct queue (render target and depth textures' discards run there too).
+ID3D12CommandQueue* gpu_tile_queue();
+u32 gpu_tile_queue_slot();
+void gpu_queue_follow_tiles(u32 slot);
+
 // Fence waits and signals on a queue, in order with its submissions.
 void gpu_queue_wait_on(ID3D12CommandQueue* queue, ID3D12Fence* fence, u64 value);
 void gpu_queue_signal_on(ID3D12CommandQueue* queue, ID3D12Fence* fence, u64 value);
