@@ -1375,7 +1375,8 @@ struct VariantJob {
     PipelineVariant* variant;
 };
 
-static void remember_variant(const ConsolePipelineState* pso, const PipelineOutputs& key);
+static void remember_variant(const ConsolePipelineState* pso, const PipelineOutputs& key,
+                             bool stalled = false);
 
 static void variant_job(void* context) {
     VariantJob* job = (VariantJob*)context;
@@ -1516,6 +1517,9 @@ static ID3D12PipelineState* wait_for_pipeline(ConsolePipelineState* pso, const P
         if (!v) {
             r = SHADER_WAIT_FAILED;
         } else if (v->state == VARIANT_BUILDING) {
+            // A dispatch's pipeline is known from now on, as in console_pipeline_request.
+            if (pso->compute)
+                remember_variant(pso, key, true);
             // One built ahead is made at background speed (urgent jobs run at full speed already).
             if (v->builder)
                 gpu_job_hurry(v->builder);
@@ -1627,6 +1631,9 @@ PipelineAvailability console_pipeline_request(ConsolePipelineState* pso, Pipelin
         return PIPELINE_UNAVAILABLE;
     out->variant = v;
     if (v->state == VARIANT_BUILDING) {
+        // Known from now on, not once made: a run that ends before the driver is done (the title's
+        // watchdog, a lost device) would otherwise leave it at the back of the next run's queue again.
+        remember_variant(pso, key, true);
         // One built ahead is made at background speed (urgent jobs run at full speed already).
         if (v->builder)
             gpu_job_hurry(v->builder);
@@ -1745,8 +1752,8 @@ static void append_record_job(void* context) {
     free(record);
 }
 
-// A variant made for a draw. Runs on the worker that made it.
-static void remember_variant(const ConsolePipelineState* pso, const PipelineOutputs& key) {
+// A variant made for a draw (on the worker that made it), or one the title is stalled on (`stalled`).
+static void remember_variant(const ConsolePipelineState* pso, const PipelineOutputs& key, bool stalled) {
     if (!pso->identity)
         return;
     AcquireSRWLockExclusive(&g_known_lock);
@@ -1754,14 +1761,18 @@ static void remember_variant(const ConsolePipelineState* pso, const PipelineOutp
     ReleaseSRWLockExclusive(&g_known_lock);
     if (!added)
         return;
-    // To the log in the background: the write may block (titles stream from disk all the time), and
-    // this worker's next urgent job may be what a draw waits for.
+    // To the log on a worker: the write may block (titles stream from disk all the time), and this
+    // worker's next urgent job may be what a draw waits for. Background work doesn't start while the
+    // title is stalled, which may last until the run ends (its watchdog): the record of a variant
+    // stalled on goes in the urgent lane, as the quickest of its jobs.
     CacheRecord* record = (CacheRecord*)calloc(1, sizeof(CacheRecord));
     if (!record)
         return;
     record->id = pso->identity;
     memcpy(record->data, &key, sizeof(key));
-    if (!gpu_job_queue_background(append_record_job, record))
+    bool queued = stalled ? gpu_job_queue(append_record_job, record)
+                          : gpu_job_queue_background(append_record_job, record);
+    if (!queued)
         free(record);
 }
 
