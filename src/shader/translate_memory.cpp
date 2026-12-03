@@ -2321,8 +2321,9 @@ static u8 access_flags(const RdnaInst& in) {
 
 // ds_bpermute_b32 with exact lanes: each lane reads data0 of the lane its address names (in bytes);
 // lanes outside EXEC read as zero. The reads happen in every lane, before any lane writes (the
-// destination may be the data). With two lanes per thread both halves are done here: a lane may name
-// either half, so each reads both halves' value of the named desktop lane.
+// destination may be the data). A wave64 runs it as two independent waves of 32: with
+// two lanes per thread both halves are done here, each reading its own half's value and EXEC at the
+// desktop lane it names.
 static bool emit_bpermute(Translator& t, const RdnaInst& in, u32 offset) {
     u32 addr = in.src[0].reg, data = in.src[1].reg, dst = in.dst[0].reg;
     if (t.lanes == 1) {
@@ -2339,11 +2340,9 @@ static bool emit_bpermute(Translator& t, const RdnaInst& in, u32 offset) {
     emit(t, "{");
     t.depth++;
     for (u32 h = 0; h < 2; h++) {
-        emit(t, "uint i%u_ = ((%s + %uu) >> 2) & 63u;", h, vgpr_half(t, addr, h), offset);
-        emit(t,
-             "uint r%u_ = WaveReadLaneAt((i%u_ & 32u) != 0u ? %s : %s, i%u_ & 31u); bool e%u_ = "
-             "WaveReadLaneAt((i%u_ & 32u) != 0u ? s127 : s126, i%u_ & 31u) != 0u;",
-             h, h, vgpr_half(t, data, 1), vgpr_half(t, data, 0), h, h, h, h);
+        emit(t, "uint i%u_ = ((%s + %uu) >> 2) & 31u;", h, vgpr_half(t, addr, h), offset);
+        emit(t, "uint r%u_ = WaveReadLaneAt(%s, i%u_); bool e%u_ = WaveReadLaneAt(%s, i%u_) != 0u;", h,
+             vgpr_half(t, data, h), h, h, h ? "s127" : "s126", h);
     }
     emit(t, "if (EXEC0) %s = e0_ ? r0_ : 0u; if (EXEC1) %s = e1_ ? r1_ : 0u;", vgpr_half(t, dst, 0),
          vgpr_half(t, dst, 1));
@@ -2647,10 +2646,11 @@ static bool emit_lds(Translator& t, const RdnaInst& in) {
     case OP_DS_BPERMUTE_B32:
         if (t.exact)
             return emit_bpermute(t, in, offset);
-        // Read data0 from the lane addressed (in bytes) by this lane's address.
-        write_vgpr(
-            t, in, in.dst[0].reg,
-            fmt(t, "WaveReadLaneAt(%s, ((%s + %uu) >> 2) & %su)", d0, addr, offset, t.wave32 ? "31" : "63"));
+        // Read data0 from the lane addressed (in bytes) by this lane's address, within its own 32 lanes (see
+        // the IR front end's emit_bpermute).
+        write_vgpr(t, in, in.dst[0].reg,
+                   fmt(t, "WaveReadLaneAt(%s, (WaveGetLaneIndex() & ~31u) | (((%s + %uu) >> 2) & 31u))", d0,
+                       addr, offset));
         return true;
     default:
         translator_fail(t, "unsupported %s", rdna_op_name(in.op));

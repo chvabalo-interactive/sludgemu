@@ -1149,8 +1149,9 @@ static u32 lanes_expected(u32 r, u32 i) {
         return 33 * 3;
     case 10: // DPP row_shr:1 with row_mask 0xc: rows 2 and 3 only, the first lane of a row unwritten
         return i < 32 || (i & 15) == 0 ? i : i + (i - 1);
-    case 11: // ds_bpermute from lane 63 - i
-        return (63 - i) * 3;
+    case 11: // ds_bpermute naming lane 63 - i: a wave64 permutes as two waves of 32, each half reading lane
+             // (63 - i) & 31 of its own half
+        return ((i & 32) + ((63 - i) & 31)) * 3;
     case 12: // v_mbcnt_lo/hi of EXEC = lanes 0-15 and 40-47
         return i < 16 ? i : i >= 40 && i < 48 ? 16 + (i - 40) : UNWRITTEN;
     case 13: // VCC as data: vcc_lo = 0x60, vcc_hi = 7, added

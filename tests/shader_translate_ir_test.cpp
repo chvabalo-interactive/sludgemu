@@ -551,11 +551,11 @@ static void test_memory(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out,
 }
 
 static void test_cross_lane(IrModule* ir, IrShaderDesc* desc, TranslatedShader* out, Text* dump) {
-    // ds_bpermute_b32 with two lanes per thread: per half, reads of both halves' register at the named
-    // lane, picked by the reader's address (lane 31 of the first half names lane 32 here), and of both
-    // EXEC dwords, which fold: every lane runs.
+    // ds_bpermute_b32 with two lanes per thread: each half reads its own register at the lane it names within
+    // its own 32 lanes (lane 31 of each half names lane 0 of that half here, as a wave64 permutes as two
+    // waves of 32), and its own EXEC dword, which folds: every lane runs.
     CHECK(translate(ir, k_bpermute, sizeof(k_bpermute), true, desc, out, dump));
-    CHECK(count(*dump, "waveReadLaneAt") == 4);
+    CHECK(count(*dump, "waveReadLaneAt") == 2);
     // Waves of 32: one read; the EXEC test reads a constant (every lane runs) and folds.
     ShaderInfo info32 = wave64_info();
     info32.wave_size = 32;

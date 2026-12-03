@@ -1,9 +1,7 @@
 // Console shader translation to the IR: the DS instructions that work across the lanes of a wave rather
 // than on the group's memory: ds_bpermute_b32 (a lane read through the LDS crossbar) and ds_append /
 // ds_consume (one counter update for the whole wave). Mirrors their cases in translate_memory.cpp
-// (emit_lds, emit_bpermute): same decisions, same failures, same results, but for ds_bpermute_b32 with two
-// lanes per thread where the lanes of one desktop half name both console halves: the HLSL picks the half
-// inside WaveReadLaneAt, in the source lane, and reads the wrong one there. The other lane instructions
+// (emit_lds, emit_bpermute): same decisions, same failures, same results. The other lane instructions
 // (readlane, writelane, readfirstlane, permlane, DPP, mbcnt, masks as data) are ALU instructions and live
 // in translate_ir_alu.cpp.
 
@@ -39,8 +37,9 @@ static void write_half(IrTranslator& x, u32 reg, u32 half, IrVal value) {
 }
 
 // ds_bpermute_b32: every lane reads data0 of the lane its address names (in bytes, plus the offset), 0 if
-// that lane is outside EXEC. The reads run in every lane (a lane may only be read while it takes part in
-// the read); EXEC applies to the writes.
+// that lane is outside EXEC. A wave64 runs it as two independent waves of 32: each half
+// names lanes 0-31 of its own half. The reads run in every lane (a lane may only be read while it takes
+// part in the read); EXEC applies to the writes.
 static bool emit_bpermute(IrTranslator& x, const RdnaInst& in, u32 offset) {
     Translator& t = x.t;
     u32 addr = in.src[0].reg, data = in.src[1].reg, dst = in.dst[0].reg;
@@ -51,20 +50,14 @@ static bool emit_bpermute(IrTranslator& x, const RdnaInst& in, u32 offset) {
         ti_write_vgpr(x, in, dst, x.sel(e, r, x.k(0)));
         return true;
     }
-    // Two console lanes per thread (a whole-wave instruction): each half's address names one of 64 lanes,
-    // whose half picks the register and EXEC dword read. The pick is the reading lane's: a select inside
-    // the read would run in the source lane, with the source lane's address. So both halves are read at
-    // the named desktop lane and the reader picks (the EXEC reads fold under a known EXEC). Both halves
-    // are read before either is written.
+    // Two console lanes per thread (a whole-wave instruction): each half reads its own register and EXEC
+    // dword at the desktop lane its address names (the EXEC reads fold under a known EXEC). Both halves are
+    // read before either is written.
     IrVal results[2];
     for (u32 h = 0; h < 2; h++) {
-        IrVal i = x.band(x.lshri(x.add(ti_vgpr_half(x, addr, h), x.k(offset)), 2u), x.k(63));
-        IrVal upper = x.nonzero(x.band(i, x.k(32)));
-        IrVal lane = x.band(i, x.k(31));
-        IrVal r = x.sel(upper, ti_read_lane(x, ti_vgpr_half(x, data, 1), lane),
-                        ti_read_lane(x, ti_vgpr_half(x, data, 0), lane));
-        IrVal exec = x.sel(upper, ti_read_lane(x, ti_sgpr(x, SRC_EXEC_HI), lane),
-                           ti_read_lane(x, ti_sgpr(x, SRC_EXEC_LO), lane));
+        IrVal lane = x.band(x.lshri(x.add(ti_vgpr_half(x, addr, h), x.k(offset)), 2u), x.k(31));
+        IrVal r = ti_read_lane(x, ti_vgpr_half(x, data, h), lane);
+        IrVal exec = ti_read_lane(x, ti_sgpr(x, SRC_EXEC_LO + h), lane);
         results[h] = x.sel(x.nonzero(exec), r, x.k(0));
     }
     write_half(x, dst, 0, results[0]);
@@ -132,11 +125,15 @@ bool ti_emit_wave_ds(IrTranslator& x, const RdnaInst& in) {
     case OP_DS_BPERMUTE_B32:
         if (t.exact)
             return emit_bpermute(x, in, offset);
-        // Without exact lanes: data0 of the desktop lane the address names (in bytes), whatever its EXEC.
-        ti_write_vgpr(x, in, in.dst[0].reg,
-                      ti_read_lane(x, ti_vgpr(x, in.src[1].reg),
-                                   x.band(x.lshri(x.add(ti_vgpr(x, in.src[0].reg), x.k(offset)), 2u),
-                                          x.k(t.wave32 ? 31u : 63u))));
+        // Without exact lanes: data0 of the desktop lane the address names (in bytes) within the lane's own
+        // 32 lanes, whatever its EXEC. Console waves of 32 sit side by side in a wider desktop wave, and a
+        // console wave64 permutes within each half: either way the lanes 0-31 named are those of the reading
+        // lane's group of 32.
+        {
+            IrVal named = x.band(x.lshri(x.add(ti_vgpr(x, in.src[0].reg), x.k(offset)), 2u), x.k(31));
+            IrVal lane = x.bor(x.band(x.lane, x.k(~31u)), named);
+            ti_write_vgpr(x, in, in.dst[0].reg, ti_read_lane(x, ti_vgpr(x, in.src[1].reg), lane));
+        }
         return true;
     case OP_DS_APPEND:
     case OP_DS_CONSUME:
