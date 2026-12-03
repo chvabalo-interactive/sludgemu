@@ -1266,6 +1266,16 @@ bool gpu_page_tables_route(u64 address) {
 
 // --- taken pages -------------------------------------------------------------------------------------
 
+// A tile copied back into title memory `host`, which held `before` when the copy was made: dwords the copy
+// changed take its value unless title memory changed meanwhile, which only a GPU write through a window can
+// do while the page is taken (the CPU waits for it, devices fail on it), and that write is the newer one.
+// Each dword is replaced atomically, so a write landing during the merge isn't lost either.
+static void merge_copied_back(volatile LONG* host, const u32* before, const u32* copy) {
+    for (u32 i = 0; i < GPU_TILE_SIZE / 4; i++)
+        if (copy[i] != before[i])
+            InterlockedCompareExchange(&host[i], (LONG)copy[i], (LONG)before[i]);
+}
+
 // The CPU reached a page GPU work may have written: once the GPU is done with the work submitted so far,
 // its tile comes back to title memory.
 static void on_taken(const void* addr) {
@@ -1285,20 +1295,28 @@ static void on_taken(const void* addr) {
     // The tile is copied back as it is now: titles read what GPU work wrote after waiting for that work
     // (a fence), so it is there; waiting for all the work submitted instead could wait for work that
     // waits for this thread.
+    u8* host = host_page(u, key, true);
     if (!begin_list(g_pt.download)) {
         // The CPU gets the page as it is (older than the GPU's copy), and the unit agrees.
         LOG_E("gpu", "a GPU-written page at 0x%llx can't be copied back; the CPU reads it as it was", va);
         u->flags &= ~UNIT_TAKEN;
         list_unit(u, key);
     } else {
+        // Title memory as it was before the copy. GPU work goes on meanwhile, and immediate writes reach
+        // title memory through a window as well as the tile (command_list_work.cpp write_values): one that
+        // lands after the copy read the tile is newer in title memory than in the copy, so only the dwords
+        // title memory still holds as before take the copy's (see merge_copied_back).
+        static u32 s_before[GPU_TILE_SIZE / 4]; // under the page tables lock
+        if (host)
+            memcpy(s_before, host, GPU_TILE_SIZE);
         g_pt.download.list->CopyBufferRegion(g_pt.readback, 0, g_pt.pool_view, (u64)u->tile * GPU_TILE_SIZE,
                                              GPU_TILE_SIZE);
         g_pt.download.list->Close();
         ID3D12CommandList* lists[] = {g_pt.download.list};
         g_pt.download.submission = gpu_queue_execute(g_pt.queue, g_pt.slot, 1, lists);
         gpu_queue_wait(g_pt.slot, g_pt.download.submission);
-        if (u8* host = host_page(u, key, true))
-            memcpy(host, g_pt.readback_mapped, GPU_TILE_SIZE);
+        if (host)
+            merge_copied_back((volatile LONG*)host, s_before, (const u32*)g_pt.readback_mapped);
         u->flags &= ~UNIT_TAKEN;
         list_unit(u, key); // taken again at the next submission
         g_pt.downloads++;

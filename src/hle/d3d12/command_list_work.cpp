@@ -540,24 +540,44 @@ static void WINAPI list_discard_resource(ConsoleCommandList* self, void* resourc
 
 // --- memory writes -----------------------------------------------------------------------------------
 
-// Small immediate writes: 32-bit values at title GPU addresses, ordered against earlier work. Title
-// code polls such values (fences, counters) while the GPU writes them, so they go to title memory
-// through a window as well as to the page tables, for later GPU work reading them.
+// Small immediate writes: 32-bit values at title GPU addresses, ordered against earlier work. Routed
+// like any GPU access first (gpu/page_tables.cpp): memory the CPU uses (fences, counters it polls) is
+// served by a window, where one write covers both readers. The write's own window doesn't count as the
+// CPU using the memory, or GPU-only buffers seeded this way (indirect counts) would be windowed for good
+// next to tiled neighbours. Pages the page tables serve get the values in their tiles, translated for
+// writing (taken from the CPU after the submission, copied back when it touches them), and in title
+// memory through a window too: the CPU may get the page back before the GPU's write lands (the copy-back
+// keeps such newer values, see merge_copied_back).
 static void write_values(ConsoleCommandList* self, u64 address, const u32* values, u32 count,
                          D3D12_WRITEBUFFERIMMEDIATE_MODE mode) {
     D3D12_WRITEBUFFERIMMEDIATE_PARAMETER params[128];
     D3D12_WRITEBUFFERIMMEDIATE_MODE modes[128];
     GpuAddress a;
     u64 coherent;
-    if (count > ARRAY_COUNT(params) / 2 || !translate(address, (u64)count * 4, GPU_READ, &a) ||
-        !console_translate_coherent(address, (u64)count * 4, &coherent))
+    u64 bytes = (u64)count * 4;
+    if (count > ARRAY_COUNT(params) / 2) {
+        LOG_W_ONCE("d3d12", "immediate write of %u values at 0x%llx is too large; dropped", count, address);
         return;
-    for (u32 i = 0; i < count; i++) {
-        params[i] = {a.desktop_address + i * 4, values[i]};
-        params[count + i] = {coherent + i * 4, values[i]};
-        modes[i] = modes[count + i] = mode;
     }
-    self->desktop->WriteBufferImmediate(count * 2, params, modes);
+    if (!translate(address, bytes, GPU_WRITE, &a)) {
+        LOG_W_ONCE("d3d12", "immediate write of %u values at 0x%llx isn't GPU-visible; dropped", count,
+                   address);
+        return;
+    }
+    // Without a window (frames mapped out of order; logged), the CPU sees the values once the page
+    // tables copy the page back.
+    bool windowed = console_translate_coherent(address, bytes, &coherent);
+    bool both = windowed && coherent != a.desktop_address;
+    u32 n = 0;
+    for (u32 i = 0; i < count; i++) {
+        params[n] = {a.desktop_address + i * 4, values[i]};
+        modes[n++] = mode;
+        if (both) {
+            params[n] = {coherent + i * 4, values[i]};
+            modes[n++] = mode;
+        }
+    }
+    self->desktop->WriteBufferImmediate(n, params, modes);
 }
 
 // A write once earlier work is done: how titles signal fences and counters from the GPU. The value

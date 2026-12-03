@@ -94,20 +94,22 @@ static void bvh_get_prebuild_info(BvhBuilder* self,
     prebuild_info(self, inputs, info);
 }
 
-// Writes a 64-bit value to title GPU memory from the list, in order with its other work.
-// The title's CPU reads it as well as later GPU work: to title memory through a window too.
+// Writes a 64-bit value to title GPU memory from the list, in order with its other work, as the list's
+// own immediate writes do (command_list_work.cpp write_values): routed like any GPU access and translated
+// for writing, then also written to title memory through a window, which the title's CPU reads.
 static void write_u64(ConsoleCommandList* list, u64 address, u64 value) {
-    u64 desktop, coherent;
-    if (!console_translate_gpu_address(address, sizeof(u64), GPU_READ, &desktop) ||
-        !console_translate_coherent(address, sizeof(u64), &coherent)) {
-        LOG_W_ONCE("d3d12", "acceleration structure postbuild info at 0x%llx is not GPU-visible", address);
+    u64 desktop, coherent = 0;
+    if (!console_translate_gpu_address(address, sizeof(u64), GPU_WRITE, &desktop)) {
+        LOG_W_ONCE("d3d12", "acceleration structure postbuild info at 0x%llx is not GPU-visible; dropped",
+                   address);
         return;
     }
+    bool windowed = console_translate_coherent(address, sizeof(u64), &coherent);
     D3D12_WRITEBUFFERIMMEDIATE_PARAMETER params[4] = {{desktop, (u32)value},
                                                       {desktop + 4, (u32)(value >> 32)},
                                                       {coherent, (u32)value},
                                                       {coherent + 4, (u32)(value >> 32)}};
-    list->desktop->WriteBufferImmediate(4, params, nullptr);
+    list->desktop->WriteBufferImmediate(windowed && coherent != desktop ? 4 : 2, params, nullptr);
 }
 
 // The postbuild information a build would report. Without a build, the structure's size is its
