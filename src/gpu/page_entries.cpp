@@ -95,3 +95,22 @@ void page_entries_visit(PageEntries* e, u64 base, u64 size, PageEntryVisitor vis
             visit(context, (u32)index, (u32)((va - segment_base) >> PT_PAGE_SHIFT));
     }
 }
+
+u32 page_diff(const u32* now, const u32* before, PageRun* runs) {
+    u32 n = 0;
+    u32 i = 0;
+    while (i < PT_PAGE_DWORDS) {
+        // Pages mostly match: pairs of dwords compared at once until one differs.
+        while (i + 2 <= PT_PAGE_DWORDS && now[i] == before[i] && now[i + 1] == before[i + 1])
+            i += 2;
+        while (i < PT_PAGE_DWORDS && now[i] == before[i])
+            i++;
+        if (i == PT_PAGE_DWORDS)
+            break;
+        u32 first = i;
+        while (i < PT_PAGE_DWORDS && now[i] != before[i])
+            i++;
+        runs[n++] = {first, i - first};
+    }
+    return n;
+}

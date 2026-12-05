@@ -25,7 +25,8 @@ struct RangeSlot {
                     // not backed yet (see "Lazy backing"), or MEM_INVALID_PFN
     HANDLE section; // section ranges: the section and our own view of it, which the GPU sees
     u8* host;
-    u16* watch_counts; // other than placeholder ranges, once tracked: per host page, what protects it
+    u16* watch_counts;  // other than placeholder ranges, once tracked: per host page, what protects it
+    u64* gpu_read_only; // per page, a bit: GPU read-only (see mem_set_gpu_protection); nullptr while none is
 };
 
 #define MAX_RANGES 8192

@@ -419,6 +419,87 @@ static void test_gpu_section_ranges() {
     CHECK(range_is_free(base, size));
 }
 
+static volatile u32 g_protection_reports = 0;
+static const u8* volatile g_protection_base = nullptr;
+static volatile u64 g_protection_size = 0;
+
+static void on_gpu_protection(const u8* base, u64 size) {
+    g_protection_reports = g_protection_reports + 1;
+    g_protection_base = base;
+    g_protection_size = size;
+}
+
+// GPU protection per page: pieces record read-only or writable, clipped to their range; a change is
+// reported only where the GPU may have reached the pages already (frames mapped in a placeholder range, any
+// page of other ranges); a slot reused after a release starts with nothing recorded.
+static void test_gpu_protection() {
+    mem_set_gpu_protection_listener(on_gpu_protection);
+    MemAddressLimits limits = {};
+    u8* a = (u8*)mem_reserve_placeholder(8 * PAGE, limits, MEM_RANGE_GPU, PAGE_READWRITE, 0);
+    CHECK(a != nullptr);
+    if (!a)
+        return;
+    MemRange r;
+    CHECK(mem_query_range(a, &r) && !(r.flags & MEM_RANGE_GPU_READ_ONLY));
+    CHECK(!mem_gpu_read_only(a + 2 * PAGE));
+    // A piece made read-only before frames are mapped into it: recorded, not reported.
+    u32 reports = g_protection_reports;
+    mem_set_gpu_protection(a + 2 * PAGE, 2 * PAGE, true);
+    CHECK(g_protection_reports == reports);
+    CHECK(mem_query_range(a, &r) && (r.flags & MEM_RANGE_GPU_READ_ONLY));
+    CHECK(!mem_gpu_read_only(a + PAGE) && mem_gpu_read_only(a + 2 * PAGE) &&
+          mem_gpu_read_only(a + 3 * PAGE + 5));
+    CHECK(!mem_gpu_read_only(a + 4 * PAGE));
+    // Frames mapped there: a change is reported, over the pages that changed.
+    u64 pfn;
+    CHECK(mem_physical_alloc(1, &pfn));
+    CHECK(mem_map_physical(a + 3 * PAGE, 1, &pfn));
+    mem_set_gpu_protection(a + 2 * PAGE, 3 * PAGE, false);
+    CHECK(g_protection_reports == reports + 1 && g_protection_base == a + 2 * PAGE &&
+          g_protection_size == 2 * PAGE);
+    CHECK(!mem_gpu_read_only(a + 2 * PAGE) && !mem_gpu_read_only(a + 3 * PAGE));
+    // Nothing changed: nothing reported. Past the range's end: clipped.
+    mem_set_gpu_protection(a + 2 * PAGE, PAGE, false);
+    mem_set_gpu_protection(a + 7 * PAGE, 4 * PAGE, true);
+    CHECK(g_protection_reports == reports + 1 && mem_gpu_read_only(a + 7 * PAGE));
+    // Read-only pieces cover only their whole pages (another piece may share the others), except the range's
+    // last page; writable pieces every page they touch.
+    mem_set_gpu_protection(a + 4 * PAGE + 0x1000, 2 * PAGE, true);
+    CHECK(!mem_gpu_read_only(a + 4 * PAGE) && mem_gpu_read_only(a + 5 * PAGE) && !mem_gpu_read_only(a + 6 * PAGE));
+    mem_set_gpu_protection(a + 6 * PAGE, 0x1000, true);
+    CHECK(!mem_gpu_read_only(a + 6 * PAGE));
+    mem_set_gpu_protection(a + 5 * PAGE + 0x1000, 0x1000, false);
+    CHECK(!mem_gpu_read_only(a + 5 * PAGE));
+    mem_set_gpu_protection(a + 7 * PAGE, PAGE, false);
+    mem_set_gpu_protection(a + 7 * PAGE, 0x1000, true);
+    CHECK(mem_gpu_read_only(a + 7 * PAGE) && g_protection_reports == reports + 1);
+    u64 unmap = MEM_INVALID_PFN;
+    CHECK(mem_map_physical(a + 3 * PAGE, 1, &unmap));
+    mem_physical_free(1, &pfn);
+    CHECK(mem_release(a));
+
+    // Another range: any change is reported (its pages are there from the start).
+    u8* b = (u8*)mem_alloc_virtual(nullptr, 4 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, limits,
+                                   MEM_RANGE_GPU, 0);
+    CHECK(b != nullptr);
+    if (b) {
+        CHECK(!mem_gpu_read_only(b));
+        mem_set_gpu_protection(b, 4 * PAGE, true);
+        CHECK(g_protection_reports == reports + 2 && g_protection_base == b && g_protection_size == 4 * PAGE);
+        CHECK(mem_gpu_read_only(b + 3 * PAGE));
+        CHECK(mem_release(b));
+        // A range made in its place starts writable.
+        u8* c = (u8*)mem_alloc_virtual(nullptr, 4 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, limits,
+                                       MEM_RANGE_GPU, 0);
+        CHECK(c != nullptr);
+        if (c) {
+            CHECK(!mem_gpu_read_only(c) && mem_query_range(c, &r) && !(r.flags & MEM_RANGE_GPU_READ_ONLY));
+            CHECK(mem_release(c));
+        }
+    }
+    mem_set_gpu_protection_listener(nullptr);
+}
+
 static volatile u32 g_write_reports = 0;
 static volatile u64 g_write_base = 0, g_write_size = 0;
 
@@ -880,6 +961,7 @@ int main() {
     test_pending_pages();
     test_lazy_commit();
     test_gpu_section_ranges();
+    test_gpu_protection();
     test_write_watches();
     test_watch_counts();
     test_store_traps();

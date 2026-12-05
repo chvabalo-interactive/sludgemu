@@ -24,7 +24,8 @@
 // A segment page's entry: 0 until routed, then the tile + 1, or EMPTY where the title maps nothing, or
 // WINDOW where windows over title memory serve the GPU. STALE: the title changed what is mapped there;
 // resolved again before the GPU next runs title work. The top bit caches that what backs the page is
-// writable (for EMPTY and STALE: that the views there write it).
+// writable (for EMPTY and STALE: that the views there write it), or that views writing the page are served
+// as it is (the title made it GPU read-only: they read it).
 #define PT_ENTRY_WINDOW   0x7FFFFFFDu
 #define PT_ENTRY_EMPTY    0x7FFFFFFEu
 #define PT_ENTRY_STALE    0x7FFFFFFFu
@@ -76,3 +77,19 @@ bool page_entries_next_unmapped(PageEntries* e, u32* tile);
 // (segment, page) once.
 typedef void (*PageEntryVisitor)(void* context, u32 index, u32 page);
 void page_entries_visit(PageEntries* e, u64 base, u64 size, PageEntryVisitor visit, void* context);
+
+// Changed-dword uploads: a page whose tile GPU work may be writing gets only the dwords the CPU changed,
+// found by comparing title memory with a copy of what the tile was last known to hold (gpu/page_tables.cpp).
+#define PT_PAGE_DWORDS   ((u32)(PT_PAGE_SIZE / 4))
+#define PT_PAGE_MAX_RUNS (PT_PAGE_DWORDS / 2) // changed and unchanged dwords alternating
+
+// Dwords [first, first + count) of a page.
+struct PageRun {
+    u32 first;
+    u32 count;
+};
+
+// Finds the runs of dwords in which `now` differs from `before` (pages of PT_PAGE_DWORDS), in order, into
+// `runs` (room for PT_PAGE_MAX_RUNS); returns how many. Runs are exact: an unchanged dword between two
+// changed ones splits them, since the tile may hold a newer value there.
+u32 page_diff(const u32* now, const u32* before, PageRun* runs);

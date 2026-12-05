@@ -34,6 +34,23 @@ static u32 cpu_protect_from_console(u32 protect) {
     return prot;
 }
 
+// What a protection says about GPU writes (see mem_set_gpu_protection). Read-only: graphics read access
+// without a graphics write bit (the coherent and uncached modifiers don't change that). Writable: a
+// graphics write bit, or no graphics access bit at all, where nothing says the GPU can't write (the safe
+// side: writable memory only costs copies back to the CPU). Graphics no-access is ignored: the GPU must not
+// reach such pages at all, so it says nothing about their writes once they're given other access.
+enum GpuProtection { GPU_PROTECTION_KEEP, GPU_PROTECTION_READ_ONLY, GPU_PROTECTION_WRITABLE };
+
+static GpuProtection gpu_protection_from_console(u32 protect) {
+    if (protect & (PAGE_GRAPHICS_READWRITE | PAGE_GRAPHICS_EXECUTE_READWRITE))
+        return GPU_PROTECTION_WRITABLE;
+    if (protect & (PAGE_GRAPHICS_READONLY | PAGE_GRAPHICS_EXECUTE | PAGE_GRAPHICS_EXECUTE_READ))
+        return GPU_PROTECTION_READ_ONLY;
+    if (protect & PAGE_GRAPHICS_NOACCESS)
+        return GPU_PROTECTION_KEEP;
+    return GPU_PROTECTION_WRITABLE;
+}
+
 static MemAddressLimits limits_from_flags(u64 xflags, u32 alloc_type) {
     MemAddressLimits l = {};
     bool gpu = (xflags & XMEMF_GPU) != 0;
@@ -113,6 +130,12 @@ void* xmem_virtual_alloc(void* base, usize size, u32 alloc_type, u64 xflags, u32
         u32 type = alloc_type & (MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN | MEM_RESET | MEM_RESET_UNDO);
         p = mem_alloc_virtual(base, size, type, cpu_prot, limits, range_flags, xflags);
     }
+    // Each piece (a placeholder piece, a commit, a new range) records its own GPU protection: the page
+    // tables never treat GPU read-only pages as written by GPU work (no copies back, no CPU faults). Resets
+    // keep the protection pages have (Win32 ignores the one passed with them).
+    GpuProtection gpu_protection = gpu_protection_from_console(protect);
+    if (p && gpu && gpu_protection != GPU_PROTECTION_KEEP && !(alloc_type & (MEM_RESET | MEM_RESET_UNDO)))
+        mem_set_gpu_protection(p, size, gpu_protection == GPU_PROTECTION_READ_ONLY);
     LogLevel lvl = p ? LOG_LEVEL_DEBUG : LOG_LEVEL_WARN;
     log_printf(lvl, "xmem", "VirtualAlloc(base=%p size=0x%llx type=0x%x xflags=0x%llx prot=0x%x) -> %p", base,
                (u64)size, alloc_type, xflags, protect, p);

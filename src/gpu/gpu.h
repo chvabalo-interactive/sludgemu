@@ -133,6 +133,12 @@ struct GpuRetirePoint {
 };
 void gpu_retire_point(GpuRetirePoint* out);
 bool gpu_retire_point_reached(const GpuRetirePoint& point);
+// The point of the work handed to the queues so far: unlike gpu_retire_point, numbers reserved for work held
+// back (see the console queue backlog) aren't in it. Handed work only waits for other handed work (see
+// gpu_fence_wait_covered), so a thread may wait for this point without waiting for anything it would do.
+void gpu_handed_point(GpuRetirePoint* out);
+// Waits until `point` is reached, at most `timeout_ms`; true if it was.
+bool gpu_retire_point_wait(const GpuRetirePoint& point, u32 timeout_ms);
 
 // Waits until every queue finished all submitted work.
 void gpu_wait_idle();

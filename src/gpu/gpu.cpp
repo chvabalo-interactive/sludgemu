@@ -808,6 +808,52 @@ bool gpu_retire_point_reached(const GpuRetirePoint& point) {
     return reached;
 }
 
+void gpu_handed_point(GpuRetirePoint* out) {
+    AcquireSRWLockShared(&g_submit_lock);
+    for (u32 q = 0; q < GPU_MAX_QUEUES; q++) {
+        out->after[q] = g_queues[q].queue ? g_queues[q].executed : 0;
+        out->generation[q] = g_queues[q].generation;
+    }
+    ReleaseSRWLockShared(&g_submit_lock);
+}
+
+bool gpu_retire_point_wait(const GpuRetirePoint& point, u32 timeout_ms) {
+    // Waits without the lock, as gpu_wait_idle does; fences are held so that a queue leaving meanwhile
+    // can't free one (it drains its work first, so its fence ends the wait anyway).
+    ID3D12Fence* fences[GPU_MAX_QUEUES];
+    AcquireSRWLockShared(&g_submit_lock);
+    for (u32 q = 0; q < GPU_MAX_QUEUES; q++) {
+        const GpuQueueSlot& slot = g_queues[q];
+        bool waits = slot.queue && slot.generation == point.generation[q] &&
+                     point.after[q] > slot.fence->GetCompletedValue();
+        fences[q] = waits ? slot.fence : nullptr;
+        if (fences[q])
+            fences[q]->AddRef();
+    }
+    ReleaseSRWLockShared(&g_submit_lock);
+    HANDLE event = nullptr;
+    bool reached = true;
+    u64 deadline = GetTickCount64() + timeout_ms;
+    for (u32 q = 0; q < GPU_MAX_QUEUES; q++) {
+        if (!fences[q])
+            continue;
+        if (reached && fences[q]->GetCompletedValue() < point.after[q]) {
+            if (!event)
+                event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            u64 now = GetTickCount64();
+            u32 left = now < deadline ? (u32)(deadline - now) : 0;
+            reached = event && SUCCEEDED(fences[q]->SetEventOnCompletion(point.after[q], event)) &&
+                      WaitForSingleObject(event, left) == WAIT_OBJECT_0;
+        }
+        fences[q]->Release();
+    }
+    // After a timeout the fence still holds the event and sets it later: closed now, its handle value could
+    // be reused by then and something else set. Left open instead (one handle per timeout, which is rare).
+    if (event && reached)
+        CloseHandle(event);
+    return reached;
+}
+
 void gpu_wait_idle() {
     // Waits without the lock: submissions held back in a queue backlog reach their queue (taking the
     // lock) while this waits for them.

@@ -687,7 +687,82 @@ static void add_range(u8* base, u64 size, u32 flags, u32 protect, u64 xflags, Me
     s.pending = nullptr;
     s.section = section;
     s.host = host;
+    // The slot may have held a range moved elsewhere on release, which owns these now.
+    s.watch_counts = nullptr;
+    s.gpu_read_only = nullptr;
     ReleaseSRWLockExclusive(&g_mem.range_lock);
+}
+
+// --- GPU protection ------------------------------------------------------------------------------------
+
+static MemMappingListener volatile g_gpu_protection_listener;
+
+void mem_set_gpu_protection_listener(MemMappingListener listener) {
+    g_gpu_protection_listener = listener;
+}
+
+void mem_set_gpu_protection(const void* base, u64 size, bool read_only) {
+    u64 start = 0, end = 0;
+    bool changed = false, mapped = false;
+    AcquireSRWLockExclusive(&g_mem.range_lock);
+    RangeSlot* s = find_range_locked(base);
+    if (s) {
+        // A page another piece shares stays writable unless all of it is read-only: read-only pieces cover
+        // only their whole pages (and the range's last page past their end, which holds nothing else),
+        // writable ones every page they touch.
+        u64 range_end = (u64)s->info.base + s->info.size;
+        u64 lo = read_only ? ALIGN_UP((u64)base, MEM_PAGE_SIZE) : ALIGN_DOWN((u64)base, MEM_PAGE_SIZE);
+        u64 hi = ALIGN_UP((u64)base + size, MEM_PAGE_SIZE);
+        if (read_only && hi < range_end)
+            hi = ALIGN_DOWN((u64)base + size, MEM_PAGE_SIZE);
+        hi = hi < range_end ? hi : range_end;
+        lo = lo < hi ? lo : hi;
+        u32 first = (u32)((lo - (u64)s->info.base) >> MEM_PAGE_SHIFT);
+        u32 last = hi > lo ? (u32)((hi - (u64)s->info.base) >> MEM_PAGE_SHIFT) : first; // exclusive
+        if (read_only && !s->gpu_read_only && last > first) {
+            s->gpu_read_only = (u64*)calloc(((u64)range_pages(s) + 63) / 64, sizeof(u64));
+            if (!s->gpu_read_only)
+                FATAL("out of memory tracking GPU protection");
+        }
+        if (read_only && last > first)
+            s->info.flags |= MEM_RANGE_GPU_READ_ONLY;
+        for (u32 p = first; s->gpu_read_only && p < last; p++) {
+            if (bit_get(s->gpu_read_only, p) == read_only)
+                continue;
+            if (read_only)
+                bit_set(s->gpu_read_only, p);
+            else
+                bit_clear(s->gpu_read_only, p);
+            if (!changed)
+                start = (u64)page_va(s, p);
+            end = (u64)page_va(s, p) + MEM_PAGE_SIZE;
+            changed = true;
+        }
+        // In a placeholder range the GPU reaches only pages with frames mapped (titles give pieces their
+        // protection before mapping frames into them); in other ranges, any page.
+        if (changed && (s->info.flags & MEM_RANGE_PLACEHOLDER)) {
+            AcquireSRWLockShared(&g_mem.phys_lock);
+            for (u64 va = start; !mapped && va < end; va += MEM_PAGE_SIZE)
+                mapped =
+                    frame_at_locked(s, (u32)((va - (u64)s->info.base) >> MEM_PAGE_SHIFT)) != MEM_INVALID_PFN;
+            ReleaseSRWLockShared(&g_mem.phys_lock);
+        } else {
+            mapped = changed;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_mem.range_lock);
+    MemMappingListener listener = g_gpu_protection_listener;
+    if (mapped && listener)
+        listener((const u8*)start, end - start);
+}
+
+bool mem_gpu_read_only(const void* addr) {
+    AcquireSRWLockShared(&g_mem.range_lock);
+    RangeSlot* s = find_range_locked(addr);
+    bool read_only = s && s->gpu_read_only &&
+                     bit_get(s->gpu_read_only, (u64)((const u8*)addr - s->info.base) >> MEM_PAGE_SHIFT);
+    ReleaseSRWLockShared(&g_mem.range_lock);
+    return read_only;
 }
 
 static void fill_address_requirements(const MemAddressLimits& limits, MEM_ADDRESS_REQUIREMENTS* req) {
@@ -1293,6 +1368,7 @@ bool mem_release(void* base) {
     } else {
         VirtualFree(s->info.base, 0, MEM_RELEASE);
     }
+    free(s->gpu_read_only);
     u64 size = s->info.size;
     *s = g_mem.ranges[--g_mem.range_count];
     ReleaseSRWLockExclusive(&g_mem.range_lock);

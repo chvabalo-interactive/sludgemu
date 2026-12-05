@@ -9,7 +9,9 @@
 // physical memory behind the page (every address showing the frame shares it), or to the page itself in
 // other graphics memory. Pages get tiles when a translation first reaches them, with the contents of
 // title memory; CPU writes to them are uploaded before the next submission; pages GPU work may write are
-// taken from the CPU after each submission and copied back when the CPU next touches them. A tile lasts
+// taken from the CPU after each submission and copied back when the CPU next touches them (once the work
+// handed to the GPU since is done), and from then on uploads of them send only the dwords the CPU changed.
+// Pages the title made GPU read-only are never taken: GPU work can't write them. A tile lasts
 // while a segment page maps it: once the title maps its frame nowhere the page tables reach, it goes back
 // to the pool, its contents first copied back to title memory if GPU work may have written them.
 

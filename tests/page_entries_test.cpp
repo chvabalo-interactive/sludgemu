@@ -307,7 +307,87 @@ static void test_model() {
     free(m);
 }
 
+// Applies runs from `now` onto `before` (what an upload of the changed dwords does to the tile's copy).
+static void apply_runs(u32* before, const u32* now, const PageRun* runs, u32 n) {
+    for (u32 r = 0; r < n; r++)
+        memcpy(before + runs[r].first, now + runs[r].first, runs[r].count * 4);
+}
+
+// Changed-dword uploads: runs are exact (an unchanged dword splits two changed ones, since the tile may hold
+// a newer value there), in order, cover every changed dword, and a whole rewrite is one run.
+static void test_page_diff() {
+    u32* before = (u32*)malloc(PT_PAGE_SIZE);
+    u32* now = (u32*)malloc(PT_PAGE_SIZE);
+    PageRun* runs = (PageRun*)malloc(PT_PAGE_MAX_RUNS * sizeof(PageRun));
+    if (!before || !now || !runs) {
+        CHECK(false);
+        return;
+    }
+    for (u32 i = 0; i < PT_PAGE_DWORDS; i++)
+        before[i] = now[i] = i * 2654435761u;
+    CHECK(page_diff(now, before, runs) == 0);
+
+    // Edges and neighbours: the first dword, an odd run (pairs are compared at once), the last dword.
+    now[0] ^= 1;
+    now[5] ^= 1;
+    now[6] ^= 1;
+    now[7] ^= 1;
+    now[9] ^= 1; // dword 8 unchanged splits the runs
+    now[PT_PAGE_DWORDS - 1] ^= 1;
+    u32 n = page_diff(now, before, runs);
+    CHECK(n == 4);
+    CHECK(runs[0].first == 0 && runs[0].count == 1);
+    CHECK(runs[1].first == 5 && runs[1].count == 3);
+    CHECK(runs[2].first == 9 && runs[2].count == 1);
+    CHECK(runs[3].first == PT_PAGE_DWORDS - 1 && runs[3].count == 1);
+    apply_runs(before, now, runs, n);
+    CHECK(memcmp(before, now, PT_PAGE_SIZE) == 0);
+
+    // Alternating dwords: the most runs a page has.
+    for (u32 i = 0; i < PT_PAGE_DWORDS; i += 2)
+        now[i] ^= 0x80000000u;
+    n = page_diff(now, before, runs);
+    CHECK(n == PT_PAGE_MAX_RUNS);
+    CHECK(runs[n - 1].first == PT_PAGE_DWORDS - 2 && runs[n - 1].count == 1);
+    apply_runs(before, now, runs, n);
+    CHECK(memcmp(before, now, PT_PAGE_SIZE) == 0);
+
+    // The title rewrote all of it: one run, the whole page.
+    for (u32 i = 0; i < PT_PAGE_DWORDS; i++)
+        now[i] = ~before[i];
+    n = page_diff(now, before, runs);
+    CHECK(n == 1 && runs[0].first == 0 && runs[0].count == PT_PAGE_DWORDS);
+
+    // Random changes: applying the runs makes the copies equal, and nothing unchanged is in a run.
+    memcpy(now, before, PT_PAGE_SIZE);
+    u32 r = 12345;
+    for (u32 round = 0; round < 50; round++) {
+        for (u32 k = 0; k < 40; k++) {
+            r = r * 1103515245u + 12345u;
+            u32 at = (r >> 8) % PT_PAGE_DWORDS;
+            now[at] += 1 + (r & 7);
+        }
+        n = page_diff(now, before, runs);
+        u32 last_end = 0;
+        bool exact = true;
+        for (u32 k = 0; k < n; k++) {
+            exact =
+                exact && runs[k].count && runs[k].first >= last_end && (k == 0 || runs[k].first > last_end);
+            for (u32 d = runs[k].first; d < runs[k].first + runs[k].count; d++)
+                exact = exact && now[d] != before[d];
+            last_end = runs[k].first + runs[k].count;
+        }
+        CHECK(exact);
+        apply_runs(before, now, runs, n);
+        CHECK(memcmp(before, now, PT_PAGE_SIZE) == 0);
+    }
+    free(before);
+    free(now);
+    free(runs);
+}
+
 void test_page_entries() {
+    test_page_diff();
     test_entry_encoding();
     test_counts_across_segments_and_aliases();
     test_moves_and_replacements();

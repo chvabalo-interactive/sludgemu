@@ -39,6 +39,8 @@ enum MemRangeFlags : u32 {
     // Graphics memory the CPU writes but never reads back (on the console: write-combined, GPU
     // noncoherent, GPU-cached). Its GPU copy lives in video memory (see gpu/page_tables.cpp).
     MEM_RANGE_GPU_LOCAL = 1u << 6,
+    // Some pages of the range are GPU read-only (see mem_set_gpu_protection); never cleared once set.
+    MEM_RANGE_GPU_READ_ONLY = 1u << 7,
 };
 
 // Description of a tracked range. Ranges can be released by another thread at any time, so they
@@ -258,6 +260,18 @@ void mem_set_taken_listener(MemTakenListener listener);
 // True if this call took every page of the range (none was taken already).
 bool mem_take_pages(const void* base, u64 size);
 void mem_give_pages(const void* base, u64 size);
+
+// GPU protection of graphics memory, per page: titles give pieces of a range a graphics protection of their
+// own, and GPU work can't write pages the title made GPU read-only (on the console such a write faults), so
+// the GPU's copy of them never needs to go back to the CPU. Pages are writable until recorded otherwise.
+// Records [base, base + size) (clipped to the range holding `base`) as GPU read-only or writable: a page
+// partly read-only stays writable (another piece may share it), except the range's last page. A change to
+// pages that may already be mapped is reported to the protection listener.
+void mem_set_gpu_protection(const void* base, u64 size, bool read_only);
+// Whether the title made the page at `addr` GPU read-only.
+bool mem_gpu_read_only(const void* addr);
+// Called (no memory locks held) after the GPU protection of pages in [base, base + size) changed.
+void mem_set_gpu_protection_listener(MemMappingListener listener);
 
 // Changes the host protection used for future mappings in the range containing `addr`. A range given
 // CPU access this way is CPU-accessible from then on (MEM_RANGE_CPU_ACCESS).

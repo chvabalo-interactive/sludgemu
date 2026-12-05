@@ -64,10 +64,14 @@ A tiled page the CPU can reach (through any address showing its frame) has two c
   reported and uploaded the same way.
 - **GPU writes** go to the tile. Pages GPU work may write (unordered access views, copy destinations,
   query resolves) are taken from the CPU at each submission (no access, `mem_take_pages`); the first
-  CPU access waits for the GPU and copies the tile back. Shared memory is windowed, so this is rare.
-  Every buffer view is an unordered access view on desktop (translated programs read buffers through
-  read-write views), but views the title made to read (shader resource and constant buffer views)
-  leave their pages read-only to the GPU.
+  CPU access waits for the work handed to the GPU since the page was taken (never for work held back
+  until the CPU signals something, which could wait for that very thread) and copies the tile back.
+  From then on the page keeps a snapshot of what its tile holds, and its next upload sends only the
+  dwords the CPU changed: GPU work still in flight may write the rest of the tile. Shared memory is
+  windowed, so this is rare. Every buffer view is an unordered access view on desktop (translated
+  programs read buffers through read-write views), but views the title made to read (shader resource
+  and constant buffer views) leave their pages read-only to the GPU, and so do pages the title gave a
+  read-only graphics protection (GPU writes there would fault on console), whatever views reach them.
 - **Small values the CPU polls** (fence values, counters written at the end of work) are written to
   title memory through a window as well as to the page tables.
 
