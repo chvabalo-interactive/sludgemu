@@ -19,8 +19,9 @@
 // twin as the title asks. Desktop copies whole subresources between textures of one typeless format,
 // whatever their flags (tests/depth_twins_test.cpp checks it under the debug layer).
 //
-// Single-plane depth formats only (16 and 32 bits): depth-stencil textures and multisampled ones keep null
-// UAV views for now (logged once per format).
+// 16- and 32-bit depth, and 32-bit depth with stencil (the twin holds its depth plane, copied subresource by
+// subresource): 24-bit depth with stencil, which no colour format copies as it is, and multisampled textures
+// keep null UAV views for now (logged once per format).
 //
 // This file holds what doesn't need console objects (the decisions, barriers and copies), so tests run it;
 // hle/d3d12/resource.cpp makes the twins, barriers.cpp, views.cpp and command_list_work.cpp use them.
