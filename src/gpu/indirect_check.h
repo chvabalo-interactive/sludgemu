@@ -25,6 +25,9 @@
 //   draw           - INDIRECT_CHECK_MAX_VERTICES or more vertices per instance.
 //   both draws     - instance counts are clamped so that vertices times instances stay at most
 //                    INDIRECT_CHECK_MAX_DRAWN.
+// Records of empty work (no indices, vertices, instances or groups) are written as all zeros and not
+// counted: producers write them for culled work and leave the other fields as they were, and desktop
+// hardware, unlike console hardware, may walk a billion instances of a draw of no vertices.
 // Nothing on desktop or console limits draw sizes, but a record that size isn't one the title wrote: it is
 // what a producer left in memory it didn't fill (float bits read as counts), and a draw of billions of
 // vertices outlives the GPU's timeout. The bounds sit far above what one console draw does.

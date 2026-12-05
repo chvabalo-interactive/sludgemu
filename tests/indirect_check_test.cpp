@@ -494,9 +494,9 @@ void test_indirect_check() {
         0x38f4, big,   big, // zeroed
         65535,  65536, 1,   // zeroed: Y one past the limit
         65535,  1,     1,   // the limit
-        0,      70000, 1,   // zeroed: no groups, but a dimension past the limit
+        0,      70000, 1,   // no groups: written as zeros, not counted, whatever the other dimensions
     };
-    expect(t, "dispatches", INDIRECT_CHECK_DISPATCH, dispatches, 5, 16, 5, ~0u, 6 + 65535, 3);
+    expect(t, "dispatches", INDIRECT_CHECK_DISPATCH, dispatches, 5, 16, 5, ~0u, 6 + 65535, 2);
     // Wider than 65535 groups in X: run where the hardware runs such grids, up to 2^20 groups in all.
     if (gpu_indirect_check_wide_dispatch()) {
         const u32 wide[] = {
@@ -525,9 +525,10 @@ void test_indirect_check() {
         0x34800000, 0x38f4, 0,          0, 0, // zeroed
         60,         1,      50,         0, 0, // zeroed: one index past the end
         10,         1,      0xfffffff8, 0, 0, // zeroed: the sum wraps
-        0x7fffffff, 0,      0,          0, 0, // no instances: no work, kept
+        0x7fffffff, 0,      0,          0, 0, // no instances: no work, written as zeros, not counted
+        0,      0x6f8f6e17, 0x3c000000, 0, 0x3c000000, // no indices: the same, whatever the rest holds
     };
-    expect(t, "indexed draws", INDIRECT_CHECK_DRAW_INDEXED, draws, 6, 24, 6, ~0u, 200, 3);
+    expect(t, "indexed draws", INDIRECT_CHECK_DRAW_INDEXED, draws, 7, 24, 7, ~0u, 200, 3);
 
     // Draws: vertex count, instances, first vertex, first instance.
     const u32 plain[] = {
@@ -535,9 +536,10 @@ void test_indirect_check() {
         30,             3,      0, 0, // 90 vertices
         0x34800000,     0x38f4, 0, 0, // zeroed: a vertex count far past any draw
         1u << 23,       1,      0, 0, // zeroed: the first count refused
-        (1u << 23) - 1, 0,      0, 0, // no instances: no work, kept
+        (1u << 23) - 1, 0,      0, 0, // no instances: no work, written as zeros, not counted
+        0, 0x6f8f6e17, 0x3c000000, 0x3c000000, // no vertices and float bits for the rest: the same
     };
-    expect(t, "draws", INDIRECT_CHECK_DRAW, plain, 5, 20, 5, ~0u, 190, 2);
+    expect(t, "draws", INDIRECT_CHECK_DRAW, plain, 6, 20, 6, ~0u, 190, 2);
     // A float-bits instance count is clamped to INDIRECT_CHECK_MAX_DRAWN vertices in all (counted on the GPU).
     const u32 many[] = {4, 0x38f40000, 0, 0, 2, 3, 0, 0};
     expect(t, "draws with instances clamped", INDIRECT_CHECK_DRAW, many, 2, 16, 2, ~0u,
@@ -549,10 +551,11 @@ void test_indirect_check() {
             0x38f4, big, big, // zeroed
             3,      2,   1,   // zeroed: two rows
             70000,  1,   1,   // zeroed: a row longer than desktop dispatches take
-            0,      4,   4,   // no groups: kept
+            0,      4,   4,   // no groups: written as zeros, not counted
+            0,      big, 1,   // the same
             65535,  1,   1,   // the limit
         };
-        expect(t, "mesh dispatches", INDIRECT_CHECK_DISPATCH_MESH, meshes, 6, 12, 6, ~0u, 5 + 65535, 3);
+        expect(t, "mesh dispatches", INDIRECT_CHECK_DISPATCH_MESH, meshes, 7, 12, 7, ~0u, 5 + 65535, 3);
     }
 
     // Batched checks need the batch pass's signature, which every desktop device with ExecuteIndirect makes.

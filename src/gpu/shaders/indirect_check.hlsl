@@ -3,8 +3,10 @@
 // title's memory to a buffer of our own, records outside the limits zeroed, and counts what it zeroed.
 // ExecuteIndirect then reads the copies and the count written here.
 //
-// Records whose work is empty (a zero count of indices, instances or groups) are kept as they are:
-// they do nothing, and producers write them on purpose (culled work).
+// Records whose work is empty (a zero count of indices, vertices, instances or groups) are written as
+// all zeros, not counted: producers write them on purpose (culled work), but their other fields may be
+// anything, and desktop hardware doesn't skip them the way console hardware does (a draw of no vertices
+// and a billion instances outlives the GPU's timeout).
 //
 // One thread per record.
 
@@ -67,11 +69,14 @@ void cs_main(uint3 id : SV_DispatchThreadID) {
         uint first_instance = src.Load(at + 16);
         // Indices past the bound index buffer: the record isn't one the title meant (leftover data).
         bool work = r.x != 0 && r.y != 0;
-        if (work && (r.z > p.index_limit || r.x > p.index_limit - r.z)) {
+        if (!work) {
+            r = uint4(0, 0, 0, 0);
+            first_instance = 0;
+        } else if (r.z > p.index_limit || r.x > p.index_limit - r.z) {
             r = uint4(0, 0, 0, 0);
             first_instance = 0;
             zeroed.InterlockedAdd(KIND_DRAW_INDEXED * 4, 1);
-        } else if (work && clamp_instances(r.x, r.y) != r.y) {
+        } else if (clamp_instances(r.x, r.y) != r.y) {
             r.y = clamp_instances(r.x, r.y);
             zeroed.InterlockedAdd(KIND_DRAW_INDEXED * 4, 1);
         }
@@ -83,10 +88,12 @@ void cs_main(uint3 id : SV_DispatchThreadID) {
         // Vertex count, instance count, first vertex, first instance.
         uint4 r = src.Load4(at);
         bool work = r.x != 0 && r.y != 0;
-        if (work && r.x >= MAX_VERTICES) {
+        if (!work) {
+            r = uint4(0, 0, 0, 0);
+        } else if (r.x >= MAX_VERTICES) {
             r = uint4(0, 0, 0, 0);
             zeroed.InterlockedAdd(KIND_DRAW * 4, 1);
-        } else if (work && clamp_instances(r.x, r.y) != r.y) {
+        } else if (clamp_instances(r.x, r.y) != r.y) {
             r.y = clamp_instances(r.x, r.y);
             zeroed.InterlockedAdd(KIND_DRAW * 4, 1);
         }
@@ -94,6 +101,10 @@ void cs_main(uint3 id : SV_DispatchThreadID) {
         return;
     }
     uint3 g = src.Load3(at);
+    if (g.x == 0 || g.y == 0 || g.z == 0) {
+        dst.Store3(i * 12, uint3(0, 0, 0));
+        return;
+    }
     bool outside = max(g.x, max(g.y, g.z)) > MAX_GROUPS_PER_DIMENSION;
 #ifdef WIDE_DISPATCH_X
     // Y and Z within the limit keep y * z below 2^32.
@@ -101,7 +112,7 @@ void cs_main(uint3 id : SV_DispatchThreadID) {
         outside = g.x > MAX_WIDE_GROUPS || g.y * g.z > MAX_WIDE_GROUPS / g.x;
 #endif
     // Console mesh dispatches are one row of groups (see list_dispatch_mesh).
-    if (p.kind == KIND_DISPATCH_MESH && g.x != 0 && g.y != 0 && g.z != 0)
+    if (p.kind == KIND_DISPATCH_MESH)
         outside = outside || g.y != 1 || g.z != 1;
     if (outside) {
         g = uint3(0, 0, 0);
