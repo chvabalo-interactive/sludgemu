@@ -3,10 +3,10 @@
 // there), so that they can be made before the title starts (gpu/pipeline_warmup.h). A new generation's
 // book starts as a copy of the previous one's (pipeline_book_open).
 //
-// Drivers keep compiled pipelines in disk caches of their own; making a pipeline once fills it, and
-// making it again later (in any process of the same executable on the same driver) is quick. The
-// title creates hundreds of compute pipelines at once and its dispatches wait for them, while the
-// largest take the driver many seconds each: a cold driver cache stalls the title for minutes.
+// Compiled pipelines are kept in the pipeline store (gpu/pipeline_store.h): making a pipeline once keeps
+// it, and making it again later (in any process, on the same driver) is quick. The title creates
+// hundreds of compute pipelines at once and its dispatches wait for them, while the largest take the
+// driver many seconds each to compile: without them kept, the title stalls for minutes.
 //
 // One entry per desktop pipeline (the title pipeline's identity and its desktop root signature): the
 // compute program's key in the shader cache, whether a dispatch used it, and the longest creation the
@@ -26,8 +26,9 @@
 // generation, so recipes carry over to new generations as compute entries do. Recorded in the order first
 // drawn; the warm-up makes them in that order, after the compute pipelines.
 //
-// Also here: the warm log, the entries made by helper processes for one driver (its fingerprint), so
-// that each is made once per driver, and those that failed or hung are never tried again for it.
+// Also here: the warm log, the entries that failed or hung a helper process for one driver (its
+// fingerprint), never tried again for it. What is made for a driver is what the pipeline store holds
+// (gpu/pipeline_store.h).
 
 #pragma once
 
@@ -169,10 +170,11 @@ u32 book_warm_order(const PipelineBook* book, const WarmSet* done, u32* out);
 u32 book_recipe_warm_order(const PipelineBook* book, const WarmSet* done, u32* out);
 
 // The warm log: a header naming the driver (its fingerprint), then fixed-size records of entry IDs with
-// what became of them.
+// what became of them. Only failures are recorded now: a pipeline is made when the pipeline store
+// (gpu/pipeline_store.h) holds it; records of made ones from earlier runs are skipped when read.
 enum WarmOutcome : u32 {
-    WARM_OUTCOME_MADE = 1,
-    WARM_OUTCOME_BAD = 2, // failed, crashed or hung its helper: never tried again for this driver
+    WARM_OUTCOME_MADE = 1, // no longer written
+    WARM_OUTCOME_BAD = 2,  // failed, crashed or hung its helper: never tried again for this driver
 };
 
 #define WARM_LOG_HEADER_BYTES 16
@@ -180,8 +182,8 @@ enum WarmOutcome : u32 {
 
 void warm_log_encode_header(u64 fingerprint, u8* out);
 void warm_log_encode(u64 id, WarmOutcome outcome, u64 fingerprint, u8* out);
-// Reads a warm log into `set`. Returns the size of its valid part: 0 when the header is missing or names
-// another driver (the log starts over: everything is made again for the new driver).
+// Reads the failures of a warm log into `set`. Returns the size of its valid part: 0 when the header is
+// missing or names another driver (the log starts over for the new driver).
 usize warm_log_decode(const u8* data, usize size, u64 fingerprint, WarmSet* set);
 
 // --- files ---
@@ -226,17 +228,8 @@ const PipelineBook* pipeline_book_hold();
 void pipeline_book_release();
 
 // The warm log of `folder` for the driver `fingerprint`: false if another process owns it (it is warming
-// or running the title with this cache). Fills `done` with what it holds (sorted). Kept open for the
-// run: pipelines the title's process makes are made for this driver too.
+// or running the title with this cache). Fills `done` with the failures it holds (sorted). Kept open for
+// the run.
 bool warm_log_open(const wchar_t* folder, u64 fingerprint, WarmSet* done);
 bool warm_log_append(u64 id, WarmOutcome outcome);
 void warm_log_close();
-
-// Whether the entry is made (or bad) for the driver of the open warm log; true while none is open
-// (there is nothing to note then).
-bool pipeline_warm_has(u64 id);
-// Whether the open warm log holds the entry (false while none is open).
-bool pipeline_warm_made(u64 id);
-// This process made the entry's pipeline: the driver has it cached, so later runs on this driver
-// don't make it again before the title starts.
-void pipeline_warm_note(u64 id);

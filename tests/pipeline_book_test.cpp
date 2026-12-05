@@ -132,17 +132,18 @@ static void test_warm_log() {
     warm_log_encode_header(driver_a, data);
     warm_log_encode(111, WARM_OUTCOME_MADE, driver_a, data + 16);
     warm_log_encode(222, WARM_OUTCOME_BAD, driver_a, data + 16 + 24);
-    warm_log_encode(333, WARM_OUTCOME_MADE, driver_a, data + 16 + 48);
+    warm_log_encode(333, WARM_OUTCOME_BAD, driver_a, data + 16 + 48);
 
+    // Failures are read; records of made pipelines (from before the pipeline store) are skipped.
     WarmSet set = {};
     CHECK(warm_log_decode(data, sizeof(data), driver_a, &set) == sizeof(data));
     warm_set_sort(&set);
-    CHECK(warm_set_has(&set, 111) && warm_set_has(&set, 222) && warm_set_has(&set, 333));
+    CHECK(!warm_set_has(&set, 111) && warm_set_has(&set, 222) && warm_set_has(&set, 333));
     CHECK(!warm_set_has(&set, 444));
     set.ids.release();
     // Torn: the last record cut short.
     CHECK(warm_log_decode(data, sizeof(data) - 3, driver_a, &set) == 16 + 48);
-    CHECK(set.ids.count == 2);
+    CHECK(set.ids.count == 1);
     set.ids.release();
     // Another driver: nothing counts, everything is made again.
     CHECK(warm_log_decode(data, sizeof(data), driver_b, &set) == 0);
@@ -334,17 +335,13 @@ static void test_files() {
     CHECK(warm_log_append(500, WARM_OUTCOME_MADE));
     CHECK(warm_log_append(501, WARM_OUTCOME_BAD));
     warm_log_close();
+    // Only failures are read back: what is made is what the pipeline store holds.
     CHECK(warm_log_open(folder, 0xD1, &done));
-    CHECK(warm_set_has(&done, 500) && warm_set_has(&done, 501));
-    // Pipelines the title's process makes count as made for this driver, noted once.
-    CHECK(pipeline_warm_has(500) && pipeline_warm_has(501) && !pipeline_warm_has(502));
-    pipeline_warm_note(502);
-    pipeline_warm_note(502);
-    CHECK(pipeline_warm_has(502));
+    CHECK(done.ids.count == 1 && !warm_set_has(&done, 500) && warm_set_has(&done, 501));
+    CHECK(warm_log_append(502, WARM_OUTCOME_BAD));
     warm_log_close();
-    CHECK(pipeline_warm_has(503)); // no warm log open: nothing to note
     CHECK(warm_log_open(folder, 0xD1, &done));
-    CHECK(done.ids.count == 3 && warm_set_has(&done, 502));
+    CHECK(done.ids.count == 2 && warm_set_has(&done, 502));
     warm_log_close();
     done.ids.release();
     // Another process holding it (warming, or running a title with this cache): refused.
@@ -771,16 +768,6 @@ static void test_recipe_files() {
     pipeline_book_open(root, folder, gen2, nullptr);
     CHECK(pipeline_book_driver_ms(1) == 2500);
     pipeline_book_close();
-
-    // The warm log tells what this driver has: made by the warm-up or the title's process.
-    WarmSet done = {};
-    CHECK(!pipeline_warm_made(book_recipe_id(r))); // no warm log open
-    CHECK(warm_log_open(folder, 0xD1, &done));
-    CHECK(!pipeline_warm_made(book_recipe_id(r)));
-    pipeline_warm_note(book_recipe_id(r));
-    CHECK(pipeline_warm_made(book_recipe_id(r)));
-    warm_log_close();
-    done.ids.release();
 
     for (u32 i = 0; i < 2; i++) {
         generation_folder(folder, root, gens[i]);

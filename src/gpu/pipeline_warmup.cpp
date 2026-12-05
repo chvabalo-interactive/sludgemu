@@ -10,6 +10,7 @@
 #include "gpu/code_store.h"
 #include "gpu/gpu.h"
 #include "gpu/pipeline_book.h"
+#include "gpu/pipeline_store.h"
 #include "gpu/shader_cache.h"
 #include "gpu/shader_programs.h"
 #include "gpu/shader_schedule.h"
@@ -161,8 +162,7 @@ static void on_done(void* context, u32 index, WarmStatus status, u32 ms) {
     }
     c.finished++;
     if (status == WARM_MADE) {
-        c.made++;
-        warm_log_append(id, WARM_OUTCOME_MADE);
+        c.made++; // kept in the pipeline store by the helper
         // The time of a cold compile, which the book keeps the longest of (slow pipelines are scheduled
         // apart in the title's process).
         if (w->graphics) {
@@ -544,13 +544,14 @@ static bool run_phase(Warmup* w, ID3D12Device* device, const wchar_t* exe_path, 
             if (!w->graphics) {
                 const BookPipeline& p = w->entries[i];
                 const BookSignature* s = book_find_signature(book, p.signature);
-                e = {p.program, p.code_size, book->blobs.data + s->offset, s->size};
+                e = {book_entry_id(p), p.program, p.code_size, book->blobs.data + s->offset, s->size};
                 dispatched += (p.flags & BOOK_DISPATCHED) != 0;
                 continue;
             }
             const BookRecipe& r = w->recipes[i];
             const D3D12_SHADER_BYTECODE* gs = geometry[i];
             const BookSignature* s = book_find_signature(book, r.signature);
+            e.key = book_recipe_id(r);
             e.program = r.programs[0];
             e.code_size = r.code_sizes[0];
             e.signature = book->blobs.data + s->offset;
@@ -633,16 +634,8 @@ void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path) {
         static_samplers_note_signature(signatures->blobs.data + s.offset, s.size);
     }
     pipeline_book_release();
-    // What the driver's cache holds depends on the DXIL (the generation), the driver, the executable
-    // (drivers keep pipelines per executable path, while the shader cache is per title: another copy of
-    // sludgemu with the same translator shares it, and finds the driver's cache cold), and the static
-    // samplers created before the pipelines (their places in the driver's sampler table are compiled in).
-    wchar_t exe[MAX_PATH];
-    u32 exe_chars = 0;
-    for (; exe_path[exe_chars] && exe_chars < MAX_PATH - 1; exe_chars++)
-        exe[exe_chars] = towlower(exe_path[exe_chars]);
-    u64 what[4] = {shader_cache_generation(), gpu_driver_fingerprint(),
-                   book_hash(exe, exe_chars * sizeof(wchar_t)), static_samplers_digest()};
+    // Whether a pipeline fails depends on its DXIL (the generation) and the driver.
+    u64 what[2] = {shader_cache_generation(), gpu_driver_fingerprint()};
     u64 fingerprint = book_hash(what, sizeof(what));
     WarmSet done = {};
     if (!warm_log_open(shader_cache_folder(), fingerprint, &done)) {
@@ -655,6 +648,18 @@ void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path) {
     w.display_name = display_name && display_name[0] ? display_name : L"sludgemu";
     const PipelineBook* book = pipeline_book_hold();
     u32 recorded = book->pipelines.count, recorded_recipes = book->recipes.count;
+    // Made: the pipeline store holds them (besides the failures the warm log lists, never tried again).
+    for (u32 i = 0; i < recorded; i++) {
+        u64 id = book_entry_id(book->pipelines[i]);
+        if (pipeline_store_has(id))
+            done.ids.push(id);
+    }
+    for (u32 i = 0; i < recorded_recipes; i++) {
+        u64 id = book_recipe_id(book->recipes[i]);
+        if (pipeline_store_has(id))
+            done.ids.push(id);
+    }
+    warm_set_sort(&done);
     u32* order =
         (u32*)malloc(((usize)(recorded > recorded_recipes ? recorded : recorded_recipes) + 1) * sizeof(u32));
     u32 ordered = order ? book_warm_order(book, &done, order) : 0;

@@ -932,6 +932,7 @@ void test_shader_schedule();
 void test_pipeline_book();
 void test_code_store();
 void test_warm_pool();
+void test_pipeline_store();
 void test_graphics_pipeline();
 void test_submission();
 void test_command_args();
@@ -994,6 +995,7 @@ int main() {
     test_pipeline_book();
     test_code_store();
     test_warm_pool();
+    test_pipeline_store();
     test_graphics_pipeline();
     test_submission();
     test_command_args();

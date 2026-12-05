@@ -545,7 +545,10 @@ usize warm_log_decode(const u8* data, usize size, u64 fingerprint, WarmSet* set)
         if (r.check != fnv(&r, 16, FNV_BASIS ^ fingerprint) ||
             (r.outcome != WARM_OUTCOME_MADE && r.outcome != WARM_OUTCOME_BAD))
             break;
-        set->ids.push(r.id);
+        // What is made is what the pipeline store holds: records of made pipelines (written before the
+        // store, when the driver's cache was relied on) say nothing any more.
+        if (r.outcome == WARM_OUTCOME_BAD)
+            set->ids.push(r.id);
     }
     return at;
 }
@@ -1071,23 +1074,4 @@ void warm_log_close() {
     g_book.warm_added.release();
     ReleaseSRWLockExclusive(&g_book.lock);
     ReleaseSRWLockExclusive(&g_book.file_lock);
-}
-
-bool pipeline_warm_has(u64 id) {
-    AcquireSRWLockShared(&g_book.lock);
-    bool has = g_book.warm == INVALID_HANDLE_VALUE || warm_known(id);
-    ReleaseSRWLockShared(&g_book.lock);
-    return has;
-}
-
-bool pipeline_warm_made(u64 id) {
-    AcquireSRWLockShared(&g_book.lock);
-    bool made = g_book.warm != INVALID_HANDLE_VALUE && warm_known(id);
-    ReleaseSRWLockShared(&g_book.lock);
-    return made;
-}
-
-void pipeline_warm_note(u64 id) {
-    if (!pipeline_warm_has(id))
-        warm_log_append(id, WARM_OUTCOME_MADE);
 }

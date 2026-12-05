@@ -937,9 +937,11 @@ void console_pipeline_report_skip(ConsolePipelineState* pso, bool graphics) {
 }
 
 // The desktop pipeline of a vertex or mesh pipeline drawn to `o`, described as the warm-up's helpers
-// describe it (gpu/graphics_pipeline.h): the driver's cache serves only identical descriptions.
+// describe it (gpu/graphics_pipeline.h): drivers take kept blobs (gpu/pipeline_store.h) only for identical
+// descriptions.
 static ID3D12PipelineState* create_graphics(const ConsolePipelineState* pso, const PipelineOutputs& o,
-                                            ID3D12RootSignature* signature, HRESULT* result) {
+                                            ID3D12RootSignature* signature, u64 key, HRESULT* result,
+                                            PipelineOrigin* origin) {
     const ShaderBinary& first = pso->programs[0]->binary;
     const ShaderBinary* ps = pso->programs[1] ? &pso->programs[1]->binary : nullptr;
     const D3D12_SHADER_BYTECODE* gs = nullptr;
@@ -953,7 +955,7 @@ static ID3D12PipelineState* create_graphics(const ConsolePipelineState* pso, con
     GraphicsPipelineDesc d;
     graphics_pipeline_describe(pso->fixed, o, pso->mesh, signature, first, ps, gs, &d);
     ID3D12PipelineState* desktop = nullptr;
-    HRESULT hr = graphics_pipeline_create(d, &desktop);
+    HRESULT hr = graphics_pipeline_create(d, key, &desktop, origin);
     *result = hr;
     if (FAILED(hr) && hr != E_OUTOFMEMORY) // out of memory: build_variant tries again
         LOG_W("d3d12", "creating a translated %s pipeline failed (0x%08lx): %s %016llx ps %016llx",
@@ -964,13 +966,13 @@ static ID3D12PipelineState* create_graphics(const ConsolePipelineState* pso, con
 }
 
 static ID3D12PipelineState* create_compute(const ConsolePipelineState* pso, ID3D12RootSignature* signature,
-                                           HRESULT* result) {
+                                           u64 key, HRESULT* result, PipelineOrigin* origin) {
     const ShaderBinary& cs = pso->programs[0]->binary;
     D3D12_COMPUTE_PIPELINE_STATE_DESC d = {};
     d.pRootSignature = signature;
     d.CS = {cs.dxil, cs.dxil_size};
     ID3D12PipelineState* desktop = nullptr;
-    HRESULT hr = g_device->CreateComputePipelineState(&d, IID_PPV_ARGS(&desktop));
+    HRESULT hr = pipeline_store_make_compute(g_device, d, key, &desktop, origin);
     *result = hr;
     if (FAILED(hr) && hr != E_OUTOFMEMORY)
         LOG_W("d3d12", "creating a translated compute pipeline failed (0x%08lx): cs %016llx",
@@ -1033,6 +1035,8 @@ static PipelineVariant* add_variant(ConsolePipelineState* pso, const PipelineOut
 }
 
 static void note_compute_pipeline(ConsolePipelineState* pso, ID3DBlob* signature, u32 driver_ms);
+static void count_pipeline(bool compute, PipelineOrigin origin, u32 driver_ms);
+static u64 store_key(const ConsolePipelineState* pso, const PipelineOutputs& outputs, ID3DBlob* serialized);
 static void note_graphics_pipeline(const ConsolePipelineState* pso, const PipelineOutputs& outputs,
                                    ID3DBlob* signature, u32 driver_ms);
 
@@ -1075,13 +1079,20 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
         // Timed for the pipeline book: the longest of these decide what is made before titles start.
         LARGE_INTEGER start, end, frequency;
         QueryPerformanceCounter(&start);
+        u64 key = store_key(pso, v->outputs, serialized);
+        PipelineOrigin origin = PIPELINE_COMPILED;
         if (pso->compute)
-            desktop = create_compute(pso, signature, &hr);
+            desktop = create_compute(pso, signature, key, &hr, &origin);
         else
-            desktop = create_graphics(pso, v->outputs, signature, &hr);
+            desktop = create_graphics(pso, v->outputs, signature, key, &hr, &origin);
         QueryPerformanceCounter(&end);
         QueryPerformanceFrequency(&frequency);
         u32 driver_ms = (u32)((end.QuadPart - start.QuadPart) * 1000 / frequency.QuadPart);
+        if (desktop)
+            count_pipeline(pso->compute, origin, driver_ms);
+        // Times of pipelines made from the store say nothing of what compiling them costs.
+        if (origin == PIPELINE_FROM_STORE)
+            driver_ms = 0;
         if (desktop && serialized && pso->compute)
             note_compute_pipeline(pso, serialized, driver_ms);
         else if (desktop && serialized)
@@ -1615,19 +1626,15 @@ struct BookJob {
 static void book_job(void* context) {
     BookJob* job = (BookJob*)context;
     pipeline_book_note(job->entry, job->blob_size ? job + 1 : nullptr, job->blob_size);
-    if (job->entry.program)
-        pipeline_warm_note(book_entry_id(job->entry)); // made here: cached by the driver
     free(job);
 }
 
-// Queues a note for the book (and, for a pipeline made, the warm log), which writes the files: in the
-// background (the write may block, and this may be a title thread or a worker whose next job a draw
-// waits for).
+// Queues a note for the book, which writes its file: in the background (the write may block, and this
+// may be a title thread or a worker whose next job a draw waits for).
 static void queue_book_note(const BookPipeline& entry, const void* blob, u32 blob_size) {
     // A signature the book lacks is noted even when the entry is known (an earlier note of it was lost).
     bool new_signature = blob && pipeline_book_needs_signature(entry.signature, blob_size);
-    if (!new_signature && !pipeline_book_would_change(entry) &&
-        (!entry.program || pipeline_warm_has(book_entry_id(entry))))
+    if (!new_signature && !pipeline_book_would_change(entry))
         return; // nearly always, past the first run: nothing to allocate or write
     if (!new_signature)
         blob = nullptr;
@@ -1669,25 +1676,50 @@ static void note_dispatched(const ConsolePipelineState* pso) {
     queue_book_note(entry, nullptr, 0);
 }
 
-// Graphics pipelines made, by what the warm log knew of them and how long the driver took: the driver's
-// cache can't be asked, but a pipeline it has takes it milliseconds, so one made in under
-// CACHE_HIT_MS counts as served from its cache. Pipelines the warm log has (the warm-up made them, or an
-// earlier run) that still take long mean the warm-up's descriptions differ from this process's.
-#define CACHE_HIT_MS          50
-#define GRAPHICS_REPORT_EVERY 256
+// Pipelines made, by kind and origin (gpu/pipeline_store.h), reported every PIPELINE_REPORT_EVERY: those
+// compiled are what the warm-up hadn't made (new to the book, or not reached in its time).
+#define PIPELINE_REPORT_EVERY 256
 
-static volatile long g_graphics_made;
-static volatile long g_graphics_counts[4]; // [made before for this driver][served from the cache]
+static volatile long g_pipelines_made;
+static volatile long g_pipeline_counts[2][3]; // [graphics, compute][PipelineOrigin]
+static volatile LONG64 g_pipeline_ms[2];      // [from the store, compiled]: driver time
 
-static void count_graphics_pipeline(bool warmed, u32 driver_ms) {
-    InterlockedIncrement(&g_graphics_counts[(warmed ? 2 : 0) + (driver_ms < CACHE_HIT_MS ? 1 : 0)]);
-    if (InterlockedIncrement(&g_graphics_made) % GRAPHICS_REPORT_EVERY != 0)
+static void count_pipeline(bool compute, PipelineOrigin origin, u32 driver_ms) {
+    InterlockedIncrement(&g_pipeline_counts[compute ? 1 : 0][origin]);
+    InterlockedAdd64(&g_pipeline_ms[origin == PIPELINE_FROM_STORE ? 0 : 1], driver_ms);
+    if (InterlockedIncrement(&g_pipelines_made) % PIPELINE_REPORT_EVERY != 0)
         return;
-    LOG_I("d3d12",
-          "graphics pipelines made: %ld from the driver's cache (%ld of them made before for this driver), "
-          "%ld compiled (%ld of them made before for this driver: a description that differs)",
-          g_graphics_counts[1] + g_graphics_counts[3], g_graphics_counts[3],
-          g_graphics_counts[0] + g_graphics_counts[2], g_graphics_counts[2]);
+    const volatile long* g = g_pipeline_counts[0];
+    const volatile long* c = g_pipeline_counts[1];
+    LOG_I(
+        "d3d12",
+        "pipelines made: compute %ld from the pipeline store, %ld compiled (%ld of them refused from it); "
+        "graphics %ld from the store, %ld compiled (%ld refused); driver time %.1f s from the store, %.1f s "
+        "compiling",
+        c[PIPELINE_FROM_STORE], c[PIPELINE_COMPILED] + c[PIPELINE_REFUSED], c[PIPELINE_REFUSED],
+        g[PIPELINE_FROM_STORE], g[PIPELINE_COMPILED] + g[PIPELINE_REFUSED], g[PIPELINE_REFUSED],
+        g_pipeline_ms[0] / 1000.0, g_pipeline_ms[1] / 1000.0);
+}
+
+// The pipeline store's key of a variant (gpu/pipeline_store.h): its book entry or recipe ID, as the
+// warm-up's helpers key what they make. 0 (made, not kept) for pipelines the book can't name.
+static u64 store_key(const ConsolePipelineState* pso, const PipelineOutputs& outputs, ID3DBlob* serialized) {
+    if (!pso->identity || !serialized || !pso->programs[0])
+        return 0;
+    u64 signature = book_hash(serialized->GetBufferPointer(), serialized->GetBufferSize());
+    if (pso->compute) {
+        BookPipeline entry = {};
+        entry.identity = pso->identity;
+        entry.signature = signature;
+        return book_entry_id(entry);
+    }
+    BookRecipe r;
+    memset(&r, 0, sizeof(r));
+    r.identity = pso->identity;
+    r.signature = signature;
+    r.outputs = outputs;
+    r.flags = pso->mesh ? RECIPE_MESH : 0;
+    return book_recipe_id(r);
 }
 
 struct RecipeJob {
@@ -1698,7 +1730,6 @@ struct RecipeJob {
 static void recipe_job(void* context) {
     RecipeJob* job = (RecipeJob*)context;
     pipeline_book_note_recipe(job->recipe, job->blob_size ? job + 1 : nullptr, job->blob_size);
-    pipeline_warm_note(book_recipe_id(job->recipe)); // made here: cached by the driver
     free(job);
 }
 
@@ -1721,13 +1752,10 @@ static void note_graphics_pipeline(const ConsolePipelineState* pso, const Pipeli
     r.driver_ms = driver_ms;
     r.outputs = outputs;
     pipeline_fixed_normalize(pso->fixed, &r.fixed);
-    u64 id = book_recipe_id(r);
-    bool warmed = pipeline_warm_made(id);
-    count_graphics_pipeline(warmed, driver_ms);
     const void* blob = signature->GetBufferPointer();
     u32 blob_size = (u32)signature->GetBufferSize();
     bool new_signature = pipeline_book_needs_signature(r.signature, blob_size);
-    if (!new_signature && warmed && !pipeline_book_recipe_would_change(r))
+    if (!new_signature && !pipeline_book_recipe_would_change(r))
         return; // nearly always, once recorded: nothing to allocate or write
     RecipeJob* job = (RecipeJob*)malloc(sizeof(RecipeJob) + (new_signature ? blob_size : 0));
     if (!job)

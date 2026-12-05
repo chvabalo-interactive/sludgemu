@@ -163,7 +163,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
         GpuOptions helper = {};
         helper.device_only = true;
         gpu_set_options(helper);
-        return warm_helper_main(argv[2], argv[3], gpu_device());
+        return warm_helper_main(argv[2], argv[3], gpu_device(), gpu_driver_fingerprint());
     }
 
     Options opt;
@@ -243,7 +243,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     if (opt.trace_exec[0])
         crash_arm_exec_trace(opt.trace_exec);
 
-    // With the title mapped (its address ranges taken) and before its entry point: the driver's cache
+    // With the title mapped (its address ranges taken) and before its entry point: the pipeline store
     // is filled before the title's loads wait on it.
     if (!opt.no_warm_pipelines)
         pipeline_warmup_run(title.display_name, self_path);

@@ -389,15 +389,34 @@ bool graphics_pipeline_describe(const PipelineFixedState& fixed, const PipelineO
     return true;
 }
 
-HRESULT graphics_pipeline_create(const GraphicsPipelineDesc& desc, ID3D12PipelineState** out) {
-    *out = nullptr;
+// A mesh pipeline's stream with its cached blob after it.
+struct CachedMeshStream {
+    MeshPipelineStream stream;
+    StreamPart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO, D3D12_CACHED_PIPELINE_STATE> cached;
+};
+
+static HRESULT create_described(void* context, const D3D12_CACHED_PIPELINE_STATE& cached,
+                                ID3D12PipelineState** out) {
+    const GraphicsPipelineDesc& desc = *(const GraphicsPipelineDesc*)context;
     if (desc.mesh) {
-        if (!g_device2)
-            return E_NOINTERFACE;
-        D3D12_PIPELINE_STATE_STREAM_DESC stream = {sizeof(desc.stream), (void*)&desc.stream};
+        CachedMeshStream s;
+        s.stream = desc.stream;
+        s.cached.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO;
+        s.cached.value = cached;
+        D3D12_PIPELINE_STATE_STREAM_DESC stream = {
+            cached.CachedBlobSizeInBytes ? sizeof(s) : sizeof(s.stream), &s};
         return g_device2->CreatePipelineState(&stream, IID_PPV_ARGS(out));
     }
-    if (!g_device)
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC d = desc.vertex;
+    d.CachedPSO = cached;
+    return g_device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(out));
+}
+
+HRESULT graphics_pipeline_create(const GraphicsPipelineDesc& desc, u64 key, ID3D12PipelineState** out,
+                                 PipelineOrigin* origin) {
+    *out = nullptr;
+    *origin = PIPELINE_COMPILED;
+    if (desc.mesh ? !g_device2 : !g_device)
         return E_NOINTERFACE;
-    return g_device->CreateGraphicsPipelineState(&desc.vertex, IID_PPV_ARGS(out));
+    return pipeline_store_make(key, create_described, (void*)&desc, out, origin);
 }

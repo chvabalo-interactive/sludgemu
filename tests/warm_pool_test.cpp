@@ -159,15 +159,17 @@ void test_warm_pool() {
     _snwprintf(list, MAX_PATH, L"%swarm.list", shader_cache_folder());
     u8 garbage[64];
     memset(garbage, 0x3C, sizeof(garbage));
-    WarmListEntry good = {key, code_size, with_uav->GetBufferPointer(), (u32)with_uav->GetBufferSize()};
+    // Store keys 0: made, not kept (the pipeline store has tests of its own).
+    WarmListEntry good = {0, key, code_size, with_uav->GetBufferPointer(), (u32)with_uav->GetBufferSize()};
     WarmListEntry entries[ENTRIES] = {
         good,
-        {0xDEADull, code_size, with_uav->GetBufferPointer(), (u32)with_uav->GetBufferSize()}, // no program
-        {key, code_size, garbage, sizeof(garbage)},                                           // bad signature
+        {0, 0xDEADull, code_size, with_uav->GetBufferPointer(), (u32)with_uav->GetBufferSize()}, // no program
+        {0, key, code_size, garbage, sizeof(garbage)}, // bad signature
         good,
-        {key, code_size, empty->GetBufferPointer(), (u32)empty->GetBufferSize()}, // u0 missing: refused
+        {0, key, code_size, empty->GetBufferPointer(), (u32)empty->GetBufferSize()}, // u0 missing: refused
         good,
-        {key, code_size + 1, with_uav->GetBufferPointer(), (u32)with_uav->GetBufferSize()}, // another program
+        {0, key, code_size + 1, with_uav->GetBufferPointer(),
+         (u32)with_uav->GetBufferSize()}, // another program
     };
     CHECK(warm_list_write(list, shader_cache_root(), generation, adapter, entries, ENTRIES));
     shader_cache_close();
@@ -233,7 +235,7 @@ void test_warm_pool() {
         state.sample_mask = ~0u;
         state.topology_type = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
         pipeline_fixed_normalize(state, &fixed);
-        WarmListEntry gfx = {vs_key, code_size, empty->GetBufferPointer(), (u32)empty->GetBufferSize()};
+        WarmListEntry gfx = {0, vs_key, code_size, empty->GetBufferPointer(), (u32)empty->GetBufferSize()};
         gfx.fixed = &fixed;
         gfx.outputs.render_target_count = 1;
         gfx.outputs.render_target_formats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;

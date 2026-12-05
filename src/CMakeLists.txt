@@ -206,6 +206,8 @@ add_executable(sludgemu WIN32
     gpu/shader_schedule.cpp
     gpu/pipeline_book.h
     gpu/pipeline_book.cpp
+    gpu/pipeline_store.h
+    gpu/pipeline_store.cpp
     gpu/graphics_pipeline.h
     gpu/graphics_pipeline.cpp
     gpu/pipeline_admission.h

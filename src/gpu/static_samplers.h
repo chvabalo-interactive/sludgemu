@@ -3,9 +3,9 @@
 // Why: desktop drivers put each distinct static sampler a process creates into a table of their own, in
 // the order the process first creates them, and compile the sampler's place in that table into the
 // pipeline. So the same pipeline (same shader, same root signature) compiles differently in two processes
-// that created other static samplers before it in a different order, and misses the driver's cache in the
-// other process: the pipeline warm-up's helper processes (gpu/pipeline_warmup.h) would fill the cache with
-// entries the title's process never hits, which then compiles them again and stores duplicates.
+// that created other static samplers before it in a different order: a pipeline the pipeline warm-up's
+// helper processes (gpu/pipeline_warmup.h) keep in the pipeline store (gpu/pipeline_store.h) would name
+// the wrong samplers in the title's process, unless the driver noticed and refused it.
 // Measured on NVIDIA: the cached blob of one compute pipeline differs by some 400 bytes of code between
 // processes that created 0, 5 or 12 other static samplers first, and is the same in processes that create
 // the same samplers in the same order first, whatever they create after them.

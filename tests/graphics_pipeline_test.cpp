@@ -141,7 +141,7 @@ static bool helper_description(const wchar_t* list_path, const PipelineFixedStat
         e.geometry_size = gs_size;
     }
     // Another entry first: the graphics one doesn't start where the list does.
-    WarmListEntry entries[2] = {{0x77, 8, blob, 13}, e};
+    WarmListEntry entries[2] = {{0x66, 0x77, 8, blob, 13}, e};
     LUID adapter = {1, 2};
     ok &= back && warm_list_write(list_path, L"C:\\cache\\", gen, adapter, entries, 2);
     book_free(&book);

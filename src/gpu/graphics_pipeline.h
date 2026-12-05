@@ -2,11 +2,11 @@
 // fixed-function state, the formats a draw renders to) becomes the description of a desktop pipeline.
 //
 // Two processes make these pipelines: the title's (hle/d3d12/pipeline_state.cpp, when draws need them) and
-// the warm-up's helpers (gpu/warm_pool.h, before the title starts, to fill the driver's cache). The
-// driver's cache only serves a pipeline whose description is the same, so both build it here, from the
-// same inputs: the fixed state is read field by field into zeroed structures (titles' descriptions carry
-// their padding as it was), and the desktop rules applied per set of formats (desktop_blend) ask the
-// device the same questions in either process.
+// the warm-up's helpers (gpu/warm_pool.h, before the title starts, to fill the pipeline store). Drivers
+// take a kept pipeline (gpu/pipeline_store.h) only for a description that is the same, so both build it
+// here, from the same inputs: the fixed state is read field by field into zeroed structures (titles'
+// descriptions carry their padding as it was), and the desktop rules applied per set of formats
+// (desktop_blend) ask the device the same questions in either process.
 
 #pragma once
 
@@ -14,6 +14,7 @@
 #include <d3d12.h>
 
 #include "common/types.h"
+#include "gpu/pipeline_store.h"
 #include "gpu/shader_cache.h"
 #include "shader/translate.h"
 
@@ -92,5 +93,7 @@ bool graphics_pipeline_describe(const PipelineFixedState& fixed, const PipelineO
                                 const ShaderBinary* pixel, const D3D12_SHADER_BYTECODE* rect_gs,
                                 GraphicsPipelineDesc* out);
 
-// Makes the described pipeline on the device given to graphics_pipeline_init.
-HRESULT graphics_pipeline_create(const GraphicsPipelineDesc& desc, ID3D12PipelineState** out);
+// Makes the described pipeline on the device given to graphics_pipeline_init, through the pipeline store
+// (gpu/pipeline_store.h) under `key` (book_recipe_id; 0: compiled, not kept). `origin` says how.
+HRESULT graphics_pipeline_create(const GraphicsPipelineDesc& desc, u64 key, ID3D12PipelineState** out,
+                                 PipelineOrigin* origin);

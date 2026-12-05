@@ -6,13 +6,14 @@
 
 #include "common/log.h"
 #include "gpu/graphics_pipeline.h"
+#include "gpu/pipeline_store.h"
 #include "gpu/shader_cache.h"
 #include "gpu/static_samplers.h"
 
 // --- the list ----------------------------------------------------------------------------------------
 
 #define LIST_MAGIC  0x4c574c53u // "SLWL"
-#define LIST_FORMAT 2u
+#define LIST_FORMAT 3u
 #define LIST_MAX    (64u << 20)
 #define LIST_ALIGN  8 // every part starts aligned: entries are read in place
 
@@ -29,6 +30,7 @@ struct ListHeader {
 // Then per entry: an EntryHead, the signature, and for graphics pipelines a GraphicsTail and the geometry
 // shader, each part padded to LIST_ALIGN. Written and read by the same executable: plain structures.
 struct EntryHead {
+    u64 key;
     u64 program;
     u32 code_size;
     u32 signature_size;
@@ -83,7 +85,11 @@ bool warm_list_write(const wchar_t* path, const wchar_t* cache_root, u64 generat
     u8* at = data + first;
     for (u32 i = 0; i < count; i++) {
         const WarmListEntry& e = entries[i];
-        EntryHead head = {e.program, e.code_size, e.signature_size, e.fixed ? 1u : 0u,
+        EntryHead head = {e.key,
+                          e.program,
+                          e.code_size,
+                          e.signature_size,
+                          e.fixed ? 1u : 0u,
                           e.fixed ? e.geometry_size : 0u};
         memcpy(at, &head, sizeof(head));
         at += sizeof(head);
@@ -177,6 +183,7 @@ void warm_list_entry(const WarmList& list, u32 i, WarmListEntry* out) {
     memset(out, 0, sizeof(*out));
     const u8* at = list.data + list.offsets[i];
     const EntryHead* head = (const EntryHead*)at;
+    out->key = head->key;
     out->program = head->program;
     out->code_size = head->code_size;
     out->signature = at + sizeof(EntryHead);
@@ -598,7 +605,8 @@ static WarmStatus make_graphics(ID3D12Device* device, const WarmListEntry& e, ID
         ID3D12PipelineState* pso = nullptr;
         LARGE_INTEGER start;
         QueryPerformanceCounter(&start);
-        HRESULT hr = graphics_pipeline_create(d, &pso);
+        PipelineOrigin origin;
+        HRESULT hr = graphics_pipeline_create(d, e.key, &pso, &origin);
         *ms = elapsed_ms(start);
         status = SUCCEEDED(hr) ? WARM_MADE : no_verdict(device, hr) ? WARM_LATER : WARM_FAILED;
         if (pso)
@@ -631,7 +639,8 @@ static WarmStatus make(ID3D12Device* device, const WarmList& list, u32 i, u32* m
         ID3D12PipelineState* pso = nullptr;
         LARGE_INTEGER start;
         QueryPerformanceCounter(&start);
-        HRESULT hr = device->CreateComputePipelineState(&d, IID_PPV_ARGS(&pso));
+        PipelineOrigin origin;
+        HRESULT hr = pipeline_store_make_compute(device, d, e.key, &pso, &origin);
         *ms = elapsed_ms(start);
         status = SUCCEEDED(hr) ? WARM_MADE : no_verdict(device, hr) ? WARM_LATER : WARM_FAILED;
         if (pso)
@@ -642,7 +651,7 @@ static WarmStatus make(ID3D12Device* device, const WarmList& list, u32 i, u32* m
     return status;
 }
 
-int warm_helper_main(const wchar_t* list_path, const wchar_t* pipe, ID3D12Device* device) {
+int warm_helper_main(const wchar_t* list_path, const wchar_t* pipe, ID3D12Device* device, u64 driver) {
     // A crash in the driver ends this helper quietly; the parent reports the pipeline it was on.
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
     wchar_t* end = nullptr;
@@ -665,6 +674,8 @@ int warm_helper_main(const wchar_t* list_path, const wchar_t* pipe, ID3D12Device
         else
             static_samplers_open(device, list.root,
                                  false); // before any root signature: as the title's process
+        if (hello == HELLO_READY)
+            pipeline_store_open(driver);
         if (hello == HELLO_READY)
             graphics_pipeline_init(
                 device); // what graphics descriptions ask the device, as the title's process

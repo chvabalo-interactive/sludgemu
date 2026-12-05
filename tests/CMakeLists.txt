@@ -17,6 +17,7 @@ add_executable(sludgemu_tests
     pipeline_book_test.cpp
     code_store_test.cpp
     warm_pool_test.cpp
+    pipeline_store_test.cpp
     graphics_pipeline_test.cpp
     submission_test.cpp
     command_args_test.cpp
@@ -47,6 +48,7 @@ add_executable(sludgemu_tests
     ${PROJECT_SOURCE_DIR}/src/gpu/code_store.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/shader_schedule.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/pipeline_book.cpp
+    ${PROJECT_SOURCE_DIR}/src/gpu/pipeline_store.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/graphics_pipeline.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/warm_pool.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/pipeline_admission.cpp

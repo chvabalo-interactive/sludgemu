@@ -8,6 +8,7 @@
 #include "core/title.h"
 #include "gpu/presenter.h"
 #include "gpu/shader_cache.h"
+#include "gpu/pipeline_store.h"
 #include "gpu/shader_programs.h"
 #include "gpu/static_samplers.h"
 
@@ -338,6 +339,7 @@ static BOOL CALLBACK create_device(PINIT_ONCE, void*, void**) {
     // Static samplers in the order earlier runs met them, the layer's own first, before anything creates a
     // root signature: pipelines then compile as they did in the warm-up's helpers (gpu/static_samplers.h).
     static_samplers_open(g_device, shader_cache_root(), true);
+    pipeline_store_open(gpu_driver_fingerprint());
     usize present_size = 0;
     const void* present = presenter_root_signature(&present_size);
     static_samplers_note_signature(present, present_size);

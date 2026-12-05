@@ -1,21 +1,21 @@
-// Desktop pipelines made in helper processes, to fill the driver's disk cache (gpu/pipeline_warmup.h).
+// Desktop pipelines made in helper processes, to fill the pipeline store (gpu/pipeline_warmup.h,
+// gpu/pipeline_store.h).
 //
-// The helpers are the same executable started again (`--warm-pipelines <list> <pipe>`, the pipe being
-// an inherited handle: not the standard handles, which DLLs with a C runtime of their own may write
-// to, garbling the replies): drivers key their
-// caches by executable path too, so pipelines another program makes would be no use to the title. Each
-// creates its D3D12 device as the title's process does, reads the list (the shader cache folder to load
-// programs from, the adapter, and per pipeline its programs, serialized root signature and, graphics
-// pipelines, what their description is built from: gpu/graphics_pipeline.h, as the title's process
-// builds it, so that the driver's cache serves the title what the helper made), then makes
-// the pipelines it is handed one at a time over a pipe, replying to each, and ends when the pipe closes.
+// The helpers are the same executable started again (`--warm-pipelines <list> <pipe>`, the pipe being an
+// inherited handle: not the standard handles, which DLLs with a C runtime of their own may write to,
+// garbling the replies). Each creates its D3D12 device as the title's process does (and its static
+// samplers: gpu/static_samplers.h), reads the list (the shader cache folder to load programs from, the
+// adapter, and per pipeline its programs, serialized root signature and, graphics pipelines, what their
+// description is built from: gpu/graphics_pipeline.h, as the title's process builds it, so that the driver
+// takes what the helper kept for the title's), then makes the pipelines it is handed one at a time over a
+// pipe, replying to each, and ends when the pipe closes.
 // The parent hands each helper a batch, then closes its pipe: a helper's end gives back what the
 // compiler holds. Pipelines are handed out in list order to whichever helper is free, so the first in
 // the list start first whatever their number.
 //
 // A helper silent for too long on one pipeline is stopped, and that pipeline reported hung; one that
 // crashes reports its pipeline lost. Helpers run below normal priority and die with the parent (a job
-// object). Pipelines are released as soon as they are made: only the driver's cache is wanted.
+// object). Pipelines are released as soon as they are made and kept: only the store's copy is wanted.
 
 #pragma once
 
@@ -26,6 +26,7 @@
 #include "gpu/graphics_pipeline.h"
 
 struct WarmListEntry {
+    u64 key;               // the pipeline's key in the pipeline store (its book entry or recipe ID)
     u64 program;           // the compute (or the vertex or mesh) program's key in the shader cache
     u32 code_size;         // its console code size
     const void* signature; // the serialized desktop root signature
@@ -94,5 +95,6 @@ struct WarmPool {
 bool warm_pool_run(const WarmPool& pool);
 
 // The helper: `list` and `pipe` (the handle's value) from the command line, on `device` (nullptr: none
-// could be made). Returns the process exit code.
-int warm_helper_main(const wchar_t* list, const wchar_t* pipe, ID3D12Device* device);
+// could be made) of driver `driver` (gpu_driver_fingerprint: the pipeline store it keeps what it makes
+// in). Returns the process exit code.
+int warm_helper_main(const wchar_t* list, const wchar_t* pipe, ID3D12Device* device, u64 driver);
