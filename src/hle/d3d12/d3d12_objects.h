@@ -543,6 +543,13 @@ struct ConsoleDescriptorHeap {
     ID3D12Resource* shadow;
     u8* shadow_cpu;
     u64 shadow_gpu;
+    // Shader-visible resource heaps: programs reach slots without tables too (indices from their data),
+    // and titles write slots by plain memory as well as through the API. The same-index part is
+    // write-watched in chunks (see console_descriptor_sync_written): a bit per chunk the title wrote since
+    // its last mirror.
+    volatile s64* written;
+    u32 watch_chunks;
+    volatile long written_pending;
 };
 
 // Where a console descriptor handle points.
@@ -558,6 +565,10 @@ struct DescriptorSlot {
 };
 
 void console_descriptor_heap_init();
+
+// Mirrors again the chunks of shader-visible slots the title wrote by memory since the last call (see
+// ConsoleDescriptorHeap::written): before each submission, as programs read the heap when they run.
+void console_descriptor_sync_written();
 
 // Brings console slots [first, first + count), which the title may have written or copied itself,
 // to shader-visible desktop slots from `desktop_first`: the same index or a relocation.

@@ -515,6 +515,7 @@ static u64 submit_deferred(ConsoleCommandQueue* self, DeferredDispatch* d, Submi
 static void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT count,
                                                ConsoleCommandList* const* lists) {
     console_descriptor_tick(); // views no table used for a while go (no lock held: it releases textures)
+    console_descriptor_sync_written();
     AcquireSRWLockExclusive(&self->lock);
     backlog_run(self); // what can go now goes first
     upload_textures(self);

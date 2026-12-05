@@ -110,6 +110,116 @@ static void register_heap(ConsoleDescriptorHeap* heap) {
     ReleaseSRWLockExclusive(&g_heaps.lock);
 }
 
+// --- slots the title writes by memory ----------------------------------------------------------------
+//
+// Tables are mirrored when bound and again when their list is submitted, and views made through the API
+// are written at once; but programs also index the heap from their data (bindless), reaching slots no
+// table covers, which titles fill by copying descriptor memory themselves. So the same-index part of a
+// shader-visible resource heap is write-watched in chunks: a write ends a chunk's watch, and the next
+// submission arms it again and mirrors its slots (unchanged ones cost a compare, see mirror_slot). The
+// relocation ring needs none: its tables are mirrored from their slots when used.
+#define HEAP_WATCH_CHUNK  KiB(64)
+#define HEAP_WATCH_CLIENT 0x48454150u // "HEAP": the watches' owner (see mem_watch_writes)
+
+static struct {
+    volatile long chunks;  // chunks mirrored again so far
+    volatile long next_log; // the count logged next
+} g_written;
+
+static void watch_chunk(ConsoleDescriptorHeap* heap, u32 chunk) {
+    u64 begin = (u64)chunk * HEAP_WATCH_CHUNK;
+    u64 end = (u64)heap->identity_count * heap->stride;
+    if (end > begin + HEAP_WATCH_CHUNK)
+        end = begin + HEAP_WATCH_CHUNK;
+    mem_watch_writes(heap->memory + begin, end - begin, HEAP_WATCH_CLIENT);
+}
+
+static void on_heap_written(u64 base, u64 size, MemWriteKind kind) {
+    if (kind == MEM_DEVICE_WROTE_FRAMES || !size)
+        return; // frames show at addresses too, reported there
+    AcquireSRWLockShared(&g_heaps.lock);
+    ConsoleDescriptorHeap* heap = heap_holding(g_heaps.by_console, base);
+    if (heap && heap->written) {
+        u64 first = (base - (u64)heap->memory) / HEAP_WATCH_CHUNK;
+        u64 last = (base + size - 1 - (u64)heap->memory) / HEAP_WATCH_CHUNK;
+        for (u64 c = first; c <= last && c < heap->watch_chunks; c++) {
+            s64 bit = (s64)(1ull << (c % 64));
+            if (!(InterlockedOr64(&heap->written[c / 64], bit) & bit))
+                InterlockedIncrement(&heap->written_pending);
+        }
+    }
+    ReleaseSRWLockShared(&g_heaps.lock);
+}
+
+// Watches the same-index slots of a new shader-visible resource heap.
+static void watch_heap(ConsoleDescriptorHeap* heap) {
+    u64 bytes = (u64)heap->identity_count * heap->stride;
+    heap->watch_chunks = (u32)((bytes + HEAP_WATCH_CHUNK - 1) / HEAP_WATCH_CHUNK);
+    if (!heap->watch_chunks)
+        return;
+    heap->written = (volatile s64*)calloc((heap->watch_chunks + 63) / 64, sizeof(s64));
+    if (!heap->written) {
+        LOG_E("d3d12", "out of memory for a descriptor heap's write watch: slots the title copies itself "
+                       "are seen only through tables");
+        return;
+    }
+    for (u32 c = 0; c < heap->watch_chunks; c++)
+        watch_chunk(heap, c);
+}
+
+static void unwatch_heap(ConsoleDescriptorHeap* heap) {
+    if (!heap->written)
+        return;
+    for (u32 c = 0; c < heap->watch_chunks; c++) {
+        u64 begin = (u64)c * HEAP_WATCH_CHUNK;
+        u64 end = (u64)heap->identity_count * heap->stride;
+        if (end > begin + HEAP_WATCH_CHUNK)
+            end = begin + HEAP_WATCH_CHUNK;
+        mem_unwatch_writes(heap->memory + begin, end - begin, HEAP_WATCH_CLIENT);
+    }
+    free((void*)heap->written);
+    heap->written = nullptr;
+}
+
+void console_descriptor_sync_written() {
+    // The heaps with written chunks, each held while its chunks are mirrored (no registry lock then:
+    // mirroring takes it).
+    ConsoleDescriptorHeap* pending[8];
+    u32 count = 0;
+    AcquireSRWLockShared(&g_heaps.lock);
+    for (u32 i = 0; i < g_heaps.count && count < ARRAY_COUNT(pending); i++) {
+        ConsoleDescriptorHeap* heap = g_heaps.by_console[i].heap;
+        if (heap->written && heap->written_pending && console_try_add_ref(heap))
+            pending[count++] = heap;
+    }
+    ReleaseSRWLockShared(&g_heaps.lock);
+    for (u32 h = 0; h < count; h++) {
+        ConsoleDescriptorHeap* heap = pending[h];
+        InterlockedExchange(&heap->written_pending, 0);
+        u32 per_chunk = HEAP_WATCH_CHUNK / heap->stride;
+        long mirrored = 0;
+        for (u32 w = 0; w < (heap->watch_chunks + 63) / 64; w++) {
+            u64 bits = (u64)InterlockedExchange64(&heap->written[w], 0);
+            while (bits) {
+                u32 c = w * 64 + (u32)__builtin_ctzll(bits);
+                bits &= bits - 1;
+                watch_chunk(heap, c); // armed before reading: writes from now on show next time
+                u32 first = c * per_chunk;
+                u32 n = heap->identity_count - first < per_chunk ? heap->identity_count - first : per_chunk;
+                console_descriptor_mirror(heap, first, n, first);
+                mirrored++;
+            }
+        }
+        console_release(heap);
+        long total = InterlockedAdd(&g_written.chunks, mirrored);
+        if (mirrored && total >= g_written.next_log) {
+            InterlockedExchange(&g_written.next_log, total * 4 > 64 ? total * 4 : 64);
+            LOG_I("d3d12", "descriptor memory the title wrote itself: %ld chunks of %u slots mirrored again so far",
+                  total, per_chunk);
+        }
+    }
+}
+
 static void unregister_heap(ConsoleDescriptorHeap* heap) {
     AcquireSRWLockExclusive(&g_heaps.lock);
     if (heap_holding(g_heaps.by_console, (u64)heap->memory) == heap) {
@@ -901,7 +1011,8 @@ void console_allocator_release_relocations(ConsoleCommandAllocator* allocator) {
 
 static void descriptor_heap_destroy(void* object) {
     ConsoleDescriptorHeap* heap = (ConsoleDescriptorHeap*)object;
-    unregister_heap(heap);
+    unregister_heap(heap); // first: the write listener finds it no more
+    unwatch_heap(heap);
     if (heap->visible)
         gpu_directory_remove_heap(heap->visible); // a no-op for heaps without its views
     gpu_retire(heap->cpu);
@@ -953,6 +1064,7 @@ void console_descriptor_heap_init() {
     ID3D12Device13* device = gpu_device();
     for (u32 t = 0; t < D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES; t++)
         g_desktop_stride[t] = device->GetDescriptorHandleIncrementSize((D3D12_DESCRIPTOR_HEAP_TYPE)t);
+    mem_add_write_listener(on_heap_written);
     D3D12_FEATURE_DATA_D3D12_OPTIONS19 o19 = {};
     if (SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS19, &o19, sizeof(o19)))) {
         if (o19.MaxViewDescriptorHeapSize > g_max_visible_resources)
@@ -1103,6 +1215,8 @@ HRESULT console_create_descriptor_heap(ConsoleDevice* device, const D3D12_DESCRI
                            "constant buffer views will read as zeros");
     }
     register_heap(heap);
+    if (shadow)
+        watch_heap(heap); // shader-visible resource heaps (the ones with a shadow)
     if (visible && directory_views)
         gpu_directory_add_heap(visible);
     LOG_D("d3d12", "descriptor heap type %d, %u descriptors, flags 0x%x at %p", desc->Type,
