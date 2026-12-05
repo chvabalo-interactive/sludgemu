@@ -77,3 +77,11 @@ struct TextureUploadSources {
 // them (gpu_queue_follow_tiles). Tiles unmapped there go back to the pool once that work finished.
 bool texture_sync_record(u32 slot, u64* number, ID3D12GraphicsCommandList8* list,
                          TextureUploadSources* sources, GpuRing* scratch, GpuRing* staging);
+
+// As texture_sync_record, for uploads on a queue of their own that waits for nothing (the tile queue,
+// gpu_tile_queue, which title queues follow): records the uploads into `list`, closes it and executes it on
+// `queue` (slot `slot`) before other threads go on, so that textures let go of meanwhile are retired after
+// it. `*number` is the submission (0 if nothing was submitted); the caller gives the rings
+// gpu_ring_submitted and retires `sources`. Returns whether anything was recorded.
+bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, ID3D12GraphicsCommandList8* list,
+                         TextureUploadSources* sources, GpuRing* scratch, GpuRing* staging);

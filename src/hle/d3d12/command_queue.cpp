@@ -122,6 +122,58 @@ static void run_uploads(ConsoleCommandQueue* self, u64 number) {
         gpu_retire(sources.resources[i]);
 }
 
+// Texture uploads run on the tile queue (gpu_tile_queue), which waits for nothing and which every title
+// queue follows (gpu_queue_follow_tiles): data a title streams into a texture reaches it before any title
+// work submitted afterwards, on whatever queue, as on console, where the data is in memory once written.
+// On the queue that happened to submit next, uploads waited behind its work (the GPU running frames late
+// drew streamed textures from tiles still holding other data for seconds) and other queues didn't wait for
+// them at all. One context of lists and rings for all title queues, under its lock.
+static struct {
+    SRWLOCK lock;
+    GpuListPool lists;
+    GpuRing scratch;
+    GpuRing staging;
+} g_uploads = {SRWLOCK_INIT};
+
+// Uploads what texture_sync holds on the tile queue. False if there is no tile queue (the caller uploads on
+// its own queue then).
+static bool run_uploads_on_tile_queue() {
+    ID3D12CommandQueue* queue = gpu_tile_queue();
+    u32 slot = gpu_tile_queue_slot();
+    if (!queue || slot == GPU_NO_QUEUE)
+        return false;
+    if (!texture_sync_pending())
+        return true;
+    // Textures made since the last submission get their tiles first, and pages the uploads read through
+    // the page tables are current before them (the page tables' queue waits for nothing either).
+    target_tiles_submit();
+    TextureUploadSources sources;
+    sources.count = 0;
+    AcquireSRWLockExclusive(&g_uploads.lock);
+    g_uploads.lists.type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    g_uploads.lists.name = "texture uploads";
+    g_uploads.scratch.slot = g_uploads.staging.slot = slot;
+    g_uploads.staging.upload = true;
+    gpu_page_tables_submit(queue);
+    u32 entry = 0;
+    ID3D12GraphicsCommandList8* list = gpu_list_pool_begin(&g_uploads.lists, gpu_queue_completed(slot), &entry);
+    u64 number = 0;
+    bool recorded = list && texture_sync_submit(queue, slot, &number, list, &sources, &g_uploads.scratch,
+                                                &g_uploads.staging);
+    if (recorded)
+        gpu_list_pool_submitted(&g_uploads.lists, entry, number);
+    if (number) {
+        gpu_ring_submitted(&g_uploads.scratch, number);
+        gpu_ring_submitted(&g_uploads.staging, number);
+    }
+    gpu_ring_trim(&g_uploads.scratch);
+    gpu_ring_trim(&g_uploads.staging);
+    ReleaseSRWLockExclusive(&g_uploads.lock);
+    for (u32 i = 0; i < sources.count; i++)
+        gpu_retire(sources.resources[i]);
+    return true;
+}
+
 // When a held deferred dispatch stopped waiting for its pipeline: when the pipeline was made, or now if
 // it waited behind other held work since.
 static u64 deferred_held_until(const DeferredDispatch* d) {
@@ -405,6 +457,9 @@ static void queue_destroy(void* object) {
 // held.
 static void upload_textures(ConsoleCommandQueue* self) {
     if (self->type == D3D12_COMMAND_LIST_TYPE_COPY || !texture_sync_pending())
+        return;
+    // Not held back with the queue's work: the tile queue waits for none of it.
+    if (run_uploads_on_tile_queue())
         return;
     if (self->backlog.count) {
         if (backlog_back(&self->backlog)->kind == BACKLOG_UPLOAD)

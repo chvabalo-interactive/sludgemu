@@ -1183,6 +1183,34 @@ bool texture_sync_record(u32 slot, u64* number, ID3D12GraphicsCommandList8* list
     return recorded;
 }
 
+bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, ID3D12GraphicsCommandList8* list,
+                         TextureUploadSources* sources, GpuRing* scratch, GpuRing* staging) {
+    *number = 0;
+    mem_poll_device_writes(); // finished ones mark their textures
+    if (!g_sync.removed_count && !g_sync.dirty && !g_sync.pending_count) {
+        list->Close(); // taken again by the pool's next begin
+        return false;
+    }
+    AcquireSRWLockExclusive(&g_sync.lock);
+    issue_unmaps(); // before the uploads, whose mappings may map such a group again
+    unmap_removed();
+    bool recorded = g_sync.dirty && record_uploads(list, sources, scratch, staging);
+    submit_tile_changes(); // on the same queue: the mappings run before the uploads
+    drop_unmaps();
+    HRESULT hr = list->Close();
+    recorded = recorded && SUCCEEDED(hr);
+    // Submitted before other threads go on: memory of a texture let go of meanwhile (texture_sync_remove
+    // waits for the lock) is retired against a point that includes these uploads. No number is reserved
+    // ahead: the queue has other users, whose submissions would be counted before an unfinished one.
+    if (recorded || sources->count) {
+        ID3D12CommandList* lists[1] = {list};
+        *number = gpu_queue_execute(queue, slot, recorded ? 1 : 0, lists);
+    }
+    ReleaseSRWLockExclusive(&g_sync.lock);
+    console_memory_check(); // textures made meanwhile, tiles mapped now
+    return recorded;
+}
+
 // Records the uploads of marked textures into `list`, mapping reserved textures' tiles on the way.
 // Returns whether anything was recorded. Sync lock held.
 static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSources* sources, GpuRing* scratch,
