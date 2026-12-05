@@ -41,10 +41,15 @@ struct ShaderProgram {
 
     ShaderBinary binary; // ready programs
 
-    // The translation inputs, kept until the program is built.
+    // The translation inputs, kept until the program is built and kept in the code store
+    // (gpu/code_store.h): `code` is freed by the last of the two (code_refs counts them).
     u8* code;
     u32 code_size;
     ShaderInfo info;
+    volatile long code_refs;
+    // Its creation by a title is noted in the code store (or needs no note): 0 only for compute programs
+    // the warm-up created from the store, until a title creates them too.
+    volatile long store_noted;
 
     // A wait for it reached its deadline: later draws skip it until it's built rather than spend the
     // budget again on a build known to be long (set by waiting threads).
@@ -63,9 +68,12 @@ struct ShaderProgram {
 // `cache_root` (nullptr: none). Returns false if the shader compiler is missing.
 bool shader_programs_init(ID3D12Device* device, const ShaderTarget& target, const wchar_t* cache_root);
 
-// The program for `code` translated with `info`: an existing one, or a new one queued for building.
-// Programs live until shutdown. Returns nullptr only when out of memory.
+// The program for `code` translated with `info`: an existing one, or a new one queued for building
+// (and for keeping in the code store, in the background, where the disk cache is in use). Programs live until shutdown. Returns nullptr only when out of memory.
 ShaderProgram* shader_program_get(const void* code, u32 code_size, const ShaderInfo& info);
+// shader_program_get for a program read from the code store (the pipeline warm-up): its use isn't noted
+// in the store (an entry only the warm-up reads ages out), until a title creates it too.
+ShaderProgram* shader_program_get_stored(const void* code, u32 code_size, const ShaderInfo& info);
 
 // How many programs have code tag `tag` (shader_code_tag; programs of the same code translated with
 // different inputs share it), with the key of one of them in `*key` (0 if none). Walks every program: for

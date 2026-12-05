@@ -5,7 +5,9 @@
 // to, garbling the replies): drivers key their
 // caches by executable path too, so pipelines another program makes would be no use to the title. Each
 // creates its D3D12 device as the title's process does, reads the list (the shader cache folder to load
-// programs from, the adapter, and per pipeline its program and serialized root signature), then makes
+// programs from, the adapter, and per pipeline its programs, serialized root signature and, graphics
+// pipelines, what their description is built from: gpu/graphics_pipeline.h, as the title's process
+// builds it, so that the driver's cache serves the title what the helper made), then makes
 // the pipelines it is handed one at a time over a pipe, replying to each, and ends when the pipe closes.
 // The parent hands each helper a batch, then closes its pipe: a helper's end gives back what the
 // compiler holds. Pipelines are handed out in list order to whichever helper is free, so the first in
@@ -21,12 +23,23 @@
 #include <d3d12.h>
 
 #include "common/types.h"
+#include "gpu/graphics_pipeline.h"
 
 struct WarmListEntry {
-    u64 program;           // the compute program's key in the shader cache
+    u64 program;           // the compute (or the vertex or mesh) program's key in the shader cache
     u32 code_size;         // its console code size
     const void* signature; // the serialized desktop root signature
     u32 signature_size;
+    // Graphics pipelines (`fixed` set): what their description is built from.
+    const PipelineFixedState* fixed;
+    PipelineOutputs outputs;
+    bool mesh;
+    u64 pixel_program; // 0: none
+    u32 pixel_code_size;
+    // The rectangle list geometry shader of the vertex program (shader_rect_list_gs), for a vertex
+    // pipeline drawn as rectangle lists; it can only be compiled where the shader workers run.
+    const void* geometry;
+    u32 geometry_size;
 };
 
 // Writes the list the helpers read: programs come from the shader cache under `cache_root` of
@@ -34,14 +47,31 @@ struct WarmListEntry {
 bool warm_list_write(const wchar_t* path, const wchar_t* cache_root, u64 generation, LUID adapter,
                      const WarmListEntry* entries, u32 count);
 
+// A list read back (the helpers' side). Entries point into `data`.
+struct WarmList {
+    u8* data;
+    usize size;
+    u64 generation;
+    LUID adapter;
+    u32 count;
+    wchar_t root[MAX_PATH]; // the shader cache root
+    u32* offsets;           // where each entry starts in `data`
+};
+
+// False if `path` isn't a whole list of this format.
+bool warm_list_read(const wchar_t* path, WarmList* list);
+void warm_list_free(WarmList* list);
+// Entry `i` as it was written (`fixed`, `signature` and `geometry` point into the list).
+void warm_list_entry(const WarmList& list, u32 i, WarmListEntry* out);
+
 enum WarmStatus : u32 {
     WARM_MADE,
-    WARM_NO_PROGRAM,    // the program isn't in the shader cache
+    WARM_NO_PROGRAM,    // a program isn't in the shader cache
     WARM_BAD_SIGNATURE, // the root signature isn't accepted
     WARM_FAILED,        // the pipeline isn't accepted
-    WARM_LATER,         // the device was lost or out of memory: no verdict (the helper ends; a new one goes on)
-    WARM_LOST,          // the helper ended (crashed) while making it
-    WARM_HUNG,          // the helper was silent too long while making it, and was stopped
+    WARM_LATER, // the device was lost or out of memory: no verdict (the helper ends; a new one goes on)
+    WARM_LOST,  // the helper ended (crashed) while making it
+    WARM_HUNG,  // the helper was silent too long while making it, and was stopped
 };
 
 struct WarmPool {

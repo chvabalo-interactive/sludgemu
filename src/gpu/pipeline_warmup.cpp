@@ -7,31 +7,51 @@
 #include <windows.h>
 
 #include "common/log.h"
+#include "gpu/code_store.h"
 #include "gpu/gpu.h"
 #include "gpu/pipeline_book.h"
 #include "gpu/shader_cache.h"
 #include "gpu/shader_programs.h"
 #include "gpu/shader_schedule.h"
+#include "gpu/static_samplers.h"
 #include "gpu/warm_pool.h"
 
 #define WARM_BATCH           40 // pipelines per helper: then it ends, giving back the compiler's memory
 #define WARM_SILENCE_MS      (180 * 1000) // a helper this long on one pipeline is taken for hung
 #define WARM_SHOW_AFTER_MS   1000
+// The longest the title waits for the warm-up. After a translator change every pipeline is new to the driver,
+// which takes about an hour on a laptop to make them all: past this the title starts, making what it needs
+// itself, and the next run's warm-up goes on with the rest. Pipelines earlier runs dispatched go first
+// (book_warm_order), so the wait is spent on those the title is known to need.
+#define WARM_TITLE_WAIT_MS (180 * 1000)
 #define WARM_COMMIT_HEADROOM GiB(4) // the largest pipelines take the driver about a gigabyte each
 // RAM per helper: one of the largest pipelines (about a gigabyte), the helper's device, and as much
 // again left to the system and the parent.
 #define WARM_MEMORY_PER_HELPER GiB(2)
 
-struct Warmup {
-    BookPipeline* entries; // in the order handed out (list order)
-    u32 count;
+// What became of one phase's pipelines.
+struct WarmCounts {
+    u32 count; // handed to the helpers
     u32 finished, made, bad, skipped, later;
+};
+
+// Compute pipelines are made first (dispatches wait until theirs are made), then graphics pipelines (draws
+// skip what isn't made, showing stale memory meanwhile): a phase each, with the same steps.
+struct Warmup {
+    bool graphics;         // the phase running
+    BookPipeline* entries; // compute pipelines, in the order handed out (list order)
+    BookRecipe* recipes;   // graphics pipelines, the same
+    WarmCounts counts[2];  // compute, graphics
+    // Translating the programs this generation's shader cache lacks, before any pipeline is made.
+    bool translating;
+    u32 programs, programs_done;
     LARGE_INTEGER start, frequency;
     // The progress window.
     HWND window;
     bool shown;
     bool closed;
-    u32 title_finished; // what the window shows
+    bool out_of_time; // WARM_TITLE_WAIT_MS passed: the helpers are ended, the title starts
+    u32 title_finished; // the progress the window shows (on_tick)
     const wchar_t* display_name;
 };
 
@@ -45,11 +65,19 @@ static u32 elapsed_ms(const Warmup* w) {
 
 // --- the window --------------------------------------------------------------------------------------
 
+static const WarmCounts& phase(const Warmup* w) {
+    return w->counts[w->graphics];
+}
+
 static void progress_text(const Warmup* w, wchar_t* out, usize size, bool with_name) {
+    u32 done = w->translating ? w->programs_done : phase(w).finished;
+    u32 count = w->translating ? w->programs : phase(w).count;
     if (with_name)
-        _snwprintf(out, size, L"%s - preparing shaders %u/%u", w->display_name, w->finished, w->count);
+        _snwprintf(out, size, L"%s - %s shaders %u/%u", w->display_name,
+                   w->translating ? L"translating" : L"preparing", done, count);
     else
-        _snwprintf(out, size, L"Preparing shaders: %u of %u", w->finished, w->count);
+        _snwprintf(out, size, L"%s shaders: %u of %u", w->translating ? L"Translating" : L"Preparing", done,
+                   count);
     out[size - 1] = 0;
 }
 
@@ -121,35 +149,54 @@ static const char* status_name(WarmStatus status) {
 
 static void on_done(void* context, u32 index, WarmStatus status, u32 ms) {
     Warmup* w = (Warmup*)context;
-    BookPipeline entry = w->entries[index];
-    w->finished++;
+    WarmCounts& c = w->counts[w->graphics];
+    u64 id = 0, program = 0, pixel = 0;
+    if (w->graphics) {
+        id = book_recipe_id(w->recipes[index]);
+        program = w->recipes[index].programs[0];
+        pixel = w->recipes[index].programs[1];
+    } else {
+        id = book_entry_id(w->entries[index]);
+        program = w->entries[index].program;
+    }
+    c.finished++;
     if (status == WARM_MADE) {
-        w->made++;
-        warm_log_append(book_entry_id(entry), WARM_OUTCOME_MADE);
+        c.made++;
+        warm_log_append(id, WARM_OUTCOME_MADE);
         // The time of a cold compile, which the book keeps the longest of (slow pipelines are scheduled
         // apart in the title's process).
-        entry.flags = 0;
-        entry.driver_ms = ms;
-        pipeline_book_note(entry, nullptr, 0);
+        if (w->graphics) {
+            BookRecipe r = w->recipes[index];
+            r.driver_ms = ms;
+            pipeline_book_note_recipe(r, nullptr, 0);
+        } else {
+            BookPipeline entry = w->entries[index];
+            entry.flags = 0;
+            entry.driver_ms = ms;
+            pipeline_book_note(entry, nullptr, 0);
+        }
     } else if (status == WARM_LATER) {
         // The helper's device was lost or out of memory: nothing known about the pipeline, tried again
         // next run (a new helper goes on with the rest).
-        if (w->later++ == 0)
+        if (c.later++ == 0)
             LOG_W("gpu", "pipeline warm-up: a helper process lost its device or ran out of memory; its "
                          "pipeline is tried again next run");
     } else if (status == WARM_NO_PROGRAM) {
         // Not in the shader cache (deleted, or never stored): the title translates it again, and later
         // runs try again.
-        if (w->skipped++ == 0)
-            LOG_W("gpu", "pipeline warm-up: program %016llx is missing from the shader cache; skipped",
-                  (unsigned long long)entry.program);
+        if (c.skipped++ == 0)
+            LOG_W("gpu",
+                  "pipeline warm-up: a program of %016llx %016llx is missing from the shader cache; "
+                  "skipped",
+                  (unsigned long long)program, (unsigned long long)pixel);
     } else {
-        w->bad++;
-        warm_log_append(book_entry_id(entry), WARM_OUTCOME_BAD);
+        c.bad++;
+        warm_log_append(id, WARM_OUTCOME_BAD);
         LOG_W("gpu",
-              "pipeline warm-up: compute pipeline of program %016llx not made (%s); not tried again for "
+              "pipeline warm-up: %s pipeline of programs %016llx %016llx not made (%s); not tried again for "
               "this driver",
-              (unsigned long long)entry.program, status_name(status));
+              w->graphics ? "graphics" : "compute", (unsigned long long)program, (unsigned long long)pixel,
+              status_name(status));
     }
 }
 
@@ -166,15 +213,25 @@ static bool on_tick(void* context) {
             w->shown = true;
             w->title_finished = ~0u;
         }
-        if (w->shown && w->title_finished != w->finished) {
+        // What the window shows changes with the count and with the phase.
+        u32 progress = (w->graphics ? 0x80000000u : 0) | (w->translating ? 0x40000000u : 0) |
+                       (w->translating ? w->programs_done : phase(w).finished);
+        if (w->shown && w->title_finished != progress) {
             wchar_t title[256];
             progress_text(w, title, ARRAY_COUNT(title), true);
             SetWindowTextW(w->window, title);
             InvalidateRect(w->window, nullptr, FALSE);
-            w->title_finished = w->finished;
+            w->title_finished = progress;
         }
     }
-    return !w->closed;
+    // Translating compute programs isn't cut short: the title's dispatches would wait for them anyway.
+    // Graphics programs are only built ahead, as their pipelines are.
+    if ((!w->translating || w->graphics) && !w->out_of_time && elapsed_ms(w) >= WARM_TITLE_WAIT_MS) {
+        w->out_of_time = true;
+        LOG_I("gpu", "pipeline warm-up: the title starts after %u s; the rest waits for the next run",
+              WARM_TITLE_WAIT_MS / 1000);
+    }
+    return !w->closed && !w->out_of_time;
 }
 
 // --- the warm-up -------------------------------------------------------------------------------------
@@ -196,21 +253,396 @@ static void remove_stale_lists(const wchar_t* folder) {
     FindClose(find);
 }
 
+// A program the warm-up asked for: built from the code store, or nullptr when it couldn't be.
+struct WarmProgram {
+    u64 key;
+    ShaderProgram* program;
+};
+
+static ShaderProgram* asked_for(const Array<WarmProgram>& asked, u64 key, bool* found) {
+    // After a translator change every program of the book (a few thousand) is asked for: some millions of
+    // compares, once per run of a new generation, against seconds of reading and translating them.
+    for (u32 i = 0; i < asked.count; i++)
+        if (asked[i].key == key) {
+            *found = true;
+            return asked[i].program;
+        }
+    *found = false;
+    return nullptr;
+}
+
+// The program `key` from the code store, created as a title creates it (shader_program_get) and hurried:
+// built on every worker (nothing else runs before the title), DXIL written into this generation's shader
+// cache, where the helpers load it. The title's own request for it later finds it built. nullptr if the
+// store doesn't have it.
+static ShaderProgram* program_from_store(u64 key, u32 expected_size) {
+    u8* code = nullptr;
+    u32 code_size = 0;
+    ShaderInfo info;
+    if (!code_store_get(key, &code, &code_size, &info))
+        return nullptr;
+    ShaderProgram* p =
+        code_size == expected_size ? shader_program_get_stored(code, code_size, info) : nullptr;
+    free(code);
+    if (p && p->key != key) {
+        // The store checked the entry: only a change in how programs are keyed gets here, and the
+        // program built would never be the one the book names.
+        LOG_W_ONCE("gpu",
+                   "pipeline warm-up: program %016llx from the code store comes out as %016llx; "
+                   "programs keyed otherwise are skipped",
+                   (unsigned long long)key, (unsigned long long)p->key);
+        return nullptr;
+    }
+    if (p)
+        shader_program_hurry(p);
+    return p;
+}
+
+static bool program_final(const ShaderProgram* p) {
+    return p->state == PROGRAM_READY || p->state == PROGRAM_FAILED;
+}
+
+// The programs pipeline `i` of the running phase is made from (1 or 2). Returns the count.
+static u32 item_programs(const Warmup* w, u32 i, u64* keys, u32* sizes) {
+    if (!w->graphics) {
+        keys[0] = w->entries[i].program;
+        sizes[0] = w->entries[i].code_size;
+        return 1;
+    }
+    const BookRecipe& r = w->recipes[i];
+    keys[0] = r.programs[0];
+    sizes[0] = r.code_sizes[0];
+    keys[1] = r.programs[1];
+    sizes[1] = r.code_sizes[1];
+    return r.programs[1] ? 2 : 1;
+}
+
+static void move_item(Warmup* w, u32 to, u32 from) {
+    if (w->graphics)
+        w->recipes[to] = w->recipes[from];
+    else
+        w->entries[to] = w->entries[from];
+}
+
+// Where one program of a pipeline stands.
+enum ProgramSource : u8 {
+    SOURCE_MISSING, // in neither this generation's shader cache nor the code store
+    SOURCE_CACHED,  // in this generation's shader cache
+    SOURCE_BUILT,   // asked for from the code store: see its program
+};
+
+// Makes sure the programs of the running phase's `count` pipelines are in this generation's shader cache,
+// translating from the code store what isn't (a new translator build starts with an empty cache, while
+// the pipeline book carries over). Pipelines whose programs can't be had are dropped (counted as
+// skipped). Returns the pipelines left, compacted in order: none when the window was closed meanwhile
+// (`*quit` set), or when the time for the warm-up ran out (graphics programs: the rest wait for the next
+// run).
+static u32 provide_programs(Warmup* w, u32 count, bool* quit) {
+    *quit = false;
+    Array<WarmProgram> asked = {};
+    // Per pipeline and program.
+    ShaderProgram** built = (ShaderProgram**)calloc((usize)count * 2 + 2, sizeof(ShaderProgram*));
+    u8* source = (u8*)calloc((usize)count * 2 + 2, 1);
+    if (!built || !source) {
+        free(built);
+        free(source);
+        return count; // the helpers skip what the cache lacks, as before
+    }
+    bool stopped = false;
+    for (u32 i = 0; i < count && !stopped; i++) {
+        // Thousands of small reads after a translator change: the window keeps answering meanwhile.
+        if ((i & 63) == 63 && !on_tick(w)) {
+            stopped = true;
+            break;
+        }
+        u64 keys[2];
+        u32 sizes[2];
+        u32 n = item_programs(w, i, keys, sizes);
+        for (u32 k = 0; k < n; k++) {
+            u32 at = i * 2 + k;
+            if (shader_cache_has(keys[k], sizes[k])) {
+                source[at] = SOURCE_CACHED;
+                continue;
+            }
+            bool found;
+            built[at] = asked_for(asked, keys[k], &found);
+            if (!found) {
+                built[at] = program_from_store(keys[k], sizes[k]);
+                asked.push({keys[k], built[at]});
+            }
+            source[at] = built[at] ? SOURCE_BUILT : SOURCE_MISSING;
+        }
+    }
+    u32 translating = 0;
+    for (u32 i = 0; i < asked.count; i++)
+        translating += asked[i].program != nullptr;
+    LARGE_INTEGER start;
+    QueryPerformanceCounter(&start);
+    if (translating && !stopped) {
+        LOG_I("gpu",
+              "pipeline warm-up: translating %u %s programs that this generation's shader cache lacks, from "
+              "the code store",
+              translating, w->graphics ? "graphics" : "compute");
+        w->translating = true;
+        w->programs = translating;
+        w->programs_done = 0;
+        u32 progress_ms = elapsed_ms(w);
+        for (;;) {
+            u32 done = 0;
+            ShaderProgram* next = nullptr;
+            for (u32 i = 0; i < asked.count; i++) {
+                ShaderProgram* p = asked[i].program;
+                if (p && program_final(p))
+                    done++;
+                else if (p && !next)
+                    next = p;
+            }
+            if (done != w->programs_done)
+                progress_ms = elapsed_ms(w);
+            w->programs_done = done;
+            if (done == translating)
+                break;
+            if (!on_tick(w)) {
+                stopped = true;
+                break;
+            }
+            // A build that never ends (a compile held back for memory that never frees up) mustn't keep
+            // the title from starting: the programs left go on building for it, their pipelines skipped.
+            if (elapsed_ms(w) - progress_ms > WARM_SILENCE_MS) {
+                LOG_W("gpu",
+                      "pipeline warm-up: no program translated for %u s; %u programs left to the title",
+                      WARM_SILENCE_MS / 1000, translating - done);
+                break;
+            }
+            // Blocked on one, as a title thread would be: a compile put aside for want of commit is then
+            // admitted (one at a time). Briefly, to keep the window answering; a deadline passed here is
+            // no draw's budget (compute programs ignore it anyway).
+            if (shader_program_wait(next, shader_wait_now_us() + 100 * 1000) == SHADER_WAIT_LATE)
+                next->wait_ran_out = false;
+        }
+        w->translating = false;
+    }
+    *quit = w->closed;
+    u32 kept = 0, missing = 0, failed = 0, late = 0;
+    for (u32 i = 0; i < count && !stopped; i++) {
+        u64 keys[2];
+        u32 sizes[2];
+        u32 n = item_programs(w, i, keys, sizes);
+        bool ready = true, any_failed = false, any_late = false;
+        for (u32 k = 0; k < n; k++) {
+            u32 at = i * 2 + k;
+            const ShaderProgram* p = built[at];
+            bool ok = source[at] == SOURCE_CACHED || (p && p->state == PROGRAM_READY);
+            ready &= ok;
+            any_failed |= !ok && p && p->state == PROGRAM_FAILED;
+            any_late |= !ok && p && p->state != PROGRAM_FAILED;
+        }
+        if (ready)
+            move_item(w, kept++, i);
+        else if (any_failed)
+            failed++;
+        else if (any_late)
+            late++;
+        else
+            missing++;
+    }
+    if (translating && !stopped) {
+        LARGE_INTEGER end, frequency;
+        QueryPerformanceCounter(&end);
+        QueryPerformanceFrequency(&frequency);
+        u32 programs_ready = 0, programs_failed = 0;
+        for (u32 i = 0; i < asked.count; i++) {
+            const ShaderProgram* p = asked[i].program;
+            programs_ready += p && p->state == PROGRAM_READY;
+            programs_failed += p && p->state == PROGRAM_FAILED;
+        }
+        LOG_I("gpu", "pipeline warm-up: %u programs translated in %.1f s, %u failed", programs_ready,
+              (f64)(end.QuadPart - start.QuadPart) / (f64)frequency.QuadPart, programs_failed);
+    }
+    const char* kind = w->graphics ? "graphics" : "compute";
+    if (missing)
+        LOG_W("gpu",
+              "pipeline warm-up: %u %s pipelines skipped: their programs are neither in this generation's "
+              "shader cache nor in the code store (the title translates them when it creates them)",
+              missing, kind);
+    if (failed)
+        LOG_W("gpu", "pipeline warm-up: %u %s pipelines skipped: their programs failed to translate", failed,
+              kind);
+    if (late)
+        LOG_W("gpu", "pipeline warm-up: %u %s pipelines skipped: their programs weren't translated in time",
+              late, kind);
+    w->counts[w->graphics].skipped += missing + failed + late;
+    if (stopped && !w->closed)
+        LOG_I("gpu",
+              "pipeline warm-up: out of time while %s %s programs; their pipelines wait for the next run",
+              translating ? "translating" : "looking up", kind);
+    asked.release();
+    free(built);
+    free(source);
+    return stopped ? 0 : kept;
+}
+
+// The rectangle list geometry shader a recipe's pipeline needs (a vertex pipeline drawn as rectangle
+// lists), from its vertex program in this generation's shader cache: compiled here, where the shader
+// workers run, for the helpers. `*needed` false for the others. nullptr if it can't be had.
+static const D3D12_SHADER_BYTECODE* recipe_geometry(const BookRecipe& r, bool* needed) {
+    *needed = r.outputs.rect_list && !(r.flags & RECIPE_MESH);
+    if (!*needed)
+        return nullptr;
+    ShaderBinary vs;
+    if (!shader_cache_load(r.programs[0], r.code_sizes[0], &vs))
+        return nullptr;
+    u32 mask = vs.vs_param_mask;
+    free(vs.dxil);
+    return shader_rect_list_gs(mask);
+}
+
+// Runs the phase w->graphics names over its `count` pipelines (of `recorded` in the book): programs
+// provided, the list written, the helpers run. False when the window was closed.
+static bool run_phase(Warmup* w, ID3D12Device* device, const wchar_t* exe_path, u32 count, u32 recorded) {
+    const char* kind = w->graphics ? "graphics" : "compute";
+    bool quit = false;
+    count = provide_programs(w, count, &quit);
+    if (quit)
+        return false;
+    // Rectangle list pipelines' geometry shaders, compiled before the book is held (a compile takes a
+    // while): those that can't be had are dropped, the rest compacted in order (on_done finds a recipe
+    // by its index in the list).
+    const D3D12_SHADER_BYTECODE** geometry =
+        w->graphics ? (const D3D12_SHADER_BYTECODE**)calloc((usize)count + 1, sizeof(void*)) : nullptr;
+    if (w->graphics && !geometry)
+        count = 0;
+    if (geometry) {
+        u32 kept = 0;
+        for (u32 i = 0; i < count; i++) {
+            bool needed;
+            const D3D12_SHADER_BYTECODE* gs = recipe_geometry(w->recipes[i], &needed);
+            if (needed && !gs) {
+                LOG_W_ONCE("gpu", "pipeline warm-up: a pipeline drawn as rectangle lists has no geometry "
+                                  "shader; such pipelines are skipped");
+                w->counts[1].skipped++;
+                continue;
+            }
+            w->recipes[kept] = w->recipes[i];
+            geometry[kept++] = gs;
+        }
+        count = kept;
+    }
+
+    // The list, with the root signatures from the book (which only grows: what was ordered is there).
+    bool listed = false;
+    wchar_t list_path[MAX_PATH];
+    _snwprintf(list_path, MAX_PATH, L"%swarm.%lu.list", shader_cache_folder(), GetCurrentProcessId());
+    list_path[MAX_PATH - 1] = 0;
+    u32 dispatched = 0;
+    WarmListEntry* list = count ? (WarmListEntry*)calloc(count, sizeof(WarmListEntry)) : nullptr;
+    if (list) {
+        // Every pipeline has its signature: the warm orders took only those, and the book only grows.
+        const PipelineBook* book = pipeline_book_hold();
+        for (u32 i = 0; i < count; i++) {
+            WarmListEntry& e = list[i];
+            if (!w->graphics) {
+                const BookPipeline& p = w->entries[i];
+                const BookSignature* s = book_find_signature(book, p.signature);
+                e = {p.program, p.code_size, book->blobs.data + s->offset, s->size};
+                dispatched += (p.flags & BOOK_DISPATCHED) != 0;
+                continue;
+            }
+            const BookRecipe& r = w->recipes[i];
+            const D3D12_SHADER_BYTECODE* gs = geometry[i];
+            const BookSignature* s = book_find_signature(book, r.signature);
+            e.program = r.programs[0];
+            e.code_size = r.code_sizes[0];
+            e.signature = book->blobs.data + s->offset;
+            e.signature_size = s->size;
+            e.fixed = &r.fixed;
+            e.outputs = r.outputs;
+            e.mesh = (r.flags & RECIPE_MESH) != 0;
+            e.pixel_program = r.programs[1];
+            e.pixel_code_size = r.code_sizes[1];
+            e.geometry = gs ? gs->pShaderBytecode : nullptr;
+            e.geometry_size = gs ? (u32)gs->BytecodeLength : 0;
+        }
+        listed = warm_list_write(list_path, shader_cache_root(), shader_cache_generation(),
+                                 device->GetAdapterLuid(), list, count);
+        if (!listed)
+            LOG_W("gpu", "pipeline warm-up: cannot write its list (error %lu); %s pipelines skipped",
+                  GetLastError(), kind);
+        pipeline_book_release();
+        free(list);
+    } else if (count) {
+        LOG_W("gpu", "pipeline warm-up: out of memory for its list; %s pipelines skipped", kind);
+    }
+    free(geometry);
+
+    if (listed) {
+        // Helpers on every core but two, as the shader workers' bursts: nothing else runs before the
+        // title. At most one per WARM_MEMORY_PER_HELPER of RAM: the longest go first, so the first
+        // helpers all start on the largest pipelines together, and the commit check only holds back
+        // helpers not started yet.
+        ShaderSchedule schedule = shader_programs_schedule();
+        u32 processes = schedule.workers + schedule.burst_workers;
+        MEMORYSTATUSEX memory = {sizeof(memory)};
+        if (GlobalMemoryStatusEx(&memory) && memory.ullTotalPhys / WARM_MEMORY_PER_HELPER < processes)
+            processes = (u32)(memory.ullTotalPhys / WARM_MEMORY_PER_HELPER);
+        if (processes > count)
+            processes = count;
+        if (processes == 0)
+            processes = 1;
+        w->counts[w->graphics].count = count;
+        if (w->graphics)
+            LOG_I(
+                "gpu",
+                "pipeline warm-up: making %u of %u recorded graphics pipelines for this driver in %u helper "
+                "processes",
+                count, recorded, processes);
+        else
+            LOG_I("gpu",
+                  "pipeline warm-up: making %u of %u recorded compute pipelines (%u dispatched before) for "
+                  "this driver in %u helper processes",
+                  count, recorded, dispatched, processes);
+        WarmPool pool = {};
+        pool.exe = exe_path;
+        pool.list = list_path;
+        pool.count = count;
+        pool.processes = processes;
+        pool.batch = WARM_BATCH;
+        pool.silence_ms = WARM_SILENCE_MS;
+        pool.commit_headroom = WARM_COMMIT_HEADROOM;
+        pool.done = on_done;
+        pool.tick = on_tick;
+        pool.context = w;
+        warm_pool_run(pool);
+        DeleteFileW(list_path);
+    }
+    return !w->closed;
+}
+
 void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path) {
     if (gpu_options().warp)
         return;                          // nothing to cache for the software rasterizer
     ID3D12Device* device = gpu_device(); // opens the shader cache and the pipeline book
     if (!device || !shader_cache_folder()[0])
         return;
-    // What the driver's cache holds depends on the DXIL (the generation), the driver, and the executable:
-    // drivers keep pipelines per executable path, while the shader cache is per title (another copy of
-    // sludgemu with the same translator shares it, and finds the driver's cache cold).
+    // The helpers create the listed static samplers before any root signature, as this process did at
+    // device creation (gpu/static_samplers.h): the book's root signatures' samplers are listed first, so
+    // that the helpers' list is the one this process has, whatever the book holds from before the list.
+    const PipelineBook* signatures = pipeline_book_hold();
+    for (u32 i = 0; i < signatures->signatures.count; i++) {
+        const BookSignature& s = signatures->signatures[i];
+        static_samplers_note_signature(signatures->blobs.data + s.offset, s.size);
+    }
+    pipeline_book_release();
+    // What the driver's cache holds depends on the DXIL (the generation), the driver, the executable
+    // (drivers keep pipelines per executable path, while the shader cache is per title: another copy of
+    // sludgemu with the same translator shares it, and finds the driver's cache cold), and the static
+    // samplers created before the pipelines (their places in the driver's sampler table are compiled in).
     wchar_t exe[MAX_PATH];
     u32 exe_chars = 0;
     for (; exe_path[exe_chars] && exe_chars < MAX_PATH - 1; exe_chars++)
         exe[exe_chars] = towlower(exe_path[exe_chars]);
-    u64 what[3] = {shader_cache_generation(), gpu_driver_fingerprint(),
-                   book_hash(exe, exe_chars * sizeof(wchar_t))};
+    u64 what[4] = {shader_cache_generation(), gpu_driver_fingerprint(),
+                   book_hash(exe, exe_chars * sizeof(wchar_t)), static_samplers_digest()};
     u64 fingerprint = book_hash(what, sizeof(what));
     WarmSet done = {};
     if (!warm_log_open(shader_cache_folder(), fingerprint, &done)) {
@@ -222,83 +654,63 @@ void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path) {
     Warmup w = {};
     w.display_name = display_name && display_name[0] ? display_name : L"sludgemu";
     const PipelineBook* book = pipeline_book_hold();
-    u32* order = (u32*)malloc(((usize)book->pipelines.count + 1) * sizeof(u32));
-    u32 count = order ? book_warm_order(book, &done, order) : 0;
-    w.entries = (BookPipeline*)malloc(((usize)count + 1) * sizeof(BookPipeline));
-    WarmListEntry* list = (WarmListEntry*)malloc(((usize)count + 1) * sizeof(WarmListEntry));
-    u32 dispatched = 0;
-    for (u32 i = 0; w.entries && list && i < count; i++) {
-        const BookPipeline& p = book->pipelines[order[i]];
-        const BookSignature* s = book_find_signature(book, p.signature);
-        w.entries[i] = p;
-        list[i] = {p.program, p.code_size, book->blobs.data + s->offset, s->size};
-        dispatched += (p.flags & BOOK_DISPATCHED) != 0;
-    }
-    wchar_t list_path[MAX_PATH];
-    _snwprintf(list_path, MAX_PATH, L"%swarm.%lu.list", shader_cache_folder(), GetCurrentProcessId());
-    list_path[MAX_PATH - 1] = 0;
-    bool listed = count && w.entries && list &&
-                  warm_list_write(list_path, shader_cache_root(), shader_cache_generation(),
-                                  device->GetAdapterLuid(), list, count);
-    u32 recorded = book->pipelines.count;
+    u32 recorded = book->pipelines.count, recorded_recipes = book->recipes.count;
+    u32* order =
+        (u32*)malloc(((usize)(recorded > recorded_recipes ? recorded : recorded_recipes) + 1) * sizeof(u32));
+    u32 ordered = order ? book_warm_order(book, &done, order) : 0;
+    w.entries = (BookPipeline*)malloc(((usize)ordered + 1) * sizeof(BookPipeline));
+    if (!w.entries)
+        ordered = 0;
+    for (u32 i = 0; i < ordered; i++)
+        w.entries[i] = book->pipelines[order[i]];
+    u32 ordered_recipes = order ? book_recipe_warm_order(book, &done, order) : 0;
+    w.recipes = (BookRecipe*)malloc(((usize)ordered_recipes + 1) * sizeof(BookRecipe));
+    if (!w.recipes)
+        ordered_recipes = 0;
+    for (u32 i = 0; i < ordered_recipes; i++)
+        w.recipes[i] = book->recipes[order[i]];
     pipeline_book_release();
     free(order);
-    free(list);
     done.ids.release();
-    if (!listed) {
-        if (count)
-            LOG_W("gpu", "pipeline warm-up: cannot write its list (error %lu); skipped", GetLastError());
-        else if (recorded)
-            LOG_I("gpu", "pipeline warm-up: all %u recorded compute pipelines are made for this driver",
-                  recorded);
+    if (!ordered && !ordered_recipes) {
+        if (recorded || recorded_recipes)
+            LOG_I("gpu",
+                  "pipeline warm-up: all %u recorded compute and %u graphics pipelines are made for this "
+                  "driver",
+                  recorded, recorded_recipes);
         free(w.entries);
+        free(w.recipes);
         return; // the warm log stays open: the title's process notes the pipelines it makes
     }
 
-    // Helpers on every core but two, as the shader workers' bursts: nothing else runs before the title.
-    // At most one per WARM_MEMORY_PER_HELPER of RAM: the longest go first, so the first helpers all
-    // start on the largest pipelines together, and the commit check only holds back helpers not
-    // started yet.
-    ShaderSchedule schedule = shader_programs_schedule();
-    u32 processes = schedule.workers + schedule.burst_workers;
-    MEMORYSTATUSEX memory = {sizeof(memory)};
-    if (GlobalMemoryStatusEx(&memory) && memory.ullTotalPhys / WARM_MEMORY_PER_HELPER < processes)
-        processes = (u32)(memory.ullTotalPhys / WARM_MEMORY_PER_HELPER);
-    if (processes > count)
-        processes = count;
-    if (processes == 0)
-        processes = 1;
-    w.count = count;
     QueryPerformanceFrequency(&w.frequency);
     QueryPerformanceCounter(&w.start);
-    LOG_I("gpu",
-          "pipeline warm-up: making %u of %u recorded compute pipelines (%u dispatched before) for this "
-          "driver in %u helper processes",
-          count, recorded, dispatched, processes);
     g_warmup = &w;
     w.window = create_window();
-    WarmPool pool = {};
-    pool.exe = exe_path;
-    pool.list = list_path;
-    pool.count = count;
-    pool.processes = processes;
-    pool.batch = WARM_BATCH;
-    pool.silence_ms = WARM_SILENCE_MS;
-    pool.commit_headroom = WARM_COMMIT_HEADROOM;
-    pool.done = on_done;
-    pool.tick = on_tick;
-    pool.context = &w;
-    warm_pool_run(pool);
+    bool open = true;
+    if (ordered)
+        open = run_phase(&w, device, exe_path, ordered, recorded);
+    // Graphics pipelines in the time left: what isn't made goes on in the next run's warm-up.
+    if (open && ordered_recipes && !w.out_of_time) {
+        w.graphics = true;
+        open = run_phase(&w, device, exe_path, ordered_recipes, recorded_recipes);
+    }
     if (w.window)
         DestroyWindow(w.window);
     g_warmup = nullptr;
-    DeleteFileW(list_path);
     free(w.entries);
-    LOG_I("gpu",
-          "pipeline warm-up: %u made, %u failed, %u skipped (program not in the shader cache), %u for "
-          "next run (device lost or out of memory), %u left; %.1f s",
-          w.made, w.bad, w.skipped, w.later, count - w.finished, (f64)elapsed_ms(&w) / 1000.0);
-    if (w.closed) {
+    free(w.recipes);
+    const WarmCounts& c = w.counts[0];
+    const WarmCounts& g = w.counts[1];
+    if (c.count || c.skipped || g.count || g.skipped)
+        LOG_I(
+            "gpu",
+            "pipeline warm-up: compute pipelines %u made, %u failed, %u skipped (no program to make them "
+            "from), %u for next run (device lost or out of memory), %u left; graphics pipelines %u made, %u "
+            "failed, %u skipped, %u for next run, %u left (%u not started); %.1f s",
+            c.made, c.bad, c.skipped, c.later, c.count - c.finished, g.made, g.bad, g.skipped, g.later,
+            g.count - g.finished, w.graphics ? 0 : ordered_recipes, (f64)elapsed_ms(&w) / 1000.0);
+    if (!open) {
         LOG_I("gpu", "pipeline warm-up: window closed; quitting");
         log_shutdown();
         ExitProcess(0);

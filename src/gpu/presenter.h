@@ -30,3 +30,10 @@ u64 presenter_present(ID3D12CommandQueue* queue, u32 slot, u64 number, const Pre
 
 // How far the GPU has got through presents (see presenter_present); UINT64_MAX before the first.
 u64 presenter_completed();
+// When the title last presented (shader_wait_now_us), 0 before its first present: waits that stall the title
+// are bounded from it, under the watchdogs titles keep on frame progress.
+u64 presenter_last_present_us();
+
+// The presenter's root signature (part of its vertex shader), whose static samplers are registered with the
+// layer's own (gpu/static_samplers.h) before any root signature is created.
+const void* presenter_root_signature(usize* size);

@@ -10,6 +10,7 @@
 #include "common/log.h"
 #include "gpu/address_directory.h"
 #include "gpu/gpu.h"
+#include "gpu/static_samplers.h"
 #include "hle/d3d12/d3d12_objects.h"
 #include "hle/d3d12/d3d12_tables.h"
 #include "hle/d3d12/root_signature.h"
@@ -388,6 +389,9 @@ static HRESULT create_desktop_signature(ConsoleRootSignature* rs, const SamplerS
         }
     }
     (void)console_samplers;
+    // Listed before the driver meets them, so that they take the same places in its sampler table in every
+    // process (gpu/static_samplers.h).
+    static_samplers_note(samplers, sampler_count);
     D3D12_VERSIONED_ROOT_SIGNATURE_DESC versioned = {};
     versioned.Version = D3D_ROOT_SIGNATURE_VERSION_1_2;
     versioned.Desc_1_2.NumParameters = count;

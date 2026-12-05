@@ -200,10 +200,18 @@ add_executable(sludgemu WIN32
     gpu/shader_programs.cpp
     gpu/shader_cache.h
     gpu/shader_cache.cpp
+    gpu/code_store.h
+    gpu/code_store.cpp
     gpu/shader_schedule.h
     gpu/shader_schedule.cpp
     gpu/pipeline_book.h
     gpu/pipeline_book.cpp
+    gpu/graphics_pipeline.h
+    gpu/graphics_pipeline.cpp
+    gpu/pipeline_admission.h
+    gpu/pipeline_admission.cpp
+    gpu/static_samplers.h
+    gpu/static_samplers.cpp
     gpu/pipeline_warmup.h
     gpu/pipeline_warmup.cpp
     gpu/warm_pool.h

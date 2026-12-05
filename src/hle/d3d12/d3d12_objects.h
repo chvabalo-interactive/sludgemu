@@ -5,6 +5,7 @@
 #include <d3d12.h>
 
 #include "gpu/gpu_ring.h"
+#include "gpu/graphics_pipeline.h"
 #include "gpu/gpu_window.h"
 #include "gpu/list_pool.h"
 #include "gpu/tile_pool.h"
@@ -186,19 +187,7 @@ struct ConsoleFence;
 struct ConsolePipelineState;
 struct ConsoleQueryHeap;
 
-// The output formats a draw renders to: desktop pipelines are made per set.
-struct PipelineOutputs {
-    u8 render_target_formats[8];
-    u8 render_target_count;
-    u8 depth_format;
-    u8 sample_count;
-    u8 rect_list; // drawn as console rectangle lists (geometry shader expansion)
-    // OMSetSampleMaskX replaces the pipeline's sample mask with `sample_mask`. Set only where the two
-    // differ in the targets' samples, so the default (0) stays the pipeline's own mask.
-    u8 sample_mask_override;
-    u8 unused; // 0: keys are compared byte by byte
-    u16 sample_mask;
-};
+// PipelineOutputs (the output formats a draw renders to) and PipelineFixedState: gpu/graphics_pipeline.h.
 
 // Root arguments: tables as desktop heap indices, root descriptors as desktop GPU addresses. They
 // reach the desktop list before each draw or dispatch, as the user data translated shaders read.
@@ -832,20 +821,6 @@ struct ConsoleSerializedPipeline {
 
 struct ShaderProgram;
 
-// Fixed-function state of a graphics pipeline, decoded from its registers or set by deriving.
-struct PipelineFixedState {
-    D3D12_BLEND_DESC blend;
-    D3D12_RASTERIZER_DESC rasterizer;
-    D3D12_DEPTH_STENCIL_DESC depth_stencil;
-    u32 sample_mask;
-    D3D12_PRIMITIVE_TOPOLOGY_TYPE topology_type;
-    D3D12_INDEX_BUFFER_STRIP_CUT_VALUE strip_cut;
-    u8 element_count;
-    VertexElement elements[SHADER_MAX_VERTEX_ELEMENTS];
-    bool element_per_instance[SHADER_MAX_VERTEX_ELEMENTS];
-    u32 element_step_rate[SHADER_MAX_VERTEX_ELEMENTS];
-};
-
 enum PipelineVariantState : u32 {
     VARIANT_BUILDING,
     VARIANT_READY,
@@ -864,6 +839,9 @@ struct PipelineVariant {
     volatile bool wait_ran_out;
     // Deferred dispatches wait for it (counted once in shader_hold_begin): its end wakes the queues.
     volatile long held;
+    // Something came to wait for it while it was built ahead: its compile goes before those made ahead
+    // when memory is short (gpu/pipeline_admission.h).
+    volatile bool wanted;
     u64 done_us; // shader_wait_now_us() when it was made or failed (set before `state`)
 };
 
@@ -901,6 +879,10 @@ struct ConsolePipelineState {
     PipelineVariant variants[PIPELINE_MAX_VARIANTS];
     volatile long skip_reported; // why its draws are skipped was logged
     volatile long late_reported; // draws skipped while it is being made were logged
+    // A screen pass (see is_screen_pass) waited past the budget for itself once and still wasn't made: its
+    // draws wait only within the budget from then on.
+    volatile long screen_wait_spent;
+    volatile long oom_reported; // the driver ran out of memory making one of its variants (logged once)
 };
 
 void console_pipeline_state_init();

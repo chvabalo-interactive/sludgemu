@@ -15,7 +15,9 @@ add_executable(sludgemu_tests
     shader_cache_test.cpp
     shader_schedule_test.cpp
     pipeline_book_test.cpp
+    code_store_test.cpp
     warm_pool_test.cpp
+    graphics_pipeline_test.cpp
     submission_test.cpp
     command_args_test.cpp
     shared_tiles_test.cpp
@@ -32,6 +34,8 @@ add_executable(sludgemu_tests
     placed_targets_test.cpp
     depth_twins_test.cpp
     srgb_uav_test.cpp
+    pipeline_admission_test.cpp
+    static_samplers_test.cpp
     command_fixups_test.cpp
     ${PROJECT_SOURCE_DIR}/src/common/log.cpp
     ${PROJECT_SOURCE_DIR}/src/core/memory.cpp
@@ -40,9 +44,13 @@ add_executable(sludgemu_tests
     ${PROJECT_SOURCE_DIR}/src/gpu/formats.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/image_formats.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/shader_cache.cpp
+    ${PROJECT_SOURCE_DIR}/src/gpu/code_store.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/shader_schedule.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/pipeline_book.cpp
+    ${PROJECT_SOURCE_DIR}/src/gpu/graphics_pipeline.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/warm_pool.cpp
+    ${PROJECT_SOURCE_DIR}/src/gpu/pipeline_admission.cpp
+    ${PROJECT_SOURCE_DIR}/src/gpu/static_samplers.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/reuse_order.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/ring_space.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/d3d12/queue_backlog.cpp

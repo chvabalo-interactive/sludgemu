@@ -1,6 +1,7 @@
-// The pipeline book: what it takes to make a title's desktop compute pipelines again without the title,
+// The pipeline book: what it takes to make a title's desktop pipelines again without the title,
 // kept next to the shader cache's programs (in the same generation folder: the DXIL it refers to lives
-// there), so that they can be made before the title starts (gpu/pipeline_warmup.h).
+// there), so that they can be made before the title starts (gpu/pipeline_warmup.h). A new generation's
+// book starts as a copy of the previous one's (pipeline_book_open).
 //
 // Drivers keep compiled pipelines in disk caches of their own; making a pipeline once fills it, and
 // making it again later (in any process of the same executable on the same driver) is quick. The
@@ -17,6 +18,14 @@
 // update it), each record checked, so that a tail torn by an interrupted write ends the log there and
 // is cut off by the next run that owns the file. One process at a time owns it (appends); others read.
 //
+// Graphics pipelines are recipes: one per desktop pipeline a draw used (a console graphics pipeline drawn to
+// one set of formats), holding everything its desktop description is built from (gpu/graphics_pipeline.h):
+// the programs' keys, the fixed-function state (normalized: equal states are equal bytes), the formats
+// drawn to and the desktop root signature. A recipe's ID is a hash of all that, the title pipeline's
+// identity (its programs and fixed state) standing for the programs and fixed state: never the translator
+// generation, so recipes carry over to new generations as compute entries do. Recorded in the order first
+// drawn; the warm-up makes them in that order, after the compute pipelines.
+//
 // Also here: the warm log, the entries made by helper processes for one driver (its fingerprint), so
 // that each is made once per driver, and those that failed or hung are never tried again for it.
 
@@ -24,6 +33,7 @@
 
 #include "common/array.h"
 #include "common/types.h"
+#include "gpu/graphics_pipeline.h"
 
 #define BOOK_DISPATCHED 1u // a dispatch used the pipeline
 
@@ -43,6 +53,20 @@ struct BookSignature {
     u32 size;
 };
 
+#define RECIPE_MESH 1u // a mesh pipeline (programs: mesh, pixel); otherwise vertex, pixel
+
+// A desktop graphics pipeline a draw used. Its layout is the record's: a change needs BOOK_FORMAT bumped.
+struct BookRecipe {
+    u64 identity;             // the title pipeline's identity (its programs and fixed state)
+    u64 signature;            // the desktop root signature: book_hash of its serialized form
+    u64 programs[2];          // the vertex (or mesh) and pixel programs' keys in the shader cache (0: none)
+    u32 code_sizes[2];        // their console code sizes (the shader cache checks them)
+    u32 flags;                // RECIPE_*
+    u32 driver_ms;            // the longest desktop pipeline creation measured
+    PipelineOutputs outputs;  // the formats drawn to (as the pipeline's variant is keyed)
+    PipelineFixedState fixed; // normalized (pipeline_fixed_normalize)
+};
+
 struct PipelineBook {
     Array<BookPipeline> pipelines;
     Array<BookSignature> signatures;
@@ -50,6 +74,10 @@ struct PipelineBook {
     // Open addressing over `pipelines` by identity: an entry's index + 1, 0 for free slots.
     u32* index;
     u32 index_size; // a power of two, at least twice the pipelines
+    Array<BookRecipe> recipes; // in the order first recorded
+    // The same over `recipes`, by identity.
+    u32* recipe_index;
+    u32 recipe_index_size;
 };
 
 u64 book_hash(const void* data, usize size);
@@ -63,6 +91,17 @@ const BookPipeline* book_find(const PipelineBook* book, u64 identity, u64 signat
 // The longest creation recorded for any entry of the identity (0: none).
 u32 book_driver_ms(const PipelineBook* book, u64 identity);
 const BookSignature* book_find_signature(const PipelineBook* book, u64 hash);
+
+// A recipe's ID (and its ID in the warm log): a hash of its identity, root signature, formats and flags.
+u64 book_recipe_id(const BookRecipe& r);
+const BookRecipe* book_find_recipe(const PipelineBook* book, u64 identity, u64 id);
+// The formats of up to `max` (at most PIPELINE_BOOK_MAX_OUTPUTS) recipes of the identity (distinct), in
+// recording order. Returns the count.
+#define PIPELINE_BOOK_MAX_OUTPUTS 8
+u32 book_recipe_outputs(const PipelineBook* book, u64 identity, PipelineOutputs* out, u32 max);
+// Merges `r` into its recipe (the longest time is kept); `r.fixed` must be normalized. Returns
+// BOOK_CHANGE_NEW, BOOK_CHANGE_TIME or BOOK_CHANGE_NONE (without changing anything when `dry_run`).
+u32 book_merge_recipe(PipelineBook* book, const BookRecipe& r, bool dry_run = false);
 
 // What merging an entry would change.
 enum BookChange : u32 {
@@ -83,15 +122,31 @@ bool book_add_signature(PipelineBook* book, u64 hash, const void* blob, u32 size
 // A record: a kind and the payload's size, the payload, then a check of both seeded with the file's
 // seed (the cache generation), so that records of another generation never read as valid.
 #define BOOK_PIPELINE_RECORD_BYTES (8 + sizeof(BookPipeline) + 8)
+#define BOOK_RECIPE_RECORD_BYTES   (8 + sizeof(BookRecipe) + 8)
 #define BOOK_SIGNATURE_MAX         (64u << 10) // serialized root signatures are far smaller
 
 usize book_signature_record_bytes(u32 blob_size);
 // Write a record to `out` (sized by the above); return its size.
 usize book_encode_pipeline(const BookPipeline& p, u64 seed, u8* out);
 usize book_encode_signature(u64 hash, const void* blob, u32 size, u64 seed, u8* out);
+usize book_encode_recipe(const BookRecipe& r, u64 seed, u8* out);
 // Merges the records in `data` into `book` up to the first that isn't whole and valid. Returns the size
 // of the valid records.
 usize book_decode(PipelineBook* book, const u8* data, usize size, u64 seed);
+
+// Every root signature, entry and recipe of `book` as records seeded with `seed` (signatures first): how a
+// new generation's book starts from an older one's. book_encoded_bytes sizes `out`.
+usize book_encoded_bytes(const PipelineBook* book);
+usize book_encode_all(const PipelineBook* book, u64 seed, u8* out);
+
+// Adds to `into` (a new generation's book, filled from the newest older book first) the entries of
+// `from` of identities `into` has none of yet (a newer book's entries of an identity win: an older one's
+// root signature may be one the translator no longer makes), with their root signatures, if `keep`
+// accepts their program (nullptr: all; with `keep`, entries of no known program go too). Entries without
+// their signature are no use and left out. Recipes go the same way: those of identities `into` has no
+// recipe of, if `keep` accepts all their programs. Returns the entries and recipes added; `*dropped`
+// counts those refused.
+u32 book_carry(PipelineBook* into, const PipelineBook* from, bool (*keep)(u64 program), u32* dropped);
 
 // --- warming ---
 
@@ -108,6 +163,10 @@ bool warm_set_has(const WarmSet* set, u64 id);
 // then the longest to create first (the long poles start early, the short ones fill in behind them).
 // `out` holds as many as the book has entries. Returns the count.
 u32 book_warm_order(const PipelineBook* book, const WarmSet* done, u32* out);
+// The recipes of `book` to make, as indices in the order to make them: those with a vertex or mesh
+// program and a stored root signature that aren't in `done`, in recording order (the first drawn first:
+// what a title draws soon after it starts). `out` holds as many as the book has recipes.
+u32 book_recipe_warm_order(const PipelineBook* book, const WarmSet* done, u32* out);
 
 // The warm log: a header naming the driver (its fingerprint), then fixed-size records of entry IDs with
 // what became of them.
@@ -132,7 +191,19 @@ usize warm_log_decode(const u8* data, usize size, u64 fingerprint, WarmSet* set)
 // titles wait for (background jobs, the warm-up before the title starts).
 
 // Reads `folder`\pipelines.book (cut back to its valid records when this process owns it).
-void pipeline_book_open(const wchar_t* folder, u64 generation);
+//
+// A generation starts with an empty book, while what it records hardly changes from one translator
+// build to the next (the title's pipelines, their root signatures, which a dispatch used, how long the
+// driver took): when this process owns a book found empty, it starts from the books of other generation
+// folders under `root` (the cache root; nullptr: none), the most recently written first, then what older
+// ones add (book_carry), keeping the entries whose program `keep` accepts (the code store has it: the
+// warm-up can translate it again, gpu/code_store.h; nullptr: all). Entries name programs by key, which
+// doesn't depend on the generation. Only the owner carries a book over; a second process reads what the
+// owner has written so far. Root signatures are carried as they were: one the translator now makes
+// otherwise is refused by the driver in the warm-up (logged, put on the bad list for this generation),
+// and the title records its own.
+void pipeline_book_open(const wchar_t* root, const wchar_t* folder, u64 generation,
+                        bool (*keep)(u64 program));
 void pipeline_book_close();
 
 // The longest creation recorded for the identity (0: none).
@@ -144,6 +215,11 @@ bool pipeline_book_needs_signature(u64 hash, u32 size);
 bool pipeline_book_would_change(const BookPipeline& p);
 // Merges `p` (and the root signature `blob`, if given and new) and appends what changed.
 void pipeline_book_note(const BookPipeline& p, const void* blob, u32 blob_size);
+// The same for recipes (`r.fixed` normalized).
+bool pipeline_book_recipe_would_change(const BookRecipe& r);
+void pipeline_book_note_recipe(const BookRecipe& r, const void* blob, u32 blob_size);
+// The formats of up to `max` recipes of the identity (book_recipe_outputs). Returns the count.
+u32 pipeline_book_recipe_outputs(u64 identity, PipelineOutputs* out, u32 max);
 
 // The book itself, for reading, while held (others' notes wait meanwhile).
 const PipelineBook* pipeline_book_hold();
@@ -159,6 +235,8 @@ void warm_log_close();
 // Whether the entry is made (or bad) for the driver of the open warm log; true while none is open
 // (there is nothing to note then).
 bool pipeline_warm_has(u64 id);
+// Whether the open warm log holds the entry (false while none is open).
+bool pipeline_warm_made(u64 id);
 // This process made the entry's pipeline: the driver has it cached, so later runs on this driver
 // don't make it again before the title starts.
 void pipeline_warm_note(u64 id);

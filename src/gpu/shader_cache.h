@@ -46,6 +46,10 @@ u64 shader_cache_generation();
 // `out`, its DXIL newly allocated.
 bool shader_cache_load(u64 key, u32 code_size, ShaderBinary* out);
 
+// Whether this generation has the program with `key` (and `code_size` bytes of console code), by its
+// file's header: cheaper than loading it, for deciding what to build ahead.
+bool shader_cache_has(u64 key, u32 code_size);
+
 // Writes the program with `key`. False (unlogged) if it can't; the cache is only an optimization.
 bool shader_cache_store(u64 key, u32 code_size, const ShaderBinary& binary);
 

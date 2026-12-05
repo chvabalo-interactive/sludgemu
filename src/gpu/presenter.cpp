@@ -6,6 +6,7 @@
 
 #include "common/log.h"
 #include "gpu/gpu.h"
+#include "gpu/shader_programs.h"
 #include "platform/window.h"
 #include "shaders/present_ps.h"
 #include "shaders/present_vs.h"
@@ -481,8 +482,20 @@ static void submit_present(ID3D12CommandQueue* queue, u32 slot, u64 number, ID3D
         gpu_queue_execute(queue, slot, count, &list);
 }
 
+const void* presenter_root_signature(usize* size) {
+    *size = sizeof(k_present_vs);
+    return k_present_vs;
+}
+
+static volatile u64 g_last_present_us;
+
+u64 presenter_last_present_us() {
+    return g_last_present_us;
+}
+
 u64 presenter_present(ID3D12CommandQueue* queue, u32 slot, u64 number, const PresentPlane* planes,
                       u32 count) {
+    g_last_present_us = shader_wait_now_us();
     Presenter* p = &g_presenter;
     AcquireSRWLockExclusive(&p->lock);
     if (!p->swap_chain && !p->failed && !setup(p, queue)) {

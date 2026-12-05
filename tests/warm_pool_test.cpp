@@ -35,13 +35,13 @@ static void on_done(void* context, u32 entry, WarmStatus status, u32) {
     }
 }
 
-static IDxcBlob* compile_cs(const char* source) {
+static IDxcBlob* compile(const char* source, const wchar_t* profile) {
     DxcCreateInstanceProc create = dxc_entry(L"dxcompiler.dll");
     IDxcCompiler3* compiler = nullptr;
     if (!create || FAILED(create(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler))))
         return nullptr;
     DxcBuffer buffer = {source, strlen(source), DXC_CP_UTF8};
-    const wchar_t* args[] = {L"-E", L"main", L"-T", L"cs_6_0"};
+    const wchar_t* args[] = {L"-E", L"main", L"-T", profile};
     IDxcResult* result = nullptr;
     HRESULT status = E_FAIL;
     if (SUCCEEDED(compiler->Compile(&buffer, args, ARRAY_COUNT(args), nullptr, IID_PPV_ARGS(&result))))
@@ -134,10 +134,11 @@ void test_warm_pool() {
         printf("warm pool: skipped (no sludgemu.exe next to the tests, or no GPU)\n");
         return;
     }
-    IDxcBlob* program = compile_cs("RWByteAddressBuffer o : register(u0);\n"
-                                   "[numthreads(64, 1, 1)] void main(uint i : SV_DispatchThreadID) {\n"
-                                   "    o.Store(i * 4, i * 3 + 1);\n"
-                                   "}\n");
+    IDxcBlob* program = compile("RWByteAddressBuffer o : register(u0);\n"
+                                "[numthreads(64, 1, 1)] void main(uint i : SV_DispatchThreadID) {\n"
+                                "    o.Store(i * 4, i * 3 + 1);\n"
+                                "}\n",
+                                L"cs_6_0");
     ID3DBlob* with_uav = serialize_signature(true);
     ID3DBlob* empty = serialize_signature(false);
     CHECK(program && with_uav && empty);
@@ -193,6 +194,71 @@ void test_warm_pool() {
     CHECK(o.status[2] == WARM_BAD_SIGNATURE);
     CHECK(o.status[4] == WARM_FAILED);
 
+    // Graphics pipelines (gpu/graphics_pipeline.h): made from their vertex and pixel programs and the
+    // recipe's fixed state and formats; a missing pixel program is reported as such.
+    IDxcBlob* vs = compile("float4 main(uint i : SV_VertexID) : SV_Position {\n"
+                           "    return float4(i & 1, i >> 1, 0, 1);\n"
+                           "}\n",
+                           L"vs_6_0");
+    IDxcBlob* ps = compile("float4 main() : SV_Target { return float4(1, 0.5, 0.25, 1); }\n", L"ps_6_0");
+    CHECK(vs && ps);
+    if (vs && ps) {
+        const u64 vs_key = 0x5600ull, ps_key = 0x5700ull;
+        CHECK(shader_cache_open(root, generation));
+        ShaderBinary b = {};
+        b.dxil = vs->GetBufferPointer();
+        b.dxil_size = vs->GetBufferSize();
+        CHECK(shader_cache_store(vs_key, code_size, b));
+        b.dxil = ps->GetBufferPointer();
+        b.dxil_size = ps->GetBufferSize();
+        b.ps_target_mask = 1;
+        CHECK(shader_cache_store(ps_key, code_size, b));
+        PipelineFixedState state, fixed;
+        memset(&state, 0, sizeof(state));
+        for (u32 i = 0; i < 8; i++) {
+            D3D12_RENDER_TARGET_BLEND_DESC& t = state.blend.RenderTarget[i];
+            t.SrcBlend = t.SrcBlendAlpha = D3D12_BLEND_ONE;
+            t.DestBlend = t.DestBlendAlpha = D3D12_BLEND_ZERO;
+            t.BlendOp = t.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+            t.LogicOp = D3D12_LOGIC_OP_NOOP;
+            t.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        }
+        state.rasterizer.FillMode = D3D12_FILL_MODE_SOLID;
+        state.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
+        state.rasterizer.DepthClipEnable = TRUE;
+        state.depth_stencil.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        state.depth_stencil.FrontFace = {D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP,
+                                         D3D12_COMPARISON_FUNC_ALWAYS};
+        state.depth_stencil.BackFace = state.depth_stencil.FrontFace;
+        state.sample_mask = ~0u;
+        state.topology_type = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        pipeline_fixed_normalize(state, &fixed);
+        WarmListEntry gfx = {vs_key, code_size, empty->GetBufferPointer(), (u32)empty->GetBufferSize()};
+        gfx.fixed = &fixed;
+        gfx.outputs.render_target_count = 1;
+        gfx.outputs.render_target_formats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        gfx.outputs.sample_count = 1;
+        gfx.pixel_program = ps_key;
+        gfx.pixel_code_size = code_size;
+        WarmListEntry no_pixel = gfx;
+        no_pixel.pixel_program = 0xBEEFull;
+        WarmListEntry graphics[3] = {gfx, no_pixel, good}; // a compute pipeline in the same list
+        CHECK(warm_list_write(list, shader_cache_root(), generation, adapter, graphics, 3));
+        shader_cache_close();
+        Outcomes g = {};
+        pool.count = 3;
+        pool.processes = 1;
+        pool.batch = 3;
+        pool.context = &g;
+        CHECK(warm_pool_run(pool));
+        CHECK(g.calls == 3);
+        CHECK(g.status[0] == WARM_MADE && g.status[1] == WARM_NO_PROGRAM && g.status[2] == WARM_MADE);
+    }
+    if (vs)
+        vs->Release();
+    if (ps)
+        ps->Release();
+
     // A helper silent past the limit (here: still starting) is stopped; no outcome is made up for it.
     Outcomes silent = {};
     pool.silence_ms = 1;
@@ -205,5 +271,6 @@ void test_warm_pool() {
     with_uav->Release();
     empty->Release();
     remove_tree(root);
-    printf("warm pool: helper processes made 3 pipelines and reported the 4 they couldn't make\n");
+    printf("warm pool: helper processes made compute and graphics pipelines and reported those they "
+           "couldn't make\n");
 }

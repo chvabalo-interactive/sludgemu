@@ -8,7 +8,9 @@
 #include "common/log.h"
 
 #define BOOK_MAGIC       0x42504c53u // "SLPB"
-#define BOOK_FORMAT      1u
+// Format 2 added recipes; format 1 books (compute entries and signatures only) are read as well.
+#define BOOK_FORMAT      2u
+#define BOOK_FORMAT_V1   1u
 #define BOOK_FILE        L"pipelines.book"
 #define WARM_MAGIC       0x57504c53u // "SLPW"
 #define WARM_FORMAT      1u
@@ -19,9 +21,15 @@
 enum BookRecordKind : u32 {
     RECORD_PIPELINE = 1,
     RECORD_SIGNATURE = 2,
+    RECORD_RECIPE = 3,
 };
 
 static_assert(sizeof(BookPipeline) == 40, "book entry layout");
+// The recipe record is the structure's bytes, PipelineFixedState included: a change in either needs
+// BOOK_FORMAT bumped.
+static_assert(sizeof(PipelineOutputs) == 16 && sizeof(PipelineFixedState) == 984 &&
+                  sizeof(BookRecipe) == 1048,
+              "book recipe layout");
 
 static u64 fnv(const void* data, usize size, u64 h) {
     const u8* p = (const u8*)data;
@@ -43,6 +51,15 @@ u64 book_entry_id(const BookPipeline& p) {
     return fnv(&p.signature, 8, h);
 }
 
+u64 book_recipe_id(const BookRecipe& r) {
+    // Seeded apart from compute entry IDs: both share the warm log.
+    u64 h = fnv("recipe", 6, FNV_BASIS);
+    h = fnv(&r.identity, 8, h);
+    h = fnv(&r.signature, 8, h);
+    h = fnv(&r.outputs, sizeof(r.outputs), h);
+    return fnv(&r.flags, 4, h);
+}
+
 // --- the book in memory ------------------------------------------------------------------------------
 
 void book_init(PipelineBook* book) {
@@ -51,6 +68,9 @@ void book_init(PipelineBook* book) {
     book->blobs = {};
     book->index = nullptr;
     book->index_size = 0;
+    book->recipes = {};
+    book->recipe_index = nullptr;
+    book->recipe_index_size = 0;
 }
 
 void book_free(PipelineBook* book) {
@@ -60,6 +80,10 @@ void book_free(PipelineBook* book) {
     free(book->index);
     book->index = nullptr;
     book->index_size = 0;
+    book->recipes.release();
+    free(book->recipe_index);
+    book->recipe_index = nullptr;
+    book->recipe_index_size = 0;
 }
 
 static u32 home_slot(const PipelineBook* book, u64 identity) {
@@ -163,6 +187,116 @@ u32 book_merge(PipelineBook* book, const BookPipeline& p, bool dry_run) {
     return change;
 }
 
+// --- recipes ---
+//
+// Indexed as entries are, by identity: the recipes of one identity (its sets of formats, root signature
+// variants) sit in the probe sequence from its home slot.
+
+static u32 recipe_home(const PipelineBook* book, u64 identity) {
+    return (u32)(identity ^ identity >> 32) & (book->recipe_index_size - 1);
+}
+
+static void recipe_index_insert(PipelineBook* book, u32 recipe) {
+    u32 slot = recipe_home(book, book->recipes[recipe].identity);
+    while (book->recipe_index[slot])
+        slot = (slot + 1) & (book->recipe_index_size - 1);
+    book->recipe_index[slot] = recipe + 1;
+}
+
+static void grow_recipe_index(PipelineBook* book) {
+    u32 size = book->recipe_index_size ? book->recipe_index_size * 2 : 256;
+    while (size < book->recipes.count * 2 + 2)
+        size *= 2;
+    u32* index = (u32*)calloc(size, sizeof(u32));
+    if (!index)
+        FATAL("out of memory for the pipeline book index");
+    free(book->recipe_index);
+    book->recipe_index = index;
+    book->recipe_index_size = size;
+    for (u32 i = 0; i < book->recipes.count; i++)
+        recipe_index_insert(book, i);
+}
+
+static s64 find_recipe(const PipelineBook* book, u64 identity, u64 id) {
+    if (!book->recipe_index_size)
+        return -1;
+    for (u32 slot = recipe_home(book, identity); book->recipe_index[slot];
+         slot = (slot + 1) & (book->recipe_index_size - 1)) {
+        const BookRecipe& r = book->recipes[book->recipe_index[slot] - 1];
+        if (r.identity == identity && book_recipe_id(r) == id)
+            return book->recipe_index[slot] - 1;
+    }
+    return -1;
+}
+
+const BookRecipe* book_find_recipe(const PipelineBook* book, u64 identity, u64 id) {
+    s64 i = find_recipe(book, identity, id);
+    return i < 0 ? nullptr : &book->recipes[(u32)i];
+}
+
+static bool has_recipe_identity(const PipelineBook* book, u64 identity) {
+    if (!book->recipe_index_size)
+        return false;
+    for (u32 slot = recipe_home(book, identity); book->recipe_index[slot];
+         slot = (slot + 1) & (book->recipe_index_size - 1))
+        if (book->recipes[book->recipe_index[slot] - 1].identity == identity)
+            return true;
+    return false;
+}
+
+u32 book_recipe_outputs(const PipelineBook* book, u64 identity, PipelineOutputs* out, u32 max) {
+    if (!book->recipe_index_size || !max)
+        return 0;
+    if (max > PIPELINE_BOOK_MAX_OUTPUTS)
+        max = PIPELINE_BOOK_MAX_OUTPUTS;
+    // Probe order isn't recording order, the recipes' indices are: the identity's recipes sorted by index
+    // (an identity has a few: one per set of formats and root signature variant).
+    u32 found[64];
+    u32 count = 0;
+    for (u32 slot = recipe_home(book, identity); book->recipe_index[slot] && count < ARRAY_COUNT(found);
+         slot = (slot + 1) & (book->recipe_index_size - 1)) {
+        u32 i = book->recipe_index[slot] - 1;
+        if (book->recipes[i].identity != identity)
+            continue;
+        u32 at = count++;
+        for (; at > 0 && found[at - 1] > i; at--)
+            found[at] = found[at - 1];
+        found[at] = i;
+    }
+    u32 taken = 0;
+    for (u32 k = 0; k < count && taken < max; k++) {
+        const PipelineOutputs& o = book->recipes[found[k]].outputs;
+        bool seen = false;
+        for (u32 j = 0; j < taken && !seen; j++)
+            seen = memcmp(&out[j], &o, sizeof(o)) == 0;
+        if (!seen)
+            out[taken++] = o;
+    }
+    return taken;
+}
+
+u32 book_merge_recipe(PipelineBook* book, const BookRecipe& r, bool dry_run) {
+    s64 found = find_recipe(book, r.identity, book_recipe_id(r));
+    if (found < 0) {
+        if (dry_run)
+            return BOOK_CHANGE_NEW;
+        if (book->recipes.count >= BOOK_MAX_ENTRIES)
+            return BOOK_CHANGE_NONE;
+        book->recipes.push(r);
+        if (book->recipes.count * 2 > book->recipe_index_size)
+            grow_recipe_index(book);
+        else
+            recipe_index_insert(book, book->recipes.count - 1);
+        return BOOK_CHANGE_NEW;
+    }
+    BookRecipe& e = book->recipes[(u32)found];
+    if (r.driver_ms <= e.driver_ms)
+        return BOOK_CHANGE_NONE;
+    if (!dry_run)
+        e.driver_ms = r.driver_ms;
+    return BOOK_CHANGE_TIME;
+}
+
 bool book_add_signature(PipelineBook* book, u64 hash, const void* blob, u32 size) {
     if (!size || size > BOOK_SIGNATURE_MAX || book_find_signature(book, hash))
         return false;
@@ -210,6 +344,10 @@ usize book_encode_signature(u64 hash, const void* blob, u32 size, u64 seed, u8* 
     return book_signature_record_bytes(size);
 }
 
+usize book_encode_recipe(const BookRecipe& r, u64 seed, u8* out) {
+    return encode_record(RECORD_RECIPE, &r, sizeof(r), seed, out);
+}
+
 usize book_decode(PipelineBook* book, const u8* data, usize size, u64 seed) {
     usize at = 0;
     while (size - at >= 16) {
@@ -231,12 +369,92 @@ usize book_decode(PipelineBook* book, const u8* data, usize size, u64 seed) {
             u64 hash;
             memcpy(&hash, p, 8);
             book_add_signature(book, hash, p + 8, payload - 8);
+        } else if (kind == RECORD_RECIPE && payload == sizeof(BookRecipe)) {
+            BookRecipe r;
+            memcpy(&r, p, sizeof(r));
+            book_merge_recipe(book, r);
         } else {
             break; // a kind this format doesn't have: damage
         }
         at += 16 + (usize)payload;
     }
     return at;
+}
+
+usize book_encoded_bytes(const PipelineBook* book) {
+    usize size = (usize)book->pipelines.count * BOOK_PIPELINE_RECORD_BYTES +
+                 (usize)book->recipes.count * BOOK_RECIPE_RECORD_BYTES;
+    for (u32 i = 0; i < book->signatures.count; i++)
+        size += book_signature_record_bytes(book->signatures[i].size);
+    return size;
+}
+
+usize book_encode_all(const PipelineBook* book, u64 seed, u8* out) {
+    // Signatures first, as appends write them: an entry is never read before its signature.
+    usize at = 0;
+    for (u32 i = 0; i < book->signatures.count; i++) {
+        const BookSignature& s = book->signatures[i];
+        at += book_encode_signature(s.hash, book->blobs.data + s.offset, s.size, seed, out + at);
+    }
+    for (u32 i = 0; i < book->pipelines.count; i++)
+        at += book_encode_pipeline(book->pipelines[i], seed, out + at);
+    for (u32 i = 0; i < book->recipes.count; i++)
+        at += book_encode_recipe(book->recipes[i], seed, out + at);
+    return at;
+}
+
+static bool has_identity(const PipelineBook* book, u64 identity) {
+    if (!book->index_size)
+        return false;
+    for (u32 slot = home_slot(book, identity); book->index[slot]; slot = (slot + 1) & (book->index_size - 1))
+        if (book->pipelines[book->index[slot] - 1].identity == identity)
+            return true;
+    return false;
+}
+
+u32 book_carry(PipelineBook* into, const PipelineBook* from, bool (*keep)(u64 program), u32* dropped) {
+    *dropped = 0;
+    // Which identities `into` had before: one book may hold several entries of an identity (root
+    // signature variants), all carried together.
+    bool* known = (bool*)malloc((usize)from->pipelines.count + 1);
+    if (!known)
+        return 0;
+    for (u32 i = 0; i < from->pipelines.count; i++)
+        known[i] = has_identity(into, from->pipelines[i].identity);
+    u32 added = 0;
+    for (u32 i = 0; i < from->pipelines.count; i++) {
+        const BookPipeline& e = from->pipelines[i];
+        const BookSignature* s = book_find_signature(from, e.signature);
+        if (known[i] || !s)
+            continue; // a newer book's entries of the identity win; one without its signature is no use
+        if (keep && (!e.program || !keep(e.program))) {
+            (*dropped)++;
+            continue;
+        }
+        book_add_signature(into, s->hash, from->blobs.data + s->offset, s->size);
+        added += book_merge(into, e) == BOOK_CHANGE_NEW;
+    }
+    free(known);
+    // Recipes the same way, by identity.
+    known = (bool*)malloc((usize)from->recipes.count + 1);
+    if (!known)
+        return added;
+    for (u32 i = 0; i < from->recipes.count; i++)
+        known[i] = has_recipe_identity(into, from->recipes[i].identity);
+    for (u32 i = 0; i < from->recipes.count; i++) {
+        const BookRecipe& r = from->recipes[i];
+        const BookSignature* s = book_find_signature(from, r.signature);
+        if (known[i] || !s)
+            continue;
+        if (keep && (!r.programs[0] || !keep(r.programs[0]) || (r.programs[1] && !keep(r.programs[1])))) {
+            (*dropped)++;
+            continue;
+        }
+        book_add_signature(into, s->hash, from->blobs.data + s->offset, s->size);
+        added += book_merge_recipe(into, r) == BOOK_CHANGE_NEW;
+    }
+    free(known);
+    return added;
 }
 
 // --- warming -----------------------------------------------------------------------------------------
@@ -281,6 +499,16 @@ u32 book_warm_order(const PipelineBook* book, const WarmSet* done, u32* out) {
     if (count)
         qsort(out, count, sizeof(u32), compare_warm);
     g_order_book = nullptr;
+    return count;
+}
+
+u32 book_recipe_warm_order(const PipelineBook* book, const WarmSet* done, u32* out) {
+    u32 count = 0;
+    for (u32 i = 0; i < book->recipes.count; i++) {
+        const BookRecipe& r = book->recipes[i];
+        if (r.programs[0] && book_find_signature(book, r.signature) && !warm_set_has(done, book_recipe_id(r)))
+            out[count++] = i;
+    }
     return count;
 }
 
@@ -386,13 +614,193 @@ static bool cut_back(HANDLE f, usize valid, const u8* header, usize header_size)
     return valid || write_all(f, header, header_size);
 }
 
-static void book_header(u64 generation, u8* out) {
-    u32 head[2] = {BOOK_MAGIC, BOOK_FORMAT};
+static void book_header_of(u32 format, u64 generation, u8* out) {
+    u32 head[2] = {BOOK_MAGIC, format};
     memcpy(out, head, 8);
     memcpy(out + 8, &generation, 8);
 }
 
-void pipeline_book_open(const wchar_t* folder, u64 generation) {
+static void book_header(u64 generation, u8* out) {
+    book_header_of(BOOK_FORMAT, generation, out);
+}
+
+// The format of the book in `data` if its header names `generation` (which seeds its records' checks) and
+// a format this build reads, else 0.
+static u32 book_format(const u8* data, usize size, u64 generation) {
+    u8 header[16];
+    const u32 formats[2] = {BOOK_FORMAT, BOOK_FORMAT_V1};
+    for (u32 i = 0; i < 2; i++) {
+        book_header_of(formats[i], generation, header);
+        if (data && size >= sizeof(header) && memcmp(data, header, sizeof(header)) == 0)
+            return formats[i];
+    }
+    return 0;
+}
+
+// --- carrying a book over ---
+
+#define CARRY_CANDIDATES 8 // the most recently written books looked at
+
+struct BookCandidate {
+    u64 generation;
+    u64 written; // the book's last write time
+};
+
+// The generation a folder's name spells (16 hex digits), or false.
+static bool parse_generation(const wchar_t* name, u64* generation) {
+    u64 g = 0;
+    for (u32 i = 0; i < 16; i++) {
+        wchar_t c = name[i];
+        u32 digit = c >= L'0' && c <= L'9'   ? (u32)(c - L'0')
+                    : c >= L'a' && c <= L'f' ? (u32)(c - L'a' + 10)
+                    : c >= L'A' && c <= L'F' ? (u32)(c - L'A' + 10)
+                                             : 16u;
+        if (digit == 16)
+            return false;
+        g = g << 4 | digit;
+    }
+    *generation = g;
+    return name[16] == 0;
+}
+
+static void book_path_of(wchar_t* out, const wchar_t* root, u64 generation) {
+    _snwprintf(out, MAX_PATH, L"%s%016llx\\%s", root, (unsigned long long)generation, BOOK_FILE);
+    out[MAX_PATH - 1] = 0;
+}
+
+// The books of generations other than `generation` under `root`, most recently written first (at most
+// CARRY_CANDIDATES). Returns the count.
+static u32 find_candidates(const wchar_t* root, u64 generation, BookCandidate* out) {
+    wchar_t pattern[MAX_PATH], path[MAX_PATH];
+    _snwprintf(pattern, MAX_PATH, L"%s*", root);
+    pattern[MAX_PATH - 1] = 0;
+    WIN32_FIND_DATAW fd;
+    HANDLE find = FindFirstFileW(pattern, &fd);
+    if (find == INVALID_HANDLE_VALUE)
+        return 0;
+    u32 count = 0;
+    do {
+        u64 g;
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || !parse_generation(fd.cFileName, &g) ||
+            g == generation)
+            continue;
+        book_path_of(path, root, g);
+        WIN32_FILE_ATTRIBUTE_DATA a;
+        if (!GetFileAttributesExW(path, GetFileExInfoStandard, &a) ||
+            (a.nFileSizeLow <= 16 && !a.nFileSizeHigh))
+            continue; // no book, or nothing past its header
+        u64 written = (u64)a.ftLastWriteTime.dwHighDateTime << 32 | a.ftLastWriteTime.dwLowDateTime;
+        // Insertion into the newest few.
+        u32 at = count < CARRY_CANDIDATES ? count++ : CARRY_CANDIDATES;
+        for (; at > 0 && out[at - 1].written < written; at--)
+            if (at < CARRY_CANDIDATES)
+                out[at] = out[at - 1];
+        if (at < CARRY_CANDIDATES)
+            out[at] = {g, written};
+    } while (FindNextFileW(find, &fd));
+    FindClose(find);
+    return count;
+}
+
+// Reads the book of `generation` under `root` into `out` (initialized): its valid records, if its header
+// names the generation its folder does (which seeds its records' checks).
+static void read_book_of(const wchar_t* root, u64 generation, PipelineBook* out) {
+    wchar_t path[MAX_PATH];
+    book_path_of(path, root, generation);
+    // Another process may own it and append meanwhile: a torn tail ends the records there.
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (f == INVALID_HANDLE_VALUE)
+        return;
+    usize size = 0;
+    u8* data = read_all(f, &size);
+    CloseHandle(f);
+    if (size > 16 && book_format(data, size, generation))
+        book_decode(out, data + 16, size - 16, generation);
+    free(data);
+}
+
+// Starts the open book, empty and owned (`*f` at the end of its header), from the books of other
+// generations under `root`: the most recently written one, then what older ones add (entries of
+// identities the newer ones lack: a book written by a short run, or by another copy of the executable,
+// holds only part of what the title makes), keeping the entries whose program `keep` accepts (nullptr:
+// all). Returns the entries carried over. A failed write (a full disk) closes `*f`: this run records
+// nothing more, so that the file stays at its header and the next run carries the book over again.
+static u32 carry_over(const wchar_t* root, u64 generation, bool (*keep)(u64 program), HANDLE* f) {
+    BookCandidate candidates[CARRY_CANDIDATES];
+    u32 count = find_candidates(root, generation, candidates);
+    PipelineBook merged;
+    book_init(&merged);
+    u64 from = 0;
+    u32 sources = 0, newest_entries = 0, newest_dropped = 0;
+    for (u32 i = 0; i < count; i++) {
+        PipelineBook old;
+        book_init(&old);
+        read_book_of(root, candidates[i].generation, &old);
+        u32 dropped = 0;
+        u32 added = old.pipelines.count ? book_carry(&merged, &old, keep, &dropped) : 0;
+        if (old.pipelines.count && !from) {
+            // The newest book with entries names the source in the log, even when none is kept.
+            from = candidates[i].generation;
+            newest_entries = old.pipelines.count;
+            newest_dropped = dropped;
+        }
+        sources += added != 0;
+        book_free(&old);
+    }
+    if (!from) {
+        book_free(&merged);
+        return 0;
+    }
+    u32 entries = merged.pipelines.count + merged.recipes.count;
+    if (!entries) {
+        LOG_I("gpu",
+              "pipeline book: nothing carried over from generation %016llx: none of its %u pipelines has its "
+              "program in the code store",
+              (unsigned long long)from, newest_entries);
+        book_free(&merged);
+        return 0;
+    }
+    usize size = book_encoded_bytes(&merged);
+    u8* records = (u8*)malloc(size);
+    if (!records) {
+        book_free(&merged);
+        return 0;
+    }
+    usize written = book_encode_all(&merged, generation, records);
+    book_free(&merged);
+    // Read back as any book is: the book in memory is what the file holds.
+    AcquireSRWLockExclusive(&g_book.lock);
+    book_decode(&g_book.book, records, written, generation);
+    entries = g_book.book.pipelines.count;
+    u32 recipes = g_book.book.recipes.count;
+    ReleaseSRWLockExclusive(&g_book.lock);
+    char older[48] = "", left[128] = "";
+    if (sources > 1)
+        snprintf(older, sizeof(older), " and %u older ones", sources - 1);
+    if (newest_dropped)
+        snprintf(left, sizeof(left),
+                 "; %u of its pipelines left behind (their programs aren't in the code store)",
+                 newest_dropped);
+    LOG_I("gpu",
+          "pipeline book: %u compute and %u graphics pipelines carried over from generation %016llx%s%s",
+          entries, recipes, (unsigned long long)from, older, left);
+    // One write, so that an interrupted one (only a power loss interrupts it) leaves all root signatures
+    // and part of the entries; the title records the rest again as it creates them.
+    if (!append(*f, records, written)) {
+        LOG_W("gpu",
+              "pipeline book: cannot write the pipelines carried over (error %lu); this run records nothing "
+              "more, the next one carries them over again",
+              GetLastError());
+        CloseHandle(*f);
+        *f = INVALID_HANDLE_VALUE;
+    }
+    free(records);
+    return entries;
+}
+
+void pipeline_book_open(const wchar_t* root, const wchar_t* folder, u64 generation,
+                        bool (*keep)(u64 program)) {
     pipeline_book_close();
     wchar_t path[MAX_PATH];
     _snwprintf(path, MAX_PATH, L"%s%s", folder, BOOK_FILE);
@@ -413,10 +821,23 @@ void pipeline_book_open(const wchar_t* folder, u64 generation) {
     u8 header[16];
     book_header(generation, header);
     usize valid = 0;
-    if (data && size >= sizeof(header) && memcmp(data, header, sizeof(header)) == 0)
+    u32 format = book_format(data, size, generation);
+    if (format)
         valid = sizeof(header) +
                 book_decode(&g_book.book, data + sizeof(header), size - sizeof(header), generation);
     u32 entries = g_book.book.pipelines.count;
+    u32 signatures = g_book.book.signatures.count;
+    // A book of the older format (written by an earlier build with this translator) is written again in
+    // this one, as a carried over book is: its records are this format's too, under another header.
+    u8* rewrite = nullptr;
+    usize rewrite_size = 0;
+    if (owner && format == BOOK_FORMAT_V1) {
+        rewrite_size = book_encoded_bytes(&g_book.book);
+        rewrite = (u8*)malloc(rewrite_size + 1);
+        if (rewrite)
+            rewrite_size = book_encode_all(&g_book.book, generation, rewrite);
+        valid = 0;
+    }
     ReleaseSRWLockExclusive(&g_book.lock);
     free(data);
     if (owner && !cut_back(f, valid, header, sizeof(header))) {
@@ -424,15 +845,29 @@ void pipeline_book_open(const wchar_t* folder, u64 generation) {
         f = INVALID_HANDLE_VALUE;
         owner = false;
     }
+    if (owner && rewrite && rewrite_size && !append(f, rewrite, rewrite_size)) {
+        LOG_W("gpu",
+              "pipeline book: cannot write it in the current format (error %lu); this run records "
+              "nothing more",
+              GetLastError());
+        CloseHandle(f);
+        f = INVALID_HANDLE_VALUE;
+    }
+    free(rewrite);
     if (!owner && f != INVALID_HANDLE_VALUE) {
         CloseHandle(f);
         f = INVALID_HANDLE_VALUE;
     }
+    if (owner && root && entries == 0 && signatures == 0)
+        entries = carry_over(root, generation, keep, &f);
     g_book.file = f;
     if (valid && valid < size)
         LOG_W("gpu", "pipeline book: a damaged or unfinished tail of %llu bytes cut off",
               (unsigned long long)(size - valid));
-    LOG_I("gpu", "pipeline book: %u desktop compute pipelines recorded%s", entries,
+    AcquireSRWLockShared(&g_book.lock);
+    u32 recipes = g_book.book.recipes.count;
+    ReleaseSRWLockShared(&g_book.lock);
+    LOG_I("gpu", "pipeline book: %u desktop compute and %u graphics pipelines recorded%s", entries, recipes,
           owner ? "" : " (read only: another sludgemu uses this shader cache)");
 }
 
@@ -511,6 +946,52 @@ void pipeline_book_note(const BookPipeline& p, const void* blob, u32 blob_size) 
     }
     ReleaseSRWLockExclusive(&g_book.file_lock);
     free(records);
+}
+
+bool pipeline_book_recipe_would_change(const BookRecipe& r) {
+    AcquireSRWLockShared(&g_book.lock);
+    bool change = g_book.open && book_merge_recipe(&g_book.book, r, true) != BOOK_CHANGE_NONE;
+    ReleaseSRWLockShared(&g_book.lock);
+    return change;
+}
+
+void pipeline_book_note_recipe(const BookRecipe& r, const void* blob, u32 blob_size) {
+    // As pipeline_book_note: the signature's record goes before (in the same write as) any recipe naming it.
+    AcquireSRWLockExclusive(&g_book.file_lock);
+    AcquireSRWLockExclusive(&g_book.lock);
+    if (!g_book.open) {
+        ReleaseSRWLockExclusive(&g_book.lock);
+        ReleaseSRWLockExclusive(&g_book.file_lock);
+        return;
+    }
+    bool new_signature = blob && book_add_signature(&g_book.book, r.signature, blob, blob_size);
+    u32 change = book_merge_recipe(&g_book.book, r);
+    const BookRecipe* merged = book_find_recipe(&g_book.book, r.identity, book_recipe_id(r));
+    BookRecipe recipe = merged ? *merged : r;
+    u64 seed = g_book.generation;
+    ReleaseSRWLockExclusive(&g_book.lock);
+    u8* records = nullptr;
+    if ((new_signature || change != BOOK_CHANGE_NONE) && g_book.file != INVALID_HANDLE_VALUE)
+        records = (u8*)malloc((new_signature ? book_signature_record_bytes(blob_size) : 0) +
+                              BOOK_RECIPE_RECORD_BYTES);
+    if (records) {
+        usize at = 0;
+        if (new_signature)
+            at += book_encode_signature(r.signature, blob, blob_size, seed, records);
+        at += book_encode_recipe(recipe, seed, records + at);
+        if (!append(g_book.file, records, at))
+            LOG_W_ONCE("gpu", "pipeline book: cannot append (error %lu); later runs know fewer pipelines",
+                       GetLastError());
+    }
+    ReleaseSRWLockExclusive(&g_book.file_lock);
+    free(records);
+}
+
+u32 pipeline_book_recipe_outputs(u64 identity, PipelineOutputs* out, u32 max) {
+    AcquireSRWLockShared(&g_book.lock);
+    u32 count = g_book.open ? book_recipe_outputs(&g_book.book, identity, out, max) : 0;
+    ReleaseSRWLockShared(&g_book.lock);
+    return count;
 }
 
 const PipelineBook* pipeline_book_hold() {
@@ -597,6 +1078,13 @@ bool pipeline_warm_has(u64 id) {
     bool has = g_book.warm == INVALID_HANDLE_VALUE || warm_known(id);
     ReleaseSRWLockShared(&g_book.lock);
     return has;
+}
+
+bool pipeline_warm_made(u64 id) {
+    AcquireSRWLockShared(&g_book.lock);
+    bool made = g_book.warm != INVALID_HANDLE_VALUE && warm_known(id);
+    ReleaseSRWLockShared(&g_book.lock);
+    return made;
 }
 
 void pipeline_warm_note(u64 id) {

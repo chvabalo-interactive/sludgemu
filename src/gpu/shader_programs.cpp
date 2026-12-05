@@ -11,6 +11,7 @@
 #include "common/log.h"
 #include "core/memory.h"
 #include "generated/shader_translator_hash.h"
+#include "gpu/code_store.h"
 #include "gpu/pipeline_book.h"
 #include "gpu/shader_schedule.h"
 #include "shader/dxil/dxil_from_ir.h"
@@ -553,6 +554,7 @@ bool shader_program_then(ShaderProgram* p, void (*run)(void* context), void* con
 
 static DxcCreateInstanceProc g_dxc_create;
 static bool g_cache_open;         // the disk cache is in use
+static bool g_code_store_open;    // programs are kept in the code store (with the disk cache)
 static ShaderTarget g_target;     // what the device runs, for the translator
 static char g_dump_dir[MAX_PATH]; // SLUDGE_SHADER_DUMP, or empty
 
@@ -733,6 +735,55 @@ static bool compile_program(Worker& w, const ShaderProgram* p, const TranslatedS
     return ok;
 }
 
+// One holder of the program's code is done with it; the last frees it.
+static void release_code(ShaderProgram* p) {
+    if (InterlockedDecrement(&p->code_refs) == 0) {
+        free(p->code);
+        p->code = nullptr;
+    }
+}
+
+// Keeps the program's code in the code store (a background job): later translator builds can then
+// translate it before titles create it (gpu/pipeline_warmup.h).
+static void store_code(void* context) {
+    ShaderProgram* p = (ShaderProgram*)context;
+    if (code_store_put(p->key, p->code, p->code_size, p->info) == CODE_PUT_FAILED)
+        LOG_W_ONCE("gpu",
+                   "code store: cannot keep program %016llx (error %lu); later translator builds can't make "
+                   "its pipelines before the title starts",
+                   (unsigned long long)p->key, GetLastError());
+    release_code(p);
+}
+
+// Notes in the code store that a title created a program kept there (a background job): its entry's
+// last write time is refreshed, which keeps it from being pruned.
+static void touch_code(void* context) {
+    code_store_touch(((ShaderProgram*)context)->key);
+}
+
+// What the code store needs for a program a title created: nothing (kept, and used recently), a refresh
+// (touch_code), or the program (store_code). Programs of every stage are kept: the pipeline book, which the
+// store serves, holds compute pipelines and the graphics pipelines titles drew with, which the warm-up
+// rebuilds from the store after a translator change.
+enum StoreNeed : u32 {
+    STORE_NOTHING,
+    STORE_TOUCH,
+    STORE_PUT,
+};
+
+static StoreNeed store_need(u64 key) {
+    if (!g_code_store_open)
+        return STORE_NOTHING;
+    switch (code_store_known(key)) {
+    case CODE_KNOWN:
+        return STORE_NOTHING;
+    case CODE_KNOWN_STALE:
+        return STORE_TOUCH;
+    default:
+        return STORE_PUT;
+    }
+}
+
 // The program is built (or failed): waiters are woken and the jobs waiting for it queued.
 static void finish_program(ShaderProgram* p, bool ready, const ShaderBinary& b) {
     // Once per program and run, built or from the cache: what it draws or computes lacks every hit.
@@ -742,8 +793,7 @@ static void finish_program(ShaderProgram* p, bool ready, const ShaderBinary& b) 
               "(every ray misses) until ray tracing is translated",
               (unsigned long long)p->key, stage_name(p->stage));
     p->binary = b;
-    free(p->code);
-    p->code = nullptr;
+    release_code(p);
     InterlockedExchange((volatile LONG*)&p->state, ready ? PROGRAM_READY : PROGRAM_FAILED);
     WakeByAddressAll((void*)&p->state);
     AcquireSRWLockExclusive(&g_job_lock);
@@ -1253,12 +1303,19 @@ static u64 cache_generation(IDxcCompiler3* compiler) {
     return h;
 }
 
+// Programs titles stopped creating a month (of use) ago are taken for gone (another version of the title).
+#define CODE_STORE_MAX_AGE_DAYS 30
+
 static void prune_cache(void*) {
     // A generation per translator build: keep the few most recently used (switching between builds
     // stays quick), none older than two weeks.
     u32 removed = shader_cache_prune(14, 4);
     if (removed)
         LOG_I("gpu", "shader cache: removed %u older generations", removed);
+    u32 programs = code_store_prune(CODE_STORE_MAX_AGE_DAYS);
+    if (programs)
+        LOG_I("gpu", "code store: removed %u programs unused for %u days of use", programs,
+              CODE_STORE_MAX_AGE_DAYS);
 }
 
 static void open_cache(const wchar_t* root, IDxcCompiler3* compiler) {
@@ -1276,8 +1333,18 @@ static void open_cache(const wchar_t* root, IDxcCompiler3* compiler) {
     }
     g_cache_open = true;
     LOG_I("gpu", "shader cache: %ls", shader_cache_folder());
-    // The pipeline book refers to programs of this generation: it lives and goes with them.
-    pipeline_book_open(shader_cache_folder(), generation);
+    // Programs' code outlives generations (gpu/code_store.h), beside them.
+    g_code_store_open = code_store_open(shader_cache_root(), CODE_STORE_MAX_AGE_DAYS);
+    if (!g_code_store_open)
+        LOG_W("gpu",
+              "code store: cannot use %lscode; later translator builds translate programs only once "
+              "titles create them",
+              shader_cache_root());
+    // The pipeline book refers to programs of this generation: it lives and goes with them, and a new
+    // generation's starts from the last ones', keeping the entries whose program the code store has (the
+    // warm-up can make no other before the title starts; the store's aging retires the rest).
+    pipeline_book_open(shader_cache_root(), shader_cache_folder(), generation,
+                       g_code_store_open ? code_store_has : nullptr);
     gpu_job_queue_background(prune_cache, nullptr);
 }
 
@@ -1467,7 +1534,18 @@ u32 shader_programs_of_code_tag(u32 tag, u64* key) {
     return count;
 }
 
-ShaderProgram* shader_program_get(const void* code, u32 code_size, const ShaderInfo& info) {
+// A program a title created that the warm-up created first, from the code store: its use is noted there
+// once (its entry refreshed when due).
+static void note_title_use(ShaderProgram* p) {
+    if (InterlockedExchange(&p->store_noted, 1) != 0)
+        return;
+    if (store_need(p->key) != STORE_NOTHING)
+        queue({nullptr, touch_code, p}, false, p->code_size); // lost if the queue is full: only a refresh
+}
+
+// shader_program_get, and for the warm-up's programs (`by_title` false) without noting a use in the code
+// store: an entry only the warm-up reads would never age out.
+static ShaderProgram* get_program(const void* code, u32 code_size, const ShaderInfo& info, bool by_title) {
     if (!g_ready)
         return nullptr;
     u64 key = hash_bytes(code, code_size, 0xcbf29ce484222325ull);
@@ -1478,10 +1556,14 @@ ShaderProgram* shader_program_get(const void* code, u32 code_size, const ShaderI
         if (g_programs[slot]->key == key) {
             ShaderProgram* found = g_programs[slot];
             ReleaseSRWLockExclusive(&g_program_lock);
+            if (by_title && !found->store_noted)
+                note_title_use(found);
             return found;
         }
         slot = (slot + 1) & (PROGRAM_TABLE_SIZE - 1);
     }
+    // No disk access here: the store's listing (made when it was opened) tells.
+    StoreNeed need = by_title ? store_need(key) : STORE_NOTHING;
     ShaderProgram* p = nullptr;
     if (g_program_count < PROGRAM_TABLE_SIZE / 2) {
         p = (ShaderProgram*)calloc(1, sizeof(ShaderProgram));
@@ -1490,6 +1572,8 @@ ShaderProgram* shader_program_get(const void* code, u32 code_size, const ShaderI
             memcpy(copy, code, code_size);
             p->code = copy;
             p->code_size = code_size;
+            p->code_refs = need == STORE_PUT ? 2 : 1;
+            p->store_noted = by_title || store_need(key) == STORE_NOTHING;
             p->info = info;
             p->stage = info.stage;
             p->key = key;
@@ -1511,6 +1595,21 @@ ShaderProgram* shader_program_get(const void* code, u32 code_size, const ShaderI
     if (p && !queue({p, nullptr, nullptr}, false, cost)) {
         InterlockedExchange((volatile LONG*)&p->state, PROGRAM_FAILED);
         WakeByAddressAll((void*)&p->state);
+        release_code(p);
     }
+    // Quick (a few kilobytes written once per program, or a time stamp refreshed daily), and the code is
+    // held until it ran. After the program's build in the queue: background builds come first by cost.
+    if (p && need == STORE_PUT && !queue({nullptr, store_code, p}, false, cost))
+        release_code(p);
+    if (p && need == STORE_TOUCH)
+        queue({nullptr, touch_code, p}, false, cost);
     return p;
+}
+
+ShaderProgram* shader_program_get(const void* code, u32 code_size, const ShaderInfo& info) {
+    return get_program(code, code_size, info, true);
+}
+
+ShaderProgram* shader_program_get_stored(const void* code, u32 code_size, const ShaderInfo& info) {
+    return get_program(code, code_size, info, false);
 }

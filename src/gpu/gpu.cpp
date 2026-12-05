@@ -6,7 +6,10 @@
 
 #include "common/log.h"
 #include "core/title.h"
+#include "gpu/presenter.h"
+#include "gpu/shader_cache.h"
 #include "gpu/shader_programs.h"
+#include "gpu/static_samplers.h"
 
 static GpuOptions g_options;
 static ID3D12Device13* g_device = nullptr;
@@ -332,6 +335,12 @@ static BOOL CALLBACK create_device(PINIT_ONCE, void*, void**) {
     if (!cache)
         LOG_W("gpu", "no folder for the shader cache; programs are translated on every run");
     shader_programs_init(g_device, shader_target(g_device), cache ? cache_root : nullptr);
+    // Static samplers in the order earlier runs met them, the layer's own first, before anything creates a
+    // root signature: pipelines then compile as they did in the warm-up's helpers (gpu/static_samplers.h).
+    static_samplers_open(g_device, shader_cache_root(), true);
+    usize present_size = 0;
+    const void* present = presenter_root_signature(&present_size);
+    static_samplers_note_signature(present, present_size);
     return TRUE;
 }
 

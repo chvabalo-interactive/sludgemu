@@ -144,6 +144,8 @@ void test_shader_cache() {
     CHECK(shader_cache_store(0xB, 96, b));
     CHECK(load_matches(0xA, 64, a));
     CHECK(load_matches(0xB, 96, b));
+    CHECK(shader_cache_has(0xA, 64) && shader_cache_has(0xB, 96));
+    CHECK(!shader_cache_has(0xA, 65) && !shader_cache_has(0xC, 64));
     CHECK(!load_matches(0xA, 65, a));      // same key, other code: a collision, not a hit
     CHECK(shader_cache_store(0xA, 64, b)); // replaced whole
     CHECK(load_matches(0xA, 64, b));
@@ -172,6 +174,7 @@ void test_shader_cache() {
     // Another generation sees none of it: not the programs, not the records.
     CHECK(shader_cache_open(root, gen2));
     CHECK(!load_matches(0xA, 64, a));
+    CHECK(!shader_cache_has(0xA, 64));
     CHECK(shader_cache_read_records(records, 8) == 0);
     shader_cache_close();
 
@@ -221,6 +224,7 @@ void test_shader_cache() {
 
     // Closed: everything misses.
     CHECK(!shader_cache_load(0xA, 64, &got));
+    CHECK(!shader_cache_has(0xA, 64));
     CHECK(!shader_cache_store(0xA, 64, a));
     free(a.dxil);
     free(b.dxil);

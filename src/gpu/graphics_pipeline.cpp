@@ -1,0 +1,403 @@
+#include "gpu/graphics_pipeline.h"
+
+#include <string.h>
+
+#include "common/log.h"
+
+static ID3D12Device* g_device = nullptr;
+static ID3D12Device2* g_device2 = nullptr; // pipeline state streams (mesh pipelines)
+static bool g_logic_ops = false;           // the device has output merger logic operations
+static bool g_alpha_blend_factor = false;  // the blend constant's alpha can be a color factor
+
+void graphics_pipeline_init(ID3D12Device* device) {
+    g_device = device;
+    if (g_device2)
+        g_device2->Release();
+    g_device2 = nullptr;
+    g_logic_ops = false;
+    g_alpha_blend_factor = false;
+    if (!device)
+        return;
+    if (FAILED(device->QueryInterface(IID_PPV_ARGS(&g_device2))))
+        g_device2 = nullptr;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS o0 = {};
+    g_logic_ops = SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &o0, sizeof(o0))) &&
+                  o0.OutputMergerLogicOp;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS13 o13 = {};
+    g_alpha_blend_factor =
+        SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS13, &o13, sizeof(o13))) &&
+        o13.AlphaBlendFactorSupported;
+}
+
+// --- fixed state, field by field ---------------------------------------------------------------------
+
+static void copy_target(const D3D12_RENDER_TARGET_BLEND_DESC& in, D3D12_RENDER_TARGET_BLEND_DESC* out) {
+    out->BlendEnable = in.BlendEnable;
+    out->LogicOpEnable = in.LogicOpEnable;
+    out->SrcBlend = in.SrcBlend;
+    out->DestBlend = in.DestBlend;
+    out->BlendOp = in.BlendOp;
+    out->SrcBlendAlpha = in.SrcBlendAlpha;
+    out->DestBlendAlpha = in.DestBlendAlpha;
+    out->BlendOpAlpha = in.BlendOpAlpha;
+    out->LogicOp = in.LogicOp;
+    out->RenderTargetWriteMask = in.RenderTargetWriteMask;
+}
+
+static void copy_stencil_face(const D3D12_DEPTH_STENCILOP_DESC& in, D3D12_DEPTH_STENCILOP_DESC* out) {
+    out->StencilFailOp = in.StencilFailOp;
+    out->StencilDepthFailOp = in.StencilDepthFailOp;
+    out->StencilPassOp = in.StencilPassOp;
+    out->StencilFunc = in.StencilFunc;
+}
+
+void pipeline_fixed_normalize(const PipelineFixedState& in, PipelineFixedState* out) {
+    memset(out, 0, sizeof(*out));
+    out->blend.AlphaToCoverageEnable = in.blend.AlphaToCoverageEnable;
+    out->blend.IndependentBlendEnable = in.blend.IndependentBlendEnable;
+    for (u32 i = 0; i < 8; i++)
+        copy_target(in.blend.RenderTarget[i], &out->blend.RenderTarget[i]);
+    const D3D12_RASTERIZER_DESC& r = in.rasterizer;
+    D3D12_RASTERIZER_DESC& ro = out->rasterizer;
+    ro.FillMode = r.FillMode;
+    ro.CullMode = r.CullMode;
+    ro.FrontCounterClockwise = r.FrontCounterClockwise;
+    ro.DepthBias = r.DepthBias;
+    ro.DepthBiasClamp = r.DepthBiasClamp;
+    ro.SlopeScaledDepthBias = r.SlopeScaledDepthBias;
+    ro.DepthClipEnable = r.DepthClipEnable;
+    ro.MultisampleEnable = r.MultisampleEnable;
+    ro.AntialiasedLineEnable = r.AntialiasedLineEnable;
+    ro.ForcedSampleCount = r.ForcedSampleCount;
+    ro.ConservativeRaster = r.ConservativeRaster;
+    const D3D12_DEPTH_STENCIL_DESC& d = in.depth_stencil;
+    D3D12_DEPTH_STENCIL_DESC& dout = out->depth_stencil;
+    dout.DepthEnable = d.DepthEnable;
+    dout.DepthWriteMask = d.DepthWriteMask;
+    dout.DepthFunc = d.DepthFunc;
+    dout.StencilEnable = d.StencilEnable;
+    dout.StencilReadMask = d.StencilReadMask;
+    dout.StencilWriteMask = d.StencilWriteMask;
+    copy_stencil_face(d.FrontFace, &dout.FrontFace);
+    copy_stencil_face(d.BackFace, &dout.BackFace);
+    out->sample_mask = in.sample_mask;
+    out->topology_type = in.topology_type;
+    out->strip_cut = in.strip_cut;
+    u32 count = in.element_count < SHADER_MAX_VERTEX_ELEMENTS ? in.element_count : SHADER_MAX_VERTEX_ELEMENTS;
+    out->element_count = (u8)count;
+    // Elements past the count are never read: left zero, so that equal states are equal bytes.
+    for (u32 i = 0; i < count; i++) {
+        out->elements[i].slot = in.elements[i].slot;
+        out->elements[i].offset = in.elements[i].offset;
+        out->elements[i].format = in.elements[i].format;
+        out->element_per_instance[i] = in.element_per_instance[i];
+        out->element_step_rate[i] = in.element_step_rate[i];
+    }
+}
+
+// --- blend state for the formats drawn to ------------------------------------------------------------
+
+static bool factor_reads_src1(D3D12_BLEND f) {
+    return f >= D3D12_BLEND_SRC1_COLOR && f <= D3D12_BLEND_INV_SRC1_ALPHA;
+}
+
+static bool target_reads_src1(const D3D12_RENDER_TARGET_BLEND_DESC& t) {
+    return t.BlendEnable && (factor_reads_src1(t.SrcBlend) || factor_reads_src1(t.DestBlend) ||
+                             factor_reads_src1(t.SrcBlendAlpha) || factor_reads_src1(t.DestBlendAlpha));
+}
+
+// Field by field: descriptions copied from titles carry their padding as it was.
+static bool same_target_state(const D3D12_RENDER_TARGET_BLEND_DESC& a,
+                              const D3D12_RENDER_TARGET_BLEND_DESC& b) {
+    return a.BlendEnable == b.BlendEnable && a.LogicOpEnable == b.LogicOpEnable && a.SrcBlend == b.SrcBlend &&
+           a.DestBlend == b.DestBlend && a.BlendOp == b.BlendOp && a.SrcBlendAlpha == b.SrcBlendAlpha &&
+           a.DestBlendAlpha == b.DestBlendAlpha && a.BlendOpAlpha == b.BlendOpAlpha &&
+           a.LogicOp == b.LogicOp && a.RenderTargetWriteMask == b.RenderTargetWriteMask;
+}
+
+// A factor desktop accepts at all (the hardware's two legacy "both" factors and values past the last
+// one have no desktop name).
+static bool factor_known(D3D12_BLEND f) {
+    return (f >= D3D12_BLEND_ZERO && f <= D3D12_BLEND_SRC_ALPHA_SAT) ||
+           (f >= D3D12_BLEND_BLEND_FACTOR && f <= D3D12_BLEND_INV_ALPHA_FACTOR);
+}
+
+// The factor for an alpha slot. The hardware reads the alpha channel of whatever a factor names
+// there, so a color factor means its alpha twin; desktop accepts only the alpha names in these slots.
+// The blend constant's alpha needs no extra device support in an alpha slot either.
+static D3D12_BLEND alpha_slot_factor(D3D12_BLEND f) {
+    switch (f) {
+    case D3D12_BLEND_SRC_COLOR:
+        return D3D12_BLEND_SRC_ALPHA;
+    case D3D12_BLEND_INV_SRC_COLOR:
+        return D3D12_BLEND_INV_SRC_ALPHA;
+    case D3D12_BLEND_DEST_COLOR:
+        return D3D12_BLEND_DEST_ALPHA;
+    case D3D12_BLEND_INV_DEST_COLOR:
+        return D3D12_BLEND_INV_DEST_ALPHA;
+    case D3D12_BLEND_SRC1_COLOR:
+        return D3D12_BLEND_SRC1_ALPHA;
+    case D3D12_BLEND_INV_SRC1_COLOR:
+        return D3D12_BLEND_INV_SRC1_ALPHA;
+    case D3D12_BLEND_ALPHA_FACTOR:
+        return g_alpha_blend_factor ? f : D3D12_BLEND_BLEND_FACTOR;
+    case D3D12_BLEND_INV_ALPHA_FACTOR:
+        return g_alpha_blend_factor ? f : D3D12_BLEND_INV_BLEND_FACTOR;
+    default:
+        return f;
+    }
+}
+
+static void check_color_factor(D3D12_BLEND f) {
+    if (!factor_known(f))
+        LOG_W_ONCE("d3d12", "blend factor %u has no desktop equivalent; pipelines using it fail", (u32)f);
+    else if ((f == D3D12_BLEND_ALPHA_FACTOR || f == D3D12_BLEND_INV_ALPHA_FACTOR) && !g_alpha_blend_factor)
+        LOG_W_ONCE("d3d12", "the blend constant's alpha as a color factor isn't supported by this device; "
+                            "pipelines using it fail");
+}
+
+// What the bound format allows on desktop. The runtime refuses pipelines whose targets can't do
+// what their blend state asks.
+static void target_format_support(DXGI_FORMAT format, bool* blendable, bool* logic_op) {
+    D3D12_FEATURE_DATA_FORMAT_SUPPORT s = {format, D3D12_FORMAT_SUPPORT1_NONE, D3D12_FORMAT_SUPPORT2_NONE};
+    if (!g_device || FAILED(g_device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &s, sizeof(s)))) {
+        *blendable = false;
+        *logic_op = false;
+        return;
+    }
+    *blendable = (s.Support1 & D3D12_FORMAT_SUPPORT1_BLENDABLE) != 0;
+    *logic_op = g_logic_ops && (s.Support2 & D3D12_FORMAT_SUPPORT2_OUTPUT_MERGER_LOGIC_OP) != 0;
+}
+
+// The desktop blend description for a pipeline drawn to `o`'s formats. Console hardware takes blend
+// states the desktop runtime refuses (the whole pipeline then fails and its draws are skipped), so
+// each is rewritten to what the console hardware does with it. Runs once per variant, never per draw.
+// A description that needs nothing is returned as it came, so desktop pipelines (and the driver's
+// cache of them) stay the same for every state that was already valid.
+static D3D12_BLEND_DESC desktop_blend(const D3D12_BLEND_DESC& console, const PipelineOutputs& o) {
+    D3D12_BLEND_DESC b = console;
+    // Work per target: a shared description is the first target's state on every target.
+    if (!b.IndependentBlendEnable)
+        for (u32 i = 1; i < 8; i++)
+            b.RenderTarget[i] = b.RenderTarget[0];
+    b.IndependentBlendEnable = TRUE;
+
+    bool changed = false;
+    bool bound[8];
+    bool any_logic_op = false;
+    for (u32 i = 0; i < 8; i++) {
+        D3D12_RENDER_TARGET_BLEND_DESC& t = b.RenderTarget[i];
+        DXGI_FORMAT format =
+            i < o.render_target_count ? (DXGI_FORMAT)o.render_target_formats[i] : DXGI_FORMAT_UNKNOWN;
+        bound[i] = format != DXGI_FORMAT_UNKNOWN;
+        if (!bound[i]) {
+            // Nothing is written through this slot. A logic operation here would still make desktop
+            // ask for one state on all targets (below), so it goes.
+            if (t.LogicOpEnable) {
+                t.LogicOpEnable = FALSE;
+                changed = true;
+            }
+        } else {
+            bool blendable, logic_op;
+            target_format_support(format, &blendable, &logic_op);
+            if (t.BlendEnable && !blendable) {
+                // The color block can't blend integer data: it writes the shader's value as is,
+                // which is what blending off means.
+                t.BlendEnable = FALSE;
+                changed = true;
+                LOG_W_ONCE("d3d12",
+                           "blending on render target format %u (not blendable) turned off, as the "
+                           "console hardware bypasses it",
+                           (u32)format);
+            }
+            if (t.LogicOpEnable && !logic_op) {
+                t.LogicOpEnable = FALSE;
+                changed = true;
+                LOG_W_ONCE("d3d12",
+                           "logic operation %u on render target format %u has no desktop support; "
+                           "drawn as a copy",
+                           (u32)t.LogicOp, (u32)format);
+            }
+        }
+        // Factors are validated even while blending is off: alpha slots must use alpha names.
+        D3D12_BLEND src_alpha = alpha_slot_factor(t.SrcBlendAlpha);
+        D3D12_BLEND dst_alpha = alpha_slot_factor(t.DestBlendAlpha);
+        if (src_alpha != t.SrcBlendAlpha || dst_alpha != t.DestBlendAlpha) {
+            if (t.BlendEnable)
+                LOG_W_ONCE("d3d12",
+                           "a color blend factor in an alpha slot (%u, %u) is read as its alpha "
+                           "factor",
+                           (u32)t.SrcBlendAlpha, (u32)t.DestBlendAlpha);
+            t.SrcBlendAlpha = src_alpha;
+            t.DestBlendAlpha = dst_alpha;
+            changed = true;
+        }
+        if (t.BlendEnable) {
+            check_color_factor(t.SrcBlend);
+            check_color_factor(t.DestBlend);
+            if (!factor_known(src_alpha) || !factor_known(dst_alpha))
+                LOG_W_ONCE("d3d12",
+                           "alpha blend factor %u/%u has no desktop equivalent; pipelines using it "
+                           "fail",
+                           (u32)src_alpha, (u32)dst_alpha);
+        } else if (!factor_known(t.SrcBlend) || !factor_known(t.DestBlend) || !factor_known(src_alpha) ||
+                   !factor_known(dst_alpha)) {
+            // Unused, but still validated: the neutral factors.
+            t.SrcBlend = t.SrcBlendAlpha = D3D12_BLEND_ONE;
+            t.DestBlend = t.DestBlendAlpha = D3D12_BLEND_ZERO;
+            changed = true;
+        }
+        any_logic_op |= t.LogicOpEnable != FALSE;
+    }
+
+    // Desktop logic operations are one state for all targets: the first target's, with independent
+    // blending off. That holds the console state only when every bound target has the same one.
+    if (any_logic_op) {
+        u32 first = 8;
+        bool shared = true;
+        for (u32 i = 0; i < 8; i++) {
+            if (!bound[i])
+                continue;
+            if (first == 8)
+                first = i;
+            else if (!same_target_state(b.RenderTarget[i], b.RenderTarget[first]))
+                shared = false;
+        }
+        if (shared) {
+            b.RenderTarget[0] = b.RenderTarget[first];
+            if (!console.IndependentBlendEnable &&
+                same_target_state(b.RenderTarget[0], console.RenderTarget[0]))
+                return console;
+            b.IndependentBlendEnable = FALSE;
+            return b;
+        }
+        LOG_W_ONCE("d3d12", "a logic operation that differs between render targets has no desktop "
+                            "equivalent; drawn as a copy");
+        for (u32 i = 0; i < 8; i++)
+            b.RenderTarget[i].LogicOpEnable = FALSE;
+        changed = true;
+    }
+
+    // Dual-source blending reads the shader's second output for the first target; desktop allows it
+    // with independent blending off only, which gives every target the first target's state.
+    if (target_reads_src1(b.RenderTarget[0])) {
+        for (u32 i = 1; i < 8; i++)
+            if (bound[i] && !same_target_state(b.RenderTarget[i], b.RenderTarget[0]))
+                LOG_W_ONCE("d3d12", "dual-source blending with more render targets: the first target's "
+                                    "blend state applies to all");
+        if (!console.IndependentBlendEnable && same_target_state(b.RenderTarget[0], console.RenderTarget[0]))
+            return console;
+        b.IndependentBlendEnable = FALSE;
+        return b;
+    }
+    for (u32 i = 1; i < 8; i++)
+        if (target_reads_src1(b.RenderTarget[i]))
+            LOG_W_ONCE("d3d12",
+                       "dual-source blending on render target %u has no desktop equivalent; "
+                       "pipelines using it fail",
+                       i);
+    return changed ? b : console;
+}
+
+// --- descriptions ------------------------------------------------------------------------------------
+
+bool graphics_pipeline_describe(const PipelineFixedState& fixed, const PipelineOutputs& o, bool mesh,
+                                ID3D12RootSignature* signature, const ShaderBinary& first,
+                                const ShaderBinary* pixel, const D3D12_SHADER_BYTECODE* rect_gs,
+                                GraphicsPipelineDesc* out) {
+    // Everything zero first, padding included: the warm-up's description must be the title's byte for
+    // byte, whatever the stack held.
+    memset(out, 0, sizeof(*out));
+    out->mesh = mesh;
+    PipelineFixedState f;
+    pipeline_fixed_normalize(fixed, &f);
+    D3D12_BLEND_DESC blend = desktop_blend(f.blend, o);
+    UINT sample_mask = o.sample_mask_override ? o.sample_mask : f.sample_mask; // OMSetSampleMaskX replaces it
+    D3D12_DEPTH_STENCIL_DESC depth_stencil = f.depth_stencil;
+    if (o.depth_format == DXGI_FORMAT_UNKNOWN) {
+        depth_stencil.DepthEnable = FALSE;
+        depth_stencil.StencilEnable = FALSE;
+    }
+    UINT samples = o.sample_count ? o.sample_count : 1;
+    D3D12_SHADER_BYTECODE ps = {};
+    if (pixel)
+        ps = {pixel->dxil, pixel->dxil_size};
+
+    if (mesh) {
+        MeshPipelineStream& s = out->stream;
+        s.signature.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE;
+        s.signature.value = signature;
+        s.ms.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS;
+        s.ms.value = {first.dxil, first.dxil_size};
+        s.ps.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS;
+        s.ps.value = ps;
+        s.blend.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND;
+        s.blend.value = blend;
+        s.sample_mask.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK;
+        s.sample_mask.value = sample_mask;
+        s.rasterizer.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER;
+        s.rasterizer.value = f.rasterizer;
+        s.depth_stencil.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL;
+        s.depth_stencil.value = depth_stencil;
+        s.targets.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS;
+        s.targets.value.NumRenderTargets = o.render_target_count;
+        for (u32 i = 0; i < 8; i++)
+            s.targets.value.RTFormats[i] = (DXGI_FORMAT)o.render_target_formats[i];
+        s.depth_format.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT;
+        s.depth_format.value = (DXGI_FORMAT)o.depth_format;
+        s.samples.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC;
+        s.samples.value.Count = samples;
+        return true;
+    }
+
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC& d = out->vertex;
+    d.pRootSignature = signature;
+    d.VS = {first.dxil, first.dxil_size};
+    d.PS = ps;
+    if (o.rect_list) {
+        if (!rect_gs)
+            return false;
+        d.GS = *rect_gs;
+    }
+    d.BlendState = blend;
+    d.SampleMask = sample_mask;
+    d.RasterizerState = f.rasterizer;
+    d.DepthStencilState = depth_stencil;
+    // Input elements the vertex shader reads, by element index; raw fetches read dwords.
+    u32 element_count = 0;
+    for (u32 i = 0; i < f.element_count; i++) {
+        if (!(first.vertex_element_mask & (1u << i)))
+            continue;
+        D3D12_INPUT_ELEMENT_DESC& e = out->elements[element_count++];
+        e.SemanticName = "E";
+        e.SemanticIndex = i;
+        e.Format = (DXGI_FORMAT)first.element_format[i];
+        e.InputSlot = f.elements[i].slot;
+        e.AlignedByteOffset = f.elements[i].offset;
+        e.InputSlotClass = f.element_per_instance[i] ? D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA
+                                                     : D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA;
+        e.InstanceDataStepRate = f.element_per_instance[i] ? f.element_step_rate[i] : 0;
+    }
+    d.InputLayout = {out->elements, element_count};
+    d.IBStripCutValue = f.strip_cut;
+    d.PrimitiveTopologyType = f.topology_type ? f.topology_type : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    d.NumRenderTargets = o.render_target_count;
+    for (u32 i = 0; i < 8; i++)
+        d.RTVFormats[i] = (DXGI_FORMAT)o.render_target_formats[i];
+    d.DSVFormat = (DXGI_FORMAT)o.depth_format;
+    d.SampleDesc.Count = samples;
+    return true;
+}
+
+HRESULT graphics_pipeline_create(const GraphicsPipelineDesc& desc, ID3D12PipelineState** out) {
+    *out = nullptr;
+    if (desc.mesh) {
+        if (!g_device2)
+            return E_NOINTERFACE;
+        D3D12_PIPELINE_STATE_STREAM_DESC stream = {sizeof(desc.stream), (void*)&desc.stream};
+        return g_device2->CreatePipelineState(&stream, IID_PPV_ARGS(out));
+    }
+    if (!g_device)
+        return E_NOINTERFACE;
+    return g_device->CreateGraphicsPipelineState(&desc.vertex, IID_PPV_ARGS(out));
+}

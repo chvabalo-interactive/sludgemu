@@ -5,13 +5,16 @@
 #include <string.h>
 
 #include "common/log.h"
+#include "gpu/graphics_pipeline.h"
 #include "gpu/shader_cache.h"
+#include "gpu/static_samplers.h"
 
 // --- the list ----------------------------------------------------------------------------------------
 
 #define LIST_MAGIC  0x4c574c53u // "SLWL"
-#define LIST_FORMAT 1u
+#define LIST_FORMAT 2u
 #define LIST_MAX    (64u << 20)
+#define LIST_ALIGN  8 // every part starts aligned: entries are read in place
 
 struct ListHeader {
     u32 magic;
@@ -23,10 +26,38 @@ struct ListHeader {
     u32 root_chars; // the shader cache root follows, without a terminator
 };
 
-// Then per entry: program (u64), code size (u32), signature size (u32), the signature.
-#define ENTRY_FIXED_BYTES 16
+// Then per entry: an EntryHead, the signature, and for graphics pipelines a GraphicsTail and the geometry
+// shader, each part padded to LIST_ALIGN. Written and read by the same executable: plain structures.
+struct EntryHead {
+    u64 program;
+    u32 code_size;
+    u32 signature_size;
+    u32 graphics;      // a GraphicsTail follows the signature
+    u32 geometry_size; // graphics: the geometry shader's bytes follow the tail
+};
+
+struct GraphicsTail {
+    u64 pixel_program;
+    u32 pixel_code_size;
+    u32 mesh;
+    PipelineOutputs outputs;
+    PipelineFixedState fixed;
+};
 
 static_assert(sizeof(ListHeader) == 32, "warm list header layout");
+static_assert(sizeof(EntryHead) % LIST_ALIGN == 0 && sizeof(GraphicsTail) % LIST_ALIGN == 0,
+              "warm list parts stay aligned");
+
+static usize padded(usize size) {
+    return ALIGN_UP(size, (usize)LIST_ALIGN);
+}
+
+static usize entry_bytes(u32 signature_size, bool graphics, u32 geometry_size) {
+    usize size = sizeof(EntryHead) + padded(signature_size);
+    if (graphics)
+        size += sizeof(GraphicsTail) + padded(geometry_size);
+    return size;
+}
 
 bool warm_list_write(const wchar_t* path, const wchar_t* cache_root, u64 generation, LUID adapter,
                      const WarmListEntry* entries, u32 count) {
@@ -37,25 +68,41 @@ bool warm_list_write(const wchar_t* path, const wchar_t* cache_root, u64 generat
                     adapter.HighPart,
                     count,
                     (u32)wcslen(cache_root)};
-    usize size = sizeof(h) + h.root_chars * sizeof(wchar_t);
+    usize first = padded(sizeof(h) + h.root_chars * sizeof(wchar_t));
+    usize size = first;
     for (u32 i = 0; i < count; i++)
-        size += ENTRY_FIXED_BYTES + entries[i].signature_size;
+        size += entry_bytes(entries[i].signature_size, entries[i].fixed != nullptr,
+                            entries[i].fixed ? entries[i].geometry_size : 0);
     if (size > LIST_MAX)
         return false;
-    u8* data = (u8*)malloc(size);
+    u8* data = (u8*)calloc(1, size); // padding zero
     if (!data)
         return false;
-    u8* at = data;
-    memcpy(at, &h, sizeof(h));
-    at += sizeof(h);
-    memcpy(at, cache_root, h.root_chars * sizeof(wchar_t));
-    at += h.root_chars * sizeof(wchar_t);
+    memcpy(data, &h, sizeof(h));
+    memcpy(data + sizeof(h), cache_root, h.root_chars * sizeof(wchar_t));
+    u8* at = data + first;
     for (u32 i = 0; i < count; i++) {
         const WarmListEntry& e = entries[i];
-        u32 fixed[4] = {(u32)e.program, (u32)(e.program >> 32), e.code_size, e.signature_size};
-        memcpy(at, fixed, sizeof(fixed));
-        memcpy(at + sizeof(fixed), e.signature, e.signature_size);
-        at += sizeof(fixed) + e.signature_size;
+        EntryHead head = {e.program, e.code_size, e.signature_size, e.fixed ? 1u : 0u,
+                          e.fixed ? e.geometry_size : 0u};
+        memcpy(at, &head, sizeof(head));
+        at += sizeof(head);
+        memcpy(at, e.signature, e.signature_size);
+        at += padded(e.signature_size);
+        if (!e.fixed)
+            continue;
+        GraphicsTail tail;
+        memset(&tail, 0, sizeof(tail));
+        tail.pixel_program = e.pixel_program;
+        tail.pixel_code_size = e.pixel_code_size;
+        tail.mesh = e.mesh;
+        tail.outputs = e.outputs;
+        tail.fixed = *e.fixed;
+        memcpy(at, &tail, sizeof(tail));
+        at += sizeof(tail);
+        if (head.geometry_size)
+            memcpy(at, e.geometry, head.geometry_size);
+        at += padded(head.geometry_size);
     }
     HANDLE f = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
                            FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -66,6 +113,84 @@ bool warm_list_write(const wchar_t* path, const wchar_t* cache_root, u64 generat
         CloseHandle(f);
     free(data);
     return ok;
+}
+
+bool warm_list_read(const wchar_t* path, WarmList* list) {
+    memset(list, 0, sizeof(*list));
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                           FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (f == INVALID_HANDLE_VALUE)
+        return false;
+    LARGE_INTEGER size;
+    DWORD read = 0;
+    // malloc'ed: aligned for every part, read in place.
+    bool ok = GetFileSizeEx(f, &size) && size.QuadPart >= (LONGLONG)sizeof(ListHeader) &&
+              size.QuadPart <= LIST_MAX && (list->data = (u8*)malloc((usize)size.QuadPart)) != nullptr &&
+              ReadFile(f, list->data, (DWORD)size.QuadPart, &read, nullptr) && read == (DWORD)size.QuadPart;
+    CloseHandle(f);
+    if (!ok) {
+        warm_list_free(list);
+        return false;
+    }
+    list->size = (usize)size.QuadPart;
+    ListHeader h;
+    memcpy(&h, list->data, sizeof(h));
+    usize at = padded(sizeof(h) + (usize)h.root_chars * sizeof(wchar_t));
+    if (h.magic != LIST_MAGIC || h.format != LIST_FORMAT || h.root_chars == 0 || h.root_chars >= MAX_PATH ||
+        at > list->size || h.count > list->size / sizeof(EntryHead) ||
+        !(list->offsets = (u32*)malloc((usize)h.count * sizeof(u32) + 4))) {
+        warm_list_free(list);
+        return false;
+    }
+    list->generation = h.generation;
+    list->adapter.LowPart = h.luid_low;
+    list->adapter.HighPart = h.luid_high;
+    list->count = h.count;
+    memcpy(list->root, list->data + sizeof(h), h.root_chars * sizeof(wchar_t));
+    list->root[h.root_chars] = 0;
+    for (u32 i = 0; i < h.count; i++) {
+        EntryHead head;
+        if (list->size - at < sizeof(EntryHead)) {
+            warm_list_free(list);
+            return false;
+        }
+        memcpy(&head, list->data + at, sizeof(head));
+        bool valid = head.signature_size && head.signature_size <= LIST_MAX && head.geometry_size <= LIST_MAX;
+        usize bytes = valid ? entry_bytes(head.signature_size, head.graphics != 0, head.geometry_size) : 0;
+        if (!valid || bytes > list->size - at) {
+            warm_list_free(list);
+            return false;
+        }
+        list->offsets[i] = (u32)at;
+        at += bytes;
+    }
+    return true;
+}
+
+void warm_list_free(WarmList* list) {
+    free(list->data);
+    free(list->offsets);
+    memset(list, 0, sizeof(*list));
+}
+
+void warm_list_entry(const WarmList& list, u32 i, WarmListEntry* out) {
+    memset(out, 0, sizeof(*out));
+    const u8* at = list.data + list.offsets[i];
+    const EntryHead* head = (const EntryHead*)at;
+    out->program = head->program;
+    out->code_size = head->code_size;
+    out->signature = at + sizeof(EntryHead);
+    out->signature_size = head->signature_size;
+    if (!head->graphics)
+        return;
+    const GraphicsTail* tail = (const GraphicsTail*)(at + sizeof(EntryHead) + padded(head->signature_size));
+    out->fixed = &tail->fixed;
+    out->outputs = tail->outputs;
+    out->mesh = tail->mesh != 0;
+    out->pixel_program = tail->pixel_program;
+    out->pixel_code_size = tail->pixel_code_size;
+    out->geometry = head->geometry_size ? (const u8*)(tail + 1) : nullptr;
+    out->geometry_size = head->geometry_size;
 }
 
 // --- the protocol ------------------------------------------------------------------------------------
@@ -445,82 +570,69 @@ static bool send(HANDLE f, u32 entry, u32 status, u32 ms) {
     return WriteFile(f, &r, sizeof(r), &n, nullptr) && n == sizeof(r);
 }
 
-struct HelperList {
-    u8* data;
-    usize size;
-    ListHeader header;
-    u32* offsets; // per entry, where it starts in `data`
-};
-
-static bool read_list(const wchar_t* path, HelperList* list) {
-    memset(list, 0, sizeof(*list));
-    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-                           FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-    if (f == INVALID_HANDLE_VALUE)
-        return false;
-    LARGE_INTEGER size;
-    DWORD read = 0;
-    bool ok = GetFileSizeEx(f, &size) && size.QuadPart >= (LONGLONG)sizeof(ListHeader) &&
-              size.QuadPart <= LIST_MAX && (list->data = (u8*)malloc((usize)size.QuadPart)) != nullptr &&
-              ReadFile(f, list->data, (DWORD)size.QuadPart, &read, nullptr) && read == (DWORD)size.QuadPart;
-    CloseHandle(f);
-    if (!ok)
-        return false;
-    list->size = (usize)size.QuadPart;
-    ListHeader& h = list->header;
-    memcpy(&h, list->data, sizeof(h));
-    usize at = sizeof(h) + (usize)h.root_chars * sizeof(wchar_t);
-    if (h.magic != LIST_MAGIC || h.format != LIST_FORMAT || h.root_chars == 0 || h.root_chars >= MAX_PATH ||
-        at > list->size || h.count > list->size / ENTRY_FIXED_BYTES)
-        return false;
-    list->offsets = (u32*)malloc((usize)h.count * sizeof(u32) + 4);
-    if (!list->offsets)
-        return false;
-    for (u32 i = 0; i < h.count; i++) {
-        u32 fixed[4];
-        if (list->size - at < ENTRY_FIXED_BYTES)
-            return false;
-        memcpy(fixed, list->data + at, sizeof(fixed));
-        if (fixed[3] == 0 || fixed[3] > list->size - at - ENTRY_FIXED_BYTES)
-            return false;
-        list->offsets[i] = (u32)at;
-        at += ENTRY_FIXED_BYTES + fixed[3];
-    }
-    return true;
-}
-
 // A refusal that says nothing about the pipeline: the device is gone (a reset), or memory ran out (other
 // helpers, the title's process). Neither the pipeline nor its root signature is to blame.
 static bool no_verdict(ID3D12Device* device, HRESULT hr) {
     return hr == E_OUTOFMEMORY || FAILED(device->GetDeviceRemovedReason());
 }
 
+static u32 elapsed_ms(const LARGE_INTEGER& start) {
+    LARGE_INTEGER end, frequency;
+    QueryPerformanceCounter(&end);
+    QueryPerformanceFrequency(&frequency);
+    return (u32)((end.QuadPart - start.QuadPart) * 1000 / frequency.QuadPart);
+}
+
+// Makes the graphics pipeline of `e`, described as the title's process describes it, from programs in
+// the shader cache.
+static WarmStatus make_graphics(ID3D12Device* device, const WarmListEntry& e, ID3D12RootSignature* rs,
+                                const ShaderBinary& first, u32* ms) {
+    ShaderBinary pixel = {};
+    if (e.pixel_program && !shader_cache_load(e.pixel_program, e.pixel_code_size, &pixel))
+        return WARM_NO_PROGRAM;
+    D3D12_SHADER_BYTECODE gs = {e.geometry, e.geometry_size};
+    GraphicsPipelineDesc d;
+    WarmStatus status = WARM_FAILED;
+    if (graphics_pipeline_describe(*e.fixed, e.outputs, e.mesh, rs, first, e.pixel_program ? &pixel : nullptr,
+                                   e.geometry_size ? &gs : nullptr, &d)) {
+        ID3D12PipelineState* pso = nullptr;
+        LARGE_INTEGER start;
+        QueryPerformanceCounter(&start);
+        HRESULT hr = graphics_pipeline_create(d, &pso);
+        *ms = elapsed_ms(start);
+        status = SUCCEEDED(hr) ? WARM_MADE : no_verdict(device, hr) ? WARM_LATER : WARM_FAILED;
+        if (pso)
+            pso->Release();
+    }
+    free(pixel.dxil);
+    return status;
+}
+
 // Makes the list's entry `i`: the outcome, and the driver's time over the pipeline in `*ms`.
-static WarmStatus make(ID3D12Device* device, const HelperList& list, u32 i, u32* ms) {
+static WarmStatus make(ID3D12Device* device, const WarmList& list, u32 i, u32* ms) {
     *ms = 0;
-    u32 fixed[4];
-    memcpy(fixed, list.data + list.offsets[i], sizeof(fixed));
-    u64 program = fixed[0] | (u64)fixed[1] << 32;
-    const u8* signature = list.data + list.offsets[i] + ENTRY_FIXED_BYTES;
+    WarmListEntry e;
+    warm_list_entry(list, i, &e);
     ShaderBinary binary;
-    if (!shader_cache_load(program, fixed[2], &binary))
+    if (!shader_cache_load(e.program, e.code_size, &binary))
         return WARM_NO_PROGRAM;
     ID3D12RootSignature* rs = nullptr;
     WarmStatus status = WARM_BAD_SIGNATURE;
-    HRESULT made = device->CreateRootSignature(0, signature, fixed[3], IID_PPV_ARGS(&rs));
+    HRESULT made = device->CreateRootSignature(0, e.signature, e.signature_size, IID_PPV_ARGS(&rs));
     if (FAILED(made) && no_verdict(device, made))
         status = WARM_LATER;
-    if (SUCCEEDED(made)) {
+    if (SUCCEEDED(made) && e.fixed) {
+        status = make_graphics(device, e, rs, binary, ms);
+        rs->Release();
+    } else if (SUCCEEDED(made)) {
         D3D12_COMPUTE_PIPELINE_STATE_DESC d = {};
         d.pRootSignature = rs;
         d.CS = {binary.dxil, binary.dxil_size};
         ID3D12PipelineState* pso = nullptr;
-        LARGE_INTEGER start, end, frequency;
+        LARGE_INTEGER start;
         QueryPerformanceCounter(&start);
         HRESULT hr = device->CreateComputePipelineState(&d, IID_PPV_ARGS(&pso));
-        QueryPerformanceCounter(&end);
-        QueryPerformanceFrequency(&frequency);
-        *ms = (u32)((end.QuadPart - start.QuadPart) * 1000 / frequency.QuadPart);
+        *ms = elapsed_ms(start);
         status = SUCCEEDED(hr) ? WARM_MADE : no_verdict(device, hr) ? WARM_LATER : WARM_FAILED;
         if (pso)
             pso->Release();
@@ -538,27 +650,30 @@ int warm_helper_main(const wchar_t* list_path, const wchar_t* pipe, ID3D12Device
     HANDLE out = in;
     if (!in || *end || GetFileType(in) != FILE_TYPE_PIPE)
         return 2; // not started by a parent
-    HelperList list;
+    WarmList list;
     u32 hello = HELLO_READY;
-    if (!read_list(list_path, &list)) {
+    if (!warm_list_read(list_path, &list)) {
         hello = HELLO_BAD_LIST;
     } else if (!device) {
         hello = HELLO_NO_DEVICE;
     } else {
         LUID luid = device->GetAdapterLuid();
-        wchar_t root[MAX_PATH];
-        memcpy(root, list.data + sizeof(ListHeader), list.header.root_chars * sizeof(wchar_t));
-        root[list.header.root_chars] = 0;
-        if (luid.LowPart != list.header.luid_low || luid.HighPart != list.header.luid_high)
+        if (luid.LowPart != list.adapter.LowPart || luid.HighPart != list.adapter.HighPart)
             hello = HELLO_OTHER_ADAPTER;
-        else if (!shader_cache_open(root, list.header.generation, false))
+        else if (!shader_cache_open(list.root, list.generation, false))
             hello = HELLO_NO_CACHE;
+        else
+            static_samplers_open(device, list.root,
+                                 false); // before any root signature: as the title's process
+        if (hello == HELLO_READY)
+            graphics_pipeline_init(
+                device); // what graphics descriptions ask the device, as the title's process
     }
     if (!send(out, HELLO_ENTRY, hello, 0) || hello != HELLO_READY)
         return 3;
     u32 entry;
     while (read_exact(in, &entry, sizeof(entry))) {
-        if (entry >= list.header.count)
+        if (entry >= list.count)
             return 4;
         u32 ms = 0;
         WarmStatus status = make(device, list, entry, &ms);

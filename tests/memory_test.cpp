@@ -930,7 +930,9 @@ void test_shader_lanes();
 void test_shader_cache();
 void test_shader_schedule();
 void test_pipeline_book();
+void test_code_store();
 void test_warm_pool();
+void test_graphics_pipeline();
 void test_submission();
 void test_command_args();
 void test_shared_tiles();
@@ -947,6 +949,8 @@ void test_view_records();
 void test_placed_targets();
 void test_depth_twins();
 void test_srgb_uav();
+void test_pipeline_admission();
+void test_static_samplers();
 void test_command_fixups();
 
 int main() {
@@ -988,7 +992,9 @@ int main() {
     test_shader_cache();
     test_shader_schedule();
     test_pipeline_book();
+    test_code_store();
     test_warm_pool();
+    test_graphics_pipeline();
     test_submission();
     test_command_args();
     test_dxil_writer();
@@ -1000,6 +1006,8 @@ int main() {
     test_placed_targets();
     test_depth_twins();
     test_srgb_uav();
+    test_pipeline_admission();
+    test_static_samplers();
     test_command_fixups();
     printf("%s (%d failures)\n", g_failures ? "FAILED" : "passed", g_failures);
     return g_failures;

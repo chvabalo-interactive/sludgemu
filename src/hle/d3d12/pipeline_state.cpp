@@ -26,10 +26,13 @@
 // Desktop pipelines themselves aren't kept on disk here: drivers keep compiled pipelines in disk
 // caches of their own, keyed by the same inputs, so remaking one drawn in an earlier run is quick. A
 // pipeline library (ID3D12PipelineLibrary) would duplicate that as one blob, written whole and thrown
-// away whenever the driver changes. What it takes to make each desktop compute pipeline again without
-// the title (its program, its desktop root signature) goes to the pipeline book, with the time the
-// driver took over it: with a cold driver cache they are made before the title starts
-// (gpu/pipeline_warmup.h).
+// away whenever the driver changes. What it takes to make each desktop pipeline again without the title
+// (a compute pipeline's program and desktop root signature; a graphics pipeline's recipe: programs,
+// fixed-function state, formats drawn to, desktop root signature) goes to the pipeline book, with the
+// time the driver took over it: with a cold driver cache they are made before the title starts
+// (gpu/pipeline_warmup.h), graphics pipelines described as here (gpu/graphics_pipeline.h). The book's
+// recipes also tell which formats a pipeline was drawn with after a translator change, when the record
+// log starts empty.
 
 #include <stddef.h>
 #include <stdio.h>
@@ -39,7 +42,9 @@
 #include "common/log.h"
 #include "gpu/formats.h"
 #include "gpu/gpu.h"
+#include "gpu/pipeline_admission.h"
 #include "gpu/pipeline_book.h"
+#include "gpu/presenter.h"
 #include "gpu/shader_programs.h"
 #include "gpu/shader_schedule.h"
 #include "hle/d3d12/d3d12_objects.h"
@@ -61,9 +66,6 @@ static const ConsoleClass k_pipeline_state_class = {
 
 static void* const* g_pipeline_state_table = nullptr;
 static ID3D12Device* g_device = nullptr;
-static ID3D12Device2* g_device2 = nullptr; // pipeline state streams (mesh pipelines)
-static bool g_logic_ops = false;            // the device has output merger logic operations
-static bool g_alpha_blend_factor = false;   // the blend constant's alpha can be a color factor
 
 static void unlist_pipeline(ConsolePipelineState* pso);
 
@@ -138,15 +140,7 @@ void console_pipeline_state_init() {
                                                  ARRAY_COUNT(k_pipeline_state_entries), k_pipeline_state_impl,
                                                  ARRAY_COUNT(k_pipeline_state_impl));
     g_device = gpu_device(); // opens the shader cache, which holds the variants drawn before
-    if (FAILED(g_device->QueryInterface(IID_PPV_ARGS(&g_device2))))
-        g_device2 = nullptr;
-    D3D12_FEATURE_DATA_D3D12_OPTIONS o0 = {};
-    g_logic_ops = SUCCEEDED(g_device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &o0, sizeof(o0))) &&
-                  o0.OutputMergerLogicOp;
-    D3D12_FEATURE_DATA_D3D12_OPTIONS13 o13 = {};
-    g_alpha_blend_factor =
-        SUCCEEDED(g_device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS13, &o13, sizeof(o13))) &&
-        o13.AlphaBlendFactorSupported;
+    graphics_pipeline_init(g_device);
     load_known_variants();
 }
 
@@ -942,326 +936,43 @@ void console_pipeline_report_skip(ConsolePipelineState* pso, bool graphics) {
         LOG_W("d3d12", "%s with pipeline %p skipped: %s", what, (void*)pso, reason);
 }
 
-// --- blend state for the formats drawn to ------------------------------------------------------------
-
-static bool factor_reads_src1(D3D12_BLEND f) {
-    return f >= D3D12_BLEND_SRC1_COLOR && f <= D3D12_BLEND_INV_SRC1_ALPHA;
-}
-
-static bool target_reads_src1(const D3D12_RENDER_TARGET_BLEND_DESC& t) {
-    return t.BlendEnable && (factor_reads_src1(t.SrcBlend) || factor_reads_src1(t.DestBlend) ||
-                             factor_reads_src1(t.SrcBlendAlpha) || factor_reads_src1(t.DestBlendAlpha));
-}
-
-// Field by field: descriptions copied from titles carry their padding as it was.
-static bool same_target_state(const D3D12_RENDER_TARGET_BLEND_DESC& a,
-                              const D3D12_RENDER_TARGET_BLEND_DESC& b) {
-    return a.BlendEnable == b.BlendEnable && a.LogicOpEnable == b.LogicOpEnable &&
-           a.SrcBlend == b.SrcBlend && a.DestBlend == b.DestBlend && a.BlendOp == b.BlendOp &&
-           a.SrcBlendAlpha == b.SrcBlendAlpha && a.DestBlendAlpha == b.DestBlendAlpha &&
-           a.BlendOpAlpha == b.BlendOpAlpha && a.LogicOp == b.LogicOp &&
-           a.RenderTargetWriteMask == b.RenderTargetWriteMask;
-}
-
-// A factor desktop accepts at all (the hardware's two legacy "both" factors and values past the last
-// one have no desktop name).
-static bool factor_known(D3D12_BLEND f) {
-    return (f >= D3D12_BLEND_ZERO && f <= D3D12_BLEND_SRC_ALPHA_SAT) ||
-           (f >= D3D12_BLEND_BLEND_FACTOR && f <= D3D12_BLEND_INV_ALPHA_FACTOR);
-}
-
-// The factor for an alpha slot. The hardware reads the alpha channel of whatever a factor names
-// there, so a color factor means its alpha twin; desktop accepts only the alpha names in these slots.
-// The blend constant's alpha needs no extra device support in an alpha slot either.
-static D3D12_BLEND alpha_slot_factor(D3D12_BLEND f) {
-    switch (f) {
-    case D3D12_BLEND_SRC_COLOR:
-        return D3D12_BLEND_SRC_ALPHA;
-    case D3D12_BLEND_INV_SRC_COLOR:
-        return D3D12_BLEND_INV_SRC_ALPHA;
-    case D3D12_BLEND_DEST_COLOR:
-        return D3D12_BLEND_DEST_ALPHA;
-    case D3D12_BLEND_INV_DEST_COLOR:
-        return D3D12_BLEND_INV_DEST_ALPHA;
-    case D3D12_BLEND_SRC1_COLOR:
-        return D3D12_BLEND_SRC1_ALPHA;
-    case D3D12_BLEND_INV_SRC1_COLOR:
-        return D3D12_BLEND_INV_SRC1_ALPHA;
-    case D3D12_BLEND_ALPHA_FACTOR:
-        return g_alpha_blend_factor ? f : D3D12_BLEND_BLEND_FACTOR;
-    case D3D12_BLEND_INV_ALPHA_FACTOR:
-        return g_alpha_blend_factor ? f : D3D12_BLEND_INV_BLEND_FACTOR;
-    default:
-        return f;
-    }
-}
-
-static void check_color_factor(D3D12_BLEND f) {
-    if (!factor_known(f))
-        LOG_W_ONCE("d3d12", "blend factor %u has no desktop equivalent; pipelines using it fail", (u32)f);
-    else if ((f == D3D12_BLEND_ALPHA_FACTOR || f == D3D12_BLEND_INV_ALPHA_FACTOR) && !g_alpha_blend_factor)
-        LOG_W_ONCE("d3d12", "the blend constant's alpha as a color factor isn't supported by this device; "
-                            "pipelines using it fail");
-}
-
-// What the bound format allows on desktop. The runtime refuses pipelines whose targets can't do
-// what their blend state asks.
-static void target_format_support(DXGI_FORMAT format, bool* blendable, bool* logic_op) {
-    D3D12_FEATURE_DATA_FORMAT_SUPPORT s = {format, D3D12_FORMAT_SUPPORT1_NONE, D3D12_FORMAT_SUPPORT2_NONE};
-    if (FAILED(g_device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &s, sizeof(s)))) {
-        *blendable = false;
-        *logic_op = false;
-        return;
-    }
-    *blendable = (s.Support1 & D3D12_FORMAT_SUPPORT1_BLENDABLE) != 0;
-    *logic_op = g_logic_ops && (s.Support2 & D3D12_FORMAT_SUPPORT2_OUTPUT_MERGER_LOGIC_OP) != 0;
-}
-
-// The desktop blend description for a pipeline drawn to `o`'s formats. Console hardware takes blend
-// states the desktop runtime refuses (the whole pipeline then fails and its draws are skipped), so
-// each is rewritten to what the console hardware does with it. Runs once per variant, never per draw.
-// A description that needs nothing is returned as it came, so desktop pipelines (and the driver's
-// cache of them) stay the same for every state that was already valid.
-static D3D12_BLEND_DESC desktop_blend(const D3D12_BLEND_DESC& console, const PipelineOutputs& o) {
-    D3D12_BLEND_DESC b = console;
-    // Work per target: a shared description is the first target's state on every target.
-    if (!b.IndependentBlendEnable)
-        for (u32 i = 1; i < 8; i++)
-            b.RenderTarget[i] = b.RenderTarget[0];
-    b.IndependentBlendEnable = TRUE;
-
-    bool changed = false;
-    bool bound[8];
-    bool any_logic_op = false;
-    for (u32 i = 0; i < 8; i++) {
-        D3D12_RENDER_TARGET_BLEND_DESC& t = b.RenderTarget[i];
-        DXGI_FORMAT format =
-            i < o.render_target_count ? (DXGI_FORMAT)o.render_target_formats[i] : DXGI_FORMAT_UNKNOWN;
-        bound[i] = format != DXGI_FORMAT_UNKNOWN;
-        if (!bound[i]) {
-            // Nothing is written through this slot. A logic operation here would still make desktop
-            // ask for one state on all targets (below), so it goes.
-            if (t.LogicOpEnable) {
-                t.LogicOpEnable = FALSE;
-                changed = true;
-            }
-        } else {
-            bool blendable, logic_op;
-            target_format_support(format, &blendable, &logic_op);
-            if (t.BlendEnable && !blendable) {
-                // The color block can't blend integer data: it writes the shader's value as is,
-                // which is what blending off means.
-                t.BlendEnable = FALSE;
-                changed = true;
-                LOG_W_ONCE("d3d12", "blending on render target format %u (not blendable) turned off, as the "
-                                    "console hardware bypasses it",
-                           (u32)format);
-            }
-            if (t.LogicOpEnable && !logic_op) {
-                t.LogicOpEnable = FALSE;
-                changed = true;
-                LOG_W_ONCE("d3d12", "logic operation %u on render target format %u has no desktop support; "
-                                    "drawn as a copy",
-                           (u32)t.LogicOp, (u32)format);
-            }
-        }
-        // Factors are validated even while blending is off: alpha slots must use alpha names.
-        D3D12_BLEND src_alpha = alpha_slot_factor(t.SrcBlendAlpha);
-        D3D12_BLEND dst_alpha = alpha_slot_factor(t.DestBlendAlpha);
-        if (src_alpha != t.SrcBlendAlpha || dst_alpha != t.DestBlendAlpha) {
-            if (t.BlendEnable)
-                LOG_W_ONCE("d3d12", "a color blend factor in an alpha slot (%u, %u) is read as its alpha "
-                                    "factor",
-                           (u32)t.SrcBlendAlpha, (u32)t.DestBlendAlpha);
-            t.SrcBlendAlpha = src_alpha;
-            t.DestBlendAlpha = dst_alpha;
-            changed = true;
-        }
-        if (t.BlendEnable) {
-            check_color_factor(t.SrcBlend);
-            check_color_factor(t.DestBlend);
-            if (!factor_known(src_alpha) || !factor_known(dst_alpha))
-                LOG_W_ONCE("d3d12", "alpha blend factor %u/%u has no desktop equivalent; pipelines using it "
-                                    "fail",
-                           (u32)src_alpha, (u32)dst_alpha);
-        } else if (!factor_known(t.SrcBlend) || !factor_known(t.DestBlend) || !factor_known(src_alpha) ||
-                   !factor_known(dst_alpha)) {
-            // Unused, but still validated: the neutral factors.
-            t.SrcBlend = t.SrcBlendAlpha = D3D12_BLEND_ONE;
-            t.DestBlend = t.DestBlendAlpha = D3D12_BLEND_ZERO;
-            changed = true;
-        }
-        any_logic_op |= t.LogicOpEnable != FALSE;
-    }
-
-    // Desktop logic operations are one state for all targets: the first target's, with independent
-    // blending off. That holds the console state only when every bound target has the same one.
-    if (any_logic_op) {
-        u32 first = 8;
-        bool shared = true;
-        for (u32 i = 0; i < 8; i++) {
-            if (!bound[i])
-                continue;
-            if (first == 8)
-                first = i;
-            else if (!same_target_state(b.RenderTarget[i], b.RenderTarget[first]))
-                shared = false;
-        }
-        if (shared) {
-            b.RenderTarget[0] = b.RenderTarget[first];
-            if (!console.IndependentBlendEnable &&
-                same_target_state(b.RenderTarget[0], console.RenderTarget[0]))
-                return console;
-            b.IndependentBlendEnable = FALSE;
-            return b;
-        }
-        LOG_W_ONCE("d3d12", "a logic operation that differs between render targets has no desktop "
-                            "equivalent; drawn as a copy");
-        for (u32 i = 0; i < 8; i++)
-            b.RenderTarget[i].LogicOpEnable = FALSE;
-        changed = true;
-    }
-
-    // Dual-source blending reads the shader's second output for the first target; desktop allows it
-    // with independent blending off only, which gives every target the first target's state.
-    if (target_reads_src1(b.RenderTarget[0])) {
-        for (u32 i = 1; i < 8; i++)
-            if (bound[i] && !same_target_state(b.RenderTarget[i], b.RenderTarget[0]))
-                LOG_W_ONCE("d3d12", "dual-source blending with more render targets: the first target's "
-                                    "blend state applies to all");
-        if (!console.IndependentBlendEnable &&
-            same_target_state(b.RenderTarget[0], console.RenderTarget[0]))
-            return console;
-        b.IndependentBlendEnable = FALSE;
-        return b;
-    }
-    for (u32 i = 1; i < 8; i++)
-        if (target_reads_src1(b.RenderTarget[i]))
-            LOG_W_ONCE("d3d12", "dual-source blending on render target %u has no desktop equivalent; "
-                                "pipelines using it fail",
-                       i);
-    return changed ? b : console;
-}
-
+// The desktop pipeline of a vertex or mesh pipeline drawn to `o`, described as the warm-up's helpers
+// describe it (gpu/graphics_pipeline.h): the driver's cache serves only identical descriptions.
 static ID3D12PipelineState* create_graphics(const ConsolePipelineState* pso, const PipelineOutputs& o,
-                                            ID3D12RootSignature* signature) {
-    const PipelineFixedState& f = pso->fixed;
-    const ShaderBinary& vs = pso->programs[0]->binary;
+                                            ID3D12RootSignature* signature, HRESULT* result) {
+    const ShaderBinary& first = pso->programs[0]->binary;
     const ShaderBinary* ps = pso->programs[1] ? &pso->programs[1]->binary : nullptr;
-    D3D12_GRAPHICS_PIPELINE_STATE_DESC d = {};
-    d.pRootSignature = signature;
-    d.VS = {vs.dxil, vs.dxil_size};
-    if (ps)
-        d.PS = {ps->dxil, ps->dxil_size};
-    if (o.rect_list) {
-        const D3D12_SHADER_BYTECODE* gs = shader_rect_list_gs(vs.vs_param_mask);
-        if (!gs)
+    const D3D12_SHADER_BYTECODE* gs = nullptr;
+    if (o.rect_list && !pso->mesh) {
+        gs = shader_rect_list_gs(first.vs_param_mask);
+        if (!gs) {
+            *result = E_FAIL;
             return nullptr;
-        d.GS = *gs;
+        }
     }
-    d.BlendState = desktop_blend(f.blend, o);
-    d.SampleMask = o.sample_mask_override ? o.sample_mask : f.sample_mask; // OMSetSampleMaskX replaces it
-    d.RasterizerState = f.rasterizer;
-    d.DepthStencilState = f.depth_stencil;
-    if (o.depth_format == DXGI_FORMAT_UNKNOWN) {
-        d.DepthStencilState.DepthEnable = FALSE;
-        d.DepthStencilState.StencilEnable = FALSE;
-    }
-    // Input elements the vertex shader reads, by element index; raw fetches read dwords.
-    D3D12_INPUT_ELEMENT_DESC elements[SHADER_MAX_VERTEX_ELEMENTS];
-    u32 element_count = 0;
-    for (u32 i = 0; i < f.element_count; i++) {
-        if (!(vs.vertex_element_mask & (1u << i)))
-            continue;
-        D3D12_INPUT_ELEMENT_DESC& e = elements[element_count++];
-        e.SemanticName = "E";
-        e.SemanticIndex = i;
-        e.Format = (DXGI_FORMAT)vs.element_format[i];
-        e.InputSlot = f.elements[i].slot;
-        e.AlignedByteOffset = f.elements[i].offset;
-        e.InputSlotClass = f.element_per_instance[i] ? D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA
-                                                     : D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA;
-        e.InstanceDataStepRate = f.element_per_instance[i] ? f.element_step_rate[i] : 0;
-    }
-    d.InputLayout = {elements, element_count};
-    d.IBStripCutValue = f.strip_cut;
-    d.PrimitiveTopologyType = f.topology_type ? f.topology_type : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-    d.NumRenderTargets = o.render_target_count;
-    for (u32 i = 0; i < 8; i++)
-        d.RTVFormats[i] = (DXGI_FORMAT)o.render_target_formats[i];
-    d.DSVFormat = (DXGI_FORMAT)o.depth_format;
-    d.SampleDesc.Count = o.sample_count ? o.sample_count : 1;
+    GraphicsPipelineDesc d;
+    graphics_pipeline_describe(pso->fixed, o, pso->mesh, signature, first, ps, gs, &d);
     ID3D12PipelineState* desktop = nullptr;
-    HRESULT hr = g_device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&desktop));
-    if (FAILED(hr))
-        LOG_W("d3d12", "creating a translated graphics pipeline failed (0x%08lx): vs %016llx ps %016llx",
-              (unsigned long)hr, (unsigned long long)pso->programs[0]->key,
+    HRESULT hr = graphics_pipeline_create(d, &desktop);
+    *result = hr;
+    if (FAILED(hr) && hr != E_OUTOFMEMORY) // out of memory: build_variant tries again
+        LOG_W("d3d12", "creating a translated %s pipeline failed (0x%08lx): %s %016llx ps %016llx",
+              pso->mesh ? "mesh" : "graphics", (unsigned long)hr, pso->mesh ? "ms" : "vs",
+              (unsigned long long)pso->programs[0]->key,
               pso->programs[1] ? (unsigned long long)pso->programs[1]->key : 0ull);
     return desktop;
 }
 
-// A pipeline state stream subobject: its type, then its description, the next one pointer aligned.
-template <D3D12_PIPELINE_STATE_SUBOBJECT_TYPE Type, typename T> struct alignas(void*) StreamPart {
-    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type;
-    T value;
-    StreamPart() : type(Type), value() {}
-};
-
-// Mesh pipelines take no input layout or topology type: the mesh shader says what it outputs.
-struct MeshPipelineStream {
-    StreamPart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, ID3D12RootSignature*> signature;
-    StreamPart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, D3D12_SHADER_BYTECODE> ms;
-    StreamPart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, D3D12_SHADER_BYTECODE> ps;
-    StreamPart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, D3D12_BLEND_DESC> blend;
-    StreamPart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, UINT> sample_mask;
-    StreamPart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, D3D12_RASTERIZER_DESC> rasterizer;
-    StreamPart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, D3D12_DEPTH_STENCIL_DESC> depth_stencil;
-    StreamPart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, D3D12_RT_FORMAT_ARRAY> targets;
-    StreamPart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, DXGI_FORMAT> depth_format;
-    StreamPart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, DXGI_SAMPLE_DESC> samples;
-};
-
-static ID3D12PipelineState* create_mesh(const ConsolePipelineState* pso, const PipelineOutputs& o,
-                                        ID3D12RootSignature* signature) {
-    const PipelineFixedState& f = pso->fixed;
-    const ShaderBinary& ms = pso->programs[0]->binary;
-    const ShaderBinary* ps = pso->programs[1] ? &pso->programs[1]->binary : nullptr;
-    MeshPipelineStream d;
-    d.signature.value = signature;
-    d.ms.value = {ms.dxil, ms.dxil_size};
-    if (ps)
-        d.ps.value = {ps->dxil, ps->dxil_size};
-    d.blend.value = desktop_blend(f.blend, o);
-    d.sample_mask.value = o.sample_mask_override ? o.sample_mask : f.sample_mask;
-    d.rasterizer.value = f.rasterizer;
-    d.depth_stencil.value = f.depth_stencil;
-    if (o.depth_format == DXGI_FORMAT_UNKNOWN) {
-        d.depth_stencil.value.DepthEnable = FALSE;
-        d.depth_stencil.value.StencilEnable = FALSE;
-    }
-    d.targets.value.NumRenderTargets = o.render_target_count;
-    for (u32 i = 0; i < 8; i++)
-        d.targets.value.RTFormats[i] = (DXGI_FORMAT)o.render_target_formats[i];
-    d.depth_format.value = (DXGI_FORMAT)o.depth_format;
-    d.samples.value.Count = o.sample_count ? o.sample_count : 1;
-    D3D12_PIPELINE_STATE_STREAM_DESC stream = {sizeof(d), &d};
-    ID3D12PipelineState* desktop = nullptr;
-    HRESULT hr = g_device2 ? g_device2->CreatePipelineState(&stream, IID_PPV_ARGS(&desktop)) : E_NOINTERFACE;
-    if (FAILED(hr))
-        LOG_W("d3d12", "creating a translated mesh pipeline failed (0x%08lx): ms %016llx ps %016llx",
-              (unsigned long)hr, (unsigned long long)pso->programs[0]->key,
-              pso->programs[1] ? (unsigned long long)pso->programs[1]->key : 0ull);
-    return desktop;
-}
-
-static ID3D12PipelineState* create_compute(const ConsolePipelineState* pso, ID3D12RootSignature* signature) {
+static ID3D12PipelineState* create_compute(const ConsolePipelineState* pso, ID3D12RootSignature* signature,
+                                           HRESULT* result) {
     const ShaderBinary& cs = pso->programs[0]->binary;
     D3D12_COMPUTE_PIPELINE_STATE_DESC d = {};
     d.pRootSignature = signature;
     d.CS = {cs.dxil, cs.dxil_size};
     ID3D12PipelineState* desktop = nullptr;
     HRESULT hr = g_device->CreateComputePipelineState(&d, IID_PPV_ARGS(&desktop));
-    if (FAILED(hr))
+    *result = hr;
+    if (FAILED(hr) && hr != E_OUTOFMEMORY)
         LOG_W("d3d12", "creating a translated compute pipeline failed (0x%08lx): cs %016llx",
               (unsigned long)hr, (unsigned long long)pso->programs[0]->key);
     return desktop;
@@ -1307,6 +1018,7 @@ static PipelineVariant* add_variant(ConsolePipelineState* pso, const PipelineOut
         v->builder = builder;
         v->wait_ran_out = false;
         v->held = 0;
+        v->wanted = false;
         v->done_us = 0;
         v->desktop = nullptr;
         v->signature = nullptr;
@@ -1321,6 +1033,8 @@ static PipelineVariant* add_variant(ConsolePipelineState* pso, const PipelineOut
 }
 
 static void note_compute_pipeline(ConsolePipelineState* pso, ID3DBlob* signature, u32 driver_ms);
+static void note_graphics_pipeline(const ConsolePipelineState* pso, const PipelineOutputs& outputs,
+                                   ID3DBlob* signature, u32 driver_ms);
 
 static void finish_variant(PipelineVariant* v, ID3D12PipelineState* desktop, ID3D12RootSignature* signature) {
     v->signature = signature;
@@ -1335,8 +1049,69 @@ static void finish_variant(PipelineVariant* v, ID3D12PipelineState* desktop, ID3
     }
 }
 
-// Builds an added variant. Runs on worker threads; the programs are ready.
-static void build_variant(ConsolePipelineState* pso, PipelineVariant* v) {
+struct CompileWant {
+    const PipelineVariant* variant;
+    bool urgent;
+};
+
+// Whether something waits for the variant now: a draw or dispatch asked for it (an urgent job), or one
+// came to wait for it while it was being built ahead.
+static bool compile_wanted(void* context) {
+    const CompileWant* w = (const CompileWant*)context;
+    return w->urgent || w->variant->wanted || w->variant->held;
+}
+
+// Makes the desktop pipeline of an added variant with `signature`, admitted by memory
+// (gpu/pipeline_admission.h). The driver's refusals for want of memory are tried again a few times, the
+// variant still building meanwhile (draws waiting on it keep their budget); a lost device is final.
+static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineVariant* v,
+                                            ID3D12RootSignature* signature, ID3DBlob* serialized,
+                                            bool urgent) {
+    CompileWant want = {v, urgent};
+    for (u32 attempt = 0;; attempt++) {
+        pipeline_compile_begin(compile_wanted, &want);
+        HRESULT hr = S_OK;
+        ID3D12PipelineState* desktop = nullptr;
+        // Timed for the pipeline book: the longest of these decide what is made before titles start.
+        LARGE_INTEGER start, end, frequency;
+        QueryPerformanceCounter(&start);
+        if (pso->compute)
+            desktop = create_compute(pso, signature, &hr);
+        else
+            desktop = create_graphics(pso, v->outputs, signature, &hr);
+        QueryPerformanceCounter(&end);
+        QueryPerformanceFrequency(&frequency);
+        u32 driver_ms = (u32)((end.QuadPart - start.QuadPart) * 1000 / frequency.QuadPart);
+        if (desktop && serialized && pso->compute)
+            note_compute_pipeline(pso, serialized, driver_ms);
+        else if (desktop && serialized)
+            note_graphics_pipeline(pso, v->outputs, serialized, driver_ms);
+        pipeline_compile_end();
+        if (desktop || hr != E_OUTOFMEMORY || FAILED(g_device->GetDeviceRemovedReason()))
+            return desktop;
+        bool final = attempt == PIPELINE_COMPILE_OOM_RETRIES;
+        pipeline_compile_out_of_memory(final);
+        const char* kind = pso->compute ? "compute" : pso->mesh ? "mesh" : "graphics";
+        unsigned long long a = pso->programs[0] ? pso->programs[0]->key : 0;
+        unsigned long long b = pso->programs[1] ? pso->programs[1]->key : 0;
+        if (final)
+            LOG_W("d3d12",
+                  "the driver ran out of memory making the %s pipeline of %016llx %016llx %u times; failed",
+                  kind, a, b, attempt + 1);
+        else if (InterlockedExchange(&pso->oom_reported, 1) == 0)
+            LOG_W("d3d12",
+                  "the driver ran out of memory making the %s pipeline of %016llx %016llx; tried again once "
+                  "memory frees up (at most %d times)",
+                  kind, a, b, PIPELINE_COMPILE_OOM_RETRIES);
+        if (final)
+            return nullptr;
+        pipeline_compile_wait_after_oom();
+    }
+}
+
+// Builds an added variant. Runs on worker threads; the programs are ready. `urgent`: a draw or dispatch
+// asked for it (it isn't being built ahead).
+static void build_variant(ConsolePipelineState* pso, PipelineVariant* v, bool urgent) {
     // The programs' inline samplers go to the root signature, each stage's for that stage.
     SamplerSet sets[2];
     u32 set_count = 0;
@@ -1352,21 +1127,7 @@ static void build_variant(ConsolePipelineState* pso, PipelineVariant* v) {
     ID3DBlob* serialized = nullptr;
     ID3D12RootSignature* signature =
         console_root_signature_desktop(pso->root_signature, sets, set_count, &serialized);
-    ID3D12PipelineState* desktop = nullptr;
-    if (signature && pso->compute) {
-        // Timed for the pipeline book: the longest of these decide what is made before titles start.
-        LARGE_INTEGER start, end, frequency;
-        QueryPerformanceCounter(&start);
-        desktop = create_compute(pso, signature);
-        QueryPerformanceCounter(&end);
-        QueryPerformanceFrequency(&frequency);
-        if (desktop && serialized)
-            note_compute_pipeline(pso, serialized,
-                                  (u32)((end.QuadPart - start.QuadPart) * 1000 / frequency.QuadPart));
-    } else if (signature) {
-        desktop =
-            pso->mesh ? create_mesh(pso, v->outputs, signature) : create_graphics(pso, v->outputs, signature);
-    }
+    ID3D12PipelineState* desktop = signature ? compile_variant(pso, v, signature, serialized, urgent) : nullptr;
     finish_variant(v, desktop, signature);
 }
 
@@ -1380,7 +1141,7 @@ static void remember_variant(const ConsolePipelineState* pso, const PipelineOutp
 
 static void variant_job(void* context) {
     VariantJob* job = (VariantJob*)context;
-    build_variant(job->pso, job->variant);
+    build_variant(job->pso, job->variant, true);
     // Only what could be made is built ahead next time: a failure would only fail again.
     if (job->variant->state == VARIANT_READY)
         remember_variant(job->pso, job->variant->outputs);
@@ -1501,6 +1262,64 @@ static ShaderWaitResult wait_programs(ConsolePipelineState* pso, ShaderWait* wai
     return SHADER_WAIT_READY;
 }
 
+// Screen passes: full-screen draws (no vertex input, no depth test, render targets, triangles), which titles
+// use for lighting, post-processing and the one-time passes building a scene's lookup textures. A frame
+// drawn without one isn't just late: what a one-time pass makes is never made again, and the scene stays
+// dark or wrong for good. So their draws wait past the budget, until SCREEN_PASS_WAIT_US has passed or the
+// title has gone SCREEN_PASS_STALL_US without a present (title watchdogs measure frame progress), once per
+// pipeline: one not made by then waits only within the budget, as other draws.
+#define SCREEN_PASS_WAIT_US  5000000ull
+#define SCREEN_PASS_STALL_US 12000000ull
+
+static bool is_screen_pass(const ConsolePipelineState* pso, const PipelineOutputs* outputs) {
+    const PipelineFixedState& f = pso->fixed;
+    return !pso->compute && !pso->mesh && f.element_count == 0 && !f.depth_stencil.DepthEnable &&
+           f.topology_type == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE && outputs && outputs->render_target_count;
+}
+
+// The deadline a screen pass's draw waits until, 0 for none (the title hasn't presented yet, or has stalled
+// too long already).
+static u64 screen_pass_deadline(u64 now) {
+    u64 last = presenter_last_present_us();
+    if (!last || now >= last + SCREEN_PASS_STALL_US)
+        return 0;
+    u64 deadline = now + SCREEN_PASS_WAIT_US;
+    return deadline < last + SCREEN_PASS_STALL_US ? deadline : last + SCREEN_PASS_STALL_US;
+}
+
+// A screen pass's draw past the budget: waits for its programs and its variant until the deadline. Returns
+// the variant if it was made.
+static PipelineVariant* wait_screen_pass(ConsolePipelineState* pso, const PipelineOutputs* outputs) {
+    if (pso->screen_wait_spent || InterlockedExchange(&pso->screen_wait_spent, 1))
+        return nullptr;
+    u64 start = shader_wait_now_us();
+    u64 deadline = screen_pass_deadline(start);
+    if (!deadline)
+        return nullptr;
+    for (u32 i = 0; i < 2; i++) {
+        ShaderProgram* p = pso->programs[i];
+        if (!p)
+            continue;
+        shader_program_hurry(p);
+        if (p->state != PROGRAM_READY && shader_program_wait(p, deadline) != SHADER_WAIT_READY)
+            return nullptr;
+    }
+    PipelineOutputs key = variant_key(pso, outputs);
+    PipelineVariant* v = find_variant(pso, key);
+    if (!v)
+        v = request_variant(pso, key);
+    if (!v)
+        return nullptr;
+    if (v->builder)
+        gpu_job_hurry(v->builder);
+    bool made = wait_variant(v, deadline) && v->state == VARIANT_READY;
+    LOG_I("d3d12", "a screen pass draw waited %llu ms past the budget for pipeline %p (programs %016llx %016llx): %s",
+          (unsigned long long)((shader_wait_now_us() - start) / 1000), (void*)pso,
+          pso->programs[0] ? (unsigned long long)pso->programs[0]->key : 0ull,
+          pso->programs[1] ? (unsigned long long)pso->programs[1]->key : 0ull, made ? "drawn" : "still not made, dropped");
+    return made ? v : nullptr;
+}
+
 // What isn't made yet is waited for, within the budget: the draw is late rather than left out, unless
 // the title would be stalled for too long.
 static ID3D12PipelineState* wait_for_pipeline(ConsolePipelineState* pso, const PipelineOutputs* outputs,
@@ -1520,7 +1339,9 @@ static ID3D12PipelineState* wait_for_pipeline(ConsolePipelineState* pso, const P
             // A dispatch's pipeline is known from now on, as in console_pipeline_request.
             if (pso->compute)
                 remember_variant(pso, key, true);
-            // One built ahead is made at background speed (urgent jobs run at full speed already).
+            // One built ahead is made at background speed (urgent jobs run at full speed already), and
+            // may be waiting for memory behind those something waits for.
+            v->wanted = true;
             if (v->builder)
                 gpu_job_hurry(v->builder);
             if (v->wait_ran_out && !pso->compute) {
@@ -1536,6 +1357,13 @@ static ID3D12PipelineState* wait_for_pipeline(ConsolePipelineState* pso, const P
     if (begun) {
         shader_wait_end(&wait);
         waited_us = shader_wait_now_us() - wait.start_us;
+    }
+    if (r == SHADER_WAIT_LATE && is_screen_pass(pso, outputs)) {
+        PipelineVariant* made = wait_screen_pass(pso, outputs);
+        if (made) {
+            *signature = made->signature;
+            return made->desktop;
+        }
     }
     if (r == SHADER_WAIT_LATE) {
         *building = true;
@@ -1635,6 +1463,7 @@ PipelineAvailability console_pipeline_request(ConsolePipelineState* pso, Pipelin
         // watchdog, a lost device) would otherwise leave it at the back of the next run's queue again.
         remember_variant(pso, key, true);
         // One built ahead is made at background speed (urgent jobs run at full speed already).
+        v->wanted = true;
         if (v->builder)
             gpu_job_hurry(v->builder);
         hold_variant(v);
@@ -1840,6 +1669,77 @@ static void note_dispatched(const ConsolePipelineState* pso) {
     queue_book_note(entry, nullptr, 0);
 }
 
+// Graphics pipelines made, by what the warm log knew of them and how long the driver took: the driver's
+// cache can't be asked, but a pipeline it has takes it milliseconds, so one made in under
+// CACHE_HIT_MS counts as served from its cache. Pipelines the warm log has (the warm-up made them, or an
+// earlier run) that still take long mean the warm-up's descriptions differ from this process's.
+#define CACHE_HIT_MS          50
+#define GRAPHICS_REPORT_EVERY 256
+
+static volatile long g_graphics_made;
+static volatile long g_graphics_counts[4]; // [made before for this driver][served from the cache]
+
+static void count_graphics_pipeline(bool warmed, u32 driver_ms) {
+    InterlockedIncrement(&g_graphics_counts[(warmed ? 2 : 0) + (driver_ms < CACHE_HIT_MS ? 1 : 0)]);
+    if (InterlockedIncrement(&g_graphics_made) % GRAPHICS_REPORT_EVERY != 0)
+        return;
+    LOG_I("d3d12",
+          "graphics pipelines made: %ld from the driver's cache (%ld of them made before for this driver), "
+          "%ld compiled (%ld of them made before for this driver: a description that differs)",
+          g_graphics_counts[1] + g_graphics_counts[3], g_graphics_counts[3],
+          g_graphics_counts[0] + g_graphics_counts[2], g_graphics_counts[2]);
+}
+
+struct RecipeJob {
+    BookRecipe recipe;
+    u32 blob_size; // the root signature, if the book doesn't have it, follows
+};
+
+static void recipe_job(void* context) {
+    RecipeJob* job = (RecipeJob*)context;
+    pipeline_book_note_recipe(job->recipe, job->blob_size ? job + 1 : nullptr, job->blob_size);
+    pipeline_warm_note(book_recipe_id(job->recipe)); // made here: cached by the driver
+    free(job);
+}
+
+// A desktop graphics pipeline was made for a draw (or ahead of one, for formats drawn with before), the
+// driver taking `driver_ms`: its recipe goes to the pipeline book, so that the warm-up can make it again
+// before the title starts, and it is counted. Runs on the worker that made it.
+static void note_graphics_pipeline(const ConsolePipelineState* pso, const PipelineOutputs& outputs,
+                                   ID3DBlob* signature, u32 driver_ms) {
+    if (!pso->identity || !pso->programs[0])
+        return;
+    BookRecipe r;
+    memset(&r, 0, sizeof(r));
+    r.identity = pso->identity;
+    r.signature = book_hash(signature->GetBufferPointer(), signature->GetBufferSize());
+    for (u32 i = 0; i < 2; i++) {
+        r.programs[i] = pso->programs[i] ? pso->programs[i]->key : 0;
+        r.code_sizes[i] = pso->programs[i] ? pso->programs[i]->code_size : 0;
+    }
+    r.flags = pso->mesh ? RECIPE_MESH : 0;
+    r.driver_ms = driver_ms;
+    r.outputs = outputs;
+    pipeline_fixed_normalize(pso->fixed, &r.fixed);
+    u64 id = book_recipe_id(r);
+    bool warmed = pipeline_warm_made(id);
+    count_graphics_pipeline(warmed, driver_ms);
+    const void* blob = signature->GetBufferPointer();
+    u32 blob_size = (u32)signature->GetBufferSize();
+    bool new_signature = pipeline_book_needs_signature(r.signature, blob_size);
+    if (!new_signature && warmed && !pipeline_book_recipe_would_change(r))
+        return; // nearly always, once recorded: nothing to allocate or write
+    RecipeJob* job = (RecipeJob*)malloc(sizeof(RecipeJob) + (new_signature ? blob_size : 0));
+    if (!job)
+        return;
+    job->recipe = r;
+    job->blob_size = new_signature ? blob_size : 0;
+    if (job->blob_size)
+        memcpy(job + 1, blob, blob_size);
+    if (!gpu_job_queue_background(recipe_job, job))
+        free(job);
+}
+
 // Field by field: the descriptions have padding, which titles leave as it was on their side.
 static u64 hash_fixed_state(const PipelineFixedState& f, u64 h) {
     const D3D12_BLEND_DESC& b = f.blend;
@@ -1948,12 +1848,28 @@ static void prepare_job(void* context) {
             bool added;
             PipelineVariant* v = add_variant(pso, job->outputs[i], worker, &added);
             if (added)
-                build_variant(pso, v);
+                build_variant(pso, v, false);
         }
     }
     compute_ahead_done(pso);
     console_release(pso);
     free(job);
+}
+
+// The formats the pipeline book's recipes of `identity` were drawn with, after the `count` in `outputs`
+// (KNOWN_PER_PIPELINE at most, none twice). The book carries over to new translator builds, where the
+// shader cache's record log of variants drawn starts empty. Returns the new count.
+static u32 add_book_outputs(u64 identity, PipelineOutputs* outputs, u32 count) {
+    PipelineOutputs book[KNOWN_PER_PIPELINE];
+    u32 found = pipeline_book_recipe_outputs(identity, book, KNOWN_PER_PIPELINE);
+    for (u32 i = 0; i < found && count < KNOWN_PER_PIPELINE; i++) {
+        bool seen = false;
+        for (u32 k = 0; k < count && !seen; k++)
+            seen = memcmp(&outputs[k], &book[i], sizeof(book[i])) == 0;
+        if (!seen)
+            outputs[count++] = book[i];
+    }
+    return count;
 }
 
 // Titles create the same pipeline several times over (deserialized again, derived without changes). A
@@ -2008,6 +1924,8 @@ static void pipeline_created(ConsolePipelineState* pso) {
         return;
     PrepareJob found;
     found.count = known_find(pso->identity, found.outputs);
+    if (!pso->compute && found.count < KNOWN_PER_PIPELINE)
+        found.count = add_book_outputs(pso->identity, found.outputs, found.count);
     found.cost = prepare_cost(pso, found.count != 0);
     // Compute pipelines have one variant (no outputs): built as soon as the program is, so the first
     // dispatch, which waits until its pipeline is made, doesn't also wait for the driver's compile.

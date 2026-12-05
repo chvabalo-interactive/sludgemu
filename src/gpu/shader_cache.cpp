@@ -210,6 +210,24 @@ bool shader_cache_store(u64 key, u32 code_size, const ShaderBinary& b) {
     return ok;
 }
 
+bool shader_cache_has(u64 key, u32 code_size) {
+    if (!g_cache.open)
+        return false;
+    wchar_t path[MAX_PATH];
+    program_path(path, key, L".prog");
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE)
+        return false;
+    ProgramHeader h;
+    DWORD read = 0;
+    bool has = ReadFile(f, &h, sizeof(h), &read, nullptr) && read == sizeof(h) && h.magic == PROGRAM_MAGIC &&
+               h.format == PROGRAM_FORMAT && h.generation == g_cache.generation && h.key == key &&
+               h.code_size == code_size;
+    CloseHandle(f);
+    return has;
+}
+
 bool shader_cache_load(u64 key, u32 code_size, ShaderBinary* out) {
     if (!g_cache.open)
         return false;

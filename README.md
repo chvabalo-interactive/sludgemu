@@ -56,7 +56,7 @@ sludgemu.exe [options] <package directory | title exe> [-- title arguments]
 - **Fullscreen:** `F11` or `Alt+Enter`
 - **Console Model:** Defaults to **Series X** on systems with at least **24 GB RAM and 10 GB VRAM**, and **Series S** otherwise. Override with `--model=series-x` or `--model=series-s`.
 - **First Run:** Shaders are translated and compiled on first use, which may cause hitches or skipped draws. Compiled shaders are cached for subsequent runs.
-- **After a Driver Update:** Before the title starts, compute pipelines recorded in earlier runs are compiled again in helper processes, so the driver's shader cache is filled before the title waits on it (a "preparing shaders" window shows the progress). Skip with `--no-warm-pipelines`.
+- **After a Driver or sludgemu Update:** Before the title starts, compute pipelines recorded in earlier runs are compiled again in helper processes, so the driver's shader cache is filled before the title waits on it (a "preparing shaders" window shows the progress). After a sludgemu update, the shaders those pipelines use are first translated again from the title's shader code kept in the shader cache ("translating shaders"). Skip with `--no-warm-pipelines`.
 
 ### Common Options
 
