@@ -1056,6 +1056,44 @@ static const u32 k_raw_view_bias_program[] = {
     0xbf810000,             // s_endpgm
 };
 
+// Program W: one console wave of 64 lanes; the heap's base in s2. Image stores, then loads, through heap
+// image descriptors (slots IMAGE_VIEW_SLOT and the two after) of read-write views of 64x1 textures in
+// R32_UINT, R32_FLOAT and R16_SINT, whose shadow records give each view's element type (see
+// SHADER_SHADOW_ELEMENT_SHIFT): 0x3E8 + lane (bits a float view would flush as a denormal), lane + 0.5 and
+// ~lane as 16-bit data (a negative 16-bit integer, sign-extended for the signed view). Each lane reads its
+// texel back: regions 0-2.
+static const u32 k_image_elements_program[] = {
+    0xbe880400,             // s_mov_b64 s[8:9], s[0:1]
+    0xbe8a03c1,             // s_mov_b32 s10, -1
+    0xbe8b0380,             // s_mov_b32 s11, 0
+    0xbe830380,             // s_mov_b32 s3, 0
+    0xd7650001, 0x020100c1, // v_mbcnt_lo_u32_b32 v1, -1, 0
+    0xd7660001, 0x020202c1, // v_mbcnt_hi_u32_b32 v1, -1, v1
+    0x34040282,             // v_lshlrev_b32_e32 v2, 2, v1
+    0xf40c0301, 0xfa0000e0, // s_load_dwordx8 s[12:19], s[2:3], 0xe0
+    0xf40c0501, 0xfa000100, // s_load_dwordx8 s[20:27], s[2:3], 0x100
+    0xf40c0701, 0xfa000120, // s_load_dwordx8 s[28:35], s[2:3], 0x120
+    0x7e0a0301,             // v_mov_b32_e32 v5, v1
+    0x7e0c0280,             // v_mov_b32_e32 v6, 0
+    0x4a0602ff, 0x000003e8, // v_add_nc_u32_e32 v3, 0x3e8, v1
+    0x7e080d01,             // v_cvt_f32_u32_e32 v4, v1
+    0x060808f0,             // v_add_f32_e32 v4, 0.5, v4
+    0x7e0e6f01,             // v_not_b32_e32 v7, v1
+    0xbf8cc07f,             // s_waitcnt lgkmcnt(0)
+    0xf0201108, 0x00030305, // image_store v3, v[5:6], s[12:19] dmask:0x1 dim:2D unorm
+    0xf0201108, 0x00050405, // image_store v4, v[5:6], s[20:27] dmask:0x1 dim:2D unorm
+    0xf0201108, 0x80070705, // image_store v7, v[5:6], s[28:35] dmask:0x1 dim:2D unorm d16
+    0xbbfd0000,             // s_waitcnt_vscnt null, 0x0
+    0xf0001108, 0x00030805, // image_load v8, v[5:6], s[12:19] dmask:0x1 dim:2D unorm
+    0xf0001108, 0x00050905, // image_load v9, v[5:6], s[20:27] dmask:0x1 dim:2D unorm
+    0xf0001108, 0x80070a05, // image_load v10, v[5:6], s[28:35] dmask:0x1 dim:2D unorm d16
+    0xbf8c3f70,             // s_waitcnt vmcnt(0)
+    0xe0701000, 0x80020802, // buffer_store_dword v8, v2, s[8:11], 0 offen
+    0xe0701100, 0x80020902, // buffer_store_dword v9, v2, s[8:11], 0 offen offset:256
+    0xe0701200, 0x80020a02, // buffer_store_dword v10, v2, s[8:11], 0 offen offset:512
+    0xbf810000,             // s_endpgm
+};
+
 #define UNWRITTEN    0xDEADBEEFu // what the output buffer starts with
 #define OUTPUT_BYTES 4096
 
@@ -1073,6 +1111,14 @@ static const u32 k_raw_view_bias_program[] = {
 #define BIAS_VIEW_BIAS    8u
 #define BIAS_VIEW_RECORDS 16u
 #define BIAS_PATTERN      0x5A000000u
+
+// Program W's image views: heap slots IMAGE_VIEW_SLOT (its descriptor loads read slots 7-9) and on, one per
+// format, read-write views of IMAGE_WIDTH x 1 textures.
+#define IMAGE_VIEW_SLOT (BIAS_VIEW_SLOT + 1)
+#define IMAGE_VIEWS     3u
+#define IMAGE_WIDTH     64u
+static const DXGI_FORMAT k_image_formats[IMAGE_VIEWS] = {DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_FLOAT,
+                                                         DXGI_FORMAT_R16_SINT};
 
 static u32 directory_memory(u64 m) {
     return 0x40000000u + (u32)(m / 4);
@@ -1425,6 +1471,22 @@ static u32 raw_view_bias_expected(u32 r, u32 i) {
     return UNWRITTEN;
 }
 
+// What program W reads back in region `r` for lane `i`: the integer's bits, the float's bits, and the
+// 16-bit integer the signed view kept (its low 16 bits: a d16 load fills the register's low half).
+static u32 image_elements_expected(u32 r, u32 i) {
+    if (r == 0)
+        return 0x3E8u + i;
+    if (r == 1) {
+        f32 value = (f32)i + 0.5f;
+        u32 bits;
+        memcpy(&bits, &value, 4);
+        return bits;
+    }
+    if (r == 2)
+        return ~i & 0xFFFFu;
+    return UNWRITTEN;
+}
+
 // What program O stores in region `r` for lane `i`: what an empty acceleration structure gives.
 static u32 ray_tracing_expected(u32 r, u32 i) {
     // A triangle: a miss (t = +inf / 1.0, barycentrics 0); a box or anything else: no children.
@@ -1477,6 +1539,7 @@ struct GpuBench {
     ID3D12Resource* misses;
     ID3D12Resource* memory;
     ID3D12DescriptorHeap* heap;
+    ID3D12Resource* images[IMAGE_VIEWS]; // program W's textures (see k_image_formats)
     IDxcCompiler3* compiler;
     ShaderTarget target;
 };
@@ -1516,7 +1579,7 @@ static bool make_directory(GpuBench& b) {
                            D3D12_RESOURCE_STATE_GENERIC_READ, DIRECTORY_MEMORY_BYTES);
     b.misses = make_buffer(b.device, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                            D3D12_RESOURCE_STATE_COMMON, SHADER_MISS_RECORD_BYTES);
-    D3D12_DESCRIPTOR_HEAP_DESC hd = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, BIAS_VIEW_SLOT + 1,
+    D3D12_DESCRIPTOR_HEAP_DESC hd = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, IMAGE_VIEW_SLOT + IMAGE_VIEWS,
                                      D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     u32* d = nullptr;
     u32* m = nullptr;
@@ -1560,6 +1623,29 @@ static bool make_directory(GpuBench& b) {
         return false;
     at.ptr += stride;
     b.device->CreateUnorderedAccessView(b.output, nullptr, &u, at);
+    // Program W's textures, each with a read-write view in its format.
+    for (u32 i = 0; i < IMAGE_VIEWS; i++) {
+        D3D12_HEAP_PROPERTIES hp = {};
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC td = {};
+        td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        td.Width = IMAGE_WIDTH;
+        td.Height = 1;
+        td.DepthOrArraySize = 1;
+        td.MipLevels = 1;
+        td.Format = k_image_formats[i];
+        td.SampleDesc.Count = 1;
+        td.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        if (FAILED(b.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td,
+                                                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                                     IID_PPV_ARGS(&b.images[i]))))
+            return false;
+        D3D12_UNORDERED_ACCESS_VIEW_DESC iv = {};
+        iv.Format = k_image_formats[i];
+        iv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        at.ptr += stride;
+        b.device->CreateUnorderedAccessView(b.images[i], nullptr, &iv, at);
+    }
     return true;
 }
 
@@ -1584,6 +1670,19 @@ static bool make_shadow(GpuBench& b) {
     u32 record[SHADER_SHADOW_RECORD_BYTES / 4];
     shadow_record(slot, bits, record);
     memcpy(p + BIAS_VIEW_SLOT * SHADER_SHADOW_RECORD_BYTES / 4, record, sizeof(record));
+    // Program W's image views, as the runtime marks them: read-write image views with their desktop
+    // format's element type (the console descriptor bits are not read).
+    for (u32 i = 0; i < IMAGE_VIEWS; i++) {
+        u32 type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV | SHADOW_VIEW_UAV << 8 | DESCRIPTOR_MARKER_IMAGE |
+                   DESCRIPTOR_MARKER_RECORD |
+                   (u32)desktop_view_element(k_image_formats[i]) << DESCRIPTOR_MARKER_ELEMENT_SHIFT;
+        u64 image_marker = DESCRIPTOR_MARKER_MAGIC | (u64)type << 32;
+        memset(slot, 0, sizeof(slot));
+        memcpy(slot, &image_marker, sizeof(image_marker));
+        u32 image_bits[8] = {};
+        shadow_record(slot, image_bits, record);
+        memcpy(p + (IMAGE_VIEW_SLOT + i) * SHADER_SHADOW_RECORD_BYTES / 4, record, sizeof(record));
+    }
     b.shadow->Unmap(0, nullptr);
     return true;
 }
@@ -1697,6 +1796,8 @@ static bool bench_init(GpuBench& b, const char** why) {
 }
 
 static void bench_release(GpuBench& b) {
+    for (u32 i = 0; i < IMAGE_VIEWS; i++)
+        release(b.images[i]);
     release(b.shadow);
     release(b.heap);
     release(b.memory);
@@ -2115,6 +2216,10 @@ static u32 mask_swaps_at(const void*, u32 n) {
 static u32 loop_descriptor_at(const void*, u32 n) {
     return loop_descriptor_expected(n / 64);
 }
+static u32 image_elements_at(const void*, u32 n) {
+    return image_elements_expected(n / 64, n % 64);
+}
+
 static u32 raw_view_bias_at(const void*, u32 n) {
     return raw_view_bias_expected(n / 64, n % 64);
 }
@@ -3232,6 +3337,9 @@ void test_shader_lanes() {
                                    traced, raw_view_bias_at, nullptr))
         g_failures++;
     if (!set_initial_pattern(b, BIAS_VIEW_REGION, false))
+        g_failures++;
+    if (!run_program(b, "program W", k_image_elements_program, sizeof(k_image_elements_program), traced,
+                     image_elements_at, nullptr))
         g_failures++;
 
     // Programs F: the first GRAPH_PROGRAMS random graphs that end.

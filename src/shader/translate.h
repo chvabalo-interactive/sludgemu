@@ -211,9 +211,10 @@ struct InlineSampler {
 // desktop resource heap slot. Dwords 0-7: the slot's 32 bytes as console memory holds them (an image
 // descriptor whole; a buffer descriptor in dwords 0-3, then the title's own bytes; slots holding no
 // descriptor, their bytes as they are, with kind SHADOW_VIEW_UAV for the null view they get); dword 8: the
-// desktop view's kind (ShadowViewKind, bits 0-7), its bias (bits 8-11, see SHADER_SHADOW_BIAS_SHIFT) and
-// SHADER_SHADOW_READ_ONLY. The dword at console heap byte address A (a slot's 32 bytes, then the next
-// slot's) is at A + A / 32 * 4 in the shadow.
+// desktop view's kind (ShadowViewKind, bits 0-7), its bias (bits 8-11, see SHADER_SHADOW_BIAS_SHIFT),
+// SHADER_SHADOW_READ_ONLY and the type of its values (bits 13-14, see SHADER_SHADOW_ELEMENT_SHIFT). The
+// dword at console heap byte address A (a slot's 32 bytes, then the next slot's) is at A + A / 32 * 4 in
+// the shadow.
 #define SHADER_DESCRIPTOR_SHADOW_SPACE 101
 #define SHADER_SHADOW_DESCRIPTOR_BYTES 32
 #define SHADER_SHADOW_RECORD_BYTES     36
@@ -235,6 +236,17 @@ struct InlineSampler {
 // store or atomic through a heap buffer descriptor and note the ones that hit it in the miss record
 // (SHADER_WRITE_MISS_OFFSET), which the host logs. Never set for image views, null views or data slots.
 #define SHADER_SHADOW_READ_ONLY (1u << 12)
+// In the kind dword of an image view: the type of the values its desktop view's format holds
+// (ShadowElement). Console image loads, stores and gathers convert by the descriptor's format, so registers
+// hold a texel's integer bits for integer formats and float bits for the others. Desktop views convert by
+// their format too, but the program's values travel in the type it declares for the view (which D3D12
+// requires to match the format's): declared float, integer bits that make a denormal are flushed to zero.
+// Translated loads, stores and gathers from mip 0 that compare nothing, through heap image descriptors,
+// branch on this field (one uniform test) to a float handle or, for integer views, a uint one. Signed views
+// take a uint handle too: the DXIL calls are the same (32-bit integers), and the view converts by its own
+// format. 0 (float) for null views, buffer views and data slots.
+#define SHADER_SHADOW_ELEMENT_SHIFT 13
+#define SHADER_SHADOW_ELEMENT_MASK  3u
 // Console byte offsets into heap buffers clamp to this before the bias is added: an offset this large is
 // out of bounds on both sides (desktop buffer views hold at most 2^29 bytes), and clamping keeps a negative
 // offset from wrapping into the bias bytes before the base.
@@ -254,6 +266,13 @@ enum ShadowViewKind : u32 {
     SHADOW_VIEW_NONE = 0, // nothing written (slots holding data get a null UAV and SHADOW_VIEW_UAV)
     SHADOW_VIEW_SRV = 1,
     SHADOW_VIEW_UAV = 2,
+};
+
+// The type of the values a desktop image view's format holds (see SHADER_SHADOW_ELEMENT_SHIFT).
+enum ShadowElement : u32 {
+    SHADOW_ELEMENT_FLOAT = 0, // float, unorm and snorm formats
+    SHADOW_ELEMENT_UINT = 1,
+    SHADOW_ELEMENT_SINT = 2,
 };
 
 // The GPU address directory (gpu/address_directory.h): how translated code reads title GPU memory at an
@@ -294,8 +313,33 @@ enum ShadowViewKind : u32 {
 #define SHADER_WRITE_MISS_ENTRY_BITS  4
 #define SHADER_WRITE_MISS_ENTRIES     (1u << SHADER_WRITE_MISS_ENTRY_BITS)
 #define SHADER_WRITE_MISS_ENTRY_BYTES 16u
-#define SHADER_MISS_RECORD_BYTES                                                                             \
+// The miss record's third part: waves that left a loop at its iteration cap (below). An entry of 4 dwords
+// per program, placed and claimed as write miss entries are (same hash, same entry index): dword 0 the tag,
+// dword 1 how many waves hit a cap, dword 2 one more than the code offset of the first capped loop's header
+// noted, dword 3 ((stage + 1) << 24) | that loop's cap (the ShaderStage; 0 stays "empty").
+#define SHADER_LOOP_CAP_OFFSET                                                                               \
     (SHADER_WRITE_MISS_OFFSET + SHADER_WRITE_MISS_ENTRIES * SHADER_WRITE_MISS_ENTRY_BYTES)
+#define SHADER_LOOP_CAP_ENTRIES     SHADER_WRITE_MISS_ENTRIES
+#define SHADER_LOOP_CAP_ENTRY_BYTES 16u
+#define SHADER_MISS_RECORD_BYTES                                                                             \
+    (SHADER_LOOP_CAP_OFFSET + SHADER_LOOP_CAP_ENTRIES * SHADER_LOOP_CAP_ENTRY_BYTES)
+
+// Loop iteration caps. A loop whose trip count comes from data (a bound read from memory the desktop side
+// holds stale, zero or garbage) can run for billions of iterations where the console's ran a few: the
+// desktop GPU hangs and the device is lost. Translated programs count, per wave, how often each loop has
+// run its body since it was entered (branches are uniform, so one plain variable counts for the whole
+// wave). A wave about to run a body more often than its stage's cap leaves the loop and skips the rest of
+// the program's side effects: pixel shaders discard, the others go to the program's end (mesh shaders keep
+// what they output so far). It notes the program in the miss record (SHADER_LOOP_CAP_OFFSET), which the
+// host logs, so that the cause can be found. The caps are far above what real loops of each stage run
+// (pixel shaders run per pixel; compute programs may walk whole lists), yet end a runaway wave long before
+// the GPU's timeout. A loop whose trip count the program fixes itself (one back edge, an SGPR counter with
+// constant start, step and bound) runs that count without a counter, up to SHADER_LOOP_CAP_FIXED, which
+// caps longer ones.
+#define SHADER_LOOP_CAP_PIXEL   256u
+#define SHADER_LOOP_CAP_VERTEX  512u // vertex and mesh shaders
+#define SHADER_LOOP_CAP_COMPUTE 8192u
+#define SHADER_LOOP_CAP_FIXED   65536u
 
 // A program's identity in the miss record: a hash of its code, never 0. The host finds the programs of a
 // tag it reads back (gpu/shader_programs.h) to name them.
@@ -345,6 +389,9 @@ struct TranslatedShader {
 struct ShaderTarget {
     u8 wave_min;
     u8 wave_max;
+    // Shader model 6.7: pixel shaders have helper lanes take part in wave operations, as console helper
+    // lanes do (see ti_graphics_describe). Without it they run as shader model 6.6, helper lanes left out.
+    bool helper_lane_waves;
 };
 
 // Translates `code` (RDNA 2 instructions, `size` bytes) for `target`. Returns false with `out->error`

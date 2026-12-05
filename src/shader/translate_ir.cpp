@@ -704,6 +704,12 @@ static void plan_memory_ordering(IrTranslator& x) {
     x.coherent_views = t.coherent_loads;
 }
 
+void ti_emit_lds_fence(IrTranslator& x) {
+    x.dx(DXOP_Barrier, IR_VOID,
+         x.k(x.t.group_waves <= 1 ? BARRIER_SYNC_GROUP | BARRIER_GROUPSHARED : BARRIER_GROUPSHARED));
+    x.lds_written = false;
+}
+
 void ti_emit_cache_invalidation(IrTranslator& x) {
     if (x.uav_fence && !follows_fence(x.t, x.t.inst_index, has_groups(x.t)))
         x.dx(DXOP_Barrier, IR_VOID, x.k(x.uav_fence));
@@ -738,6 +744,7 @@ bool ti_emit_instruction(IrTranslator& x, const RdnaInst& in) {
             // stages have no groups to sync).
             if (has_groups(t))
                 x.dx(DXOP_Barrier, IR_VOID, x.k(BARRIER_SYNC_GROUP | BARRIER_GROUPSHARED | x.uav_fence));
+            x.lds_written = false;
             return true;
         case OP_S_SENDMSG:
             // Mesh shaders tell the hardware how many vertices and primitives the group outputs (m0:
@@ -861,8 +868,9 @@ static void emit_block_body(IrTranslator& x, u32 b) {
     const Block& blk = t.program.blocks[b];
     t.tags = t.block_entry[b];
     for (u32 i = blk.first; i < blk.end && !t.failed;) {
-        // Reads whose view a descriptor's kind decides go in runs under one branch on it.
-        if (!ti_emit_view_region(x, i, blk.end, &i))
+        // Reads whose view a descriptor's kind decides go in runs under one branch on it, image loads,
+        // stores and gathers in runs under one branch on the type of value their view holds.
+        if (!ti_emit_view_region(x, i, blk.end, &i) && !ti_emit_element_region(x, i, blk.end, &i))
             ti_emit_one(x, i++);
     }
 }
@@ -889,6 +897,15 @@ static bool join_conversions(IrTranslator& x, s32 next, bool emitting) {
             if (emitting)
                 write_var(x, x.sgpr_var[r], ti_mask_bits(x, ti_sgpr(x, r)));
         }
+    }
+    // Vector registers: every lane (see tags_merge).
+    for (u32 r = 0; r < 256; r++) {
+        if (t.spill_slot[r] != 0xFF || !join_converts(t.tags.vgpr[r]) || heap_loaded(entry.vgpr[r]))
+            continue;
+        any = true;
+        if (emitting)
+            for (u32 half = 0; half < t.lanes; half++)
+                write_var(x, x.vgpr_var[r][half], ti_shadow_dword(x, ti_vgpr_half(x, r, half)));
     }
     for (u32 slot = 0; slot < t.spill_vgpr_count; slot++)
         for (u32 lane = 0; lane < 64; lane++) {
@@ -951,25 +968,106 @@ static void edge_done(IrTranslator& x, s32 next) {
         ir_seal(x.m, x.block_ir[next]);
 }
 
-// Where an arm of a conditional jump goes: the target, or an edge block converting registers first.
-// Edge blocks are filled after the jump (they need their predecessor's edge to read variables).
-static IrBlock arm_target(IrTranslator& x, s32 next, IrBlock* edge) {
+// --- loop caps ---------------------------------------------------------------------------------------
+//
+// Each loop with a cap (flow_block_order) counts the runs of its body in a variable: zeroed on every edge
+// entering the header, stepped on every edge going back to it, where the cap is tested too. Branches are
+// uniform, so the variable is the whole wave's. A wave at the cap goes to the capped block instead of the
+// header (see emit_capped).
+
+// Whether the edge from program block `from` to block `to` goes back to the header of a capped loop.
+static bool capped_back_edge(const IrTranslator& x, u32 from, s32 to) {
+    return to >= 0 && x.loop_cap[to] && x.rpo_index[to] <= x.rpo_index[from];
+}
+
+// Before the jump ending block `b`: the counters of the capped loops it enters start at 0.
+static void enter_loops(IrTranslator& x, u32 b) {
+    const Block& blk = x.t.program.blocks[b];
+    for (u32 k = 0; k < 2; k++) {
+        s32 next = blk.next[k];
+        if (next >= 0 && x.loop_cap[next] && !capped_back_edge(x, b, next))
+            ir_var_write(x.m, x.loop_counter[next], x.k(0));
+    }
+}
+
+static IrBlock capped_block(IrTranslator& x) {
+    if (x.capped_block == IR_NO_BLOCK)
+        x.capped_block = ir_block(x.m);
+    return x.capped_block;
+}
+
+// The jump back to capped header `h` (ending the current block): one more run of the body, unless that
+// passes the cap.
+static void emit_latch(IrTranslator& x, s32 h) {
+    u32 cap = x.loop_cap[h];
+    IrVal runs = x.add(ir_var_read(x.m, x.loop_counter[h]), x.k(1));
+    ir_var_write(x.m, x.loop_counter[h], runs);
+    // The loop the capped block notes if the wave leaves from here (only the capped block reads these).
+    ir_var_write(x.m, x.capped_site, x.k(x.t.program.insts[x.t.program.blocks[h].first].offset));
+    ir_var_write(x.m, x.capped_info, x.k(loop_cap_info(x.t, cap)));
+    ir_cbr(x.m, x.icmp(IR_ICMP_ULT, runs, x.k(cap)), x.block_ir[h], capped_block(x));
+}
+
+// The capped block, once every latch jumps to it: the wave's first lane notes the program and the loop in
+// its miss record entry (SHADER_LOOP_CAP_OFFSET, claimed as note_read_only_store claims write miss
+// entries), then the wave skips the rest of the program: pixel shaders discard every lane, and every stage
+// goes to the program's end (where graphics stages store their outputs as they are). That is a block after
+// the loop, not a return inside it: mesh shaders returning from within a loop can lose the group's outputs
+// on some drivers, so their program ends all jump to that block as well (ends_at_exit).
+static void emit_capped(IrTranslator& x) {
+    IrModule* m = x.m;
+    ir_seal(m, x.capped_block);
+    ir_set_block(m, x.capped_block);
+    IrBlock first = ir_block(m), join = ir_block(m);
+    ir_cbr(m, ir_dxop(m, DXOP_WaveIsFirstLane, IR_VOID, nullptr, 0), first, join);
+    ir_seal(m, first);
+    ir_set_block(m, first);
+    IrVal handle = ti_directory_misses(x);
+    IrVal undef = ir_undef(m, IR_I32);
+    u32 entry = loop_cap_entry(x.t), tag = x.t.code_tag;
+    IrVal claim[6] = {handle, x.k(entry), undef, undef, x.k(0), x.k(tag)};
+    IrVal owner = ir_dxop(m, DXOP_AtomicCompareExchange, IR_I32, claim, 6);
+    // Another program's entry: the compare value ~0 never matches, and adding 0 changes nothing.
+    IrVal mine = x.lor(x.eq(owner, x.k(0)), x.eq(owner, x.k(tag)));
+    IrVal empty = x.sel(mine, x.k(0), x.k(0xFFFFFFFFu));
+    IrVal hits[6] = {handle, x.k(DX_ATOMIC_ADD), x.k(entry + 4), undef, undef, x.sel(mine, x.k(1), x.k(0))};
+    ir_dxop(m, DXOP_AtomicBinOp, IR_I32, hits, 6);
+    IrVal site[6] = {handle, x.k(entry + 8), undef, undef, empty,
+                     x.add(ir_var_read(m, x.capped_site), x.k(1))};
+    ir_dxop(m, DXOP_AtomicCompareExchange, IR_I32, site, 6);
+    IrVal info[6] = {handle, x.k(entry + 12), undef, undef, empty, ir_var_read(m, x.capped_info)};
+    ir_dxop(m, DXOP_AtomicCompareExchange, IR_I32, info, 6);
+    ir_br(m, join);
+    ir_seal(m, join);
+    ir_set_block(m, join);
+    if (x.t.info->stage == SHADER_PIXEL)
+        x.dx(DXOP_Discard, IR_VOID, x.kbool(true));
+    ir_br(m, exit_block(x));
+}
+
+// Where an arm of a conditional jump from block `b` goes: the target, or an edge block converting registers
+// (or stepping a loop's counter) first. Edge blocks are filled after the jump (they need their predecessor's
+// edge to read variables).
+static IrBlock arm_target(IrTranslator& x, u32 b, s32 next, IrBlock* edge) {
     *edge = IR_NO_BLOCK;
     if (next < 0)
         return exit_block(x);
-    if (!join_conversions(x, next, false))
+    if (!join_conversions(x, next, false) && !capped_back_edge(x, b, next))
         return x.block_ir[next];
     *edge = ir_block(x.m);
     return *edge;
 }
 
-static void fill_edge(IrTranslator& x, IrBlock edge, s32 next) {
+static void fill_edge(IrTranslator& x, u32 b, IrBlock edge, s32 next) {
     if (edge == IR_NO_BLOCK)
         return;
     ir_seal(x.m, edge);
     ir_set_block(x.m, edge);
     join_conversions(x, next, true);
-    ir_br(x.m, x.block_ir[next]);
+    if (capped_back_edge(x, b, next))
+        emit_latch(x, next);
+    else
+        ir_br(x.m, x.block_ir[next]);
 }
 
 // Where block b goes, after its instructions (t.tags: the state at its end).
@@ -979,27 +1077,31 @@ static void emit_jump(IrTranslator& x, u32 b) {
     const RdnaInst& last = p.insts[blk.end - 1];
     s32 taken = blk.next[0], other = blk.next[1];
     bool conditional = last.op >= OP_S_CBRANCH_SCC0 && last.op <= OP_S_CBRANCH_EXECNZ && taken != other;
+    enter_loops(x, b);
     if (!conditional) {
         if (taken < 0) {
-            if (x.store_outputs)
+            if (x.ends_at_exit)
                 ir_br(x.m, exit_block(x));
             else
                 ir_ret(x.m);
             return;
         }
         join_conversions(x, taken, true);
-        ir_br(x.m, x.block_ir[taken]);
+        if (capped_back_edge(x, b, taken))
+            emit_latch(x, taken);
+        else
+            ir_br(x.m, x.block_ir[taken]);
         edge_done(x, taken);
         return;
     }
     // A conditional jump at the program's last instruction falls through to the end (other < 0).
     IrVal cond = branch_taken(x, last);
     IrBlock edges[2];
-    IrBlock if_true = arm_target(x, taken, &edges[0]);
-    IrBlock if_false = arm_target(x, other, &edges[1]);
+    IrBlock if_true = arm_target(x, b, taken, &edges[0]);
+    IrBlock if_false = arm_target(x, b, other, &edges[1]);
     ir_cbr(x.m, cond, if_true, if_false);
-    fill_edge(x, edges[0], taken);
-    fill_edge(x, edges[1], other);
+    fill_edge(x, b, edges[0], taken);
+    fill_edge(x, b, edges[1], other);
     edge_done(x, taken);
     edge_done(x, other);
 }
@@ -1295,6 +1397,12 @@ static bool describe(IrTranslator& x) {
     for (u32 i = 0; i < SHADER_MAX_INLINE_SAMPLERS; i++)
         if (x.inline_samplers_used & (1u << i))
             d.resources[n++] = sampler_resource(i, (t.sampler_compare >> i) & 1);
+    // Vertex shaders declaring an unordered access view (the miss record of a capped loop, a root UAV) say
+    // so, as DXC marks them and the validator checks.
+    if (t.info->stage == SHADER_VERTEX)
+        for (u32 i = 0; i < n; i++)
+            if (d.resources[i].resource_class == DXIL_CLASS_UAV)
+                flags |= DXIL_FLAG_UAVS_EVERY_STAGE;
     DxilShaderDesc& s = d.desc;
     s.sm_minor = 6;
     s.flags = flags;
@@ -1324,17 +1432,26 @@ static bool build(IrTranslator& x) {
     x.block_ir = (IrBlock*)malloc(sizeof(IrBlock) * (p.block_count + 1));
     x.edges_expected = (u32*)calloc(p.block_count + 1, sizeof(u32));
     x.edges_emitted = (u32*)calloc(p.block_count + 1, sizeof(u32));
-    if (!rpo || !x.block_ir || !x.edges_expected || !x.edges_emitted || !analyze_scc(x)) {
+    x.loop_cap = (u32*)calloc(p.block_count + 1, sizeof(u32));
+    x.loop_counter = (IrVar*)calloc(p.block_count + 1, sizeof(IrVar));
+    x.rpo_index = (u32*)calloc(p.block_count + 1, sizeof(u32));
+    if (!rpo || !x.block_ir || !x.edges_expected || !x.edges_emitted || !x.loop_cap || !x.loop_counter ||
+        !x.rpo_index || !analyze_scc(x)) {
         free(rpo);
         translator_fail(t, "out of memory");
         return false;
     }
     u32 reached = 0;
-    const char* why = flow_block_order(t, rpo, &reached);
+    const char* why = flow_block_order(t, rpo, &reached, x.loop_cap);
     if (why) {
         free(rpo);
         translator_fail(t, "IR: control flow with %s", why);
         return false;
+    }
+    bool capped = false;
+    for (u32 i = 0; i < reached; i++) {
+        x.rpo_index[rpo[i]] = i;
+        capped |= x.loop_cap[rpo[i]] != 0;
     }
     t.uses_lds = t.exact && program_uses_lds(t);
     plan_memory_ordering(x);
@@ -1356,6 +1473,11 @@ static bool build(IrTranslator& x) {
         for (u32 lane = 0; lane < 64; lane++)
             if (t.spill_lanes[slot] & (1ull << lane))
                 x.spill_var[slot][lane] = ir_var(m, IR_I32);
+    for (u32 i = 0; i < reached; i++)
+        if (x.loop_cap[rpo[i]])
+            x.loop_counter[rpo[i]] = ir_var(m, IR_I32);
+    x.capped_site = ir_var(m, IR_I32);
+    x.capped_info = ir_var(m, IR_I32);
     if (t.info->stage == SHADER_MESH)
         ti_mesh_outputs(x);
     IrBlock prologue = ir_block(m);
@@ -1375,6 +1497,14 @@ static bool build(IrTranslator& x) {
     ir_set_block(m, prologue);
     ir_seal(m, prologue);
     emit_prologue(x);
+    // (The prologue decides store_outputs.) Mesh shaders whose waves may leave a loop at its cap end in one
+    // place, which that way out reaches too (see emit_capped).
+    x.ends_at_exit = x.store_outputs || (capped && t.info->stage == SHADER_MESH);
+    // Loop counters start at 0 here too, so that no path reads one unwritten (a loop at the first block is
+    // entered from here).
+    for (u32 i = 0; i < reached; i++)
+        if (x.loop_cap[rpo[i]])
+            write_var(x, x.loop_counter[rpo[i]], x.k(0));
     ir_br(m, x.block_ir[0]);
     edge_done(x, 0);
     for (u32 i = 0; i < reached && !t.failed; i++) {
@@ -1385,6 +1515,8 @@ static bool build(IrTranslator& x) {
             emit_jump(x, b);
     }
     free(rpo);
+    if (!t.failed && x.capped_block != IR_NO_BLOCK)
+        emit_capped(x);
     if (t.failed || (!t.exact && !ti_graphics_finish(x)))
         return false;
     if (x.store_outputs && x.exit_block != IR_NO_BLOCK) {
@@ -1426,6 +1558,7 @@ static bool translate_ir_once(const void* code, u32 size, const ShaderInfo& info
     x->m = ir;
     x->desc = desc;
     x->exit_block = IR_NO_BLOCK;
+    x->capped_block = IR_NO_BLOCK;
     x->guard_join = IR_NO_BLOCK;
     x->wave_cache_block = IR_NO_BLOCK;
     x->lds = ~0u;
@@ -1457,6 +1590,9 @@ static bool translate_ir_once(const void* code, u32 size, const ShaderInfo& info
     free(x->block_ir);
     free(x->edges_expected);
     free(x->edges_emitted);
+    free(x->loop_cap);
+    free(x->loop_counter);
+    free(x->rpo_index);
     free(x->scc_live_after);
     free(x);
     return ok;

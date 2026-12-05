@@ -770,7 +770,8 @@ bool dxil_from_ir(DxilLowering* l, const IrModule* ir, const DxilShaderDesc& des
     l->mesh_or_amplification = desc.kind == DXIL_SHADER_MESH || desc.kind == DXIL_SHADER_AMPLIFICATION;
     DxilValue entry = DXIL_NO_VALUE;
     if (!l->error[0] && resize_zeroed(l->values, ir_value_count(ir))) {
-        entry = dxil_function_define(m, desc.entry_name ? desc.entry_name : "main");
+        entry = dxil_function_define(m, desc.entry_name ? desc.entry_name : "main",
+                                     desc.wave_ops_include_helper_lanes ? DXIL_FN_WAVE_OPS_INCLUDE_HELPER_LANES : 0);
         // IR block b is writer block b: the entry exists, the others are made in order.
         for (IrBlock b = 1; b < blocks; b++)
             dxil_block(m);

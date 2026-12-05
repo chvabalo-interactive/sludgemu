@@ -329,6 +329,266 @@ static bool flow_loops_leave(Flow& f, const Program& p) {
     return true;
 }
 
+// --- loop caps ---------------------------------------------------------------------------------------
+//
+// Every loop gets an iteration cap (SHADER_LOOP_CAP_PIXEL ...), but for loops whose trip count the program
+// fixes itself: a counter in an SGPR, started at a constant on every way into the loop, stepped by a
+// constant once per iteration, and compared with a constant by a branch that leaves the loop. Such a loop
+// runs the same count on desktop as on console, which the translator works out by running the counter; up
+// to SHADER_LOOP_CAP_FIXED iterations it needs no counter of ours, and longer ones are capped there.
+
+#define LOOP_TOO_LONG 0xFFFFFFFFu // fixed_iterations: fixed, but past SHADER_LOOP_CAP_FIXED
+
+static bool is_cmpk(RdnaOp op) {
+    return op >= OP_S_CMPK_EQ_I32 && op <= OP_S_CMPK_LE_U32;
+}
+
+// An integer held in the instruction itself (a literal or an inline integer).
+static bool loop_immediate(const RdnaOperand& o, u32* value) {
+    if (o.kind == OPND_LITERAL) {
+        *value = o.value;
+        return true;
+    }
+    if (o.kind != OPND_INLINE || o.reg < SRC_ZERO || o.reg > SRC_INT_NEG_MAX)
+        return false;
+    *value = o.reg <= SRC_INT_MAX ? o.reg - SRC_ZERO : (u32)(SRC_INT_MAX - (s32)o.reg);
+    return true;
+}
+
+static bool is_loop_sgpr(const RdnaOperand& o) {
+    return o.kind == OPND_SGPR && o.reg < SRC_VCC_LO;
+}
+
+// A loop counter's test: SCC = reg <cmp> bound, cmp an index into eq, lg, gt, ge, lt, le.
+struct LoopTest {
+    u32 reg;
+    u32 bound;
+    u32 cmp;
+    bool is_signed;
+};
+
+// s_cmp_* of an SGPR with a constant (either side) or s_cmpk_*, as a LoopTest.
+static bool loop_test(const RdnaInst& in, LoopTest* out) {
+    if (is_cmpk(in.op)) {
+        u32 k = (u32)(in.op - OP_S_CMPK_EQ_I32);
+        if (!is_loop_sgpr(in.dst[0]))
+            return false;
+        out->reg = in.dst[0].reg;
+        out->is_signed = k < 6;
+        out->cmp = k % 6;
+        out->bound = out->is_signed ? (u32)in.simm16 : (u32)(u16)in.simm16;
+        return true;
+    }
+    if (in.op < OP_S_CMP_EQ_I32 || in.op > OP_S_CMP_LE_U32)
+        return false;
+    u32 k = (u32)(in.op - OP_S_CMP_EQ_I32);
+    out->is_signed = k < 6;
+    out->cmp = k % 6;
+    if (is_loop_sgpr(in.src[0]) && loop_immediate(in.src[1], &out->bound)) {
+        out->reg = in.src[0].reg;
+        return true;
+    }
+    if (is_loop_sgpr(in.src[1]) && loop_immediate(in.src[0], &out->bound)) {
+        // k < r is r > k: the order compares swap, equality stays.
+        static const u8 k_swapped[6] = {0, 1, 4, 5, 2, 3};
+        out->reg = in.src[1].reg;
+        out->cmp = k_swapped[out->cmp];
+        return true;
+    }
+    return false;
+}
+
+static bool loop_test_holds(const LoopTest& test, u32 v) {
+    bool lt = test.is_signed ? (s32)v < (s32)test.bound : v < test.bound;
+    bool eq = v == test.bound;
+    switch (test.cmp) {
+    case 0:
+        return eq;
+    case 1:
+        return !eq;
+    case 2:
+        return !lt && !eq;
+    case 3:
+        return !lt;
+    case 4:
+        return lt;
+    default:
+        return lt || eq;
+    }
+}
+
+// The constant step of an update of `reg` (s_add/s_sub of itself and a constant, s_addk_i32).
+static bool loop_step(const RdnaInst& in, u32 reg, u32* step) {
+    if (in.op == OP_S_ADDK_I32) {
+        *step = (u32)in.simm16;
+        return in.dst[0].reg == reg;
+    }
+    bool add = in.op == OP_S_ADD_U32 || in.op == OP_S_ADD_I32;
+    bool sub = in.op == OP_S_SUB_U32 || in.op == OP_S_SUB_I32;
+    if ((!add && !sub) || !is_loop_sgpr(in.dst[0]) || in.dst[0].reg != reg)
+        return false;
+    u32 k = 0;
+    if (is_loop_sgpr(in.src[0]) && in.src[0].reg == reg && loop_immediate(in.src[1], &k)) {
+        *step = sub ? 0u - k : k;
+        return true;
+    }
+    if (add && is_loop_sgpr(in.src[1]) && in.src[1].reg == reg && loop_immediate(in.src[0], &k)) {
+        *step = k;
+        return true;
+    }
+    return false;
+}
+
+// Whether an instruction may write SGPR `reg` (s_cmpk names the register it compares as its destination).
+static bool loop_writes(const RdnaInst& in, u32 reg) {
+    return !is_cmpk(in.op) && (writes_sgpr(in, reg) || picks_registers_at_run_time(in.op));
+}
+
+// The iterations (runs of the body per entry) of loop `h` if block `x` (in the loop, not in a loop inside
+// it, ending in a jump on SCC that leaves the loop one way) ends it on a counter the program fixes; 0 where
+// it doesn't tell, LOOP_TOO_LONG past SHADER_LOOP_CAP_FIXED. `latch` is the loop's only block jumping back.
+static u32 iterations_by(const Translator& t, const Flow& f, u32 h, u32 latch, u32 x, TagState* scratch) {
+    const Program& p = t.program;
+    const Block& xb = p.blocks[x];
+    const RdnaInst& branch = p.insts[xb.end - 1];
+    if ((branch.op != OP_S_CBRANCH_SCC0 && branch.op != OP_S_CBRANCH_SCC1) || xb.next[0] == xb.next[1])
+        return 0;
+    bool stays[2];
+    for (u32 k = 0; k < 2; k++)
+        stays[k] = xb.next[k] >= 0 && in_loop(f, (u32)xb.next[k], h);
+    if (stays[0] == stays[1])
+        return 0;
+    // The way that stays is taken where SCC is `stay_scc`.
+    bool stay_scc = (branch.op == OP_S_CBRANCH_SCC1) == stays[0];
+    // The compare setting SCC for the branch; nothing between them may write SCC (scalar ALU instructions
+    // are taken to).
+    u32 cmp_at = ~0u;
+    for (u32 i = xb.end - 1; i-- > xb.first;) {
+        const RdnaInst& in = p.insts[i];
+        if (in.enc == ENC_SOPC || is_cmpk(in.op)) {
+            cmp_at = i;
+            break;
+        }
+        if (in.enc == ENC_SOP1 || in.enc == ENC_SOP2 || in.enc == ENC_SOPK)
+            return 0;
+    }
+    LoopTest test;
+    if (cmp_at == ~0u || !loop_test(p.insts[cmp_at], &test))
+        return 0;
+    // The counter's only write in the loop: its step, once per iteration (in a block every iteration runs
+    // once: not in a loop inside this one, and dominating the latch).
+    u32 update_block = FLOW_NONE, update_at = 0, writes = 0;
+    for (u32 i = 0; i < f.reached; i++) {
+        u32 b = f.rpo[i];
+        if (!in_loop(f, b, h))
+            continue;
+        for (u32 j = p.blocks[b].first; j < p.blocks[b].end; j++)
+            if (loop_writes(p.insts[j], test.reg)) {
+                writes++;
+                update_block = b;
+                update_at = j;
+            }
+    }
+    u32 step = 0;
+    if (writes != 1 || f.loop[update_block] != h || !loop_step(p.insts[update_at], test.reg, &step) ||
+        step == 0)
+        return 0;
+    bool update_first;
+    if (update_block == x)
+        update_first = update_at < cmp_at;
+    else if (dominates(f, update_block, x))
+        update_first = true;
+    else if (dominates(f, x, update_block) && dominates(f, update_block, latch))
+        update_first = false;
+    else
+        return 0;
+    // Its start on every way in: a constant where each block entering the loop ends.
+    u32 most = 0;
+    for (u32 k = f.pred_at[h]; k < f.pred_at[h + 1]; k++) {
+        u32 e = f.preds[k];
+        if (is_back_edge(f, e, h))
+            continue;
+        const Block& eb = p.blocks[e];
+        *scratch = t.block_entry[e];
+        for (u32 i = eb.first; i < eb.end; i++)
+            tags_transfer(t, *scratch, p.insts[i], i);
+        u32 v = 0;
+        if (!sgpr_constant(*scratch, test.reg, &v))
+            return 0;
+        // Run the counter: iteration n runs the body, steps and tests once.
+        u32 n = 1;
+        for (;; n++) {
+            if (update_first)
+                v += step;
+            bool stay = loop_test_holds(test, v) == stay_scc;
+            if (!update_first)
+                v += step;
+            if (!stay)
+                break;
+            if (n == SHADER_LOOP_CAP_FIXED)
+                return LOOP_TOO_LONG;
+        }
+        most = n > most ? n : most;
+    }
+    return most;
+}
+
+// The iterations loop `h` runs if the program fixes them (see iterations_by): the fewest any block ending
+// it on a fixed counter allows, 0 where none does.
+static u32 fixed_iterations(const Translator& t, const Flow& f, u32 h, TagState* scratch) {
+    // The program's first block is entered from the start, where no counter holds a known constant.
+    if (h == 0)
+        return 0;
+    u32 latch = FLOW_NONE, back_edges = 0;
+    for (u32 k = f.pred_at[h]; k < f.pred_at[h + 1]; k++)
+        if (is_back_edge(f, f.preds[k], h)) {
+            latch = f.preds[k];
+            back_edges++;
+        }
+    if (back_edges != 1 || f.loop[latch] != h)
+        return 0;
+    u32 fewest = 0;
+    for (u32 i = 0; i < f.reached; i++) {
+        u32 x = f.rpo[i];
+        if (f.loop[x] != h || !dominates(f, x, latch))
+            continue;
+        u32 n = iterations_by(t, f, h, latch, x, scratch);
+        if (n && (!fewest || n < fewest))
+            fewest = n;
+    }
+    return fewest;
+}
+
+static u32 stage_loop_cap(ShaderStage stage) {
+    switch (stage) {
+    case SHADER_PIXEL:
+        return SHADER_LOOP_CAP_PIXEL;
+    case SHADER_COMPUTE:
+        return SHADER_LOOP_CAP_COMPUTE;
+    default:
+        return SHADER_LOOP_CAP_VERTEX;
+    }
+}
+
+// Per block: the cap of the loop it heads, 0 for no loop or one the program runs a fixed count of within
+// SHADER_LOOP_CAP_FIXED. False when out of memory.
+static bool flow_loop_caps(const Translator& t, const Flow& f, u32* caps) {
+    TagState* scratch = (TagState*)malloc(sizeof(TagState));
+    if (!scratch)
+        return false;
+    for (u32 b = 0; b < f.count; b++)
+        caps[b] = 0;
+    for (u32 i = 0; i < f.reached; i++) {
+        u32 h = f.rpo[i];
+        if (!f.header[h])
+            continue;
+        u32 n = fixed_iterations(t, f, h, scratch);
+        caps[h] = n == LOOP_TOO_LONG ? SHADER_LOOP_CAP_FIXED : n ? 0 : stage_loop_cap(t.info->stage);
+    }
+    free(scratch);
+    return true;
+}
+
 // Which blocks get labels, and where the labels go: around the code of the block's immediate dominator,
 // or, for a block outside loops that dominator is in, around the outermost of those loops.
 static void flow_labels(Flow& f) {
@@ -408,6 +668,18 @@ bool emit_join_conversions(Translator& t, s32 next, bool emitting) {
             any = true;
             if (emitting)
                 emit(t, "%s = mask_bits(%s);", sgpr(t, r), sgpr(t, r));
+        }
+    }
+    // Vector registers: every lane (see tags_merge).
+    for (u32 r = 0; r < 256; r++) {
+        if (t.spill_slot[r] != 0xFF || !join_converts(t.tags.vgpr[r]) || heap_loaded(entry.vgpr[r]))
+            continue;
+        any = true;
+        if (emitting) {
+            t.needs_descriptor_info = true;
+            for (u32 half = 0; half < t.lanes; half++)
+                emit(t, "%s = g_descriptor_info.Load(shadow_at(%s));", vgpr_half(t, r, half),
+                     vgpr_half(t, r, half));
         }
     }
     for (u32 slot = 0; slot < t.spill_vgpr_count; slot++)
@@ -517,6 +789,7 @@ struct Jump {
 struct Structurer {
     Translator* t;
     Flow* f;
+    u32* loop_caps; // see flow_loop_caps
     bool emitting; // pass 2: writing the program; pass 1 only decides which labels need a switch
     bool ok;
     const char* why; // what made it give up
@@ -910,8 +1183,21 @@ static void emit_tree(Structurer& s, u32 x) {
     for (u32 i = split; i-- > first && s.ok;)
         open_label(s, f.children[i]);
     if (f.header[x] && push_frame(s, FRAME_LOOP, true, x) && s.emitting) {
+        u32 cap = s.loop_caps[x];
+        if (cap)
+            emit(t, "uint loop_%u = 0u;", x);
         emit(t, "[loop] for (;;) { // 0x%x", block_offset(t, x));
         t.depth++;
+        if (cap) {
+            // A wave about to run the body more often than the cap notes the program and skips the rest of
+            // it (see SHADER_LOOP_CAP_PIXEL and emit_capped in translate_ir.cpp).
+            Jump end = {JUMP_RETURN, 0, 0, FLOW_NONE};
+            t.needs_loop_cap_note = true;
+            t.out->uses_miss_record = true;
+            emit(t, "if (++loop_%u > %uu) { note_loop_cap(%uu, %uu); %s%s }", x, cap, block_offset(t, x),
+                 loop_cap_info(t, cap), t.info->stage == SHADER_PIXEL ? "discard; " : "",
+                 jump_statement(s, end));
+        }
     }
     for (u32 i = end; i-- > split && s.ok;)
         open_label(s, f.children[i]);
@@ -958,7 +1244,7 @@ static bool structure_pass(Structurer& s, bool emitting) {
 
 // --- the program's control flow ----------------------------------------------------------------------
 
-const char* flow_block_order(const Translator& t, u32* rpo, u32* count) {
+const char* flow_block_order(const Translator& t, u32* rpo, u32* count, u32* loop_caps) {
     const Program& p = t.program;
     Flow f;
     const char* why = nullptr;
@@ -973,6 +1259,8 @@ const char* flow_block_order(const Translator& t, u32* rpo, u32* count) {
             why = "out of memory";
         else if (!flow_loops_leave(f, p))
             why = "a loop with no way out";
+        else if (loop_caps && !flow_loop_caps(t, f, loop_caps))
+            why = "out of memory";
     }
     if (!why) {
         memcpy(rpo, f.rpo, sizeof(u32) * f.reached);
@@ -1007,9 +1295,16 @@ void emit_control_flow(Translator& t) {
                 why = "out of memory";
         }
     }
+    // Loop caps (see SHADER_LOOP_CAP_PIXEL), but for mesh shaders: they leave a loop at its cap by a block
+    // after it in the IR front end (a return inside a loop can lose the group's outputs on some drivers),
+    // which the structured HLSL has no simple place for. The dispatcher (below) caps nothing.
+    u32* loop_caps = (u32*)calloc(p.block_count + 1, sizeof(u32));
+    if (!why && (!loop_caps || (t.info->stage != SHADER_MESH && !flow_loop_caps(t, f, loop_caps))))
+        why = "out of memory";
     Structurer s = {};
     s.t = &t;
     s.f = &f;
+    s.loop_caps = loop_caps;
     if (!why && !structure_pass(s, false))
         why = s.why;
     if (!why) {
@@ -1017,6 +1312,7 @@ void emit_control_flow(Translator& t) {
             translator_fail(t, "control flow: %s, in a structure the first pass took", s.why ? s.why : "?");
     }
     free(s.pending);
+    free(loop_caps);
     flow_release(f);
     if (why) {
         emit(t, "// blocks dispatched: %s", why);

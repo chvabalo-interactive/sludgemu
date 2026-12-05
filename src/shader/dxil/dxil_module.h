@@ -140,12 +140,14 @@ enum DxilAddressSpace : u8 {
 };
 
 // Function attributes (the sets DXIL declarations carry: dx.op functions are "nounwind" plus readnone
-// or readonly when the op does not write memory; barriers add noduplicate).
+// or readonly when the op does not write memory; barriers add noduplicate). The entry may carry
+// "waveops-include-helper-lanes" (shader model 6.7 pixel shaders: helper lanes take part in wave ops).
 enum DxilFnAttr : u32 {
     DXIL_FN_NOUNWIND = 1,
     DXIL_FN_READNONE = 2,
     DXIL_FN_READONLY = 4,
     DXIL_FN_NODUPLICATE = 8,
+    DXIL_FN_WAVE_OPS_INCLUDE_HELPER_LANES = 16,
 };
 
 // DXIL's named struct types (%dx.types.*), created with their exact member lists.
@@ -231,8 +233,9 @@ DxilValue dxil_global(DxilModule* m, const char* name, DxilType value_type, u32 
                       DxilValue initializer, bool constant);
 // A function declaration with attributes (DxilFnAttr bits); declaring a name twice returns the first.
 DxilValue dxil_function_declare(DxilModule* m, const char* name, DxilType function_type, u32 attrs);
-// The function definition (exactly one, `void()`); creates the entry block and makes it current.
-DxilValue dxil_function_define(DxilModule* m, const char* name);
+// The function definition (exactly one, `void()`, with attributes `attrs`); creates the entry block and
+// makes it current.
+DxilValue dxil_function_define(DxilModule* m, const char* name, u32 attrs);
 // The size in bytes of all groupshared (address space 3) globals: what PSV0 and the validator count.
 u32 dxil_groupshared_bytes(const DxilModule* m);
 

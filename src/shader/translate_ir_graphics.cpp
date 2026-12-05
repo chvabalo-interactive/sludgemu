@@ -977,6 +977,14 @@ bool ti_graphics_describe(IrTranslator& x, DxilShaderDesc& s) {
     for (u32 i = 0; i < x.input_count; i++)
         x.desc->inputs[i].used_mask = used[i] ? used[i] : (u8)DXIL_SIG_USED_NONE;
     s.kind = pixel ? DXIL_SHADER_PIXEL : DXIL_SHADER_VERTEX;
+    // Console helper lanes are lanes like any other once whole quad mode turns them on: lane reads, DPP
+    // and wave reductions see them (derivatives made by hand from quad neighbours, at triangle edges).
+    // Desktop wave ops leave them out unless the shader says otherwise (shader model 6.7). Which lanes run
+    // is the translation's EXEC, as for every other lane.
+    if (pixel && t.target->helper_lane_waves) {
+        s.sm_minor = 7;
+        s.wave_ops_include_helper_lanes = true;
+    }
     s.inputs = {x.desc->inputs, x.input_count};
     if (x.input_barycentrics != NO_ELEMENT && pixel)
         s.flags |= DXIL_FLAG_BARYCENTRICS;

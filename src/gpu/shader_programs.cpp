@@ -578,7 +578,7 @@ static const wchar_t* profile_of(ShaderStage stage) {
     case SHADER_VERTEX:
         return L"vs_6_6";
     case SHADER_PIXEL:
-        return L"ps_6_6";
+        return g_target.helper_lane_waves ? L"ps_6_7" : L"ps_6_6"; // see ShaderTarget
     case SHADER_MESH:
         return L"ms_6_6";
     default:

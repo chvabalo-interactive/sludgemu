@@ -1379,6 +1379,22 @@ static void write_declarations(Translator& t, Text& h) {
               "}\n",
               entry, t.code_tag, t.code_tag, entry + 4, entry + 8, entry + 12);
     }
+    if (t.needs_loop_cap_note) {
+        // The program's miss record entry for loops left at their cap (see SHADER_LOOP_CAP_OFFSET and
+        // emit_capped in translate_ir.cpp), claimed as note_read_only_store claims its entry.
+        u32 entry = loop_cap_entry(t);
+        h.put("void note_loop_cap(uint site, uint info) {\n"
+              "    if (!WaveIsFirstLane()) return;\n"
+              "    uint owner, old;\n"
+              "    g_directory_misses.InterlockedCompareExchange(%uu, 0u, %uu, owner);\n"
+              "    bool mine = owner == 0u || owner == %uu;\n"
+              "    uint empty = mine ? 0u : 0xffffffffu;\n"
+              "    g_directory_misses.InterlockedAdd(%uu, mine ? 1u : 0u);\n"
+              "    g_directory_misses.InterlockedCompareExchange(%uu, empty, site + 1u, old);\n"
+              "    g_directory_misses.InterlockedCompareExchange(%uu, empty, info, old);\n"
+              "}\n",
+              entry, t.code_tag, t.code_tag, entry + 4, entry + 8, entry + 12);
+    }
     for (u32 i = 0; i < t.out->sampler_count; i++)
         h.put("%s g_sampler%u : register(s%u, space%d);\n",
               t.sampler_compare & (1u << i) ? "SamplerComparisonState" : "SamplerState", i, i,
@@ -1417,9 +1433,11 @@ static void write_declarations(Translator& t, Text& h) {
     } else if (info.stage == SHADER_PIXEL) {
         if (!write_attribute_declarations(t, h))
             return;
+        // Helper lanes in wave operations, as on console (see ti_graphics_describe).
+        const char* helpers = t.target->helper_lane_waves ? "[WaveOpsIncludeHelperLanes]\n" : "";
         if (t.ps_without_outputs) {
             // No output struct: a placeholder target would be a slot the pipeline binds nothing to.
-            h.put("void main(Input input) {\n");
+            h.put("%svoid main(Input input) {\n", helpers);
         } else {
             h.put("struct Output {\n");
             for (u32 i = 0; i < 8; i++)
@@ -1430,7 +1448,7 @@ static void write_declarations(Translator& t, Text& h) {
             if (!t.out->ps_target_mask && !t.out->ps_writes_depth)
                 h.put("    float4 unused : SV_Target7;\n"); // an empty struct cannot be a return type
             h.put("};\n");
-            h.put("Output main(Input input) {\n    Output output = (Output)0;\n");
+            h.put("%sOutput main(Input input) {\n    Output output = (Output)0;\n", helpers);
         }
     } else {
         write_compute_head(t, h);

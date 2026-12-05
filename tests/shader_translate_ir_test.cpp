@@ -153,6 +153,56 @@ static const u32 k_images[] = {
     END,
 };
 
+// Stores through a written slot whose view's value type the shadow decides (SHADER_SHADOW_ELEMENT_SHIFT):
+// 1000 from v4, then v0's halves as 16-bit data.
+static const u32 k_image_store_types[] = {
+    0xbe8c0302,             // s_mov_b32 s12, s2
+    0xbe8d0380,             // s_mov_b32 s13, 0
+    0xf40c0606, 0xfa000000, // s_load_dwordx8 s[24:31], s[12:13], 0x0
+    0x7e020280,             // v_mov_b32_e32 v1, 0
+    0x7e0802ff, 0x000003e8, // v_mov_b32_e32 v4, 0x3e8
+    0xbf8cc07f,             // s_waitcnt lgkmcnt(0)
+    0xf0201108, 0x00060400, // image_store v4, v[0:1], s[24:31] dmask:0x1 dim:2D unorm
+    0xf0201308, 0x80060000, // image_store v0, v[0:1], s[24:31] dmask:0x3 dim:2D unorm d16
+    END,
+};
+
+// Loads of the same kind, one component and two as 16-bit data, stored to the root UAV.
+static const u32 k_image_load_types[] = {
+    0xbe8c0302,             // s_mov_b32 s12, s2
+    0xbe8d0380,             // s_mov_b32 s13, 0
+    0xf40c0606, 0xfa000000, // s_load_dwordx8 s[24:31], s[12:13], 0x0
+    0x7e020280,             // v_mov_b32_e32 v1, 0
+    0xbf8cc07f,             // s_waitcnt lgkmcnt(0)
+    0xf0001108, 0x00060500, // image_load v5, v[0:1], s[24:31] dmask:0x1 dim:2D unorm
+    0xf0001308, 0x80060600, // image_load v6, v[0:1], s[24:31] dmask:0x3 dim:2D unorm d16
+    0x34040082,             // v_lshlrev_b32_e32 v2, 2, v0
+    0xbf8c3f70,             // s_waitcnt vmcnt(0)
+    0xe0701000, 0x80000502, // buffer_store_dword v5, v2, s[0:3], 0 offen
+    0xe0701100, 0x80000602, // buffer_store_dword v6, v2, s[0:3], 0 offen offset:256
+    END,
+};
+
+// A gather from mip 0 of the green channel through slot 0 with the sampler table's slot 0, two of its
+// texels stored to the root UAV.
+static const u32 k_image_gather_types[] = {
+    0xbe8c0302,             // s_mov_b32 s12, s2
+    0xbe8d0380,             // s_mov_b32 s13, 0
+    0xbe8e0303,             // s_mov_b32 s14, s3
+    0xbe8f0380,             // s_mov_b32 s15, 0
+    0xf40c0406, 0xfa000000, // s_load_dwordx8 s[16:23], s[12:13], 0x0
+    0xf4080807, 0xfa000000, // s_load_dwordx4 s[32:35], s[14:15], 0x0
+    0x7e020d00,             // v_cvt_f32_u32_e32 v1, v0
+    0x7e040301,             // v_mov_b32_e32 v2, v1
+    0xbf8cc07f,             // s_waitcnt lgkmcnt(0)
+    0xf11c0208, 0x01040401, // image_gather4_lz v[4:7], v[1:2], s[16:23], s[32:35] dmask:0x2 dim:2D
+    0x34060082,             // v_lshlrev_b32_e32 v3, 2, v0
+    0xbf8c3f70,             // s_waitcnt vmcnt(0)
+    0xe0701000, 0x80000403, // buffer_store_dword v4, v3, s[0:3], 0 offen
+    0xe0701100, 0x80000703, // buffer_store_dword v7, v3, s[0:3], 0 offen offset:256
+    END,
+};
+
 static const u32 k_lds[] = {
     0x34020082,             // v_lshlrev_b32_e32 v1, 2, v0
     0xd8340000, 0x00000001, // ds_write_b32 v1, v0
@@ -469,8 +519,10 @@ static void test_memory(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out,
     CHECK(translate_with(ir, k_scalar_run, sizeof(k_scalar_run), wave32, false, &desc, &out, &dump));
     CHECK(count(dump, "br i1") == 0);
     CHECK(count(dump, "createHandleFromHeap") == 1);
-    CHECK(count(dump, "rawBufferLoad") == 3);
-    CHECK(count(dump, "and i32") == 1);
+    // Loads: the slot's kind dword (the bias), its dwords 1 and 2 (stride, records: the console bounds of
+    // the scalar load) and the access; masks: the bias and the stride.
+    CHECK(count(dump, "rawBufferLoad") == 5);
+    CHECK(count(dump, "and i32") == 2);
     // Raw read-write views: the root UAV and the heap view; the shadow, a raw read-only one.
     CHECK(count(dump, "ResourceProperties { i32 4107, i32 0 }") == 2);
     CHECK(count(dump, "ResourceProperties { i32 11, i32 0 }") == 1);
@@ -480,7 +532,7 @@ static void test_memory(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out,
     CHECK(out.table_reach[1] == 1);
     CHECK(count(dump, "i32 0xF3240") >= 1); // the slot bounded to the null slot (995904)
     CHECK(translate_with(ir, k_scalar_split, sizeof(k_scalar_split), wave32, false, &desc, &out, &dump));
-    CHECK(count(dump, "br i1") == 0 && count(dump, "rawBufferLoad") == 3);
+    CHECK(count(dump, "br i1") == 0 && count(dump, "rawBufferLoad") == 5);
 
     // The bias is read once per descriptor where its uses are dominated: a shadow read and an AND for both
     // reads, no branch but the program's.
@@ -498,17 +550,64 @@ static void test_memory(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out,
     CHECK(count(dump, "rawBufferLoad") == 1 && count(dump, "i8 15, i32 4") == 1);
     CHECK(count(dump, "br i1") == 0);
 
+    // Sampling goes through a float view; the load and the store through a float view or a uint one, as the
+    // slot's holds float or integer values: a uniform branch on the shadow's element type (read once).
     CHECK(translate_with(ir, k_images, sizeof(k_images), wave32, false, &desc, &out, &dump));
-    CHECK(count(dump, "sampleLevel") == 1 && count(dump, "textureLoad") == 1 &&
-          count(dump, "textureStore") == 1);
+    CHECK(count(dump, "sampleLevel") == 1 && count(dump, "textureLoad") == 2 &&
+          count(dump, "textureStore") == 2);
     CHECK(count(dump, "ResourceProperties { i32 4098, i32 1033 }") >= 1); // read-write 2D float4 texture
-    CHECK(count(dump, "br i1") == 0);
+    CHECK(count(dump, "ResourceProperties { i32 4098, i32 1029 }") >= 1); // uint4
+    CHECK(count(dump, "br i1") == 2 && count(dump, "rawBufferLoad") == 1);
     u64 image_flags = DXIL_FLAG_TYPED_UAV_LOAD_FORMATS | DXIL_FLAG_SAMPLER_HEAP | DXIL_FLAG_RESOURCE_HEAP;
     CHECK((desc.desc.flags & image_flags) == image_flags);
+    // Integer views store the registers' bits as they are (an R32_UINT texel gets 1000, where a float view
+    // would flush the denormal its bits make), float views their float values; 16-bit data are integer
+    // halves, sign-extended for signed views (a select on the element type), or half floats.
+    CHECK(translate_with(ir, k_image_store_types, sizeof(k_image_store_types), wave32, false, &desc, &out,
+                         &dump));
+    // Both stores go through one descriptor in a row: one branch for the run.
+    CHECK(count(dump, "br i1") == 1);
+    CHECK(count(dump, "textureStore.i32") == 2 && count(dump, "textureStore.f32") == 2);
+    CHECK(count(dump, "i32 undef, i32 1000, i32 0, i32 0, i32 0, i8 15)") == 1);
+    CHECK(count(dump, "ashr i32") == 2 && count(dump, "legacyF16ToF32") == 2);
+    CHECK(count(dump, "fptoui") == 0 && count(dump, "fptosi") == 0);
+    // Loads from integer views give the texels' bits; only the float views' convert (to bits, to halves).
+    // Nothing writes through the slot, so the run of loads branches on the view's kind first, then on the
+    // type in each arm: two arms of two types, each loading the texel both loads read once.
+    CHECK(translate_with(ir, k_image_load_types, sizeof(k_image_load_types), wave32, false, &desc, &out,
+                         &dump));
+    CHECK(count(dump, "br i1") == 3);
+    CHECK(count(dump, "textureLoad.i32") == 2 && count(dump, "textureLoad.f32") == 2);
+    CHECK(count(dump, "bitcast float") == 2 && count(dump, "legacyF32ToF16") == 4);
+    CHECK(count(dump, "fptoui") == 0 && count(dump, "fptosi") == 0);
+    // The HLSL front end makes the same choice.
+    CHECK(shader_translate(k_image_store_types, sizeof(k_image_store_types), wave32, {32, 32}, &hlsl));
+    CHECK(hlsl.hlsl.data && strstr(hlsl.hlsl.data, "RWTexture2D<uint4> tex_") &&
+          strstr(hlsl.hlsl.data, "= uint4(v4, 0u, 0u, 0u);") &&
+          strstr(hlsl.hlsl.data, "= float4(asfloat(v4), 0.0f, 0.0f, 0.0f);") &&
+          strstr(hlsl.hlsl.data, "(e_ == 2u ? asuint(asint((v0 << 16)) >> 16) : (v0 & 0xffffu))"));
+    CHECK(shader_translate(k_image_load_types, sizeof(k_image_load_types), wave32, {32, 32}, &hlsl));
+    CHECK(hlsl.hlsl.data && strstr(hlsl.hlsl.data, "uint4 q_ = tex_[") &&
+          strstr(hlsl.hlsl.data, "uint4 q_ = asuint(tex_[") && strstr(hlsl.hlsl.data, "(q_.x & 0xffffu)"));
+    // Gathers from mip 0 read integer views' texels unfiltered: through a uint view for them (the i32
+    // overload, whose results are the bits), a float view otherwise, under one branch on the element type.
+    CHECK(translate_with(ir, k_image_gather_types, sizeof(k_image_gather_types), wave32, false, &desc, &out,
+                         &dump));
+    CHECK(count(dump, "br i1") == 1 && count(dump, "rawBufferLoad") == 1);
+    CHECK(count(dump, "textureGather.i32") == 1 && count(dump, "textureGather.f32") == 1);
+    CHECK(count(dump, "ResourceProperties { i32 2, i32 1029 }") >= 1); // 2D uint4 texture
+    CHECK(count(dump, "ResourceProperties { i32 2, i32 1033 }") >= 1); // 2D float4 texture
+    CHECK(shader_translate(k_image_gather_types, sizeof(k_image_gather_types), wave32, {32, 32}, &hlsl));
+    CHECK(hlsl.hlsl.data && strstr(hlsl.hlsl.data, "Texture2D<uint4> tex_") &&
+          strstr(hlsl.hlsl.data, "uint4 r_ = tex_.GatherGreen(smp_, ") &&
+          strstr(hlsl.hlsl.data, "uint4 r_ = asuint(tex_.GatherGreen(smp_, "));
 
     CHECK(translate_with(ir, k_lds, sizeof(k_lds), wave32, false, &desc, &out, &dump));
     CHECK(count(dump, "groupshared") == 1 && count(dump, "atomicrmw add") == 1);
-    CHECK(count(dump, "barrier") == 1 && count(dump, "load i32") >= 2);
+    // Two barriers: the program's, and an LDS fence between the atomic and the read of what neighbouring
+    // lanes' atomics wrote (no barrier between them; a group of one wave syncs too).
+    CHECK(count(dump, "barrier") == 2 && count(dump, "load i32") >= 2);
+    CHECK(count(dump, "@dx.op.barrier(i32 80, i32 9)") == 1);
     // The program stores to memory: its barrier also fences unordered access memory, at group scope (sync,
     // group-scope UAV fence, groupshared fence). Every LDS access is provably in range (thread ids below 32,
     // 64 dwords of LDS), so no bounds guard remains.
@@ -553,8 +652,9 @@ static void test_memory(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out,
     CHECK(translate_with(ir, k_formats, sizeof(k_formats), wave32, false, &desc, &out, &dump));
     CHECK(count(dump, "rawBufferLoad") == 1 && count(dump, "rawBufferStore") == 1 &&
           count(dump, "i8 1, i32 4") == 2);
-    CHECK(count(dump, "fdiv") == 4 &&
-          count(dump, "unary.f32(i32 26,") == 4); // unorm: x / 255, round(x * 255)
+    // unorm: decoded exactly from the code's repeated bits (no division), stored as round(x * 255).
+    CHECK(count(dump, "fdiv") == 0 && count(dump, "unary.f32(i32 26,") == 4);
+    CHECK(count(dump, "(i32 33,") == 4); // FirstbitHi: the code's leading zeros, per decoded unorm
 
     CHECK(translate_with(ir, k_gather_atomic_append, sizeof(k_gather_atomic_append), wave32, false, &desc,
                          &out, &dump));
@@ -686,7 +786,168 @@ static void test_endless_paths(IrModule* ir, IrShaderDesc* desc, TranslatedShade
     CHECK(strstr(out->error, "a loop with no way out") != nullptr);
 }
 
+// --- loop caps (SHADER_LOOP_CAP_PIXEL ...) -------------------------------------------------------------
+
+// A loop whose trip count comes from data (each lane loops until v4 reaches its v0): counted and capped.
+static const u32 k_loop_data[] = {
+    0x7e080280, // v_mov_b32_e32 v4, 0
+    0x34040082, // v_lshlrev_b32_e32 v2, 2, v0
+    0x4a080881, // loop: v_add_nc_u32_e32 v4, 1, v4
+    0x7d820104, // v_cmp_lt_u32_e32 vcc, v4, v0
+    0xbf87fffd, // s_cbranch_vccnz loop
+    STORE_V4,   END,
+};
+
+// A loop the program runs 10 times itself (s4 from 0, step 1, while below 10): no counter of ours.
+static const u32 k_loop_fixed[] = {
+    0xbe840380, // s_mov_b32 s4, 0
+    0x7e080280, // v_mov_b32_e32 v4, 0
+    0x34040082, // v_lshlrev_b32_e32 v2, 2, v0
+    0x4a080883, // loop: v_add_nc_u32_e32 v4, 3, v4
+    0x80048104, // s_add_u32 s4, s4, 1
+    0xbf0a8a04, // s_cmp_lt_u32 s4, 10
+    0xbf85fffc, // s_cbranch_scc1 loop
+    STORE_V4,   END,
+};
+
+// A fixed loop tested at its top, stepped after the test, of 100000 runs: past SHADER_LOOP_CAP_FIXED, which
+// caps it.
+static const u32 k_loop_fixed_long[] = {
+    0xbe850380,             // s_mov_b32 s5, 0
+    0x7e080280,             // v_mov_b32_e32 v4, 0
+    0x34040082,             // v_lshlrev_b32_e32 v2, 2, v0
+    0xbf09ff05, 0x000186a0, // loop: s_cmp_ge_u32 s5, 0x186a0
+    0xbf850003,             // s_cbranch_scc1 done
+    0x4a080881,             // v_add_nc_u32_e32 v4, 1, v4
+    0x80058105,             // s_add_u32 s5, s5, 1
+    0xbf82fffa,             // s_branch loop
+    STORE_V4,               // done:
+    END,
+};
+
+// A pixel shader's data-dependent loop (wave32), then an export carrying the valid mask.
+static const u32 k_loop_pixel[] = {
+    0x7e080280,             // v_mov_b32_e32 v4, 0
+    0x4a080881,             // loop: v_add_nc_u32_e32 v4, 1, v4
+    0x7d820104,             // v_cmp_lt_u32_e32 vcc_lo, v4, v0
+    0xbf87fffd,             // s_cbranch_vccnz loop
+    0xf800180f, 0x04040404, // exp mrt0, v4, v4, v4, v4 done vm
+    END,
+};
+
+// A mesh shader's data-dependent loop (wave32, 48 threads per group), then a position and a line.
+static const u32 k_loop_mesh[] = {
+    0xbefc03ff, 0x00030030, // s_mov_b32 m0, 0x30030
+    0xbf900009,             // s_sendmsg sendmsg(MSG_GS_ALLOC_REQ)
+    0xd7650000, 0x020100c1, // v_mbcnt_lo_u32_b32 v0, -1, 0
+    0x7e020280,             // v_mov_b32_e32 v1, 0
+    0x4a020281,             // loop: v_add_nc_u32_e32 v1, 1, v1
+    0x7d820101,             // v_cmp_lt_u32_e32 vcc_lo, v1, v0
+    0xbf87fffd,             // s_cbranch_vccnz loop
+    0x7e020d01,             // v_cvt_f32_u32_e32 v1, v1
+    0x7e040280,             // v_mov_b32_e32 v2, 0
+    0x7e060280,             // v_mov_b32_e32 v3, 0
+    0x7e0802f2,             // v_mov_b32_e32 v4, 1.0
+    0xf80008cf, 0x04030201, // exp pos0, v1, v2, v3, v4 done
+    0xf8000941, 0x00000000, // exp prim, v0, off, off, off done
+    END,
+};
+
+static void test_loop_caps(IrModule* ir, IrShaderDesc* desc, TranslatedShader* out, Text* dump) {
+    // The data-dependent loop: a counter stepped on the edge back (add, compare with the compute cap,
+    // branch), and one block every latch leaves by, where the wave's first lane notes the program (the
+    // claim, the hits, the loop's code offset + 1, its stage and cap) and the wave goes to the end.
+    CHECK(translate(ir, k_loop_data, sizeof(k_loop_data), false, desc, out, dump));
+    CHECK(count(*dump, "icmp ult i32") == 3 && count(*dump, ", 8192\n") == 1);
+    CHECK(count(*dump, "waveIsFirstLane") == 1 && count(*dump, "atomicCompareExchange") == 3 &&
+          count(*dump, "atomicBinOp") == 1);
+    CHECK(count(*dump, "i32 9)") == 1 && count(*dump, "i32 0x3002000)") == 1);
+    CHECK(out->uses_miss_record && declares(*desc, DXIL_CLASS_UAV, SHADER_DIRECTORY_SPACE));
+    CHECK(count(*dump, "ret void") == 2); // the program's end and the capped wave's
+    // The fixed loop runs its 10 times as the program says: no counter, no note, no miss record.
+    CHECK(translate(ir, k_loop_fixed, sizeof(k_loop_fixed), false, desc, out, dump));
+    CHECK(count(*dump, "icmp ult i32") == 1 && count(*dump, "waveIsFirstLane") == 0 &&
+          count(*dump, "atomic") == 0);
+    CHECK(!out->uses_miss_record && !declares(*desc, DXIL_CLASS_UAV, SHADER_DIRECTORY_SPACE));
+    // 100000 runs pass the ceiling: capped there (the counter is stepped on the unconditional jump back).
+    CHECK(translate(ir, k_loop_fixed_long, sizeof(k_loop_fixed_long), false, desc, out, dump));
+    CHECK(count(*dump, ", 0x10000\n") == 1 && count(*dump, "i32 0x3010000)") == 1);
+
+    // A pixel shader at the cap discards every lane, then stores its outputs as they are at the end.
+    ShaderInfo pixel = {};
+    pixel.stage = SHADER_PIXEL;
+    pixel.wave_size = 32;
+    pixel.ps_input_addr = 1u << 1; // persp center
+    pixel.resource_heap_sgpr = pixel.sampler_heap_sgpr = NO_HEAP_SGPR;
+    CHECK(translate_with(ir, k_loop_pixel, sizeof(k_loop_pixel), pixel, false, desc, out, dump));
+    CHECK(count(*dump, ", 256\n") == 1 && count(*dump, "atomicBinOp") == 1);
+    // The export's discard of lanes without EXEC, and the capped wave's.
+    CHECK(count(*dump, "@dx.op.discard") == 2 && count(*dump, "@dx.op.discard(i32 82, i1 true)") == 1);
+    CHECK(count(*dump, "storeOutput") == 4 && count(*dump, "ret void") == 1);
+
+    // A mesh shader at the cap leaves the loop for the program's one end: no return inside the loop, and
+    // the stores after the loop skipped.
+    ShaderInfo mesh = {};
+    mesh.stage = SHADER_MESH;
+    mesh.user_sgpr_first = 8;
+    mesh.user_sgprs = 8;
+    mesh.mesh_root_end = 16;
+    mesh.wave_size = 32;
+    mesh.mesh_topology = 2; // lines
+    mesh.mesh_threads = mesh.mesh_max_vertices = mesh.mesh_max_primitives = 48;
+    mesh.resource_heap_sgpr = mesh.sampler_heap_sgpr = NO_HEAP_SGPR;
+    CHECK(translate_with(ir, k_loop_mesh, sizeof(k_loop_mesh), mesh, false, desc, out, dump));
+    CHECK(count(*dump, ", 512\n") == 1 && count(*dump, "atomicBinOp") == 1);
+    CHECK(count(*dump, "i32 0x4000200)") == 1 && count(*dump, "ret void") == 1);
+    CHECK(count(*dump, "storeVertexOutput") == 4);
+
+    // The HLSL front end caps the same loops the same way (mesh shaders aside, see emit_control_flow).
+    TranslatedShader hlsl = {};
+    CHECK(shader_translate(k_loop_data, sizeof(k_loop_data), wave64_info(), {32, 32}, &hlsl));
+    CHECK(hlsl.uses_miss_record && hlsl.hlsl.data &&
+          strstr(hlsl.hlsl.data, "if (++loop_1 > 8192u) { note_loop_cap(8u, 50339840u); return; }"));
+    CHECK(shader_translate(k_loop_fixed, sizeof(k_loop_fixed), wave64_info(), {32, 32}, &hlsl));
+    CHECK(!hlsl.uses_miss_record && hlsl.hlsl.data && !strstr(hlsl.hlsl.data, "note_loop_cap"));
+    CHECK(shader_translate(k_loop_pixel, sizeof(k_loop_pixel), pixel, {32, 32}, &hlsl));
+    CHECK(hlsl.hlsl.data &&
+          strstr(hlsl.hlsl.data, "> 256u) { note_loop_cap(4u, 33554688u); discard; return output; }"));
+    hlsl.hlsl.release();
+}
+
+// The exact UNORM decode translated formatted loads use (exact_unorm in translate_ir_memory.cpp), step for
+// step on the CPU: c's bits repeated to 64 places, normalized, rounded to 24 bits, scaled by a power of two.
+// Every code of every width matches the correctly rounded quotient (a double quotient rounded to float: the
+// quotient is never close enough to a float tie for the double's own rounding to matter).
+static f32 unorm_like_translation(u32 c, u32 w) {
+    if (!c)
+        return 0.0f;
+    u64 bits = 0;
+    for (s32 at = 64 - (s32)w; at > -(s32)w; at -= (s32)w)
+        bits |= at >= 0 ? (u64)c << at : (u64)c >> -at;
+    u32 lz = 0;
+    while (!(c & (1u << (w - 1 - lz))))
+        lz++;
+    u64 top = bits << lz;
+    u32 q = (u32)(top >> 40) + (u32)((top >> 39) & 1);
+    u32 scale_bits = (127u - 24u - lz) << 23;
+    f32 scale;
+    memcpy(&scale, &scale_bits, 4);
+    return (f32)q * scale;
+}
+
+static void test_exact_unorm() {
+    u32 wrong = 0;
+    for (u32 w = 1; w <= 16; w++) {
+        u32 most = (1u << w) - 1u;
+        for (u32 c = 0; c <= most; c++)
+            wrong += unorm_like_translation(c, w) != (f32)((f64)c / (f64)most);
+    }
+    CHECK(wrong == 0);
+    CHECK(unorm_like_translation(255, 8) == 1.0f && unorm_like_translation(65535, 16) == 1.0f);
+}
+
 void test_shader_translate_ir() {
+    test_exact_unorm();
     rdna_init();
     IrModule* ir = ir_create();
     IrShaderDesc desc;
@@ -717,6 +978,7 @@ void test_shader_translate_ir() {
     test_memory(ir, desc, out, dump);
     test_cross_lane(ir, &desc, &out, &dump);
     test_endless_paths(ir, &desc, &out, &dump);
+    test_loop_caps(ir, &desc, &out, &dump);
 
     CHECK(translate(ir, k_mul_zero, sizeof(k_mul_zero), true, &desc, &out, &dump));
     CHECK(strstr(dump.data, "fmul") == nullptr);

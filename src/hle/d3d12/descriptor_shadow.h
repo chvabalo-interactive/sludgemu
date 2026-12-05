@@ -41,6 +41,9 @@
 // ones): it starts at the base rounded down to 16 bytes, so the shadow record gives it the base's low bits
 // as its bias (see SHADER_SHADOW_BIAS_SHIFT). Copies of the slot carry it with the view.
 #define DESCRIPTOR_MARKER_RAW_VIEW 0x80000u
+// An image view: the type of the values its desktop view's format holds (ShadowElement, from this bit on),
+// which its shadow record gives translated programs (see SHADER_SHADOW_ELEMENT_SHIFT).
+#define DESCRIPTOR_MARKER_ELEMENT_SHIFT 20
 
 // Desktop views of title buffer views. A console buffer descriptor is the same whatever kind of view the
 // title made (shader resource, constant buffer or unordered access): programs may read through any of them.
@@ -91,6 +94,10 @@ void shadow_texture_srv(const D3D12_RESOURCE_DESC1& texture, u64 address,
                         const D3D12_SHADER_RESOURCE_VIEW_DESC& view, u32 image_format, u32 out[8]);
 void shadow_texture_uav(const D3D12_RESOURCE_DESC1& texture, u64 address,
                         const D3D12_UNORDERED_ACCESS_VIEW_DESC& view, u32 out[8]);
+
+// The type of the values a shader reads and writes through a desktop view in `format` (a desktop format):
+// unsigned for UINT formats (stencil planes too), signed for SINT ones, float for every other.
+ShadowElement desktop_view_element(DXGI_FORMAT format);
 
 // The shadow record (SHADER_SHADOW_RECORD_BYTES) of a console resource slot: its 32 bytes as the console
 // GPU would read them, then the kind of the desktop view the slot gets. `slot` is the console slot itself;

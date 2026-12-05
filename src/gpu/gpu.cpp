@@ -106,6 +106,12 @@ static ShaderTarget shader_target(ID3D12Device* device) {
     }
     target.wave_min = (u8)(o1.WaveLaneCountMin < 255 ? o1.WaveLaneCountMin : 255);
     target.wave_max = (u8)(o1.WaveLaneCountMax < 255 ? o1.WaveLaneCountMax : 255);
+    D3D12_FEATURE_DATA_SHADER_MODEL sm = {D3D_SHADER_MODEL_6_7};
+    target.helper_lane_waves = SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm))) &&
+                               sm.HighestShaderModel >= D3D_SHADER_MODEL_6_7;
+    if (!target.helper_lane_waves)
+        LOG_W("gpu", "adapter lacks shader model 6.7: helper lanes stay out of pixel shaders' wave operations, "
+                     "which console helper lanes take part in");
     if (target.wave_min > 32 || target.wave_max < 32)
         LOG_E("gpu", "adapter runs waves of %u-%u lanes, not 32: compute shaders cannot be translated",
               target.wave_min, target.wave_max);

@@ -579,15 +579,22 @@ static bool emit_scalar_memory(Translator& t, const RdnaInst& in) {
             return false;
         }
         // The offset into the desktop raw view: clamped, then the view's bias added (see view_offset in
-        // translate_ir_memory.cpp). Read before any write: the destination may be the descriptor.
-        emit(t, "{ uint a_ = min(0x%xu + %s, 0x%xu) + %s;", (u32)in.mem.offset, soffset(t, in, 1),
-             SHADER_RAW_VIEW_OFFSET_LIMIT, view_bias(t, base));
+        // translate_ir_memory.cpp). Read before any write: the destination may be the descriptor. The
+        // offset's two low bits are ignored and dwords at or past the descriptor's size read 0, as on console
+        // (see the IR path).
+        emit(t, "{");
         t.depth++;
+        emit_descriptor_fields(t, base);
+        emit(t, "uint o_ = (0x%xu + %s) & ~3u;", (u32)in.mem.offset, soffset(t, in, 1));
+        emit(t, "uint n_ = d2_ * max(st_, 1u);");
+        emit(t, "uint a_ = min(o_, 0x%xu) + %s;", SHADER_RAW_VIEW_OFFSET_LIMIT, view_bias(t, base));
         // Constant buffers too are raw buffer views on desktop, unordered access views as every buffer view.
         emit(t, "%sRWByteAddressBuffer b_ = ResourceDescriptorHeap[min(%s >> 5, %uu)];", coherence(t),
              sgpr(t, base), SHADER_HEAP_NULL_SLOT);
         for (u32 i = 0; i < dwords; i++)
-            write_sgpr(t, in.dst[0], i, fmt(t, "b_.Load(a_ + %uu)", 4 * i));
+            emit(t, "uint v%u_ = o_ + %uu < n_ ? b_.Load(a_ + %uu) : 0u;", i, 4 * i, 4 * i);
+        for (u32 i = 0; i < dwords; i++)
+            write_sgpr(t, in.dst[0], i, fmt(t, "v%u_", i));
         t.depth--;
         emit(t, "}");
         return true;
@@ -1655,7 +1662,10 @@ ImageForm image_form(RdnaOp op) {
         f.load = true;
     else if (op >= OP_IMAGE_STORE && op <= OP_IMAGE_STORE_MIP_PCK)
         f.store = true;
-    f.mip = op == OP_IMAGE_LOAD_MIP || op == OP_IMAGE_STORE_MIP;
+    f.mip = op == OP_IMAGE_LOAD_MIP || op == OP_IMAGE_STORE_MIP || op == OP_IMAGE_LOAD_MIP_PCK ||
+            op == OP_IMAGE_LOAD_MIP_PCK_SGN || op == OP_IMAGE_STORE_MIP_PCK;
+    f.packed = (op >= OP_IMAGE_LOAD_PCK && op <= OP_IMAGE_LOAD_MIP_PCK_SGN) || op == OP_IMAGE_STORE_PCK ||
+               op == OP_IMAGE_STORE_MIP_PCK;
     if (f.sample || f.gather) {
         // Modifiers follow the operation name: "image_sample" or "image_gather4", then "_c_lz_o" etc.
         const char* suffix = strchr(name + 6, '_');
@@ -1677,6 +1687,10 @@ ImageForm image_form(RdnaOp op) {
         }
     }
     return f;
+}
+
+bool image_takes_element(const ImageForm& form) {
+    return form.load || form.store || (form.gather && form.lod_zero && !form.compare);
 }
 
 // Every cube view is a cube array on desktop (the runtime makes TEXTURECUBE views TEXTURECUBEARRAY):
@@ -2008,6 +2022,121 @@ static void emit_cube_coord(Translator& t, const ImageAddress& a, u32 first) {
          address_value(t, a, (s32)first + 1), address_value(t, a, (s32)first + 2));
 }
 
+// A texel load or store through the view in heap slot `resource`, of HLSL type `type` (read-write ones with
+// `prefix`), as emit_image_texels in translate_ir_memory.cpp: under a branch on the type of value the slot's
+// view holds (e_, the shadow's element type, see SHADER_SHADOW_ELEMENT_SHIFT), through a float view for
+// float views and a uint one for integer views (signed ones too). Registers hold integer views' values as
+// they are and float views' as float bits; 16-bit data (d16) are two components to a register, low half
+// first: integers (sign-extended for signed views) or halves.
+static void emit_image_texels(Translator& t, const RdnaInst& in, const ImageAddress& addr, u32 coord_at,
+                              u32 coords, s32 lod_at, bool uav, const char* prefix, const char* type,
+                              const char* resource) {
+    const RdnaMemory& m = in.mem;
+    ImageForm form = image_form(in.op);
+    u32 dst = in.dst[0].reg;
+    for (u32 integer = 0; integer < 2; integer++) {
+        if (integer)
+            emit(t, "} else {");
+        else
+            emit(t, "if (e_ == %uu) {", SHADOW_ELEMENT_FLOAT);
+        t.depth++;
+        const char* vector = integer ? "uint4" : "float4";
+        emit(t, "%s%s<%s> tex_ = ResourceDescriptorHeap[%s];", prefix, type, vector, resource);
+        const char* xy = address_vector(t, addr, false, coord_at, coords);
+        if (form.store) {
+            const char* zero = integer ? "0u" : "0.0f";
+            const char* c[4] = {zero, zero, zero, zero};
+            u32 source = 0;
+            for (u32 i = 0; i < 4; i++) {
+                if (!(m.dmask & (1u << i)))
+                    continue;
+                const char* reg = vgpr(t, dst + (m.d16 ? source / 2 : source));
+                bool high = (source & 1) != 0;
+                const char* half = fmt(t, high ? "(%s >> 16)" : "(%s & 0xffffu)", reg);
+                if (!m.d16)
+                    c[i] = integer ? reg : fmt(t, "asfloat(%s)", reg);
+                else if (integer)
+                    c[i] = fmt(t, "(e_ == %uu ? asuint(asint(%s) >> 16) : %s)", SHADOW_ELEMENT_SINT,
+                               high ? reg : fmt(t, "(%s << 16)", reg), half);
+                else
+                    c[i] = fmt(t, "f16tof32%s", half);
+                source++;
+            }
+            emit(t, "if (%s) tex_[%s] = %s(%s, %s, %s, %s);", exec_cond(t), xy, vector, c[0], c[1], c[2],
+                 c[3]);
+        } else {
+            const char* value;
+            if (in.op == OP_IMAGE_MSAA_LOAD)
+                value = fmt(t, "tex_.Load(%s, %s)", xy, address_bits(t, addr, lod_at));
+            else if (uav)
+                value = fmt(t, "tex_[%s]", xy);
+            else
+                value = fmt(t, "tex_.Load(uint%u(%s, %s))", coords + 1, xy,
+                            form.mip ? address_bits(t, addr, lod_at) : "0u");
+            emit(t, integer ? "uint4 q_ = %s;" : "uint4 q_ = asuint(%s);", value);
+            char loaded[4]; // the components dmask picks, in order
+            u32 n = 0;
+            for (u32 i = 0; i < 4; i++)
+                if (m.dmask & (1u << i))
+                    loaded[n++] = "xyzw"[i];
+            for (u32 i = 0; i < n && !m.d16; i++)
+                write_vgpr(t, in, dst + i, fmt(t, "q_.%c", loaded[i]));
+            for (u32 i = 0; i < n && m.d16; i += 2) {
+                const char* half[2] = {};
+                for (u32 j = 0; j < 2 && i + j < n; j++)
+                    half[j] = integer ? fmt(t, "(q_.%c & 0xffffu)", loaded[i + j])
+                                      : fmt(t, "f32tof16(asfloat(q_.%c))", loaded[i + j]);
+                write_vgpr(t, in, dst + i / 2,
+                           i + 1 < n ? fmt(t, "(%s | (%s << 16))", half[0], half[1]) : half[0]);
+            }
+        }
+        t.depth--;
+    }
+    emit(t, "}");
+}
+
+// A gather from mip 0 that compares nothing (image_takes_element) through the view in heap slot `resource`,
+// of HLSL type `type`, as emit_image_pass in translate_ir_memory.cpp: under the branch on the type of value
+// the slot's view holds (e_), through a float view for float views and a uint one for integer views, whose
+// texels it returns as they are. False after failing translation.
+static bool emit_gather_texels(Translator& t, const RdnaInst& in, const ImageAddress& addr, u32 coord_at,
+                               u32 coords, const char* offset_arg, const char* type, const char* resource) {
+    const RdnaMemory& m = in.mem;
+    static const char* const k_gather[4] = {"GatherRed", "GatherGreen", "GatherBlue", "GatherAlpha"};
+    u32 channel = m.dmask & 2 ? 1 : m.dmask & 4 ? 2 : m.dmask & 8 ? 3 : 0;
+    u32 dst = in.dst[0].reg;
+    for (u32 integer = 0; integer < 2; integer++) {
+        if (integer)
+            emit(t, "} else {");
+        else
+            emit(t, "if (e_ == %uu) {", SHADOW_ELEMENT_FLOAT);
+        t.depth++;
+        emit(t, "%s<%s> tex_ = ResourceDescriptorHeap[%s];", type, integer ? "uint4" : "float4", resource);
+        if (!emit_sampler(t, in, false))
+            return false;
+        const char* uv;
+        if (m.dim == DIM_CUBE) {
+            emit_cube_coord(t, addr, coord_at);
+            uv = "c_";
+        } else {
+            uv = address_vector(t, addr, true, coord_at, coords);
+        }
+        const char* value = fmt(t, "tex_.%s(smp_, %s%s)", k_gather[channel], uv, offset_arg);
+        emit(t, integer ? "uint4 r_ = %s;" : "uint4 r_ = asuint(%s);", value);
+        for (u32 i = 0; i < 4 && !m.d16; i++)
+            write_vgpr(t, in, dst + i, fmt(t, "r_.%c", "xyzw"[i]));
+        // 16-bit data: two components to a register, low half first (integers' low 16 bits, or halves).
+        for (u32 i = 0; i < 4 && m.d16; i += 2)
+            write_vgpr(t, in, dst + i / 2,
+                       integer ? fmt(t, "((r_.%c & 0xffffu) | (r_.%c << 16))", "xyzw"[i], "xyzw"[i + 1])
+                               : fmt(t, "(f32tof16(asfloat(r_.%c)) | (f32tof16(asfloat(r_.%c)) << 16))",
+                                     "xyzw"[i], "xyzw"[i + 1]));
+        t.depth--;
+    }
+    emit(t, "}");
+    return true;
+}
+
 static bool emit_image(Translator& t, const RdnaInst& in) {
     const RdnaMemory& m = in.mem;
     ImageForm form = image_form(in.op);
@@ -2015,6 +2144,13 @@ static bool emit_image(Translator& t, const RdnaInst& in) {
         return emit_empty_intersection(t, in);
     if (m.tfe || m.lwe) {
         translator_fail(t, "%s with residency feedback at 0x%x", rdna_op_name(in.op), in.offset);
+        return false;
+    }
+    // Packed loads and stores move texel data as memory holds it, which typed desktop views can't (they
+    // convert by their format); no title seen uses them.
+    if (form.packed) {
+        translator_fail(t, "%s at 0x%x: texel data without format conversion", rdna_op_name(in.op),
+                        in.offset);
         return false;
     }
     // Desktop cube sampling takes no texel offsets (no title uses them).
@@ -2156,20 +2292,34 @@ static bool emit_image(Translator& t, const RdnaInst& in) {
         return emit_image_atomic(t, in, addr, coord_at, coords, resource);
     emit(t, "{");
     t.depth++;
-    if (by_shadow)
+    bool texels = form.load || form.store;
+    bool by_element = image_takes_element(form);
+    if (by_element) // the type of value the slot's view holds (see emit_image_texels)
+        emit(t, "uint e_ = (%s >> %uu) & %uu;", shadow_kind_dword(t, rsrc), SHADER_SHADOW_ELEMENT_SHIFT,
+             SHADER_SHADOW_ELEMENT_MASK);
+    else if (by_shadow)
         emit(t, resinfo ? "uint w_ = 0u, h_ = 0u, d_ = 1u, l_ = 1u;" : "float4 r_;");
     for (ViewPass v = view_begin(access, rsrc); view_next(t, v);) {
         bool uav = v.read_write;
-        if (uav) {
-            if (!k_rw_texture_types[m.dim][0]) {
-                translator_fail(t, "storage image of dimension %u", m.dim);
-                return false;
-            }
-            emit(t, "%s%s<float4> tex_ = ResourceDescriptorHeap[%s];", coherence(t),
-                 k_rw_texture_types[m.dim], resource);
-        } else {
-            emit(t, "%s<float4> tex_ = ResourceDescriptorHeap[%s];", k_texture_types[m.dim], resource);
+        if (uav && !k_rw_texture_types[m.dim][0]) {
+            translator_fail(t, "storage image of dimension %u", m.dim);
+            return false;
         }
+        const char* type = uav ? k_rw_texture_types[m.dim] : k_texture_types[m.dim];
+        const char* prefix = uav ? coherence(t) : "";
+        if (texels) {
+            emit_image_texels(t, in, addr, coord_at, coords, lod_at, uav, prefix, type, resource);
+            continue;
+        }
+        if (by_element) { // gathers from mip 0 that compare nothing
+            if (!emit_gather_texels(t, in, addr, coord_at, coords, offset_arg, type, resource))
+                return false;
+            continue;
+        }
+        // Samples, compares, gathers from a mip they pick and LOD queries go through float views alone:
+        // desktop samples no integer views (see emit_image_pass in translate_ir_memory.cpp). Size queries
+        // read no values.
+        emit(t, "%s%s<float4> tex_ = ResourceDescriptorHeap[%s];", prefix, type, resource);
         const char* value = nullptr;
         if (form.gather && !form.lod_zero) {
             value = emit_gather_at_mip(t, in, form, addr, coord_at, lod_at, bias_at, clamp_at, o);
@@ -2253,32 +2403,6 @@ static bool emit_image(Translator& t, const RdnaInst& in) {
                 translator_fail(t, "%s variant at 0x%x", rdna_op_name(in.op), in.offset);
                 return false;
             }
-        } else if (form.load) {
-            const char* xy = address_vector(t, addr, false, coord_at, coords);
-            if (in.op == OP_IMAGE_MSAA_LOAD)
-                value = fmt(t, "tex_.Load(%s, %s)", xy, address_bits(t, addr, lod_at));
-            else if (uav)
-                value = fmt(t, "tex_[%s]", xy);
-            else
-                value = fmt(t, "tex_.Load(uint%u(%s, %s))", coords + 1, xy,
-                            form.mip ? address_bits(t, addr, lod_at) : "0u");
-        } else if (form.store) {
-            const char* xy = address_vector(t, addr, false, coord_at, coords);
-            const char* c[4] = {"0.0f", "0.0f", "0.0f", "0.0f"};
-            u32 source = 0;
-            for (u32 i = 0; i < 4; i++) {
-                if (!(m.dmask & (1u << i)))
-                    continue;
-                // 16-bit data: two components to a register, low half first.
-                const char* reg = vgpr(t, in.dst[0].reg + (m.d16 ? source / 2 : source));
-                if (!m.d16)
-                    c[i] = fmt(t, "asfloat(%s)", reg);
-                else
-                    c[i] = fmt(t, source & 1 ? "f16tof32(%s >> 16)" : "f16tof32(%s & 0xffffu)", reg);
-                source++;
-            }
-            emit(t, "if (%s) tex_[%s] = float4(%s, %s, %s, %s);", exec_cond(t), xy, c[0], c[1], c[2], c[3]);
-            continue;
         } else if (resinfo) {
             if (!by_shadow)
                 emit(t, "uint w_ = 0u, h_ = 0u, d_ = 1u, l_ = 1u;");
@@ -2313,7 +2437,7 @@ static bool emit_image(Translator& t, const RdnaInst& in) {
         for (u32 i = 0; i < 4; i++)
             if (m.dmask & (1u << i))
                 write_vgpr(t, in, dst++, fmt(t, "uint4(w_, h_, d_, l_).%c", "xyzw"[i]));
-    } else if (!form.store) {
+    } else if (!by_element) {
         u32 mask = form.gather ? 0xF : m.dmask;
         const char* results[4];
         u32 n = 0;

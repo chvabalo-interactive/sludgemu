@@ -28,7 +28,7 @@ static_assert(GRANULE_DWORD + SHADER_DIRECTORY_GRANULES + 1 <= HEADER_DWORDS, "t
 
 // The miss record's copies for the CPU (see gpu_directory_report).
 #define REPORT_SLOTS       4
-#define REPORT_SLOT_BYTES  512
+#define REPORT_SLOT_BYTES  1024
 #define REPORT_INTERVAL_MS 1000
 
 static_assert(SHADER_MISS_RECORD_BYTES <= REPORT_SLOT_BYTES, "a copy of the miss record fits a slot");
@@ -458,6 +458,58 @@ static void report_write_misses() {
     }
 }
 
+// Logs, once per program per look, the waves the copies of the miss record noted leaving a loop at its
+// iteration cap (see SHADER_LOOP_CAP_PIXEL), and clears them. Such a wave skipped the rest of its work: a
+// loop ran away, most likely on data that is wrong on the desktop side (a bound read stale, zero or
+// garbage). The program is named by its key, as every other shader log line names it.
+static void report_loop_caps() {
+    struct Hit {
+        u32 tag, waves, site, info;
+    };
+    Hit hits[REPORT_SLOTS * SHADER_LOOP_CAP_ENTRIES];
+    u32 count = 0;
+    for (u32 s = 0; s < REPORT_SLOTS; s++) {
+        volatile u32* copy = g_dir.copies + s * (REPORT_SLOT_BYTES / 4) + SHADER_LOOP_CAP_OFFSET / 4;
+        for (u32 e = 0; e < SHADER_LOOP_CAP_ENTRIES; e++) {
+            volatile u32* entry = copy + e * (SHADER_LOOP_CAP_ENTRY_BYTES / 4);
+            Hit h = {entry[0], entry[1], entry[2], entry[3]};
+            if (!h.tag)
+                continue;
+            for (u32 i = 0; i < SHADER_LOOP_CAP_ENTRY_BYTES / 4; i++)
+                entry[i] = 0;
+            // Copies of several intervals may be in: one line per program.
+            u32 i = 0;
+            while (i < count && hits[i].tag != h.tag)
+                i++;
+            if (i == count) {
+                hits[count++] = h;
+                continue;
+            }
+            hits[i].waves += h.waves;
+            if (!hits[i].site) {
+                hits[i].site = h.site;
+                hits[i].info = h.info;
+            }
+        }
+    }
+    static const char* const k_stages[4] = {"vertex", "pixel", "compute", "mesh"};
+    for (u32 i = 0; i < count; i++) {
+        const Hit& h = hits[i];
+        u64 key = 0;
+        u32 programs = shader_programs_of_code_tag(h.tag, &key);
+        // The loop is noted after the tag: a copy taken in between has it still at 0.
+        char loop[96] = "loop not noted yet";
+        u32 stage = (h.info >> 24) - 1;
+        if (h.site && h.info)
+            snprintf(loop, sizeof(loop), "%s program, loop at code offset 0x%x, cap %u runs of its body",
+                     stage < 4 ? k_stages[stage] : "?", h.site - 1, h.info & 0xFFFFFFu);
+        LOG_W("gpu",
+              "shader %016llx (code tag %08x, %u program(s) with this code): %u waves left a loop at its "
+              "iteration cap since the last look and skipped the rest of their work (%s)",
+              (unsigned long long)key, h.tag, programs, h.waves, loop);
+    }
+}
+
 void gpu_directory_report(ID3D12GraphicsCommandList7* list, bool force) {
     if (!g_dir.directory)
         return;
@@ -468,6 +520,7 @@ void gpu_directory_report(ID3D12GraphicsCommandList7* list, bool force) {
         return;
     route_misses(); // from copies recorded before
     report_write_misses();
+    report_loop_caps();
     u32 slot = (u32)InterlockedIncrement(&g_dir.next_slot) % REPORT_SLOTS;
     buffer_barrier(list, g_dir.misses, D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
                    D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_SOURCE);

@@ -11,23 +11,13 @@
 // - Reads through a descriptor whose view the shadow's kind decides (formatted buffer loads, image reads)
 //   branch on the kind, as the HLSL does; ti_emit_view_region puts a run of them through one descriptor
 //   under one branch.
+// - Image loads, stores and gathers through a heap descriptor branch on the type of value the slot's view
+//   holds (float or integer, see SHADER_SHADOW_ELEMENT_SHIFT), as the HLSL does; ti_emit_element_region
+//   puts a run of them through one descriptor under one branch.
 
 #include <string.h>
 
 #include "shader/translate_ir_internal.h"
-
-// DXIL's atomicBinOp operations on resources (DXIL.rst, AtomicBinOpCode; not LLVM's atomicrmw numbering).
-enum DxilResourceAtomic : u32 {
-    DX_ATOMIC_ADD = 0,
-    DX_ATOMIC_AND = 1,
-    DX_ATOMIC_OR = 2,
-    DX_ATOMIC_XOR = 3,
-    DX_ATOMIC_IMIN = 4,
-    DX_ATOMIC_IMAX = 5,
-    DX_ATOMIC_UMIN = 6,
-    DX_ATOMIC_UMAX = 7,
-    DX_ATOMIC_EXCHANGE = 8,
-};
 
 static Tag sgpr_tag(const Translator& t, u32 reg) {
     return t.tags.sgpr[reg & 127];
@@ -58,6 +48,38 @@ static IrVal sitofp(IrTranslator& x, IrVal v) {
 
 static IrVal uitofp(IrTranslator& x, IrVal v) {
     return ir_cast(x.m, IR_UITOFP, IR_F32, v);
+}
+
+// UNORM code `c` of `w` bits (1-16) as the hardware decodes it: c / (2^w - 1) rounded to the nearest float.
+// A division isn't exact in DXIL (2.5 ulp), and titles turn such values back into integers (x * 255): a
+// result just below the exact quotient truncates to the integer below. The quotient's binary fraction is
+// c's bits repeated, so they are laid out to 64 places, normalized and rounded to 24 bits, never a tie: the
+// bits past any point repeat c, which has a set bit. c = 2^w - 1 comes out as 1.0 by the same steps.
+static IrVal exact_unorm(IrTranslator& x, IrVal c, u32 w) {
+    IrVal c64 = x.zext(c, IR_I64);
+    IrVal bits = x.k64(0);
+    for (s32 at = 64 - (s32)w; at > -(s32)w; at -= (s32)w)
+        bits = x.bor(bits, at >= 0 ? ir_binop(x.m, IR_SHL, c64, x.k64((u64)at))
+                                   : ir_binop(x.m, IR_LSHR, c64, x.k64((u64)-at)));
+    // Leading zeros of c within its w bits (FirstbitHi counts them from bit 31).
+    IrVal lz = x.sub(x.dx(DXOP_FirstbitHi, IR_I32, c), x.k(32 - w));
+    IrVal top = x.shl(bits, lz);
+    IrVal q = x.add(x.trunc(ir_binop(x.m, IR_LSHR, top, x.k64(40))),
+                    x.trunc(x.band(ir_binop(x.m, IR_LSHR, top, x.k64(39)), x.k64(1))));
+    // q (at most 2^24, exact as a float) times 2^-(24 + lz): an exact scaling.
+    IrVal scale = x.as_f(x.shli(x.sub(x.k(127 - 24), lz), 23));
+    return x.sel(x.eq(c, x.k(0)), x.kf(0.0f), x.fmul(uitofp(x, q), scale));
+}
+
+// SNORM code `c` (sign-extended) of `w` bits (2-17) as the hardware decodes it: c / (2^(w-1) - 1) rounded to
+// the nearest float, the most negative code -1.0 like the one above it.
+static IrVal exact_snorm(IrTranslator& x, IrVal c, u32 w) {
+    IrVal negative = x.icmp(IR_ICMP_SLT, c, x.k(0));
+    IrVal magnitude = x.sel(negative, x.sub(x.k(0), c), c);
+    u32 most = (1u << (w - 1)) - 1u;
+    IrVal clamped = x.sel(x.icmp(IR_ICMP_UGT, magnitude, x.k(most)), x.k(most), magnitude);
+    IrVal v = exact_unorm(x, clamped, w - 1);
+    return x.sel(negative, x.fneg(v), v);
 }
 
 static IrVal fptoui(IrTranslator& x, IrVal v) {
@@ -130,6 +152,13 @@ static IrVal shadow_kind_dword(IrTranslator& x, u32 reg) {
     IrVal slot = ti_heap_slot(x, ti_sgpr(x, reg));
     return ti_shadow_raw(x,
                          x.add(x.mul(slot, x.k(SHADER_SHADOW_RECORD_BYTES)), x.k(SHADER_SHADOW_KIND_OFFSET)));
+}
+
+// The type of value the desktop view in the slot of the loaded descriptor in `reg` holds (ShadowElement),
+// from the shadow's kind dword.
+static IrVal shadow_element(IrTranslator& x, u32 reg) {
+    return x.band(x.lshri(shadow_kind_dword(x, reg), SHADER_SHADOW_ELEMENT_SHIFT),
+                  x.k(SHADER_SHADOW_ELEMENT_MASK));
 }
 
 // A byte offset into the console range of the heap buffer descriptor in `reg` as an offset into its desktop
@@ -334,37 +363,125 @@ static bool emits_nothing(const RdnaInst& in) {
     }
 }
 
-bool ti_emit_view_region(IrTranslator& x, u32 first, u32 block_end, u32* next) {
-    Translator& t = x.t;
-    const RdnaInst* insts = t.program.insts;
-    u32 reg, dwords;
-    if (x.stub_memory || !reads_by_shadow(t, insts[first], &reg, &dwords))
+// Whether `in`, with t.tags the state before it, moves texel values through a heap descriptor in `*reg`
+// (image_takes_element): emit_image_pass takes it through a view of the type of value its slot's view
+// holds (see SHADER_SHADOW_ELEMENT_SHIFT), which an element region may put under one branch with others
+// through it.
+static bool element_access(const Translator& t, const RdnaInst& in, u32* reg) {
+    if (in.enc != ENC_MIMG || in.mem.tfe || in.mem.lwe || !image_takes_element(image_form(in.op)))
         return false;
-    // The run: reads through the same descriptor, until an instruction that emits something else or one
-    // that changes the descriptor (`written`: its registers written so far, by bit from `reg`). Most runs
-    // are one read: the scan (which walks the tags along) only starts where the next instruction may
-    // continue the run.
-    x.region_tags = t.tags; // for the second arm
+    u32 r = in.src[1].reg;
+    Tag tag = sgpr_tag(t, r);
+    if (tag_kind(tag) != TAG_HEAP || (tag_payload(tag) & 1) != HEAP_RESOURCES ||
+        descriptor_origin(t, r, in.src[1].count ? in.src[1].count : 8, HEAP_RESOURCES) != ORIGIN_HEAP)
+        return false;
+    *reg = r;
+    return true;
+}
+
+// Whether `in`, with t.tags the state before it, continues a run through the descriptor in `reg`, whose
+// registers the run has written so far by bit from `reg` (`written`).
+typedef bool RunContinues(const Translator& t, const RdnaInst& in, u32 reg, u32 written);
+
+// A view region's run: reads through the same descriptor whose view the shadow's kind decides.
+static bool continues_view_run(const Translator& t, const RdnaInst& in, u32 reg, u32 written) {
+    u32 r, n;
+    return reads_by_shadow(t, in, &r, &n) && r == reg && !(written & dword_mask(n));
+}
+
+// An element region's run: element accesses through the same descriptor, but reads whose view the
+// shadow's kind decides (which a view region puts under its own branch).
+static bool continues_element_run(const Translator& t, const RdnaInst& in, u32 reg, u32 written) {
+    u32 r, n;
+    return element_access(t, in, &r) && r == reg && !(written & 0xFFu) && !reads_by_shadow(t, in, &r, &n);
+}
+
+// The end of the run from instruction `first` (of a block ending at `block_end`) through the descriptor
+// in `reg`: past the last instruction `continues` takes before one that emits something else or changes
+// the descriptor. Walks the tags along from t.tags, then restores them from `start` (a copy of them).
+// Most runs are one instruction: the scan only starts where the next instruction may continue the run.
+static u32 run_end(Translator& t, u32 first, u32 block_end, u32 reg, RunContinues* continues,
+                   const TagState& start) {
+    const RdnaInst* insts = t.program.insts;
     u32 end = first + 1, written = 0;
     const RdnaInst* after = first + 1 < block_end ? &insts[first + 1] : nullptr;
-    if (after && (emits_nothing(*after) || after->enc == ENC_SMEM || after->enc == ENC_MUBUF ||
-                  after->enc == ENC_MTBUF || after->enc == ENC_MIMG)) {
-        for (u32 i = first; i < block_end; i++) {
-            const RdnaInst& in = insts[i];
-            u32 r, n;
-            if (i > first) {
-                if (reads_by_shadow(t, in, &r, &n) && r == reg && !(written & dword_mask(n)))
-                    end = i + 1;
-                else if (!emits_nothing(in))
-                    break;
-            }
-            for (u32 k = 0; k < 8; k++)
-                if (writes_sgpr(in, (reg + k) & 127))
-                    written |= 1u << k;
-            tags_transfer(t, t.tags, in, i);
+    if (!after || !(emits_nothing(*after) || after->enc == ENC_SMEM || after->enc == ENC_MUBUF ||
+                    after->enc == ENC_MTBUF || after->enc == ENC_MIMG))
+        return end;
+    for (u32 i = first; i < block_end; i++) {
+        const RdnaInst& in = insts[i];
+        if (i > first) {
+            if (continues(t, in, reg, written))
+                end = i + 1;
+            else if (!emits_nothing(in))
+                break;
         }
-        t.tags = x.region_tags;
+        for (u32 k = 0; k < 8; k++)
+            if (writes_sgpr(in, (reg + k) & 127))
+                written |= 1u << k;
+        tags_transfer(t, t.tags, in, i);
     }
+    t.tags = start;
+    return end;
+}
+
+// Emits instructions [first, end), from the tags in t.tags: where some are element accesses through the
+// heap descriptor in `reg` (element_access), the run goes under one branch on the type of value the
+// slot's view holds, once per arm with the type forced; the registers the arms write meet at the join.
+static void emit_element_run(IrTranslator& x, u32 reg, u32 first, u32 end) {
+    Translator& t = x.t;
+    bool elements = false;
+    for (u32 i = first; i < end && !elements; i++) {
+        const RdnaInst& in = t.program.insts[i];
+        elements = in.enc == ENC_MIMG && image_takes_element(image_form(in.op));
+    }
+    if (!elements || x.element_forced) {
+        for (u32 i = first; i < end && !t.failed; i++)
+            ti_emit_one(x, i);
+        return;
+    }
+    IrVal element = shadow_element(x, reg);
+    // The arms annotate one handle, made where it dominates them (ir_optimize merges theirs into it).
+    x.dx(DXOP_CreateHandleFromHeap, IR_VOID, ti_heap_slot(x, ti_sgpr(x, reg)), x.kbool(false),
+         x.kbool(false));
+    IrBlock float_arm = ir_block(x.m), integer_arm = ir_block(x.m), join = ir_block(x.m);
+    ir_cbr(x.m, x.eq(element, x.k(SHADOW_ELEMENT_FLOAT)), float_arm, integer_arm);
+    ir_seal(x.m, float_arm);
+    ir_seal(x.m, integer_arm);
+    x.element_tags = t.tags;
+    x.element_forced = true;
+    for (u32 integer = 0; integer < 2 && !t.failed; integer++) {
+        t.tags = x.element_tags;
+        ir_set_block(x.m, integer ? integer_arm : float_arm);
+        x.element_integer = integer != 0;
+        for (u32 i = first; i < end && !t.failed; i++)
+            ti_emit_one(x, i);
+        ir_br(x.m, join);
+    }
+    x.element_forced = false;
+    ir_seal(x.m, join);
+    ir_set_block(x.m, join);
+}
+
+bool ti_emit_element_region(IrTranslator& x, u32 first, u32 block_end, u32* next) {
+    Translator& t = x.t;
+    u32 reg;
+    if (x.stub_memory || x.element_forced || !element_access(t, t.program.insts[first], &reg))
+        return false;
+    x.element_tags = t.tags;
+    u32 end = run_end(t, first, block_end, reg, continues_element_run, x.element_tags);
+    emit_element_run(x, reg, first, end);
+    *next = end;
+    return true;
+}
+
+bool ti_emit_view_region(IrTranslator& x, u32 first, u32 block_end, u32* next) {
+    Translator& t = x.t;
+    u32 reg, dwords;
+    if (x.stub_memory || !reads_by_shadow(t, t.program.insts[first], &reg, &dwords))
+        return false;
+    x.region_tags = t.tags; // for the second arm
+    u32 end = run_end(t, first, block_end, reg, continues_view_run, x.region_tags);
     IrBlock read_only, join;
     open_view_branch(x, reg, region_kind_is_uav(x, reg, t.program.block_of[first]), &read_only, &join);
     x.view_forced = true;
@@ -374,8 +491,7 @@ bool ti_emit_view_region(IrTranslator& x, u32 first, u32 block_end, u32* next) {
             ir_set_block(x.m, read_only);
         }
         x.view_read_write = pass == 0;
-        for (u32 i = first; i < end && !t.failed; i++)
-            ti_emit_one(x, i);
+        emit_element_run(x, reg, first, end);
         ir_br(x.m, join);
     }
     x.view_forced = false;
@@ -821,14 +937,25 @@ static bool emit_scalar_memory(IrTranslator& x, const RdnaInst& in) {
         }
         // Constant buffers too are raw buffer views on desktop, unordered access views as every buffer view.
         // All loads (and the shadow read) before any write: the destination may be the descriptor.
-        IrVal a = view_offset(x, base, x.add(x.k((u32)in.mem.offset), soffset(x, in, 1)));
+        // Scalar loads ignore the offset's two low bits, and dwords at or past the descriptor's size (its
+        // records, times its stride if it has one) read 0, as on console. The desktop view alone doesn't
+        // bound them: titles read past small views (a 16-byte constant buffer read far past its end must give
+        // 0), and a view of memory the title registered larger reads its bytes instead.
+        IrVal o = x.band(x.add(x.k((u32)in.mem.offset), soffset(x, in, 1)), x.k(~3u));
+        RuntimeDescriptor d = runtime_descriptor(x, base);
+        IrVal size = x.mul(d.records, x.umax(d.stride, x.k(1)));
+        IrVal a = view_offset(x, base, o);
         IrVal handle = heap_view(x, base, raw_shape(true));
         IrVal ret[4];
         for (u32 i = 0; i < dwords; i += 4)
             ret[i / 4] =
                 ti_raw_load(x, handle, x.add(a, x.k(4 * i)), dword_mask(dwords - i < 4 ? dwords - i : 4));
+        IrVal values[16];
         for (u32 i = 0; i < dwords; i++)
-            ti_write_sgpr(x, in.dst[0], i, ir_extract(x.m, ret[i / 4], i % 4));
+            values[i] = x.sel(x.icmp(IR_ICMP_ULT, x.add(o, x.k(4 * i)), size), ir_extract(x.m, ret[i / 4], i % 4),
+                              x.k(0));
+        for (u32 i = 0; i < dwords; i++)
+            ti_write_sgpr(x, in.dst[0], i, values[i]);
         return true;
     }
     if (buffer && tag_kind(lo) == TAG_PC) {
@@ -1002,10 +1129,12 @@ static bool emit_mtbuf_access(IrTranslator& x, const RdnaInst& in, IrVal handle,
                 flt = x.f16tof32(x.shli(raw, 15u - bits));
             break;
         case MTBUF_UNORM:
-            flt = x.fdiv(uitofp(x, raw), x.kf((f32)mask));
+            flt = bits <= 16 ? exact_unorm(x, raw, bits) : x.fdiv(uitofp(x, raw), x.kf((f32)mask));
             break;
         case MTBUF_SNORM:
-            flt = x.fmax(x.fdiv(sitofp(x, sraw), x.kf((f32)(s32)((1u << (bits - 1)) - 1u))), x.kf(-1.0f));
+            flt = bits >= 2 && bits <= 17
+                      ? exact_snorm(x, sraw, bits)
+                      : x.fmax(x.fdiv(sitofp(x, sraw), x.kf((f32)(s32)((1u << (bits - 1)) - 1u))), x.kf(-1.0f));
             break;
         case MTBUF_USCALED:
             flt = uitofp(x, raw);
@@ -1464,8 +1593,10 @@ static IrVal calculate_lod(IrTranslator& x, IrVal tex, IrVal smp, const IrVal c[
 }
 
 // Sampling and gathers from the view's most detailed mip (the sample branch of emit_image) through `tex`:
-// the four floats of the result in r[]. False after failing translation.
-static bool emit_sample(IrTranslator& x, const RdnaInst& in, const ImageAccess& a, IrVal tex, IrVal r[4]) {
+// the four floats of the result in r[], or for a gather through an `integer` view (a uint handle), the
+// four integers. False after failing translation.
+static bool emit_sample(IrTranslator& x, const RdnaInst& in, const ImageAccess& a, IrVal tex, bool integer,
+                        IrVal r[4]) {
     Translator& t = x.t;
     const ImageForm& form = a.form;
     const ImageAddress& addr = a.addr;
@@ -1492,7 +1623,7 @@ static bool emit_sample(IrTranslator& x, const RdnaInst& in, const ImageAccess& 
             args[9] = address_value(x, addr, a.compare_at);
             ret = ir_dxop(x.m, DXOP_TextureGatherCmp, IR_F32, args, 10);
         } else {
-            ret = ir_dxop(x.m, DXOP_TextureGather, IR_F32, args, 9);
+            ret = ir_dxop(x.m, DXOP_TextureGather, integer ? IR_I32 : IR_F32, args, 9);
         }
     } else if (form.compare) {
         // Comparisons with an explicit LOD, bias or gradients need shader model 6.7/6.8 on desktop: those
@@ -1777,6 +1908,86 @@ static bool emit_image_size(IrTranslator& x, const RdnaInst& in, IrVal tex, bool
     }
 }
 
+// A texel load or store (emit_image_texels) through `tex`, at texel coordinates `c` and mip (or sample)
+// `mip`: a uint view for an `integer` view (the shadow's element type tells signed ones apart), a float one
+// otherwise. Console hardware converts by the descriptor's format, so registers hold integer views' values
+// as they are and float views' as float bits. 16-bit data (d16) are two components to a register, low half
+// first: integers (sign-extended for signed views, which convert the 32-bit value) or halves.
+static void emit_texel_access(IrTranslator& x, const RdnaInst& in, IrVal tex, const IrVal c[3], IrVal mip,
+                              bool integer) {
+    const RdnaMemory& m = in.mem;
+    IrType type = integer ? IR_I32 : IR_F32;
+    u32 dst = in.dst[0].reg;
+    if (image_form(in.op).store) {
+        IrVal zero = integer ? x.k(0) : x.kf(0.0f);
+        IrVal v[4] = {zero, zero, zero, zero};
+        IrVal is_signed =
+            integer && m.d16 ? x.eq(shadow_element(x, in.src[1].reg), x.k(SHADOW_ELEMENT_SINT)) : IR_NONE;
+        u32 source = 0;
+        for (u32 i = 0; i < 4; i++) {
+            if (!(m.dmask & (1u << i)))
+                continue;
+            IrVal reg = ti_vgpr(x, dst + (m.d16 ? source / 2 : source));
+            bool high = (source & 1) != 0;
+            if (!m.d16) {
+                v[i] = integer ? reg : x.as_f(reg);
+            } else {
+                IrVal half = high ? x.lshri(reg, 16) : x.band(reg, x.k(0xFFFFu));
+                if (integer)
+                    v[i] = x.sel(is_signed, x.ashri(high ? reg : x.shli(reg, 16), 16), half);
+                else
+                    v[i] = x.f16tof32(half);
+            }
+            source++;
+        }
+        bool guarded = begin_exec_guard(x);
+        IrVal args[9] = {tex, c[0], c[1], c[2], v[0], v[1], v[2], v[3], x.k(0xF)};
+        ir_dxop(x.m, DXOP_TextureStore, type, args, 9);
+        end_exec_guard(x, guarded);
+        return;
+    }
+    IrVal args[8] = {tex, mip, c[0], c[1], c[2], undef_i(x), undef_i(x), undef_i(x)};
+    IrVal ret = ir_dxop(x.m, DXOP_TextureLoad, type, args, 8);
+    IrVal results[4];
+    u32 n = 0;
+    for (u32 i = 0; i < 4; i++)
+        if (m.dmask & (1u << i))
+            results[n++] = ir_extract(x.m, ret, i);
+    if (!m.d16) {
+        for (u32 i = 0; i < n; i++)
+            ti_write_vgpr(x, in, dst + i, integer ? results[i] : x.as_u(results[i]));
+        return;
+    }
+    for (u32 i = 0; i < n; i += 2) {
+        IrVal half[2];
+        for (u32 j = 0; j < 2 && i + j < n; j++)
+            half[j] = integer ? x.band(results[i + j], x.k(0xFFFFu)) : x.f32tof16(results[i + j]);
+        ti_write_vgpr(x, in, dst + i / 2, i + 1 < n ? x.bor(half[0], x.shli(half[1], 16)) : half[0]);
+    }
+}
+
+// A texel load or store through the heap image descriptor in `in.src[1]`, through its read-write view or
+// not (`read_write`), in an arm of an element region (emit_element_run): through a float handle for float
+// views, a uint one for integer views. Signed views take a uint handle too, which saves a third copy of
+// every access: a view converts the 32-bit integer it is given by its own format (a signed one clamps it as
+// signed), so the same bits go in and come out whichever integer type the program declares; what matters
+// is that it declares an integer one (see SHADER_SHADOW_ELEMENT_SHIFT).
+static void emit_image_texels(IrTranslator& x, const RdnaInst& in, const ImageAccess& a, bool read_write) {
+    const RdnaMemory& m = in.mem;
+    IrVal c[3];
+    for (u32 i = 0; i < 3; i++)
+        c[i] = i < a.coords ? address_bits(x, a.addr, (s32)(a.coord_at + i)) : undef_i(x);
+    // The mip (or sample) argument of loads: read-write views have one mip.
+    IrVal mip = in.op == OP_IMAGE_MSAA_LOAD  ? address_bits(x, a.addr, a.lod_at)
+                : read_write || a.form.store ? undef_i(x)
+                : a.form.mip                 ? address_bits(x, a.addr, a.lod_at)
+                                             : x.k(0);
+    DxilResourceKind kind = read_write ? k_rw_texture_kinds[m.dim] : k_texture_kinds[m.dim];
+    DxilComponentType type = x.element_integer ? DXIL_COMP_U32 : DXIL_COMP_F32;
+    emit_texel_access(x, in, heap_view(x, in.src[1].reg, view_shape(read_write, kind, type, 4)), c, mip,
+                      x.element_integer);
+}
+
 // One pass of emit_image's loop through the view `read_write` decides: the access and its writes.
 static bool emit_image_pass(IrTranslator& x, const RdnaInst& in, const ImageAccess& a, bool read_write) {
     Translator& t = x.t;
@@ -1786,51 +1997,32 @@ static bool emit_image_pass(IrTranslator& x, const RdnaInst& in, const ImageAcce
         translator_fail(t, "storage image of dimension %u", m.dim);
         return false;
     }
+    bool by_element = image_takes_element(form);
+    if (by_element && !x.element_forced) { // the block driver puts every one in a region (element_access)
+        translator_fail(t, "IR: %s at 0x%x outside an element region", rdna_op_name(in.op), in.offset);
+        return false;
+    }
+    if (form.load || form.store) {
+        emit_image_texels(x, in, a, read_write);
+        return !t.failed;
+    }
+    // Gathers from mip 0 that compare nothing read integer views through a uint view (an element region's
+    // integer arm), as they read their texels unfiltered. Samples, compares, gathers from a mip they pick
+    // (point samples, see emit_gather_at_mip) and LOD queries go through float views alone: desktop
+    // samples no integer views, so a program sampling one (console hardware returns its values as
+    // integers) reads what the desktop leaves undefined. Size queries read no values.
+    bool integer = by_element && x.element_integer;
     DxilResourceKind kind = read_write ? k_rw_texture_kinds[m.dim] : k_texture_kinds[m.dim];
-    IrVal tex = heap_view(x, in.src[1].reg, view_shape(read_write, kind, DXIL_COMP_F32, 4));
+    IrVal tex =
+        heap_view(x, in.src[1].reg, view_shape(read_write, kind, integer ? DXIL_COMP_U32 : DXIL_COMP_F32, 4));
     u32 dst = in.dst[0].reg;
     IrVal r[4];
     if (form.gather && !form.lod_zero) {
         if (!emit_gather_at_mip(x, in, a, tex, r))
             return false;
     } else if (form.sample || form.gather) {
-        if (!emit_sample(x, in, a, tex, r))
+        if (!emit_sample(x, in, a, tex, integer, r))
             return false;
-    } else if (form.load) {
-        IrVal c[3];
-        for (u32 i = 0; i < 3; i++)
-            c[i] = i < a.coords ? address_bits(x, a.addr, (s32)(a.coord_at + i)) : undef_i(x);
-        // The mip (or sample) argument: read-write views have one mip.
-        IrVal mip = in.op == OP_IMAGE_MSAA_LOAD ? address_bits(x, a.addr, a.lod_at)
-                    : read_write                ? undef_i(x)
-                    : form.mip                  ? address_bits(x, a.addr, a.lod_at)
-                                                : x.k(0);
-        IrVal args[8] = {tex, mip, c[0], c[1], c[2], undef_i(x), undef_i(x), undef_i(x)};
-        IrVal ret = ir_dxop(x.m, DXOP_TextureLoad, IR_F32, args, 8);
-        for (u32 i = 0; i < 4; i++)
-            r[i] = ir_extract(x.m, ret, i);
-    } else if (form.store) {
-        IrVal c[3];
-        for (u32 i = 0; i < 3; i++)
-            c[i] = i < a.coords ? address_bits(x, a.addr, (s32)(a.coord_at + i)) : undef_i(x);
-        IrVal v[4] = {x.kf(0.0f), x.kf(0.0f), x.kf(0.0f), x.kf(0.0f)};
-        u32 source = 0;
-        for (u32 i = 0; i < 4; i++) {
-            if (!(m.dmask & (1u << i)))
-                continue;
-            // 16-bit data: two components to a register, low half first.
-            IrVal reg = ti_vgpr(x, dst + (m.d16 ? source / 2 : source));
-            if (!m.d16)
-                v[i] = x.as_f(reg);
-            else
-                v[i] = x.f16tof32(source & 1 ? x.lshri(reg, 16) : x.band(reg, x.k(0xFFFFu)));
-            source++;
-        }
-        bool guarded = begin_exec_guard(x);
-        IrVal args[9] = {tex, c[0], c[1], c[2], v[0], v[1], v[2], v[3], x.k(0xF)};
-        ir_dxop(x.m, DXOP_TextureStore, IR_F32, args, 9);
-        end_exec_guard(x, guarded);
-        return true;
     } else if (in.op == OP_IMAGE_GET_RESINFO) {
         IrVal size[4];
         if (!emit_image_size(x, in, tex, read_write, size))
@@ -1863,13 +2055,14 @@ static bool emit_image_pass(IrTranslator& x, const RdnaInst& in, const ImageAcce
             results[n++] = r[i];
     if (!m.d16) {
         for (u32 i = 0; i < n; i++)
-            ti_write_vgpr(x, in, dst + i, x.as_u(results[i]));
+            ti_write_vgpr(x, in, dst + i, integer ? results[i] : x.as_u(results[i]));
     } else {
-        // 16-bit data: two components to a register, low half first.
+        // 16-bit data: two components to a register, low half first (integers' low 16 bits, or halves).
         for (u32 i = 0; i < n; i += 2) {
-            IrVal lo = x.f32tof16(results[i]);
-            ti_write_vgpr(x, in, dst + i / 2,
-                          i + 1 < n ? x.bor(lo, x.shli(x.f32tof16(results[i + 1]), 16)) : lo);
+            IrVal half[2];
+            for (u32 j = 0; j < 2 && i + j < n; j++)
+                half[j] = integer ? x.band(results[i + j], x.k(0xFFFFu)) : x.f32tof16(results[i + j]);
+            ti_write_vgpr(x, in, dst + i / 2, i + 1 < n ? x.bor(half[0], x.shli(half[1], 16)) : half[0]);
         }
     }
     return true;
@@ -1901,6 +2094,13 @@ static bool emit_image(IrTranslator& x, const RdnaInst& in) {
         return emit_empty_intersection(x, in);
     if (m.tfe || m.lwe) {
         translator_fail(t, "%s with residency feedback at 0x%x", rdna_op_name(in.op), in.offset);
+        return false;
+    }
+    // Packed loads and stores move texel data as memory holds it, which typed desktop views can't (they
+    // convert by their format); no title seen uses them.
+    if (form.packed) {
+        translator_fail(t, "%s at 0x%x: texel data without format conversion", rdna_op_name(in.op),
+                        in.offset);
         return false;
     }
     // Desktop cube sampling takes no texel offsets (no title uses them).
@@ -2074,6 +2274,48 @@ static bool begin_lds_guard(IrTranslator& x, IrVal index, u32 dwords) {
     return true;
 }
 
+enum LdsAccess { LDS_READS, LDS_WRITES, LDS_READS_AND_WRITES };
+
+// Whether a DS instruction reads LDS, writes it, or both (atomics, compare-stores and the rest).
+static LdsAccess lds_access(RdnaOp op) {
+    switch (op) {
+    case OP_DS_WRITE_B32:
+    case OP_DS_WRITE_B64:
+    case OP_DS_WRITE_B96:
+    case OP_DS_WRITE_B128:
+    case OP_DS_WRITE2_B32:
+    case OP_DS_WRITE2ST64_B32:
+    case OP_DS_WRITE2_B64:
+    case OP_DS_WRITE2ST64_B64:
+    case OP_DS_WRITE_B8:
+    case OP_DS_WRITE_B16:
+    case OP_DS_WRITE_B8_D16_HI:
+    case OP_DS_WRITE_B16_D16_HI:
+        return LDS_WRITES;
+    case OP_DS_READ_B32:
+    case OP_DS_READ_B64:
+    case OP_DS_READ_B96:
+    case OP_DS_READ_B128:
+    case OP_DS_READ2_B32:
+    case OP_DS_READ2ST64_B32:
+    case OP_DS_READ2_B64:
+    case OP_DS_READ2ST64_B64:
+    case OP_DS_READ_I8:
+    case OP_DS_READ_U8:
+    case OP_DS_READ_I16:
+    case OP_DS_READ_U16:
+    case OP_DS_READ_U8_D16:
+    case OP_DS_READ_U8_D16_HI:
+    case OP_DS_READ_I8_D16:
+    case OP_DS_READ_I8_D16_HI:
+    case OP_DS_READ_U16_D16:
+    case OP_DS_READ_U16_D16_HI:
+        return LDS_READS;
+    default:
+        return LDS_READS_AND_WRITES;
+    }
+}
+
 static bool emit_lds(IrTranslator& x, const RdnaInst& in) {
     Translator& t = x.t;
     if (in.mem.gds) {
@@ -2087,6 +2329,18 @@ static bool emit_lds(IrTranslator& x, const RdnaInst& in) {
         return false;
     }
     IrModule* m = x.m;
+    // Lanes of a console wave exchange data through LDS without barriers: the hardware runs a wave's LDS
+    // accesses in program order, so one lane reads what another lane wrote just before. Desktop threads of
+    // a wave aren't ordered that way (they may run apart, and compilers keep values in registers), so a read
+    // after a write gets a fence first. A group of one console wave (one desktop wave) syncs too, which is
+    // legal there since translated branches are uniform per wave; larger groups only fence, as a sync would
+    // wait for waves on other paths.
+    LdsAccess access = lds_access(in.op);
+    bool lds_reads = access != LDS_WRITES, lds_writes = access != LDS_READS;
+    if (lds_reads && x.lds_written)
+        ti_emit_lds_fence(x);
+    if (lds_writes)
+        x.lds_written = true;
     IrVal addr = ti_vgpr(x, in.src[0].reg);
     u32 d0r = in.src[1].reg, d1r = in.src[2].reg;
     u32 dst = in.dst[0].reg;

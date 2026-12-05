@@ -888,13 +888,13 @@ DxilValue dxil_function_declare(DxilModule* m, const char* name, DxilType functi
     return add_function(m, name, function_type, attrs, false);
 }
 
-DxilValue dxil_function_define(DxilModule* m, const char* name) {
+DxilValue dxil_function_define(DxilModule* m, const char* name, u32 attrs) {
     if (m->definition) {
         fail(m, "a module has one function definition");
         return DXIL_NO_VALUE;
     }
     DxilType type = dxil_type_function(m, dxil_type_void(m), nullptr, 0);
-    DxilValue f = add_function(m, name, type, 0, true);
+    DxilValue f = add_function(m, name, type, attrs, true);
     if (f == DXIL_NO_VALUE)
         return f;
     m->definition = m->values[f].index + 1;
@@ -1607,6 +1607,13 @@ static void write_attributes(Writer& wr) {
                 rec_push(wr, 0); // enum attribute
                 rec_push(wr, k_attrs[a].kind);
             }
+        // String attributes after the enum ones (sorted by key, as LLVM keeps them).
+        if (m->attr_sets[i] & DXIL_FN_WAVE_OPS_INCLUDE_HELPER_LANES) {
+            rec_push(wr, 3); // string attribute without a value: the key's characters, then 0
+            for (const char* c = "waveops-include-helper-lanes"; *c; c++)
+                rec_push(wr, (u8)*c);
+            rec_push(wr, 0);
+        }
         rec_emit(wr, 3); // PARAMATTR_GRP_CODE_ENTRY
     }
     wr.w.end_block();

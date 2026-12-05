@@ -32,7 +32,8 @@
 //   Reads through a descriptor whose desktop view the shadow's kind decides (formatted buffer loads, image
 //   reads) branch on the kind; the block driver puts a run of them through one descriptor under one branch
 //   (ti_emit_view_region), each arm emitting the run with its view forced (view_forced), the registers they
-//   write meeting at the join.
+//   write meeting at the join. Image loads, stores and gathers branch the same way on the type of value
+//   their slot's view holds (ti_emit_element_region, element_forced).
 //
 // Adding an instruction family: write `bool ti_emit_<family>(IrTranslator& x, const RdnaInst& in)` in a
 // translate_ir_<family>.cpp mirroring the HLSL emitter, using the operand readers, ti_write_vgpr /
@@ -51,6 +52,19 @@
 #define TI_MAX_HOISTED    16 // masks one vector instruction reads as data
 #define TI_MAX_WAVE_CACHE 16
 #define TI_MAX_KIND_CACHE 16 // descriptors whose view kind one program block tests
+
+// DXIL's atomicBinOp operations on resources (DXIL.rst, AtomicBinOpCode; not LLVM's atomicrmw numbering).
+enum DxilResourceAtomic : u32 {
+    DX_ATOMIC_ADD = 0,
+    DX_ATOMIC_AND = 1,
+    DX_ATOMIC_OR = 2,
+    DX_ATOMIC_XOR = 3,
+    DX_ATOMIC_IMIN = 4,
+    DX_ATOMIC_IMAX = 5,
+    DX_ATOMIC_UMIN = 6,
+    DX_ATOMIC_UMAX = 7,
+    DX_ATOMIC_EXCHANGE = 8,
+};
 
 // What the wave operation cache remembers (see ti_mask_bits).
 enum TiWaveOp : u8 {
@@ -88,6 +102,20 @@ struct IrTranslator {
     u32* edges_emitted;
     IrBlock exit_block;
 
+    // Loop caps (see SHADER_LOOP_CAP_PIXEL): per program block, the cap of the loop it heads (0: none, or a
+    // loop that needs no counter) and its counter variable, and the block's place in the reverse postorder
+    // (an edge to a header placed no later than the edge's start goes back). Waves at a cap leave by one
+    // block (made when needed), which notes the loop the variables name.
+    u32* loop_cap;
+    IrVar* loop_counter;
+    u32* rpo_index;
+    IrBlock capped_block;
+    IrVar capped_site; // the capped loop header's code offset
+    IrVar capped_info; // loop_cap_info of its cap
+    // The program's ends jump to the exit block rather than return where they are: graphics stages that
+    // store their outputs there, and mesh shaders with a capped loop (see emit_capped).
+    bool ends_at_exit;
+
     // Values the prologue computes once (they dominate every block).
     IrVal lane;      // WaveGetLaneIndex
     IrVal thread[2]; // the console flat thread index of each half's lane
@@ -100,6 +128,9 @@ struct IrTranslator {
     // its read-write views are globally coherent (it reads past the near caches somewhere, glc/dlc).
     u32 uav_fence;
     bool coherent_views;
+    // LDS was written since the last barrier or fence in program order (see emit_lds): console lanes of a
+    // wave see each other's LDS writes in order, desktop threads only after a fence.
+    bool lds_written;
 
     // SCC liveness (see ti_scc_needed): per instruction, whether SCC is read after it before it is written.
     u8* scc_live_after;
@@ -128,6 +159,12 @@ struct IrTranslator {
     bool view_forced;
     bool view_read_write;
     TagState region_tags;
+    // A run of image loads, stores and gathers through one descriptor (ti_emit_element_region): emitted
+    // once per arm of one branch on the type of value the slot's view holds, each arm with its type forced
+    // (integer or float); the tags before the run.
+    bool element_forced;
+    bool element_integer;
+    TagState element_tags;
     // The kind conditions of the regions in one program block (kind_cache_block: that block + 1), by
     // descriptor value: tested once per value (see region_kind_is_uav).
     u32 kind_cache_block;
@@ -270,6 +307,9 @@ void ti_emit_one(IrTranslator& x, u32 i);
 // buffer_gl0_inv, buffer_gl1_inv, s_dcache_inv and s_gl1_inv (the instruction being emitted): what the wave
 // reads after them may be what other waves wrote, so a fence on unordered access memory where the program
 // writes any (x.uav_fence).
+// Orders the program's LDS writes so far before its next LDS read, as within a console wave (see
+// IrTranslator::lds_written).
+void ti_emit_lds_fence(IrTranslator& x);
 void ti_emit_cache_invalidation(IrTranslator& x);
 
 // --- operands (translate_ir.cpp) ---------------------------------------------------------------------
@@ -377,6 +417,11 @@ bool ti_emit_memory(IrTranslator& x, const RdnaInst& in); // translate_ir_memory
 // right after it (up to `block_end`) under one such branch, each arm reading through its view, and sets
 // *next past them; false (nothing emitted) for any other instruction. translate_ir_memory.cpp
 bool ti_emit_view_region(IrTranslator& x, u32 first, u32 block_end, u32* next);
+// A run of image loads, stores and gathers through one heap descriptor, from instruction `first` (of a
+// block ending at `block_end`), under one branch on the type of value its view holds (see
+// SHADER_SHADOW_ELEMENT_SHIFT): false (nothing emitted) if `first` doesn't start one; else `*next` is the
+// instruction after the run.
+bool ti_emit_element_region(IrTranslator& x, u32 first, u32 block_end, u32* next);
 // What the memory instructions need from the prologue (called at its end): the constant data in the code
 // that loads read at run-time offsets, as local arrays. Leaves t.tags undefined. translate_ir_memory.cpp
 void ti_memory_prologue(IrTranslator& x);

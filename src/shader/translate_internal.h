@@ -276,6 +276,7 @@ struct Translator {
     bool needs_descriptor_info;
     bool needs_indexed_offset; // the HLSL helper indexed_offset (see buffer_bounds_readable)
     bool needs_write_miss;     // the HLSL helper note_read_only_store (see SHADER_SHADOW_READ_ONLY)
+    bool needs_loop_cap_note;  // the HLSL helper note_loop_cap (see SHADER_LOOP_CAP_PIXEL)
     bool uses_lds;
     // How the program orders memory between the waves of its dispatch (find_memory_ordering): whether it
     // writes memory other waves read (stores and atomics through descriptors), invalidates L1 (gl1_inv:
@@ -448,8 +449,11 @@ void emit_control_flow(Translator& t);
 // For front ends that keep the block graph as it is (the IR, which needs only a reducible graph): the
 // blocks reached from the first one in reverse postorder (`rpo`, room for block_count entries; `*count`
 // of them). Returns why the graph can't be kept (a loop with several entries, a loop with no way out, out
-// of memory), or nullptr. translate_flow.cpp
-const char* flow_block_order(const Translator& t, u32* rpo, u32* count);
+// of memory), or nullptr. With `loop_caps` (block_count entries), also each block's loop cap (see
+// SHADER_LOOP_CAP_PIXEL): the most runs of the body of the loop it heads per entry, 0 for blocks heading no
+// loop and for loops whose trip count the program fixes within SHADER_LOOP_CAP_FIXED, which need no
+// counter. translate_flow.cpp
+const char* flow_block_order(const Translator& t, u32* rpo, u32* count, u32* loop_caps = nullptr);
 // Join conversions on the edge to block `next` (see translate_flow.cpp); with `emitting` false, only
 // whether there are any.
 bool emit_join_conversions(Translator& t, s32 next, bool emitting);
@@ -703,9 +707,14 @@ s32 inline_sampler(Translator& t, const RdnaInst& in, const u32 words[4], bool c
 // What an image instruction does, from its name.
 struct ImageForm {
     bool sample, gather, load, store, mip, lod, bias, lod_zero, compare, grad, clamp, offset;
+    bool packed; // the _pck loads and stores: data without format conversion
 };
 
 ImageForm image_form(RdnaOp op);
+// Whether an image instruction of `form` moves texel values through a view of the type of value its
+// slot's view holds (see SHADER_SHADOW_ELEMENT_SHIFT): loads, stores and gathers from mip 0 that compare
+// nothing. Desktop gathers from integer views, but samples, compares and filters float ones only.
+bool image_takes_element(const ImageForm& form);
 // Whether implicit LODs can take derivatives (compute groups of a shape desktop quads fit).
 bool implicit_lod_usable(const Translator& t);
 
@@ -737,6 +746,10 @@ bool buffer_bounds_readable(const Translator& t, u32 rsrc);
 // The byte offset in the miss record of the program's entry for stores through views registered read-only
 // (SHADER_WRITE_MISS_OFFSET): one per program, from its code tag.
 u32 write_miss_entry(const Translator& t);
+// The byte offset in the miss record of the program's entry for loops left at their cap
+// (SHADER_LOOP_CAP_OFFSET), and the entry's dword 3 for a loop capped at `cap`.
+u32 loop_cap_entry(const Translator& t);
+u32 loop_cap_info(const Translator& t, u32 cap);
 // A buffer access through a vertex buffer descriptor (TAG_VB_DESC): false (and fails) if its registers
 // hold dwords of different slots' descriptors. translate_memory.cpp
 bool vertex_descriptor_whole(Translator& t, const RdnaInst& in);

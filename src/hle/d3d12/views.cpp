@@ -48,13 +48,16 @@ static void finish_record_write(const DescriptorSlot& slot, const ViewKey& key) 
 
 // The key of a texture view (a resource heap's) of `texture`, whose desktop texture is `desktop` (nullptr:
 // a null view, which keeps nothing), with console descriptor `bits` (`image`: an image descriptor; zeros
-// for a view without a texture), in the slot's heap type. The description goes in separately.
+// for a view without a texture), in the slot's heap type. The description goes in separately; `format` is
+// its desktop format, whose value type translated programs declare the view with (see
+// DESCRIPTOR_MARKER_ELEMENT_SHIFT).
 static void texture_view_key(const DescriptorSlot& slot, ShadowViewKind kind, u32 dimension,
-                             ConsoleResource* texture, ID3D12Resource* desktop, const u32 bits[8], bool image,
-                             ViewKey* key) {
+                             DXGI_FORMAT format, ConsoleResource* texture, ID3D12Resource* desktop,
+                             const u32 bits[8], bool image, ViewKey* key) {
     memset(key, 0, sizeof(*key));
     key->type_word = (u32)slot.type | (u32)kind << 8 | (image ? DESCRIPTOR_MARKER_IMAGE : 0u) |
-                     DESCRIPTOR_MARKER_RECORD | dimension << DESCRIPTOR_MARKER_DIMENSION_SHIFT;
+                     DESCRIPTOR_MARKER_RECORD | dimension << DESCRIPTOR_MARKER_DIMENSION_SHIFT |
+                     (u32)desktop_view_element(format) << DESCRIPTOR_MARKER_ELEMENT_SHIFT;
     key->keeper = desktop ? (u64)texture : 0;
     key->resource = (u64)desktop;
     memcpy(key->bits, bits, sizeof(key->bits));
@@ -845,7 +848,7 @@ void WINAPI device_create_shader_resource_view(ConsoleDevice* self, void* resour
     srv_cube_as_array(&d);
     ID3D12Resource* desktop = texture_srv(self, r, &d);
     ViewKey key;
-    texture_view_key(slot, SHADOW_VIEW_SRV, d.ViewDimension, r, desktop, bits, image, &key);
+    texture_view_key(slot, SHADOW_VIEW_SRV, d.ViewDimension, d.Format, r, desktop, bits, image, &key);
     view_key_srv(d, &key);
     finish_record_write(slot, key);
 }
@@ -885,7 +888,7 @@ void WINAPI device_create_unordered_access_view(ConsoleDevice* self, void* resou
         d = null_uav(d.ViewDimension);
     }
     ViewKey key;
-    texture_view_key(slot, SHADOW_VIEW_UAV, d.ViewDimension, r, desktop, bits, image, &key);
+    texture_view_key(slot, SHADOW_VIEW_UAV, d.ViewDimension, d.Format, r, desktop, bits, image, &key);
     view_key_uav(d, &key);
     finish_record_write(slot, key);
 }
@@ -1080,7 +1083,7 @@ void WINAPI device_create_placed_raw_srv_x(ConsoleDevice* self, const D3D12_RESO
         d = null_srv(d.ViewDimension);
     }
     ViewKey key;
-    texture_view_key(slot, SHADOW_VIEW_SRV, d.ViewDimension, texture, desktop, bits, image, &key);
+    texture_view_key(slot, SHADOW_VIEW_SRV, d.ViewDimension, d.Format, texture, desktop, bits, image, &key);
     view_key_srv(d, &key);
     finish_record_write(slot, key); // the record keeps the texture now
     if (texture)
@@ -1108,7 +1111,7 @@ void WINAPI device_create_placed_raw_uav_x(ConsoleDevice* self, const D3D12_RESO
     }
     d = null_uav(d.ViewDimension);
     ViewKey key;
-    texture_view_key(slot, SHADOW_VIEW_UAV, d.ViewDimension, nullptr, nullptr, bits, image, &key);
+    texture_view_key(slot, SHADOW_VIEW_UAV, d.ViewDimension, d.Format, nullptr, nullptr, bits, image, &key);
     view_key_uav(d, &key);
     finish_record_write(slot, key);
 }

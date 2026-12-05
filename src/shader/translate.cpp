@@ -748,7 +748,7 @@ static bool same_table(Tag a, Tag b) {
 // paths stay a heap address, of a table not known (HEAP_NO_TABLE) where the paths' tables differ. Loaded
 // descriptor dwords are held as heap addresses, which must not pass for values: a loaded dword on both
 // paths stays one, of its table (of a table not known where the paths' tables differ). On one path only, a
-// scalar register at a join of blocks becomes a value
+// register at a join of blocks becomes a value
 // (`converting`: the path holding the address reads the dword from the shadow at the jump, see
 // emit_join_conversions); otherwise it is marked HEAP_MODIFIED, which nothing can use.
 //
@@ -1561,9 +1561,16 @@ bool sgpr_neutral(const TagState& s, u32 reg) {
     return sgpr_constant(s, reg, &value) && (value == 0 || value == 0xFFFFFFFFu);
 }
 
+// Registers that hold loaded dwords where a block starts until a join makes them values (see analyze_tags):
+// a bit per SGPR and per VGPR.
+struct JoinValues {
+    u64 sgpr[2];
+    u64 vgpr[4];
+};
+
 // Merges the state `from` (where a predecessor ends) into block `block`'s entry `into`; whether that changed
-// it. Adds to `late` the SGPRs that held a loaded dword on entry until this join made them a value.
-static bool tags_merge(const Translator& t, TagState& into, const TagState& from, u32 block, u64 late[2]) {
+// it. Adds to `late` the registers that held a loaded dword on entry until this join made them a value.
+static bool tags_merge(const Translator& t, TagState& into, const TagState& from, u32 block, JoinValues& late) {
     bool changed = false;
     // EXEC: still the starting one only if on both paths; a version of its own where they differ.
     if (into.exec_full && !from.exec_full) {
@@ -1586,7 +1593,7 @@ static bool tags_merge(const Translator& t, TagState& into, const TagState& from
         bool into_neutral = sgpr_neutral(into, i), from_neutral = sgpr_neutral(from, i);
         Tag joined_tag = merge_tag(t, into.sgpr[i], from.sgpr[i], into_neutral, from_neutral, true);
         if (join_converts(into.sgpr[i]) && !heap_loaded(joined_tag))
-            late[i / 64] |= 1ull << (i % 64);
+            late.sgpr[i / 64] |= 1ull << (i % 64);
         changed |= lower_tag(into.sgpr[i], joined_tag);
         // Neutral on both paths (if different constants) stays neutral.
         u64 bit = 1ull << (i % 64);
@@ -1596,10 +1603,16 @@ static bool tags_merge(const Translator& t, TagState& into, const TagState& from
             changed = true;
         }
     }
-    // Vector registers aren't converted: lanes outside EXEC may hold anything, the shadow has no room
-    // for reads at stray addresses.
-    for (u32 i = 0; i < 256; i++)
-        changed |= lower_tag(into.vgpr[i], merged_tag(into.vgpr[i], from.vgpr[i], false));
+    // Vector registers convert too (where a path holds a loaded dword and another a value, say a loop that
+    // copies a descriptor's size into the lanes it is done with): every lane, as reads of a loaded dword
+    // as a value do, lanes outside EXEC included (they may hold anything, and shadow reads stay in its
+    // bounds whatever the address). Spill VGPRs hold their lanes' tags apart.
+    for (u32 i = 0; i < 256; i++) {
+        Tag joined_tag = merged_tag(into.vgpr[i], from.vgpr[i], t.spill_slot[i] == 0xFF);
+        if (join_converts(into.vgpr[i]) && !heap_loaded(joined_tag))
+            late.vgpr[i / 64] |= 1ull << (i % 64);
+        changed |= lower_tag(into.vgpr[i], joined_tag);
+    }
     for (u32 w = 0; w < 2; w++) {
         u64 unwritten = into.unwritten[w] & from.unwritten[w];
         if (unwritten != into.unwritten[w]) {
@@ -2016,6 +2029,22 @@ static bool is_spill_access(const Translator& t, const RdnaInst& in) {
     return false;
 }
 
+// The vector registers whose values an instruction uses, for telling a spill register's uses apart. DPP
+// and lane permutes count their destination as read (a lane whose source is invalid may keep it), but
+// compilers leave that old value undefined unless they ask for it, and a spill's lanes are never one
+// they ask for: for this, such writes replace the register.
+static void spill_value_reads(const RdnaInst& in, u8* reads) {
+    vector_registers_read(in, reads);
+    bool permute = in.has_dpp || in.op == OP_V_PERMLANE16_B32 || in.op == OP_V_PERMLANEX16_B32;
+    if (!permute || in.dst[0].kind != OPND_VGPR || in.dst[0].count > 1)
+        return;
+    reads[in.dst[0].reg & 255] = 0;
+    for (u32 j = 0; j < in.num_src; j++)
+        if (in.src[j].kind == OPND_VGPR)
+            for (u32 k = 0; k < (in.src[j].count ? in.src[j].count : 1u); k++)
+                reads[(in.src[j].reg + k) & 255] = 1;
+}
+
 // Moves the reach over one instruction (instruction `index`), adding to `mixed` the registers it reads a
 // value of the other kind from, and flagging in `value_read` the lane reads of candidates that read
 // another write's value.
@@ -2043,7 +2072,7 @@ static void spill_reach_transfer(const Translator& t, const RdnaInst& in, u32 in
     }
     u8 reads[256];
     memset(reads, 0, sizeof(reads));
-    vector_registers_read(in, reads);
+    spill_value_reads(in, reads);
     for (u32 c = 0; c < count; c++)
         if (reads[candidates[c]] && vgpr_set_has(s.spill, candidates[c]))
             vgpr_set_put(mixed, candidates[c], true);
@@ -2279,23 +2308,26 @@ bool sgpr_live_in(const Translator& t, u32 block, u32 reg) {
     return (t.live_in[block][reg / 64] >> (reg % 64)) & 1ull;
 }
 
-// A block's entry where a path first reaches it: the state `s` that path brings, with the SGPRs in
+// A block's entry where a path first reaches it: the state `s` that path brings, with the registers in
 // `values` that hold loaded dwords made values (see analyze_tags).
-static void tags_first_entry(TagState& entry, const TagState& s, const u64 values[2]) {
+static void tags_first_entry(TagState& entry, const TagState& s, const JoinValues& values) {
     entry = s;
     for (u32 r = 0; r < 128; r++) {
-        if (!((values[r / 64] >> (r % 64)) & 1ull) || !join_converts(entry.sgpr[r]))
+        if (!((values.sgpr[r / 64] >> (r % 64)) & 1ull) || !join_converts(entry.sgpr[r]))
             continue;
         entry.sgpr[r] = TAG_NONE;
         entry.descriptor[r] = NO_DESCRIPTOR;
     }
+    for (u32 r = 0; r < 256; r++)
+        if (((values.vgpr[r / 64] >> (r % 64)) & 1ull) && join_converts(entry.vgpr[r]))
+            entry.vgpr[r] = TAG_NONE;
 }
 
-// Iterates the tags to a fixed point from the program's start. `late` (a pair of bit sets per block): SGPRs
-// to take as values where blocks start (they become values there anyway); adds those that joins made values
-// after the block had passed on a loaded dword to its successors. Whether it added any. `passed`: scratch, a
-// flag per block.
-static bool tags_fixpoint(Translator& t, u64 (*late)[2], bool* passed) {
+// Iterates the tags to a fixed point from the program's start. `late` (per block): registers to take as
+// values where blocks start (they become values there anyway); adds those that joins made values after the
+// block had passed on a loaded dword to its successors. Whether it added any. `passed`: scratch, a flag per
+// block.
+static bool tags_fixpoint(Translator& t, JoinValues* late, bool* passed) {
     Program& p = t.program;
     bool* reached = t.block_reached;
     memset(reached, 0, p.block_count);
@@ -2324,13 +2356,18 @@ static bool tags_fixpoint(Translator& t, u64 (*late)[2], bool* passed) {
                     changed = true;
                     continue;
                 }
-                u64 made[2] = {};
+                JoinValues made = {};
                 if (tags_merge(t, t.block_entry[n], s, (u32)n, made))
                     changed = true;
                 if (passed[n]) {
-                    added |= (made[0] & ~late[n][0]) | (made[1] & ~late[n][1]);
-                    late[n][0] |= made[0];
-                    late[n][1] |= made[1];
+                    for (u32 w = 0; w < 2; w++) {
+                        added |= made.sgpr[w] & ~late[n].sgpr[w];
+                        late[n].sgpr[w] |= made.sgpr[w];
+                    }
+                    for (u32 w = 0; w < 4; w++) {
+                        added |= made.vgpr[w] & ~late[n].vgpr[w];
+                        late[n].vgpr[w] |= made.vgpr[w];
+                    }
                 }
             }
         }
@@ -2383,7 +2420,7 @@ static bool analyze_tags(Translator& t) {
     find_xor_swaps(t);
     t.block_entry = (TagState*)calloc(p.block_count, sizeof(TagState));
     t.block_reached = (bool*)calloc(p.block_count, 1);
-    u64(*late)[2] = (u64(*)[2])calloc(p.block_count, sizeof(u64[2]));
+    JoinValues* late = (JoinValues*)calloc(p.block_count, sizeof(JoinValues));
     bool* passed = (bool*)calloc(p.block_count, 1);
     if (!t.block_entry || !t.block_reached || !late || !passed) {
         free(late);
@@ -2588,6 +2625,15 @@ u32 shader_code_tag(const void* code, u32 size) {
 u32 write_miss_entry(const Translator& t) {
     u32 entry = (t.code_tag * SHADER_DIRECTORY_MISS_HASH) >> (32 - SHADER_WRITE_MISS_ENTRY_BITS);
     return SHADER_WRITE_MISS_OFFSET + entry * SHADER_WRITE_MISS_ENTRY_BYTES;
+}
+
+u32 loop_cap_entry(const Translator& t) {
+    u32 entry = (t.code_tag * SHADER_DIRECTORY_MISS_HASH) >> (32 - SHADER_WRITE_MISS_ENTRY_BITS);
+    return SHADER_LOOP_CAP_OFFSET + entry * SHADER_LOOP_CAP_ENTRY_BYTES;
+}
+
+u32 loop_cap_info(const Translator& t, u32 cap) {
+    return ((u32)(t.info->stage + 1) << 24) | cap;
 }
 
 bool translate_prepare(Translator& t, const void* code, u32 size, const ShaderInfo& info,

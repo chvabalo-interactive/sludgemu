@@ -343,7 +343,9 @@ void shadow_texture_uav(const D3D12_RESOURCE_DESC1& texture, u64 address,
 //               (16 bytes) and read it back. Only an image view's slot takes them from its view record (an
 //               image descriptor fills the slot), zeros where the record is gone.
 //   dword 8     the desktop view's kind (ShadowViewKind, bits 0-7), a raw view's bias (from
-//               SHADER_SHADOW_BIAS_SHIFT, the base's low bits) and SHADER_SHADOW_READ_ONLY.
+//               SHADER_SHADOW_BIAS_SHIFT, the base's low bits), SHADER_SHADOW_READ_ONLY and an image
+//               view's element type (from SHADER_SHADOW_ELEMENT_SHIFT, the type of value its desktop
+//               view's format holds, from the marker's DESCRIPTOR_MARKER_ELEMENT_SHIFT).
 // The kind and bias: a constant buffer view the title wrote is a raw unordered access view, biased by its
 // base; a slot of a view we made takes them from its marker; anything else (zeros, data, descriptors we
 // don't decode) gets the null raw unordered access view the mirror writes there, unbiased.
@@ -351,6 +353,38 @@ void shadow_texture_uav(const D3D12_RESOURCE_DESC1& texture, u64 address,
 // the view's desktop view was made: constant buffer views the title wrote (the mirror makes them reading),
 // and our buffer views the title made to read (DESCRIPTOR_MARKER_READ_ONLY) while their record lives. A
 // gone record leaves a null view, which nothing writes through.
+
+ShadowElement desktop_view_element(DXGI_FORMAT format) {
+    switch (format) {
+    case DXGI_FORMAT_R32G32B32A32_UINT:
+    case DXGI_FORMAT_R32G32B32_UINT:
+    case DXGI_FORMAT_R16G16B16A16_UINT:
+    case DXGI_FORMAT_R32G32_UINT:
+    case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
+    case DXGI_FORMAT_R10G10B10A2_UINT:
+    case DXGI_FORMAT_R8G8B8A8_UINT:
+    case DXGI_FORMAT_R16G16_UINT:
+    case DXGI_FORMAT_R32_UINT:
+    case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
+    case DXGI_FORMAT_R8G8_UINT:
+    case DXGI_FORMAT_R16_UINT:
+    case DXGI_FORMAT_R8_UINT:
+        return SHADOW_ELEMENT_UINT;
+    case DXGI_FORMAT_R32G32B32A32_SINT:
+    case DXGI_FORMAT_R32G32B32_SINT:
+    case DXGI_FORMAT_R16G16B16A16_SINT:
+    case DXGI_FORMAT_R32G32_SINT:
+    case DXGI_FORMAT_R8G8B8A8_SINT:
+    case DXGI_FORMAT_R16G16_SINT:
+    case DXGI_FORMAT_R32_SINT:
+    case DXGI_FORMAT_R8G8_SINT:
+    case DXGI_FORMAT_R16_SINT:
+    case DXGI_FORMAT_R8_SINT:
+        return SHADOW_ELEMENT_SINT;
+    default:
+        return SHADOW_ELEMENT_FLOAT;
+    }
+}
 
 void shadow_record(const u8* slot, const u32* view, u32 record[SHADER_SHADOW_RECORD_BYTES / 4]) {
     static_assert(SHADER_SHADOW_DESCRIPTOR_BYTES == 32 &&
@@ -364,6 +398,7 @@ void shadow_record(const u8* slot, const u32* view, u32 record[SHADER_SHADOW_REC
     u32 kind = SHADOW_VIEW_UAV;
     u32 bias = 0;
     u32 read_only = 0;
+    u32 element = SHADOW_ELEMENT_FLOAT;
     if ((q0 >> 48) == NATIVE_CBV_STRIDE_BITS && (q1 >> 32) == NATIVE_CBV_FORMAT_BITS) {
         bias = record[0] & SHADER_RAW_VIEW_BIAS_MASK;
         read_only = SHADER_SHADOW_READ_ONLY;
@@ -380,6 +415,10 @@ void shadow_record(const u8* slot, const u32* view, u32 record[SHADER_SHADOW_REC
             bias = record[0] & SHADER_RAW_VIEW_BIAS_MASK;
         if (view && !(type_word & DESCRIPTOR_MARKER_IMAGE) && (type_word & DESCRIPTOR_MARKER_READ_ONLY))
             read_only = SHADER_SHADOW_READ_ONLY;
+        // A slot whose record is gone gets a null view, of a float format.
+        if (view && (type_word & DESCRIPTOR_MARKER_IMAGE))
+            element = (type_word >> DESCRIPTOR_MARKER_ELEMENT_SHIFT) & SHADER_SHADOW_ELEMENT_MASK;
     }
-    record[SHADER_SHADOW_KIND_OFFSET / 4] = kind | bias << SHADER_SHADOW_BIAS_SHIFT | read_only;
+    record[SHADER_SHADOW_KIND_OFFSET / 4] =
+        kind | bias << SHADER_SHADOW_BIAS_SHIFT | read_only | element << SHADER_SHADOW_ELEMENT_SHIFT;
 }

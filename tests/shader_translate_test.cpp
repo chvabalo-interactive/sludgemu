@@ -123,6 +123,7 @@ enum : u32 {
     SOP2_CSELECT_B32 = 10,
     SOP2_CSELECT_B64 = 11,
     MIMG_LOAD = 0,
+    MIMG_LOAD_PCK = 2,
     SOP1_GETPC_B64 = 31,
     SOP1_SETPC_B64 = 32,
     SMEM_LOAD_DWORDX2 = 1,
@@ -1269,13 +1270,16 @@ static void test_gathers_at_a_mip() {
                        "asfloat(v2))) + asfloat(v0);"));
     }
     {
-        // Gathers from the first mip stay desktop gathers.
+        // Gathers from the first mip stay desktop gathers, through a uint view where the slot's view holds
+        // integers (their texels' bits, as console hardware returns them).
         Asm a = {};
         load_descriptors(a, true);
         a.mimg_full(MIMG_GATHER4_LZ, 4, 0, 8, 16, 0x1, 1, false);
         a.end();
         CHECK(translate(a, info));
         CHECK(hlsl_has("tex_.GatherRed(smp_, float2(asfloat(v0), asfloat(v1)))"));
+        CHECK(hlsl_has("Texture2D<uint4> tex_ = ") && hlsl_has("uint4 r_ = tex_.GatherRed(") &&
+              hlsl_has("uint4 r_ = asuint(tex_.GatherRed("));
     }
     {
         // Comparing at a picked mip has no desktop form here yet.
@@ -1285,6 +1289,15 @@ static void test_gathers_at_a_mip() {
         a.end();
         CHECK(!translate(a, info));
         CHECK(error_has("comparing gather"));
+    }
+    {
+        // Packed loads move texel data unconverted, which typed desktop views can't: they fail, saying so.
+        Asm a = {};
+        load_descriptors(a, false);
+        a.mimg(MIMG_LOAD_PCK, 4, 0, 8, 0, 0x1);
+        a.end();
+        CHECK(!translate(a, info));
+        CHECK(error_has("without format conversion"));
     }
 }
 
@@ -1512,6 +1525,31 @@ static void test_descriptor_shadow_records() {
             zero &= record[i] == 0;
         CHECK(zero && record[KIND_DWORD] == SHADOW_VIEW_SRV);
     }
+    {
+        // An image view whose desktop format holds unsigned integers: the kind dword says so, so translated
+        // loads and stores declare the view uint and move its texels' bits as they are. The record gone,
+        // the null view is of a float format.
+        u32 bits[8] = {0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17};
+        u32 type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV | SHADOW_VIEW_UAV << 8 | DESCRIPTOR_MARKER_IMAGE |
+                   DESCRIPTOR_MARKER_RECORD |
+                   (u32)desktop_view_element(DXGI_FORMAT_R32_UINT) << DESCRIPTOR_MARKER_ELEMENT_SHIFT;
+        u64 marker[2] = {DESCRIPTOR_MARKER_MAGIC | (u64)type << 32, 0x1000};
+        memcpy(slot, marker, 16);
+        shadow_record(slot, bits, record);
+        CHECK(record[KIND_DWORD] == (SHADOW_VIEW_UAV | SHADOW_ELEMENT_UINT << SHADER_SHADOW_ELEMENT_SHIFT));
+        shadow_record(slot, nullptr, record);
+        CHECK(record[KIND_DWORD] == SHADOW_VIEW_UAV);
+    }
+    // The value types of desktop view formats: stencil planes are unsigned, packed and normalized formats
+    // float.
+    CHECK(desktop_view_element(DXGI_FORMAT_R32_UINT) == SHADOW_ELEMENT_UINT);
+    CHECK(desktop_view_element(DXGI_FORMAT_R8G8B8A8_UINT) == SHADOW_ELEMENT_UINT);
+    CHECK(desktop_view_element(DXGI_FORMAT_X24_TYPELESS_G8_UINT) == SHADOW_ELEMENT_UINT);
+    CHECK(desktop_view_element(DXGI_FORMAT_R16_SINT) == SHADOW_ELEMENT_SINT);
+    CHECK(desktop_view_element(DXGI_FORMAT_R32G32B32A32_SINT) == SHADOW_ELEMENT_SINT);
+    CHECK(desktop_view_element(DXGI_FORMAT_R9G9B9E5_SHAREDEXP) == SHADOW_ELEMENT_FLOAT);
+    CHECK(desktop_view_element(DXGI_FORMAT_R8G8B8A8_UNORM) == SHADOW_ELEMENT_FLOAT);
+    CHECK(desktop_view_element(DXGI_FORMAT_R32_FLOAT) == SHADOW_ELEMENT_FLOAT);
 }
 
 // Desktop raw views start at the console descriptor's base rounded down to 16 bytes: a view covers the
@@ -1578,8 +1616,11 @@ static void test_raw_view_bias() {
     CHECK(translate(a, info));
     CHECK(hlsl_has("uint a_ = min(0u * 0u + (v0 + 0x0u + 0x00000000u), 0x80000000u) + "
                    "((g_descriptor_info.Load(shadow_at(s8 & ~31u) + 32u) >> 8u) & 0xfu);"));
-    CHECK(hlsl_has("{ uint a_ = min(0x10u + 0u, 0x80000000u) + "
+    CHECK(hlsl_has("uint o_ = (0x10u + 0u) & ~3u;"));
+    CHECK(hlsl_has("uint n_ = d2_ * max(st_, 1u);"));
+    CHECK(hlsl_has("uint a_ = min(o_, 0x80000000u) + "
                    "((g_descriptor_info.Load(shadow_at(s8 & ~31u) + 32u) >> 8u) & 0xfu);"));
+    CHECK(hlsl_has("uint v0_ = o_ + 0u < n_ ? b_.Load(a_ + 0u) : 0u;"));
 }
 
 // Every kind of buffer view the title makes is an unordered access view on desktop, but typed views of

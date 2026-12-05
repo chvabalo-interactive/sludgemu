@@ -121,7 +121,7 @@ static DxilResource raw_uav_u0() {
 // Program A/B: out[tid] = tid * 3 + 1 through a root UAV or a heap UAV.
 static bool build_store_cs(bool from_heap, DxilHashMode hash, DxilBytes* out) {
     Builder b = builder_begin();
-    DxilValue main = dxil_function_define(b.m, "main");
+    DxilValue main = dxil_function_define(b.m, "main", 0);
     DxilResource uav = raw_uav_u0();
     DxilValue h = raw_uav_handle(b, uav, from_heap);
     DxilValue tid = thread_id_x(b);
@@ -154,7 +154,7 @@ static bool build_store16_cs(DxilHashMode hash, DxilBytes* out) {
     Builder b = builder_begin();
     DxilModule* m = b.m;
     DxilType i16 = dxil_type_int(m, 16);
-    DxilValue main = dxil_function_define(m, "main");
+    DxilValue main = dxil_function_define(m, "main", 0);
     DxilResource uav = raw_uav_u0();
     DxilValue h = raw_uav_handle(b, uav, false);
     DxilValue tid = thread_id_x(b);
@@ -212,7 +212,7 @@ static void store_output(Builder& b, u32 element, u32 col, DxilValue value) {
 // VS: SV_Position = POSITION, TEXCOORD = (vertex id, 0, 0, 1).
 static bool build_vs(DxilHashMode hash, DxilBytes* out) {
     Builder b = builder_begin();
-    DxilValue main = dxil_function_define(b.m, "main");
+    DxilValue main = dxil_function_define(b.m, "main", 0);
     DxilValue id = load_input(b, b.i32, 1, 0);
     for (u32 c = 0; c < 4; c++)
         store_output(b, 0, c, load_input(b, b.f32, 0, c));
@@ -234,10 +234,11 @@ static bool build_vs(DxilHashMode hash, DxilBytes* out) {
     return ok;
 }
 
-// PS: SV_Target = TEXCOORD + SV_Position (fast math, as DXC writes HLSL float math).
+// PS: SV_Target = TEXCOORD + SV_Position (fast math, as DXC writes HLSL float math). Shader model 6.7 with
+// helper lanes in wave ops, as translated pixel shaders are.
 static bool build_ps(DxilHashMode hash, DxilBytes* out) {
     Builder b = builder_begin();
-    DxilValue main = dxil_function_define(b.m, "main");
+    DxilValue main = dxil_function_define(b.m, "main", DXIL_FN_WAVE_OPS_INCLUDE_HELPER_LANES);
     for (u32 c = 0; c < 4; c++) {
         DxilValue t = load_input(b, b.f32, 1, c);
         DxilValue p = load_input(b, b.f32, 0, c);
@@ -246,7 +247,8 @@ static bool build_ps(DxilHashMode hash, DxilBytes* out) {
     dxil_ret(b.m);
     DxilShaderDesc d = {};
     d.kind = DXIL_SHADER_PIXEL;
-    d.sm_minor = 6;
+    d.sm_minor = 7;
+    d.wave_ops_include_helper_lanes = true;
     d.inputs = {k_varyings, ARRAY_COUNT(k_varyings)};
     d.outputs = {k_ps_outputs, ARRAY_COUNT(k_ps_outputs)};
     char error[256] = "";
@@ -293,7 +295,7 @@ static bool build_flow_cs(DxilHashMode hash, DxilBytes* out) {
         table_values[k] = dxil_const_i32(m, k_flow_table[k]);
     DxilValue table = dxil_global(m, "table", quad, DXIL_AS_DEFAULT, 4,
                                   dxil_const_aggregate(m, quad, table_values, 4), true);
-    DxilValue main = dxil_function_define(m, "main");
+    DxilValue main = dxil_function_define(m, "main", 0);
     DxilBlock use = dxil_block(m); // written before `def` but dominated by it
     DxilBlock def = dxil_block(m);
     DxilBlock loop = dxil_block(m);
@@ -460,7 +462,7 @@ enum : u32 {
 static bool build_sample_cs(DxilHashMode hash, DxilBytes* out) {
     Builder b = builder_begin();
     DxilModule* m = b.m;
-    DxilValue main = dxil_function_define(m, "main");
+    DxilValue main = dxil_function_define(m, "main", 0);
     DxilResource uav = raw_uav_u0();
     DxilResource info = {};
     info.resource_class = DXIL_CLASS_SRV;
@@ -574,7 +576,7 @@ static bool build_big_cs(u32 steps, DxilBytes* out, double* build_ms) {
     QueryPerformanceCounter(&t0);
     Builder b = builder_begin();
     DxilModule* m = b.m;
-    DxilValue main = dxil_function_define(m, "main");
+    DxilValue main = dxil_function_define(m, "main", 0);
     DxilResource uav = raw_uav_u0();
     DxilValue h = raw_uav_handle(b, uav, false);
     DxilValue tid = thread_id_x(b);
@@ -656,7 +658,7 @@ static const DxilSigElement k_mesh_ps_inputs[] = {
 static bool build_ms(DxilHashMode hash, DxilBytes* out) {
     Builder b = builder_begin();
     DxilModule* m = b.m;
-    DxilValue main = dxil_function_define(m, "main");
+    DxilValue main = dxil_function_define(m, "main", 0);
     DxilBlock vertex = dxil_block(m), after_vertex = dxil_block(m), primitive = dxil_block(m),
               done = dxil_block(m);
     DxilType counts_params[3] = {b.i32, b.i32, b.i32};
@@ -722,7 +724,7 @@ static bool build_ms(DxilHashMode hash, DxilBytes* out) {
 // PS for the mesh shader: SV_Target = SV_Position.
 static bool build_mesh_ps(DxilHashMode hash, DxilBytes* out) {
     Builder b = builder_begin();
-    DxilValue main = dxil_function_define(b.m, "main");
+    DxilValue main = dxil_function_define(b.m, "main", 0);
     for (u32 c = 0; c < 4; c++)
         store_output(b, 0, c, load_input(b, b.f32, 0, c));
     dxil_ret(b.m);
@@ -810,7 +812,7 @@ static bool build_edge_cs(DxilHashMode hash, DxilBytes* out) {
     DxilType binary_params[3] = {b.i32, b.i32, b.i32};
     DxilValue binary = declare(b, "dx.op.binary.i32", READNONE, b.i32, binary_params, 3);
 
-    DxilValue main = dxil_function_define(m, "main");
+    DxilValue main = dxil_function_define(m, "main", 0);
     // Write order = creation order: everything before `def` reads its values as forward references.
     DxilBlock use = dxil_block(m);
     DxilBlock t1 = dxil_block(m), f1 = dxil_block(m), m1 = dxil_block(m);
@@ -976,7 +978,7 @@ static const DxilSigElement k_edge_ps_outputs[] = {
 // VS: SV_Position = POSITION, TEXCOORD = (vertex id, 1), COLOR = (2, 3).
 static bool build_edge_vs(DxilHashMode hash, DxilBytes* out) {
     Builder b = builder_begin();
-    DxilValue main = dxil_function_define(b.m, "main");
+    DxilValue main = dxil_function_define(b.m, "main", 0);
     DxilValue id = load_input(b, b.i32, 1, 0);
     for (u32 c = 0; c < 4; c++)
         store_output(b, 0, c, load_input(b, b.f32, 0, c));
@@ -1002,7 +1004,7 @@ static bool build_edge_vs(DxilHashMode hash, DxilBytes* out) {
 static bool build_edge_ps(DxilHashMode hash, DxilBytes* out) {
     Builder b = builder_begin();
     DxilModule* m = b.m;
-    DxilValue main = dxil_function_define(m, "main");
+    DxilValue main = dxil_function_define(m, "main", 0);
     DxilType sample_params[1] = {b.i32};
     DxilValue sample_index = declare(b, "dx.op.sampleIndex.i32", READNONE, b.i32, sample_params, 1);
     DxilValue si = dxil_cast(m, DXIL_UITOFP, b.f32, op(b, sample_index, OP_SAMPLE_INDEX, nullptr, 0));

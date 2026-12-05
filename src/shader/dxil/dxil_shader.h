@@ -203,6 +203,7 @@ struct DxilShaderDesc {
     // Compute, mesh, amplification.
     u32 numthreads[3];
     u32 wave_size;                 // compute only: [WaveSize(n)], 0 = none
+    bool wave_ops_include_helper_lanes; // pixel only, shader model 6.7 on: [WaveOpsIncludeHelperLanes]
     const DxilResource* resources; // root-bound resources, any order (ids count per class in this order)
     u32 resource_count;
     DxilSignature inputs;

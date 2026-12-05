@@ -54,7 +54,7 @@
 #include "shader/translate.h"
 #include "shader/translate_ir.h"
 
-static ShaderTarget g_target = {32, 32};
+static ShaderTarget g_target = {32, 32, true};
 
 int dxil_all_command(int argc, char** argv, const ShaderTarget& target); // shader_tool_dxil.cpp
 
