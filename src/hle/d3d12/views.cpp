@@ -7,6 +7,7 @@
 #include "common/log.h"
 #include "gpu/formats.h"
 #include "gpu/gpu_window.h"
+#include "hle/d3d12/command_fixups.h"
 #include "hle/d3d12/d3d12_objects.h"
 #include "hle/d3d12/texture_sync.h"
 #include "hle/d3d12/view_records.h"
@@ -939,13 +940,33 @@ void WINAPI device_create_sampler(ConsoleDevice* self, const D3D12_SAMPLER_DESC*
     if (!desc || !console_descriptor_slots(dest.ptr, 1, &slot))
         return;
     (void)self;
+    // Made valid for desktop first (console_sanitize_sampler); the description shares its fields with the
+    // newer one, which has flags too.
+    D3D12_SAMPLER_DESC2 d2 = {};
+    d2.Filter = desc->Filter;
+    d2.AddressU = desc->AddressU;
+    d2.AddressV = desc->AddressV;
+    d2.AddressW = desc->AddressW;
+    d2.MipLODBias = desc->MipLODBias;
+    d2.MaxAnisotropy = desc->MaxAnisotropy;
+    d2.ComparisonFunc = desc->ComparisonFunc;
+    d2.MinLOD = desc->MinLOD;
+    d2.MaxLOD = desc->MaxLOD;
+    console_sanitize_sampler(&d2, gpu_aniso_point_mip());
+    D3D12_SAMPLER_DESC d = *desc;
+    d.Filter = d2.Filter;
+    d.MipLODBias = d2.MipLODBias;
+    d.MaxAnisotropy = d2.MaxAnisotropy;
+    d.ComparisonFunc = d2.ComparisonFunc;
+    d.MinLOD = d2.MinLOD;
+    d.MaxLOD = d2.MaxLOD;
     // Samplers go through view records: a sampler slot is all marker, so copies can't carry the sampler.
     ViewKey key;
     memset(&key, 0, sizeof(key));
     key.type_word = (u32)slot.type | DESCRIPTOR_MARKER_RECORD;
     key.view = VIEW_KEY_SAMPLER;
-    static_assert(sizeof(*desc) <= VIEW_KEY_DESC_BYTES, "view key holds the description");
-    memcpy(key.desc, desc, sizeof(*desc));
+    static_assert(sizeof(d) <= VIEW_KEY_DESC_BYTES, "view key holds the description");
+    memcpy(key.desc, &d, sizeof(d));
     finish_record_write(slot, key);
 }
 
@@ -1203,6 +1224,7 @@ void WINAPI device_create_sampler_x(ConsoleDevice* self, const ConsoleSamplerDes
         return;
     (void)self;
     D3D12_SAMPLER_DESC2 d = desktop_sampler_desc(*desc);
+    console_sanitize_sampler(&d, gpu_aniso_point_mip());
     ViewKey key;
     memset(&key, 0, sizeof(key));
     key.type_word = (u32)slot.type | DESCRIPTOR_MARKER_RECORD;

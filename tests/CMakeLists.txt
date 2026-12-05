@@ -29,6 +29,7 @@ add_executable(sludgemu_tests
     indirect_check_test.cpp
     view_records_test.cpp
     placed_targets_test.cpp
+    command_fixups_test.cpp
     ${PROJECT_SOURCE_DIR}/src/common/log.cpp
     ${PROJECT_SOURCE_DIR}/src/core/memory.cpp
     ${PROJECT_SOURCE_DIR}/src/core/memory_tracking.cpp
@@ -49,6 +50,7 @@ add_executable(sludgemu_tests
     ${PROJECT_SOURCE_DIR}/src/hle/d3d12/view_records.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/d3d12/placed_targets.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/d3d12/command_args.cpp
+    ${PROJECT_SOURCE_DIR}/src/hle/d3d12/command_fixups.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/audio/xapu.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/audio/xdsp.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/audio/xma.cpp

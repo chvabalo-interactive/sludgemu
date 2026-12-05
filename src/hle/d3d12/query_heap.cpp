@@ -1,14 +1,24 @@
 // Console ID3D12QueryHeap.
 
+#include <stdlib.h>
+
 #include "common/log.h"
+#include "gpu/gpu.h"
+#include "gpu/timestamps.h"
 #include "hle/d3d12/d3d12_objects.h"
 #include "hle/d3d12/d3d12_tables.h"
 
 static const GUID* const k_query_heap_iids[] = {&__uuidof(ID3D12Object), &__uuidof(ID3D12DeviceChild),
                                                 &__uuidof(ID3D12Pageable), &__uuidof(ID3D12QueryHeap)};
 
+static void query_heap_destroy(void* object);
+
 static const ConsoleClass k_query_heap_class = {"ID3D12QueryHeap", k_query_heap_iids,
-                                                ARRAY_COUNT(k_query_heap_iids), nullptr};
+                                                ARRAY_COUNT(k_query_heap_iids), query_heap_destroy};
+
+static void query_heap_destroy(void* object) {
+    free((void*)((ConsoleQueryHeap*)object)->tainted);
+}
 
 static void* const* g_query_heap_table = nullptr;
 
@@ -34,6 +44,7 @@ static D3D12_QUERY_HEAP_TYPE desktop_query_heap_type(u32 type) {
 }
 
 void console_query_heap_init() {
+    gpu_timestamps_init(gpu_device()); // for timestamp value writes (command_list_work.cpp)
     g_query_heap_table = console_build_table("ID3D12QueryHeap", k_query_heap_entries,
                                              ARRAY_COUNT(k_query_heap_entries), nullptr, 0);
 }
@@ -64,5 +75,12 @@ HRESULT console_create_query_heap(ConsoleDevice* device, const D3D12_QUERY_HEAP_
                                                               g_query_heap_table, desktop);
     heap->desc = *desc;
     heap->desktop = desktop;
+    // Occlusion queries can be tainted by skipped draws (see console_visible_query_result).
+    heap->tainted = nullptr;
+    if (d.Type == D3D12_QUERY_HEAP_TYPE_OCCLUSION) {
+        heap->tainted = (volatile long*)calloc((desc->Count + 31) / 32 + 1, sizeof(long));
+        if (!heap->tainted)
+            LOG_W("d3d12", "no memory for the taint bits of %u occlusion queries", desc->Count);
+    }
     return console_return(heap, iid, out);
 }

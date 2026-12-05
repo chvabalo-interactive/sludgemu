@@ -25,6 +25,7 @@
 #include "gpu/gpu.h"
 #include "gpu/shader_programs.h"
 #include "hle/d3d12/barriers.h"
+#include "hle/d3d12/command_fixups.h"
 #include "hle/d3d12/console_iids.h"
 #include "hle/d3d12/d3d12_tables.h"
 #include "hle/d3d12/deferred_dispatch.h"
@@ -589,6 +590,7 @@ static HRESULT WINAPI list_reset_x(ConsoleCommandList* self, ConsoleCommandAlloc
     // A new recording: desktop D3D12 lets it run while the last one still does.
     self->submitted_slot = GPU_NO_QUEUE;
     self->open_queries = 0;
+    self->open_occlusion_count = 0;
     InterlockedIncrement(&g_root_view_epoch); // root views resolved before are resolved again
     memset(&self->state, 0, sizeof(self->state));
     self->table_count = 0;
@@ -636,14 +638,19 @@ static void WINAPI list_barrier(ConsoleCommandList* self, UINT count, const D3D1
 }
 
 // Console cache flushes and pipeline waits; on desktop, a barrier covering everything.
-static void WINAPI list_sync_x(ConsoleCommandList* self, UINT, UINT, UINT64, SIZE_T) {
+// Console cache flushes and pipeline waits; on desktop, a barrier covering everything, or nothing for
+// flags desktop drivers handle themselves (see console_sync_needs_barrier): titles issue instruction
+// cache invalidations on their own, which would otherwise drain the GPU for nothing.
+static void WINAPI list_sync_x(ConsoleCommandList* self, UINT flags, UINT, UINT64, SIZE_T) {
     list_end_indirect_batch(self);
-    console_record_full_barrier(self->desktop);
+    if (console_sync_needs_barrier(flags))
+        console_record_full_barrier(self->desktop);
 }
 
-static void WINAPI list_flush_pipeline_x(ConsoleCommandList* self, UINT, UINT64, SIZE_T) {
+static void WINAPI list_flush_pipeline_x(ConsoleCommandList* self, UINT flags, UINT64, SIZE_T) {
     list_end_indirect_batch(self);
-    console_record_full_barrier(self->desktop);
+    if (console_flush_needs_barrier(flags))
+        console_record_full_barrier(self->desktop);
 }
 
 // The GPU waits until a value in memory compares as asked. Titles wait for counters (fences

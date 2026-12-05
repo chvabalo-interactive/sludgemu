@@ -147,6 +147,8 @@ add_executable(sludgemu WIN32
     hle/d3d12/deferred_dispatch.cpp
     hle/d3d12/command_args.h
     hle/d3d12/command_args.cpp
+    hle/d3d12/command_fixups.h
+    hle/d3d12/command_fixups.cpp
     hle/d3d12/barriers.h
     hle/d3d12/barriers.cpp
     hle/d3d12/queue_backlog.h
@@ -175,6 +177,8 @@ add_executable(sludgemu WIN32
     gpu/texture_untile.cpp
     gpu/indirect_check.h
     gpu/indirect_check.cpp
+    gpu/timestamps.h
+    gpu/timestamps.cpp
     gpu/gpu_window.h
     gpu/address_directory.cpp
     gpu/gpu_window.cpp
@@ -244,6 +248,7 @@ sludge_shader(sludgemu gpu/shaders/present.hlsl ps_main ps_6_0 present_ps)
 sludge_shader(sludgemu gpu/shaders/untile.hlsl cs_main cs_6_0 untile_cs)
 sludge_shader(sludgemu gpu/shaders/indirect_check.hlsl cs_main cs_6_0 indirect_check_cs)
 sludge_shader(sludgemu gpu/shaders/indirect_check.hlsl cs_main cs_6_0 indirect_check_wide_cs WIDE_DISPATCH_X)
+sludge_shader(sludgemu gpu/shaders/timestamp_convert.hlsl cs_main cs_6_0 timestamp_convert_cs)
 target_include_directories(sludgemu PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 
 # The shader cache generation: a hash of every source that can change what a translated program comes

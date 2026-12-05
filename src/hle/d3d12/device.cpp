@@ -4,6 +4,7 @@
 #include "hle/d3d12/device.h"
 
 #include <stddef.h>
+#include <stdio.h>
 
 #include "common/log.h"
 #include "gpu/address_directory.h"
@@ -314,6 +315,25 @@ static const ConsoleEntry k_device_impl[] = {
     CONSOLE_ENTRY(133, device_create_placed_resource_x1),
 };
 
+// The GPU timeout detection settings (TdrLevel, TdrDelay in seconds), logged once: compiling or running
+// translated work can keep the GPU busy longer than games made for the desktop do, and a device removed
+// for a timeout reads differently with a raised delay or detection off. Absent values are Windows'
+// defaults (recovery on, 2 s).
+static void log_timeout_detection() {
+    const wchar_t* key = L"System\\CurrentControlSet\\Control\\GraphicsDrivers";
+    DWORD level = 0, delay = 0, size = sizeof(DWORD);
+    bool has_level = RegGetValueW(HKEY_LOCAL_MACHINE, key, L"TdrLevel", RRF_RT_REG_DWORD, nullptr, &level,
+                                  &size) == ERROR_SUCCESS;
+    size = sizeof(DWORD);
+    bool has_delay = RegGetValueW(HKEY_LOCAL_MACHINE, key, L"TdrDelay", RRF_RT_REG_DWORD, nullptr, &delay,
+                                  &size) == ERROR_SUCCESS;
+    char level_text[16], delay_text[16];
+    snprintf(level_text, sizeof(level_text), "%lu", (unsigned long)level);
+    snprintf(delay_text, sizeof(delay_text), "%lu s", (unsigned long)delay);
+    LOG_I("d3d12", "GPU timeout detection: TdrLevel %s, TdrDelay %s", has_level ? level_text : "unset (recover)",
+          has_delay ? delay_text : "unset (2 s)");
+}
+
 HRESULT console_create_device(void* adapter, const ConsoleDeviceParams* params, REFIID iid, void** out) {
     if (!params)
         return E_INVALIDARG;
@@ -325,6 +345,7 @@ HRESULT console_create_device(void* adapter, const ConsoleDeviceParams* params, 
         ID3D12Device13* desktop = gpu_device();
         if (!desktop)
             return DXGI_ERROR_UNSUPPORTED;
+        log_timeout_detection();
         // This file's entries and device_x.cpp's in one table.
         static ConsoleEntry s_entries[ARRAY_COUNT(k_device_impl) + 128];
         u32 n = 0;

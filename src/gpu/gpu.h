@@ -34,6 +34,8 @@ bool gpu_format_texture_viewable(DXGI_FORMAT format);
 // Whether the device takes castable formats of other format families with the same element size
 // (D3D12 relaxed format casting; after gpu_device()).
 bool gpu_relaxed_format_casting();
+// Whether the device has anisotropic filters with point mip filtering (D3D12 OPTIONS19; after gpu_device()).
+bool gpu_aniso_point_mip();
 
 // The device's driver: a hash of the adapter's model (vendor, device, subsystem, revision) and the user
 // mode driver's version, which changes with every driver update (after gpu_device(); 0 without one).
@@ -61,6 +63,9 @@ bool gpu_device_lost(HRESULT hr);
 #define GPU_NO_QUEUE 0xffffffffu
 u32 gpu_queue_register(ID3D12CommandQueue* queue);
 void gpu_queue_unregister(u32 slot);
+// A GPU timestamp of a registered graphics or compute queue, the frequency it counts at and the
+// performance counter at the same time (GetClockCalibration). False without such a queue.
+bool gpu_clock_calibration(u64* gpu, u64* gpu_frequency, u64* cpu);
 u64 gpu_queue_submitted(u32 slot); // returns the submission's number
 // Executes `lists` (none: a submission of nothing) on `queue`, registered in `slot`, and counts the
 // submission in one step, so a retire point taken meanwhile includes work already handed to the queue.

@@ -17,6 +17,7 @@ static bool g_int64_image_atomics = false;
 static bool g_typed_uav_load[256]; // by DXGI format
 static bool g_texture_view[256];   // by DXGI format
 static bool g_relaxed_format_casting = false;
+static bool g_aniso_point_mip = false;
 
 void gpu_set_options(const GpuOptions& options) {
     g_options = options;
@@ -76,6 +77,11 @@ static bool check_features(ID3D12Device* device) {
         loads += g_typed_uav_load[f];
     }
     LOG_I("gpu", "%u formats load through typed unordered access views", loads);
+    // Optional: anisotropic filters with point mip filtering (console samplers have them; elsewhere such
+    // samplers filter mips linearly, see console_sanitize_sampler).
+    D3D12_FEATURE_DATA_D3D12_OPTIONS19 o19 = {};
+    g_aniso_point_mip = SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS19, &o19, sizeof(o19))) &&
+                        o19.AnisoFilterWithPointMipSupported;
     return true;
 }
 
@@ -93,6 +99,10 @@ bool gpu_format_texture_viewable(DXGI_FORMAT format) {
 
 bool gpu_relaxed_format_casting() {
     return g_relaxed_format_casting;
+}
+
+bool gpu_aniso_point_mip() {
+    return g_aniso_point_mip;
 }
 
 // The wave sizes the device runs, for shader translation: compute programs run console waves lane for
@@ -473,6 +483,27 @@ u32 gpu_queue_register(ID3D12CommandQueue* queue) {
         fence->Release();
     }
     return slot;
+}
+
+bool gpu_clock_calibration(u64* gpu, u64* gpu_frequency, u64* cpu) {
+    // A graphics or compute queue: their timestamps are the ones titles get (copy queues may count at
+    // another frequency). Held by a reference while asked, outside the lock: the kernel call takes a while.
+    ID3D12CommandQueue* queue = nullptr;
+    AcquireSRWLockShared(&g_submit_lock);
+    for (u32 q = 0; q < GPU_MAX_QUEUES && !queue; q++) {
+        ID3D12CommandQueue* candidate = g_queues[q].queue;
+        if (candidate && candidate->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_COPY) {
+            queue = candidate;
+            queue->AddRef();
+        }
+    }
+    ReleaseSRWLockShared(&g_submit_lock);
+    if (!queue)
+        return false;
+    bool ok = SUCCEEDED(queue->GetTimestampFrequency(gpu_frequency)) &&
+              SUCCEEDED(queue->GetClockCalibration(gpu, cpu));
+    queue->Release();
+    return ok;
 }
 
 void gpu_queue_unregister(u32 slot) {

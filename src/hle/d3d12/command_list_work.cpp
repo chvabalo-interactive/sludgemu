@@ -3,9 +3,12 @@
 
 #include "common/log.h"
 #include "gpu/formats.h"
+#include "gpu/gpu_window.h"
 #include "gpu/indirect_check.h"
+#include "gpu/timestamps.h"
 #include "hle/d3d12/barriers.h"
 #include "hle/d3d12/command_args.h"
+#include "hle/d3d12/command_fixups.h"
 #include "hle/d3d12/command_list.h"
 #include "hle/d3d12/deferred_dispatch.h"
 
@@ -17,11 +20,43 @@ static D3D12_GPU_VIRTUAL_ADDRESS translate(u64 address, u64 size, GpuAccess acce
     return out->desktop_address;
 }
 
+// --- counters ----------------------------------------------------------------------------------------
+
+static volatile long g_tainted_queries; // occlusion queries tainted by skipped draws
+
+// The counters of the commands in this file (at most every 10 s, when something moved).
+static void report_counts() {
+    static volatile LONG64 s_next = 0;
+    LONG64 now = (LONG64)GetTickCount64();
+    LONG64 next = s_next;
+    if (now < next || InterlockedCompareExchange64(&s_next, now + 10000, next) != next)
+        return;
+    long tainted = InterlockedExchange(&g_tainted_queries, 0);
+    u32 gpu_stamps, system_stamps;
+    gpu_timestamp_counts(&gpu_stamps, &system_stamps);
+    if (tainted || gpu_stamps || system_stamps)
+        LOG_I("d3d12",
+              "last 10 s: %ld occlusion queries resolved as visible (draws skipped inside them), %u GPU and "
+              "%u system timestamp writes",
+              tainted, gpu_stamps, system_stamps);
+}
+
 // --- draws and dispatches ----------------------------------------------------------------------------
 
 // Rows of SHADER_MESH_GROUP_ROW groups a split mesh dispatch launches at a time: desktop dispatches take
 // at most 2^22 groups.
 #define MESH_SPLIT_ROWS 64
+
+// A draw skipped: the occlusion queries open around it would count fewer samples than on console, so
+// they resolve as visible (see console_visible_query_result).
+static void skip_draw(ConsoleCommandList* self) {
+    self->skipped_draws++;
+    for (u32 i = 0; i < self->open_occlusion_count; i++) {
+        ConsoleCommandList::OpenOcclusion& q = self->open_occlusion[i];
+        if (q.heap->tainted && !InterlockedBitTestAndSet(&q.heap->tainted[q.index / 32], q.index % 32))
+            InterlockedIncrement(&g_tainted_queries);
+    }
+}
 
 // Sets a desktop pipeline and its signature on the list for a draw or dispatch, then the user data.
 static void bind_pipeline(ConsoleCommandList* self, bool graphics, ID3D12PipelineState* desktop,
@@ -52,7 +87,7 @@ static bool prepare(ConsoleCommandList* self, bool graphics, bool mesh = false) 
     if (graphics && s.pipeline && s.pipeline->mesh != mesh) {
         LOG_W_ONCE("d3d12", "%s with a %s pipeline skipped", mesh ? "DispatchMesh" : "a draw",
                    mesh ? "vertex" : "mesh");
-        self->skipped_draws++;
+        skip_draw(self);
         return false;
     }
     ID3D12RootSignature* signature = nullptr;
@@ -76,7 +111,10 @@ static bool prepare(ConsoleCommandList* self, bool graphics, bool mesh = false) 
     if (!desktop) {
         if (!building)
             console_pipeline_report_skip(s.pipeline, graphics);
-        self->skipped_draws++;
+        if (graphics)
+            skip_draw(self);
+        else
+            self->skipped_draws++;
         return false;
     }
     bind_pipeline(self, graphics, desktop, signature);
@@ -167,8 +205,14 @@ static void WINAPI list_dispatch(ConsoleCommandList* self, UINT x, UINT y, UINT 
     }
 }
 
-// The flags tune console wave launch.
-static void WINAPI list_dispatch_x(ConsoleCommandList* self, UINT x, UINT y, UINT z, UINT) {
+// The flags tune console wave launch, except 0x20 (counts of threads, not groups) and 0x4 (groups start at
+// 0), which aren't carried out yet: each set of flags is named once.
+static void WINAPI list_dispatch_x(ConsoleCommandList* self, UINT x, UINT y, UINT z, UINT flags) {
+    static volatile long logged = 0;
+    if (flags && !(InterlockedOr(&logged, (long)flags) & (long)flags))
+        LOG_W("d3d12", "DispatchX of %u x %u x %u with flags 0x%x (0x20: counts of threads, carried out as "
+                       "groups; 0x4: groups start at 0; others tune wave launch)",
+              x, y, z, flags);
     list_dispatch(self, x, y, z);
 }
 
@@ -554,9 +598,12 @@ static void WINAPI list_copy_memory_to_memory_x(ConsoleCommandList* self, UINT64
 static void WINAPI list_clear_depth_stencil_view(ConsoleCommandList* self, D3D12_CPU_DESCRIPTOR_HANDLE view,
                                                  D3D12_CLEAR_FLAGS flags, FLOAT depth, UINT8 stencil,
                                                  UINT count, const D3D12_RECT* rects) {
+    D3D12_CLEAR_FLAGS desktop_flags = console_clear_flags((u32)flags);
+    if (!desktop_flags)
+        return;
     D3D12_CPU_DESCRIPTOR_HANDLE d;
     if (list_cpu_descriptor(view.ptr, 1, &d))
-        self->desktop->ClearDepthStencilView(d, flags, depth, stencil, count, rects);
+        self->desktop->ClearDepthStencilView(d, desktop_flags, depth, stencil, count, rects);
 }
 
 static void WINAPI list_clear_render_target_view(ConsoleCommandList* self, D3D12_CPU_DESCRIPTOR_HANDLE view,
@@ -667,14 +714,67 @@ static void write_bottom_of_pipe(ConsoleCommandList* self, u64 dst, u64 value, u
         list_split(self, LIST_SYNC_SIGNAL, fence, value, 0);
 }
 
+// Flags of 64-bit value writes asking for a clock value in place of the immediate one (which titles
+// pass as 0): bottom-of-pipe writes and top-of-pipe writes have their own bits.
+#define WRITE_BOTTOM_GPU_TIMESTAMP    0x1u
+#define WRITE_BOTTOM_SYSTEM_TIMESTAMP 0x2u
+#define WRITE_TOP_GPU_TIMESTAMP       0x4u
+#define WRITE_TOP_SYSTEM_TIMESTAMP    0x8u
+
+// A 64-bit write of the GPU timestamp (`system`: the system clock) at `dst` (see gpu/timestamps.h),
+// through the page tables and, as other value writes, through a window for the CPU. False (logged
+// once) where it can't be recorded: the caller writes the immediate value instead.
+static bool write_timestamp(ConsoleCommandList* self, u64 dst, bool system) {
+    if (self->type == D3D12_COMMAND_LIST_TYPE_BUNDLE) {
+        LOG_W_ONCE("d3d12", "timestamp write in a bundle (desktop bundles have no queries); it writes 0");
+        return false;
+    }
+    GpuAddress a, w;
+    if (!translate(dst, 8, GPU_WRITE, &a))
+        return false;
+    bool both = gpu_window_translate(dst, 8, &w) && w.desktop_address != a.desktop_address;
+    ID3D12Resource* scratch = nullptr;
+    u64 scratch_offset = 0;
+    if (system && (!self->allocator || !console_allocator_scratch(self->allocator, 8, &scratch, &scratch_offset)))
+        scratch = nullptr; // refused below
+    // The conversion is a dispatch, which predication would skip (query resolves aren't predicated): it
+    // runs unpredicated, and the title's predication is set again after it.
+    ListState& s = self->state;
+    bool unpredicate = system && s.predication;
+    if (unpredicate)
+        self->desktop->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+    bool lost;
+    bool written = gpu_timestamp_write(self->desktop, self->type, system, a, both ? &w : nullptr, scratch,
+                                       scratch_offset, &lost);
+    if (unpredicate)
+        self->desktop->SetPredication(s.predication, s.predication_offset, s.predication_op);
+    if (!written)
+        return false;
+    if (lost) {
+        // The conversion set a compute pipeline and signature of its own: the title's are set again.
+        s.bound = nullptr;
+        s.bound_signature[1] = nullptr;
+        s.user_data_dirty[1] = true;
+    }
+    report_counts();
+    return true;
+}
+
 static void WINAPI list_write_32bit_bottom_of_pipe_x(ConsoleCommandList* self, UINT64 dst, UINT value, UINT,
                                                      UINT) {
     write_bottom_of_pipe(self, dst, value, 1);
 }
 
-static void WINAPI list_write_64bit_bottom_of_pipe_x(ConsoleCommandList* self, UINT64 dst, UINT64 value, UINT,
-                                                     UINT) {
+static void write_64bit_bottom_of_pipe(ConsoleCommandList* self, u64 dst, u64 value, u32 flags) {
+    u32 stamp = flags & (WRITE_BOTTOM_GPU_TIMESTAMP | WRITE_BOTTOM_SYSTEM_TIMESTAMP);
+    if (stamp && write_timestamp(self, dst, !(stamp & WRITE_BOTTOM_GPU_TIMESTAMP)))
+        return;
     write_bottom_of_pipe(self, dst, value, 2);
+}
+
+static void WINAPI list_write_64bit_bottom_of_pipe_x(ConsoleCommandList* self, UINT64 dst, UINT64 value, UINT,
+                                                     UINT flags) {
+    write_64bit_bottom_of_pipe(self, dst, value, flags);
 }
 
 // The sync flags say which caches and stages to wait for: all of them, on desktop.
@@ -684,8 +784,8 @@ static void WINAPI list_write_32bit_bottom_of_pipe_2x(ConsoleCommandList* self, 
 }
 
 static void WINAPI list_write_64bit_bottom_of_pipe_2x(ConsoleCommandList* self, UINT64 dst, UINT64 value,
-                                                      UINT, UINT, UINT) {
-    write_bottom_of_pipe(self, dst, value, 2);
+                                                      UINT, UINT, UINT flags) {
+    write_64bit_bottom_of_pipe(self, dst, value, flags);
 }
 
 // A write once one shader stage of earlier work is done: once all of it is, a little later than the
@@ -699,7 +799,11 @@ static void WINAPI list_write_32bit_top_of_pipe_x(ConsoleCommandList* self, UINT
     write_values(self, dst, &value, 1, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN);
 }
 
-static void WINAPI list_write_64bit_top_of_pipe_x(ConsoleCommandList* self, UINT64 dst, UINT64 value, UINT) {
+static void WINAPI list_write_64bit_top_of_pipe_x(ConsoleCommandList* self, UINT64 dst, UINT64 value,
+                                                  UINT flags) {
+    u32 stamp = flags & (WRITE_TOP_GPU_TIMESTAMP | WRITE_TOP_SYSTEM_TIMESTAMP);
+    if (stamp && write_timestamp(self, dst, !(stamp & WRITE_TOP_GPU_TIMESTAMP)))
+        return;
     u32 halves[2] = {(u32)value, (u32)(value >> 32)};
     write_values(self, dst, halves, 2, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN);
 }
@@ -763,14 +867,28 @@ static void WINAPI list_fill_128bit_x(ConsoleCommandList* self, UINT64 dst, UINT
 
 // --- queries and predication -------------------------------------------------------------------------
 
+// Occlusion queries of a heap with taint bits (hle/d3d12/command_fixups.h).
+static bool occlusion_query(const ConsoleQueryHeap* heap, D3D12_QUERY_TYPE type, UINT index) {
+    return heap->tainted && index < heap->desc.Count &&
+           (type == D3D12_QUERY_TYPE_OCCLUSION || type == D3D12_QUERY_TYPE_BINARY_OCCLUSION);
+}
+
 // Queries begun are counted until they end (timestamps only end): the list isn't split meanwhile for
-// deferred dispatches.
+// deferred dispatches. Occlusion queries start untainted and are kept while open, for skip_draw.
 static void WINAPI list_begin_query(ConsoleCommandList* self, ConsoleQueryHeap* heap, D3D12_QUERY_TYPE type,
                                     UINT index) {
     if (!heap)
         return;
     self->desktop->BeginQuery(heap->desktop, type, index);
     self->open_queries++;
+    if (occlusion_query(heap, type, index)) {
+        InterlockedBitTestAndReset(&heap->tainted[index / 32], index % 32);
+        if (self->open_occlusion_count < ARRAY_COUNT(self->open_occlusion))
+            self->open_occlusion[self->open_occlusion_count++] = {heap, index};
+        else
+            LOG_W_ONCE("d3d12", "more than %u occlusion queries open at once; skipped draws don't taint the rest",
+                       (u32)ARRAY_COUNT(self->open_occlusion));
+    }
 }
 
 static void WINAPI list_end_query(ConsoleCommandList* self, ConsoleQueryHeap* heap, D3D12_QUERY_TYPE type,
@@ -780,16 +898,55 @@ static void WINAPI list_end_query(ConsoleCommandList* self, ConsoleQueryHeap* he
     self->desktop->EndQuery(heap->desktop, type, index);
     if (type != D3D12_QUERY_TYPE_TIMESTAMP && self->open_queries)
         self->open_queries--;
+    for (u32 i = 0; i < self->open_occlusion_count; i++) {
+        if (self->open_occlusion[i].heap == heap && self->open_occlusion[i].index == index) {
+            self->open_occlusion[i] = self->open_occlusion[--self->open_occlusion_count];
+            break;
+        }
+    }
 }
 
+// Tainted occlusion queries resolve as visible (console_visible_query_result): runs of untainted queries
+// are resolved, tainted ones written as immediate values (64 bits each), so no write overlaps another.
 static void WINAPI list_resolve_query_data(ConsoleCommandList* self, ConsoleQueryHeap* heap,
                                            D3D12_QUERY_TYPE type, UINT start, UINT count, void* dst,
                                            UINT64 dst_offset) {
     list_end_indirect_batch(self);
     u64 base;
     ID3D12Resource* d = list_resource(dst, &base, GPU_WRITE); // the CPU reads it back through a download
-    if (heap && d)
+    if (!heap || !d)
+        return;
+    if (!count || !occlusion_query(heap, type, start) || start + count > heap->desc.Count) {
         self->desktop->ResolveQueryData(heap->desktop, type, start, count, d, base + dst_offset);
+        return;
+    }
+    u64 visible = console_visible_query_result(type);
+    u64 at = d->GetGPUVirtualAddress() + base + dst_offset;
+    for (u32 i = start, end = start + count; i < end;) {
+        bool tainted;
+        u32 run_end = console_query_run(heap->tainted, i, end, &tainted);
+        u64 offset = (u64)(i - start) * 8;
+        if (!tainted) {
+            self->desktop->ResolveQueryData(heap->desktop, type, i, run_end - i, d, base + dst_offset + offset);
+        } else {
+            // Batched: while pipelines build, most queries of a resolve can be tainted.
+            D3D12_WRITEBUFFERIMMEDIATE_PARAMETER params[64];
+            u32 n = 0;
+            for (u32 q = i; q < run_end; q++) {
+                u64 slot = at + offset + (u64)(q - i) * 8;
+                params[n++] = {slot, (u32)visible};
+                params[n++] = {slot + 4, (u32)(visible >> 32)};
+                if (n == ARRAY_COUNT(params)) {
+                    self->desktop->WriteBufferImmediate(n, params, nullptr);
+                    n = 0;
+                }
+            }
+            if (n)
+                self->desktop->WriteBufferImmediate(n, params, nullptr);
+        }
+        i = run_end;
+    }
+    report_counts();
 }
 
 static void WINAPI list_set_predication(ConsoleCommandList* self, void* buffer, UINT64 offset,

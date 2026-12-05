@@ -182,6 +182,7 @@ struct ConsoleRootSignature;
 struct ViewKey;
 struct ConsoleFence;
 struct ConsolePipelineState;
+struct ConsoleQueryHeap;
 
 // The output formats a draw renders to: desktop pipelines are made per set.
 struct PipelineOutputs {
@@ -324,6 +325,12 @@ struct ConsoleCommandList {
     // Queries begun and not ended: a desktop list can't be split inside one (it wouldn't close), so
     // dispatches wait for their pipeline there rather than be deferred.
     u32 open_queries;
+    // Occlusion queries begun and not ended (the first few): draws skipped meanwhile taint them.
+    struct OpenOcclusion {
+        ConsoleQueryHeap* heap;
+        u32 index;
+    } open_occlusion[8];
+    u32 open_occlusion_count;
     // The open batch of indirect record checks (list_execute_indirect, gpu/indirect_check.h): its table in
     // the allocator's upload memory (null: none open), the entries put and what fits. Ended wherever later
     // work could change what indirect records hold (list_end_indirect_batch).
@@ -649,6 +656,9 @@ struct ConsoleQueryHeap {
 
     D3D12_QUERY_HEAP_DESC desc; // as the title asked for it
     ID3D12QueryHeap* desktop;
+    // Occlusion heaps: a bit per query, set while a skipped draw tainted it (console_visible_query_result).
+    // Begin clears it, resolves read it. Set from any recording thread (interlocked).
+    volatile long* tainted;
 };
 
 // A command signature: the layout of indirect arguments. Console layouts can include arguments

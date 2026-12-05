@@ -944,6 +944,7 @@ void test_shader_graphics();
 void test_indirect_check();
 void test_view_records();
 void test_placed_targets();
+void test_command_fixups();
 
 int main() {
     log_init(nullptr, LOG_LEVEL_WARN);
@@ -993,6 +994,7 @@ int main() {
     test_indirect_check();
     test_view_records();
     test_placed_targets();
+    test_command_fixups();
     printf("%s (%d failures)\n", g_failures ? "FAILED" : "passed", g_failures);
     return g_failures;
 }

@@ -1,0 +1,59 @@
+#pragma once
+
+#include <windows.h>
+#include <d3d12.h>
+
+#include "common/types.h"
+
+// Console command arguments desktop D3D12 takes differently: the decisions alone, without console objects,
+// so tests run them. command_list.cpp, command_list_work.cpp and views.cpp apply them.
+
+// --- cache and pipeline syncs ------------------------------------------------------------------------
+
+// Whether console sync flags (SyncTopOfPipeX / SyncBottomOfPipeX) ask for something a desktop barrier
+// does. On desktop, the driver keeps caches coherent from barriers alone, so a console sync is either a
+// full barrier or nothing:
+// - waits for earlier work (shader stage partial flushes, idle, colour/depth data and metadata flushes,
+//   stream-out flushes) order it before later work;
+// - write-backs and invalidations of data caches (shader caches at every level, render-backend
+//   coherency) make earlier writes visible to later reads, which titles pair with a wait they did before;
+// - command processor syncs (prefetch parser with micro engine, CP DMA) order front-end memory reads
+//   (indirect arguments, predication) after earlier writes.
+// Instruction cache invalidation changes nothing on desktop (translated programs never come from GPU
+// writes), and the range/margin/volatile bits only narrow other cache operations.
+bool console_sync_needs_barrier(u32 sync_flags);
+// The same for FlushPipelineX's flush flags: there the instruction cache invalidation and the engine
+// selectors (which command processor engine runs the flush) do nothing on desktop.
+bool console_flush_needs_barrier(u32 flush_flags);
+
+// --- depth-stencil clears ----------------------------------------------------------------------------
+
+// The desktop flags of a console ClearDepthStencilView: depth and stencil; console-only bits above them
+// tune how the console clears. 0: nothing to clear (desktop refuses a clear without flags).
+D3D12_CLEAR_FLAGS console_clear_flags(u32 flags);
+
+// --- samplers ----------------------------------------------------------------------------------------
+
+// Makes a sampler description from a title valid for desktop D3D12, which removes the device for invalid
+// ones where console hardware takes any bits:
+// - anisotropic filters with point mip filtering only where the device has them (`aniso_point_mip`,
+//   D3D12 OPTIONS19); elsewhere they filter mips linearly, the closest look;
+// - filters without comparison get comparison function NEVER, whatever the title left there (console
+//   samplers carry one for comparison instructions only; desktop validates it);
+// - NaN LOD limits become the widest range, infinite ones the largest finite values, and the largest mip
+//   is never below the smallest;
+// - the mip LOD bias stays within desktop limits (NaN: none);
+// - the anisotropy is 1 to 16.
+void console_sanitize_sampler(D3D12_SAMPLER_DESC2* d, bool aniso_point_mip);
+
+// --- occlusion queries around skipped draws ----------------------------------------------------------
+
+// Occlusion queries open while the recording skipped a draw (its pipeline was still building or can't
+// be made) count fewer samples than the console would: objects tested that way would vanish while
+// pipelines build. Such queries are tainted, and resolve to this instead of their result: an occlusion
+// query to more samples than any target has (visible), a binary one to 1.
+u64 console_visible_query_result(D3D12_QUERY_TYPE type);
+
+// Taint bits, a bit per query in words of 32. The end of the run of queries starting at `at` (before
+// `end`) that are all tainted or all not, and which (`*tainted`).
+u32 console_query_run(const volatile long* bits, u32 at, u32 end, bool* tainted);
