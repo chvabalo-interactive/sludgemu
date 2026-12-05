@@ -32,7 +32,12 @@ struct IndirectTest {
     ID3D12PipelineState* mesh;
     ID3D12PipelineState* draw;
     ID3D12Resource* indices; // INDEX_COUNT 16-bit indices
+    ID3D12Resource* table;   // upload heap: a batch table, then filler for the scratch
+    u8* table_mapped;
 };
+
+// Bytes of the batch table buffer; its second half holds the filler.
+#define TABLE_BYTES KiB(64)
 
 #define INDEX_COUNT 100
 
@@ -102,6 +107,10 @@ static bool setup(IndirectTest& t) {
                        D3D12_RESOURCE_STATE_COMMON, 256);
     t.readback =
         buffer(d, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, 256);
+    t.table = buffer(d, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ,
+                     TABLE_BYTES);
+    if (!t.table || FAILED(t.table->Map(0, nullptr, (void**)&t.table_mapped)))
+        return false;
     if (!t.records || !t.title || !t.indices || !t.scratch || !t.counter || !t.readback ||
         FAILED(t.records->Map(0, nullptr, (void**)&t.mapped)) ||
         FAILED(t.readback->Map(0, nullptr, (void**)&t.read)))
@@ -161,6 +170,7 @@ static bool setup(IndirectTest& t) {
 }
 
 static void teardown(IndirectTest& t) {
+    release(t.table);
     release(t.indices);
     release(t.mesh);
     release(t.draw);
@@ -179,6 +189,7 @@ static void teardown(IndirectTest& t) {
 static ID3D12CommandSignature* signature_for(ID3D12Device* d, IndirectCheckKind kind) {
     D3D12_INDIRECT_ARGUMENT_DESC argument = {};
     argument.Type = kind == INDIRECT_CHECK_DRAW_INDEXED ? D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED
+                    : kind == INDIRECT_CHECK_DRAW       ? D3D12_INDIRECT_ARGUMENT_TYPE_DRAW
                     : kind == INDIRECT_CHECK_DISPATCH   ? D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH
                                                         : D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH;
     D3D12_COMMAND_SIGNATURE_DESC desc = {};
@@ -243,7 +254,7 @@ static u32 run(IndirectTest& t, IndirectCheckKind kind, const u32* records, u32 
         t.list->SetComputeRootUnorderedAccessView(0, t.counter->GetGPUVirtualAddress());
     } else {
         t.list->SetGraphicsRootSignature(t.signature);
-        t.list->SetPipelineState(kind == INDIRECT_CHECK_DRAW_INDEXED ? t.draw : t.mesh);
+        t.list->SetPipelineState(kind == INDIRECT_CHECK_DISPATCH_MESH ? t.mesh : t.draw);
         t.list->SetGraphicsRootUnorderedAccessView(0, t.counter->GetGPUVirtualAddress());
         D3D12_INDEX_BUFFER_VIEW ib = {t.indices->GetGPUVirtualAddress(), INDEX_COUNT * 2,
                                       DXGI_FORMAT_R16_UINT};
@@ -270,7 +281,7 @@ static u32 run(IndirectTest& t, IndirectCheckKind kind, const u32* records, u32 
     sig->Release();
     if (!done)
         return ~0u;
-    if (kind != INDIRECT_CHECK_DRAW_INDEXED)
+    if (kind != INDIRECT_CHECK_DRAW_INDEXED && kind != INDIRECT_CHECK_DRAW)
         return t.read[0];
     D3D12_QUERY_DATA_PIPELINE_STATISTICS s;
     memcpy(&s, (const u8*)t.read + 64, sizeof(s));
@@ -299,6 +310,157 @@ static void expect(IndirectTest& t, const char* what, IndirectCheckKind kind, co
     }
     for (u32 k = 0; k < INDIRECT_CHECK_KINDS; k++)
         CHECK(k == kind || delta[k] == 0);
+}
+
+// Several ExecuteIndirects checked by one batch pass (gpu_indirect_check_batch_begin), each reading its own
+// records (two kinds, with and without a count buffer) and its own copies: what ran and what was zeroed
+// must be what separate checks give. The copies are filled with other records first, so ExecuteIndirects
+// reading copies the pass didn't write run the wrong work.
+static void expect_batched(IndirectTest& t) {
+    const u32 big = 0x33800000;
+    // Title records: at 0, 256, 512 (dispatches, 12 bytes apart) and 768 (draws, 16 bytes apart).
+    const u32 a[] = {2, 3, 1, 0x38f4, big, big};              // 6 groups, one zeroed
+    const u32 b[] = {1, 1, 1, 0x38f4, big, big};              // a count of 1: 1 group
+    const u32 c[] = {(1u << 20) + 1, 1, 1};                   // zeroed
+    const u32 d[] = {100, 1, 0, 0, 0x34800000, 0x38f4, 0, 0}; // 100 vertices, one zeroed
+    memset(t.mapped, 0, RECORDS_BYTES);
+    memcpy(t.mapped, a, sizeof(a));
+    memcpy(t.mapped + 256, b, sizeof(b));
+    memcpy(t.mapped + 512, c, sizeof(c));
+    memcpy(t.mapped + 768, d, sizeof(d));
+    u32 count_at = RECORDS_BYTES - 256;
+    u32 one = 1;
+    memcpy(t.mapped + count_at, &one, 4);
+    // Filler: records of 3s (27 groups per dispatch, 9 vertices per draw).
+    u32* filler = (u32*)(t.table_mapped + TABLE_BYTES / 2);
+    for (u32 i = 0; i < KiB(4) / 4; i++)
+        filler[i] = 3;
+    u64 base = t.title->GetGPUVirtualAddress();
+
+    struct Case {
+        IndirectCheckKind kind;
+        u32 at;
+        u32 stride;
+        u32 max_count;
+        bool counted;
+        u64 offset;
+    };
+    const Case cases[] = {
+        {INDIRECT_CHECK_DISPATCH, 0, 12, 2, false, 256},
+        {INDIRECT_CHECK_DISPATCH, 256, 12, 2, true, 1024},
+        {INDIRECT_CHECK_DISPATCH, 512, 12, 1, false, 2048},
+        {INDIRECT_CHECK_DRAW, 768, 16, 2, false, 3072},
+    };
+    IndirectCheckStats stats_before, stats_after;
+    gpu_indirect_check_stats(&stats_before);
+    u32 before[INDIRECT_CHECK_KINDS], delta[INDIRECT_CHECK_KINDS];
+    gpu_indirect_check_counts(before);
+    ID3D12CommandSignature* dispatch = signature_for(t.g.device, INDIRECT_CHECK_DISPATCH);
+    ID3D12CommandSignature* draw = signature_for(t.g.device, INDIRECT_CHECK_DRAW);
+    CHECK(dispatch && draw);
+    if (!dispatch || !draw) {
+        release(dispatch);
+        release(draw);
+        return;
+    }
+
+    begin(t);
+    buffer_barrier(t.list, t.title, D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_ACCESS_NO_ACCESS,
+                   D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_DEST);
+    t.list->CopyBufferRegion(t.title, 0, t.records, 0, RECORDS_BYTES);
+    buffer_barrier(
+        t.list, t.title, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_DEST,
+        (D3D12_BARRIER_SYNC)(D3D12_BARRIER_SYNC_EXECUTE_INDIRECT | D3D12_BARRIER_SYNC_COMPUTE_SHADING),
+        (D3D12_BARRIER_ACCESS)(D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT |
+                               D3D12_BARRIER_ACCESS_SHADER_RESOURCE));
+    buffer_barrier(t.list, t.scratch, D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_ACCESS_NO_ACCESS,
+                   D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_DEST);
+    t.list->CopyBufferRegion(t.scratch, 0, t.table, TABLE_BYTES / 2, KiB(4));
+    buffer_barrier(t.list, t.scratch, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_DEST,
+                   D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
+    buffer_barrier(t.list, t.counter, D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_ACCESS_NO_ACCESS,
+                   D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_DEST);
+    t.list->CopyBufferRegion(t.counter, 0, t.records, RECORDS_BYTES - 128, 4); // zeros
+    buffer_barrier(t.list, t.counter, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_DEST,
+                   D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
+
+    // The first entry goes in before the pass is recorded, the others after (as later ExecuteIndirects
+    // put theirs), all before the list runs.
+    IndirectCheck checks[ARRAY_COUNT(cases)];
+    bool put = true;
+    for (u32 i = 0; i < ARRAY_COUNT(cases); i++) {
+        IndirectCheck& k = checks[i];
+        k.kind = cases[i].kind;
+        k.records = base + cases[i].at;
+        k.stride = cases[i].stride;
+        k.max_count = cases[i].max_count;
+        k.count = cases[i].counted ? base + count_at : 0;
+        k.index_limit = INDEX_COUNT;
+        k.destination = t.scratch;
+        k.offset = cases[i].offset;
+    }
+    put = gpu_indirect_check_batch_put(t.table_mapped, 0, checks[0]);
+    bool begun = put && gpu_indirect_check_batch_begin(t.list, t.table, 0, 16);
+    CHECK(begun);
+    for (u32 i = 1; i < ARRAY_COUNT(cases); i++)
+        put = gpu_indirect_check_batch_put(t.table_mapped, i, checks[i]) && put;
+    CHECK(put);
+    u32 entries;
+    memcpy(&entries, t.table_mapped, 4);
+    CHECK(entries == ARRAY_COUNT(cases));
+
+    if (begun) {
+        t.list->SetComputeRootSignature(t.signature);
+        t.list->SetPipelineState(t.compute);
+        t.list->SetComputeRootUnorderedAccessView(0, t.counter->GetGPUVirtualAddress());
+        for (u32 i = 0; i < 3; i++) {
+            const Case& k = cases[i];
+            u64 count_out = k.offset + (u64)k.max_count * gpu_indirect_check_record_bytes(k.kind);
+            t.list->ExecuteIndirect(dispatch, k.max_count, t.scratch, k.offset,
+                                    k.counted ? t.scratch : nullptr, k.counted ? count_out : 0);
+        }
+        t.list->SetGraphicsRootSignature(t.signature);
+        t.list->SetPipelineState(t.draw);
+        t.list->SetGraphicsRootUnorderedAccessView(0, t.counter->GetGPUVirtualAddress());
+        t.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_POINTLIST);
+        D3D12_VIEWPORT vp = {0, 0, 1, 1, 0, 1};
+        D3D12_RECT sc = {0, 0, 1, 1};
+        t.list->RSSetViewports(1, &vp);
+        t.list->RSSetScissorRects(1, &sc);
+        t.list->BeginQuery(t.stats, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0);
+        t.list->ExecuteIndirect(draw, cases[3].max_count, t.scratch, cases[3].offset, nullptr, 0);
+        t.list->EndQuery(t.stats, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0);
+    }
+    buffer_barrier(t.list, t.counter, D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                   D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_SOURCE);
+    t.list->CopyBufferRegion(t.readback, 0, t.counter, 0, 4);
+    if (begun)
+        t.list->ResolveQueryData(t.stats, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0, 1, t.readback, 64);
+    gpu_indirect_check_report(t.list, true);
+    bool done = finish(t);
+    dispatch->Release();
+    draw->Release();
+    CHECK(done);
+    if (!done || !begun)
+        return;
+    zeroed_since(before, delta);
+    D3D12_QUERY_DATA_PIPELINE_STATISTICS q;
+    memcpy(&q, (const u8*)t.read + 64, sizeof(q));
+    u32 groups = t.read[0];
+    if (groups != 6 + 1 || q.IAVertices != 100 || delta[INDIRECT_CHECK_DISPATCH] != 2 ||
+        delta[INDIRECT_CHECK_DRAW] != 1 || delta[INDIRECT_CHECK_DRAW_INDEXED] != 0 ||
+        delta[INDIRECT_CHECK_DISPATCH_MESH] != 0) {
+        printf(
+            "FAIL indirect check: batch ran %u groups (expected 7) and %llu vertices (expected 100), zeroed "
+            "%u dispatches (expected 2) and %u draws (expected 1)\n",
+            groups, (unsigned long long)q.IAVertices, delta[INDIRECT_CHECK_DISPATCH],
+            delta[INDIRECT_CHECK_DRAW]);
+        g_failures++;
+    }
+    gpu_indirect_check_stats(&stats_after);
+    CHECK(stats_after.batched - stats_before.batched == ARRAY_COUNT(cases));
+    CHECK(stats_after.batches - stats_before.batches == 1);
+    CHECK(stats_after.per_call == stats_before.per_call);
 }
 
 void test_indirect_check() {
@@ -330,11 +492,24 @@ void test_indirect_check() {
     const u32 dispatches[] = {
         2,      3,     1,   // 6 groups
         0x38f4, big,   big, // zeroed
-        65536,  1,     1,   // zeroed: one past the limit
+        65535,  65536, 1,   // zeroed: Y one past the limit
         65535,  1,     1,   // the limit
         0,      70000, 1,   // zeroed: no groups, but a dimension past the limit
     };
     expect(t, "dispatches", INDIRECT_CHECK_DISPATCH, dispatches, 5, 16, 5, ~0u, 6 + 65535, 3);
+    // Wider than 65535 groups in X: run where the hardware runs such grids, up to 2^20 groups in all.
+    if (gpu_indirect_check_wide_dispatch()) {
+        const u32 wide[] = {
+            67440,         1,  1, // runs
+            1u << 20,      1,  1, // runs: the most groups
+            (1u << 20) + 1, 1, 1, // zeroed
+            70000,         16, 1, // zeroed: more groups in all than that
+        };
+        expect(t, "wide dispatches", INDIRECT_CHECK_DISPATCH, wide, 4, 12, 4, ~0u, 67440 + (1u << 20), 2);
+    } else {
+        const u32 wide[] = {65536, 1, 1}; // zeroed: one past the limit
+        expect(t, "wide dispatches", INDIRECT_CHECK_DISPATCH, wide, 1, 12, 1, ~0u, 0, 1);
+    }
     // A count buffer: only counted records are checked (and run), and the count is clamped to max_count.
     const u32 counted[] = {1, 1, 1, 0x38f4, big, big, 0x38f4, big, big, 0x38f4, big, big};
     expect(t, "dispatches with a count", INDIRECT_CHECK_DISPATCH, counted, 4, 12, 4, 2, 1, 1);
@@ -354,6 +529,20 @@ void test_indirect_check() {
     };
     expect(t, "indexed draws", INDIRECT_CHECK_DRAW_INDEXED, draws, 6, 24, 6, ~0u, 200, 3);
 
+    // Draws: vertex count, instances, first vertex, first instance.
+    const u32 plain[] = {
+        100,            1,      0, 0, // 100 vertices
+        30,             3,      0, 0, // 90 vertices
+        0x34800000,     0x38f4, 0, 0, // zeroed: a vertex count far past any draw
+        1u << 23,       1,      0, 0, // zeroed: the first count refused
+        (1u << 23) - 1, 0,      0, 0, // no instances: no work, kept
+    };
+    expect(t, "draws", INDIRECT_CHECK_DRAW, plain, 5, 20, 5, ~0u, 190, 2);
+    // A float-bits instance count is clamped to INDIRECT_CHECK_MAX_DRAWN vertices in all (counted on the GPU).
+    const u32 many[] = {4, 0x38f40000, 0, 0, 2, 3, 0, 0};
+    expect(t, "draws with instances clamped", INDIRECT_CHECK_DRAW, many, 2, 16, 2, ~0u,
+           INDIRECT_CHECK_MAX_DRAWN + 6, 1);
+
     if (t.g.mesh) {
         const u32 meshes[] = {
             5,      1,   1,   // 5 groups
@@ -366,11 +555,16 @@ void test_indirect_check() {
         expect(t, "mesh dispatches", INDIRECT_CHECK_DISPATCH_MESH, meshes, 6, 12, 6, ~0u, 5 + 65535, 3);
     }
 
+    // Batched checks need the batch pass's signature, which every desktop device with ExecuteIndirect makes.
+    CHECK(gpu_indirect_check_batching());
+    if (gpu_indirect_check_batching())
+        expect_batched(t);
+
     u32 total[INDIRECT_CHECK_KINDS];
     gpu_indirect_check_counts(total);
-    printf("indirect check: zeroed dispatch %u, mesh %u, draw %u as expected%s\n",
+    printf("indirect check: zeroed dispatch %u, mesh %u, indexed draw %u, draw %u as expected%s\n",
            total[INDIRECT_CHECK_DISPATCH], total[INDIRECT_CHECK_DISPATCH_MESH],
-           total[INDIRECT_CHECK_DRAW_INDEXED], t.g.mesh ? "" : " (no mesh shaders)");
+           total[INDIRECT_CHECK_DRAW_INDEXED], total[INDIRECT_CHECK_DRAW], t.g.mesh ? "" : " (no mesh shaders)");
     teardown(t);
     gpu_indirect_check_shutdown();
     gpu_release(t.g);

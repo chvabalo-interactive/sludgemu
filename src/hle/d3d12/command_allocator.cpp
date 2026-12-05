@@ -40,6 +40,9 @@ static void allocator_destroy(void* object) {
     for (u32 i = 0; i < self->scratch_count; i++)
         gpu_retire(self->scratch[i].buffer);
     free(self->scratch);
+    for (u32 i = 0; i < self->upload_count; i++)
+        gpu_retire(self->upload[i].buffer); // unmapped with the release
+    free(self->upload);
     console_allocator_release_relocations(self);
     free(self->relocation_runs);
 }
@@ -147,6 +150,87 @@ bool console_allocator_scratch(ConsoleCommandAllocator* self, u64 size, ID3D12Re
     }
 }
 
+// --- upload memory for our own work --------------------------------------------------------------------
+//
+// Small too: 64 bytes per batched indirect record check, made only once a recording needs it.
+
+#define UPLOAD_BYTES KiB(64)
+
+static ID3D12Resource* upload_buffer(u32 size, u8** cpu) {
+    D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_UPLOAD};
+    D3D12_RESOURCE_DESC1 desc = {};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = size;
+    desc.Height = 1;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ID3D12Resource* buffer = nullptr;
+    HRESULT hr = gpu_device()->CreateCommittedResource3(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                        D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, nullptr, 0,
+                                                        nullptr, IID_PPV_ARGS(&buffer));
+    void* mapped = nullptr;
+    if (SUCCEEDED(hr)) {
+        D3D12_RANGE none = {0, 0}; // never read by the CPU
+        hr = buffer->Map(0, &none, &mapped);
+        if (FAILED(hr)) {
+            buffer->Release();
+            buffer = nullptr;
+        }
+    }
+    if (FAILED(hr)) {
+        if (!gpu_device_lost(hr))
+            LOG_E_ONCE("d3d12", "cannot create %u KiB of command allocator upload memory (0x%08lx)",
+                       size >> 10, (unsigned long)hr); // retried per ExecuteIndirect: logged once
+        return nullptr;
+    }
+    gpu_set_name(buffer, "command allocator upload (%u KiB)", size >> 10);
+    *cpu = (u8*)mapped;
+    return buffer;
+}
+
+bool console_allocator_upload(ConsoleCommandAllocator* self, u32 size, u32 alignment, u8** cpu,
+                              ID3D12Resource** buffer, u64* offset) {
+    if (!alignment || (alignment & (alignment - 1)) || alignment > UPLOAD_BYTES ||
+        size > UINT32_MAX - UPLOAD_BYTES)
+        return false;
+    for (;;) {
+        if (self->upload_current < self->upload_count) {
+            AllocatorUpload& c = self->upload[self->upload_current];
+            u64 at = ALIGN_UP((u64)self->upload_used, alignment);
+            if (at + size <= c.size) {
+                self->upload_used = (u32)(at + size);
+                *cpu = c.cpu + at;
+                *buffer = c.buffer;
+                *offset = at;
+                return true;
+            }
+            self->upload_current++;
+            self->upload_used = 0;
+            continue;
+        }
+        u32 chunk_size = size > UPLOAD_BYTES ? (u32)ALIGN_UP((u64)size, UPLOAD_BYTES) : UPLOAD_BYTES;
+        AllocatorUpload* grown =
+            (AllocatorUpload*)realloc(self->upload, (self->upload_count + 1) * sizeof(AllocatorUpload));
+        if (!grown)
+            return false;
+        self->upload = grown;
+        u8* mapped = nullptr;
+        ID3D12Resource* b = upload_buffer(chunk_size, &mapped);
+        if (!b)
+            return false;
+        self->upload[self->upload_count++] = {b, mapped, chunk_size};
+        // upload_current == the new chunk's index: the loop allocates from it
+    }
+}
+
+u32 console_allocator_upload_room(const ConsoleCommandAllocator* self) {
+    if (self->upload_current >= self->upload_count)
+        return 0;
+    return self->upload[self->upload_current].size - self->upload_used;
+}
+
 // --- entries -----------------------------------------------------------------------------------------
 
 static HRESULT WINAPI allocator_reset(ConsoleCommandAllocator* self) {
@@ -154,6 +238,8 @@ static HRESULT WINAPI allocator_reset(ConsoleCommandAllocator* self) {
     self->chunk_used = 0;
     self->scratch_current = 0;
     self->scratch_used = 0;
+    self->upload_current = 0;
+    self->upload_used = 0;
     console_allocator_release_relocations(self); // the GPU is done with the tables placed there too
     return self->desktop->Reset();
 }

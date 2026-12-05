@@ -421,6 +421,7 @@ static void apply_state(ConsoleCommandList* self) {
 }
 
 void list_restore_state(ConsoleCommandList* self) {
+    list_end_indirect_batch(self); // the external work may have written anything
     apply_state(self);
 }
 
@@ -429,6 +430,10 @@ void list_restore_state(ConsoleCommandList* self) {
 // Starts recording segment `index` on the list's allocator: a new desktop list, or a closed one
 // from an earlier recording reset onto the allocator.
 static HRESULT begin_segment(ConsoleCommandList* self, u32 index) {
+    // A batch's pass sits in the part before: what runs between the parts (fence waits, deferred
+    // dispatches) may write the records. Ended first, so a part that fails to start leaves no batch
+    // whose pass is in a closed list.
+    list_end_indirect_batch(self);
     if (index == self->segment_capacity) {
         u32 capacity = self->segment_capacity ? self->segment_capacity * 2 : 2;
         ListSegment* grown = (ListSegment*)realloc(self->segments, capacity * sizeof(ListSegment));
@@ -558,6 +563,7 @@ static HRESULT WINAPI list_close(ConsoleCommandList* self) {
     if (!self->recording)
         return E_FAIL;
     self->recording = false;
+    list_end_indirect_batch(self);
     close_segment(self);
     return S_OK; // a part that didn't close is left out of submissions; the title's list stays usable
 }
@@ -587,6 +593,7 @@ static HRESULT WINAPI list_reset_x(ConsoleCommandList* self, ConsoleCommandAlloc
     memset(&self->state, 0, sizeof(self->state));
     self->table_count = 0;
     memset(self->relocations, 0, sizeof(self->relocations));
+    list_end_indirect_batch(self); // its table was in the last recording's allocator memory
     self->allocator = allocator;
     HRESULT hr = begin_segment(self, 0);
     self->recording = SUCCEEDED(hr);
@@ -601,6 +608,7 @@ static HRESULT WINAPI list_reset(ConsoleCommandList* self, ConsoleCommandAllocat
 }
 
 static void WINAPI list_clear_state(ConsoleCommandList* self, void* pso) {
+    list_end_indirect_batch(self); // predication goes too
     self->desktop->ClearState(desktop_pso(pso));
     memset(&self->state, 0, sizeof(self->state));
 }
@@ -609,6 +617,7 @@ static void WINAPI list_clear_state(ConsoleCommandList* self, void* pso) {
 
 static void WINAPI list_resource_barrier(ConsoleCommandList* self, UINT count,
                                          const D3D12_RESOURCE_BARRIER* barriers) {
+    list_end_indirect_batch(self);
     console_record_resource_barriers(self->desktop, count, barriers);
 }
 
@@ -617,19 +626,23 @@ static void WINAPI list_resource_barrier_x(ConsoleCommandList* self, UINT count,
                                            const D3D12_RESOURCE_BARRIER* barriers, UINT, void* actions) {
     if (actions)
         LOG_W_ONCE("d3d12", "ResourceBarrierX: summary actions are not reported");
+    list_end_indirect_batch(self);
     console_record_resource_barriers(self->desktop, count, barriers);
 }
 
 static void WINAPI list_barrier(ConsoleCommandList* self, UINT count, const D3D12_BARRIER_GROUP* groups) {
+    list_end_indirect_batch(self);
     console_record_barrier_groups(self->desktop, count, groups);
 }
 
 // Console cache flushes and pipeline waits; on desktop, a barrier covering everything.
 static void WINAPI list_sync_x(ConsoleCommandList* self, UINT, UINT, UINT64, SIZE_T) {
+    list_end_indirect_batch(self);
     console_record_full_barrier(self->desktop);
 }
 
 static void WINAPI list_flush_pipeline_x(ConsoleCommandList* self, UINT, UINT64, SIZE_T) {
+    list_end_indirect_batch(self);
     console_record_full_barrier(self->desktop);
 }
 
@@ -638,6 +651,9 @@ static void WINAPI list_flush_pipeline_x(ConsoleCommandList* self, UINT, UINT64,
 // waits have no desktop equivalent.
 static void wait_value(ConsoleCommandList* self, u64 address, D3D12_COMPARISON_FUNC func, u64 value,
                        u64 mask) {
+    // Orders later work after earlier work on console even where it is skipped here: no batch of indirect
+    // record checks spans it (see list_execute_indirect).
+    list_end_indirect_batch(self);
     ID3D12Fence* fence = mask == UINT64_MAX ? console_sync_fence(address) : nullptr;
     if (!fence || (func != D3D12_COMPARISON_FUNC_GREATER_EQUAL && func != D3D12_COMPARISON_FUNC_GREATER)) {
         LOG_W_ONCE("d3d12", "GPU wait on 0x%llx (comparison %d, mask 0x%llx) is not supported; skipped",
@@ -994,6 +1010,7 @@ static void WINAPI list_execute_bundle(ConsoleCommandList* self, ConsoleCommandL
     }
     LOG_W_ONCE("d3d12", "ExecuteBundle: bundles don't inherit root arguments from the calling list, nor pass "
                         "their state back to it");
+    list_end_indirect_batch(self); // its work may write memory
     self->desktop->ExecuteBundle(bundle->segments[0].list);
     // Its descriptor tables are mirrored again when this list is submitted.
     for (u32 t = 0; t < bundle->table_count; t++) {

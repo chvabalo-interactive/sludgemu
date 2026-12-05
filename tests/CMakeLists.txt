@@ -57,6 +57,8 @@ add_executable(sludgemu_tests
     ${PROJECT_SOURCE_DIR}/src/gpu/indirect_check.cpp
 )
 sludge_shader(sludgemu_tests ../src/gpu/shaders/indirect_check.hlsl cs_main cs_6_0 indirect_check_cs)
+sludge_shader(sludgemu_tests ../src/gpu/shaders/indirect_check.hlsl cs_main cs_6_0 indirect_check_wide_cs
+    WIDE_DISPATCH_X)
 sludge_shader(sludgemu_tests shaders/indirect_test.hlsl cs_main cs_6_0 indirect_test_cs)
 sludge_shader(sludgemu_tests shaders/indirect_test.hlsl ms_main ms_6_5 indirect_test_ms)
 sludge_shader(sludgemu_tests shaders/indirect_test.hlsl vs_main vs_6_0 indirect_test_vs)

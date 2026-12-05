@@ -41,8 +41,9 @@ void console_command_signature_init() {
 
 // The desktop signature for a console signature of one draw or dispatch, whose records desktop reads
 // the same way. Other signatures (several arguments, console-only ones) get none: their indirect work
-// is skipped. Non-indexed draws are read where the title put them; the other records are checked first
-// and read from the checked copies (gpu/indirect_check.h), packed at their own size.
+// is skipped. Records are checked first and read from the checked copies (gpu/indirect_check.h), packed
+// at their own size; the desktop signature of a bundle's non-indexed draws, which can't be checked, reads
+// the title's records at their stride.
 static ID3D12CommandSignature* desktop_signature(const D3D12_COMMAND_SIGNATURE_DESC* desc,
                                                  IndirectWork* work) {
     *work = INDIRECT_NONE;
@@ -55,6 +56,7 @@ static ID3D12CommandSignature* desktop_signature(const D3D12_COMMAND_SIGNATURE_D
     case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW:
         argument.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;
         *work = INDIRECT_DRAW;
+        stride = gpu_indirect_check_record_bytes(INDIRECT_CHECK_DRAW);
         break;
     case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED:
         argument.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED;

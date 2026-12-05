@@ -11,6 +11,7 @@
 #include <stdlib.h>
 
 #include "common/log.h"
+#include "hle/d3d12/command_list.h"
 #include "hle/d3d12/d3d12_objects.h"
 #include "hle/hle.h"
 
@@ -98,6 +99,7 @@ static void bvh_get_prebuild_info(BvhBuilder* self,
 // own immediate writes do (command_list_work.cpp write_values): routed like any GPU access and translated
 // for writing, then also written to title memory through a window, which the title's CPU reads.
 static void write_u64(ConsoleCommandList* list, u64 address, u64 value) {
+    list_end_indirect_batch(list); // a write like the list's own (see list_execute_indirect)
     u64 desktop, coherent = 0;
     if (!console_translate_gpu_address(address, sizeof(u64), GPU_WRITE, &desktop)) {
         LOG_W_ONCE("d3d12", "acceleration structure postbuild info at 0x%llx is not GPU-visible; dropped",

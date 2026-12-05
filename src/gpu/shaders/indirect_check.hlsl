@@ -14,9 +14,19 @@
 #define KIND_DRAW_INDEXED  0
 #define KIND_DISPATCH      1
 #define KIND_DISPATCH_MESH 2
+#define KIND_DRAW          3
+
+// INDIRECT_CHECK_MAX_VERTICES and INDIRECT_CHECK_MAX_DRAWN (gpu/indirect_check.h).
+#define MAX_VERTICES (1u << 23)
+#define MAX_DRAWN    (1u << 26)
 
 // D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION, also the mesh dispatch limit per dimension.
 #define MAX_GROUPS_PER_DIMENSION 65535
+
+// Dispatches wider than that in X, which console hardware runs: on GPUs whose hardware runs them as well
+// (WIDE_DISPATCH_X, see gpu_indirect_check_init) up to this many groups in all, past it treated as
+// leftover data like any other record outside the limits.
+#define MAX_WIDE_GROUPS (1u << 20)
 
 struct Params {
     uint kind;
@@ -30,8 +40,13 @@ struct Params {
 ConstantBuffer<Params> p : register(b0);
 ByteAddressBuffer src : register(t0);       // the first record
 ByteAddressBuffer count_src : register(t1); // the record count (when has_count)
-RWByteAddressBuffer dst : register(u0);     // records of 20 (indexed draws) or 12 bytes, then the count
+RWByteAddressBuffer dst : register(u0);     // records of 20 (indexed draws), 16 (draws) or 12 bytes, then the count
 RWByteAddressBuffer zeroed : register(u1);  // records zeroed, a dword per kind
+
+// Instances past what keeps the draw at most MAX_DRAWN vertices (of `count` per instance) are left out.
+uint clamp_instances(uint count, uint instances) {
+    return count == 0 || instances <= MAX_DRAWN / count ? instances : MAX_DRAWN / count;
+}
 
 [RootSignature(ROOT_SIGNATURE)]
 [numthreads(64, 1, 1)]
@@ -56,13 +71,35 @@ void cs_main(uint3 id : SV_DispatchThreadID) {
             r = uint4(0, 0, 0, 0);
             first_instance = 0;
             zeroed.InterlockedAdd(KIND_DRAW_INDEXED * 4, 1);
+        } else if (work && clamp_instances(r.x, r.y) != r.y) {
+            r.y = clamp_instances(r.x, r.y);
+            zeroed.InterlockedAdd(KIND_DRAW_INDEXED * 4, 1);
         }
         dst.Store4(i * 20, r);
         dst.Store(i * 20 + 16, first_instance);
         return;
     }
+    if (p.kind == KIND_DRAW) {
+        // Vertex count, instance count, first vertex, first instance.
+        uint4 r = src.Load4(at);
+        bool work = r.x != 0 && r.y != 0;
+        if (work && r.x >= MAX_VERTICES) {
+            r = uint4(0, 0, 0, 0);
+            zeroed.InterlockedAdd(KIND_DRAW * 4, 1);
+        } else if (work && clamp_instances(r.x, r.y) != r.y) {
+            r.y = clamp_instances(r.x, r.y);
+            zeroed.InterlockedAdd(KIND_DRAW * 4, 1);
+        }
+        dst.Store4(i * 16, r);
+        return;
+    }
     uint3 g = src.Load3(at);
     bool outside = max(g.x, max(g.y, g.z)) > MAX_GROUPS_PER_DIMENSION;
+#ifdef WIDE_DISPATCH_X
+    // Y and Z within the limit keep y * z below 2^32.
+    if (p.kind == KIND_DISPATCH && g.x > MAX_GROUPS_PER_DIMENSION && max(g.y, g.z) <= MAX_GROUPS_PER_DIMENSION)
+        outside = g.x > MAX_WIDE_GROUPS || g.y * g.z > MAX_WIDE_GROUPS / g.x;
+#endif
     // Console mesh dispatches are one row of groups (see list_dispatch_mesh).
     if (p.kind == KIND_DISPATCH_MESH && g.x != 0 && g.y != 0 && g.z != 0)
         outside = outside || g.y != 1 || g.z != 1;

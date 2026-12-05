@@ -106,6 +106,15 @@ struct AllocatorScratch {
     u32 size;
 };
 
+// Upload memory of our own for work recordings add (tables of batched indirect record checks): written by
+// the CPU while recording, read by the GPU once the lists run; used front to back and rewound when the
+// allocator is reset. Mapped for good.
+struct AllocatorUpload {
+    ID3D12Resource* buffer;
+    u8* cpu;
+    u32 size;
+};
+
 struct ConsoleDescriptorHeap;
 
 struct ConsoleCommandAllocator {
@@ -123,6 +132,10 @@ struct ConsoleCommandAllocator {
     u32 scratch_count;
     u32 scratch_current; // as current_chunk / chunk_used, for `scratch`
     u32 scratch_used;
+    AllocatorUpload* upload;
+    u32 upload_count;
+    u32 upload_current; // as current_chunk / chunk_used, for `upload`
+    u32 upload_used;
     // Relocation ring space the allocator's recordings place descriptor tables in (see
     // console_descriptor_place), owned until the allocator is reset: runs of whole ring blocks, each
     // filled front to back. A run holds a reference to its heap.
@@ -144,6 +157,14 @@ void* console_allocator_allocate(ConsoleCommandAllocator* allocator, u32 size, u
 // reset: `offset` into `buffer` (borrowed). False (logged) without memory.
 bool console_allocator_scratch(ConsoleCommandAllocator* allocator, u64 size, ID3D12Resource** buffer,
                                u64* offset);
+
+// `size` bytes at `alignment` (a power of two, at most 64 KiB) of upload memory, valid until the allocator
+// is reset: `*cpu` to write, `offset` into `buffer` (borrowed) for the GPU. False (logged) without memory.
+bool console_allocator_upload(ConsoleCommandAllocator* allocator, u32 size, u32 alignment, u8** cpu,
+                              ID3D12Resource** buffer, u64* offset);
+// Bytes of upload memory left right after the last console_allocator_upload, in the same buffer: as many
+// further allocations at that size's alignment come out contiguous.
+u32 console_allocator_upload_room(const ConsoleCommandAllocator* allocator);
 
 // The command buffer write cursor of a console command list. Inlined title code writes packets only
 // while current < limit_draw / limit_api; we keep them null.
@@ -303,6 +324,14 @@ struct ConsoleCommandList {
     // Queries begun and not ended: a desktop list can't be split inside one (it wouldn't close), so
     // dispatches wait for their pipeline there rather than be deferred.
     u32 open_queries;
+    // The open batch of indirect record checks (list_execute_indirect, gpu/indirect_check.h): its table in
+    // the allocator's upload memory (null: none open), the entries put and what fits. Ended wherever later
+    // work could change what indirect records hold (list_end_indirect_batch).
+    struct IndirectBatch {
+        u8* table;
+        u32 count;
+        u32 capacity;
+    } indirect_batch;
     ListState state;
 
     // Descriptor tables the recording uses, mirrored again when the list is submitted: titles may
@@ -641,9 +670,9 @@ struct ConsoleCommandSignature {
     D3D12_INDIRECT_ARGUMENT_DESC* arguments;
     void* root_signature; // console root signature (referenced), or nullptr
     // Signatures of one draw, dispatch or mesh dispatch, whose records desktop D3D12 reads as they are:
-    // the desktop signature (else nullptr) and the work it does. Records of all but non-indexed draws
-    // are checked first (gpu/indirect_check.h): their desktop signature reads the checked copies, records
-    // packed at their own size, rather than the title's stride.
+    // the desktop signature (else nullptr) and the work it does. Records are checked first
+    // (gpu/indirect_check.h): the desktop signature reads the checked copies, records packed at their own
+    // size, rather than the title's stride.
     ID3D12CommandSignature* desktop;
     IndirectWork work;
 };

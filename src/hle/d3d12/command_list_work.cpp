@@ -222,6 +222,61 @@ static u32 index_limit(const ListState& s) {
     }
 }
 
+enum CheckRecorded {
+    CHECK_FAILED,  // nothing recorded: the work can't run
+    CHECK_PASS,    // a check pass went on the desktop list (its own pipeline and root arguments)
+    CHECK_BATCHED, // put in the open batch, whose pass is already on the desktop list
+};
+
+// The check of `c`'s records (gpu/indirect_check.h), batched where it can be.
+//
+// Batches: the pass checking a batch is recorded at its first ExecuteIndirect, so it runs before all of
+// them, and reads the table of checks the later ones put while recording (the GPU reads it once the list
+// runs). That is right as long as nothing between the pass and an ExecuteIndirect can change what its
+// records hold. On console as on desktop, GPU work writing indirect records is ordered before the
+// ExecuteIndirect reading them by a barrier (or a sync, flush or wait) between the two; so the list ends
+// its batch at every title barrier, sync and wait, at every write that isn't a shader's (copies,
+// resolves, fills, immediate writes, UAV clears, discards, query resolves), at predication changes (the
+// pass must be skipped exactly when the batch's work is), at bundles and external work, and at every new
+// desktop list part (what runs between parts may write anything: fence waits, deferred dispatches).
+// Draws and dispatches between them don't end it: their writes reach indirect records only through a
+// barrier. Bundles never get here; anything batching can't take (no batch signature, no upload memory)
+// gets a pass of its own, as before batching.
+static CheckRecorded check_indirect_records(ConsoleCommandList* self, const IndirectCheck& c) {
+    ConsoleCommandList::IndirectBatch& b = self->indirect_batch;
+    u8* cpu;
+    ID3D12Resource* table;
+    u64 offset;
+    if (b.table && b.count < b.capacity) {
+        // Entries follow the table in the same upload buffer: the batch's capacity is the room it had.
+        if (console_allocator_upload(self->allocator, INDIRECT_CHECK_BATCH_ENTRY, INDIRECT_CHECK_BATCH_ENTRY,
+                                     &cpu, &table, &offset) &&
+            cpu == b.table + INDIRECT_CHECK_BATCH_HEADER + (u64)b.count * INDIRECT_CHECK_BATCH_ENTRY &&
+            gpu_indirect_check_batch_put(b.table, b.count, c)) {
+            b.count++;
+            return CHECK_BATCHED;
+        }
+    }
+    list_end_indirect_batch(self);
+    if (gpu_indirect_check_batching() &&
+        console_allocator_upload(self->allocator, INDIRECT_CHECK_BATCH_HEADER + INDIRECT_CHECK_BATCH_ENTRY,
+                                 INDIRECT_CHECK_BATCH_ENTRY, &cpu, &table, &offset)) {
+        u32 capacity = 1 + console_allocator_upload_room(self->allocator) / INDIRECT_CHECK_BATCH_ENTRY;
+        if (capacity > INDIRECT_CHECK_BATCH_MAX)
+            capacity = INDIRECT_CHECK_BATCH_MAX;
+        // The first entry (and the entry count) goes in before the pass is recorded: the table is
+        // reused allocator memory, never read with a stale count.
+        if (gpu_indirect_check_batch_put(cpu, 0, c) &&
+            gpu_indirect_check_batch_begin(self->desktop, table, offset, capacity)) {
+            b.table = cpu;
+            b.count = 1;
+            b.capacity = capacity;
+            return CHECK_PASS;
+        }
+    }
+    return gpu_indirect_check(self->desktop, c) ? CHECK_PASS : CHECK_FAILED;
+}
+
 // Indirect work whose signature desktop D3D12 runs as it is (see ConsoleCommandSignature). Records of
 // non-indexed draws are read where the title put them; the others are checked against desktop limits
 // first (gpu/indirect_check.h), and ExecuteIndirect reads the checked copies: GPU work we skip leaves
@@ -246,7 +301,10 @@ static void WINAPI list_execute_indirect(ConsoleCommandList* self, void* signatu
     }
     bool graphics = sig->work != INDIRECT_DISPATCH;
     bool mesh = sig->work == INDIRECT_DISPATCH_MESH;
-    if (sig->work == INDIRECT_DRAW) {
+    // Non-indexed draws in bundles can't take the check's barrier: they run unchecked where the desktop
+    // signature (records packed at their own size) reads the title's records as they are.
+    if (sig->work == INDIRECT_DRAW && self->type == D3D12_COMMAND_LIST_TYPE_BUNDLE &&
+        sig->byte_stride == gpu_indirect_check_record_bytes(INDIRECT_CHECK_DRAW)) {
         if (prepare(self, graphics))
             self->desktop->ExecuteIndirect(sig->desktop, max_count, args, base + arguments_offset, count,
                                            count ? count_base + count_offset : 0);
@@ -265,6 +323,7 @@ static void WINAPI list_execute_indirect(ConsoleCommandList* self, void* signatu
     }
     IndirectCheck c;
     c.kind = sig->work == INDIRECT_DRAW_INDEXED ? INDIRECT_CHECK_DRAW_INDEXED
+             : sig->work == INDIRECT_DRAW       ? INDIRECT_CHECK_DRAW
              : mesh                             ? INDIRECT_CHECK_DISPATCH_MESH
                                                 : INDIRECT_CHECK_DISPATCH;
     c.records = args->GetGPUVirtualAddress() + base + arguments_offset;
@@ -272,22 +331,27 @@ static void WINAPI list_execute_indirect(ConsoleCommandList* self, void* signatu
     c.max_count = max_count;
     c.count = count ? count->GetGPUVirtualAddress() + count_base + count_offset : 0;
     c.index_limit = index_limit(self->state);
-    if (!self->allocator ||
-        !console_allocator_scratch(self->allocator, gpu_indirect_check_bytes(c.kind, max_count),
-                                   &c.destination, &c.offset) ||
-        !gpu_indirect_check(self->desktop, c)) {
+    CheckRecorded recorded = CHECK_FAILED;
+    if (self->allocator &&
+        console_allocator_scratch(self->allocator, gpu_indirect_check_bytes(c.kind, max_count),
+                                  &c.destination, &c.offset))
+        recorded = check_indirect_records(self, c);
+    if (recorded == CHECK_FAILED) {
         LOG_W_ONCE("d3d12", "ExecuteIndirect whose records can't be checked skipped");
         return;
     }
-    // The check set a compute pipeline and signature of its own, which dropped the compute root
+    // A check pass set a compute pipeline and signature of its own, which dropped the compute root
     // arguments: prepare() sets the title's pipeline, signature and arguments again. The check goes first
-    // so that they are set once (when prepare() skips the work, the check was for nothing). A deferred
-    // dispatch reads the checked records later, from the allocator's memory: the title resets the
-    // allocator only once its work is done, which waits for the deferred dispatch.
+    // so that they are set once (when prepare() skips the work, the check was for nothing). A check put in
+    // an open batch changed nothing on the desktop list. A deferred dispatch reads the checked records
+    // later, from the allocator's memory: the title resets the allocator only once its work is done, which
+    // waits for the deferred dispatch.
     ListState& s = self->state;
-    s.bound = nullptr;
-    s.bound_signature[1] = nullptr;
-    s.user_data_dirty[1] = true;
+    if (recorded == CHECK_PASS) {
+        s.bound = nullptr;
+        s.bound_signature[1] = nullptr;
+        s.user_data_dirty[1] = true;
+    }
     u64 count_at = c.offset + (u64)max_count * gpu_indirect_check_record_bytes(c.kind);
     ID3D12Resource* checked_count = count ? c.destination : nullptr;
     if (graphics) {
@@ -315,6 +379,7 @@ static void WINAPI list_execute_indirect(ConsoleCommandList* self, void* signatu
 
 static void WINAPI list_copy_buffer_region(ConsoleCommandList* self, void* dst, UINT64 dst_offset, void* src,
                                            UINT64 src_offset, UINT64 size) {
+    list_end_indirect_batch(self);
     u64 dst_base, src_base;
     ID3D12Resource* d = list_resource(dst, &dst_base, GPU_WRITE);
     ID3D12Resource* s = list_resource(src, &src_base, GPU_READ);
@@ -351,6 +416,7 @@ static void WINAPI list_copy_texture_region(ConsoleCommandList* self, const D3D1
                                             UINT x, UINT y, UINT z, const D3D12_TEXTURE_COPY_LOCATION* src,
                                             const D3D12_BOX* box) {
     D3D12_TEXTURE_COPY_LOCATION d, s;
+    list_end_indirect_batch(self);
     if (!copy_location(dst, &d, GPU_WRITE) || !copy_location(src, &s, GPU_READ)) {
         LOG_W_ONCE("d3d12", "CopyTextureRegion with a resource without desktop backing skipped");
         return;
@@ -359,6 +425,7 @@ static void WINAPI list_copy_texture_region(ConsoleCommandList* self, const D3D1
 }
 
 static void WINAPI list_copy_resource(ConsoleCommandList* self, void* dst, void* src) {
+    list_end_indirect_batch(self);
     ConsoleResource* dr = (ConsoleResource*)dst;
     u64 dst_base, src_base;
     ID3D12Resource* d = list_resource(dst, &dst_base, GPU_WRITE);
@@ -401,6 +468,7 @@ static void WINAPI list_copy_resource_x(ConsoleCommandList* self, void* dst, voi
 
 static void WINAPI list_resolve_subresource(ConsoleCommandList* self, void* dst, UINT dst_subresource,
                                             void* src, UINT src_subresource, DXGI_FORMAT format) {
+    list_end_indirect_batch(self);
     u64 base;
     ID3D12Resource* d = list_resource(dst, &base, GPU_WRITE);
     ID3D12Resource* s = list_resource(src, &base, GPU_READ);
@@ -412,6 +480,7 @@ static void WINAPI list_resolve_subresource_region(ConsoleCommandList* self, voi
                                                    UINT x, UINT y, void* src, UINT src_subresource,
                                                    D3D12_RECT* rect, DXGI_FORMAT format,
                                                    D3D12_RESOLVE_MODE mode) {
+    list_end_indirect_batch(self);
     u64 base;
     ID3D12Resource* d = list_resource(dst, &base, GPU_WRITE);
     ID3D12Resource* s = list_resource(src, &base, GPU_READ);
@@ -429,6 +498,7 @@ static void atomic_copy(ConsoleCommandList* self, bool wide, void* dst, u64 dst_
                         u64 src_offset, UINT count, void* const* dependents,
                         const D3D12_SUBRESOURCE_RANGE_UINT64* ranges) {
     ID3D12Resource* resources[16];
+    list_end_indirect_batch(self);
     D3D12_SUBRESOURCE_RANGE_UINT64 moved[16];
     u64 dst_base, src_base;
     ID3D12Resource* d = list_resource(dst, &dst_base, GPU_WRITE);
@@ -473,6 +543,7 @@ static void WINAPI list_atomic_copy_buffer_uint64(ConsoleCommandList* self, void
 
 static void WINAPI list_copy_memory_to_memory_x(ConsoleCommandList* self, UINT64 dst, UINT64 src, UINT64 size,
                                                 UINT) {
+    list_end_indirect_batch(self);
     GpuAddress d, s;
     if (translate(dst, size, GPU_WRITE, &d) && translate(src, size, GPU_READ, &s))
         self->desktop->CopyBufferRegion(d.buffer, d.offset, s.buffer, s.offset, size);
@@ -509,6 +580,7 @@ static bool uav_clear_args(ConsoleCommandList* self, D3D12_GPU_DESCRIPTOR_HANDLE
 static void WINAPI list_clear_uav_uint(ConsoleCommandList* self, D3D12_GPU_DESCRIPTOR_HANDLE gpu,
                                        D3D12_CPU_DESCRIPTOR_HANDLE cpu, void* resource, const UINT values[4],
                                        UINT count, const D3D12_RECT* rects) {
+    list_end_indirect_batch(self);
     D3D12_GPU_DESCRIPTOR_HANDLE g;
     D3D12_CPU_DESCRIPTOR_HANDLE c;
     ID3D12Resource* r;
@@ -519,6 +591,7 @@ static void WINAPI list_clear_uav_uint(ConsoleCommandList* self, D3D12_GPU_DESCR
 static void WINAPI list_clear_uav_float(ConsoleCommandList* self, D3D12_GPU_DESCRIPTOR_HANDLE gpu,
                                         D3D12_CPU_DESCRIPTOR_HANDLE cpu, void* resource,
                                         const FLOAT values[4], UINT count, const D3D12_RECT* rects) {
+    list_end_indirect_batch(self);
     D3D12_GPU_DESCRIPTOR_HANDLE g;
     D3D12_CPU_DESCRIPTOR_HANDLE c;
     ID3D12Resource* r;
@@ -529,6 +602,7 @@ static void WINAPI list_clear_uav_float(ConsoleCommandList* self, D3D12_GPU_DESC
 // Discarding is a hint. Buffers share desktop buffers, so only textures pass it on.
 static void WINAPI list_discard_resource(ConsoleCommandList* self, void* resource,
                                          const D3D12_DISCARD_REGION* region) {
+    list_end_indirect_batch(self);
     ConsoleResource* r = (ConsoleResource*)resource;
     if (!r || r->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
         return;
@@ -550,6 +624,7 @@ static void WINAPI list_discard_resource(ConsoleCommandList* self, void* resourc
 // keeps such newer values, see merge_copied_back).
 static void write_values(ConsoleCommandList* self, u64 address, const u32* values, u32 count,
                          D3D12_WRITEBUFFERIMMEDIATE_MODE mode) {
+    list_end_indirect_batch(self);
     D3D12_WRITEBUFFERIMMEDIATE_PARAMETER params[128];
     D3D12_WRITEBUFFERIMMEDIATE_MODE modes[128];
     GpuAddress a;
@@ -644,6 +719,7 @@ static void WINAPI list_write_buffer_immediate(ConsoleCommandList* self, UINT co
 #define FILL_IMMEDIATE_BYTES 256
 
 static void fill(ConsoleCommandList* self, u64 dst, u64 size, const u32* pattern, u32 pattern_words) {
+    list_end_indirect_batch(self);
     u32 values[FILL_IMMEDIATE_BYTES / 4];
     if (size % 4 || dst % 4) {
         LOG_W_ONCE("d3d12", "memory fill of %llu bytes at 0x%llx isn't dword aligned; skipped", size, dst);
@@ -709,6 +785,7 @@ static void WINAPI list_end_query(ConsoleCommandList* self, ConsoleQueryHeap* he
 static void WINAPI list_resolve_query_data(ConsoleCommandList* self, ConsoleQueryHeap* heap,
                                            D3D12_QUERY_TYPE type, UINT start, UINT count, void* dst,
                                            UINT64 dst_offset) {
+    list_end_indirect_batch(self);
     u64 base;
     ID3D12Resource* d = list_resource(dst, &base, GPU_WRITE); // the CPU reads it back through a download
     if (heap && d)
@@ -717,6 +794,7 @@ static void WINAPI list_resolve_query_data(ConsoleCommandList* self, ConsoleQuer
 
 static void WINAPI list_set_predication(ConsoleCommandList* self, void* buffer, UINT64 offset,
                                         D3D12_PREDICATION_OP op) {
+    list_end_indirect_batch(self);
     ListState& st = self->state;
     u64 base;
     st.predication = list_resource(buffer, &base, GPU_READ);

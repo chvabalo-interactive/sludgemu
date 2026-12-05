@@ -52,6 +52,14 @@ bool list_split(ConsoleCommandList* list, ListSyncKind sync, ID3D12Fence* fence,
 // if the list can't be split (false: the dispatch is lost, as a sync of list_split would be).
 bool list_split_deferred(ConsoleCommandList* list, DeferredDispatch* work);
 
+// Ends the list's open batch of indirect record checks (see list_execute_indirect): the next
+// ExecuteIndirect starts a new one. Called before anything that could change what indirect records hold
+// once it runs (title barriers, memory writes, predication, external work); a new desktop list part
+// starts without one.
+inline void list_end_indirect_batch(ConsoleCommandList* list) {
+    list->indirect_batch.table = nullptr;
+}
+
 // State of command_list_x.cpp (shading rates, sample positions, view instancing, stream output) on a
 // fresh desktop list.
 void list_apply_x_state(ConsoleCommandList* list);

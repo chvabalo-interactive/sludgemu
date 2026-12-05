@@ -225,10 +225,15 @@ add_executable(sludgemu WIN32
 target_include_directories(sludgemu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 
 # Our own shaders, compiled at build time into headers holding the bytecode as `k_<name>`.
+# Extra arguments are preprocessor definitions (NAME or NAME=VALUE).
 function(sludge_shader target hlsl entry profile name)
     set(out ${CMAKE_CURRENT_BINARY_DIR}/shaders/${name}.h)
+    set(defines)
+    foreach(d ${ARGN})
+        list(APPEND defines -D ${d})
+    endforeach()
     add_custom_command(OUTPUT ${out}
-        COMMAND ${SLUDGE_DXC_EXE} -nologo -O3 -T ${profile} -E ${entry} -Vn k_${name} -Fh ${out}
+        COMMAND ${SLUDGE_DXC_EXE} -nologo -O3 -T ${profile} -E ${entry} ${defines} -Vn k_${name} -Fh ${out}
             ${CMAKE_CURRENT_SOURCE_DIR}/${hlsl}
         DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${hlsl}
         COMMENT "Compiling ${hlsl} (${entry})")
@@ -238,6 +243,7 @@ sludge_shader(sludgemu gpu/shaders/present.hlsl vs_main vs_6_0 present_vs)
 sludge_shader(sludgemu gpu/shaders/present.hlsl ps_main ps_6_0 present_ps)
 sludge_shader(sludgemu gpu/shaders/untile.hlsl cs_main cs_6_0 untile_cs)
 sludge_shader(sludgemu gpu/shaders/indirect_check.hlsl cs_main cs_6_0 indirect_check_cs)
+sludge_shader(sludgemu gpu/shaders/indirect_check.hlsl cs_main cs_6_0 indirect_check_wide_cs WIDE_DISPATCH_X)
 target_include_directories(sludgemu PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 
 # The shader cache generation: a hash of every source that can change what a translated program comes
