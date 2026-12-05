@@ -20,6 +20,7 @@
 
 #include <windows.h>
 #include <shellapi.h>
+#include <timeapi.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -138,6 +139,21 @@ static bool parse_options(int argc, wchar_t** argv, Options* opt) {
     return true;
 }
 
+// Console titles pace frames and poll with Sleep(N ms) and expect about a millisecond of granularity.
+// Windows rounds sleeps up to its timer interval (15.6 ms unless a process asks for less), which turns a
+// 4 ms sleep into 15.6 and quantizes frame pacing. Ask for 1 ms, and keep it while the window is covered
+// or minimized (Windows otherwise ignores the request for such processes).
+static void host_timer_init() {
+    PROCESS_POWER_THROTTLING_STATE throttling = {};
+    throttling.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    throttling.ControlMask = PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+    throttling.StateMask = 0;
+    if (!SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &throttling, sizeof(throttling)))
+        LOG_W("main", "cannot keep the timer resolution while the window is hidden (%lu)", GetLastError());
+    if (timeBeginPeriod(1) != TIMERR_NOERROR)
+        LOG_W("main", "cannot raise the timer resolution to 1 ms: title sleeps run long");
+}
+
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     int argc = 0;
     wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
@@ -189,6 +205,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     LOG_I("main", "title: %s (title id %s)", narrow, title.title_id[0] ? title.title_id : "unknown");
 
     SetCurrentDirectoryW(title.dir);
+    host_timer_init();
     crash_install(dump_path);
     cpu_compat_init();
     stubs_init(opt.break_on_stub);

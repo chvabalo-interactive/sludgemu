@@ -253,7 +253,7 @@ add_custom_command(OUTPUT ${translator_hash}
     DEPENDS ${SLUDGE_TRANSLATOR_SOURCES} ${PROJECT_SOURCE_DIR}/cmake/source_hash.cmake
     COMMENT "Hashing the shader translator sources")
 target_sources(sludgemu PRIVATE ${translator_hash})
-target_link_libraries(sludgemu PRIVATE sludge_shader agility sludge_options shell32 user32 synchronization delayimp
+target_link_libraries(sludgemu PRIVATE sludge_shader agility sludge_options shell32 user32 winmm synchronization delayimp
     dstorage libdeflate::libdeflate_static opus addrlib d3d12 dxgi dxc fidelityfx)
 
 # Loaded only when a title uses DirectStorage.
