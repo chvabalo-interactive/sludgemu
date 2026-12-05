@@ -121,6 +121,13 @@ static bool prepare(ConsoleCommandList* self, bool graphics, bool mesh = false) 
     return true;
 }
 
+// Before a draw: the writes of target textures bound since the last draw are noted (target_writes.h).
+// First, as it may split the list, which sets everything again on the new desktop list.
+static void note_draw_targets(ConsoleCommandList* self) {
+    if (self->state.targets_pending)
+        list_targets_draw(self);
+}
+
 // Whether a dispatch recorded now can be deferred (hle/d3d12/deferred_dispatch.h): the list is split
 // around it, which bundles can't be, nor desktop lists inside a query.
 static bool can_defer(const ConsoleCommandList* self) {
@@ -160,12 +167,14 @@ static DispatchPrepared prepare_dispatch(ConsoleCommandList* self, DeferredDispa
 
 static void WINAPI list_draw_instanced(ConsoleCommandList* self, UINT vertices, UINT instances,
                                        UINT first_vertex, UINT first_instance) {
+    note_draw_targets(self);
     if (prepare(self, true))
         self->desktop->DrawInstanced(vertices, instances, first_vertex, first_instance);
 }
 
 static void WINAPI list_draw_indexed_instanced(ConsoleCommandList* self, UINT indices, UINT instances,
                                                UINT first_index, INT base_vertex, UINT first_instance) {
+    note_draw_targets(self);
     if (prepare(self, true))
         self->desktop->DrawIndexedInstanced(indices, instances, first_index, base_vertex, first_instance);
 }
@@ -173,6 +182,7 @@ static void WINAPI list_draw_indexed_instanced(ConsoleCommandList* self, UINT in
 // An indexed draw with its own index buffer.
 static void WINAPI list_draw_indexed_x(ConsoleCommandList* self, UINT64 index_buffer, DXGI_FORMAT format,
                                        UINT indices, UINT first_index) {
+    note_draw_targets(self);
     if (!prepare(self, true))
         return;
     u32 index_size = format == DXGI_FORMAT_R32_UINT ? 4 : 2;
@@ -228,7 +238,10 @@ static void WINAPI list_dispatch_mesh(ConsoleCommandList* self, UINT x, UINT y, 
                    z);
         return;
     }
-    if (!x || !prepare(self, true, true))
+    if (!x)
+        return;
+    note_draw_targets(self);
+    if (!prepare(self, true, true))
         return;
     ID3D12GraphicsCommandList8* l = self->desktop;
     if (x <= SHADER_MESH_GROUP_ROW) {
@@ -345,6 +358,8 @@ static void WINAPI list_execute_indirect(ConsoleCommandList* self, void* signatu
     }
     bool graphics = sig->work != INDIRECT_DISPATCH;
     bool mesh = sig->work == INDIRECT_DISPATCH_MESH;
+    if (graphics)
+        note_draw_targets(self); // before the record check, which goes on the desktop list
     // Non-indexed draws in bundles can't take the check's barrier: they run unchecked where the desktop
     // signature (records packed at their own size) reads the title's records as they are.
     if (sig->work == INDIRECT_DRAW && self->type == D3D12_COMMAND_LIST_TYPE_BUNDLE &&
@@ -465,6 +480,8 @@ static void WINAPI list_copy_texture_region(ConsoleCommandList* self, const D3D1
         LOG_W_ONCE("d3d12", "CopyTextureRegion with a resource without desktop backing skipped");
         return;
     }
+    if (dst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX)
+        list_targets_copy(self, dst->pResource, dst->SubresourceIndex, TARGET_WRITE_COPY);
     self->desktop->CopyTextureRegion(&d, x, y, z, &s, box);
 }
 
@@ -479,10 +496,12 @@ static void WINAPI list_copy_resource(ConsoleCommandList* self, void* dst, void*
         return;
     }
     // Buffers share desktop buffers, so only their own bytes are copied.
-    if (dr->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+    if (dr->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
         self->desktop->CopyBufferRegion(d, dst_base, s, src_base, dr->desc.Width);
-    else
+    } else {
+        list_targets_copy(self, dst, ~0u, TARGET_WRITE_COPY);
         self->desktop->CopyResource(d, s);
+    }
 }
 
 // The X copies add console copy flags. Most manage console compression metadata around the copy, which
@@ -516,8 +535,10 @@ static void WINAPI list_resolve_subresource(ConsoleCommandList* self, void* dst,
     u64 base;
     ID3D12Resource* d = list_resource(dst, &base, GPU_WRITE);
     ID3D12Resource* s = list_resource(src, &base, GPU_READ);
-    if (d && s && format_desktop(format) != DXGI_FORMAT_UNKNOWN)
+    if (d && s && format_desktop(format) != DXGI_FORMAT_UNKNOWN) {
+        list_targets_copy(self, dst, dst_subresource, TARGET_WRITE_RESOLVE);
         self->desktop->ResolveSubresource(d, dst_subresource, s, src_subresource, format_desktop(format));
+    }
 }
 
 static void WINAPI list_resolve_subresource_region(ConsoleCommandList* self, void* dst, UINT dst_subresource,
@@ -532,6 +553,7 @@ static void WINAPI list_resolve_subresource_region(ConsoleCommandList* self, voi
         LOG_W_ONCE("d3d12", "ResolveSubresourceRegion without desktop textures or format %d skipped", format);
         return;
     }
+    list_targets_copy(self, dst, dst_subresource, TARGET_WRITE_RESOLVE);
     self->desktop->ResolveSubresourceRegion(d, dst_subresource, x, y, s, src_subresource, rect,
                                             format_desktop(format), mode);
 }
@@ -602,15 +624,19 @@ static void WINAPI list_clear_depth_stencil_view(ConsoleCommandList* self, D3D12
     if (!desktop_flags)
         return;
     D3D12_CPU_DESCRIPTOR_HANDLE d;
-    if (list_cpu_descriptor(view.ptr, 1, &d))
+    if (list_cpu_descriptor(view.ptr, 1, &d)) {
+        list_targets_clear(self, view.ptr, true);
         self->desktop->ClearDepthStencilView(d, desktop_flags, depth, stencil, count, rects);
+    }
 }
 
 static void WINAPI list_clear_render_target_view(ConsoleCommandList* self, D3D12_CPU_DESCRIPTOR_HANDLE view,
                                                  const FLOAT color[4], UINT count, const D3D12_RECT* rects) {
     D3D12_CPU_DESCRIPTOR_HANDLE d;
-    if (list_cpu_descriptor(view.ptr, 1, &d))
+    if (list_cpu_descriptor(view.ptr, 1, &d)) {
+        list_targets_clear(self, view.ptr, false);
         self->desktop->ClearRenderTargetView(d, color, count, rects);
+    }
 }
 
 // UAV clears name the view twice: in a bound shader-visible heap and in a CPU-only one.

@@ -47,6 +47,11 @@ ID3D12Resource* list_resource(void* console_resource, u64* offset, GpuAccess acc
 // `counter`: for waits on a title counter (see console_sync_fence), its address; otherwise 0.
 bool list_split(ConsoleCommandList* list, ListSyncKind sync, ID3D12Fence* fence, u64 value, u64 counter);
 
+// Ends the current desktop list and continues on a new one with the same state, with nothing between the
+// two on the queue but what the first writes of target textures in the new one need (target_writes.h).
+// False if the list can't be split.
+bool list_split_targets(ConsoleCommandList* list);
+
 // The same around a dispatch whose pipeline is still being made: the queue runs `work` between the two
 // parts once it is (hle/d3d12/deferred_dispatch.h). Takes over the caller's reference to `work`, released
 // if the list can't be split (false: the dispatch is lost, as a sync of list_split would be).

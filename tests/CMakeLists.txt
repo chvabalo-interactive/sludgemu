@@ -19,6 +19,7 @@ add_executable(sludgemu_tests
     submission_test.cpp
     command_args_test.cpp
     shared_tiles_test.cpp
+    tile_classes_test.cpp
     page_entries_test.cpp
     dxil_writer_test.cpp
     dxil_from_ir_test.cpp
@@ -44,6 +45,7 @@ add_executable(sludgemu_tests
     ${PROJECT_SOURCE_DIR}/src/gpu/ring_space.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/d3d12/queue_backlog.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/shared_tiles.cpp
+    ${PROJECT_SOURCE_DIR}/src/gpu/tile_classes.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/page_entries.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/dstorage/bcpack.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/d3d12/descriptor_shadow.cpp

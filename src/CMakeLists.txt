@@ -134,6 +134,8 @@ add_executable(sludgemu WIN32
     hle/d3d12/texture_sync.cpp
     hle/d3d12/target_tiles.h
     hle/d3d12/target_tiles.cpp
+    hle/d3d12/target_writes.h
+    hle/d3d12/target_writes.cpp
     hle/d3d12/placed_targets.h
     hle/d3d12/placed_targets.cpp
     hle/d3d12/views.h
@@ -186,6 +188,8 @@ add_executable(sludgemu WIN32
     gpu/tile_pool.cpp
     gpu/shared_tiles.h
     gpu/shared_tiles.cpp
+    gpu/tile_classes.h
+    gpu/tile_classes.cpp
     gpu/page_tables.h
     gpu/page_tables.cpp
     gpu/page_entries.h

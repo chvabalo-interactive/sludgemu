@@ -7,6 +7,7 @@
 #include "core/memory.h"
 #include "gpu/list_pool.h"
 #include "gpu/shared_tiles.h"
+#include "gpu/tile_classes.h"
 #include "gpu/tile_pool.h"
 
 // The tiles of one subresource, or of one slice's packed mips (which desktop D3D12 maps together), in
@@ -28,9 +29,19 @@ struct TargetTexture {
     u32 region_count;
     u32 mips;                    // of the desktop texture
     u32 standard_mips;           // mips with tiles of their own; the rest are packed per slice
+    u32 slices;                  // array slices of the desktop texture (1 for 3D textures)
     D3D12_BARRIER_LAYOUT layout; // the desktop texture was created in
     bool stale;                  // tiles to resolve before the next submission
     bool initialized;            // resolved once (render target and depth: fresh regions discarded)
+    bool resolved;               // resolved once: its keys are known
+    // Activation (see target_tiles.h): its id, class, and whether it is a render target or depth texture
+    // (writer), whose keys count among the holders of its class.
+    u32 id;
+    u64 klass;
+    bool writer;
+    // Whether its tiles are shared with another class, as of an alias epoch: epoch << 1 | aliased, with
+    // ALIAS_KNOWN set; 0 until first asked.
+    volatile u64 alias_state;
     TargetRegion* regions;
     u64* keys;  // per tile: what names it (SHARED_TILE_PRIVATE: its own)
     u32* tiles; // per tile: the pool tile, or GPU_NO_TILE (no VRAM for it: reads zero)
@@ -70,7 +81,20 @@ static struct {
     GpuListPool init_lists;
     ID3D12GraphicsCommandList8* init_list; // recording, or nullptr
     u32 init_entry;
+    // Activation (see target_tiles.h). Writer textures' keys by class (holders), live textures by id, and
+    // the alias epoch, which moves on whenever holders change (cached aliased states are stale then).
+    TileClassMap holders;
+    TileClassMap ids; // key: id, class 0, value: the TargetTexture
+    u32 next_id;
+    volatile long alias_epoch;
+    // The class that wrote each key's tile last, in submission order. Its own lock, taken after this one
+    // (shared is enough for it): submissions on several queues update it while recordings read it.
+    SRWLOCK owners_lock;
+    TileClassMap owners;
+    volatile long counters[TARGET_COUNT_KINDS];
 } g_targets = {SRWLOCK_INIT};
+
+#define ALIAS_KNOWN (1ull << 63)
 
 // --- tiles -------------------------------------------------------------------------------------------
 
@@ -100,8 +124,13 @@ static u32 acquire_tile(u64* key, bool* kept) {
 // Lock held.
 static void drop_unused(u64 key) {
     u32 tile = GPU_NO_TILE;
-    if (shared_tile_drop(&g_targets.shared, key, &tile))
+    if (shared_tile_drop(&g_targets.shared, key, &tile)) {
         gpu_tiles_free(1, &tile);
+        // A tile taken again from the pool holds nobody's contents (fresh ones are discarded).
+        AcquireSRWLockExclusive(&g_targets.owners_lock);
+        tile_owner_clear(&g_targets.owners, key);
+        ReleaseSRWLockExclusive(&g_targets.owners_lock);
+    }
 }
 
 // Drops a reference to a tile. A texture's own tile goes back to the pool (once the GPU is done with it)
@@ -254,6 +283,18 @@ static void add_discard(const TargetTexture* t, const TargetRegion& r) {
     b.Flags = D3D12_TEXTURE_BARRIER_FLAG_DISCARD;
 }
 
+// --- holders -----------------------------------------------------------------------------------------
+
+// Counts a writer texture's hold of `key` among its class's (`hold`), or drops it. Lock held exclusively.
+static void hold_key(const TargetTexture* t, u64 key, bool hold) {
+    if (key == SHARED_TILE_PRIVATE)
+        return;
+    if (!hold)
+        tile_holder_remove(&g_targets.holders, key, t->klass);
+    else if (!tile_holder_add(&g_targets.holders, key, t->klass))
+        LOG_W_ONCE("d3d12", "out of memory counting render target tile holders; aliasing is guessed");
+}
+
 // --- resolving ---------------------------------------------------------------------------------------
 
 // Gives each tile of `t` the tile of what its page shows now, and maps the ones that changed on the tile
@@ -278,6 +319,7 @@ static void resolve(TargetTexture* t) {
     for (u32 i = pages; i < t->tile_count; i++)
         keys[i] = SHARED_TILE_PRIVATE;
 
+    bool holders_changed = false;
     for (u32 ri = 0; ri < t->region_count; ri++) {
         const TargetRegion& r = t->regions[ri];
         bool kept = false;
@@ -288,6 +330,11 @@ static void resolve(TargetTexture* t) {
             u32 old = t->tiles[n];
             release_tile(t->keys[n], old);
             u32 tile = acquire_tile(&key, &kept);
+            if (t->writer && key != t->keys[n]) {
+                hold_key(t, t->keys[n], false);
+                hold_key(t, key, true);
+                holders_changed = true;
+            }
             t->keys[n] = key;
             t->tiles[n] = tile;
             if (tile != GPU_NO_TILE)
@@ -301,6 +348,9 @@ static void resolve(TargetTexture* t) {
             add_discard(t, r);
     }
     t->initialized = true;
+    if (t->writer && (holders_changed || !t->resolved))
+        InterlockedIncrement(&g_targets.alias_epoch); // aliased states change with the holders
+    t->resolved = true;
     flush_batch(t->texture, &s_map);
     flush_batch(t->texture, &s_unmap);
 }
@@ -376,7 +426,10 @@ static TargetTexture* make_texture(ConsoleResource* r, ID3D12Resource* texture, 
     t->region_count = region_count;
     t->mips = mips;
     t->standard_mips = standard;
+    t->slices = slices;
     t->stale = true;
+    t->resolved = false;
+    t->alias_state = 0;
     t->regions = (TargetRegion*)(t + 1);
     t->keys = (u64*)(t->regions + region_count);
     t->tiles = (u32*)(t->keys + total);
@@ -421,9 +474,15 @@ bool target_tiles_add(ConsoleResource* r, ID3D12Resource* texture, const D3D12_R
         return false;
     t->layout = layout;
     // Only render target and depth textures have metadata a discard initializes.
-    t->initialized =
-        !(desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL));
+    const u32 written = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    t->writer = (desc.Flags & written) != 0;
+    t->initialized = !t->writer;
+    t->klass = target_texture_class(desc, t->mips, t->start);
     AcquireSRWLockExclusive(&g_targets.lock);
+    // Ids 0 and 1 aren't keys of the id map (and 0 means none).
+    if (g_targets.next_id < 2)
+        g_targets.next_id = 2;
+    t->id = g_targets.next_id++;
     if (g_targets.count == g_targets.capacity) {
         u32 capacity = g_targets.capacity ? g_targets.capacity * 2 : 256;
         TargetTexture** grown =
@@ -437,6 +496,10 @@ bool target_tiles_add(ConsoleResource* r, ID3D12Resource* texture, const D3D12_R
         g_targets.entries = grown;
         g_targets.capacity = capacity;
     }
+    if (u64* entry = tile_class_get(&g_targets.ids, t->id, 0))
+        *entry = (u64)t;
+    else
+        LOG_W_ONCE("d3d12", "out of memory listing render target textures; some aren't activated");
     texture->AddRef();
     u32 at = lower_bound(t->start);
     memmove(&g_targets.entries[at + 1], &g_targets.entries[at],
@@ -466,6 +529,13 @@ void target_tiles_remove(ConsoleResource* r) {
     if (t->stale) {
         t->stale = false;
         InterlockedDecrement(&g_targets.stale);
+    }
+    // Its writes noted in lists not submitted yet find nothing by its id from now on.
+    tile_class_erase(&g_targets.ids, t->id, 0);
+    if (t->writer && t->resolved) {
+        for (u32 n = 0; n < t->tile_count; n++)
+            hold_key(t, t->keys[n], false);
+        InterlockedIncrement(&g_targets.alias_epoch);
     }
     t->resource = nullptr;
     r->target = nullptr;
@@ -519,9 +589,12 @@ static void on_mapping_changed(const u8* base, u64 size) {
     ReleaseSRWLockExclusive(&g_targets.lock);
 }
 
+static void report_activations();
+
 void target_tiles_submit() {
     if (!g_targets.queue)
         return;
+    report_activations();
     if (g_targets.stale || g_targets.unused_count || g_targets.removed_count) {
         AcquireSRWLockExclusive(&g_targets.lock);
         long removed = g_targets.removed_count;
@@ -568,6 +641,283 @@ void target_tiles_submit() {
         g_targets.unused_count = 0;
         ReleaseSRWLockExclusive(&g_targets.lock);
     }
+}
+
+// --- activation --------------------------------------------------------------------------------------
+
+// The live texture of `id`, or nullptr. Lock held.
+static TargetTexture* find_live(u32 id) {
+    const u64* entry = id ? tile_class_find(&g_targets.ids, id, 0) : nullptr;
+    return entry ? (TargetTexture*)*entry : nullptr;
+}
+
+u32 target_tiles_id(const ConsoleResource* r) {
+    // The title holds the resource, so its texture isn't removed meanwhile; the id never changes.
+    const TargetTexture* t = r->target;
+    return t ? t->id : 0;
+}
+
+// Walks the regions a range of subresources covers, each with the subresources a barrier on it names:
+// one subresource, or a slice's packed mips (from the first packed one on, as desktop D3D12 maps them).
+struct RegionWalk {
+    const TargetTexture* t;
+    u32 first_mip, mip_end, slice_end;
+    u32 mip, slice;
+};
+
+static void walk_begin(RegionWalk* w, const TargetTexture* t, const TargetRange& r) {
+    w->t = t;
+    w->first_mip = r.first_mip < t->mips ? r.first_mip : t->mips;
+    w->mip_end = r.mip_count >= t->mips - w->first_mip ? t->mips : w->first_mip + r.mip_count;
+    w->slice = r.first_slice < t->slices ? r.first_slice : t->slices;
+    w->slice_end = r.slice_count >= t->slices - w->slice ? t->slices : w->slice + r.slice_count;
+    w->mip = w->first_mip;
+}
+
+static bool walk_next(RegionWalk* w, const TargetRegion** region, D3D12_BARRIER_SUBRESOURCE_RANGE* sub) {
+    const TargetTexture* t = w->t;
+    u32 per_slice = t->standard_mips + (t->standard_mips < t->mips ? 1 : 0);
+    while (w->slice < w->slice_end) {
+        if (w->mip >= w->mip_end) {
+            w->slice++;
+            w->mip = w->first_mip;
+            continue;
+        }
+        u32 m = w->mip;
+        if (m >= t->standard_mips) {
+            *region = &t->regions[w->slice * per_slice + t->standard_mips];
+            *sub = {t->standard_mips, t->mips - t->standard_mips, w->slice, 1, 0, 1};
+            w->mip = w->mip_end; // the rest of the slice's mips are in it too
+        } else {
+            *region = &t->regions[w->slice * per_slice + m];
+            *sub = {m, 1, w->slice, 1, 0, 1};
+            w->mip++;
+        }
+        return true;
+    }
+    return false;
+}
+
+// Whether the texture's tiles are shared with another class: another class holds one, or wrote one last.
+// Unknown keys (not resolved yet, or remapped since) count as shared. Lock held.
+static bool compute_aliased(const TargetTexture* t) {
+    if (!t->resolved || t->stale)
+        return true;
+    bool aliased = false;
+    AcquireSRWLockShared(&g_targets.owners_lock);
+    for (u32 n = 0; n < t->tile_count && !aliased; n++) {
+        u64 key = t->keys[n];
+        if (key == SHARED_TILE_PRIVATE)
+            continue;
+        u64 owner = tile_owner(&g_targets.owners, key);
+        aliased = tile_held_by_other(&g_targets.holders, key, t->klass) || (owner && owner != t->klass);
+    }
+    ReleaseSRWLockShared(&g_targets.owners_lock);
+    return aliased;
+}
+
+bool target_tiles_info(u32 id, TargetInfo* out) {
+    // Recording doesn't wait for the lock (resolving holds it a while): a busy lock means maybe aliased,
+    // which costs a list split at worst; the submission decides exactly.
+    if (!TryAcquireSRWLockShared(&g_targets.lock)) {
+        out->writer = true;
+        out->aliased = true;
+        return true;
+    }
+    TargetTexture* t = find_live(id);
+    if (t) {
+        out->writer = t->writer;
+        u64 epoch = (u64)(u32)g_targets.alias_epoch;
+        u64 state = t->alias_state;
+        if (t->stale) {
+            out->aliased = true;
+        } else if ((state & ALIAS_KNOWN) && (state & ~ALIAS_KNOWN) >> 1 == epoch) {
+            out->aliased = (state & 1) != 0;
+        } else {
+            out->aliased = compute_aliased(t);
+            // (readers computing it at once store the same; one word, so never torn)
+            t->alias_state = ALIAS_KNOWN | epoch << 1 | (out->aliased ? 1 : 0);
+        }
+    }
+    ReleaseSRWLockShared(&g_targets.lock);
+    return t != nullptr;
+}
+
+// The smallest and largest key of a range's tiles that names title memory; false if none does.
+static bool range_key_bounds(const TargetTexture* t, const TargetRange& r, u64* lo, u64* hi) {
+    *lo = UINT64_MAX;
+    *hi = 0;
+    RegionWalk w;
+    walk_begin(&w, t, r);
+    const TargetRegion* region;
+    D3D12_BARRIER_SUBRESOURCE_RANGE sub;
+    while (walk_next(&w, &region, &sub)) {
+        for (u32 n = region->first; n < region->first + region->count; n++) {
+            u64 key = t->keys[n];
+            if (key == SHARED_TILE_PRIVATE)
+                continue;
+            *lo = key < *lo ? key : *lo;
+            *hi = key > *hi ? key : *hi;
+        }
+    }
+    return *hi != 0;
+}
+
+// Whether a range of `t` has a tile named `key`.
+static bool range_has_key(const TargetTexture* t, const TargetRange& r, u64 key) {
+    RegionWalk w;
+    walk_begin(&w, t, r);
+    const TargetRegion* region;
+    D3D12_BARRIER_SUBRESOURCE_RANGE sub;
+    while (walk_next(&w, &region, &sub)) {
+        for (u32 n = region->first; n < region->first + region->count; n++)
+            if (t->keys[n] == key)
+                return true;
+    }
+    return false;
+}
+
+bool target_tiles_overlap(u32 a, const TargetRange& ra, u32 b, const TargetRange& rb) {
+    AcquireSRWLockShared(&g_targets.lock);
+    const TargetTexture* ta = find_live(a);
+    const TargetTexture* tb = find_live(b);
+    bool overlap = false;
+    if (!ta || !tb || ta->klass == tb->klass) {
+        overlap = false;
+    } else if (!ta->resolved || !tb->resolved) {
+        // Keys not known yet: textures over the same title memory are taken to share tiles.
+        overlap = ta->start < tb->start + tb->size && tb->start < ta->start + ta->size;
+    } else {
+        // Rare (a texture written again after another class wrote in the same list): a plain search,
+        // after a look at the key bounds, which tell most textures of other memory apart.
+        u64 alo, ahi, blo, bhi;
+        if (range_key_bounds(ta, ra, &alo, &ahi) && range_key_bounds(tb, rb, &blo, &bhi) && alo <= bhi &&
+            blo <= ahi) {
+            RegionWalk w;
+            walk_begin(&w, ta, ra);
+            const TargetRegion* region;
+            D3D12_BARRIER_SUBRESOURCE_RANGE sub;
+            while (!overlap && walk_next(&w, &region, &sub)) {
+                for (u32 n = region->first; n < region->first + region->count && !overlap; n++) {
+                    u64 key = ta->keys[n];
+                    overlap = key != SHARED_TILE_PRIVATE && key >= blo && key <= bhi &&
+                              range_has_key(tb, rb, key);
+                }
+            }
+        }
+    }
+    ReleaseSRWLockShared(&g_targets.lock);
+    return overlap;
+}
+
+u32 target_tiles_activation(const TargetWrite& wr, bool foreign_only, u32* next, D3D12_TEXTURE_BARRIER* out,
+                            u32 max) {
+    D3D12_BARRIER_SYNC sync;
+    D3D12_BARRIER_ACCESS access;
+    switch (wr.kind) {
+    case TARGET_WRITE_RENDER_TARGET:
+        sync = D3D12_BARRIER_SYNC_RENDER_TARGET;
+        access = D3D12_BARRIER_ACCESS_RENDER_TARGET;
+        break;
+    case TARGET_WRITE_DEPTH:
+        sync = D3D12_BARRIER_SYNC_DEPTH_STENCIL;
+        access = D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE;
+        break;
+    case TARGET_WRITE_COPY:
+        sync = D3D12_BARRIER_SYNC_COPY;
+        access = D3D12_BARRIER_ACCESS_COPY_DEST;
+        break;
+    default:
+        sync = D3D12_BARRIER_SYNC_RESOLVE;
+        access = D3D12_BARRIER_ACCESS_RESOLVE_DEST;
+        break;
+    }
+    u32 count = 0;
+    AcquireSRWLockShared(&g_targets.lock);
+    const TargetTexture* t = find_live(wr.target);
+    if (t && t->writer) {
+        if (foreign_only)
+            AcquireSRWLockShared(&g_targets.owners_lock);
+        RegionWalk w;
+        walk_begin(&w, t, wr.range);
+        const TargetRegion* region;
+        D3D12_BARRIER_SUBRESOURCE_RANGE sub;
+        u32 walked = 0;
+        while (count < max && walk_next(&w, &region, &sub)) {
+            if (walked++ < *next)
+                continue; // a call before took it
+            *next = walked;
+            if (foreign_only &&
+                !tile_owned_by_other(&g_targets.owners, t->keys + region->first, region->count, t->klass))
+                continue;
+            // Its contents are another description's: discarded, which initializes the metadata. The
+            // previous owner's writes are earlier work on the queue, which the barrier waits for.
+            D3D12_TEXTURE_BARRIER& b = out[count++];
+            b.SyncBefore = D3D12_BARRIER_SYNC_ALL;
+            b.SyncAfter = sync;
+            b.AccessBefore = D3D12_BARRIER_ACCESS_NO_ACCESS;
+            b.AccessAfter = access;
+            b.LayoutBefore = D3D12_BARRIER_LAYOUT_UNDEFINED;
+            b.LayoutAfter = wr.layout;
+            b.pResource = t->texture;
+            b.Subresources = sub;
+            b.Flags = D3D12_TEXTURE_BARRIER_FLAG_DISCARD;
+        }
+        if (foreign_only)
+            ReleaseSRWLockShared(&g_targets.owners_lock);
+    }
+    ReleaseSRWLockShared(&g_targets.lock);
+    return count;
+}
+
+void target_tiles_written(const TargetWrite* writes, u32 count) {
+    if (!count)
+        return;
+    AcquireSRWLockShared(&g_targets.lock);
+    AcquireSRWLockExclusive(&g_targets.owners_lock);
+    for (u32 i = 0; i < count; i++) {
+        const TargetTexture* t = find_live(writes[i].target);
+        if (!t || !t->writer)
+            continue;
+        RegionWalk w;
+        walk_begin(&w, t, writes[i].range);
+        const TargetRegion* region;
+        D3D12_BARRIER_SUBRESOURCE_RANGE sub;
+        while (walk_next(&w, &region, &sub)) {
+            for (u32 n = region->first; n < region->first + region->count; n++) {
+                if (t->keys[n] != SHARED_TILE_PRIVATE && t->tiles[n] != GPU_NO_TILE)
+                    tile_owner_set(&g_targets.owners, t->keys[n], t->klass);
+            }
+        }
+    }
+    ReleaseSRWLockExclusive(&g_targets.owners_lock);
+    ReleaseSRWLockShared(&g_targets.lock);
+}
+
+void target_tiles_count(TargetCounter counter, u32 n) {
+    if (counter < TARGET_COUNT_KINDS && n)
+        InterlockedExchangeAdd(&g_targets.counters[counter], (long)n);
+}
+
+// Logs what activation did over the last 10 s, if anything; called with each submission.
+static void report_activations() {
+    static volatile LONG64 s_next = 0;
+    LONG64 now = (LONG64)GetTickCount64();
+    LONG64 next = s_next;
+    if (now < next || InterlockedCompareExchange64(&s_next, now + 10000, next) != next)
+        return;
+    long c[TARGET_COUNT_KINDS];
+    long any = 0;
+    for (u32 i = 0; i < TARGET_COUNT_KINDS; i++) {
+        c[i] = InterlockedExchange(&g_targets.counters[i], 0);
+        any |= c[i];
+    }
+    if (any)
+        LOG_I("d3d12",
+              "render target activations (last 10 s): %ld at submission (%ld checks needed none), %ld within "
+              "lists, %ld decided at recording; %ld list splits for first writes",
+              c[TARGET_COUNT_PRELUDES], c[TARGET_COUNT_UNNEEDED], c[TARGET_COUNT_IN_LIST],
+              c[TARGET_COUNT_AT_RECORDING], c[TARGET_COUNT_SPLITS]);
 }
 
 void target_tiles_usage(TargetTileUsage* out) {

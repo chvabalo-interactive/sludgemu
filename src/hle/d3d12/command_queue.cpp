@@ -445,6 +445,7 @@ static void queue_destroy(void* object) {
     gpu_list_pool_release(&queue->writers);
     gpu_list_pool_release(&queue->uploaders);
     gpu_list_pool_release(&queue->deferred_lists);
+    gpu_list_pool_release(&queue->activations);
     gpu_ring_release(&queue->scratch);
     gpu_ring_release(&queue->staging);
 }
@@ -577,6 +578,15 @@ static void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT c
     // What a burst of uploads grew the rings to goes back (their regions taken so far are submitted).
     gpu_ring_trim(&self->scratch);
     gpu_ring_trim(&self->staging);
+    // Activations decided below look at the tiles of target textures the lists write: textures made or
+    // remapped since the last submission get theirs first. Not while work is held back, which must not
+    // see mappings change ahead of it (see upload_textures); its run maps them.
+    for (UINT i = 0; i < count && !self->backlog.count; i++) {
+        if (lists[i] && lists[i]->target_write_count) {
+            target_tiles_submit();
+            break;
+        }
+    }
     SubmitBatch b;
     b.count = 0;
     b.after_slot = GPU_NO_QUEUE;
@@ -605,14 +615,35 @@ static void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT c
             const ConsoleCommandList::TableUse& use = list->tables[t];
             console_descriptor_mirror(use.heap, use.first, use.count, use.desktop_first);
         }
+        u32 write_cursor = 0; // the list's first target texture write not handed on yet
         for (u32 s = 0; s < list->segment_count; s++) {
             const ListSegment& seg = list->segments[s];
             if (b.count == SUBMIT_BATCH)
                 last = flush(self, &b, last);
-            if (seg.closed) // a part that didn't close would remove the device (logged at Close)
+            if (seg.closed) { // a part that didn't close would remove the device (logged at Close)
+                // Target textures whose first writes in the list start the part, and whose tiles another
+                // class wrote last, are activated just before it (target_writes.h). The activation goes
+                // out at once: its pool hands out one list per submission.
+                if (self->type == D3D12_COMMAND_LIST_TYPE_DIRECT && list->target_write_count) {
+                    u32 entry;
+                    ID3D12CommandList* activation =
+                        list_targets_prelude(list, s, write_cursor, &self->activations,
+                                             gpu_queue_completed(self->slot), &entry);
+                    if (activation) {
+                        b.lists[b.count++] = activation;
+                        last = flush(self, &b, last);
+                        gpu_list_pool_submitted(&self->activations, entry, last);
+                    }
+                }
                 b.lists[b.count++] = seg.list;
+            }
+            // In submission order, its writes own their tiles from here on.
+            if (list->target_write_count)
+                list_targets_after(list, s, seg.closed, &write_cursor);
             if (s + 1 == list->segment_count)
                 break;
+            if (seg.sync == LIST_SYNC_TARGETS)
+                continue; // nothing between the two parts but what the activation above puts there
             last = flush(self, &b, last);
             switch (seg.sync) {
             case LIST_SYNC_SIGNAL:
@@ -625,6 +656,8 @@ static void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT c
                 break;
             case LIST_SYNC_DEFERRED:
                 last = submit_deferred(self, seg.deferred, &b, last);
+                break;
+            case LIST_SYNC_TARGETS:
                 break;
             }
         }
@@ -985,5 +1018,7 @@ HRESULT console_create_command_queue(ConsoleDevice* device, const D3D12_COMMAND_
     queue->writers.name = "fence value writes";
     queue->uploaders.name = "texture uploads";
     queue->deferred_lists.name = "deferred dispatches";
+    queue->activations.type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    queue->activations.name = "render target activations";
     return console_return(queue, iid, out);
 }

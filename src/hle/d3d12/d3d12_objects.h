@@ -11,6 +11,7 @@
 #include "hle/d3d12/console_object.h"
 #include "hle/d3d12/descriptor_shadow.h"
 #include "hle/d3d12/queue_backlog.h"
+#include "hle/d3d12/target_writes.h"
 
 // Console D3D12 object types and their creation functions (one source file per type).
 
@@ -55,6 +56,7 @@ struct ConsoleCommandQueue {
     GpuListPool writers;
     GpuListPool uploaders;
     GpuListPool deferred_lists;
+    GpuListPool activations; // direct queues: render target activations (target_writes.h)
     GpuRing scratch; // detiled texture data on its way into textures
     GpuRing staging; // an upload ring
     QueueBacklog backlog;
@@ -273,6 +275,12 @@ struct ListState {
     // Between BeginRenderPass and EndRenderPass: the resolves the pass ends with (see
     // command_list.cpp, render passes).
     bool in_render_pass;
+    // Target textures the bound render target views (then the depth view, last) write, with the
+    // subresources (target_writes.h; 0: none): a bit per binding in `targets_pending` until a draw
+    // noted its write.
+    u32 bound_targets[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 1];
+    TargetRange bound_target_ranges[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 1];
+    u16 targets_pending;
 };
 
 // What happens on the queue between two parts of a split list.
@@ -280,6 +288,8 @@ enum ListSyncKind : u8 {
     LIST_SYNC_SIGNAL,   // after the part before: signal the fence
     LIST_SYNC_WAIT,     // before the part after: wait for the fence
     LIST_SYNC_DEFERRED, // a dispatch whose pipeline is being made, held by the queue until it is
+    LIST_SYNC_TARGETS,  // nothing; the part after starts with first writes of target textures (see
+                        // target_writes.h)
 };
 
 struct DeferredDispatch;
@@ -359,6 +369,18 @@ struct ConsoleCommandList {
         u32 count;
         u32 desktop_first;
     } relocations[256];
+
+    // Writes of target textures the recording noted (target_writes.h), in recording order, and what it
+    // knows of the texture ranges it touched. Reused across resets.
+    TargetWrite* target_writes;
+    u32 target_write_count;
+    u32 target_write_capacity;
+    TargetSeen* target_seen;
+    u32 target_seen_count;
+    u32 target_seen_capacity;
+    TargetLayout* target_layouts;
+    u32 target_layout_count;
+    u32 target_layout_capacity;
 };
 
 struct ConsoleCommandListDesc {
