@@ -20,6 +20,13 @@ struct TargetRegion {
     u32 count;
 };
 
+// Consecutive tiles of a texture, by its tile numbers, within one region.
+struct TileRun {
+    u32 region;
+    u32 first;
+    u32 count;
+};
+
 struct TargetTexture {
     ConsoleResource* resource;
     ID3D12Resource* texture; // our reference
@@ -77,10 +84,20 @@ static struct {
     // (gpu_queue_follow_tiles).
     ID3D12CommandQueue* queue;
     u32 slot;
-    // Discards of new textures' fresh regions, run on the queue after the mappings.
+    // Discards of new textures' fresh regions, and zeros for their fresh tiles, run on the queue after
+    // the mappings.
     GpuListPool init_lists;
     ID3D12GraphicsCommandList8* init_list; // recording, or nullptr
     u32 init_entry;
+    ID3D12Resource* zeros; // ZERO_TILES tiles of zeros, the source of fresh tiles' contents
+    // Resolving: the fresh tiles of the texture's first resolve, as runs of tile numbers, and the
+    // barriers taking their regions to the copy layout.
+    TileRun* fresh;
+    u32 fresh_count;
+    u32 fresh_capacity;
+    D3D12_TEXTURE_BARRIER* zeroed;
+    u32 zeroed_count;
+    u32 zeroed_capacity;
     // Activation (see target_tiles.h). Writer textures' keys by class (holders), live textures by id, and
     // the alias epoch, which moves on whenever holders change (cached aliased states are stale then).
     TileClassMap holders;
@@ -246,19 +263,32 @@ static void add_tile(ID3D12Resource* texture, MapBatch* b, const TargetRegion& r
 static D3D12_TEXTURE_BARRIER s_discards[DISCARD_BATCH]; // under g_targets.lock
 static u32 s_discard_count;
 
-// Records the gathered discards into the initialization list, begun if need be. Lock held.
-static void flush_discards() {
-    if (!s_discard_count)
-        return;
+// The initialization list, begun if need be (nullptr: the pool logged why). Lock held.
+static ID3D12GraphicsCommandList8* begin_init_list() {
     if (!g_targets.init_list)
         g_targets.init_list = gpu_list_pool_begin(&g_targets.init_lists, gpu_queue_completed(g_targets.slot),
                                                   &g_targets.init_entry);
-    if (g_targets.init_list) { // (without one the pool logged why)
+    return g_targets.init_list;
+}
+
+// Records the gathered discards into the initialization list. Lock held.
+static void flush_discards() {
+    if (!s_discard_count)
+        return;
+    if (begin_init_list()) {
         D3D12_BARRIER_GROUP group = {D3D12_BARRIER_TYPE_TEXTURE, s_discard_count};
         group.pTextureBarriers = s_discards;
         g_targets.init_list->Barrier(1, &group);
     }
     s_discard_count = 0;
+}
+
+// The subresources of region `r`. A packed region holds its slice's mips from the first packed one on;
+// target textures are never planar (make_texture).
+static D3D12_BARRIER_SUBRESOURCE_RANGE region_subresources(const TargetTexture* t, const TargetRegion& r) {
+    u32 mip = r.subresource % t->mips;
+    bool packed = mip >= t->standard_mips;
+    return {mip, packed ? t->mips - mip : 1, r.subresource / t->mips, 1, 0, 1};
 }
 
 // Discards region `r` of a new texture: its tiles came fresh from the pool, so it has no contents to
@@ -267,8 +297,6 @@ static void flush_discards() {
 static void add_discard(const TargetTexture* t, const TargetRegion& r) {
     if (s_discard_count == DISCARD_BATCH)
         flush_discards();
-    u32 mip = r.subresource % t->mips;
-    bool packed = mip >= t->standard_mips;
     D3D12_TEXTURE_BARRIER& b = s_discards[s_discard_count++];
     b.SyncBefore = D3D12_BARRIER_SYNC_NONE;
     b.SyncAfter = D3D12_BARRIER_SYNC_NONE;
@@ -277,10 +305,98 @@ static void add_discard(const TargetTexture* t, const TargetRegion& r) {
     b.LayoutBefore = D3D12_BARRIER_LAYOUT_UNDEFINED;
     b.LayoutAfter = t->layout;
     b.pResource = t->texture;
-    // A packed region holds its slice's mips from the first packed one on; target textures are never
-    // planar (make_texture).
-    b.Subresources = {mip, packed ? t->mips - mip : 1, r.subresource / t->mips, 1, 0, 1};
+    b.Subresources = region_subresources(t, r);
     b.Flags = D3D12_TEXTURE_BARRIER_FLAG_DISCARD;
+}
+
+// Fresh tiles hold what textures that had them before left there (a discard keeps that). On console the
+// memory under a new texture holds what was last written to it, which is zeros for memory never written:
+// titles may read new targets before writing them all (accumulations, histories). So the fresh tiles of a
+// new texture get zeros, copied in on the tile queue after its discards, before any title work.
+#define ZERO_TILES 64u // 4 MiB of zeros; longer runs take several copies
+
+// Notes tile `n` of region `region` as fresh, extending the last run if it continues it. Lock held.
+static void add_fresh(u32 region, u32 n) {
+    if (g_targets.fresh_count) {
+        TileRun& last = g_targets.fresh[g_targets.fresh_count - 1];
+        if (last.region == region && last.first + last.count == n && last.count < ZERO_TILES) {
+            last.count++;
+            return;
+        }
+    }
+    if (g_targets.fresh_count == g_targets.fresh_capacity) {
+        u32 capacity = g_targets.fresh_capacity ? g_targets.fresh_capacity * 2 : 64;
+        TileRun* grown = (TileRun*)realloc(g_targets.fresh, capacity * sizeof(TileRun));
+        if (!grown) {
+            LOG_W_ONCE("d3d12", "out of memory noting fresh render target tiles; some keep old contents");
+            return;
+        }
+        g_targets.fresh = grown;
+        g_targets.fresh_capacity = capacity;
+    }
+    g_targets.fresh[g_targets.fresh_count++] = {region, n, 1};
+}
+
+// Notes region `r` (number `region`) of `t` as holding fresh tiles: it goes to the copy layout from the
+// one `t` was created in, or, when all its tiles are fresh and it needs initializing (`discard`), from
+// undefined with a discard. False (nothing noted) when out of memory. Lock held.
+static bool add_zeroed(const TargetTexture* t, const TargetRegion& r, bool discard) {
+    if (g_targets.zeroed_count == g_targets.zeroed_capacity) {
+        u32 capacity = g_targets.zeroed_capacity ? g_targets.zeroed_capacity * 2 : 16;
+        D3D12_TEXTURE_BARRIER* grown =
+            (D3D12_TEXTURE_BARRIER*)realloc(g_targets.zeroed, capacity * sizeof(D3D12_TEXTURE_BARRIER));
+        if (!grown)
+            return false;
+        g_targets.zeroed = grown;
+        g_targets.zeroed_capacity = capacity;
+    }
+    // The texture's first access in the list: no sync before it.
+    D3D12_TEXTURE_BARRIER& b = g_targets.zeroed[g_targets.zeroed_count++];
+    b.SyncBefore = D3D12_BARRIER_SYNC_NONE;
+    b.SyncAfter = D3D12_BARRIER_SYNC_COPY;
+    b.AccessBefore = D3D12_BARRIER_ACCESS_NO_ACCESS;
+    b.AccessAfter = D3D12_BARRIER_ACCESS_COPY_DEST;
+    b.LayoutBefore = discard ? D3D12_BARRIER_LAYOUT_UNDEFINED : t->layout;
+    b.LayoutAfter = D3D12_BARRIER_LAYOUT_COPY_DEST;
+    b.pResource = t->texture;
+    b.Subresources = region_subresources(t, r);
+    b.Flags = discard ? D3D12_TEXTURE_BARRIER_FLAG_DISCARD : D3D12_TEXTURE_BARRIER_FLAG_NONE;
+    return true;
+}
+
+// Copies zeros into the fresh tiles noted for `t`, their regions taken to the copy layout and back to the
+// one `t` was created in. Lock held.
+static void zero_fresh(const TargetTexture* t) {
+    ID3D12GraphicsCommandList8* list = g_targets.zeroed_count ? begin_init_list() : nullptr;
+    if (list) {
+        D3D12_BARRIER_GROUP group = {D3D12_BARRIER_TYPE_TEXTURE, g_targets.zeroed_count};
+        group.pTextureBarriers = g_targets.zeroed;
+        list->Barrier(1, &group);
+        for (u32 i = 0; i < g_targets.fresh_count; i++) {
+            const TileRun& run = g_targets.fresh[i];
+            const TargetRegion& r = t->regions[run.region];
+            // Without a box, a region runs through its subresource's tiles x first, then y, then z.
+            u32 k = run.first - r.first;
+            D3D12_TILED_RESOURCE_COORDINATE at = {k % r.width, (k / r.width) % r.height,
+                                                  k / (r.width * r.height), r.subresource};
+            D3D12_TILE_REGION_SIZE size = {run.count, FALSE, 0, 0, 0};
+            list->CopyTiles(t->texture, &at, &size, g_targets.zeros, 0,
+                            D3D12_TILE_COPY_FLAG_LINEAR_BUFFER_TO_SWIZZLED_TILED_RESOURCE);
+        }
+        for (u32 i = 0; i < g_targets.zeroed_count; i++) {
+            D3D12_TEXTURE_BARRIER& b = g_targets.zeroed[i];
+            b.SyncBefore = D3D12_BARRIER_SYNC_COPY;
+            b.SyncAfter = D3D12_BARRIER_SYNC_NONE;
+            b.AccessBefore = D3D12_BARRIER_ACCESS_COPY_DEST;
+            b.AccessAfter = D3D12_BARRIER_ACCESS_NO_ACCESS;
+            b.LayoutBefore = D3D12_BARRIER_LAYOUT_COPY_DEST;
+            b.LayoutAfter = t->layout;
+            b.Flags = D3D12_TEXTURE_BARRIER_FLAG_NONE;
+        }
+        list->Barrier(1, &group);
+    }
+    g_targets.fresh_count = 0;
+    g_targets.zeroed_count = 0;
 }
 
 // --- holders -----------------------------------------------------------------------------------------
@@ -323,13 +439,18 @@ static void resolve(TargetTexture* t) {
     for (u32 ri = 0; ri < t->region_count; ri++) {
         const TargetRegion& r = t->regions[ri];
         bool kept = false;
+        u32 fresh_before = g_targets.fresh_count;
         for (u32 n = r.first; n < r.first + r.count; n++) {
             u64 key = keys[n];
             if (key == t->keys[n] && t->tiles[n] != GPU_NO_TILE)
                 continue;
             u32 old = t->tiles[n];
             release_tile(t->keys[n], old);
-            u32 tile = acquire_tile(&key, &kept);
+            bool tile_kept = false;
+            u32 tile = acquire_tile(&key, &tile_kept);
+            kept = kept || tile_kept;
+            if (!t->resolved && tile != GPU_NO_TILE && !tile_kept)
+                add_fresh(ri, n);
             if (t->writer && key != t->keys[n]) {
                 hold_key(t, t->keys[n], false);
                 hold_key(t, key, true);
@@ -342,11 +463,18 @@ static void resolve(TargetTexture* t) {
             else if (old != GPU_NO_TILE)
                 add_tile(t->texture, &s_unmap, r, n, nullptr, GPU_NO_TILE);
         }
-        // Remaps of a texture in use get no discard: its layout is the title's by then, and memory newly
-        // mapped under a texture holds whatever it holds, as on console.
-        if (!t->initialized && !kept)
+        // Remaps of a texture in use get no discard (nor zeros): its layout is the title's by then. Their
+        // fresh tiles keep what the pool's last user left.
+        bool discard = !t->initialized && !kept;
+        bool zeroed = g_targets.fresh_count != fresh_before;
+        if (zeroed && !(g_targets.zeros && add_zeroed(t, r, discard))) {
+            g_targets.fresh_count = fresh_before; // its tiles keep old contents
+            zeroed = false;
+        }
+        if (discard && !zeroed)
             add_discard(t, r);
     }
+    zero_fresh(t);
     t->initialized = true;
     if (t->writer && (holders_changed || !t->resolved))
         InterlockedIncrement(&g_targets.alias_epoch); // aliased states change with the holders
@@ -952,6 +1080,22 @@ void target_tiles_init() {
     g_targets.slot = gpu_tile_queue_slot();
     g_targets.init_lists.type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     g_targets.init_lists.name = "render target discards";
+    // Committed buffers start zeroed.
+    D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_DEFAULT};
+    D3D12_RESOURCE_DESC1 zeros = {};
+    zeros.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    zeros.Width = (u64)ZERO_TILES * GPU_TILE_SIZE;
+    zeros.Height = 1;
+    zeros.DepthOrArraySize = 1;
+    zeros.MipLevels = 1;
+    zeros.SampleDesc.Count = 1;
+    zeros.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    if (FAILED(gpu_device()->CreateCommittedResource3(&heap, D3D12_HEAP_FLAG_NONE, &zeros,
+                                                      D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, nullptr, 0,
+                                                      nullptr, IID_PPV_ARGS(&g_targets.zeros))))
+        LOG_W("d3d12", "cannot make the zeros for fresh render target tiles; they keep old contents");
+    else
+        gpu_set_name(g_targets.zeros, "render target tiles: zeros");
     mem_add_mapping_listener(on_mapping_changed);
     g_targets.enabled = true;
 }

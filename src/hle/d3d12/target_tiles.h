@@ -20,8 +20,10 @@
 // Desktop render target and depth textures need their compression metadata initialized (a clear, copy
 // or discard) before first use; console titles may draw into new targets without one. A new texture's
 // subresources whose tiles hold no contents yet (fresh from the pool) are discarded on that queue right
-// after their tiles are mapped. Subresources sharing tiles with a texture over the same memory keep them:
-// on console that memory holds what the other texture left there. Tiles another description wrote last
+// after their tiles are mapped, and every fresh tile of a new texture (render target, depth or UAV) gets
+// zeros: on console, memory never written reads zero, and titles read new targets before writing them
+// all (a discard keeps what the tile's last texture left). Subresources sharing tiles with a texture
+// over the same memory keep them: on console that memory holds what the other texture left there. Tiles another description wrote last
 // are activated when the texture writes them (see activation below).
 //
 // SLUDGE_TARGET_TILES=0 turns this off (whole desktop textures, as before), for comparisons.
