@@ -56,8 +56,23 @@ DXGI_FORMAT format_desktop(DXGI_FORMAT format);
 DXGI_FORMAT format_desktop_resource(DXGI_FORMAT format);
 
 // Same as format_desktop_resource, but substitutes a renderable/UAV stand-in when `format` (such
-// as R9G9B9E5_SHAREDEXP) cannot take RT or UAV flags on desktop.
+// as R9G9B9E5_SHAREDEXP) cannot take RT or UAV flags on desktop, and the typeless family of sRGB formats
+// with UAV access (format_srgb_typeless).
 DXGI_FORMAT format_desktop_target(DXGI_FORMAT format, u32 resource_flags);
+
+// sRGB formats with UAV access: desktop D3D12 has no sRGB UAVs, so such a texture is created in the
+// typeless format of its family (format_desktop_target), its shader resource and render target views keep
+// the sRGB format and its UAV views take the UNORM sibling (format_desktop_uav), which stores the same bits.
+// Whether a texture of console format `format` with console resource flags `resource_flags` is one.
+bool format_srgb_typeless(DXGI_FORMAT format, u32 resource_flags);
+
+// Whether a desktop format is an sRGB one, and its UNORM sibling (`format` itself for the others).
+bool format_is_srgb(DXGI_FORMAT format);
+DXGI_FORMAT format_srgb_linear(DXGI_FORMAT format);
+
+// The desktop format of an unordered access view made in desktop format `view`: UAVs can't be sRGB, so an
+// sRGB view becomes its UNORM sibling.
+DXGI_FORMAT format_desktop_uav(DXGI_FORMAT view);
 
 // The desktop format a shader reads a texture through when its view names no format: the depth
 // plane for depth formats, format_desktop otherwise.

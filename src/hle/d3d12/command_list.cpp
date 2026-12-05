@@ -630,7 +630,7 @@ static void WINAPI list_clear_state(ConsoleCommandList* self, void* pso) {
 static void WINAPI list_resource_barrier(ConsoleCommandList* self, UINT count,
                                          const D3D12_RESOURCE_BARRIER* barriers) {
     list_end_indirect_batch(self);
-    console_record_resource_barriers(self->desktop, count, barriers);
+    console_record_resource_barriers(self, count, barriers);
     list_targets_resource_barriers(self, count, barriers);
 }
 
@@ -640,13 +640,13 @@ static void WINAPI list_resource_barrier_x(ConsoleCommandList* self, UINT count,
     if (actions)
         LOG_W_ONCE("d3d12", "ResourceBarrierX: summary actions are not reported");
     list_end_indirect_batch(self);
-    console_record_resource_barriers(self->desktop, count, barriers);
+    console_record_resource_barriers(self, count, barriers);
     list_targets_resource_barriers(self, count, barriers);
 }
 
 static void WINAPI list_barrier(ConsoleCommandList* self, UINT count, const D3D12_BARRIER_GROUP* groups) {
     list_end_indirect_batch(self);
-    console_record_barrier_groups(self->desktop, count, groups);
+    console_record_barrier_groups(self, count, groups);
     list_targets_barrier_groups(self, count, groups);
 }
 

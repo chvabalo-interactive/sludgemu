@@ -20,13 +20,12 @@ D3D12_BARRIER_LAYOUT console_desktop_layout(u32 layout);
 // place of the UAV ones.
 D3D12_BARRIER_LAYOUT console_texture_layout(const ConsoleResource* r, D3D12_BARRIER_LAYOUT layout);
 
-// ResourceBarrier: legacy transition, aliasing and UAV barriers.
-void console_record_resource_barriers(ID3D12GraphicsCommandList7* list, u32 count,
-                                      const D3D12_RESOURCE_BARRIER* barriers);
+// ResourceBarrier: legacy transition, aliasing and UAV barriers, into the list's desktop list. Barriers on
+// depth textures with UAV access also record their twin copies (depth_twins.h), which may split the list.
+void console_record_resource_barriers(ConsoleCommandList* list, u32 count, const D3D12_RESOURCE_BARRIER* barriers);
 
-// Barrier: enhanced barrier groups naming console resources.
-void console_record_barrier_groups(ID3D12GraphicsCommandList7* list, u32 count,
-                                   const D3D12_BARRIER_GROUP* groups);
+// Barrier: enhanced barrier groups naming console resources; likewise.
+void console_record_barrier_groups(ConsoleCommandList* list, u32 count, const D3D12_BARRIER_GROUP* groups);
 
 // Waits for all earlier work and makes its writes visible to all later work.
 void console_record_full_barrier(ID3D12GraphicsCommandList7* list);

@@ -439,6 +439,11 @@ struct ConsoleResource {
     // textures over the same title memory (hle/d3d12/target_tiles.h).
     struct TargetTexture* target;
     GpuSlots slots; // the desktop texture is small, placed in these slots of the tile pool
+    // Depth textures with UAV access: the colour twin their UAV views and clears use (see
+    // hle/d3d12/depth_twins.h), made on first need and published once made; retired with the resource.
+    // depth_twin_failed: the texture gets none (its format or sample count, or creation failed).
+    ID3D12Resource* volatile depth_twin;
+    bool depth_twin_failed;
     // The desktop texture was created castable to its list (texture_casts in resource.cpp), so it takes
     // views in each of them (and only in them besides its own). Set before the texture is published.
     bool cast_views;
@@ -539,6 +544,11 @@ void console_memory_check();
 
 // The texture can't keep UAV access on desktop (depth textures that are also UAVs on the console).
 bool console_texture_loses_uav(const D3D12_RESOURCE_DESC1& desc);
+
+// The colour twin of a depth texture with UAV access (hle/d3d12/depth_twins.h), made on the first call;
+// nullptr for every other texture, and for depth textures that get none (depth-stencil and multisampled
+// ones, logged once per format). Call while the title holds the resource or a view of it.
+ID3D12Resource* console_depth_twin(ConsoleResource* resource);
 
 // Translates title GPU addresses [address, address + size) to the desktop GPU address of the same
 // memory (see gpu_translate).

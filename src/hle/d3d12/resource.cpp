@@ -9,6 +9,7 @@
 #include "core/memory.h"
 #include "hle/d3d12/barriers.h"
 #include "hle/d3d12/d3d12_objects.h"
+#include "hle/d3d12/depth_twins.h"
 #include "hle/d3d12/placed_targets.h"
 #include "hle/d3d12/target_tiles.h"
 #include "hle/d3d12/texture_sync.h"
@@ -72,9 +73,9 @@ static D3D12_TEXTURE_LAYOUT desktop_texture_layout(D3D12_TEXTURE_LAYOUT layout) 
     return layout == D3D12_TEXTURE_LAYOUT_ROW_MAJOR ? layout : D3D12_TEXTURE_LAYOUT_UNKNOWN;
 }
 
-// Console depth textures can also be written as UAVs; desktop allows one or the other. Depth
-// rendering is what they're for, so their UAV views stay null and their UAV layouts become common
-// ones (console_texture_layout).
+// Console depth textures can also be written as UAVs; desktop allows one or the other. The desktop
+// texture is a depth texture, its UAV layouts become common ones (console_texture_layout), and its UAV
+// views go to a colour twin (console_depth_twin, see depth_twins.h).
 bool console_texture_loses_uav(const D3D12_RESOURCE_DESC1& desc) {
     const u32 depth_uav =
         D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
@@ -94,8 +95,8 @@ static D3D12_RESOURCE_DESC1 desktop_texture_desc(const D3D12_RESOURCE_DESC1& con
     desc.Layout = desktop_texture_layout(desc.Layout);
     desc.Flags = (D3D12_RESOURCE_FLAGS)(desc.Flags & k_desktop_resource_flags);
     if (console_texture_loses_uav(console)) {
-        LOG_W_ONCE("d3d12",
-                   "depth textures with UAV access have no desktop equivalent; their UAV views are null");
+        LOG_W_ONCE("d3d12", "depth textures with UAV access: desktop textures are depth only, their UAV views "
+                            "write colour twins copied at the title's barriers");
         desc.Flags = (D3D12_RESOURCE_FLAGS)(desc.Flags & ~D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
     }
     return desc;
@@ -246,6 +247,7 @@ static struct {
     volatile long textures;      // written textures created with their list
     volatile long refused;       // written textures desktop refused the list for (created without)
     volatile long views_refused; // views of a castable texture in a format outside its list (null views)
+    volatile long srgb_typeless; // sRGB textures with UAV access created typeless (format_srgb_typeless)
 } g_casts;
 
 static void init_cast_lists() {
@@ -355,6 +357,17 @@ static void note_created(ConsoleResource* r, const CreateAttempt& a, const DXGI_
     }
 }
 
+// A desktop texture was created for `r`: counts it if it is typeless for UAV access to an sRGB format.
+static void note_srgb_typeless(const ConsoleResource* r) {
+    if (!format_srgb_typeless(r->desc.Format, r->desc.Flags))
+        return;
+    if (InterlockedIncrement(&g_casts.srgb_typeless) == 1)
+        LOG_I("d3d12",
+              "sRGB textures with UAV access (first: format %d, flags 0x%x) are created typeless: their UAV "
+              "views write the UNORM sibling, other views keep the sRGB format",
+              r->desc.Format, r->desc.Flags);
+}
+
 // Render target, depth and UAV textures over title memory get reserved desktop textures whose tiles are
 // those of the memory (see target_tiles): textures the title aliases share video memory. nullptr where
 // that can't be.
@@ -426,6 +439,7 @@ static ID3D12Resource* create_texture(ConsoleResource* r) {
         gpu_set_name(texture, "%s texture at 0x%llx (dim %d, %llux%ux%u, format %d, from mip %u)", kind,
                      r->gpu_address, r->desc.Dimension, r->desc.Width,
                      r->desc.Height, r->desc.DepthOrArraySize, r->desc.Format, r->first_mip);
+        note_srgb_typeless(r);
         count_texture(r, desc);
         return texture;
     }
@@ -459,11 +473,82 @@ static ID3D12Resource* create_texture(ConsoleResource* r) {
         return nullptr;
     }
     note_created(r, made, casts);
+    note_srgb_typeless(r);
     count_texture(r, desc);
     gpu_set_name(texture, "%s at 0x%llx (dim %d, %llux%ux%u, format %d)",
                  r->placed_view ? "texture of placed memory" : "texture", r->gpu_address, r->desc.Dimension,
                  r->desc.Width, r->desc.Height, r->desc.DepthOrArraySize, r->desc.Format);
     return texture;
+}
+
+// --- depth twins ---------------------------------------------------------------------------------------
+
+// A committed colour texture shaped as the depth texture `depth`, which is always whole (no tiles shared
+// with other textures: the title's memory holds the depth texture's contents, the twin only what UAVs wrote
+// in between, see depth_twins.h). Created in the unordered access layout, which twins stay in outside
+// copies. nullptr if the texture gets none.
+static ID3D12Resource* create_depth_twin(ConsoleResource* r, ID3D12Resource* depth) {
+    D3D12_RESOURCE_DESC d = depth->GetDesc();
+    DXGI_FORMAT format = depth_twin_format(d.Format);
+    if (d.SampleDesc.Count > 1 || format == DXGI_FORMAT_UNKNOWN) {
+        static volatile long s_logged[256];
+        u32 f = (u32)r->desc.Format;
+        if (f < ARRAY_COUNT(s_logged) && log_once_flag(&s_logged[f]))
+            LOG_W("d3d12",
+                  "%s depth textures with UAV access (format %d) get no UAV twin yet: their UAV views stay null",
+                  d.SampleDesc.Count > 1 ? "multisampled" : "depth-stencil", r->desc.Format);
+        return nullptr;
+    }
+    D3D12_RESOURCE_DESC1 desc = {};
+    desc.Dimension = d.Dimension;
+    desc.Width = d.Width;
+    desc.Height = d.Height;
+    desc.DepthOrArraySize = d.DepthOrArraySize;
+    desc.MipLevels = d.MipLevels;
+    desc.Format = format;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_DEFAULT};
+    ID3D12Resource* twin = nullptr;
+    HRESULT hr = gpu_device()->CreateCommittedResource3(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                        D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, nullptr, nullptr, 0,
+                                                        nullptr, IID_PPV_ARGS(&twin));
+    if (FAILED(hr)) {
+        if (!gpu_device_lost(hr))
+            LOG_W("d3d12",
+                  "cannot create the UAV twin of the depth texture at 0x%llx (%llux%u, %u slices, %u mips, format "
+                  "%d): 0x%08lx; its UAV views stay null",
+                  r->gpu_address, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format, (unsigned long)hr);
+        return nullptr;
+    }
+    gpu_set_name(twin, "UAV twin of depth texture at 0x%llx (%llux%u, %u slices, format %d)", r->gpu_address,
+                 d.Width, d.Height, d.DepthOrArraySize, r->desc.Format);
+    depth_twins_count(DEPTH_TWIN_MADE);
+    return twin;
+}
+
+ID3D12Resource* console_depth_twin(ConsoleResource* r) {
+    if (!r || !console_texture_loses_uav(r->desc))
+        return nullptr;
+    ID3D12Resource* twin = r->depth_twin;
+    if (twin || r->depth_twin_failed)
+        return twin;
+    u64 offset;
+    ID3D12Resource* depth = console_resource_desktop(r, &offset, GPU_READ);
+    if (!depth)
+        return nullptr;
+    AcquireSRWLockExclusive(&r->lock);
+    if (!r->depth_twin && !r->depth_twin_failed) {
+        twin = create_depth_twin(r, depth);
+        if (twin)
+            InterlockedExchangePointer((void* volatile*)&r->depth_twin, twin);
+        else
+            r->depth_twin_failed = true;
+    }
+    twin = r->depth_twin;
+    ReleaseSRWLockExclusive(&r->lock);
+    return twin;
 }
 
 // Textures take what their console layout takes: titles place them in their own memory and stream
@@ -522,6 +607,7 @@ static void resource_destroy(void* object) {
     uncount_texture(r);
     target_tiles_remove(r);
     gpu_retire(r->texture);
+    gpu_retire(r->depth_twin);
     gpu_slots_free(r->slots); // handed out again once the GPU is done with the texture
     if (r->owned_memory)
         xmem_free(r->owned_memory, r->owned_attributes);
@@ -1371,11 +1457,11 @@ void console_memory_report(const char* why) {
           "texture (%ld through castable formats, %ld matched an older one too), %ld at one in a format it "
           "can't be shown in, %ld at one described otherwise, %ld at a stencil plane, %ld inside one; %ld "
           "textures shadowed; castable written textures %ld (%ld refused the list), views refused by a "
-          "list %ld",
+          "list %ld; sRGB textures made typeless for UAV access %ld",
           g_placed_targets.shared, g_placed_targets.cast, g_placed_targets.ambiguous,
           g_placed_targets.other_format, g_placed_targets.other_shape, g_placed_targets.stencil,
           g_placed_targets.inside, g_placed_targets.shadowed, g_casts.textures, g_casts.refused,
-          g_casts.views_refused);
+          g_casts.views_refused, g_casts.srgb_typeless);
     if (!spans)
         return;
 

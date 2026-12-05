@@ -9,6 +9,7 @@
 #include "gpu/gpu_window.h"
 #include "hle/d3d12/command_fixups.h"
 #include "hle/d3d12/d3d12_objects.h"
+#include "hle/d3d12/depth_twins.h"
 #include "hle/d3d12/target_tiles.h"
 #include "hle/d3d12/texture_sync.h"
 #include "hle/d3d12/view_records.h"
@@ -918,6 +919,28 @@ void WINAPI device_create_shader_resource_view(ConsoleDevice* self, void* resour
     finish_record_write(slot, key);
 }
 
+// The twin a UAV view `d` of depth texture `r` writes (see depth_twins.h), with the view's format made the
+// twin's; nullptr (counted) where the texture has none or the twin can't take the view.
+static ID3D12Resource* depth_twin_uav(ConsoleResource* r, D3D12_UNORDERED_ACCESS_VIEW_DESC* d) {
+    ID3D12Resource* twin = console_depth_twin(r);
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    if (twin && uav_plane(*d) == 0) {
+        format = depth_twin_view_format(twin->GetDesc().Format, d->Format);
+        if (format == DXGI_FORMAT_UNKNOWN)
+            LOG_W_ONCE("d3d12",
+                       "UAV view of a depth texture (format %d) in format %d, which its twin can't take; writing "
+                       "null views",
+                       r->desc.Format, d->Format);
+    }
+    if (format == DXGI_FORMAT_UNKNOWN) {
+        depth_twins_count(DEPTH_TWIN_VIEWS_NULL);
+        return nullptr;
+    }
+    d->Format = format;
+    depth_twins_count(DEPTH_TWIN_VIEWS);
+    return twin;
+}
+
 void WINAPI device_create_unordered_access_view(ConsoleDevice* self, void* resource, void* counter,
                                                 const void* desc, D3D12_CPU_DESCRIPTOR_HANDLE dest) {
     DescriptorSlot slot;
@@ -944,13 +967,18 @@ void WINAPI device_create_unordered_access_view(ConsoleDevice* self, void* resou
     if (image)
         shadow_texture_uav(r->desc, r->gpu_address, d, bits);
     ID3D12Resource* desktop = texture_view_target(r);
-    // Some console textures lose UAV access on desktop (depth ones).
-    if (desktop && (!(desktop->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) ||
-                    !texture_plane_ok(self->desktop, r, desktop, uav_plane(d), d.Format)))
+    // Depth textures lose UAV access on desktop: their UAV views write their twins.
+    bool twin = desktop && console_texture_loses_uav(r->desc);
+    if (twin)
+        desktop = depth_twin_uav(r, &d);
+    else if (desktop && (!(desktop->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) ||
+                         !texture_plane_ok(self->desktop, r, desktop, uav_plane(d), d.Format)))
         desktop = nullptr;
-    if (!desktop || !texture_view_format(r, d.Format, false, &d.Format)) {
+    if (!desktop || (!twin && !texture_view_format(r, d.Format, false, &d.Format))) {
         desktop = nullptr;
         d = null_uav(d.ViewDimension);
+    } else if (!twin) {
+        d.Format = format_desktop_uav(d.Format); // sRGB textures with UAV access are typeless on desktop
     }
     ViewKey key;
     texture_view_key(slot, SHADOW_VIEW_UAV, d.ViewDimension, d.Format, r, desktop, bits, image, &key);

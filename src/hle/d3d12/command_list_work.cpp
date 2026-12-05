@@ -646,6 +646,10 @@ static bool uav_clear_args(ConsoleCommandList* self, D3D12_GPU_DESCRIPTOR_HANDLE
                            ID3D12Resource** out_resource) {
     u64 base;
     *out_resource = list_resource(resource, &base, GPU_WRITE);
+    // A depth texture's UAV views are its twin's (see depth_twins.h), so its clears are too.
+    ID3D12Resource* twin = *out_resource ? console_depth_twin((ConsoleResource*)resource) : nullptr;
+    if (twin)
+        *out_resource = twin;
     return *out_resource && list_gpu_descriptor(self, gpu.ptr, out_gpu) &&
            list_cpu_descriptor(cpu.ptr, 1, out_cpu);
 }

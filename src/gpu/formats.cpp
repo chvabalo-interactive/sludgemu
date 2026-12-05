@@ -212,7 +212,42 @@ DXGI_FORMAT format_desktop_target(DXGI_FORMAT f, u32 resource_flags) {
     const u32 writable = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     if (f == DXGI_FORMAT_R9G9B9E5_SHAREDEXP && (resource_flags & writable))
         return DXGI_FORMAT_R16G16B16A16_FLOAT;
+    if (format_srgb_typeless(f, resource_flags))
+        return format_cast_family(format_desktop_resource(f));
     return format_desktop_resource(f);
+}
+
+bool format_is_srgb(DXGI_FORMAT f) {
+    return format_srgb_linear(f) != f;
+}
+
+DXGI_FORMAT format_srgb_linear(DXGI_FORMAT f) {
+    switch (f) {
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+        return DXGI_FORMAT_R8G8B8A8_UNORM;
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        return DXGI_FORMAT_B8G8R8A8_UNORM;
+    case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+        return DXGI_FORMAT_B8G8R8X8_UNORM;
+    case DXGI_FORMAT_BC1_UNORM_SRGB:
+        return DXGI_FORMAT_BC1_UNORM;
+    case DXGI_FORMAT_BC2_UNORM_SRGB:
+        return DXGI_FORMAT_BC2_UNORM;
+    case DXGI_FORMAT_BC3_UNORM_SRGB:
+        return DXGI_FORMAT_BC3_UNORM;
+    case DXGI_FORMAT_BC7_UNORM_SRGB:
+        return DXGI_FORMAT_BC7_UNORM;
+    default:
+        return f;
+    }
+}
+
+bool format_srgb_typeless(DXGI_FORMAT f, u32 resource_flags) {
+    return (resource_flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) && format_is_srgb(format_desktop(f));
+}
+
+DXGI_FORMAT format_desktop_uav(DXGI_FORMAT view) {
+    return format_srgb_linear(view);
 }
 
 DXGI_FORMAT format_desktop_shader_read(DXGI_FORMAT f) {
