@@ -18,14 +18,13 @@ static u32 mip_count(const D3D12_RESOURCE_DESC1& d) {
     return mips;
 }
 
-// Whether two descriptions put the same elements at the same places, for the slices both have: console
-// layouts put the smallest mips first, so mip offsets depend on the mip count; a slice holds a whole mip
-// chain, so a view of fewer array slices sees the first ones (volumes lay out depth inside each mip).
-static bool same_shape(const D3D12_RESOURCE_DESC1& written, u32 written_swizzle, const D3D12_RESOURCE_DESC1& view,
-                       u32 view_swizzle) {
+// Whether two descriptions hold the same elements for the slices both have: console layouts put the
+// smallest mips first, so mip offsets depend on the mip count; a slice holds a whole mip chain, so a view of
+// fewer array slices sees the first ones (volumes lay out depth inside each mip).
+bool placed_target_same_shape(const D3D12_RESOURCE_DESC1& written, const D3D12_RESOURCE_DESC1& view) {
     if (written.Dimension != view.Dimension || written.Width != view.Width || written.Height != view.Height ||
         written.SampleDesc.Count != view.SampleDesc.Count || written.SampleDesc.Quality != view.SampleDesc.Quality ||
-        mip_count(written) != mip_count(view) || written_swizzle != view_swizzle)
+        mip_count(written) != mip_count(view))
         return false;
     if (written.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? view.DepthOrArraySize != written.DepthOrArraySize
                                                                  : view.DepthOrArraySize > written.DepthOrArraySize)
@@ -35,10 +34,9 @@ static bool same_shape(const D3D12_RESOURCE_DESC1& written, u32 written_swizzle,
            a.block_width == b.block_width && a.block_height == b.block_height;
 }
 
-PlacedTargetMatch placed_target_match(const D3D12_RESOURCE_DESC1& written, u32 written_swizzle,
-                                      const D3D12_RESOURCE_DESC1& view, u32 view_swizzle,
+PlacedTargetMatch placed_target_match(const D3D12_RESOURCE_DESC1& written, const D3D12_RESOURCE_DESC1& view,
                                       DXGI_FORMAT view_format, const DXGI_FORMAT* casts, u32 cast_count) {
-    if (!same_shape(written, written_swizzle, view, view_swizzle))
+    if (!placed_target_same_shape(written, view))
         return PLACED_TARGET_OTHER_SHAPE;
     if (written.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
         return PLACED_TARGET_UNREADABLE;
@@ -99,4 +97,25 @@ u32 placed_target_swizzle(const D3D12_RESOURCE_DESC1& desc) {
     t.flags = desc.Flags;
     u32 rotation = desc.Layout == D3D12_TEXTURE_LAYOUT_ROW_MAJOR ? 0 : (u32)desc.Layout & 0xF000u;
     return console_swizzle_mode(t) | rotation;
+}
+
+bool placed_copy_compatible(const D3D12_RESOURCE_DESC1& written, u32 written_swizzle,
+                            const D3D12_RESOURCE_DESC1& view, u32 view_swizzle) {
+    if (written_swizzle != view_swizzle || !placed_target_same_shape(written, view))
+        return false;
+    // Copies move bytes between formats of one family; stand-ins hold other bytes than title memory.
+    DXGI_FORMAT a = format_desktop_target(written.Format, written.Flags);
+    DXGI_FORMAT b = format_desktop_target(view.Format, view.Flags);
+    return a != DXGI_FORMAT_UNKNOWN && b != DXGI_FORMAT_UNKNOWN && !format_has_stand_in(written.Format) &&
+           !format_has_stand_in(view.Format) && format_cast_family(a) == format_cast_family(b);
+}
+
+u32 placed_copy_subresource(u32 subresource, u32 mips, u32 slices, u32 view_first_mip, u32 view_mips,
+                            u32 view_slices) {
+    if (!mips || subresource >= mips * slices)
+        return ~0u; // (another plane: the textures this serves have one)
+    u32 mip = subresource % mips, slice = subresource / mips;
+    if (mip < view_first_mip || mip - view_first_mip >= view_mips || slice >= view_slices)
+        return ~0u;
+    return (mip - view_first_mip) + slice * view_mips;
 }

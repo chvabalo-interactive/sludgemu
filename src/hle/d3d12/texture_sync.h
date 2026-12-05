@@ -48,6 +48,31 @@ void texture_sync_remove(ConsoleResource* r);
 // Title memory [address, address + size) has new contents. Mapping changes call this themselves.
 void texture_sync_mark(u64 address, u64 size);
 
+// A copy or resolve into `r` (a texture this keeps, texture_sync_tracks) was recorded. On console the copy
+// writes the texture's memory; here it writes the desktop texture only, so from then on nothing refills the
+// texture from title memory, which still holds what was there before the copy: marks of its memory (CPU
+// writes nearby, mapping changes, device writes, views asking for more mips) are refused and counted, and its
+// tiles stay as they are. A CPU write to its memory after that (its write watch ending) would reach the
+// texture on console, but desktop can't merge it into what the GPU wrote: it is logged once, and the GPU's
+// contents stay. A load waiting already still runs (before the copy, at the submission that carries it).
+// A texture never filled from memory (nothing was mapped when it loaded) that isn't reserved is loaded once
+// more, unmapped memory as zeros, so what the copy doesn't write holds zeros rather than what its place in
+// the tile pool held before. Cheap once the texture is flagged (ConsoleResource::host_written).
+void texture_sync_host_written(ConsoleResource* r);
+
+// The title's texture at `address` that GPU copies wrote (texture_sync_host_written), as a view of placed
+// memory described as `desc` and read in console format `view_format` shows it as it is (the same shape and
+// a format it is viewed in without casts, see placed_target_match), with a reference for the caller; nullptr
+// if none. A texture the title makes over its memory later holds that memory instead: the copied one isn't
+// shown from then on. Cheap while no texture was copied into.
+ConsoleResource* texture_sync_host_written_at(u64 address, const D3D12_RESOURCE_DESC1& desc,
+                                              DXGI_FORMAT view_format);
+
+// The title made a texture over [start, end), which holds that memory now: textures there that GPU copies
+// wrote are no longer shown by views of placed memory (texture_sync_host_written_at). Cheap while no texture
+// was copied into.
+void texture_sync_supersede(u64 start, u64 end);
+
 // Whether uploads are waiting; cheap.
 bool texture_sync_pending();
 

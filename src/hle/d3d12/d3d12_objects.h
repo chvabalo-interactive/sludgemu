@@ -457,6 +457,10 @@ struct ConsoleResource {
     u64 console_bytes;
 
     bool placed_view; // made for views of placed memory, never seen by the title (console_placed_texture)
+    // A texture whose contents come from title memory (texture_sync_tracks) that GPU copies or resolves wrote
+    // since: its desktop texture holds what title memory doesn't, so it is no longer refilled from there (see
+    // texture_sync_host_written). Set while recording the first such copy, never cleared.
+    volatile bool host_written;
     // The most detailed mip its shader resource views have asked for. Titles streaming textures view only
     // the mips they have loaded: the memory of those before (larger mips, last in console layouts) belongs
     // to other textures, so it takes no tiles (texture_sync).
@@ -521,9 +525,17 @@ HRESULT console_create_closed_command_list(ConsoleDevice* device, D3D12_COMMAND_
 // contents are uploaded from the memory again, as a view is made once the memory holds them.
 // A view that describes a live render target, depth or UAV texture of the title's at that address, read
 // in console format `view_format`, gets that texture instead (see placed_targets.h): its contents are
-// what the GPU wrote, and its layouts follow the title's barriers on it. Tell them apart by placed_view.
+// what the GPU wrote, and its layouts follow the title's barriers on it. So does a view that describes a
+// texture of the title's there that GPU copies wrote (texture_sync_host_written_at). Tell them apart by
+// placed_view.
 ConsoleResource* console_placed_texture(u64 gpu_address, const D3D12_RESOURCE_DESC1& desc, u32 first_mip,
                                         DXGI_FORMAT view_format);
+
+// Textures of placed memory at the address of `written`, a texture of the title's whose contents come from
+// title memory, that a copy into `written` can be replayed into (placed_copy_compatible), their desktop
+// textures created: at most `capacity` of them into `out`, each with a reference for the caller. Returns how
+// many.
+u32 console_placed_copy_targets(const ConsoleResource* written, ConsoleResource** out, u32 capacity);
 
 // Whether the desktop texture of `resource` takes a view in desktop format `view`: always unless it was
 // created with castable formats (cast_views), whose list then bounds its views. A refused view is counted

@@ -812,6 +812,8 @@ HRESULT console_create_committed_resource(ConsoleDevice* device, const D3D12_HEA
         add_written_texture(r);
     else if (texture_sync_tracks(r->desc)) // memory a released written texture may have had
         shadow_written_textures(r->gpu_address, r->gpu_address + info.SizeInBytes);
+    if (desc->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) // memory a released copied-into texture had
+        texture_sync_supersede(r->gpu_address, r->gpu_address + info.SizeInBytes);
     return console_return(r, iid, out);
 }
 
@@ -836,6 +838,13 @@ HRESULT console_create_placed_resource(ConsoleDevice* device, u64 gpu_address,
         D3D12_RESOURCE_ALLOCATION_INFO info = console_resource_allocation_info(*desc);
         if (info.SizeInBytes != UINT64_MAX)
             shadow_written_textures(gpu_address, gpu_address + info.SizeInBytes);
+    }
+    // Memory a copied-into texture had holds this one now (buffers don't say so: titles place buffers over
+    // whole pools to address them).
+    if (desc->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+        D3D12_RESOURCE_ALLOCATION_INFO info = console_resource_allocation_info(*desc);
+        if (info.SizeInBytes != UINT64_MAX)
+            texture_sync_supersede(gpu_address, gpu_address + info.SizeInBytes);
     }
     return console_return(r, iid, out);
 }
@@ -1023,8 +1032,7 @@ static ConsoleResource* placed_target(u64 address, const D3D12_RESOURCE_DESC1& d
             continue;
         u32 cast_count;
         const DXGI_FORMAT* casts = texture_casts(e.resource->desc, &cast_count);
-        PlacedTargetMatch m = placed_target_match(e.resource->desc, e.swizzle, desc, view_swizzle,
-                                                  view_format, casts, cast_count);
+        PlacedTargetMatch m = placed_target_match(e.resource->desc, desc, view_format, casts, cast_count);
         bool shows = m == PLACED_TARGET_SAME || m == PLACED_TARGET_CAST;
         if (shown) {
             ambiguous = ambiguous || shows;
@@ -1193,6 +1201,10 @@ ConsoleResource* console_placed_texture(u64 gpu_address, const D3D12_RESOURCE_DE
     ConsoleResource* target = placed_target(gpu_address, desc, view_format);
     if (target)
         return target;
+    // Likewise a texture of the title's GPU copies wrote: its memory never saw what they wrote.
+    target = texture_sync_host_written_at(gpu_address, desc, view_format);
+    if (target)
+        return target;
     u32 first_mip = placed_first_mip(desc, wanted_first_mip);
     AcquireSRWLockExclusive(&g_placed.lock);
     u32 at = placed_lower_bound(gpu_address);
@@ -1201,7 +1213,10 @@ ConsoleResource* console_placed_texture(u64 gpu_address, const D3D12_RESOURCE_DE
         // One being destroyed (its last slot was just rewritten) is left to go.
         if (same_texture(r->desc, desc) && r->first_mip == first_mip && console_try_add_ref(r)) {
             ReleaseSRWLockExclusive(&g_placed.lock);
-            texture_sync_mark(gpu_address, info.SizeInBytes);
+            // A new view may follow new contents in the memory, unless GPU copies wrote the texture: its
+            // memory holds what was there before them (texture_sync_host_written).
+            if (!r->host_written)
+                texture_sync_mark(gpu_address, info.SizeInBytes);
             return r;
         }
     }
@@ -1229,6 +1244,41 @@ ConsoleResource* console_placed_texture(u64 gpu_address, const D3D12_RESOURCE_DE
     g_placed.count++;
     ReleaseSRWLockExclusive(&g_placed.lock);
     return r;
+}
+
+u32 console_placed_copy_targets(const ConsoleResource* written, ConsoleResource** out, u32 capacity) {
+    if (!g_placed.count)
+        return 0;
+    ConsoleResource* found[16];
+    u32 count = 0;
+    u32 written_swizzle = 0; // asked only if a texture of placed memory starts at the address
+    bool swizzled = false;
+    AcquireSRWLockShared(&g_placed.lock);
+    for (u32 i = placed_lower_bound(written->gpu_address);
+         i < g_placed.count && g_placed.entries[i]->gpu_address == written->gpu_address && count < capacity &&
+         count < ARRAY_COUNT(found);
+         i++) {
+        ConsoleResource* r = g_placed.entries[i];
+        if (!swizzled) {
+            written_swizzle = placed_target_swizzle(written->desc);
+            swizzled = true;
+        }
+        if (placed_copy_compatible(written->desc, written_swizzle, r->desc, placed_target_swizzle(r->desc)) &&
+            console_try_add_ref(r))
+            found[count++] = r;
+    }
+    ReleaseSRWLockShared(&g_placed.lock);
+    // Desktop textures made outside the lock (creation takes the texture's own): one that can't be made
+    // gets no copy.
+    u32 kept = 0;
+    for (u32 i = 0; i < count; i++) {
+        u64 offset;
+        if (console_resource_desktop(found[i], &offset, GPU_WRITE))
+            out[kept++] = found[i];
+        else
+            console_release(found[i]);
+    }
+    return kept;
 }
 
 // --- memory accounting -------------------------------------------------------------------------------

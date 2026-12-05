@@ -32,8 +32,7 @@ static D3D12_RESOURCE_DESC1 view_of(const D3D12_RESOURCE_DESC1& written) {
 
 static PlacedTargetMatch match(const D3D12_RESOURCE_DESC1& written, const D3D12_RESOURCE_DESC1& view,
                                DXGI_FORMAT view_format) {
-    return placed_target_match(written, placed_target_swizzle(written), view, placed_target_swizzle(view),
-                               view_format, nullptr, 0);
+    return placed_target_match(written, view, view_format, nullptr, 0);
 }
 
 // The castable formats a device that loads every format gives `written` (count of them in `out`).
@@ -46,8 +45,7 @@ static PlacedTargetMatch match_cast(const D3D12_RESOURCE_DESC1& written, const D
                                     DXGI_FORMAT view_format) {
     DXGI_FORMAT casts[FORMAT_CAST_LIST_MAX];
     u32 count = casts_of(written, casts);
-    return placed_target_match(written, placed_target_swizzle(written), view, placed_target_swizzle(view),
-                               view_format, count ? casts : nullptr, count);
+    return placed_target_match(written, view, view_format, count ? casts : nullptr, count);
 }
 
 static bool listed(const DXGI_FORMAT* list, u32 count, DXGI_FORMAT f) {
@@ -98,14 +96,15 @@ static void test_colour_targets() {
     CHECK(match(w, w, DXGI_FORMAT_UNKNOWN) == PLACED_TARGET_SAME); // described with its flags
     CHECK(match(w, v, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) == PLACED_TARGET_OTHER_FORMAT);
 
-    // Without a swizzle mode, a sampled description is laid out otherwise than the target.
+    // A plain sampled description, whose layout rules pick another swizzle mode, or another bank rotation:
+    // views of a written target show what was written all the same.
     D3D12_RESOURCE_DESC1 unswizzled = w;
     unswizzled.Flags = D3D12_RESOURCE_FLAG_NONE;
-    CHECK(match(w, unswizzled, DXGI_FORMAT_UNKNOWN) == PLACED_TARGET_OTHER_SHAPE);
-    // Another bank rotation is another layout too.
+    CHECK(placed_target_swizzle(unswizzled) != placed_target_swizzle(w));
+    CHECK(match(w, unswizzled, DXGI_FORMAT_UNKNOWN) == PLACED_TARGET_SAME);
     D3D12_RESOURCE_DESC1 rotated = v;
     rotated.Layout = (D3D12_TEXTURE_LAYOUT)((u32)v.Layout | 0x3000u);
-    CHECK(match(w, rotated, DXGI_FORMAT_UNKNOWN) == PLACED_TARGET_OTHER_SHAPE);
+    CHECK(match(w, rotated, DXGI_FORMAT_UNKNOWN) == PLACED_TARGET_SAME);
 
     D3D12_RESOURCE_DESC1 other = v;
     other.Width = 1280;
@@ -285,11 +284,99 @@ static void test_cast_lists() {
     D3D12_RESOURCE_DESC1 wide = v;
     wide.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
     CHECK(match_cast(light, wide, DXGI_FORMAT_UNKNOWN) == PLACED_TARGET_OTHER_SHAPE);
+    // An R32 target read as packed HDR colour through a plain sampled description (another swizzle mode).
     D3D12_RESOURCE_DESC1 unswizzled = light;
     unswizzled.Flags = D3D12_RESOURCE_FLAG_NONE;
-    CHECK(match_cast(light, unswizzled, DXGI_FORMAT_R9G9B9E5_SHAREDEXP) == PLACED_TARGET_OTHER_SHAPE);
+    CHECK(match_cast(light, unswizzled, DXGI_FORMAT_R9G9B9E5_SHAREDEXP) == PLACED_TARGET_CAST);
     // Depth read as colour stays another format.
     CHECK(match_cast(depth, view_of(depth), DXGI_FORMAT_R16G16_UNORM) == PLACED_TARGET_OTHER_FORMAT);
+}
+
+// sRGB textures with UAV access: created typeless, UAV views in the UNORM sibling, other views sRGB.
+static void test_srgb_uav_formats() {
+    const u32 uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    const u32 rt = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    struct Case {
+        DXGI_FORMAT srgb, typeless, unorm;
+    };
+    const Case cases[] = {
+        {DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM},
+        {DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_FORMAT_B8G8R8A8_UNORM},
+        {DXGI_FORMAT_B8G8R8X8_UNORM_SRGB, DXGI_FORMAT_B8G8R8X8_TYPELESS, DXGI_FORMAT_B8G8R8X8_UNORM},
+        {DXGI_FORMAT_BC1_UNORM_SRGB, DXGI_FORMAT_BC1_TYPELESS, DXGI_FORMAT_BC1_UNORM},
+        {DXGI_FORMAT_BC2_UNORM_SRGB, DXGI_FORMAT_BC2_TYPELESS, DXGI_FORMAT_BC2_UNORM},
+        {DXGI_FORMAT_BC3_UNORM_SRGB, DXGI_FORMAT_BC3_TYPELESS, DXGI_FORMAT_BC3_UNORM},
+        {DXGI_FORMAT_BC7_UNORM_SRGB, DXGI_FORMAT_BC7_TYPELESS, DXGI_FORMAT_BC7_UNORM},
+    };
+    for (u32 i = 0; i < ARRAY_COUNT(cases); i++) {
+        const Case& c = cases[i];
+        CHECK(format_is_srgb(c.srgb));
+        CHECK(!format_is_srgb(c.unorm));
+        CHECK(format_srgb_linear(c.srgb) == c.unorm);
+        CHECK(format_srgb_typeless(c.srgb, uav));
+        CHECK(format_srgb_typeless(c.srgb, uav | rt));
+        CHECK(!format_srgb_typeless(c.srgb, rt));
+        CHECK(!format_srgb_typeless(c.unorm, uav));
+        CHECK(format_desktop_target(c.srgb, uav) == c.typeless);
+        CHECK(format_desktop_target(c.srgb, rt) == c.srgb);
+        CHECK(format_desktop_target(c.srgb, 0) == c.srgb);
+        CHECK(format_desktop_target(c.unorm, uav) == c.unorm);
+        CHECK(format_desktop_uav(c.srgb) == c.unorm);
+        CHECK(format_desktop_uav(c.unorm) == c.unorm);
+        // Views of the typeless texture: the sRGB format and its family read it.
+        CHECK(format_viewable_uncast(c.srgb, uav, DXGI_FORMAT_UNKNOWN));
+        CHECK(format_viewable_uncast(c.srgb, uav, c.srgb));
+        CHECK(format_viewable_uncast(c.srgb, uav, c.unorm));
+    }
+    CHECK(format_desktop_uav(DXGI_FORMAT_R16G16B16A16_FLOAT) == DXGI_FORMAT_R16G16B16A16_FLOAT);
+    CHECK(format_desktop_uav(DXGI_FORMAT_R8G8B8A8_UINT) == DXGI_FORMAT_R8G8B8A8_UINT);
+    CHECK(format_viewable_uncast(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, uav, DXGI_FORMAT_R8G8B8A8_UINT));
+    CHECK(!format_viewable_uncast(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, uav, DXGI_FORMAT_R32_UINT));
+    // Typeless textures take no castable formats (their family covers the sRGB and UNORM views).
+    D3D12_RESOURCE_DESC1 srgb_uav = texture_2d(256, 256, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+                                               D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    CHECK(placed_target_cast_size(srgb_uav) == 0);
+    CHECK(match(srgb_uav, view_of(srgb_uav), DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) == PLACED_TARGET_SAME);
+    CHECK(match(srgb_uav, view_of(srgb_uav), DXGI_FORMAT_R8G8B8A8_UNORM) == PLACED_TARGET_SAME);
+}
+
+// Copies into textures replayed into the textures of placed views over the same memory.
+static void test_placed_copies() {
+    D3D12_RESOURCE_DESC1 bc1 = texture_2d(256, 256, 4, 5, DXGI_FORMAT_BC1_UNORM, D3D12_RESOURCE_FLAG_NONE);
+    u32 sw = placed_target_swizzle(bc1);
+    D3D12_RESOURCE_DESC1 v = view_of(bc1);
+    CHECK(placed_copy_compatible(bc1, sw, v, placed_target_swizzle(v)));
+    D3D12_RESOURCE_DESC1 srgb = v;
+    srgb.Format = DXGI_FORMAT_BC1_UNORM_SRGB;
+    CHECK(placed_copy_compatible(bc1, sw, srgb, placed_target_swizzle(srgb)));
+    D3D12_RESOURCE_DESC1 fewer_slices = v;
+    fewer_slices.DepthOrArraySize = 2;
+    CHECK(placed_copy_compatible(bc1, sw, fewer_slices, placed_target_swizzle(fewer_slices)));
+    // Same element size and block, other family: copies can't move the bytes.
+    D3D12_RESOURCE_DESC1 bc4 = v;
+    bc4.Format = DXGI_FORMAT_BC4_UNORM;
+    CHECK(!placed_copy_compatible(bc1, sw, bc4, placed_target_swizzle(bc4)));
+    // Fewer mips lay the texture out otherwise (small mips first), other element sizes too.
+    D3D12_RESOURCE_DESC1 fewer_mips = v;
+    fewer_mips.MipLevels = 3;
+    CHECK(!placed_copy_compatible(bc1, sw, fewer_mips, placed_target_swizzle(fewer_mips)));
+    D3D12_RESOURCE_DESC1 wide = v;
+    wide.Format = DXGI_FORMAT_R32G32_UINT;
+    CHECK(!placed_copy_compatible(bc1, sw, wide, placed_target_swizzle(wide)));
+    // Stand-ins hold other bytes than title memory.
+    D3D12_RESOURCE_DESC1 b565 = texture_2d(64, 64, 1, 1, DXGI_FORMAT_B5G6R5_UNORM, D3D12_RESOURCE_FLAG_NONE);
+    D3D12_RESOURCE_DESC1 b565_view = view_of(b565);
+    CHECK(!placed_copy_compatible(b565, placed_target_swizzle(b565), b565_view,
+                                  placed_target_swizzle(b565_view)));
+
+    // Subresources: 5 mips x 4 slices into a texture holding mips 1.. of 2 slices.
+    CHECK(placed_copy_subresource(2 + 1 * 5, 5, 4, 0, 5, 4) == 2 + 1 * 5);
+    CHECK(placed_copy_subresource(2 + 1 * 5, 5, 4, 1, 4, 2) == 1 + 1 * 4);
+    CHECK(placed_copy_subresource(0 + 1 * 5, 5, 4, 1, 4, 2) == ~0u); // mip 0 isn't held
+    CHECK(placed_copy_subresource(4 + 0 * 5, 5, 4, 1, 4, 2) == 3);
+    CHECK(placed_copy_subresource(1 + 3 * 5, 5, 4, 1, 4, 2) == ~0u); // slice 3 isn't held
+    CHECK(placed_copy_subresource(20, 5, 4, 0, 5, 4) == ~0u);        // past the texture
+    CHECK(placed_copy_subresource(4, 5, 1, 0, 3, 1) == ~0u);         // past the held mips
 }
 
 void test_placed_targets() {
@@ -297,4 +384,6 @@ void test_placed_targets() {
     test_cast_lists();
     test_colour_targets();
     test_depth_targets();
+    test_srgb_uav_formats();
+    test_placed_copies();
 }

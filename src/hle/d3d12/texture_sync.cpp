@@ -12,6 +12,7 @@
 #include "gpu/gpu_window.h"
 #include "gpu/texture_untile.h"
 #include "gpu/tile_pool.h"
+#include "hle/d3d12/placed_targets.h"
 
 struct TextureTiles;
 
@@ -24,6 +25,10 @@ struct SyncEntry {
     // How its subresources are laid out, for detiling (made at the first upload; plan order).
     ConsoleSubresourceAddressing* addressing;
     TextureTiles* tiles; // reserved desktop textures: their tiles (made at the first upload)
+    bool loaded;         // a load from title memory was recorded (zeros included)
+    // A texture GPU copies wrote (ConsoleResource::host_written) that the title made another texture over
+    // since: views of placed memory no longer show it (texture_sync_host_written_at).
+    bool superseded;
 };
 
 struct TextureTiles;
@@ -73,6 +78,13 @@ static struct {
     u32* freed;
     u32 freed_count;
     u32 freed_capacity;
+    // Textures GPU copies wrote (texture_sync_host_written): those of the title's with an entry here, alive;
+    // and counts for the report (report_refused).
+    volatile long host_written_live;
+    volatile long host_written_total; // flagged so far, views of placed memory included
+    volatile long refused;            // marks of such textures refused (refills of what the copy wrote)
+    volatile long refused_cpu;        // of those, CPU writes after the copy (write watches ending)
+    volatile long zero_filled;        // never filled from memory: loaded with zeros before the copy
 } g_sync = {nullptr, 0, 0, SRWLOCK_INIT};
 
 static ConsoleTextureDesc layout_desc(const D3D12_RESOURCE_DESC1& d);
@@ -243,8 +255,8 @@ void texture_sync_add(ConsoleResource* r) {
     memmove(&g_sync.entries[at + 1], &g_sync.entries[at], (g_sync.count - at) * sizeof(SyncEntry));
     // Its memory may hold the contents already; if it isn't mapped yet, the upload is skipped and the
     // mapping marks it again.
-    g_sync.entries[at] = {
-        r->gpu_address, contents_end(r, info.SizeInBytes), r, true, linear_layout(r->desc), nullptr, nullptr};
+    g_sync.entries[at] = {r->gpu_address, contents_end(r, info.SizeInBytes), r, true, linear_layout(r->desc),
+                          nullptr, nullptr, false, false};
     g_sync.count++;
     if (texture_sync_traced(r->desc)) {
         LOG_I(
@@ -285,6 +297,8 @@ void texture_sync_remove(ConsoleResource* r) {
             continue;
         if (g_sync.entries[i].dirty)
             InterlockedDecrement(&g_sync.dirty);
+        if (r->host_written && !r->placed_view)
+            InterlockedDecrement(&g_sync.host_written_live);
         free(g_sync.entries[i].addressing);
         retire_tiles(r->texture, g_sync.entries[i].tiles);
         start = g_sync.entries[i].start;
@@ -295,6 +309,26 @@ void texture_sync_remove(ConsoleResource* r) {
     }
     ReleaseSRWLockExclusive(&g_sync.lock);
     mem_unwatch_writes((const void*)start, size); // its memory needn't stay protected
+}
+
+// Refills refused for textures GPU copies wrote, logged at most every 10 s, when they moved: how often title
+// memory would have put back what it held before a copy.
+static void report_refused() {
+    static volatile long s_reported = 0;
+    static volatile LONG64 s_next = 0;
+    long refused = g_sync.refused;
+    if (refused == s_reported)
+        return;
+    LONG64 now = (LONG64)GetTickCount64();
+    LONG64 next = s_next;
+    if (now < next || InterlockedCompareExchange64(&s_next, now + 10000, next) != next)
+        return;
+    long before = InterlockedExchange(&s_reported, refused);
+    LOG_I("d3d12",
+          "texture uploads: %ld refills of textures GPU copies wrote refused (+%ld), %ld of them after CPU "
+          "writes; %ld textures copied into, %ld filled with zeros first",
+          refused, refused - before, (long)g_sync.refused_cpu, (long)g_sync.host_written_total,
+          (long)g_sync.zero_filled);
 }
 
 void texture_sync_mark(u64 address, u64 size) {
@@ -309,13 +343,94 @@ void texture_sync_mark(u64 address, u64 size) {
                 break; // far before: nothing earlier can reach
             continue;
         }
+        // The memory holds what was there before a GPU copy into the texture (texture_sync_host_written).
+        bool refused = e.resource->host_written;
         if (texture_sync_traced(e.resource->desc))
             LOG_I("d3d12", "texture trace: %p marked by 0x%llx+0x%llx%s", (void*)e.resource, address, size,
-                  e.dirty ? " (already marked)" : "");
-        if (!e.dirty) {
+                  refused ? " (refused: GPU copies wrote it)" : e.dirty ? " (already marked)" : "");
+        if (refused) {
+            InterlockedIncrement(&g_sync.refused);
+        } else if (!e.dirty) {
             e.dirty = true;
             InterlockedIncrement(&g_sync.dirty);
         }
+    }
+    ReleaseSRWLockExclusive(&g_sync.lock);
+    report_refused();
+}
+
+void texture_sync_host_written(ConsoleResource* r) {
+    if (r->host_written)
+        return;
+    AcquireSRWLockExclusive(&g_sync.lock);
+    if (!r->host_written) {
+        r->host_written = true;
+        InterlockedIncrement(&g_sync.host_written_total);
+        u64 start = r->gpu_address;
+        for (u32 i = lower_bound(start); i < g_sync.count && g_sync.entries[i].start == start; i++) {
+            SyncEntry& e = g_sync.entries[i];
+            if (e.resource != r)
+                continue;
+            if (!r->placed_view)
+                InterlockedIncrement(&g_sync.host_written_live);
+            // Never filled: the load zero-fills it (record_uploads), before the copy's submission runs it.
+            if (!e.loaded && !r->reserved && !e.dirty) {
+                e.dirty = true;
+                InterlockedIncrement(&g_sync.dirty);
+            }
+            if (texture_sync_traced(r->desc))
+                LOG_I("d3d12", "texture trace: %p written by GPU copies%s", (void*)r,
+                      e.loaded ? "" : " (never filled from memory)");
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_sync.lock);
+}
+
+ConsoleResource* texture_sync_host_written_at(u64 address, const D3D12_RESOURCE_DESC1& desc,
+                                              DXGI_FORMAT view_format) {
+    if (!g_sync.host_written_live)
+        return nullptr;
+    ConsoleResource* shown = nullptr;
+    u32 view_swizzle = 0;
+    bool swizzled = false;
+    AcquireSRWLockShared(&g_sync.lock);
+    // Equal starts: the newest first (texture_sync_add inserts before them).
+    for (u32 i = lower_bound(address); !shown && i < g_sync.count && g_sync.entries[i].start == address;
+         i++) {
+        const SyncEntry& e = g_sync.entries[i];
+        ConsoleResource* r = e.resource;
+        if (!r->host_written || r->placed_view || e.superseded)
+            continue;
+        if (!swizzled) {
+            view_swizzle = placed_target_swizzle(desc);
+            swizzled = true;
+        }
+        // CPU-written texels: the view must lay them out as the texture does.
+        if (placed_target_swizzle(r->desc) != view_swizzle)
+            continue;
+        PlacedTargetMatch m = placed_target_match(r->desc, desc, view_format, nullptr, 0);
+        // One being destroyed (released by the title and by every view) is left to go.
+        if (m == PLACED_TARGET_SAME && console_try_add_ref(r))
+            shown = r;
+    }
+    ReleaseSRWLockShared(&g_sync.lock);
+    return shown;
+}
+
+void texture_sync_supersede(u64 start, u64 end) {
+    if (!g_sync.host_written_live)
+        return;
+    AcquireSRWLockExclusive(&g_sync.lock);
+    for (u32 i = lower_bound(end); i > 0; i--) { // (as texture_sync_mark looks back)
+        SyncEntry& e = g_sync.entries[i - 1];
+        if (e.end <= start) {
+            if (start - e.start > GiB(4))
+                break;
+            continue;
+        }
+        if (e.resource->host_written && !e.resource->placed_view)
+            e.superseded = true;
     }
     ReleaseSRWLockExclusive(&g_sync.lock);
 }
@@ -378,19 +493,35 @@ static void on_written(u64 base, u64 size, MemWriteKind kind) {
     if (kind == MEM_WATCH_DROPPED || kind == MEM_DEVICE_WROTE_FRAMES)
         return; // other memory mapped there: the mapping listener marks the textures (frames written show
                 // in device writes by address where they're mapped, and in mapping changes where not)
+    bool refused_cpu = false;
     AcquireSRWLockExclusive(&g_sync.lock);
     for (u32 i = lower_bound(base); i < g_sync.count && g_sync.entries[i].start == base; i++) {
         SyncEntry& e = g_sync.entries[i];
         if (e.end != base + size)
             continue;
+        // On console this write reaches the memory a GPU copy wrote, and the texture shows both. Desktop
+        // has the copy's result in the texture only and can't merge the write into it: the GPU's contents
+        // stay (texture_sync_host_written).
+        bool refused = e.resource->host_written;
         if (texture_sync_traced(e.resource->desc))
-            LOG_I("d3d12", "texture trace: %p marked by its write watch", (void*)e.resource);
-        if (!e.dirty) {
+            LOG_I("d3d12", "texture trace: %p marked by its write watch%s", (void*)e.resource,
+                  refused ? " (refused: GPU copies wrote it)" : "");
+        if (refused) {
+            InterlockedIncrement(&g_sync.refused);
+            InterlockedIncrement(&g_sync.refused_cpu);
+            refused_cpu = true;
+        } else if (!e.dirty) {
             e.dirty = true;
             InterlockedIncrement(&g_sync.dirty);
         }
     }
     ReleaseSRWLockExclusive(&g_sync.lock);
+    if (refused_cpu)
+        LOG_W_ONCE("d3d12",
+                   "the CPU wrote the memory of a texture GPU copies wrote (first at 0x%llx+0x%llx); the "
+                   "texture keeps what the GPU wrote, without the CPU's write",
+                   base, size);
+    report_refused();
 }
 
 void texture_sync_init() {
@@ -1164,6 +1295,7 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
 
 bool texture_sync_record(u32 slot, u64* number, ID3D12GraphicsCommandList8* list,
                          TextureUploadSources* sources, GpuRing* scratch, GpuRing* staging) {
+    report_refused();
     mem_poll_device_writes(); // finished ones mark their textures
     if (!g_sync.removed_count && !g_sync.dirty && !g_sync.pending_count)
         return false;
@@ -1186,6 +1318,7 @@ bool texture_sync_record(u32 slot, u64* number, ID3D12GraphicsCommandList8* list
 bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, ID3D12GraphicsCommandList8* list,
                          TextureUploadSources* sources, GpuRing* scratch, GpuRing* staging) {
     *number = 0;
+    report_refused();
     mem_poll_device_writes(); // finished ones mark their textures
     if (!g_sync.removed_count && !g_sync.dirty && !g_sync.pending_count) {
         list->Close(); // taken again by the pool's next begin
@@ -1237,15 +1370,21 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
         const D3D12_RESOURCE_DESC1& d = e.resource->desc;
         u32 subresources = desktop_mips(e.resource) *
                            (d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : d.DepthOrArraySize);
-        bool full = load_count == MAX_UPLOADS ||
-                    (load_count && (total >= UPLOAD_BUDGET || staged_total >= UPLOAD_BUDGET)) ||
-                    copy_count + subresources > ARRAY_COUNT(s_copies);
+        // A GPU copy into it is recorded (texture_sync_host_written): this load must run before the copy, at
+        // its submission at the latest, and refills after it are refused, so it doesn't wait for the budget.
+        bool urgent = e.resource->host_written;
+        bool full = load_count == MAX_UPLOADS || copy_count + subresources > ARRAY_COUNT(s_copies) ||
+                    (!urgent && load_count && (total >= UPLOAD_BUDGET || staged_total >= UPLOAD_BUDGET));
         if (full && !e.linear)
             continue;
         // Partly mapped textures are loaded too: the GPU reads what is mapped, and mapping more pages
         // marks the texture again.
         bool mapped = mem_is_mapped((const void*)e.start, e.end - e.start);
         bool any_mapped = mapped || mapped_bytes(e.start, e.end) != 0;
+        // Never filled, and a GPU copy into it is coming: loaded anyway, with zeros for memory that isn't
+        // mapped, so what the copy doesn't write isn't what its place in the tile pool held (reserved
+        // textures read zeros from tiles without memory already).
+        bool zero_fill = !any_mapped && urgent && !e.loaded && !e.resource->reserved;
         // Watched before it is read: what the CPU writes from now on marks it again (watches cover
         // the mapped pages).
         if (any_mapped)
@@ -1256,6 +1395,7 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
             if (traced)
                 LOG_I("d3d12", "texture trace: %p copied from title memory", (void*)e.resource);
             e.dirty = false;
+            e.loaded = true;
             InterlockedDecrement(&g_sync.dirty);
             copied = true;
             continue;
@@ -1266,7 +1406,7 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
             continue; // no room left: with the next submission
         e.dirty = false;
         InterlockedDecrement(&g_sync.dirty);
-        if (!any_mapped) {
+        if (!any_mapped && !zero_fill) {
             // Nothing to read yet: pages arrive with a later mapping, which marks it again. Tiles of
             // memory the title unmapped go now.
             if (e.tiles)
@@ -1307,8 +1447,11 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
         if (traced)
             LOG_I("d3d12", "texture trace: %p detiled on the GPU (%u subresources)", (void*)e.resource,
                   count);
-        // The GPU's copy where the page tables hold one (GPU work may have written it), else title memory.
-        if (gpu_translate_current(e.start, e.end - e.start, &window)) {
+        if (zero_fill)
+            InterlockedIncrement(&g_sync.zero_filled);
+        // The GPU's copy where the page tables hold one (GPU work may have written it), else title memory
+        // (staged: unmapped memory reads zeros there).
+        if (any_mapped && gpu_translate_current(e.start, e.end - e.start, &window)) {
             keep_source(sources, window.buffer);
             loads[load_count++] = {
                 &e, texture, window.desktop_address, NOT_STAGED, 0, e.end - e.start, copy_count, count};
@@ -1332,6 +1475,8 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
     }
     if (!load_count)
         return copied;
+    for (u32 l = 0; l < load_count; l++)
+        loads[l].entry->loaded = true;
     keep_source(sources, scratch->buffer);
     if (staged_total) {
         keep_source(sources, staging->buffer);

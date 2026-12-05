@@ -11,6 +11,8 @@
 #include "hle/d3d12/command_fixups.h"
 #include "hle/d3d12/command_list.h"
 #include "hle/d3d12/deferred_dispatch.h"
+#include "hle/d3d12/placed_targets.h"
+#include "hle/d3d12/texture_sync.h"
 
 static D3D12_GPU_VIRTUAL_ADDRESS translate(u64 address, u64 size, GpuAccess access, GpuAddress* out) {
     if (!gpu_translate(address, size ? size : 1, access, out)) {
@@ -436,6 +438,107 @@ static void WINAPI list_execute_indirect(ConsoleCommandList* self, void* signatu
 
 // --- copies ------------------------------------------------------------------------------------------
 
+// Copies and resolves into a texture whose contents come from title memory (texture_sync_tracks) write its
+// desktop texture only, where on console they write its memory: the texture is flagged, so title memory no
+// longer refills it (texture_sync_host_written), and the textures of views of placed memory over the same
+// memory get the same copy (console_placed_copy_targets), as on console they read what it wrote. Those are
+// written with no title barrier around them, so the replay makes its own.
+
+#define PLACED_COPY_TARGETS 8
+
+enum PlacedCopyKind : u8 { PLACED_COPY_REGION, PLACED_COPY_RESOURCE, PLACED_RESOLVE, PLACED_RESOLVE_REGION };
+
+// A copy into a texture as recorded on the desktop list: what its replays repeat.
+struct PlacedCopy {
+    PlacedCopyKind kind;
+    u32 subresource; // of the destination (not for whole copies)
+    UINT x, y, z;
+    const D3D12_TEXTURE_COPY_LOCATION* src; // region copies: the desktop source
+    const D3D12_BOX* box;
+    ID3D12Resource* source; // whole copies and resolves: the desktop source
+    u32 source_subresource;
+    D3D12_RECT* rect;
+    DXGI_FORMAT format; // resolves: the desktop format
+    D3D12_RESOLVE_MODE mode;
+};
+
+static void placed_copy_barrier(ID3D12GraphicsCommandList7* list, ID3D12Resource* texture, bool resolve,
+                                bool before) {
+    // Textures texture_sync keeps stay in the common layout (see texture_sync.h); resolves need their own.
+    D3D12_BARRIER_SYNC sync = resolve ? D3D12_BARRIER_SYNC_RESOLVE : D3D12_BARRIER_SYNC_COPY;
+    D3D12_BARRIER_ACCESS access =
+        resolve ? D3D12_BARRIER_ACCESS_RESOLVE_DEST : D3D12_BARRIER_ACCESS_COPY_DEST;
+    D3D12_BARRIER_LAYOUT layout = resolve ? D3D12_BARRIER_LAYOUT_RESOLVE_DEST : D3D12_BARRIER_LAYOUT_COMMON;
+    D3D12_TEXTURE_BARRIER b = {};
+    b.SyncBefore = before ? D3D12_BARRIER_SYNC_ALL : sync;
+    b.SyncAfter = before ? sync : D3D12_BARRIER_SYNC_ALL;
+    b.AccessBefore = before ? D3D12_BARRIER_ACCESS_COMMON : access;
+    b.AccessAfter = before ? access : D3D12_BARRIER_ACCESS_COMMON;
+    b.LayoutBefore = before ? D3D12_BARRIER_LAYOUT_COMMON : layout;
+    b.LayoutAfter = before ? layout : D3D12_BARRIER_LAYOUT_COMMON;
+    b.pResource = texture;
+    b.Subresources.IndexOrFirstMipLevel = 0xFFFFFFFF; // all
+    D3D12_BARRIER_GROUP g = {D3D12_BARRIER_TYPE_TEXTURE, 1};
+    g.pTextureBarriers = &b;
+    list->Barrier(1, &g);
+}
+
+// After a copy or resolve into `dst` was recorded (`c`): flags it and replays the copy into the textures of
+// views of placed memory over it. Nothing for anything but a texture texture_sync keeps.
+static void copy_to_placed_views(ConsoleCommandList* self, void* dst, const PlacedCopy& c) {
+    ConsoleResource* r = (ConsoleResource*)dst;
+    if (!r || r->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || !texture_sync_tracks(r->desc))
+        return;
+    texture_sync_host_written(r);
+    if (!r->texture || r->first_mip) // (the title's textures hold every mip)
+        return;
+    ConsoleResource* views[PLACED_COPY_TARGETS];
+    u32 count = console_placed_copy_targets(r, views, PLACED_COPY_TARGETS);
+    if (!count)
+        return;
+    D3D12_RESOURCE_DESC written = r->texture->GetDesc();
+    u32 mips = written.MipLevels;
+    u32 slices = written.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : written.DepthOrArraySize;
+    bool resolve = c.kind == PLACED_RESOLVE || c.kind == PLACED_RESOLVE_REGION;
+    for (u32 i = 0; i < count; i++)
+        placed_copy_barrier(self->desktop, views[i]->texture, resolve, true);
+    for (u32 i = 0; i < count; i++) {
+        ConsoleResource* v = views[i];
+        texture_sync_host_written(v); // its memory never saw the copy either
+        D3D12_RESOURCE_DESC vd = v->texture->GetDesc();
+        u32 view_slices = vd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : vd.DepthOrArraySize;
+        D3D12_TEXTURE_COPY_LOCATION to = {v->texture, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        if (c.kind == PLACED_COPY_RESOURCE) {
+            for (u32 sub = 0; sub < mips * slices; sub++) {
+                to.SubresourceIndex = placed_copy_subresource(sub, mips, slices, v->first_mip, vd.MipLevels,
+                                                              view_slices);
+                if (to.SubresourceIndex == ~0u)
+                    continue;
+                D3D12_TEXTURE_COPY_LOCATION from = {c.source, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+                from.SubresourceIndex = sub;
+                self->desktop->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+            }
+            continue;
+        }
+        to.SubresourceIndex =
+            placed_copy_subresource(c.subresource, mips, slices, v->first_mip, vd.MipLevels, view_slices);
+        if (to.SubresourceIndex == ~0u)
+            continue; // a mip the view's texture doesn't hold
+        if (c.kind == PLACED_COPY_REGION)
+            self->desktop->CopyTextureRegion(&to, c.x, c.y, c.z, c.src, c.box);
+        else if (c.kind == PLACED_RESOLVE)
+            self->desktop->ResolveSubresource(v->texture, to.SubresourceIndex, c.source, c.source_subresource,
+                                              c.format);
+        else
+            self->desktop->ResolveSubresourceRegion(v->texture, to.SubresourceIndex, c.x, c.y, c.source,
+                                                    c.source_subresource, c.rect, c.format, c.mode);
+    }
+    for (u32 i = 0; i < count; i++) {
+        placed_copy_barrier(self->desktop, views[i]->texture, resolve, false);
+        console_release(views[i]);
+    }
+}
+
 static void WINAPI list_copy_buffer_region(ConsoleCommandList* self, void* dst, UINT64 dst_offset, void* src,
                                            UINT64 src_offset, UINT64 size) {
     list_end_indirect_batch(self);
@@ -483,6 +586,10 @@ static void WINAPI list_copy_texture_region(ConsoleCommandList* self, const D3D1
     if (dst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX)
         list_targets_copy(self, dst->pResource, dst->SubresourceIndex, TARGET_WRITE_COPY);
     self->desktop->CopyTextureRegion(&d, x, y, z, &s, box);
+    if (dst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) {
+        PlacedCopy c = {PLACED_COPY_REGION, dst->SubresourceIndex, x, y, z, &s, box};
+        copy_to_placed_views(self, dst->pResource, c);
+    }
 }
 
 static void WINAPI list_copy_resource(ConsoleCommandList* self, void* dst, void* src) {
@@ -501,6 +608,9 @@ static void WINAPI list_copy_resource(ConsoleCommandList* self, void* dst, void*
     } else {
         list_targets_copy(self, dst, ~0u, TARGET_WRITE_COPY);
         self->desktop->CopyResource(d, s);
+        PlacedCopy c = {PLACED_COPY_RESOURCE};
+        c.source = s;
+        copy_to_placed_views(self, dst, c);
     }
 }
 
@@ -538,6 +648,11 @@ static void WINAPI list_resolve_subresource(ConsoleCommandList* self, void* dst,
     if (d && s && format_desktop(format) != DXGI_FORMAT_UNKNOWN) {
         list_targets_copy(self, dst, dst_subresource, TARGET_WRITE_RESOLVE);
         self->desktop->ResolveSubresource(d, dst_subresource, s, src_subresource, format_desktop(format));
+        PlacedCopy c = {PLACED_RESOLVE, dst_subresource};
+        c.source = s;
+        c.source_subresource = src_subresource;
+        c.format = format_desktop(format);
+        copy_to_placed_views(self, dst, c);
     }
 }
 
@@ -556,6 +671,13 @@ static void WINAPI list_resolve_subresource_region(ConsoleCommandList* self, voi
     list_targets_copy(self, dst, dst_subresource, TARGET_WRITE_RESOLVE);
     self->desktop->ResolveSubresourceRegion(d, dst_subresource, x, y, s, src_subresource, rect,
                                             format_desktop(format), mode);
+    PlacedCopy c = {PLACED_RESOLVE_REGION, dst_subresource, x, y};
+    c.source = s;
+    c.source_subresource = src_subresource;
+    c.rect = rect;
+    c.format = format_desktop(format);
+    c.mode = mode;
+    copy_to_placed_views(self, dst, c);
 }
 
 // Atomic copies name the resources whose writes they publish; buffers are ranges of desktop buffers,
