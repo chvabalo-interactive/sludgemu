@@ -1509,18 +1509,12 @@ static void build_variant(ConsolePipelineState* pso, PipelineVariant* v, bool ur
         return;
     }
     u64 key = store_key(pso, v->outputs, serialized);
-    if (!urgent && !v->wanted && !v->held && !v->front && key && warm_log_is_bad(key)) {
+    if (key && warm_log_is_bad(key))
         LOG_W("d3d12",
-              "skipping background compile of %s pipeline %016llx (programs %016llx %016llx): marked bad by "
-              "pipeline warm-up",
+              "compiling %s pipeline %016llx (programs %016llx %016llx) on demand despite warm-up failure",
               pso->compute ? "compute" : pso->mesh ? "mesh" : "graphics", (unsigned long long)key,
               pso->programs[0] ? (unsigned long long)pso->programs[0]->key : 0ull,
               pso->programs[1] ? (unsigned long long)pso->programs[1]->key : 0ull);
-        finish_variant(v, nullptr, nullptr);
-        if (count_ahead)
-            compute_ahead_done(pso);
-        return;
-    }
     bool fast = (key && store_loads_fast() && (!pso->mesh || graphics_pipeline_mesh_cached()) &&
                  pipeline_store_has(key)) ||
                 is_small_urgent_graphics(pso, urgent);
@@ -2327,43 +2321,52 @@ static void prepare_job(void* context) {
             return;
     bool delegated_ahead = false;
     if (programs_ready(pso) && desktop_signature_exists(pso)) {
-        // Uncached giant compute shaders (>= 1 MiB DXIL) can commit several GiB inside the driver
-        // compiler: record them in the pipeline book for isolated out-of-process warm-up (with its
-        // per-helper commit cap), and only compile them in-process if a dispatch actually uses them.
-        bool defer_large = false;
-        if (pso->compute && job->count && pso->programs[0] &&
-            pso->programs[0]->binary.dxil_size >= (1u << 20)) {
-            SamplerSet sets[1];
-            u32 set_count = 0;
-            const ShaderProgram* p = pso->programs[0];
-            if (p->binary.sampler_count)
+        SamplerSet sets[2];
+        u32 set_count = 0;
+        for (u32 i = 0; i < 2; i++) {
+            const ShaderProgram* p = pso->programs[i];
+            if (p && p->binary.sampler_count)
                 sets[set_count++] = {p->binary.samplers, p->binary.sampler_count,
-                                     D3D12_SHADER_VISIBILITY_ALL};
-            ID3DBlob* serialized = nullptr;
-            console_root_signature_desktop(pso->root_signature, sets, set_count, &serialized);
-            u64 key = store_key(pso, job->outputs[0], serialized);
-            if (!key || !pipeline_store_has(key)) {
+                                     pso->compute ? D3D12_SHADER_VISIBILITY_ALL
+                                     : i == 1     ? D3D12_SHADER_VISIBILITY_PIXEL
+                                     : pso->mesh  ? D3D12_SHADER_VISIBILITY_MESH
+                                                  : D3D12_SHADER_VISIBILITY_VERTEX};
+        }
+        ID3DBlob* serialized = nullptr;
+        console_root_signature_desktop(pso->root_signature, sets, set_count, &serialized);
+        u32 worker = gpu_job_worker();
+        for (u32 i = 0; i < job->count; i++) {
+            u64 key = store_key(pso, job->outputs[i], serialized);
+            if (key && warm_log_is_bad(key)) {
+                LOG_W("d3d12",
+                      "skipping speculative compile of %s pipeline %016llx (programs %016llx %016llx): "
+                      "marked bad by pipeline warm-up",
+                      pso->compute ? "compute" : pso->mesh ? "mesh" : "graphics", (unsigned long long)key,
+                      pso->programs[0] ? (unsigned long long)pso->programs[0]->key : 0ull,
+                      pso->programs[1] ? (unsigned long long)pso->programs[1]->key : 0ull);
+                continue;
+            }
+            // Uncached giant compute shaders (>= 1 MiB DXIL) can commit several GiB inside the driver
+            // compiler: record them in the pipeline book for isolated out-of-process warm-up (with its
+            // per-helper commit cap), and only compile them in-process if a dispatch actually uses them.
+            if (pso->compute && pso->programs[0] && pso->programs[0]->binary.dxil_size >= (1u << 20) &&
+                (!key || !pipeline_store_has(key))) {
                 if (serialized)
                     note_compute_pipeline(pso, serialized, 0);
                 LOG_I("d3d12",
                       "deferring speculative compile of large compute pipeline %016llx (program %016llx, "
                       "%u KiB DXIL) until warm-up or first dispatch",
-                      (unsigned long long)key, (unsigned long long)p->key,
-                      (unsigned)(p->binary.dxil_size >> 10));
-                defer_large = true;
+                      (unsigned long long)key, (unsigned long long)pso->programs[0]->key,
+                      (unsigned)(pso->programs[0]->binary.dxil_size >> 10));
+                continue;
             }
-        }
-        if (!defer_large) {
-            u32 worker = gpu_job_worker();
-            for (u32 i = 0; i < job->count; i++) {
-                bool added;
-                PipelineVariant* v = add_variant(pso, job->outputs[i], worker, &added);
-                if (added) {
-                    bool count_ahead = pso->compute && i == 0;
-                    if (count_ahead)
-                        delegated_ahead = true;
-                    build_variant(pso, v, false, false, count_ahead, true);
-                }
+            bool added;
+            PipelineVariant* v = add_variant(pso, job->outputs[i], worker, &added);
+            if (added) {
+                bool count_ahead = pso->compute && i == 0;
+                if (count_ahead)
+                    delegated_ahead = true;
+                build_variant(pso, v, false, false, count_ahead, true);
             }
         }
     }

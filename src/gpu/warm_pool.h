@@ -90,6 +90,11 @@ struct WarmPool {
     bool (*tick)(void* context);
     void* context;
     u64 compile_commit_limit; // 0: no per-helper compile commit cap
+    u32 recycle_ms; // 0: only recycle after `batch` pipelines; otherwise also recycle cleanly after this many ms of work
+    // On the calling thread: an entry previously reported WARM_MADE by a helper that later exited
+    // uncleanly (terminated or crashed before a clean device release, so driver disk-cache entries may
+    // not have flushed). Optional (nullptr: ignored).
+    void (*unflushed)(void* context, u32 entry);
 };
 
 // Runs helpers until every entry has an outcome (or `tick` stops it). Returns false, logged, when no

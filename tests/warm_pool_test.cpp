@@ -24,6 +24,8 @@ struct Outcomes {
     u32 calls;
     u32 seen[ENTRIES];
     WarmStatus status[ENTRIES];
+    u32 unflushed_calls;
+    u32 unflushed_seen[ENTRIES];
 };
 
 static void on_done(void* context, u32 entry, WarmStatus status, u32) {
@@ -33,6 +35,18 @@ static void on_done(void* context, u32 entry, WarmStatus status, u32) {
         o->seen[entry]++;
         o->status[entry] = status;
     }
+}
+
+static void on_unflushed(void* context, u32 entry) {
+    Outcomes* o = (Outcomes*)context;
+    o->unflushed_calls++;
+    if (entry < ENTRIES)
+        o->unflushed_seen[entry]++;
+}
+
+static bool stop_after_first(void* context) {
+    const Outcomes* o = (const Outcomes*)context;
+    return o->calls == 0;
 }
 
 static IDxcBlob* compile(const char* source, const wchar_t* profile) {
@@ -184,9 +198,11 @@ void test_warm_pool() {
     pool.batch = 3;
     pool.silence_ms = 60000;
     pool.done = on_done;
+    pool.unflushed = on_unflushed;
     pool.context = &o;
     CHECK(warm_pool_run(pool));
     CHECK(o.calls == ENTRIES);
+    CHECK(o.unflushed_calls == 0);
     bool once = true;
     for (u32 i = 0; i < ENTRIES; i++)
         once &= o.seen[i] == 1;
@@ -195,6 +211,22 @@ void test_warm_pool() {
     CHECK(o.status[1] == WARM_NO_PROGRAM && o.status[6] == WARM_NO_PROGRAM);
     CHECK(o.status[2] == WARM_BAD_SIGNATURE);
     CHECK(o.status[4] == WARM_FAILED);
+
+    // Stopping early terminates a mid-batch helper and reports already-made entries as unflushed.
+    WarmListEntry all_good[ENTRIES] = {good, good, good, good, good, good, good};
+    CHECK(shader_cache_open(root, generation));
+    CHECK(warm_list_write(list, shader_cache_root(), generation, adapter, all_good, ENTRIES));
+    shader_cache_close();
+    Outcomes stopped = {};
+    WarmPool stop_pool = pool;
+    stop_pool.processes = 1;
+    stop_pool.batch = ENTRIES;
+    stop_pool.tick = stop_after_first;
+    stop_pool.unflushed = on_unflushed;
+    stop_pool.context = &stopped;
+    CHECK(warm_pool_run(stop_pool));
+    CHECK(stopped.calls >= 1 && stopped.status[0] == WARM_MADE);
+    CHECK(stopped.unflushed_calls >= 1 && stopped.unflushed_seen[0] == 1);
 
     // Graphics pipelines (gpu/graphics_pipeline.h): made from their vertex and pixel programs and the
     // recipe's fixed state and formats; a missing pixel program is reported as such.

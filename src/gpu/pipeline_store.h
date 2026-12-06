@@ -38,6 +38,10 @@ bool pipeline_store_has(u64 key);
 void pipeline_store_note(u64 key);
 // Deletes a kept pipeline from the store (no-op while closed or absent).
 void pipeline_store_drop(u64 key);
+// Deletes a kept pipeline from the store only when its file on disk is at most `max_bytes` bytes
+// (used to drop small driver cache-key stubs written by a helper that ended before flushing its
+// driver disk cache, without discarding self-contained compiled blobs). Returns true if dropped.
+bool pipeline_store_drop_if_small(u64 key, u32 max_bytes);
 
 // What a pipeline was described from, part by part (hashes; unused parts 0), kept with its blob: a kept
 // pipeline whose description differs isn't handed to the driver (which would refuse it), and the parts

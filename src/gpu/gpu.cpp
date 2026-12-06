@@ -596,6 +596,23 @@ bool gpu_reopen_device() {
     return true;
 }
 
+void gpu_shutdown_helper() {
+    if (!g_options.device_only)
+        return;
+    if (g_device) {
+        g_device->Release();
+        g_device = nullptr;
+    }
+    if (g_adapter) {
+        g_adapter->Release();
+        g_adapter = nullptr;
+    }
+    if (g_factory) {
+        g_factory->Release();
+        g_factory = nullptr;
+    }
+}
+
 bool gpu_video_memory(GpuVideoMemory* out) {
     DXGI_QUERY_VIDEO_MEMORY_INFO local, shared;
     if (!g_adapter || FAILED(g_adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local)) ||
