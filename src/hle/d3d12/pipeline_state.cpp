@@ -1104,9 +1104,19 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
     u64 key = store_key(pso, v->outputs, serialized);
     for (u32 attempt = 0;; attempt++) {
         // A pipeline the store keeps is made from its blob in milliseconds, without the compiler's memory:
-        // it doesn't queue behind compiles for admission. (A blob the driver then refuses is compiled
-        // unadmitted, which is rare: kept blobs are checked against the description first.)
-        bool admitted = attempt > 0 || !pipeline_store_has(key);
+        // it doesn't queue behind compiles for admission. Small actively-drawn graphics pipelines (e.g.
+        // UI/2D shaders) likewise take little compiler memory and should not wait behind long background
+        // compute compiles on low free RAM; if the driver still refuses with E_OUTOFMEMORY, retries go
+        // through normal admission.
+        bool small_urgent_graphics = false;
+        if (!pso->compute && urgent && attempt == 0) {
+            u64 dxil_bytes = 0;
+            for (u32 i = 0; i < 2; i++)
+                if (pso->programs[i])
+                    dxil_bytes += pso->programs[i]->binary.dxil_size;
+            small_urgent_graphics = dxil_bytes <= 64u * 1024u;
+        }
+        bool admitted = attempt > 0 || (!pipeline_store_has(key) && !small_urgent_graphics);
         if (admitted)
             pipeline_compile_begin(compile_priority, &want);
         HRESULT hr = S_OK;
@@ -1261,11 +1271,9 @@ static u64 variant_estimate(const ConsolePipelineState* pso) {
 }
 
 // The order of urgent compute work (gpu_job_queue's estimates: larger first). Variants something asks for
-// go first; then those built ahead that were dispatched in earlier runs, then the others; each band longest
-// first.
-#define URGENT_BAND       (1ull << 21) // estimates (milliseconds) are clamped below this
-#define URGENT_ASKED      (2 * URGENT_BAND)
-#define URGENT_AHEAD_KNOWN URGENT_BAND
+// go first, longest first.
+#define URGENT_BAND  (1ull << 21) // estimates (milliseconds) are clamped below this
+#define URGENT_ASKED (2 * URGENT_BAND)
 
 static u64 urgent_estimate(const ConsolePipelineState* pso, u64 band) {
     u64 ms = variant_estimate(pso);
@@ -2046,18 +2054,16 @@ static void pipeline_created(ConsolePipelineState* pso) {
         found.count = add_book_outputs(pso->identity, found.outputs, found.count);
     bool known = found.count != 0;
     found.cost = prepare_cost(pso, known);
-    // Compute pipelines have one variant (no outputs): built as soon as the program is, so the first
-    // dispatch, which waits until its pipeline is made, doesn't also wait for the driver's compile. As
-    // urgent work: titles create their few thousand before the world that dispatches with them, often
-    // while loading, when background work waits for the title (which stands still on the first dispatch
-    // of one not made; the largest take the driver tens of seconds).
+    // Compute pipelines have one variant (no outputs): built ahead in the background queue so the first
+    // dispatch doesn't also wait for the driver's compile when possible. Keeping speculative builds in the
+    // background queue (where prepare_cost already puts previously-dispatched and smaller compute pipelines
+    // first, caps slow ones, and worker_main runs compute background work at full speed) prevents them from
+    // occupying every worker and starving urgent graphics draws or dispatches.
     if (!found.count && pso->compute) {
         found.outputs[0] = variant_key(pso, nullptr);
         found.count = 1;
     }
-    found.urgent = pso->compute;
-    if (found.urgent)
-        found.cost = urgent_estimate(pso, known ? URGENT_AHEAD_KNOWN : 0);
+    found.urgent = false;
     if (!found.count)
         return;
     PrepareJob* job = (PrepareJob*)malloc(sizeof(PrepareJob));
