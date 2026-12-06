@@ -60,6 +60,12 @@ static u32 read_u32(const u8* p) {
     return v;
 }
 
+void console_shader_launch(u32 rsrc1, bool shared_vgprs, ShaderInfo* info) {
+    info->initial_float_mode = (u8)(rsrc1 >> 12);
+    info->has_initial_float_mode = true;
+    info->vgpr_blocks = shared_vgprs ? 0 : (u8)((rsrc1 & 63u) + 1);
+}
+
 usize console_graphics_context_offset(const void* packet, usize packet_size) {
     if (packet_size < 8)
         return 0;
@@ -97,6 +103,9 @@ bool console_parse_graphics(const void* packet, usize packet_size, const void* m
     // place in both layouts; a pipeline without a stage has zeros for it.
     out->vs_user_sgprs = user_sgprs_of(read_u32(pk + PACKET_VS_RSRC2));
     out->ps_user_sgprs = user_sgprs_of(read_u32(pk + PACKET_PS_RSRC2));
+    out->vs_rsrc1 = read_u32(pk + PACKET_VS_RSRC1);
+    out->ps_rsrc1 = read_u32(pk + PACKET_PS_RSRC1);
+    out->ps_shared_vgprs = (read_u32(pk + PACKET_PS_RSRC2) >> 28) != 0;
     usize context = console_graphics_context_offset(packet, packet_size);
     if (context + CTX_VS_OUT_CNTL + 4 > packet_size) {
         out->error = "packet shorter than its context registers";
@@ -112,6 +121,8 @@ bool console_parse_graphics(const void* packet, usize packet_size, const void* m
         u32 onchip = read_u32(pk + PACKET_GS_ONCHIP);
         out->geometry = true;
         out->gs_user_sgprs = user_sgprs_of(rsrc2);
+        out->gs_rsrc1 = read_u32(pk + PACKET_GS_RSRC1);
+        out->gs_shared_vgprs = (rsrc2 >> 28) != 0;
         out->mesh_lds_bytes = ((rsrc2 >> 19) & 0xFF) * 512;
         out->gs_onchip = onchip;
         out->mesh_max_vertices = (u16)(onchip & 0x7FF);
@@ -180,6 +191,7 @@ bool console_parse_compute(const void* packet, usize packet_size, ConsoleCompute
     out->threads[1] = (u16)(xy >> 16);
     out->threads[2] = (u16)z;
     out->wave32 = ((z >> 20) & 1u) != 0;
+    out->rsrc1 = read_u32(pk + 20);
     u32 rsrc2 = read_u32(pk + 24);
     out->user_sgprs = (u8)((rsrc2 >> 1) & 31);
     out->group_id_mask = (u8)((rsrc2 >> 7) & 7) | (u8)(((rsrc2 >> 10) & 1) << 3); // TGID_X/Y/Z_EN, TG_SIZE_EN

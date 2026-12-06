@@ -52,6 +52,7 @@ struct ConsoleRootLayout {
 
 // Graphics packet offsets (bytes): the configuration, then the shader registers.
 #define PACKET_CONFIG    4   // bit 0: tessellation stages, bit 1: a geometry-stage program
+#define PACKET_VS_RSRC1  56  // SPI_SHADER_PGM_RSRC1_VS
 #define PACKET_VS_RSRC2  60  // SPI_SHADER_PGM_RSRC2_VS: user SGPR count in bits 5:1
 #define PACKET_PS_RSRC1  76  // SPI_SHADER_PGM_RSRC1_PS
 #define PACKET_PS_RSRC2  80  // SPI_SHADER_PGM_RSRC2_PS
@@ -68,6 +69,9 @@ struct ConsoleRootLayout {
 // root parameters from `first_sgpr`. Returns the number of user SGPRs the layout takes.
 u32 console_user_data_layout(const ConsoleRootLayout& layout, u32 first_sgpr, ShaderInfo* info);
 
+// RSRC1 fields needed by the translator. Shared VGPR allocations are not modeled.
+void console_shader_launch(u32 rsrc1, bool shared_vgprs, ShaderInfo* info);
+
 // What the compute packet says about the shader.
 struct ConsoleComputeShader {
     u16 threads[3];
@@ -78,6 +82,7 @@ struct ConsoleComputeShader {
     // wave32 program has confirmed it yet (the translator checks it against the code).
     bool wave32;
     u32 lds_bytes;
+    u32 rsrc1;
 };
 
 bool console_parse_compute(const void* packet, usize packet_size, ConsoleComputeShader* out);
@@ -91,6 +96,8 @@ struct ConsoleGraphicsShaders {
     u32 ps_color_format;
     u32 db_shader_control;
     u32 vs_out_cntl; // PA_CL_VS_OUT_CNTL
+    u32 vs_rsrc1, ps_rsrc1, gs_rsrc1;
+    bool ps_shared_vgprs, gs_shared_vgprs;
 
     // Geometry-stage pipelines (config bit 1). The hardware launches max(vertices, primitives) threads
     // per group.

@@ -269,6 +269,7 @@ static bool pipeline_info(const char* dir, const char* name, bool pixel, ShaderI
     if (ok) {
         memset(info, 0, sizeof(*info));
         info->stage = pixel ? SHADER_PIXEL : SHADER_VERTEX;
+        console_shader_launch(pixel ? g.ps_rsrc1 : g.vs_rsrc1, pixel && g.ps_shared_vgprs, info);
         console_user_data_layout(layout, CONSOLE_FIRST_ROOT_SGPR_GRAPHICS, info);
         info->user_sgprs = pixel ? g.ps_user_sgprs : g.vs_user_sgprs;
         info->vs_out_cntl = pixel ? 0 : g.vs_out_cntl;

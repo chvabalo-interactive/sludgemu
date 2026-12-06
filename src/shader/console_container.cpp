@@ -26,6 +26,8 @@
 #define STAGE_ABSENT          0xDEADBEEFDEADBEEFull
 #define RECORD_SIZE           0x54
 #define RECORD_FLAGS          0x14
+#define RECORD_FLOAT_MODE     0x44
+#define RECORD_VGPRS          0x50
 #define RECORD_FLAG_WAVE32    (1u << 5)
 #define RECORD_LDS            0x4C
 #define VS_RSRC2              0x194
@@ -200,6 +202,13 @@ bool console_container_open(const void* bytecode, usize size, ShaderStage stage,
     out->code_size = (u32)code_size;
     out->wave32 = (read_u32(record + RECORD_FLAGS) & RECORD_FLAG_WAVE32) != 0;
     out->lds_bytes = read_u32(record + RECORD_LDS);
+    // LARP's FSSM layout records VGPR usage. Round to the programmed RSRC1 allocation,
+    // not the larger physical allocation unit of the SIMD.
+    u32 used_vgprs = read_u32(record + RECORD_VGPRS) & 0x3FFu;
+    u32 granule = out->wave32 ? 8u : 4u;
+    if (used_vgprs && used_vgprs <= 256)
+        out->vgpr_count = (u16)((used_vgprs + granule - 1) & ~(granule - 1));
+    out->float_mode = (u8)read_u32(record + RECORD_FLOAT_MODE);
     // Stage data reads stay inside the object: the largest offset read is checked once.
     const u8* data = record + RECORD_SIZE;
     u64 data_size = payload_size - record_at - RECORD_SIZE;

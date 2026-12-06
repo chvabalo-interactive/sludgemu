@@ -1049,6 +1049,13 @@ void test_shader_translate_ir() {
     test_endless_paths(ir, &desc, &out, &dump);
     test_loop_caps(ir, &desc, &out, &dump);
     test_pack_f16(ir, &desc, &out, &dump);
+    const u32 relative[] = {0x7e088705, STORE_V4, END}; // v_movrels_b32 v4, v5
+    CHECK(!translate(ir, relative, sizeof(relative), true, &desc, &out, &dump));
+    CHECK(strstr(out.error, "VGPR allocation is unknown or unsupported") != nullptr);
+    TranslatedShader hlsl = {};
+    CHECK(!shader_translate(relative, sizeof(relative), wave64_info(), {32, 32}, &hlsl));
+    CHECK(strstr(hlsl.error, "VGPR allocation is unknown or unsupported") != nullptr);
+    hlsl.hlsl.release();
 
     CHECK(translate(ir, k_mul_zero, sizeof(k_mul_zero), true, &desc, &out, &dump));
     CHECK(strstr(dump.data, "fmul") != nullptr);
