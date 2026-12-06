@@ -6,7 +6,9 @@
 #include "hle/d3d12/texture_sync.h"
 
 #include "common/log.h"
+#include "gpu/depth_plane_pass.h"
 #include "gpu/formats.h"
+#include "gpu/gpu.h"
 #include "gpu/frame_dump.h"
 #include "hle/d3d12/target_readback.h"
 #include "gpu/shader_programs.h"
@@ -185,7 +187,8 @@ static D3D12_BARRIER_ACCESS with_buffer_view_reads(D3D12_BARRIER_ACCESS access) 
 // Their title barriers also keep their twins current (see depth_twins.h): a barrier leaving or entering an
 // unordered access layout is recorded as barriers taking both sides to their copy layouts, the copy, and
 // barriers taking both on to where the title's barrier leaves the texture. The copies of a batch of barriers
-// are recorded after it, then the barriers after them, in one call each.
+// are recorded after it, then the barriers after them, in one call each. A depth-stencil texture's planes go
+// through a buffer, and a depth plane no colour format copies to is drawn from its twin (depth_plane_pass.h).
 
 // Twin copies recorded per batch of barriers; more flush the batch early.
 #define TWIN_COPY_BATCH 16
@@ -193,11 +196,12 @@ static D3D12_BARRIER_ACCESS with_buffer_view_reads(D3D12_BARRIER_ACCESS access) 
 struct TwinCopy {
     ConsoleResource* r;
     ID3D12Resource* depth;
-    ID3D12Resource* twin;
+    ID3D12Resource* twin;    // of the depth texture, or of its depth plane
+    ID3D12Resource* stencil; // of its stencil plane, when the barrier takes it (nullptr: not)
     DepthTwinCopy copy;
     DepthTwinRange range;
     u32 mips;
-    D3D12_TEXTURE_BARRIER after[2];
+    D3D12_TEXTURE_BARRIER after[3];
     u32 after_count;
 };
 
@@ -210,7 +214,7 @@ struct TwinCopies {
 // (desktop values, as the title named them), as translated for its desktop texture (`mapped`): written to
 // `out` (returns how many, 1 or 2), and the copy to record after them (copy->copy: NONE for none).
 static u32 twin_barriers(ConsoleResource* r, D3D12_BARRIER_LAYOUT before, D3D12_BARRIER_LAYOUT after,
-                         const D3D12_TEXTURE_BARRIER& mapped, D3D12_TEXTURE_BARRIER out[2], TwinCopy* copy) {
+                         const D3D12_TEXTURE_BARRIER& mapped, D3D12_TEXTURE_BARRIER out[3], TwinCopy* copy) {
     copy->copy = DEPTH_TWIN_COPY_NONE;
     out[0] = mapped;
     if (!console_texture_loses_uav(r->desc))
@@ -225,16 +229,22 @@ static u32 twin_barriers(ConsoleResource* r, D3D12_BARRIER_LAYOUT before, D3D12_
         return 1;
     D3D12_RESOURCE_DESC d = twin->GetDesc();
     DepthTwinRange range;
-    if (!depth_twin_range(mapped.Subresources, d.MipLevels, d.DepthOrArraySize, &range))
+    if (!depth_twin_range(mapped.Subresources, d.MipLevels, d.DepthOrArraySize, &range)) {
+        if (r->stencil_twin)
+            LOG_W_ONCE("d3d12", "a barrier takes the stencil plane alone of a depth-stencil texture with UAV "
+                                "access into or out of UAV access: its twin isn't kept current");
         return 1;
+    }
+    ID3D12Resource* stencil = depth_twin_range_takes_stencil(mapped.Subresources) ? r->stencil_twin : nullptr;
     DepthTwinBarriers b;
-    depth_twin_barriers(plan, mapped, twin, range, &b);
+    depth_twin_barriers(plan, mapped, twin, stencil, range, &b);
     for (u32 i = 0; i < b.before_count; i++)
         out[i] = b.before[i];
     if (plan.copy != DEPTH_TWIN_COPY_NONE) {
         copy->r = r;
         copy->depth = mapped.pResource;
         copy->twin = twin;
+        copy->stencil = stencil;
         copy->copy = plan.copy;
         copy->range = range;
         copy->mips = d.MipLevels;
@@ -245,13 +255,118 @@ static u32 twin_barriers(ConsoleResource* r, D3D12_BARRIER_LAYOUT before, D3D12_
     return b.before_count;
 }
 
+static void buffer_barrier(ID3D12GraphicsCommandList7* list, ID3D12Resource* buffer, D3D12_BARRIER_SYNC sync_before,
+                           D3D12_BARRIER_ACCESS access_before, D3D12_BARRIER_SYNC sync_after,
+                           D3D12_BARRIER_ACCESS access_after) {
+    D3D12_BUFFER_BARRIER b = {sync_before, sync_after, access_before, access_after, buffer, 0, UINT64_MAX};
+    D3D12_BARRIER_GROUP group = {D3D12_BARRIER_TYPE_BUFFER, 1};
+    group.pBufferBarriers = &b;
+    list->Barrier(1, &group);
+}
+
+// The copy of item `t` of a depth-stencil texture (both sides in their copy layouts), through the twins'
+// buffer: the stencil plane both ways, the depth plane by a copy where it copies as it is and else, into the
+// texture, by the pass drawing it from the buffer (the texture taken to the depth write layout for it, and
+// t->after starting from there). Entering UAV access, a depth plane no colour format holds isn't given to
+// its twin (depth_twins.h). Each use of the buffer starts by waiting for the reads of the one before (a list
+// may take the texture into and out of UAV access more than once).
+static void record_depth_stencil_copy(ConsoleCommandList* self, TwinCopy* t) {
+    ID3D12GraphicsCommandList8* list = self->desktop;
+    D3D12_RESOURCE_DESC d = t->depth->GetDesc();
+    DepthTwinThrough through;
+    if (!depth_twin_through_layout(gpu_device(), d, t->twin->GetDesc(), &through))
+        return; // (the twins were made for a layout that fits)
+    ID3D12Resource* buffer = t->r->twin_through;
+    bool to_depth = t->copy == DEPTH_TWIN_COPY_TO_DEPTH;
+    bool plane_copies = depth_twin_plane_copies(d.Format);
+    bool pass = to_depth && !plane_copies;
+    if (pass && self->type != D3D12_COMMAND_LIST_TYPE_DIRECT) {
+        LOG_W_ONCE("d3d12", "a depth-stencil texture with UAV access leaves UAV access on a list that can't draw: "
+                            "its depth plane keeps what it held");
+        pass = false;
+    }
+    const D3D12_BARRIER_SYNC copy = D3D12_BARRIER_SYNC_COPY;
+    const D3D12_BARRIER_SYNC copy_or_pixel = (D3D12_BARRIER_SYNC)(D3D12_BARRIER_SYNC_COPY | D3D12_BARRIER_SYNC_PIXEL_SHADING);
+    const D3D12_BARRIER_ACCESS read = (D3D12_BARRIER_ACCESS)(D3D12_BARRIER_ACCESS_COPY_SOURCE | D3D12_BARRIER_ACCESS_SHADER_RESOURCE);
+
+    // Into the buffer.
+    buffer_barrier(list, buffer, copy_or_pixel, read, copy,
+                   D3D12_BARRIER_ACCESS_COPY_DEST);
+    if (t->stencil) {
+        if (to_depth)
+            depth_twin_record_buffer_copy(list, t->stencil, 0, buffer, through.stencil, DXGI_FORMAT_R8_TYPELESS,
+                                          t->range, t->mips, true);
+        else
+            depth_twin_record_buffer_copy(list, t->depth, through.count, buffer, through.stencil,
+                                          DXGI_FORMAT_UNKNOWN, t->range, t->mips, true);
+    }
+    if (pass)
+        depth_twin_record_buffer_copy(list, t->twin, 0, buffer, through.plane, DXGI_FORMAT_UNKNOWN, t->range,
+                                      t->mips, true);
+
+    // Out of it.
+    buffer_barrier(list, buffer, copy, D3D12_BARRIER_ACCESS_COPY_DEST, copy_or_pixel, read);
+    if (t->stencil) {
+        if (to_depth)
+            depth_twin_record_buffer_copy(list, t->depth, through.count, buffer, through.stencil,
+                                          DXGI_FORMAT_UNKNOWN, t->range, t->mips, false);
+        else
+            depth_twin_record_buffer_copy(list, t->stencil, 0, buffer, through.stencil, DXGI_FORMAT_R8_TYPELESS,
+                                          t->range, t->mips, false);
+    }
+    if (plane_copies) {
+        depth_twin_record_copy(list, t->copy, t->depth, t->twin, t->range, t->mips);
+    } else if (!to_depth) {
+        depth_twins_count(DEPTH_TWIN_PLANES_KEPT);
+    } else if (pass) {
+        // The depth plane drawn: the texture from its copy layout to the depth write layout, one draw per
+        // subresource, outside the title's predication, then the title's state again.
+        D3D12_TEXTURE_BARRIER w = {copy,
+                                   D3D12_BARRIER_SYNC_DEPTH_STENCIL,
+                                   D3D12_BARRIER_ACCESS_COPY_DEST,
+                                   D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
+                                   D3D12_BARRIER_LAYOUT_COPY_DEST,
+                                   D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE,
+                                   t->depth,
+                                   {0xffffffffu, 0, 0, 0, 0, 0},
+                                   D3D12_TEXTURE_BARRIER_FLAG_NONE};
+        for (u32 k = 0; k < t->after_count; k++)
+            if (t->after[k].pResource == t->depth)
+                w.Subresources = t->after[k].Subresources; // what the title's barrier took to the copy layout
+        D3D12_BARRIER_GROUP group = {D3D12_BARRIER_TYPE_TEXTURE, 1};
+        group.pTextureBarriers = &w;
+        list->Barrier(1, &group);
+        if (self->state.predication)
+            list->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+        bool steps = t->twin->GetDesc().Format == DXGI_FORMAT_R16_TYPELESS;
+        u64 base = buffer->GetGPUVirtualAddress();
+        for (u32 slice = t->range.first_slice; slice < t->range.first_slice + t->range.slice_count; slice++) {
+            for (u32 mip = t->range.first_mip; mip < t->range.first_mip + t->range.mip_count; mip++) {
+                const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& f = through.plane[mip + slice * t->mips];
+                if (depth_plane_pass_record(list, t->depth, mip, slice, base + f.Offset, f.Footprint.RowPitch,
+                                            steps))
+                    depth_twins_count(DEPTH_TWIN_PLANE_PASSES);
+            }
+        }
+        list_restore_state(self);
+        for (u32 k = 0; k < t->after_count; k++) {
+            D3D12_TEXTURE_BARRIER& a = t->after[k];
+            if (a.pResource != t->depth)
+                continue;
+            a.SyncBefore = D3D12_BARRIER_SYNC_DEPTH_STENCIL;
+            a.AccessBefore = D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE;
+            a.LayoutBefore = D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE;
+        }
+    }
+}
+
 // Records the copies of `c` and the barriers after them (the barriers before them are recorded), then
 // empties it. A copy into a target texture is a write of it (target_writes.h), which may split the list:
 // each goes to the list recording then.
 static void record_twin_copies(ConsoleCommandList* self, TwinCopies* c) {
     if (!c->count)
         return;
-    D3D12_TEXTURE_BARRIER after[2 * TWIN_COPY_BATCH];
+    D3D12_TEXTURE_BARRIER after[3 * TWIN_COPY_BATCH];
     u32 n = 0;
     for (u32 i = 0; i < c->count; i++) {
         const TwinCopy& t = c->items[i];
@@ -264,9 +379,13 @@ static void record_twin_copies(ConsoleCommandList* self, TwinCopies* c) {
         } else {
             depth_twins_count(DEPTH_TWIN_COPIES_TO_TWIN);
         }
-        depth_twin_record_copy(self->desktop, t.copy, t.depth, t.twin, t.range, t.mips);
-        for (u32 k = 0; k < t.after_count; k++)
-            after[n++] = t.after[k];
+        TwinCopy item = t;
+        if (item.r->twin_through)
+            record_depth_stencil_copy(self, &item);
+        else
+            depth_twin_record_copy(self->desktop, item.copy, item.depth, item.twin, item.range, item.mips);
+        for (u32 k = 0; k < item.after_count; k++)
+            after[n++] = item.after[k];
     }
     D3D12_BARRIER_GROUP group = {D3D12_BARRIER_TYPE_TEXTURE, n};
     group.pTextureBarriers = after;
@@ -421,8 +540,8 @@ static void add_transition(BarrierBatch* b, const D3D12_RESOURCE_TRANSITION_BARR
         o.Size = UINT64_MAX;
         return;
     }
-    // Room for two barriers and a twin copy (twin_barriers).
-    if (b->texture_count + 2 > BARRIER_BATCH || b->twins.count == TWIN_COPY_BATCH)
+    // Room for three barriers and a twin copy (twin_barriers).
+    if (b->texture_count + 3 > BARRIER_BATCH || b->twins.count == TWIN_COPY_BATCH)
         flush(b);
     D3D12_TEXTURE_BARRIER o;
     o.SyncBefore = D3D12_BARRIER_SYNC_ALL;
@@ -569,8 +688,8 @@ static void record_texture_group(ConsoleCommandList* self, const D3D12_BARRIER_G
         b.AccessAfter = texture_access(r, b.AccessAfter);
         if (texture_sync_tracks(r->desc))
             b.Flags &= ~D3D12_TEXTURE_BARRIER_FLAG_DISCARD; // their contents are kept
-        // Room for two barriers and a twin copy (twin_barriers).
-        if (n + 2 > BARRIER_BATCH || twins.count == TWIN_COPY_BATCH) {
+        // Room for three barriers and a twin copy (twin_barriers).
+        if (n + 3 > BARRIER_BATCH || twins.count == TWIN_COPY_BATCH) {
             flush_textures(self, out, n, &twins);
             n = 0;
         }

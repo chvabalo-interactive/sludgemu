@@ -142,6 +142,7 @@ bool view_target_info(u64 console_handle, TargetViewInfo* out) {
     return true;
 }
 
+
 // Bytes per element of the formats typed buffer views use; 0 for others.
 static u32 buffer_format_bytes(DXGI_FORMAT format) {
     switch (format) {
@@ -922,11 +923,28 @@ void WINAPI device_create_shader_resource_view(ConsoleDevice* self, void* resour
     finish_record_write(slot, key);
 }
 
+// Whether UAV view `d` names the stencil plane: plane 1, or a format reading stencil.
+static bool uav_of_stencil(const D3D12_UNORDERED_ACCESS_VIEW_DESC& d) {
+    return uav_plane(d) == 1 || d.Format == DXGI_FORMAT_X24_TYPELESS_G8_UINT ||
+           d.Format == DXGI_FORMAT_X32_TYPELESS_G8X24_UINT || d.Format == CONSOLE_FORMAT_X16_TYPELESS_G8_UINT;
+}
+
 // The twin a UAV view `d` of depth texture `r` writes (see depth_twins.h), with the view's format made the
-// twin's; nullptr (counted) where the texture has none or the twin can't take the view.
+// twin's (and its plane the twin's one); nullptr (counted) where the texture has none or the twin can't take
+// the view.
 static ID3D12Resource* depth_twin_uav(ConsoleResource* r, D3D12_UNORDERED_ACCESS_VIEW_DESC* d) {
     ID3D12Resource* twin = console_depth_twin(r);
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    if (twin && r->stencil_twin && uav_of_stencil(*d)) {
+        // The stencil plane's twin holds its 8-bit values.
+        if (d->ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2D)
+            d->Texture2D.PlaneSlice = 0;
+        else if (d->ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2DARRAY)
+            d->Texture2DArray.PlaneSlice = 0;
+        d->Format = DXGI_FORMAT_R8_UINT;
+        depth_twins_count(DEPTH_TWIN_VIEWS);
+        return r->stencil_twin;
+    }
     if (twin && uav_plane(*d) == 0) {
         format = depth_twin_view_format(twin->GetDesc().Format, d->Format);
         if (format == DXGI_FORMAT_UNKNOWN)

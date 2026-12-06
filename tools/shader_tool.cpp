@@ -47,6 +47,7 @@
 #include <ole2.h> // dxcapi.h needs COM types the lean Windows headers leave out
 #include <dxcapi.h>
 
+#include "gpu/code_store.h"
 #include "shader/console_pipeline.h"
 #include "shader/dxil/dxil_from_ir.h"
 #include "shader/dxil_ops.h"
@@ -1287,6 +1288,45 @@ static int pipelines(const char* dir) {
     return 0;
 }
 
+// Programs of the code store under `root` (a sludgemu data folder's shader_cache\, as the log names it)
+// written to `out` as shader dumps hold them (<key>.bin, <key>.info), for the commands taking dumps.
+static int code_export(const char* root, const char* out, int count, char** keys) {
+    wchar_t wroot[MAX_PATH];
+    if (!MultiByteToWideChar(CP_UTF8, 0, root, -1, wroot, MAX_PATH) || !code_store_open(wroot, 36500)) {
+        fprintf(stderr, "cannot open the code store under %s\n", root);
+        return 1;
+    }
+    CreateDirectoryA(out, nullptr);
+    int missing = 0;
+    for (int i = 0; i < count; i++) {
+        u64 key = strtoull(keys[i], nullptr, 16);
+        u8* code = nullptr;
+        u32 size = 0;
+        ShaderInfo info;
+        if (!code_store_get(key, &code, &size, &info)) {
+            fprintf(stderr, "%016llx: not in the code store\n", (unsigned long long)key);
+            missing++;
+            continue;
+        }
+        char path[MAX_PATH + 32];
+        snprintf(path, sizeof(path), "%s\\%016llx.bin", out, (unsigned long long)key);
+        FILE* f = fopen(path, "wb");
+        if (f) {
+            fwrite(code, 1, size, f);
+            fclose(f);
+        }
+        snprintf(path, sizeof(path), "%s\\%016llx.info", out, (unsigned long long)key);
+        f = fopen(path, "wb");
+        if (f) {
+            fwrite(&info, 1, sizeof(info), f);
+            fclose(f);
+        }
+        printf("%016llx: %u bytes, stage %d\n", (unsigned long long)key, size, (int)info.stage);
+        free(code);
+    }
+    return missing ? 1 : 0;
+}
+
 int main(int argc, char** argv) {
     rdna_init();
     if (argc >= 4 && strcmp(argv[1], "--wave") == 0) {
@@ -1295,6 +1335,8 @@ int main(int argc, char** argv) {
         argv += 3;
         argc -= 3;
     }
+    if (argc >= 5 && strcmp(argv[1], "code-export") == 0)
+        return code_export(argv[2], argv[3], argc - 4, argv + 4);
     if (argc >= 3 && strcmp(argv[1], "disasm") == 0)
         return disasm(argv[2]);
     if (argc >= 5 && strcmp(argv[1], "translate") == 0)

@@ -485,22 +485,10 @@ static ID3D12Resource* create_texture(ConsoleResource* r) {
 
 // --- depth twins ---------------------------------------------------------------------------------------
 
-// A committed colour texture shaped as the depth texture `depth`, which is always whole (no tiles shared
-// with other textures: the title's memory holds the depth texture's contents, the twin only what UAVs wrote
-// in between, see depth_twins.h). Created in the unordered access layout, which twins stay in outside
-// copies. nullptr if the texture gets none.
-static ID3D12Resource* create_depth_twin(ConsoleResource* r, ID3D12Resource* depth) {
-    D3D12_RESOURCE_DESC d = depth->GetDesc();
-    DXGI_FORMAT format = depth_twin_format(d.Format);
-    if (d.SampleDesc.Count > 1 || format == DXGI_FORMAT_UNKNOWN) {
-        static volatile long s_logged[256];
-        u32 f = (u32)r->desc.Format;
-        if (f < ARRAY_COUNT(s_logged) && log_once_flag(&s_logged[f]))
-            LOG_W("d3d12",
-                  "%s depth textures with UAV access (format %d) get no UAV twin yet: their UAV views stay null",
-                  d.SampleDesc.Count > 1 ? "multisampled" : "depth-stencil", r->desc.Format);
-        return nullptr;
-    }
+// A committed colour texture of format `format` shaped as the depth texture `d`, created in the unordered
+// access layout, which twins stay in outside copies; nullptr (logged) if it can't be made.
+static ID3D12Resource* create_twin_texture(const ConsoleResource* r, const D3D12_RESOURCE_DESC& d, DXGI_FORMAT format,
+                                           const char* what) {
     D3D12_RESOURCE_DESC1 desc = {};
     desc.Dimension = d.Dimension;
     desc.Width = d.Width;
@@ -519,13 +507,79 @@ static ID3D12Resource* create_depth_twin(ConsoleResource* r, ID3D12Resource* dep
     if (FAILED(hr)) {
         if (!gpu_device_lost(hr))
             LOG_W("d3d12",
-                  "cannot create the UAV twin of the depth texture at 0x%llx (%llux%u, %u slices, %u mips, format "
+                  "cannot create the %s of the depth texture at 0x%llx (%llux%u, %u slices, %u mips, format "
                   "%d): 0x%08lx; its UAV views stay null",
-                  r->gpu_address, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format, (unsigned long)hr);
+                  what, r->gpu_address, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format, (unsigned long)hr);
         return nullptr;
     }
-    gpu_set_name(twin, "UAV twin of depth texture at 0x%llx (%llux%u, %u slices, format %d)", r->gpu_address,
+    gpu_set_name(twin, "%s of depth texture at 0x%llx (%llux%u, %u slices, format %d)", what, r->gpu_address,
                  d.Width, d.Height, d.DepthOrArraySize, r->desc.Format);
+    return twin;
+}
+
+// The twins of depth texture `r` (desktop texture `depth`), always whole textures (no tiles shared with
+// other textures: the title's memory holds the depth texture's contents, the twins only what UAVs wrote in
+// between, see depth_twins.h): the twin of the depth texture or its depth plane, returned, and for
+// depth-stencil textures r->stencil_twin and r->twin_through. nullptr if the texture gets none. r->lock held.
+static ID3D12Resource* create_depth_twins(ConsoleResource* r, ID3D12Resource* depth) {
+    D3D12_RESOURCE_DESC d = depth->GetDesc();
+    // The console's 16-bit depth with stencil (a 24-bit stand-in on desktop): its shaders write 16-bit steps.
+    bool steps = r->desc.Format == CONSOLE_FORMAT_D16_UNORM_S8_UINT ||
+                 r->desc.Format == CONSOLE_FORMAT_R16_UNORM_X8_TYPELESS ||
+                 r->desc.Format == CONSOLE_FORMAT_X16_TYPELESS_G8_UINT;
+    DXGI_FORMAT plane_format, stencil_format;
+    depth_twin_formats(d.Format, steps, &plane_format, &stencil_format);
+    if (d.SampleDesc.Count > 1 || plane_format == DXGI_FORMAT_UNKNOWN) {
+        static volatile long s_logged[256];
+        u32 f = (u32)r->desc.Format;
+        if (f < ARRAY_COUNT(s_logged) && log_once_flag(&s_logged[f]))
+            LOG_W("d3d12",
+                  "%s depth textures with UAV access (format %d) get no UAV twin: their UAV views stay null",
+                  d.SampleDesc.Count > 1 ? "multisampled" : "such", r->desc.Format);
+        return nullptr;
+    }
+    ID3D12Resource* twin = create_twin_texture(r, d, plane_format, "UAV twin");
+    if (!twin || stencil_format == DXGI_FORMAT_UNKNOWN) {
+        if (twin)
+            depth_twins_count(DEPTH_TWIN_MADE);
+        return twin;
+    }
+    // Depth with stencil: the stencil plane's twin and the buffer the planes go through.
+    DepthTwinThrough layout;
+    ID3D12Resource* stencil = nullptr;
+    ID3D12Resource* through = nullptr;
+    if (depth_twin_through_layout(gpu_device(), d, twin->GetDesc(), &layout)) {
+        stencil = create_twin_texture(r, d, stencil_format, "stencil plane UAV twin");
+        D3D12_RESOURCE_DESC1 b = {};
+        b.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        b.Width = layout.size;
+        b.Height = 1;
+        b.DepthOrArraySize = 1;
+        b.MipLevels = 1;
+        b.SampleDesc.Count = 1;
+        b.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_DEFAULT};
+        HRESULT hr = stencil ? gpu_device()->CreateCommittedResource3(&heap, D3D12_HEAP_FLAG_NONE, &b,
+                                                                      D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, nullptr,
+                                                                      0, nullptr, IID_PPV_ARGS(&through))
+                             : E_FAIL;
+        if (stencil && FAILED(hr) && !gpu_device_lost(hr))
+            LOG_W("d3d12", "cannot create the copy buffer of the twins of the depth texture at 0x%llx (0x%08lx)",
+                  r->gpu_address, (unsigned long)hr);
+    } else {
+        LOG_W_ONCE("d3d12", "a depth-stencil texture with UAV access has more than %u subresources a plane: "
+                            "its UAV views stay null",
+                   DEPTH_TWIN_THROUGH_MAX);
+    }
+    if (!stencil || !through) {
+        gpu_retire(twin);
+        gpu_retire(stencil);
+        gpu_retire(through);
+        return nullptr;
+    }
+    gpu_set_name(through, "copy buffer of the twins of depth texture at 0x%llx", r->gpu_address);
+    r->stencil_twin = stencil;
+    r->twin_through = through;
     depth_twins_count(DEPTH_TWIN_MADE);
     return twin;
 }
@@ -542,9 +596,9 @@ ID3D12Resource* console_depth_twin(ConsoleResource* r) {
         return nullptr;
     AcquireSRWLockExclusive(&r->lock);
     if (!r->depth_twin && !r->depth_twin_failed) {
-        twin = create_depth_twin(r, depth);
+        twin = create_depth_twins(r, depth);
         if (twin)
-            InterlockedExchangePointer((void* volatile*)&r->depth_twin, twin);
+            InterlockedExchangePointer((void* volatile*)&r->depth_twin, twin); // after the stencil plane's
         else
             r->depth_twin_failed = true;
     }
@@ -611,6 +665,8 @@ static void resource_destroy(void* object) {
     target_tiles_remove(r);
     gpu_retire(r->texture);
     gpu_retire(r->depth_twin);
+    gpu_retire(r->stencil_twin);
+    gpu_retire(r->twin_through);
     gpu_slots_free(r->slots); // handed out again once the GPU is done with the texture
     if (r->owned_memory)
         xmem_free(r->owned_memory, r->owned_attributes);

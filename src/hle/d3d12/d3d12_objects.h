@@ -440,8 +440,12 @@ struct ConsoleResource {
     GpuSlots slots; // the desktop texture is small, placed in these slots of the tile pool
     // Depth textures with UAV access: the colour twin their UAV views and clears use (see
     // hle/d3d12/depth_twins.h), made on first need and published once made; retired with the resource.
-    // depth_twin_failed: the texture gets none (its format or sample count, or creation failed).
+    // depth_twin_failed: the texture gets none (its format or sample count, or creation failed). A
+    // depth-stencil texture's depth_twin is its depth plane's; stencil_twin is its stencil plane's, and
+    // twin_through the buffer both planes are copied through. Both are set before depth_twin is published.
     ID3D12Resource* volatile depth_twin;
+    ID3D12Resource* stencil_twin;
+    ID3D12Resource* twin_through;
     bool depth_twin_failed;
     // The desktop texture was created castable to its list (texture_casts in resource.cpp), so it takes
     // views in each of them (and only in them besides its own). Set before the texture is published.
