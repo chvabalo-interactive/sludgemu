@@ -3,6 +3,41 @@
 
 #include "hle/xgameruntime/runtime_api.h"
 
+// --- speech synthesis ----------------------------------------------------------------------------
+
+static void* const k_speech_synth_handle = (void*)(uintptr_t)0x53504348ull;
+
+static HRESULT WINAPI XSpeechSynthesizerEnumerateInstalledVoices(RuntimeSelf, void* context, void* callback) {
+    (void)context;
+    if (!callback)
+        return E_INVALIDARG;
+    return S_OK;
+}
+
+static HRESULT WINAPI XSpeechSynthesizerCreate(RuntimeSelf, void** synthesizer) {
+    if (!synthesizer)
+        return E_INVALIDARG;
+    *synthesizer = k_speech_synth_handle;
+    return S_OK;
+}
+
+static HRESULT WINAPI XSpeechSynthesizerCloseHandle(RuntimeSelf, void* synthesizer) {
+    (void)synthesizer;
+    return S_OK;
+}
+
+static HRESULT WINAPI XSpeechSynthesizerSetDefaultVoice(RuntimeSelf, void* synthesizer) {
+    if (!synthesizer)
+        return E_INVALIDARG;
+    return S_OK;
+}
+
+static HRESULT WINAPI XSpeechSynthesizerSetCustomVoice(RuntimeSelf, void* synthesizer, const char* voice_id) {
+    if (!synthesizer || !voice_id)
+        return E_INVALIDARG;
+    return S_OK;
+}
+
 // --- interface tables ----------------------------------------------------------------------------
 
 static const GUID k_XGameUi_provider = {
@@ -119,11 +154,11 @@ static const RuntimeMethod k_XSpeech_methods[] = {
     {5, "XHighContrastGetMode", nullptr},
     {6, "XSpeechToTextSetPositionHint", nullptr},
     {7, "XSpeechToTextSendString", nullptr},
-    {8, "XSpeechSynthesizerEnumerateInstalledVoices", nullptr},
-    {9, "XSpeechSynthesizerCreate", nullptr},
-    {10, "XSpeechSynthesizerCloseHandle", nullptr},
-    {11, "XSpeechSynthesizerSetDefaultVoice", nullptr},
-    {12, "XSpeechSynthesizerSetCustomVoice", nullptr},
+    {8, "XSpeechSynthesizerEnumerateInstalledVoices", (void*)&XSpeechSynthesizerEnumerateInstalledVoices},
+    {9, "XSpeechSynthesizerCreate", (void*)&XSpeechSynthesizerCreate},
+    {10, "XSpeechSynthesizerCloseHandle", (void*)&XSpeechSynthesizerCloseHandle},
+    {11, "XSpeechSynthesizerSetDefaultVoice", (void*)&XSpeechSynthesizerSetDefaultVoice},
+    {12, "XSpeechSynthesizerSetCustomVoice", (void*)&XSpeechSynthesizerSetCustomVoice},
     {13, "XSpeechSynthesizerCreateStreamFromText", nullptr},
     {14, "XSpeechSynthesizerCloseStreamHandle", nullptr},
     {15, "XSpeechSynthesizerGetStreamDataSize", nullptr},

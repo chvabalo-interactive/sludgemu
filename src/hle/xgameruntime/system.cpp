@@ -200,6 +200,30 @@ static bool WINAPI XGameRuntimeIsFeatureAvailable(RuntimeSelf, u32 feature) {
     return feature != FEATURE_GAME_STREAMING;
 }
 
+// --- networking ----------------------------------------------------------------------------------
+
+struct NetworkingConnectivityHint {
+    u32 connectivity_level; // 1 = None (offline console)
+    u32 connectivity_cost;  // 0 = Unknown
+    u32 iana_interface_type;
+    bool network_initialized;
+    bool approaching_data_limit;
+    bool over_data_limit;
+    bool roaming;
+};
+
+static_assert(sizeof(NetworkingConnectivityHint) == 16, "NetworkingConnectivityHint size mismatch");
+
+// Report an initialized offline network so titles don't stall on Xbox Live authentication.
+static HRESULT WINAPI XNetworkingGetConnectivityHint(RuntimeSelf, NetworkingConnectivityHint* hint) {
+    if (!hint)
+        return E_INVALIDARG;
+    memset(hint, 0, sizeof(*hint));
+    hint->connectivity_level = 1; // None
+    hint->network_initialized = true;
+    return S_OK;
+}
+
 // --- interface tables ----------------------------------------------------------------------------
 
 static const GUID k_XSystem_provider = {
@@ -337,7 +361,7 @@ static const RuntimeMethod k_XNetworking_methods[] = {
     {12, "XNetworkingQuerySecurityInformationForUrlUtf16AsyncResultSize", nullptr},
     {13, "XNetworkingQuerySecurityInformationForUrlUtf16AsyncResult", nullptr},
     {14, "XNetworkingVerifyServerCertificate", nullptr},
-    {15, "XNetworkingGetConnectivityHint", nullptr},
+    {15, "XNetworkingGetConnectivityHint", (void*)&XNetworkingGetConnectivityHint},
     {16, "XNetworkingRegisterConnectivityHintChanged", nullptr},
     {17, "XNetworkingUnregisterConnectivityHintChanged", nullptr},
     {18, "XNetworkingQueryConfigurationSetting", nullptr},
