@@ -756,6 +756,9 @@ static void WINAPI list_set_descriptor_heaps(ConsoleCommandList* self, UINT coun
         desktop[n++] = heap->visible;
     }
     self->desktop->SetDescriptorHeaps(n, desktop);
+    // Re-bind root signatures after a heap change: AMD RDNA requires SetDescriptorHeaps before
+    // Set*RootSignature for CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED root signatures (as apply_state does).
+    self->state.bound_signature[0] = self->state.bound_signature[1] = nullptr;
     // Tables are placed in the bound heaps and the shadow is the resource heap's: both go again.
     self->state.user_data_dirty[0] = self->state.user_data_dirty[1] = true;
 }
