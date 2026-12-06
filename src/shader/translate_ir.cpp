@@ -2005,6 +2005,9 @@ static bool translate_ir_once(const void* code, u32 size, const ShaderInfo& info
         if (ir_error(ir)) {
             snprintf(out->error, sizeof(out->error), "IR: %s", ir_error(ir));
             ok = false;
+        } else if (!ir_is_reducible(ir)) {
+            snprintf(out->error, sizeof(out->error), "IR: control flow with a loop with several entries");
+            ok = false;
         }
     }
     if (ok) {

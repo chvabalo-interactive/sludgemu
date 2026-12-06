@@ -1254,6 +1254,44 @@ static bool structure_pass(Structurer& s, bool emitting) {
 
 // --- the program's control flow ----------------------------------------------------------------------
 
+// For irreducible CFGs (where natural-loop analysis does not apply): verify every reachable block can
+// reach a program exit, preserving the infinite-loop check ("a loop with no way out").
+static bool flow_all_reach_exit(const Flow& f, const Program& p, bool* out_of_memory) {
+    *out_of_memory = false;
+    u8* can_exit = (u8*)calloc(f.count, 1);
+    u32* queue = (u32*)malloc(sizeof(u32) * (f.count ? f.count : 1));
+    if (!can_exit || !queue) {
+        free(can_exit);
+        free(queue);
+        *out_of_memory = true;
+        return false;
+    }
+    u32 head = 0, tail = 0;
+    for (u32 i = 0; i < f.reached; i++) {
+        u32 b = f.rpo[i];
+        if (p.blocks[b].next[0] < 0) {
+            can_exit[b] = 1;
+            queue[tail++] = b;
+        }
+    }
+    while (head < tail) {
+        u32 b = queue[head++];
+        for (u32 k = f.pred_at[b]; k < f.pred_at[b + 1]; k++) {
+            u32 q = f.preds[k];
+            if (f.order[q] != FLOW_NONE && !can_exit[q]) {
+                can_exit[q] = 1;
+                queue[tail++] = q;
+            }
+        }
+    }
+    bool ok = true;
+    for (u32 i = 0; i < f.reached && ok; i++)
+        ok = can_exit[f.rpo[i]] != 0;
+    free(can_exit);
+    free(queue);
+    return ok;
+}
+
 const char* flow_block_order(const Translator& t, u32* rpo, u32* count, u32* loop_caps) {
     const Program& p = t.program;
     Flow f;
@@ -1263,14 +1301,20 @@ const char* flow_block_order(const Translator& t, u32* rpo, u32* count, u32* loo
     } else {
         flow_predecessors(f, p);
         flow_dominators(f);
-        if (!flow_reducible(f))
-            why = "a loop with several entries";
-        else if (!flow_loops(f))
+        if (!flow_reducible(f)) {
+            // Raw RDNA CFGs can appear irreducible before IR constant-branch folding and dead-edge
+            // pruning (ir_optimize); allow them through with loop_caps zeroed and verify every block
+            // can exit, then check reducibility on the final IR CFG (ir_is_reducible) before DXIL.
+            bool oom = false;
+            if (!flow_all_reach_exit(f, p, &oom))
+                why = oom ? "out of memory" : "a loop with no way out";
+        } else if (!flow_loops(f)) {
             why = "out of memory";
-        else if (!flow_loops_leave(f, p))
+        } else if (!flow_loops_leave(f, p)) {
             why = "a loop with no way out";
-        else if (loop_caps && !flow_loop_caps(t, f, loop_caps))
+        } else if (loop_caps && !flow_loop_caps(t, f, loop_caps)) {
             why = "out of memory";
+        }
     }
     if (!why) {
         memcpy(rpo, f.rpo, sizeof(u32) * f.reached);

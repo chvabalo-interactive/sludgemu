@@ -2224,7 +2224,7 @@ static bool run_hlsl(GpuBench& b, const char* name, const u32* code, u32 size, c
 }
 
 // DXIL path: IR front end (which optimizes), ir_verify, lowering, dxil.dll, the run. 1 if it ran (`out`
-// filled), 0 if the IR front end refused a dispatched graph (as it must), -1 on a failure (reported).
+// filled), 0 if the IR front end refused a dispatched graph, -1 on a failure (reported).
 static int run_dxil(GpuBench& b, const char* name, const u32* code, u32 size, const ShaderInfo& info,
                     bool dispatched, bool precise, u32* out) {
     static IrShaderDesc desc; // desc.desc.resources points into it
@@ -2239,11 +2239,6 @@ static int run_dxil(GpuBench& b, const char* name, const u32* code, u32 size, co
         }
         printf("FAIL shader lanes: %s: IR front end: %s\n", name, t.error);
         tally_reason("IR front end", t.error);
-        return -1;
-    }
-    if (dispatched) {
-        printf("FAIL shader lanes: %s: the IR front end took a graph the HLSL dispatches\n", name);
-        tally_reason("IR front end", "took a dispatched graph");
         return -1;
     }
     char error[256] = {};

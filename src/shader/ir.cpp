@@ -4090,3 +4090,21 @@ bool ir_is_optimized(const IrModule* m) {
 bool ir_dominates(const IrModule* m, IrBlock a, IrBlock b) {
     return m->optimized && a < m->blocks.count && b < m->blocks.count && dominates(m->dom, a, b);
 }
+
+bool ir_is_reducible(const IrModule* m) {
+    if (!m->optimized)
+        return false;
+    const Dominators& d = m->dom;
+    for (u32 b = 0; b < m->blocks.count; b++) {
+        if (d.rpo_index.data[b] == ~0u)
+            continue;
+        const Block& blk = m->blocks.data[b];
+        for (u32 p = 0; p < blk.pred_count; p++) {
+            u32 pred = m->operands.data[blk.preds + p];
+            if (d.rpo_index.data[pred] != ~0u && d.rpo_index.data[b] <= d.rpo_index.data[pred] &&
+                !dominates(d, b, pred))
+                return false;
+        }
+    }
+    return true;
+}
