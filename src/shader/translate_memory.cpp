@@ -2689,7 +2689,7 @@ static bool emit_lds(Translator& t, const RdnaInst& in) {
                  "0xffffu) + "
                  "%uu) >> 2)], %s, o_);",
                  offset, delta);
-            emit(t, "o_ = WaveReadLaneAt(o_, f_ & 31u);");
+            emit(t, "o_ = read_uniform_lane(o_, f_ & 31u);");
             emit(t, "if (EXEC0) %s = o_; if (EXEC1) %s = o_;", vgpr_half(t, in.dst[0].reg, 0),
                  vgpr_half(t, in.dst[0].reg, 1));
             t.depth--;
@@ -2700,8 +2700,8 @@ static bool emit_lds(Translator& t, const RdnaInst& in) {
              "{ uint o_ = 0u; if (EXEC) { uint n_ = wave_count(s126); uint lane_ = wave_first(s126); "
              "if (WaveGetLaneIndex() == lane_) InterlockedAdd(g_lds[lds_at(((s124 & 0xffffu) + %uu) >> 2)], "
              "%s, o_); "
-             "o_ = WaveReadLaneAt(o_, lane_); }",
-             offset, delta);
+             "o_ = %s(o_, lane_); }",
+             offset, delta, t.exact ? "read_uniform_lane" : "WaveReadLaneAt");
         t.depth++;
         write_vgpr(t, in, in.dst[0].reg, "o_");
         t.depth--;

@@ -952,7 +952,8 @@ static const char k_exec_two[] = "#define EXEC0 (s126 != 0u)\n#define EXEC1 (s12
 static const char k_exact_helpers[] =
     "uint mask_bits(uint m) { return WaveActiveBallot(m != 0u).x; }\n"
     "bool mask_any(uint lo, uint hi) { return WaveActiveAnyTrue(lo != 0u || hi != 0u); }\n"
-    "uint lane_mask(uint bits) { return mask_of(((bits >> WaveGetLaneIndex()) & 1u) != 0u); }\n";
+    "uint lane_mask(uint bits) { return mask_of(((bits >> WaveGetLaneIndex()) & 1u) != 0u); }\n"
+    "uint read_uniform_lane(uint v, uint lane) { return WaveActiveBitOr(WaveGetLaneIndex() == lane ? v : 0u); }\n";
 
 // Mesh shaders: primitive exports (see emit_mesh_export) as desktop vertex indices, clamped to the vertex
 // outputs (MESH_LAST_VERTEX).
@@ -1514,6 +1515,8 @@ static void write_declarations(Translator& t, Text& h) {
         h.put("    bool scc = false;\n");
     if (t.far_jumps)
         h.put("    uint go_ = 0u;\n");
+    if (t.needs_loop_cap_flag)
+        h.put("    bool capped_ = false;\n");
     for (u32 r = 0; r < 256; r++) {
         if (!t.vgpr_used[r])
             continue;

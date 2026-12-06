@@ -280,6 +280,7 @@ struct Translator {
     bool needs_indexed_offset; // the HLSL helper indexed_offset (see buffer_bounds_readable)
     bool needs_write_miss;     // the HLSL helper note_read_only_store (see SHADER_SHADOW_READ_ONLY)
     bool needs_loop_cap_note;  // the HLSL helper note_loop_cap (see SHADER_LOOP_CAP_PIXEL)
+    bool needs_loop_cap_flag;  // the HLSL local capped_ for breaking loops in groups with s_barrier
     bool uses_lds;
     // How the program orders memory between the waves of its dispatch (find_memory_ordering): whether it
     // writes memory other waves read (stores and atomics through descriptors), invalidates L1 (gl1_inv:

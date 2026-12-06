@@ -91,7 +91,7 @@ static bool emit_append(IrTranslator& x, const RdnaInst& in, u32 offset) {
     ti_begin_guard(x, x.land(x.land(x.nonzero(count), x.eq(x.lane, first)), fits));
     ir_var_write(x.m, old, ir_atomic(x.m, IR_ATOMIC_ADD, x.lds, index, delta));
     ti_end_guard(x);
-    IrVal value = ti_read_lane(x, ir_var_read(x.m, old), x.band(first, x.k(31)));
+    IrVal value = ti_read_uniform_lane(x, ir_var_read(x.m, old), x.band(first, x.k(31)));
     if (t.lanes == 2) {
         write_half(x, dst, 0, value);
         write_half(x, dst, 1, value);

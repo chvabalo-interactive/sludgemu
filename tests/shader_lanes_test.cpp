@@ -1094,6 +1094,58 @@ static const u32 k_image_elements_program[] = {
     0xbf810000,             // s_endpgm
 };
 
+// Program X: two console waves (128 threads, 2 desktop wave32s) with an LDS write followed by an LDS read
+// inside a wave-divergent branch (wave 0 only -> emits dx.op.barrier(80, 8) without sync), followed by
+// s_barrier where both waves converge and read LDS.
+static const u32 k_divergent_lds_program[] = {
+    0xbe8203c1,             // 0x00: s_mov_b32 s2, -1
+    0xbe830380,             // 0x04: s_mov_b32 s3, 0
+    0xd4c40008, 0x000200c0, // 0x08: v_cmp_gt_u32 s[8:9], 64, v0
+    0xbefe0408,             // 0x10: s_mov_b64 exec, s[8:9]
+    0xbf88000c,             // 0x14: s_cbranch_execz +12 (to 0x48)
+    0x34020082,             // 0x18: v_lshlrev_b32 v1, 2, v0
+    0x4a0400ff, 0x00000100, // 0x1c: v_add_nc_u32 v2, 0x100, v0
+    0xd8340000, 0x00000201, // 0x24: ds_write_b32 v1, v2
+    0xbf8cc07f,             // 0x2c: s_waitcnt lgkmcnt(0)
+    0xd8d80000, 0x03000001, // 0x30: ds_read_b32 v3, v1
+    0xbf8cc07f,             // 0x38: s_waitcnt lgkmcnt(0)
+    0x4a060681,             // 0x3c: v_add_nc_u32 v3, 1, v3
+    0xd8340000, 0x00000301, // 0x40: ds_write_b32 v1, v3
+    0xbefe04c1,             // 0x48: s_mov_b64 exec, -1
+    0xbf8a0000,             // 0x4c: s_barrier
+    0x360800bf,             // 0x50: v_and_b32 v4, 63, v0
+    0x34080882,             // 0x54: v_lshlrev_b32 v4, 2, v4
+    0xd8d80000, 0x05000004, // 0x58: ds_read_b32 v5, v4
+    0xbf8cc07f,             // 0x60: s_waitcnt lgkmcnt(0)
+    0x34020082,             // 0x64: v_lshlrev_b32 v1, 2, v0
+    0xe0701000, 0x80000501, // 0x68: buffer_store_dword v5, v1, s[0:3], 0 offen
+    0xbf810000,             // 0x70: s_endpgm
+};
+
+// Program Y: two console waves (128 threads, 2 desktop wave32s) where wave 0 runs a loop past the compute
+// cap (10000 > 8192 iterations) before s_barrier while wave 1 reaches s_barrier immediately. Both paths
+// must break out of the loop rather than returning early so wave 1 does not deadlock at s_barrier.
+static const u32 k_capped_barrier_program[] = {
+    0xbe8203c1,             // 0x00: s_mov_b32 s2, -1
+    0xbe830380,             // 0x04: s_mov_b32 s3, 0
+    0xd4c40008, 0x000200c0, // 0x08: v_cmp_gt_u32 s[8:9], 64, v0
+    0xbefe0408,             // 0x10: s_mov_b64 exec, s[8:9]
+    0xbf880008,             // 0x14: s_cbranch_execz +8 (to 0x38)
+    0x4a0800ff, 0x00002710, // 0x18: v_add_nc_u32 v4, 10000, v0
+    0x7e140504,             // 0x20: v_readfirstlane_b32 s10, v4
+    0x800ac10a,             // 0x24: s_add_u32 s10, s10, -1
+    0xbf01800a,             // 0x28: s_cmp_lg_i32 s10, 0
+    0xbf85fffd,             // 0x2c: s_cbranch_scc1 -3 (to 0x24)
+    0x7e060281,             // 0x30: v_mov_b32 v3, 1
+    0xbf800000,             // 0x34: s_nop 0
+    0xbefe04c1,             // 0x38: s_mov_b64 exec, -1
+    0xbf8a0000,             // 0x3c: s_barrier
+    0x34020082,             // 0x40: v_lshlrev_b32 v1, 2, v0
+    0x4a0400ff, 0x00000042, // 0x44: v_add_nc_u32 v2, 0x42, v0
+    0xe0701000, 0x80000201, // 0x4c: buffer_store_dword v2, v1, s[0:3], 0 offen
+    0xbf810000,             // 0x54: s_endpgm
+};
+
 #define UNWRITTEN    0xDEADBEEFu // what the output buffer starts with
 #define OUTPUT_BYTES 4096
 
@@ -1920,8 +1972,11 @@ static bool dispatch(GpuBench& b, const char* name, const char* path, const void
     WaitForSingleObject(done, 10000);
     CloseHandle(done);
     release(pso);
-    if (b.fence->GetCompletedValue() < b.fence_value) {
-        printf("FAIL shader lanes: %s (%s): the GPU did not finish\n", name, path);
+    u64 completed = b.fence->GetCompletedValue();
+    if (completed == UINT64_MAX || completed < b.fence_value) {
+        HRESULT reason = b.device->GetDeviceRemovedReason();
+        printf("FAIL shader lanes: %s (%s): the GPU did not finish (completed 0x%llx, reason 0x%08lx)\n",
+               name, path, (unsigned long long)completed, (unsigned long)reason);
         return false;
     }
     u32* p = nullptr;
@@ -2222,6 +2277,12 @@ static u32 image_elements_at(const void*, u32 n) {
 
 static u32 raw_view_bias_at(const void*, u32 n) {
     return raw_view_bias_expected(n / 64, n % 64);
+}
+static u32 divergent_lds_at(const void*, u32 n) {
+    return n < 128 ? (n & 63) + 257 : UNWRITTEN;
+}
+static u32 capped_barrier_at(const void*, u32 n) {
+    return n < 128 ? n + 0x42 : UNWRITTEN;
 }
 
 // Programs F: random control flow graphs, run on the GPU and walked on the CPU. Each block mixes its
@@ -3340,6 +3401,12 @@ void test_shader_lanes() {
         g_failures++;
     if (!run_program(b, "program W", k_image_elements_program, sizeof(k_image_elements_program), traced,
                      image_elements_at, nullptr))
+        g_failures++;
+    if (!run_program(b, "program X", k_divergent_lds_program, sizeof(k_divergent_lds_program),
+                     compute_info(128, 256), divergent_lds_at, nullptr))
+        g_failures++;
+    if (!run_program(b, "program Y", k_capped_barrier_program, sizeof(k_capped_barrier_program),
+                     compute_info(128, 0), capped_barrier_at, nullptr))
         g_failures++;
 
     // Programs F: the first GRAPH_PROGRAMS random graphs that end.

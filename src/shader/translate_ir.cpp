@@ -110,12 +110,39 @@ IrVal ti_read_lane(IrTranslator& x, IrVal value, IrVal lane) {
     u64 c;
     if (ir_const_value(x.m, value, &c))
         return value; // the same in every lane (EXEC tests under a known EXEC, for one)
+    // WaveReadLaneAt(WaveGetLaneIndex(), lane) is `lane` itself (and AMD RDNA 4's DXIL compiler
+    // miscompiles WaveReadLaneAt on raw WaveGetLaneIndex() at lane 0 to return each lane's own index).
+    if (x.t.exact && value == x.lane && ir_const_value(x.m, lane, &c) && c == 0)
+        return lane;
     IrVal cached = wave_cached(x, TI_WAVE_LANE, value, lane);
     if (cached)
         return cached;
     IrVal read = x.dx(DXOP_WaveReadLaneAt, IR_I32, value, lane);
     wave_remember(x, TI_WAVE_LANE, value, read, lane);
     return read;
+}
+
+// Uniform-lane read (v_readfirstlane, v_readlane, ds_append/ds_consume): constant lanes stay WaveReadLaneAt,
+// while dynamic lanes under exact lanes use WaveActiveBitOr(lane_idx == lane ? value : 0) to avoid an AMD
+// RDNA 4 (amdxc64) compiler bug that hangs the GPU on dynamic-lane WaveReadLaneAt in multi-wave shaders with
+// groupshared atomics.
+IrVal ti_read_uniform_lane(IrTranslator& x, IrVal value, IrVal lane) {
+    u64 c;
+    if (ir_const_value(x.m, value, &c))
+        return value;
+    if (ir_const_value(x.m, lane, &c))
+        return ti_read_lane(x, value, lane);
+    if (x.t.exact) {
+        if (value == x.lane)
+            return lane;
+        IrVal cached = wave_cached(x, TI_WAVE_LANE, value, lane);
+        if (cached)
+            return cached;
+        IrVal read = x.dx(DXOP_WaveActiveBit, IR_I32, x.sel(x.eq(x.lane, lane), value, x.k(0)), x.k(1));
+        wave_remember(x, TI_WAVE_LANE, value, read, lane);
+        return read;
+    }
+    return ti_read_lane(x, value, lane);
 }
 
 IrVal ti_lane_mask(IrTranslator& x, IrVal bits) {
@@ -692,6 +719,18 @@ static bool has_groups(const Translator& t) {
     return t.info->stage == SHADER_COMPUTE || t.info->stage == SHADER_MESH;
 }
 
+static bool program_has_barrier(const Translator& t) {
+    const Program& p = t.program;
+    for (u32 b = 0; b < p.block_count; b++) {
+        if (!t.block_reached[b])
+            continue;
+        for (u32 i = p.blocks[b].first; i < p.blocks[b].end; i++)
+            if (p.insts[i].enc == ENC_SOPP && p.insts[i].op == OP_S_BARRIER)
+                return true;
+    }
+    return false;
+}
+
 // The fence bits and view coherence the program's memory ordering needs (t.writes_memory and friends, see
 // find_memory_ordering): waves of a group see each other's stores after a barrier only through a fence on
 // unordered access memory, of group scope unless the program also invalidates L1 (console code does that
@@ -1091,16 +1130,11 @@ static void emit_latch(IrTranslator& x, u32 b, s32 h) {
     ir_cbr(x.m, x.icmp(IR_ICMP_ULT, runs, x.k(cap)), x.block_ir[h], capped_block(x));
 }
 
-// The capped block, once every latch jumps to it: the wave's first lane notes the program and the loop in
-// its miss record entry (SHADER_LOOP_CAP_OFFSET, claimed as note_read_only_store claims write miss
-// entries), then the wave skips the rest of the program: pixel shaders discard every lane, and every stage
-// goes to the program's end (where graphics stages store their outputs as they are). That is a block after
-// the loop, not a return inside it: mesh shaders returning from within a loop can lose the group's outputs
-// on some drivers, so their program ends all jump to that block as well (ends_at_exit).
-static void emit_capped(IrTranslator& x) {
+// Notes a wave hitting a loop's iteration cap in the program's miss record entry (SHADER_LOOP_CAP_OFFSET,
+// claimed as note_read_only_store claims write miss entries).
+static void emit_note_loop_cap(IrTranslator& x, IrVal cap_site, IrVal cap_info, const IrVal cmp[3],
+                               bool has_compares) {
     IrModule* m = x.m;
-    ir_seal(m, x.capped_block);
-    ir_set_block(m, x.capped_block);
     IrBlock first = ir_block(m), join = ir_block(m);
     ir_cbr(m, ir_dxop(m, DXOP_WaveIsFirstLane, IR_VOID, nullptr, 0), first, join);
     ir_seal(m, first);
@@ -1115,19 +1149,36 @@ static void emit_capped(IrTranslator& x) {
     IrVal empty = x.sel(mine, x.k(0), x.k(0xFFFFFFFFu));
     IrVal hits[6] = {handle, x.k(DX_ATOMIC_ADD), x.k(entry + 4), undef, undef, x.sel(mine, x.k(1), x.k(0))};
     ir_dxop(m, DXOP_AtomicBinOp, IR_I32, hits, 6);
-    IrVal site[6] = {handle, x.k(entry + 8), undef,
-                     undef,  empty,          x.add(ir_var_read(m, x.capped_site), x.k(1))};
+    IrVal site[6] = {handle, x.k(entry + 8), undef, undef, empty, x.add(cap_site, x.k(1))};
     ir_dxop(m, DXOP_AtomicCompareExchange, IR_I32, site, 6);
-    IrVal info[6] = {handle, x.k(entry + 12), undef, undef, empty, ir_var_read(m, x.capped_info)};
+    IrVal info[6] = {handle, x.k(entry + 12), undef, undef, empty, cap_info};
     ir_dxop(m, DXOP_AtomicCompareExchange, IR_I32, info, 6);
-    for (u32 i = 0; i < 3 && x.capped_compares; i++) {
-        IrVal value[6] = {
-            handle, x.k(entry + 16 + 4 * i), undef, undef, empty, ir_var_read(m, x.capped_compare[i])};
+    for (u32 i = 0; i < 3 && has_compares; i++) {
+        IrVal value[6] = {handle, x.k(entry + 16 + 4 * i), undef, undef, empty, cmp[i]};
         ir_dxop(m, DXOP_AtomicCompareExchange, IR_I32, value, 6);
     }
     ir_br(m, join);
     ir_seal(m, join);
     ir_set_block(m, join);
+}
+
+// The capped block, once every latch jumps to it: the wave's first lane notes the program and the loop in
+// its miss record entry (SHADER_LOOP_CAP_OFFSET, claimed as note_read_only_store claims write miss
+// entries), then the wave skips the rest of the program: pixel shaders discard every lane, and every stage
+// goes to the program's end (where graphics stages store their outputs as they are). That is a block after
+// the loop, not a return inside it: mesh shaders returning from within a loop can lose the group's outputs
+// on some drivers, so their program ends all jump to that block as well (ends_at_exit).
+static void emit_capped(IrTranslator& x) {
+    IrModule* m = x.m;
+    ir_seal(m, x.capped_block);
+    ir_set_block(m, x.capped_block);
+    IrVal cmp[3] = {
+        x.capped_compares ? ir_var_read(m, x.capped_compare[0]) : x.k(0),
+        x.capped_compares ? ir_var_read(m, x.capped_compare[1]) : x.k(0),
+        x.capped_compares ? ir_var_read(m, x.capped_compare[2]) : x.k(0),
+    };
+    emit_note_loop_cap(x, ir_var_read(m, x.capped_site), ir_var_read(m, x.capped_info), cmp,
+                       x.capped_compares);
     if (x.t.info->stage == SHADER_PIXEL)
         x.dx(DXOP_Discard, IR_VOID, x.kbool(true));
     ir_br(m, exit_block(x));
@@ -1136,23 +1187,23 @@ static void emit_capped(IrTranslator& x) {
 // Where an arm of a conditional jump from block `b` goes: the target, or an edge block converting registers
 // (or stepping a loop's counter) first. Edge blocks are filled after the jump (they need their predecessor's
 // edge to read variables).
-static IrBlock arm_target(IrTranslator& x, u32 b, s32 next, IrBlock* edge) {
+static IrBlock arm_target(IrTranslator& x, u32 b, s32 next, IrBlock* edge, bool skip_cap = false) {
     *edge = IR_NO_BLOCK;
     if (next < 0)
         return exit_block(x);
-    if (!join_conversions(x, next, false) && !capped_back_edge(x, b, next))
+    if (!join_conversions(x, next, false) && (skip_cap || !capped_back_edge(x, b, next)))
         return x.block_ir[next];
     *edge = ir_block(x.m);
     return *edge;
 }
 
-static void fill_edge(IrTranslator& x, u32 b, IrBlock edge, s32 next) {
+static void fill_edge(IrTranslator& x, u32 b, IrBlock edge, s32 next, bool skip_cap = false) {
     if (edge == IR_NO_BLOCK)
         return;
     ir_seal(x.m, edge);
     ir_set_block(x.m, edge);
     join_conversions(x, next, true);
-    if (capped_back_edge(x, b, next))
+    if (!skip_cap && capped_back_edge(x, b, next))
         emit_latch(x, b, next);
     else
         ir_br(x.m, x.block_ir[next]);
@@ -1175,7 +1226,7 @@ static void emit_jump(IrTranslator& x, u32 b) {
             return;
         }
         join_conversions(x, taken, true);
-        if (capped_back_edge(x, b, taken))
+        if (!x.break_at_cap && capped_back_edge(x, b, taken))
             emit_latch(x, b, taken);
         else
             ir_br(x.m, x.block_ir[taken]);
@@ -1184,12 +1235,53 @@ static void emit_jump(IrTranslator& x, u32 b) {
     }
     // A conditional jump at the program's last instruction falls through to the end (other < 0).
     IrVal cond = branch_taken(x, last);
+    bool skip_cap = false;
+    if (x.break_at_cap) {
+        bool cap_taken = capped_back_edge(x, b, taken);
+        bool cap_other = capped_back_edge(x, b, other);
+        if (cap_taken != cap_other) {
+            // Multi-wave groups with s_barrier cannot return early from a capped loop without deadlocking
+            // other waves waiting at s_barrier: note the cap, mark the wave capped, and take the loop's
+            // normal exit instead so all waves still reach every s_barrier.
+            s32 back = cap_taken ? taken : other;
+            IrVal want_back = cap_taken ? cond : x.lnot(cond);
+            IrVal check = x.land(want_back, x.lnot(ir_var_read(x.m, x.capped_hit)));
+            IrVar allow_back = ir_var(x.m, IR_I1);
+            ir_var_write(x.m, allow_back, x.kbool(false));
+            IrBlock step = ir_block(x.m), hit = ir_block(x.m), join = ir_block(x.m);
+            ir_cbr(x.m, check, step, join);
+            ir_seal(x.m, step);
+            ir_set_block(x.m, step);
+            IrVal runs = x.add(ir_var_read(x.m, x.loop_counter[back]), x.k(1));
+            ir_var_write(x.m, x.loop_counter[back], runs);
+            IrVal under = x.icmp(IR_ICMP_ULT, runs, x.k(x.loop_cap[back]));
+            ir_var_write(x.m, allow_back, under);
+            ir_cbr(x.m, under, join, hit);
+            ir_seal(x.m, hit);
+            ir_set_block(x.m, hit);
+            ir_var_write(x.m, x.capped_hit, x.kbool(true));
+            const RdnaInst* compare = exit_compare(x, b, back);
+            IrVal cmp[3] = {
+                compare ? ti_raw_operand(x, *compare, 0, 0) : x.k(0),
+                compare ? ti_raw_operand(x, *compare, 1, 0) : x.k(0),
+                x.k(compare ? compare->offset + 1 : 0),
+            };
+            emit_note_loop_cap(x, x.k(p.insts[p.blocks[back].first].offset),
+                               x.k(loop_cap_info(x.t, x.loop_cap[back])), cmp, compare != nullptr);
+            ir_br(x.m, join);
+            ir_seal(x.m, join);
+            ir_set_block(x.m, join);
+            IrVal allow = ir_var_read(x.m, allow_back);
+            cond = cap_taken ? allow : x.lnot(allow);
+            skip_cap = true;
+        }
+    }
     IrBlock edges[2];
-    IrBlock if_true = arm_target(x, b, taken, &edges[0]);
-    IrBlock if_false = arm_target(x, b, other, &edges[1]);
+    IrBlock if_true = arm_target(x, b, taken, &edges[0], skip_cap);
+    IrBlock if_false = arm_target(x, b, other, &edges[1], skip_cap);
     ir_cbr(x.m, cond, if_true, if_false);
-    fill_edge(x, b, edges[0], taken);
-    fill_edge(x, b, edges[1], other);
+    fill_edge(x, b, edges[0], taken, skip_cap);
+    fill_edge(x, b, edges[1], other, skip_cap);
     edge_done(x, taken);
     edge_done(x, other);
 }
@@ -1574,6 +1666,8 @@ static bool build(IrTranslator& x) {
     x.capped_info = ir_var(m, IR_I32);
     for (u32 i = 0; i < 3; i++)
         x.capped_compare[i] = ir_var(m, IR_I32);
+    x.break_at_cap = has_groups(t) && t.group_waves > 1 && program_has_barrier(t);
+    x.capped_hit = ir_var(m, IR_I1);
     x.round16 = ir_var(m, IR_I32);
     if (t.info->stage == SHADER_MESH)
         ti_mesh_outputs(x);
@@ -1603,6 +1697,8 @@ static bool build(IrTranslator& x) {
     for (u32 i = 0; i < reached; i++)
         if (x.loop_cap[rpo[i]])
             write_var(x, x.loop_counter[rpo[i]], x.k(0));
+    if (x.break_at_cap)
+        write_var(x, x.capped_hit, x.kbool(false));
     plan_lds_fences(x, rpo, reached); // (once the prologue made the LDS)
     ir_br(m, x.block_ir[0]);
     edge_done(x, 0);

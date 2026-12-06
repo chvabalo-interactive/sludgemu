@@ -1048,7 +1048,7 @@ static bool emit_vector(Translator& t, const RdnaInst& in) {
                     "b1_ != 0u ? 32u + firstbitlow(b1_) : 0u;");
             t.depth++;
             write_sgpr(t, in.dst[0], 0,
-                       fmt(t, "WaveReadLaneAt(f_ < 32u ? %s : %s, f_ & 31u)", vgpr_half(t, in.src[0].reg, 0),
+                       fmt(t, "read_uniform_lane(f_ < 32u ? %s : %s, f_ & 31u)", vgpr_half(t, in.src[0].reg, 0),
                            vgpr_half(t, in.src[0].reg, 1)));
             t.depth--;
             emit(t, "}");
@@ -1080,9 +1080,11 @@ static bool emit_vector(Translator& t, const RdnaInst& in) {
             } else {
                 const char* n = u(t, in, 1);
                 write_sgpr(t, in.dst[0], 0,
-                           fmt(t, "WaveReadLaneAt((%s & 32u) != 0u ? %s : %s, %s & 31u)", n,
+                           fmt(t, "read_uniform_lane((%s & 32u) != 0u ? %s : %s, %s & 31u)", n,
                                vgpr_half(t, r, 1), vgpr_half(t, r, 0), n));
             }
+        } else if (t.exact && !constant_lane(t, in.src[1], &lane)) {
+            write_sgpr(t, in.dst[0], 0, fmt(t, "read_uniform_lane(%s, %s & 31u)", u(t, in, 0), u(t, in, 1)));
         } else {
             write_sgpr(t, in.dst[0], 0, fmt(t, "WaveReadLaneAt(%s, %s & 31u)", u(t, in, 0), u(t, in, 1)));
         }

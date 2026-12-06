@@ -116,6 +116,8 @@ struct IrTranslator {
     IrVar capped_site;       // the capped loop header's code offset
     IrVar capped_info;       // loop_cap_info of its cap
     IrVar capped_compare[3]; // the way out's compare: its operands, one more than its code offset (or 0s)
+    IrVar capped_hit;        // multi-wave groups with s_barrier: wave hit a cap and breaks enclosing loops
+    bool break_at_cap;       // multi-wave groups with s_barrier: break out of capped loops instead of returning
     // MODE bits 3:2, how 16-bit (and 64-bit) float results round: 0 to nearest even (what programs start
     // with), 3 toward zero (titles set that around 16-bit interpolation). Written by s_setreg and
     // s_round_mode; constant where the program's writes are, so the choice folds away.
@@ -365,6 +367,9 @@ IrVal ti_wave_any(IrTranslator& x, IrVal cond);  // WaveAnyTrue of an i1
 // from any lane is itself. Lane reads run in every lane of the desktop wave: a lane may only be read while
 // it takes part (keep them out of guards).
 IrVal ti_read_lane(IrTranslator& x, IrVal value, IrVal lane);
+// Uniform-lane read (v_readfirstlane, v_readlane, ds_append/ds_consume): uses WaveReadLaneAt when `lane` is
+// constant, and WaveActiveBitOr(lane_idx == lane ? value : 0) when `lane` is dynamic under exact lanes.
+IrVal ti_read_uniform_lane(IrTranslator& x, IrVal value, IrVal lane);
 IrVal ti_lane_mask(IrTranslator& x, IrVal bits); // bits as a broadcast mask (this lane's bit); folds
 IrVal ti_mask_nonzero(IrTranslator& x, u32 reg); // i1: any lane of the mask (pair) set, in scalar code
 bool ti_sgpr_is_mask(IrTranslator& x, u32 reg);  // sgpr_is_mask
