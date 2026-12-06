@@ -120,6 +120,8 @@ Bug reports and pull requests are welcome.
 
 ## Third-Party & Legal
 
+sludgemu is free software, licensed under the [GNU General Public License v3.0 or later](LICENSE).
+
 The XMA decoder is derived from [FFmpeg](https://ffmpeg.org/) (**LGPL-2.1-or-later**). Build-time dependencies retain their respective licenses; see [THIRD_PARTY.md](THIRD_PARTY.md).
 
 <div align="center">
