@@ -18,7 +18,7 @@
 #include "gpu/warm_pool.h"
 
 #define WARM_BATCH           40 // pipelines per helper: then it ends, giving back the compiler's memory
-#define WARM_SILENCE_MS      (60 * 1000) // a helper this long on one pipeline is taken for hung
+#define WARM_SILENCE_MS      (120 * 1000) // a helper this long on one pipeline is taken for hung
 #define WARM_RECYCLE_MS      (20 * 1000) // cleanly recycle helpers periodically so driver caches flush
 #define WARM_STUB_MAX_BYTES  4096u       // small cache-key stubs dropped if a helper dies before flushing
 #define WARM_SHOW_AFTER_MS   1000

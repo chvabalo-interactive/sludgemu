@@ -45,10 +45,13 @@
 #include "gpu/gpu.h"
 #include "gpu/pipeline_admission.h"
 #include "gpu/pipeline_book.h"
+#include "gpu/pipeline_store.h"
 #include "gpu/presenter.h"
 #include "gpu/shader_cache.h"
 #include "gpu/shader_programs.h"
 #include "gpu/shader_schedule.h"
+#include "gpu/static_samplers.h"
+#include "gpu/warm_pool.h"
 #include "hle/d3d12/d3d12_objects.h"
 #include "hle/d3d12/d3d12_tables.h"
 #include "shader/console_container.h"
@@ -1291,6 +1294,124 @@ static bool store_loads_fast() {
     return g_store_slow_streak < 3;
 }
 
+#define ISOLATED_COMPUTE_DXIL_MIN       (512u * 1024u)
+#define ISOLATED_COMPUTE_HARD_MAX       (1024u * 1024u)
+#define ISOLATED_COMPUTE_COMMIT_LIMIT   GiB(3)
+#define ISOLATED_COMPUTE_SILENCE_MS     (90u * 1000u)
+#define ISOLATED_COMPUTE_MAX_CONCURRENT 2u
+
+static SRWLOCK g_isolated_lock = SRWLOCK_INIT;
+static CONDITION_VARIABLE g_isolated_cv = CONDITION_VARIABLE_INIT;
+static u32 g_isolated_active = 0;
+static volatile long g_isolated_seq = 0;
+
+struct IsolatedResult {
+    bool got;
+    bool unflushed;
+    WarmStatus status;
+    u32 ms;
+};
+
+static void isolated_done_cb(void* context, u32, WarmStatus status, u32 ms) {
+    IsolatedResult* r = (IsolatedResult*)context;
+    r->got = true;
+    r->status = status;
+    r->ms = ms;
+}
+
+static void isolated_unflushed_cb(void* context, u32) {
+    IsolatedResult* r = (IsolatedResult*)context;
+    r->unflushed = true;
+}
+
+static const char* isolated_status_text(WarmStatus s) {
+    switch (s) {
+    case WARM_TOO_MUCH_MEMORY:
+        return "exceeded 3 GiB commit cap";
+    case WARM_HUNG:
+        return "hung (>90 s)";
+    case WARM_LOST:
+        return "crashed helper";
+    case WARM_FAILED:
+        return "failed driver compile";
+    case WARM_BAD_SIGNATURE:
+        return "rejected root signature";
+    case WARM_LATER:
+        return "hit transient OOM or device removal";
+    case WARM_NO_PROGRAM:
+        return "could not read program from shader cache";
+    default:
+        return "ended unexpectedly";
+    }
+}
+
+// Compiles one large uncached compute pipeline in a commit-capped, timeout-bounded helper process so
+// runaway driver compiles cannot OOM or permanently hang the title's process on a cold cache.
+static bool compile_compute_isolated(ConsolePipelineState* pso, u64 key, ID3DBlob* serialized,
+                                     WarmStatus* out_status, u32* out_ms) {
+    *out_status = WARM_NO_PROGRAM;
+    *out_ms = 0;
+    if (!pso->programs[0] || !serialized)
+        return false;
+    wchar_t exe_path[MAX_PATH];
+    DWORD exe_len = GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
+    if (!exe_len || exe_len >= MAX_PATH)
+        return false;
+    static_samplers_note_signature(serialized->GetBufferPointer(), serialized->GetBufferSize());
+    WarmListEntry e = {};
+    e.key = key;
+    e.program = pso->programs[0]->key;
+    e.code_size = pso->programs[0]->code_size;
+    e.signature = serialized->GetBufferPointer();
+    e.signature_size = (u32)serialized->GetBufferSize();
+
+    wchar_t list_path[MAX_PATH];
+    long seq = InterlockedIncrement(&g_isolated_seq);
+    _snwprintf(list_path, MAX_PATH, L"%swarm.live.%lu.%ld.list", shader_cache_folder(), GetCurrentProcessId(),
+               seq);
+    list_path[MAX_PATH - 1] = 0;
+    if (!warm_list_write(list_path, shader_cache_root(), shader_cache_generation(), g_device->GetAdapterLuid(),
+                         &e, 1))
+        return false;
+
+    AcquireSRWLockExclusive(&g_isolated_lock);
+    while (g_isolated_active >= ISOLATED_COMPUTE_MAX_CONCURRENT)
+        SleepConditionVariableSRW(&g_isolated_cv, &g_isolated_lock, INFINITE, 0);
+    g_isolated_active++;
+    ReleaseSRWLockExclusive(&g_isolated_lock);
+
+    IsolatedResult res = {};
+    WarmPool pool = {};
+    pool.exe = exe_path;
+    pool.list = list_path;
+    pool.count = 1;
+    pool.processes = 1;
+    pool.batch = 1;
+    pool.silence_ms = ISOLATED_COMPUTE_SILENCE_MS;
+    pool.commit_headroom = GiB(2);
+    pool.compile_commit_limit = ISOLATED_COMPUTE_COMMIT_LIMIT;
+    pool.done = isolated_done_cb;
+    pool.unflushed = isolated_unflushed_cb;
+    pool.context = &res;
+    bool ran = warm_pool_run(pool);
+
+    AcquireSRWLockExclusive(&g_isolated_lock);
+    g_isolated_active--;
+    ReleaseSRWLockExclusive(&g_isolated_lock);
+    WakeConditionVariable(&g_isolated_cv);
+
+    DeleteFileW(list_path);
+    if (res.unflushed && res.status == WARM_MADE) {
+        pipeline_store_drop_if_small(key, 4096u);
+        res.status = WARM_LATER;
+    }
+    if (!ran || !res.got)
+        return false;
+    *out_status = res.status;
+    *out_ms = res.ms;
+    return true;
+}
+
 // Makes the desktop pipeline of an added variant with `signature`, admitted by memory
 // (gpu/pipeline_admission.h). The driver's refusals for want of memory are tried again a few times, the
 // variant still building meanwhile (draws waiting on it keep their budget); a lost device is final.
@@ -1315,6 +1436,70 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
         bool urgent_stall = admitted && (urgent || v->wanted || v->held || v->front);
         if (urgent_stall)
             shader_urgent_pso_begin();
+
+        u32 isolated_made_ms = 0;
+        if (attempt == 0 && pso->compute && key && serialized && !pipeline_store_has(key) &&
+            pso->programs[0] && pso->programs[0]->binary.dxil_size >= ISOLATED_COMPUTE_DXIL_MIN &&
+            !gpu_options().warp && shader_cache_root()[0] && shader_cache_folder()[0]) {
+            WarmStatus iso_status = WARM_NO_PROGRAM;
+            u32 iso_ms = 0;
+            bool ran = false;
+            {
+                ProfActivityGuard act("IsolatedComputePipelineState", key);
+                ran = compile_compute_isolated(pso, key, serialized, &iso_status, &iso_ms);
+            }
+            if (ran && iso_status == WARM_MADE) {
+                pipeline_store_note(key);
+                isolated_made_ms = iso_ms;
+                LOG_I("d3d12",
+                      "isolated compile made compute pipeline %016llx (program %016llx, %u KiB DXIL) in %u ms",
+                      (unsigned long long)key, (unsigned long long)pso->programs[0]->key,
+                      (unsigned)(pso->programs[0]->binary.dxil_size >> 10), iso_ms);
+            } else if (ran && (iso_status == WARM_TOO_MUCH_MEMORY || iso_status == WARM_HUNG ||
+                               iso_status == WARM_LOST || iso_status == WARM_FAILED ||
+                               iso_status == WARM_BAD_SIGNATURE)) {
+                if (urgent_stall)
+                    shader_urgent_pso_end();
+                if (admitted)
+                    pipeline_compile_end();
+                LOG_W("d3d12",
+                      "isolated compile of compute pipeline %016llx (program %016llx, %u KiB DXIL) %s after "
+                      "%u ms; marking bad for this driver",
+                      (unsigned long long)key, (unsigned long long)pso->programs[0]->key,
+                      (unsigned)(pso->programs[0]->binary.dxil_size >> 10), isolated_status_text(iso_status),
+                      iso_ms);
+                dump_failed_pso_blob(key, "cs", pso->programs[0]->key, pso->programs[0]->binary.dxil,
+                                     pso->programs[0]->binary.dxil_size);
+                u64 what[2] = {shader_cache_generation(), gpu_driver_fingerprint()};
+                warm_log_mark_bad(shader_cache_folder(), book_hash(what, sizeof(what)), key);
+                prof_record(PROF_PSO_COMPUTE_COLD, (u64)iso_ms * 1000ull, key, "pso", "IsolatedComputeFailed");
+                return nullptr;
+            } else if (ran && iso_status == WARM_LATER) {
+                if (urgent_stall)
+                    shader_urgent_pso_end();
+                if (admitted)
+                    pipeline_compile_end();
+                LOG_W("d3d12",
+                      "isolated compile of compute pipeline %016llx (program %016llx, %u KiB DXIL) %s; "
+                      "skipping for now",
+                      (unsigned long long)key, (unsigned long long)pso->programs[0]->key,
+                      (unsigned)(pso->programs[0]->binary.dxil_size >> 10), isolated_status_text(iso_status));
+                return nullptr;
+            } else if (pso->programs[0]->binary.dxil_size >= ISOLATED_COMPUTE_HARD_MAX) {
+                if (urgent_stall)
+                    shader_urgent_pso_end();
+                if (admitted)
+                    pipeline_compile_end();
+                LOG_W("d3d12",
+                      "refusing in-process compile of %u KiB compute pipeline %016llx (program %016llx): "
+                      "isolated helper %s",
+                      (unsigned)(pso->programs[0]->binary.dxil_size >> 10), (unsigned long long)key,
+                      (unsigned long long)pso->programs[0]->key,
+                      ran ? isolated_status_text(iso_status) : "could not start");
+                return nullptr;
+            }
+        }
+
         const char* scope_name = pso->compute ? "CreateComputePipelineState"
                                  : pso->mesh  ? "CreateMeshPipelineState"
                                               : "CreateGraphicsPipelineState";
@@ -1369,9 +1554,10 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
                   pso->programs[0] ? (unsigned long long)pso->programs[0]->key : 0ull,
                   pso->programs[1] ? (unsigned long long)pso->programs[1]->key : 0ull);
         }
-        // Times of pipelines made from the store say nothing of what compiling them costs.
+        // Times of pipelines made from the store say nothing of what compiling them costs, unless an
+        // isolated helper just compiled it for us on this call.
         if (origin == PIPELINE_FROM_STORE)
-            driver_ms = 0;
+            driver_ms = isolated_made_ms;
         if (desktop && serialized && pso->compute)
             note_compute_pipeline(pso, serialized, driver_ms);
         else if (desktop && serialized)

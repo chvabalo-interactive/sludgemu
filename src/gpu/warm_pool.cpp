@@ -314,11 +314,14 @@ static bool commit_room(u64 headroom) {
     return !GlobalMemoryStatusEx(&m) || m.ullAvailPageFile >= headroom;
 }
 
+static volatile long g_warm_pipe_seq = 0;
+
 static bool start_helper(Pool* pool, Helper* h) {
     const WarmPool& d = *pool->desc;
     wchar_t name[96];
-    _snwprintf(name, ARRAY_COUNT(name), L"\\\\.\\pipe\\sludgemu-warm-%lu-%u", GetCurrentProcessId(),
-               pool->started++);
+    long seq = InterlockedIncrement(&g_warm_pipe_seq);
+    _snwprintf(name, ARRAY_COUNT(name), L"\\\\.\\pipe\\sludgemu-warm-%lu-%ld", GetCurrentProcessId(), seq);
+    pool->started++;
     memset(h, 0, sizeof(*h));
     h->current = NO_ENTRY;
     h->pipe =
@@ -417,7 +420,8 @@ static void note_made(Helper* h, u32 entry) {
 
 static void end_helper(Pool* pool, Helper* h) {
     bool clean = false;
-    if (WaitForSingleObject(h->process, 2000) != WAIT_OBJECT_0) {
+    DWORD wait_ms = (h->closing && !h->terminated) ? 5000 : 2000;
+    if (WaitForSingleObject(h->process, wait_ms) != WAIT_OBJECT_0) {
         h->terminated = true;
         TerminateProcess(h->process, 1);
         WaitForSingleObject(h->process, 1000);
