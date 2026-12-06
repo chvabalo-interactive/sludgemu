@@ -657,7 +657,8 @@ static bool read_stream(const D3D12_PIPELINE_STATE_STREAM_DESC* desc, StreamPipe
     bool ms = out->ms.pShaderBytecode && out->ms.BytecodeLength;
     bool cs = out->cs.pShaderBytecode && out->cs.BytecodeLength;
     if ((u32)vs + (u32)ms + (u32)cs != 1) {
-        *why = vs + ms + cs ? "a vertex, mesh or compute shader with another of them" : "no vertex, mesh or compute shader";
+        *why = vs || ms || cs ? "a vertex, mesh or compute shader with another of them"
+                              : "no vertex, mesh or compute shader";
         return false;
     }
     return true;
