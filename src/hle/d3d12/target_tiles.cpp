@@ -415,6 +415,27 @@ static void hold_key(const TargetTexture* t, u64 key, bool hold) {
 
 // Gives each tile of `t` the tile of what its page shows now, and maps the ones that changed on the tile
 // queue. A new texture's regions without contents are discarded. Lock held.
+// The key a texture of class `klass` names the tile of title memory `key` by: textures share a tile only
+// where they are of one class (one description from one place, gpu/tile_classes.h), as larp gives every
+// title texture memory of its own. Desktop drivers lay each description's texels out in their own way, so
+// the bytes one description leaves in a tile are garbage to another (whole tiles of NaN in a title's HDR
+// target, written through a tile another texture over the same pages had filled); the console's aliasing
+// of one memory by several descriptions can't be had by sharing tiles. A texture of another class over
+// the same memory gets tiles of its own, zeros until written.
+static u64 class_key(u64 key, u64 klass) {
+    if (key == SHARED_TILE_PRIVATE)
+        return key;
+    // splitmix64 of the pair: keys of different classes never meet in practice (64 bits), and the result
+    // is never 0 or 1 (SHARED_TILE_PRIVATE and the map's removed marker).
+    u64 h = key ^ (klass * 0x9E3779B97F4A7C15ull);
+    h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9ull;
+    h = (h ^ (h >> 27)) * 0x94D049BB133111EBull;
+    h ^= h >> 31;
+    return h > 1 ? h : h + 2;
+}
+
+// Gives each tile of `t` the tile of what its page shows now, and maps the ones that changed on the tile
+// queue. A new texture's regions without contents are discarded. Lock held.
 static void resolve(TargetTexture* t) {
     t->stale = false;
     if (g_targets.scratch_capacity < t->tile_count) {
@@ -432,6 +453,8 @@ static void resolve(TargetTexture* t) {
     u32 pages = (u32)(t->size >> MEM_PAGE_SHIFT);
     pages = pages < t->tile_count ? pages : t->tile_count;
     shared_tile_keys(t->start, pages, keys);
+    for (u32 i = 0; i < pages; i++)
+        keys[i] = class_key(keys[i], t->klass);
     for (u32 i = pages; i < t->tile_count; i++)
         keys[i] = SHARED_TILE_PRIVATE;
 

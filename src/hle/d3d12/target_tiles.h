@@ -4,14 +4,16 @@
 
 // Render target, depth and UAV textures share video memory where their title memory is the same.
 //
-// Console titles reuse render target memory across passes: textures of different passes sit on the same
-// pages (or on pages showing the same frames), each used while the others aren't. Desktop textures of
-// their own would take memory for every one of them. Instead, such a texture's desktop texture is
-// reserved and its tiles are those of the title memory under it (gpu/shared_tiles.h): its tile i belongs
-// to the page i * 64 KiB into its memory. Textures of the same description over the same memory share
-// every tile, and so their texels, as on console; a pass reusing another's memory takes no more. Tiles
-// past the title memory's last whole page (desktop layouts can be larger) and tiles of pages without
-// memory are the texture's own.
+// Such a texture's desktop texture is reserved and its tiles are those of the title memory under it, for
+// its class (gpu/shared_tiles.h, gpu/tile_classes.h): its tile i belongs to the page i * 64 KiB into its
+// memory. Textures of the same description from the same place (one class) share every tile, and so their
+// texels, as on console: a texture made again over its memory finds what it held. Textures of other
+// classes over the same memory don't share tiles: desktop drivers lay out each description's texels in
+// their own way, so one's bytes are garbage to another, and larp gives every title texture memory of its
+// own. (Console titles reuse render target memory across passes with textures of other descriptions;
+// what passes between them goes through views, hle/d3d12/placed_targets.h.) Tiles past the title memory's
+// last whole page (desktop layouts can be larger) and tiles of pages without memory are the texture's
+// own.
 //
 // Tiles follow the title's mappings: a mapping change under a texture remaps its tiles before the GPU
 // next runs title work. Mapping runs on the tile queue (gpu_tile_queue), which title submissions wait for
@@ -23,8 +25,7 @@
 // after their tiles are mapped, and every fresh tile of a new texture (render target, depth or UAV) gets
 // zeros: on console, memory never written reads zero, and titles read new targets before writing them
 // all (a discard keeps what the tile's last texture left). Subresources sharing tiles with a texture
-// over the same memory keep them: on console that memory holds what the other texture left there. Tiles another description wrote last
-// are activated when the texture writes them (see activation below).
+// of their class keep them: on console that memory holds what the other texture left there.
 //
 // SLUDGE_TARGET_TILES=0 turns this off (whole desktop textures, as before), for comparisons.
 
