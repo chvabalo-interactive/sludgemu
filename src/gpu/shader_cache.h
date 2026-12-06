@@ -53,6 +53,11 @@ bool shader_cache_has(u64 key, u32 code_size);
 // Writes the program with `key`. False (unlogged) if it can't; the cache is only an optimization.
 bool shader_cache_store(u64 key, u32 code_size, const ShaderBinary& binary);
 
+// Negative cache for programs that failed translation or compilation in this generation: avoids re-running
+// doomed IR/HLSL/DXC work on subsequent launches, and invalidates automatically on any generation change.
+bool shader_cache_is_failed(u64 key, u32 code_size);
+void shader_cache_mark_failed(u64 key, u32 code_size);
+
 // Deletes generation folders under the root other than the open one: those unused for
 // `max_age_days`, and all but the `keep` most recently used. Returns the number of folders removed.
 u32 shader_cache_prune(u32 max_age_days, u32 keep);

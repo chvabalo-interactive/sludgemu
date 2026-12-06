@@ -260,13 +260,34 @@ static bool prepare_pixel(IrTranslator& x) {
             return false;
         }
     }
-    u8 interpolated_modes = 0; // modes mixed attributes need barycentrics for
+    u8 param_modes[32] = {};
+    u32 param_halves = 0;
     for (u32 i = 0; i < 32; i++) {
         u8 modes = t.attribute_modes[i];
-        if ((modes & (modes - 1)) || (t.attribute_halves & (1u << i))) {
-            t.out->ps_mixed_mask |= 1u << i;
+        if (!modes)
+            continue;
+        u32 param = t.info->ps_input_param[i] ? t.info->ps_input_param[i] - 1u : i;
+        if (param < 32) {
+            param_modes[param] |= modes;
+            if (t.attribute_halves & (1u << i))
+                param_halves |= 1u << param;
+        }
+    }
+    u8 interpolated_modes = 0; // modes mixed attributes need barycentrics for
+    u32 param_mixed = 0;
+    for (u32 param = 0; param < 32; param++) {
+        u8 modes = param_modes[param];
+        if ((modes & (modes - 1)) || (param_halves & (1u << param))) {
+            param_mixed |= 1u << param;
             interpolated_modes |= (u8)(modes & ~(1u << INTERP_FLAT));
         }
+    }
+    for (u32 i = 0; i < 32; i++) {
+        if (!t.attribute_modes[i])
+            continue;
+        u32 param = t.info->ps_input_param[i] ? t.info->ps_input_param[i] - 1u : i;
+        if (param < 32 && (param_mixed & (1u << param)))
+            t.out->ps_mixed_mask |= 1u << i;
     }
     if (interpolated_modes & (interpolated_modes - 1)) {
         translator_fail(t, "flat and several interpolated reads of the same attributes");
@@ -285,31 +306,33 @@ static bool prepare_pixel(IrTranslator& x) {
         x, in, &n,
         sig_element(k_position, 0, DXIL_SEM_POSITION, DXIL_COMP_F32, DXIL_INTERP_LINEAR_NOPERSPECTIVE, 4));
     // Linked attributes (see ShaderInfo::ps_input_param) go in export order, after placeholders for the
-    // exports before them no attribute reads.
+    // exports before them no attribute reads. Multiple PS slots mapped to the same VS export share one
+    // signature element (avoiding duplicate P<param> semantics).
     u32 linked_end = 0;
     for (u32 i = 0; i < 32; i++)
         if (t.attribute_modes[i] && t.info->ps_input_param[i] > linked_end)
             linked_end = t.info->ps_input_param[i];
     for (u32 param = 0; param < 32 && !t.failed; param++) {
-        bool declared = false;
-        for (u32 i = 0; i < 32; i++) {
-            u8 modes = t.attribute_modes[i];
-            if (!modes || (t.info->ps_input_param[i] ? t.info->ps_input_param[i] - 1u : i) != param)
-                continue;
-            bool mixed = (t.out->ps_mixed_mask & (1u << i)) != 0;
+        u8 modes = param_modes[param];
+        if (modes) {
+            bool mixed = (param_mixed & (1u << param)) != 0;
             Interpolation single = INTERP_NONE;
             for (u32 m = 0; m < 8; m++)
                 if (modes & (1u << m))
                     single = (Interpolation)m;
-            x.input_id[i] = (u8)n;
+            u8 id = (u8)n;
             add_element(x, in, &n,
                         sig_element("P", param, DXIL_SEM_ARBITRARY, DXIL_COMP_F32,
                                     dxil_interpolation(mixed ? INTERP_FLAT : single), 4));
-            declared = true;
-        }
-        if (!declared && param + 1 < linked_end)
+            for (u32 i = 0; i < 32; i++) {
+                if (t.attribute_modes[i] &&
+                    (t.info->ps_input_param[i] ? t.info->ps_input_param[i] - 1u : i) == param)
+                    x.input_id[i] = id;
+            }
+        } else if (param + 1 < linked_end) {
             add_element(x, in, &n,
                         sig_element("P", param, DXIL_SEM_ARBITRARY, DXIL_COMP_F32, DXIL_INTERP_LINEAR, 4));
+        }
     }
     if (bary_mode != INTERP_NONE) {
         x.input_barycentrics = (u8)n;
@@ -923,6 +946,12 @@ static bool output_signature(IrTranslator& x, u32* count) {
     add_element(
         x, out, &n,
         sig_element(k_position, 0, DXIL_SEM_POSITION, DXIL_COMP_F32, DXIL_INTERP_LINEAR_NOPERSPECTIVE, 4));
+    // Parameters precede clip/cull distances so P0..Pn stay at the same register rows as a pixel shader
+    // that doesn't declare SV_ClipDistance / SV_CullDistance.
+    for (u32 i = 0; i < 32; i++)
+        if (t.out->vs_param_mask & (1u << i))
+            add_element(x, out, &n,
+                        sig_element("P", i, DXIL_SEM_ARBITRARY, DXIL_COMP_F32, DXIL_INTERP_LINEAR, 4));
     static const char* const k_names[2] = {"SV_ClipDistance", "SV_CullDistance"};
     static const DxilSemanticKind k_kinds[2] = {DXIL_SEM_CLIP_DISTANCE, DXIL_SEM_CULL_DISTANCE};
     bool written[2] = {t.clip_written, t.cull_written};
@@ -939,10 +968,6 @@ static bool output_signature(IrTranslator& x, u32* count) {
                 x, out, &n,
                 sig_element(k_names[k], 1, k_kinds[k], DXIL_COMP_F32, DXIL_INTERP_LINEAR, count_k - 4));
     }
-    for (u32 i = 0; i < 32; i++)
-        if (t.out->vs_param_mask & (1u << i))
-            add_element(x, out, &n,
-                        sig_element("P", i, DXIL_SEM_ARBITRARY, DXIL_COMP_F32, DXIL_INTERP_LINEAR, 4));
     if (t.failed || !pack_signature(x, out, n))
         return false;
     *count = n;

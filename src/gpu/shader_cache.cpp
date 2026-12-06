@@ -14,6 +14,9 @@
 #define RECORDS_MAGIC  0x52434c53u // "SLCR"
 #define RECORDS_FORMAT 1u
 #define RECORDS_FILE   L"pipelines.log"
+#define FAILED_MAGIC   0x46434c53u // "SLCF"
+#define FAILED_FORMAT  1u
+#define FAILED_FILE    L"failed.log"
 
 // Nothing translated comes near this; a larger file is damaged.
 #define PROGRAM_MAX_FILE (64u << 20)
@@ -39,8 +42,22 @@ struct StoredRecord {
     u64 check; // of the record, seeded with the generation
 };
 
+struct FailedRecord {
+    u64 key;
+    u32 code_size;
+    u32 pad;
+    u64 check; // of key+code_size, seeded with the generation
+};
+
+struct FailedSlot {
+    u64 key;
+    u32 code_size;
+    u32 used;
+};
+
 static_assert(sizeof(ProgramHeader) == 40, "program file header layout");
 static_assert(sizeof(StoredRecord) == 32, "record layout");
+static_assert(sizeof(FailedRecord) == 24, "failed record layout");
 
 static struct {
     bool open;
@@ -49,7 +66,13 @@ static struct {
     wchar_t folder[MAX_PATH]; // root + generation, with a trailing backslash
     HANDLE records;           // INVALID_HANDLE_VALUE when there is no log
     SRWLOCK records_lock;
-} g_cache = {false, 0, {}, {}, INVALID_HANDLE_VALUE, SRWLOCK_INIT};
+    HANDLE failed_file;       // INVALID_HANDLE_VALUE when read-only or unavailable
+    SRWLOCK failed_lock;
+    FailedSlot* failed_slots;
+    u32 failed_cap;           // power of two
+    u32 failed_count;
+} g_cache = {false, 0, {}, {}, INVALID_HANDLE_VALUE, SRWLOCK_INIT, INVALID_HANDLE_VALUE, SRWLOCK_INIT,
+             nullptr, 0, 0};
 
 static u64 hash_bytes(const void* data, usize size, u64 h) {
     const u8* p = (const u8*)data;
@@ -82,6 +105,94 @@ static void touch(const wchar_t* folder) {
     CloseHandle(h);
 }
 
+static u64 failed_check(u64 key, u32 code_size) {
+    struct {
+        u64 key;
+        u32 code_size;
+    } data = {key, code_size};
+    return hash_bytes(&data, sizeof(data), HASH_BASIS ^ g_cache.generation);
+}
+
+static bool failed_set_insert_locked(u64 key, u32 code_size) {
+    if (g_cache.failed_count * 2 >= g_cache.failed_cap) {
+        u32 new_cap = g_cache.failed_cap ? g_cache.failed_cap * 2 : 256;
+        FailedSlot* next = (FailedSlot*)calloc(new_cap, sizeof(FailedSlot));
+        if (!next)
+            return false;
+        u32 mask = new_cap - 1;
+        for (u32 i = 0; i < g_cache.failed_cap; i++) {
+            if (!g_cache.failed_slots[i].used)
+                continue;
+            u32 h = (u32)((g_cache.failed_slots[i].key ^ (g_cache.failed_slots[i].key >> 33)) *
+                          0xff51afd7ed558ccdull) & mask;
+            while (next[h].used)
+                h = (h + 1) & mask;
+            next[h] = g_cache.failed_slots[i];
+        }
+        free(g_cache.failed_slots);
+        g_cache.failed_slots = next;
+        g_cache.failed_cap = new_cap;
+    }
+    u32 mask = g_cache.failed_cap - 1;
+    u32 h = (u32)((key ^ (key >> 33)) * 0xff51afd7ed558ccdull) & mask;
+    while (g_cache.failed_slots[h].used) {
+        if (g_cache.failed_slots[h].key == key && g_cache.failed_slots[h].code_size == code_size)
+            return false; // already present
+        h = (h + 1) & mask;
+    }
+    g_cache.failed_slots[h] = {key, code_size, 1};
+    g_cache.failed_count++;
+    return true;
+}
+
+static void failed_load_locked(HANDLE f) {
+    LARGE_INTEGER start = {};
+    SetFilePointerEx(f, start, nullptr, FILE_BEGIN);
+    RecordsHeader h = {};
+    DWORD read = 0;
+    u64 valid_end = 0;
+    if (ReadFile(f, &h, sizeof(h), &read, nullptr) && read == sizeof(h) && h.magic == FAILED_MAGIC &&
+        h.format == FAILED_FORMAT && h.generation == g_cache.generation) {
+        valid_end = sizeof(h);
+        FailedRecord batch[256];
+        bool more = true;
+        while (more) {
+            if (!ReadFile(f, batch, sizeof(batch), &read, nullptr) || read == 0)
+                break;
+            u32 n = read / sizeof(FailedRecord);
+            more = read == sizeof(batch);
+            for (u32 i = 0; i < n; i++) {
+                if (batch[i].check != failed_check(batch[i].key, batch[i].code_size)) {
+                    more = false;
+                    break;
+                }
+                failed_set_insert_locked(batch[i].key, batch[i].code_size);
+                valid_end += sizeof(FailedRecord);
+            }
+            if (n * sizeof(FailedRecord) != read)
+                more = false;
+        }
+    }
+    if (g_cache.failed_file != INVALID_HANDLE_VALUE) {
+        bool ok = true;
+        if (valid_end == 0) {
+            RecordsHeader fresh = {FAILED_MAGIC, FAILED_FORMAT, g_cache.generation};
+            LARGE_INTEGER z = {};
+            DWORD written = 0;
+            ok = SetFilePointerEx(f, z, nullptr, FILE_BEGIN) &&
+                 WriteFile(f, &fresh, sizeof(fresh), &written, nullptr) && written == sizeof(fresh);
+            valid_end = sizeof(fresh);
+        }
+        LARGE_INTEGER end;
+        end.QuadPart = (LONGLONG)valid_end;
+        ok = ok && SetFilePointerEx(f, end, nullptr, FILE_BEGIN) && SetEndOfFile(f);
+        if (!ok) {
+            CloseHandle(f);
+            g_cache.failed_file = INVALID_HANDLE_VALUE;
+        }
+    }
+}
+
 bool shader_cache_open(const wchar_t* root, u64 generation, bool records) {
     shader_cache_close();
     usize n = wcslen(root);
@@ -103,6 +214,23 @@ bool shader_cache_open(const wchar_t* root, u64 generation, bool records) {
     if (records)
         g_cache.records = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr,
                                       OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    wchar_t fpath[MAX_PATH];
+    _snwprintf(fpath, MAX_PATH, L"%s%s", g_cache.folder, FAILED_FILE);
+    AcquireSRWLockExclusive(&g_cache.failed_lock);
+    if (records) {
+        g_cache.failed_file = CreateFileW(fpath, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                                          OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (g_cache.failed_file != INVALID_HANDLE_VALUE)
+            failed_load_locked(g_cache.failed_file);
+    } else {
+        HANDLE rf = CreateFileW(fpath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (rf != INVALID_HANDLE_VALUE) {
+            failed_load_locked(rf);
+            CloseHandle(rf);
+        }
+    }
+    ReleaseSRWLockExclusive(&g_cache.failed_lock);
     g_cache.open = true;
     return true;
 }
@@ -111,8 +239,52 @@ void shader_cache_close() {
     if (g_cache.records != INVALID_HANDLE_VALUE)
         CloseHandle(g_cache.records);
     g_cache.records = INVALID_HANDLE_VALUE;
+    AcquireSRWLockExclusive(&g_cache.failed_lock);
+    if (g_cache.failed_file != INVALID_HANDLE_VALUE)
+        CloseHandle(g_cache.failed_file);
+    g_cache.failed_file = INVALID_HANDLE_VALUE;
+    free(g_cache.failed_slots);
+    g_cache.failed_slots = nullptr;
+    g_cache.failed_cap = 0;
+    g_cache.failed_count = 0;
+    ReleaseSRWLockExclusive(&g_cache.failed_lock);
     g_cache.open = false;
     g_cache.root[0] = g_cache.folder[0] = 0;
+}
+
+bool shader_cache_is_failed(u64 key, u32 code_size) {
+    if (!g_cache.open)
+        return false;
+    AcquireSRWLockShared(&g_cache.failed_lock);
+    bool found = false;
+    if (g_cache.failed_cap) {
+        u32 mask = g_cache.failed_cap - 1;
+        u32 h = (u32)((key ^ (key >> 33)) * 0xff51afd7ed558ccdull) & mask;
+        while (g_cache.failed_slots[h].used) {
+            if (g_cache.failed_slots[h].key == key && g_cache.failed_slots[h].code_size == code_size) {
+                found = true;
+                break;
+            }
+            h = (h + 1) & mask;
+        }
+    }
+    ReleaseSRWLockShared(&g_cache.failed_lock);
+    return found;
+}
+
+void shader_cache_mark_failed(u64 key, u32 code_size) {
+    if (!g_cache.open)
+        return;
+    AcquireSRWLockExclusive(&g_cache.failed_lock);
+    bool added = failed_set_insert_locked(key, code_size);
+    if (added && g_cache.failed_file != INVALID_HANDLE_VALUE) {
+        FailedRecord rec = {key, code_size, 0, failed_check(key, code_size)};
+        LARGE_INTEGER zero = {};
+        DWORD written = 0;
+        SetFilePointerEx(g_cache.failed_file, zero, nullptr, FILE_END);
+        WriteFile(g_cache.failed_file, &rec, sizeof(rec), &written, nullptr);
+    }
+    ReleaseSRWLockExclusive(&g_cache.failed_lock);
 }
 
 const wchar_t* shader_cache_folder() {

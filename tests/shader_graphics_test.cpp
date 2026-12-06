@@ -180,6 +180,28 @@ static const u32 k_vs2b[] = {
     0xbf810000,             // s_endpgm
 };
 
+// VS2C: VS2B with pos1 clip/cull distances, verifying P0..P3 stay at rows 1..4 so PS2 links cleanly.
+static const u32 k_vs2c[] = {
+    0xf4080100, 0xfa000000, // s_load_dwordx4 s[4:7], s[0:1], 0x0
+    0xbf8cc07f,             // s_waitcnt lgkmcnt(0)
+    0xe0042000, 0x80010400, // buffer_load_format_xy v[4:5], v0, s[4:7], 0 idxen
+    0xbf8c3f70,             // s_waitcnt vmcnt(0)
+    0x7e0c02f0,             // v_mov_b32_e32 v6, 0.5
+    0x7e0e02f2,             // v_mov_b32_e32 v7, 1.0
+    0x061008f0,             // v_add_f32_e32 v8, 0.5, v4
+    0x08120af0,             // v_sub_f32_e32 v9, 0.5, v5
+    0x06140af2,             // v_add_f32_e32 v10, 1.0, v5
+    0x10160b04,             // v_mul_f32_e32 v11, v4, v5
+    0x7e180d00,             // v_cvt_f32_u32_e32 v12, v0
+    0xf80000cf, 0x07060504, // exp pos0, v4, v5, v6, v7
+    0xf80008df, 0x0b0a0908, // exp pos1, v8, v9, v10, v11 done
+    0xf800020f, 0x07070707, // exp param0, v7, v7, v7, v7
+    0xf800021f, 0x06060606, // exp param1, v6, v6, v6, v6
+    0xf800022f, 0x070c0504, // exp param2, v4, v5, v12, v7
+    0xf800023f, 0x0a09080b, // exp param3, v11, v8, v9, v10
+    0xbf810000,             // s_endpgm
+};
+
 // PS2 (persp centroid, linear center): attribute 0 (export 2) linear, attribute 1 (export 3) centroid;
 // lanes where attr0.x <= -0.5 are killed by the valid mask; depth = attr1.z / 2.
 static const u32 k_ps2[] = {
@@ -767,6 +789,17 @@ static void test_pair2(Paths& p) {
         d.depth = false;
         draw_pairs(p, "vs2 + ps5", vs_info, vs2, ps5, d);
     }
+    Built vs2c;
+    bool ok2c = ok && build(p, "vs2c", k_vs2c, sizeof(k_vs2c), vs_info, &vs2c);
+    CHECK(ok2c || !ok);
+    if (ok2c) {
+        CHECK(same_signatures("vs2c", vs2c));
+        // P0..P3 precede SV_ClipDistance/SV_CullDistance, so VS2C links with PS2 (which reads P2/P3).
+        d.depth = true;
+        draw_pairs(p, "vs2c + ps2", vs_info, vs2c, ps2, d);
+        d.depth = false;
+        built_release(vs2c);
+    }
     // VS2 where PA_CL_VS_OUT_CNTL enables nothing: pos1 is dropped on both paths, nothing clips.
     Built vs2u;
     vs_info.vs_out_cntl = 0;
@@ -894,6 +927,20 @@ static void test_pair4(Paths& p) {
         CHECK(same_signatures("vs4", vs4));
         CHECK(same_signatures("ps6", ps6));
         draw_pairs(p, "vs4 + ps6", vs_info, vs4, ps6, d);
+    }
+    // Two PS attribute slots mapped to the same VS export (ps_input_param) must deduplicate into one P0
+    // signature element (using mixed barycentric interpolation) instead of emitting duplicate P0 semantics.
+    ShaderInfo ps_dup_info = ps_info;
+    ps_dup_info.ps_input_param[0] = 1;
+    ps_dup_info.ps_input_param[1] = 1;
+    ps_dup_info.ps_input_param[2] = 3;
+    Built ps6_dup;
+    if (ok && build(p, "ps6 dup param", k_ps6, sizeof(k_ps6), ps_dup_info, &ps6_dup)) {
+        CHECK(same_signatures("ps6 dup param", ps6_dup));
+        draw_pairs(p, "vs4 + ps6 dup param", vs_info, vs4, ps6_dup, d);
+        built_release(ps6_dup);
+    } else if (ok) {
+        CHECK(false);
     }
     ok = ok && build(p, "ps7", k_ps7, sizeof(k_ps7), pixel_info(PS_IN_POS_X, 32), &ps7);
     CHECK(ok);

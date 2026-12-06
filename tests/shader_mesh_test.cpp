@@ -432,8 +432,8 @@ static void check_refusals() {
     } else {
         const DxilSignature& s = desc.desc.outputs;
         CHECK(s.count == 3);
-        CHECK(s.count == 3 && !strcmp(s.elements[1].name, "SV_ClipDistance") && s.elements[1].cols == 1 &&
-              s.elements[1].start_row == 1 && !strcmp(s.elements[2].name, "P") &&
+        CHECK(s.count == 3 && !strcmp(s.elements[1].name, "P") && s.elements[1].start_row == 1 &&
+              !strcmp(s.elements[2].name, "SV_ClipDistance") && s.elements[2].cols == 1 &&
               s.elements[2].start_row == 2);
         CHECK(desc.desc.kind == DXIL_SHADER_MESH && desc.desc.mesh_topology == 1 &&
               desc.desc.numthreads[0] == 64 && desc.desc.max_vertices == 48);

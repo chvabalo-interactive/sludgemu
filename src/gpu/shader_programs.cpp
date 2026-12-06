@@ -758,11 +758,13 @@ static void finish_program(ShaderProgram* p, bool ready, const ShaderBinary& b) 
 }
 
 // A program built (into `b`) or failed: counted, kept in the disk cache, finished.
-static void finish_built(ShaderProgram* p, bool ready, const ShaderBinary& b) {
+static void finish_built(ShaderProgram* p, bool ready, const ShaderBinary& b, bool transient_oom = false) {
     InterlockedIncrement(ready ? &g_stats.built : &g_stats.failed);
     if (ready && g_cache_open && !shader_cache_store(p->key, p->code_size, b))
         LOG_W_ONCE("gpu", "shader cache: cannot write to %ls; programs are translated again next run",
                    shader_cache_folder());
+    else if (!ready && !transient_oom && g_cache_open && !g_dump_dir[0])
+        shader_cache_mark_failed(p->key, p->code_size);
     finish_program(p, ready, b);
 }
 
@@ -982,6 +984,11 @@ static void build_program(Worker& w, ShaderProgram* p, bool urgent) {
         finish_program(p, true, b);
         return;
     }
+    if (!g_dump_dir[0] && g_cache_open && shader_cache_is_failed(p->key, p->code_size)) {
+        InterlockedIncrement(&g_stats.failed);
+        finish_program(p, false, b);
+        return;
+    }
     TranslatedShader t = {};
     // DXIL builds take a fraction of a compile's time and memory: nothing to put aside for memory.
     if (g_backend == BACKEND_DXIL) {
@@ -989,11 +996,13 @@ static void build_program(Worker& w, ShaderProgram* p, bool urgent) {
         if (r != DXIL_REFUSED) {
             if (r == DXIL_BUILT)
                 InterlockedIncrement(&g_stats.dxil);
-            finish_built(p, r == DXIL_BUILT, b);
+            finish_built(p, r == DXIL_BUILT, b, r == DXIL_OUT_OF_MEMORY);
             return;
         }
     }
     if (!translate_program(p, &t)) {
+        if (g_cache_open && !g_dump_dir[0])
+            shader_cache_mark_failed(p->key, p->code_size);
         InterlockedIncrement(&g_stats.failed);
         finish_program(p, false, b);
         return;

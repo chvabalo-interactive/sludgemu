@@ -169,17 +169,25 @@ void test_shader_cache() {
     CacheRecord r1 = {0x1234, {1, 2, 3}}, r2 = {0x5678, {4, 5, 6, 7}};
     CHECK(shader_cache_append_record(r1));
     CHECK(shader_cache_append_record(r2));
+
+    // Negative cache: persists across reopen in same generation, misses in another generation.
+    CHECK(!shader_cache_is_failed(0xDEAD, 128));
+    shader_cache_mark_failed(0xDEAD, 128);
+    CHECK(shader_cache_is_failed(0xDEAD, 128));
+    CHECK(!shader_cache_is_failed(0xDEAD, 129));
     shader_cache_close();
 
-    // Another generation sees none of it: not the programs, not the records.
+    // Another generation sees none of it: not the programs, not the records, not the failed entries.
     CHECK(shader_cache_open(root, gen2));
     CHECK(!load_matches(0xA, 64, a));
     CHECK(!shader_cache_has(0xA, 64));
+    CHECK(!shader_cache_is_failed(0xDEAD, 128));
     CHECK(shader_cache_read_records(records, 8) == 0);
     shader_cache_close();
 
     CHECK(shader_cache_open(root, gen1));
     CHECK(load_matches(0xA, 64, a));
+    CHECK(shader_cache_is_failed(0xDEAD, 128));
     CHECK(shader_cache_read_records(records, 8) == 2);
     CHECK(records[0].id == r1.id && memcmp(records[0].data, r1.data, sizeof(r1.data)) == 0);
     CHECK(records[1].id == r2.id && memcmp(records[1].data, r2.data, sizeof(r2.data)) == 0);
