@@ -242,13 +242,14 @@ const char* register_data(Translator& t, Tag tag, const char* raw, bool vector) 
 // mask form, and they read their sources with raw_operand.
 const char* sgpr_data(Translator& t, u32 reg) {
     reg &= 127;
+    if (t.in_lane_op)
+        for (u32 k = 0; k < t.hoisted_count; k++)
+            if (t.hoisted[k] == reg)
+                return fmt(t, "mb%u_", reg);
     if (!t.exact || !sgpr_is_mask(t, reg))
         return register_data(t, t.tags.sgpr[reg], sgpr(t, reg), false);
     if (!t.in_lane_op)
         return fmt(t, "mask_bits(%s)", sgpr(t, reg));
-    for (u32 k = 0; k < t.hoisted_count; k++)
-        if (t.hoisted[k] == reg)
-            return fmt(t, "mb%u_", reg);
     translator_fail(t, "lane mask s%u read as data by a vector instruction at 0x%x", reg, t.inst_offset);
     return "0u";
 }
@@ -862,15 +863,11 @@ static bool hoist_mask_reads(Translator& t, const RdnaInst& in) {
             u32 reg = (o.reg + k) & 127;
             bool mask = sgpr_is_mask(t, reg);
             // Two lanes per thread: the first half's mask result would be read by the second half.
-            if (t.lanes == 2 && !mask && writes_sgpr(in, reg)) {
-                translator_fail(t, "%s at 0x%x reads s%u, which its lane mask result writes",
-                                rdna_op_name(in.op), in.offset, reg);
-                return opened;
-            }
+            bool overwritten = t.lanes == 2 && !mask && writes_sgpr(in, reg);
             bool known = false;
             for (u32 h = 0; h < t.hoisted_count; h++)
                 known = known || t.hoisted[h] == reg;
-            if (!mask || known)
+            if ((!mask && !overwritten) || known)
                 continue;
             if (t.hoisted_count == SHADER_MAX_HOISTED) {
                 translator_fail(t, "too many lane masks read as data at 0x%x", in.offset);
@@ -881,7 +878,10 @@ static bool hoist_mask_reads(Translator& t, const RdnaInst& in) {
                 t.depth++;
                 opened = true;
             }
-            emit(t, "uint mb%u_ = mask_bits(%s);", reg, sgpr(t, reg));
+            if (overwritten)
+                emit(t, "uint mb%u_ = %s;", reg, register_data(t, t.tags.sgpr[reg], sgpr(t, reg), false));
+            else
+                emit(t, "uint mb%u_ = mask_bits(%s);", reg, sgpr(t, reg));
             t.hoisted[t.hoisted_count++] = (u8)reg;
         }
     }

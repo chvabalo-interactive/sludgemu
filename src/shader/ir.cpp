@@ -1835,6 +1835,8 @@ static IrVal narrow_int(IrModule* m, IrVal v, IrType to, u32 depth, bool build) 
     return build ? build_binop(m, op, a, b) : 1;
 }
 
+static IrVal build_select(IrModule* m, IrVal c, IrVal t, IrVal f);
+
 static IrVal simplify_cast(IrModule* m, IrCastOp op, IrType to, IrVal v, bool create) {
     IrType from = ir_type(m, v);
     if (op == IR_BITCAST && from == to)
@@ -1850,6 +1852,17 @@ static IrVal simplify_cast(IrModule* m, IrCastOp op, IrType to, IrVal v, bool cr
     const Inst* in = def_of(m, v);
     if (create && op == IR_TRUNC && in && in->opcode == IR_OP_BINOP && narrow_int(m, v, to, 0, false))
         return narrow_int(m, v, to, 0, true);
+    if (create && op == IR_BITCAST && in && in->opcode == IR_OP_SELECT) {
+        // bitcast(to, select(c, a, b)) -> select(c, bitcast(to, a), bitcast(to, b)) when both arms fold
+        // away without creating new casts (eliminates redundant i32<->f32 casts around exec selects).
+        IrVal c = m->operands.data[in->args];
+        IrVal a = m->operands.data[in->args + 1];
+        IrVal b = m->operands.data[in->args + 2];
+        IrVal fa = simplify_cast(m, IR_BITCAST, to, a, false);
+        IrVal fb = fa ? simplify_cast(m, IR_BITCAST, to, b, false) : IR_NONE;
+        if (fa && fb)
+            return build_select(m, c, fa, fb);
+    }
     if (!in || in->opcode != IR_OP_CAST)
         return IR_NONE;
     IrVal x = m->operands.data[in->args];
