@@ -365,6 +365,27 @@ static ULONGLONG WINAPI hk_GetTickCount64() {
     return bump_monotonic_tick(val);
 }
 
+static DWORD WINAPI hk_SleepEx(DWORD ms, BOOL alertable) {
+    DWORD rc = SleepEx(ms, alertable);
+    if (rc == 0 && !alertable && ms >= 500 && shader_translation_stall_active()) {
+        u64 t0 = GetTickCount64();
+        while (shader_translation_stall_active()) {
+            SleepEx(100, FALSE);
+        }
+        u64 extra = GetTickCount64() - t0;
+        if (extra >= 1000)
+            LOG_I("kernel",
+                  "watchdog mitigation: extended title Sleep(%lu ms) by %llu ms on thread %lu during "
+                  "held shader/PSO compile stall",
+                  ms, (unsigned long long)extra, GetCurrentThreadId());
+    }
+    return rc;
+}
+
+static void WINAPI hk_Sleep(DWORD ms) {
+    hk_SleepEx(ms, FALSE);
+}
+
 const HleExport g_cpu_overrides[] = {
     HLE_EXPORT_AS(hk_GetLogicalProcessorInformation, "GetLogicalProcessorInformation"),
     HLE_EXPORT_AS(hk_SetThreadGroupAffinity, "SetThreadGroupAffinity"),
@@ -376,5 +397,7 @@ const HleExport g_cpu_overrides[] = {
     HLE_EXPORT_AS(hk_RaiseFailFastException, "RaiseFailFastException"),
     HLE_EXPORT_AS(hk_QueryPerformanceCounter, "QueryPerformanceCounter"),
     HLE_EXPORT_AS(hk_GetTickCount64, "GetTickCount64"),
+    HLE_EXPORT_AS(hk_Sleep, "Sleep"),
+    HLE_EXPORT_AS(hk_SleepEx, "SleepEx"),
 };
 const u32 g_cpu_override_count = ARRAY_COUNT(g_cpu_overrides);

@@ -694,15 +694,18 @@ static void fetch_layout(const D3D12_INPUT_LAYOUT_DESC& layout, const ConsoleCon
 }
 
 // Parameter exports and pixel shader attributes are numbered by register, system values left out; pixel
-// shader inputs the code never reads (`used_only`) get no attribute.
-static u32 register_rank(const ContainerInput* list, u32 count, u8 reg, bool used_only) {
+// shader inputs the code never reads (`input_sig`) and output signature elements never written
+// (`!input_sig`: in DXBC OSG1, `used` is the never-written mask) get no attribute/export slot.
+static u32 register_rank(const ContainerInput* list, u32 count, u8 reg, bool input_sig) {
     bool below[256] = {};
     u32 rank = 0;
-    for (u32 i = 0; i < count; i++)
-        if (list[i].reg < reg && !below[list[i].reg] && (!used_only || list[i].used)) {
+    for (u32 i = 0; i < count; i++) {
+        bool live = input_sig ? (list[i].used != 0) : ((list[i].mask & ~list[i].used) != 0);
+        if (list[i].reg < reg && !below[list[i].reg] && live) {
             below[list[i].reg] = true;
             rank++;
         }
+    }
     return rank;
 }
 
@@ -724,7 +727,7 @@ static void link_pixel_inputs(const ConsoleContainerShader& vs, const ConsoleCon
             if (vs.outputs[j].semantic_index == in.semantic_index &&
                 _stricmp(vs.outputs[j].semantic, in.semantic) == 0)
                 out = &vs.outputs[j];
-        if (!out || (in.mask & (0u - in.mask)) != (out->mask & (0u - out->mask)))
+        if (!out || !(out->mask & ~out->used) || (in.mask & (0u - in.mask)) != (out->mask & (0u - out->mask)))
             return;
         u32 attr = register_rank(ps.inputs, ps.input_count, in.reg, true);
         u32 param = register_rank(vs.outputs, vs.output_count, out->reg, false);
@@ -1219,6 +1222,7 @@ static PipelineVariant* add_variant(ConsolePipelineState* pso, const PipelineOut
         v->held = 0;
         v->hold_rank = 0;
         v->front = 0;
+        v->stall_counted = 0;
         v->wanted = false;
         v->done_us = 0;
         v->desktop = nullptr;
@@ -1241,6 +1245,14 @@ static u64 store_key(const ConsolePipelineState* pso, const PipelineOutputs& out
 static void note_graphics_pipeline(const ConsolePipelineState* pso, const PipelineOutputs& outputs,
                                    ID3DBlob* signature, u32 driver_ms);
 
+static void variant_arm_stall(PipelineVariant* v) {
+    if (v->state == VARIANT_BUILDING && InterlockedCompareExchange(&v->stall_counted, 1, 0) == 0) {
+        shader_urgent_pso_begin();
+        if (v->state != VARIANT_BUILDING && InterlockedExchange(&v->stall_counted, 0) == 1)
+            shader_urgent_pso_end();
+    }
+}
+
 static void finish_variant(PipelineVariant* v, ID3D12PipelineState* desktop, ID3D12RootSignature* signature) {
     v->signature = signature;
     v->desktop = desktop;
@@ -1248,6 +1260,8 @@ static void finish_variant(PipelineVariant* v, ID3D12PipelineState* desktop, ID3
     shader_compile_progress();
     InterlockedExchange((volatile LONG*)&v->state, desktop ? VARIANT_READY : VARIANT_FAILED);
     WakeByAddressAll((void*)&v->state);
+    if (InterlockedExchange(&v->stall_counted, 0) == 1)
+        shader_urgent_pso_end();
     // Queues holding dispatches back for it take them on (after the state, which they look at).
     if (InterlockedExchange(&v->held, 0)) {
         shader_hold_end();
@@ -1433,9 +1447,8 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
                             !small_urgent_graphics);
         if (admitted)
             pipeline_compile_begin(compile_priority, &want);
-        bool urgent_stall = admitted && (v->held || v->front);
-        if (urgent_stall)
-            shader_urgent_pso_begin();
+        if (admitted && (v->held || v->front))
+            variant_arm_stall(v);
 
         u32 isolated_made_ms = 0;
         if (attempt == 0 && pso->compute && key && serialized && !pipeline_store_has(key) &&
@@ -1458,8 +1471,6 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
             } else if (ran && (iso_status == WARM_TOO_MUCH_MEMORY || iso_status == WARM_HUNG ||
                                iso_status == WARM_LOST || iso_status == WARM_FAILED ||
                                iso_status == WARM_BAD_SIGNATURE)) {
-                if (urgent_stall)
-                    shader_urgent_pso_end();
                 if (admitted)
                     pipeline_compile_end();
                 LOG_W("d3d12",
@@ -1475,8 +1486,6 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
                 prof_record(PROF_PSO_COMPUTE_COLD, (u64)iso_ms * 1000ull, key, "pso", "IsolatedComputeFailed");
                 return nullptr;
             } else if (ran && iso_status == WARM_LATER) {
-                if (urgent_stall)
-                    shader_urgent_pso_end();
                 if (admitted)
                     pipeline_compile_end();
                 LOG_W("d3d12",
@@ -1486,8 +1495,6 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
                       (unsigned)(pso->programs[0]->binary.dxil_size >> 10), isolated_status_text(iso_status));
                 return nullptr;
             } else if (pso->programs[0]->binary.dxil_size >= ISOLATED_COMPUTE_HARD_MAX) {
-                if (urgent_stall)
-                    shader_urgent_pso_end();
                 if (admitted)
                     pipeline_compile_end();
                 LOG_W("d3d12",
@@ -1519,8 +1526,6 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
         }
         QueryPerformanceCounter(&end);
         QueryPerformanceFrequency(&frequency);
-        if (urgent_stall)
-            shader_urgent_pso_end();
         u64 dur_us = frequency.QuadPart
                          ? ((u64)(end.QuadPart - start.QuadPart) * 1000000ull / (u64)frequency.QuadPart)
                          : 0;
@@ -1902,6 +1907,7 @@ static void CALLBACK front_build(PTP_CALLBACK_INSTANCE, void* context) {
 void console_pipeline_front(ConsolePipelineState* pso, PipelineVariant* v) {
     if (v->state != VARIANT_BUILDING || v->front || InterlockedExchange(&v->front, 1))
         return;
+    variant_arm_stall(v);
     if (v->build_claimed)
         return; // a worker builds it: its compile goes first from its next look at admission
     VariantJob* job = (VariantJob*)malloc(sizeof(VariantJob));

@@ -866,6 +866,8 @@ struct PipelineVariant {
     volatile long build_claimed;
     // A deferred dispatch at the front of a queue waits for it (console_pipeline_front).
     volatile long front;
+    // Counted once in shader_urgent_pso_begin() while compiling for a held/front queue stall.
+    volatile long stall_counted;
     // Something came to wait for it while it was built ahead: its compile goes before those made ahead
     // when memory is short (gpu/pipeline_admission.h).
     volatile bool wanted;
