@@ -2148,7 +2148,12 @@ static bool emit_vector(IrTranslator& x, const RdnaInst& in) {
         return true;
     }
     case OP_V_PACK_B32_F16:
-        vwrite(x, in, x.bor(ti_f16_narrow(x, h(x, in, 0)), x.shli(ti_f16_narrow(x, h(x, in, 1)), 16u)));
+        // OMOD is ignored for B32 results. CLAMP and destination OPSEL are unspecified for this pack.
+        if (in.clamp || (in.op_sel & 8)) {
+            translator_fail(t, "%s with CLAMP or destination OPSEL", rdna_op_name(in.op));
+            return false;
+        }
+        vwrite(x, in, x.bor(h_bits(x, in, 0), x.shli(h_bits(x, in, 1), 16u)));
         return true;
     case OP_V_PK_FMAC_F16: {
         IrVal a = pk_f16_pair(x, in, 0), b = pk_f16_pair(x, in, 1), d = dst_value(x, in);

@@ -5,6 +5,9 @@
 // Interface IDs where the console runtime differs from desktop D3D12. Every other shared interface
 // uses the desktop IID (__uuidof on the Agility SDK headers).
 
+static const GUID IID_GraphicsUnknown = {
+    0xaceeea63, 0xe0a9, 0x4a1c, {0xbb, 0xec, 0x71, 0xb2, 0xf4, 0x85, 0xf7, 0x58}};
+
 static const GUID IID_ConsoleDevice8 = {
     0x728f1fa2, 0xea11, 0x4a9f, {0x9b, 0x52, 0x9b, 0x42, 0xa4, 0x84, 0xd5, 0xc9}};
 static const GUID IID_ConsoleGraphicsCommandList5 = {
