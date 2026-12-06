@@ -48,8 +48,20 @@ struct PackageDetails {
     const char* title_id;
 };
 
+struct PackageInstallationProgress {
+    u64 total_bytes;
+    u64 installed_bytes;
+    u64 launch_bytes;
+    bool launchable;
+    bool completed;
+};
+
 static_assert(sizeof(PackageVersion) == 8, "PackageVersion size mismatch");
 static_assert(sizeof(PackageDetails) == 0x50, "PackageDetails size mismatch");
+static_assert(sizeof(PackageInstallationProgress) == 32, "PackageInstallationProgress size mismatch");
+
+static void* const k_install_monitor_handle = (void*)(uintptr_t)0x504B474Dull;
+static volatile LONG64 g_install_progress_token = 0;
 
 typedef bool(CALLBACK* PackageEnumerationCallback)(void* context, const PackageDetails* details);
 
@@ -75,6 +87,64 @@ static HRESULT WINAPI XPackageGetCurrentProcessPackageIdentifier(RuntimeSelf, us
 }
 
 static bool WINAPI XPackageIsPackagedProcess(RuntimeSelf) {
+    return true;
+}
+
+static HRESULT WINAPI XPackageCreateInstallationMonitor(RuntimeSelf, const char* package_identifier,
+                                                        u32 selector_count, const void* selectors,
+                                                        u32 min_update_interval_ms, void* queue,
+                                                        void** monitor) {
+    (void)selector_count;
+    (void)selectors;
+    (void)min_update_interval_ms;
+    (void)queue;
+    if (!package_identifier || !monitor)
+        return E_INVALIDARG;
+    *monitor = k_install_monitor_handle;
+    return S_OK;
+}
+
+static void WINAPI XPackageCloseInstallationMonitorHandle(RuntimeSelf, void* monitor) {
+    (void)monitor;
+}
+
+static void WINAPI XPackageGetInstallationProgress(RuntimeSelf, void* monitor,
+                                                   PackageInstallationProgress* progress) {
+    (void)monitor;
+    if (!progress)
+        return;
+    memset(progress, 0, sizeof(*progress));
+    progress->total_bytes = 1024;
+    progress->installed_bytes = 1024;
+    progress->launch_bytes = 1024;
+    progress->launchable = true;
+    progress->completed = true;
+}
+
+static bool WINAPI XPackageUpdateInstallationMonitor(RuntimeSelf, void* monitor) {
+    (void)monitor;
+    return false;
+}
+
+struct PackageRegistrationToken {
+    u64 value;
+};
+
+static HRESULT WINAPI XPackageRegisterInstallationProgressChanged(RuntimeSelf, void* monitor, void* context,
+                                                                  void* callback,
+                                                                  PackageRegistrationToken* token) {
+    (void)context;
+    if (!monitor || !callback || !token)
+        return E_INVALIDARG;
+    token->value = (u64)InterlockedIncrement64(&g_install_progress_token);
+    return S_OK;
+}
+
+static bool WINAPI XPackageUnregisterInstallationProgressChanged(RuntimeSelf, void* monitor,
+                                                                 PackageRegistrationToken token, bool wait) {
+    (void)monitor;
+    (void)token;
+    (void)wait;
     return true;
 }
 
@@ -163,12 +233,13 @@ static const GUID k_XPackage_iids[] = {
 static const RuntimeMethod k_XPackage_methods[] = {
     {3, "XPackageGetCurrentProcessPackageIdentifier", (void*)&XPackageGetCurrentProcessPackageIdentifier},
     {4, "XPackageIsPackagedProcess", (void*)&XPackageIsPackagedProcess},
-    {5, "XPackageCreateInstallationMonitor", nullptr},
-    {6, "XPackageCloseInstallationMonitorHandle", nullptr},
-    {7, "XPackageGetInstallationProgress", nullptr},
-    {8, "XPackageUpdateInstallationMonitor", nullptr},
-    {9, "XPackageRegisterInstallationProgressChanged", nullptr},
-    {10, "XPackageUnregisterInstallationProgressChanged", nullptr},
+    {5, "XPackageCreateInstallationMonitor", (void*)&XPackageCreateInstallationMonitor},
+    {6, "XPackageCloseInstallationMonitorHandle", (void*)&XPackageCloseInstallationMonitorHandle},
+    {7, "XPackageGetInstallationProgress", (void*)&XPackageGetInstallationProgress},
+    {8, "XPackageUpdateInstallationMonitor", (void*)&XPackageUpdateInstallationMonitor},
+    {9, "XPackageRegisterInstallationProgressChanged", (void*)&XPackageRegisterInstallationProgressChanged},
+    {10, "XPackageUnregisterInstallationProgressChanged",
+     (void*)&XPackageUnregisterInstallationProgressChanged},
     {11, "XPackageGetUserLocale", (void*)&XPackageGetUserLocale},
     {12, "XPackageFindChunkAvailability", (void*)&XPackageFindChunkAvailability},
     {13, "XPackageEnumerateChunkAvailability", nullptr},

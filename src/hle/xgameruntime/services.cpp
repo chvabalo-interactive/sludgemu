@@ -3,9 +3,19 @@
 
 #include "hle/xgameruntime/runtime_api.h"
 
+#include <string.h>
+
 // --- speech synthesis ----------------------------------------------------------------------------
 
 static void* const k_speech_synth_handle = (void*)(uintptr_t)0x53504348ull;
+static void* const k_speech_stream_handle = (void*)(uintptr_t)0x53505354ull;
+
+// Minimal valid PCM WAV (1 channel, 16-bit, 22050 Hz, 2 silent samples).
+static const u8 k_silent_wav[48] = {
+    'R',  'I',  'F',  'F',  0x28, 0x00, 0x00, 0x00, 'W',  'A',  'V',  'E',  'f',  'm',  't',  ' ',
+    0x10, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x22, 0x56, 0x00, 0x00, 0x44, 0xAC, 0x00, 0x00,
+    0x02, 0x00, 0x10, 0x00, 'd',  'a',  't',  'a',  0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+};
 
 static HRESULT WINAPI XSpeechSynthesizerEnumerateInstalledVoices(RuntimeSelf, void* context, void* callback) {
     (void)context;
@@ -35,6 +45,46 @@ static HRESULT WINAPI XSpeechSynthesizerSetDefaultVoice(RuntimeSelf, void* synth
 static HRESULT WINAPI XSpeechSynthesizerSetCustomVoice(RuntimeSelf, void* synthesizer, const char* voice_id) {
     if (!synthesizer || !voice_id)
         return E_INVALIDARG;
+    return S_OK;
+}
+
+static HRESULT WINAPI XSpeechSynthesizerCreateStreamFromText(RuntimeSelf, void* synthesizer, const char* text,
+                                                             void** stream) {
+    if (!synthesizer || !text || !stream)
+        return E_INVALIDARG;
+    *stream = k_speech_stream_handle;
+    return S_OK;
+}
+
+static HRESULT WINAPI XSpeechSynthesizerCreateStreamFromSsml(RuntimeSelf, void* synthesizer, const char* ssml,
+                                                             void** stream) {
+    if (!synthesizer || !ssml || !stream)
+        return E_INVALIDARG;
+    *stream = k_speech_stream_handle;
+    return S_OK;
+}
+
+static HRESULT WINAPI XSpeechSynthesizerCloseStreamHandle(RuntimeSelf, void* stream) {
+    (void)stream;
+    return S_OK;
+}
+
+static HRESULT WINAPI XSpeechSynthesizerGetStreamDataSize(RuntimeSelf, void* stream, usize* buffer_size) {
+    if (!stream || !buffer_size)
+        return E_INVALIDARG;
+    *buffer_size = sizeof(k_silent_wav);
+    return S_OK;
+}
+
+static HRESULT WINAPI XSpeechSynthesizerGetStreamData(RuntimeSelf, void* stream, usize buffer_size,
+                                                      void* buffer, usize* buffer_used) {
+    if (!stream || !buffer)
+        return E_INVALIDARG;
+    if (buffer_size < sizeof(k_silent_wav))
+        return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+    memcpy(buffer, k_silent_wav, sizeof(k_silent_wav));
+    if (buffer_used)
+        *buffer_used = sizeof(k_silent_wav);
     return S_OK;
 }
 
@@ -159,15 +209,15 @@ static const RuntimeMethod k_XSpeech_methods[] = {
     {10, "XSpeechSynthesizerCloseHandle", (void*)&XSpeechSynthesizerCloseHandle},
     {11, "XSpeechSynthesizerSetDefaultVoice", (void*)&XSpeechSynthesizerSetDefaultVoice},
     {12, "XSpeechSynthesizerSetCustomVoice", (void*)&XSpeechSynthesizerSetCustomVoice},
-    {13, "XSpeechSynthesizerCreateStreamFromText", nullptr},
-    {14, "XSpeechSynthesizerCloseStreamHandle", nullptr},
-    {15, "XSpeechSynthesizerGetStreamDataSize", nullptr},
-    {16, "XSpeechSynthesizerGetStreamData", nullptr},
+    {13, "XSpeechSynthesizerCreateStreamFromText", (void*)&XSpeechSynthesizerCreateStreamFromText},
+    {14, "XSpeechSynthesizerCloseStreamHandle", (void*)&XSpeechSynthesizerCloseStreamHandle},
+    {15, "XSpeechSynthesizerGetStreamDataSize", (void*)&XSpeechSynthesizerGetStreamDataSize},
+    {16, "XSpeechSynthesizerGetStreamData", (void*)&XSpeechSynthesizerGetStreamData},
     {17, "XSpeechToTextBeginHypothesisString", nullptr},
     {18, "XSpeechToTextUpdateHypothesisString", nullptr},
     {19, "XSpeechToTextFinalizeHypothesisString", nullptr},
     {20, "XSpeechToTextCancelHypothesisString", nullptr},
-    {21, "XSpeechSynthesizerCreateStreamFromSsml", nullptr},
+    {21, "XSpeechSynthesizerCreateStreamFromSsml", (void*)&XSpeechSynthesizerCreateStreamFromSsml},
 };
 extern const RuntimeApi g_runtime_api_XSpeech =
     RUNTIME_API("XSpeech", &k_XSpeech_provider, k_XSpeech_iids, k_XSpeech_methods);
