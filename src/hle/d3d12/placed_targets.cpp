@@ -65,13 +65,16 @@ u32 placed_target_cast_size(const D3D12_RESOURCE_DESC1& d) {
     if (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || !(d.Flags & written) ||
         (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) || d.SampleDesc.Count != 1)
         return 0;
-    // Render targets may carry compression metadata on console (CMask, FMask): their memory isn't plain
-    // texels in every layout unless the title denies it. DCC is allowed separately and may stay in place
-    // where shaders read the texture, so a texture allowed it never gets a list.
-    if ((d.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) &&
-        !(d.Flags & CONSOLE_RESOURCE_FLAG_DENY_COLOR_COMPRESSION_DATA))
-        return 0;
-    if (d.Flags & CONSOLE_RESOURCE_FLAG_ALLOW_DCC)
+    // The views show the desktop texture, which holds no console compression metadata: a title that reads
+    // a target in another format has it decompressed on console first. Lists can cost a desktop render
+    // target its own compression, though, so render targets get one only where the title says its memory is
+    // plain texels anyway: it denies compression data and DCC, or it writes the texture through unordered
+    // access too (console UAV writes need uncompressed memory, and its passes read what they wrote).
+    bool plain = (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) ||
+                 (!(d.Flags & CONSOLE_RESOURCE_FLAG_ALLOW_DCC) &&
+                  (!(d.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) ||
+                   (d.Flags & CONSOLE_RESOURCE_FLAG_DENY_COLOR_COMPRESSION_DATA)));
+    if (!plain)
         return 0;
     FormatInfo f = format_info(d.Format);
     if (f.kind != FORMAT_KIND_COLOR || format_has_stand_in(d.Format))

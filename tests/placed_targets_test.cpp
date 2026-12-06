@@ -245,9 +245,13 @@ static void test_cast_lists() {
     target.Flags = (D3D12_RESOURCE_FLAGS)(rt | CONSOLE_RESOURCE_FLAG_DENY_COLOR_COMPRESSION_DATA |
                                           CONSOLE_RESOURCE_FLAG_ALLOW_DCC);
     CHECK(placed_target_cast_size(target) == 0);
+    // Textures written through unordered access too get one whatever the compression flags say: the views
+    // show the desktop texture, and console UAV writes leave plain texels.
     D3D12_RESOURCE_DESC1 uav_dcc = uav_only;
     uav_dcc.Flags = (D3D12_RESOURCE_FLAGS)(uav | CONSOLE_RESOURCE_FLAG_ALLOW_DCC);
-    CHECK(placed_target_cast_size(uav_dcc) == 0);
+    CHECK(placed_target_cast_size(uav_dcc) == 4);
+    target.Flags = (D3D12_RESOURCE_FLAGS)(rt | uav);
+    CHECK(placed_target_cast_size(target) == 4);
     // Writable R9G9B9E5 has a stand-in of another size: no list.
     D3D12_RESOURCE_DESC1 e5 =
         texture_2d(256, 256, 1, 1, DXGI_FORMAT_R9G9B9E5_SHAREDEXP, (D3D12_RESOURCE_FLAGS)(uav | deny));
