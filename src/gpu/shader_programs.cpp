@@ -99,7 +99,8 @@ struct ProgramThen {
     ProgramThen* next;
     void (*run)(void* context);
     void* context;
-    u64 cost; // its place in the background queue
+    u64 cost; // its place in the background queue, or its estimate as urgent work
+    bool urgent;
 };
 
 // What the workers did, for the report when the queue drains.
@@ -527,7 +528,7 @@ ShaderWaitResult shader_program_wait(ShaderProgram* p, u64 deadline_us) {
     return r;
 }
 
-bool shader_program_then(ShaderProgram* p, void (*run)(void* context), void* context, u64 cost) {
+bool shader_program_then(ShaderProgram* p, void (*run)(void* context), void* context, u64 cost, bool urgent) {
     if (is_final(p->state))
         return false;
     ProgramThen* then = (ProgramThen*)malloc(sizeof(ProgramThen));
@@ -536,6 +537,7 @@ bool shader_program_then(ShaderProgram* p, void (*run)(void* context), void* con
     then->run = run;
     then->context = context;
     then->cost = cost;
+    then->urgent = urgent;
     // Under the lock that finishing takes after the final state is set: either this sees the final
     // state, or finishing sees this job.
     AcquireSRWLockExclusive(&g_job_lock);
@@ -803,7 +805,7 @@ static void finish_program(ShaderProgram* p, bool ready, const ShaderBinary& b) 
     while (then) {
         ProgramThen* next = then->next;
         // A job the full queue can't take runs here: it was promised to run.
-        if (!queue({nullptr, then->run, then->context}, false, then->cost))
+        if (!queue({nullptr, then->run, then->context}, then->urgent, then->cost))
             then->run(then->context);
         free(then);
         then = next;

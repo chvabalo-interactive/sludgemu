@@ -9,11 +9,11 @@
 #define OOM_RETRY_MAX_MS   10000 // and at most this long for memory to free up
 #define REPORT_INTERVAL_MS 10000
 
-bool pipeline_compile_admissible(u64 available, u32 running, u64 reserve, u64 floor, bool wanted,
-                                 u32 others_wanted) {
-    if (!wanted && others_wanted)
+bool pipeline_compile_admissible(u64 available, u32 running, u64 reserve, u64 floor, u32 priority, u64 rank,
+                                 u32 others_wanted, u64 oldest_held) {
+    if (priority == COMPILE_AHEAD && others_wanted)
         return false;
-    if (running == 0)
+    if (running == 0 || (priority == COMPILE_HELD && rank < oldest_held))
         return true;
     u64 reserved = (u64)running * reserve;
     return available > reserved && available - reserved >= floor;
@@ -21,7 +21,11 @@ bool pipeline_compile_admissible(u64 available, u32 running, u64 reserve, u64 fl
 
 static SRWLOCK g_lock = SRWLOCK_INIT;
 static CONDITION_VARIABLE g_changed = CONDITION_VARIABLE_INIT;
-static u32 g_running;        // compiles under way
+static u32 g_running; // compiles under way
+// The ranks of the COMPILE_HELD ones among them (as they were when admitted): one per thread at most.
+#define MAX_HELD_RUNNING 64
+static u64 g_held_ranks[MAX_HELD_RUNNING];
+static u32 g_held_running;
 static u32 g_wanted_waiting; // deferred compiles something waits for
 static u32 g_ended;          // compiles that ended, for waits after a refusal
 
@@ -57,18 +61,40 @@ static void report() {
         counts[0], counts[1], counts[2]);
 }
 
-void pipeline_compile_begin(bool (*wanted)(void* context), void* context) {
+static u64 oldest_held() {
+    u64 oldest = PIPELINE_NO_HELD_RANK;
+    for (u32 i = 0; i < g_held_running; i++)
+        oldest = g_held_ranks[i] < oldest ? g_held_ranks[i] : oldest;
+    return oldest;
+}
+
+// The rank (plus one; 0 for others) of the held compile the thread runs: pipeline_compile_end counts it
+// out. A thread runs one compile at a time.
+static DWORD g_held_tls = TLS_OUT_OF_INDEXES;
+static INIT_ONCE g_tls_once = INIT_ONCE_STATIC_INIT;
+
+static BOOL CALLBACK alloc_tls(PINIT_ONCE, void*, void**) {
+    g_held_tls = TlsAlloc();
+    return TRUE;
+}
+
+void pipeline_compile_begin(u32 (*priority)(void* context, u64* rank), void* context) {
+    InitOnceExecuteOnce(&g_tls_once, alloc_tls, nullptr, nullptr);
     bool deferred = false, counted = false;
+    u32 now = COMPILE_AHEAD;
+    u64 rank = PIPELINE_NO_HELD_RANK;
     AcquireSRWLockExclusive(&g_lock);
     for (;;) {
-        bool now_wanted = wanted && wanted(context);
+        rank = PIPELINE_NO_HELD_RANK;
+        now = priority ? priority(context, &rank) : (u32)COMPILE_AHEAD;
+        bool now_wanted = now != COMPILE_AHEAD;
         if (now_wanted && !counted && deferred) {
             g_wanted_waiting++;
             counted = true;
         }
         u32 others = g_wanted_waiting - (counted ? 1 : 0);
         if (pipeline_compile_admissible(available_ram(), g_running, PIPELINE_COMPILE_RESERVE,
-                                        PIPELINE_COMPILE_FLOOR, now_wanted, others))
+                                        PIPELINE_COMPILE_FLOOR, now, rank, others, oldest_held()))
             break;
         if (!deferred) {
             deferred = true;
@@ -83,12 +109,24 @@ void pipeline_compile_begin(bool (*wanted)(void* context), void* context) {
             WakeAllConditionVariable(&g_changed); // compiles made ahead may go on
     }
     g_running++;
+    bool held = now == COMPILE_HELD && g_held_running < MAX_HELD_RUNNING;
+    if (held)
+        g_held_ranks[g_held_running++] = rank;
     ReleaseSRWLockExclusive(&g_lock);
+    if (g_held_tls != TLS_OUT_OF_INDEXES)
+        TlsSetValue(g_held_tls, (void*)(uintptr_t)(held ? rank + 1 : 0));
 }
 
 void pipeline_compile_end() {
+    u64 held = g_held_tls != TLS_OUT_OF_INDEXES ? (u64)(uintptr_t)TlsGetValue(g_held_tls) : 0;
     AcquireSRWLockExclusive(&g_lock);
     g_running--;
+    for (u32 i = 0; held && i < g_held_running; i++) {
+        if (g_held_ranks[i] == held - 1) {
+            g_held_ranks[i] = g_held_ranks[--g_held_running];
+            break;
+        }
+    }
     g_ended++;
     ReleaseSRWLockExclusive(&g_lock);
     WakeAllConditionVariable(&g_changed);

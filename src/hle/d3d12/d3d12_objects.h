@@ -855,6 +855,11 @@ struct PipelineVariant {
     volatile bool wait_ran_out;
     // Deferred dispatches wait for it (counted once in shader_hold_begin): its end wakes the queues.
     volatile long held;
+    u64 hold_rank; // when the hold began (a running count from 1, set after `held`): older holds go first
+    // A job took on building it (the first of those queued for it; see variant_job).
+    volatile long build_claimed;
+    // A deferred dispatch at the front of a queue waits for it (console_pipeline_front).
+    volatile long front;
     // Something came to wait for it while it was built ahead: its compile goes before those made ahead
     // when memory is short (gpu/pipeline_admission.h).
     volatile bool wanted;
@@ -947,6 +952,9 @@ struct PipelineRequest {
     ID3D12RootSignature* signature;
 };
 PipelineAvailability console_pipeline_request(ConsolePipelineState* pso, PipelineRequest* out);
+// A deferred dispatch of `pso` waiting for variant `v` is at the front of a queue's held-back work: its
+// compile goes before all others, on a thread of its own if no job took it on yet.
+void console_pipeline_front(ConsolePipelineState* pso, PipelineVariant* v);
 // A dispatch held back for `variant` of `pso` was recorded with it: remembered for later runs like a
 // dispatch that found it made.
 void console_pipeline_dispatched(ConsolePipelineState* pso, const PipelineVariant* variant);

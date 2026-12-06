@@ -9,6 +9,7 @@
 
 #include <stddef.h>
 
+#include <stdio.h>
 #include <string.h>
 
 #include "common/log.h"
@@ -308,6 +309,8 @@ static void disarm_if_fired(QueueBacklog& b) {
 static void backlog_run(ConsoleCommandQueue* self) {
     while (BacklogOp* waiting = backlog_run_ready(&self->backlog, op_ready, run_op, self)) {
         arm(self, *waiting);
+        if (waiting->kind == BACKLOG_DEFERRED && !deferred_dispatch_ready(waiting->deferred))
+            console_pipeline_front(waiting->deferred->pso, waiting->deferred->variant);
         if (!op_ready(*waiting, self))
             return; // armed, or a pipeline's end wakes it (console_queues_wake)
     }
@@ -335,6 +338,38 @@ static void backlog_drain(ConsoleCommandQueue* self) {
     }
 }
 
+// What the first held-back op of `self` waits for, for the log. Queue lock held.
+static void describe_front(ConsoleCommandQueue* self, char* out, usize size) {
+    const BacklogOp* op = backlog_front(&self->backlog);
+    if (!op) {
+        snprintf(out, size, "nothing");
+        return;
+    }
+    static const char* const k_kinds[] = {"lists", "a fence signal", "a fence wait", "a present",
+                                          "a deferred dispatch", "texture uploads"};
+    const char* kind = op->kind < ARRAY_COUNT(k_kinds) ? k_kinds[op->kind] : "?";
+    if (op->kind == BACKLOG_WAIT && op->fence) {
+        snprintf(out, size, "%s for value %llu of a fence at %llu", kind, (unsigned long long)op->value,
+                 (unsigned long long)op->fence->GetCompletedValue());
+    } else if (op->kind == BACKLOG_DEFERRED && op->deferred) {
+        const ConsolePipelineState* pso = op->deferred->pso;
+        const PipelineVariant* v = op->deferred->variant;
+        u64 held_ms = op->held_since ? (shader_wait_now_us() - op->held_since) / 1000 : 0;
+        snprintf(out, size, "%s of program %016llx, its pipeline %s, held %llu ms", kind,
+                 pso && pso->programs[0] ? (unsigned long long)pso->programs[0]->key : 0ull,
+                 !v ? "unknown" : v->state == VARIANT_BUILDING ? "being made"
+                                : v->state == VARIANT_READY    ? "made"
+                                                               : "failed",
+                 (unsigned long long)held_ms);
+    } else if ((op->kind == BACKLOG_EXECUTE || op->kind == BACKLOG_DEFERRED) && op->after_slot != GPU_NO_QUEUE) {
+        snprintf(out, size, "%s after submission %llu of queue slot %u, which is at %llu", kind,
+                 (unsigned long long)op->after, op->after_slot,
+                 (unsigned long long)gpu_queue_completed(op->after_slot));
+    } else {
+        snprintf(out, size, "%s", kind);
+    }
+}
+
 // A new held-back op at the end of the backlog, or nullptr if the work has to go straight to the queue
 // (after draining the backlog: logged, out of memory). Queue lock held.
 static BacklogOp* hold_back(ConsoleCommandQueue* self) {
@@ -358,10 +393,10 @@ static BacklogOp* hold_back(ConsoleCommandQueue* self) {
         LOG_E("d3d12", "out of memory holding back queue work; waiting for the GPU instead");
         backlog_drain(self);
     } else if (b.count == 256) {
-        LOG_W("d3d12",
-              "a queue holds back %u submissions: what the first waits for doesn't come (a fence "
-              "value, the last run of a list submitted again, or the pipeline of a deferred dispatch)",
-              b.count);
+        char what[200];
+        describe_front(self, what, sizeof(what));
+        LOG_W("d3d12", "a queue holds back %u submissions: what the first waits for doesn't come (%s)", b.count,
+              what);
     }
     return op;
 }

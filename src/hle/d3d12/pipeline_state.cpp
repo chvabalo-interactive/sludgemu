@@ -941,9 +941,9 @@ void console_pipeline_report_skip(ConsolePipelineState* pso, bool graphics) {
 // The desktop pipeline of a vertex or mesh pipeline drawn to `o`, described as the warm-up's helpers
 // describe it (gpu/graphics_pipeline.h): drivers take kept blobs (gpu/pipeline_store.h) only for identical
 // descriptions.
-static ID3D12PipelineState* create_graphics(const ConsolePipelineState* pso, const PipelineOutputs& o,
-                                            ID3D12RootSignature* signature, u64 key, HRESULT* result,
-                                            PipelineOrigin* origin) {
+static ID3D12PipelineState* make_graphics(const ConsolePipelineState* pso, const PipelineOutputs& o,
+                                          ID3D12RootSignature* signature, u64 key, HRESULT* result,
+                                          PipelineOrigin* origin) {
     const ShaderBinary& first = pso->programs[0]->binary;
     const ShaderBinary* ps = pso->programs[1] ? &pso->programs[1]->binary : nullptr;
     const D3D12_SHADER_BYTECODE* gs = nullptr;
@@ -964,6 +964,20 @@ static ID3D12PipelineState* create_graphics(const ConsolePipelineState* pso, con
               pso->mesh ? "mesh" : "graphics", (unsigned long)hr, pso->mesh ? "ms" : "vs",
               (unsigned long long)pso->programs[0]->key,
               pso->programs[1] ? (unsigned long long)pso->programs[1]->key : 0ull);
+    return desktop;
+}
+
+static ID3D12PipelineState* create_graphics(const ConsolePipelineState* pso, const PipelineOutputs& o,
+                                            ID3D12RootSignature* signature, u64 key, HRESULT* result,
+                                            PipelineOrigin* origin) {
+    ID3D12PipelineState* desktop = make_graphics(pso, o, signature, key, result, origin);
+    return desktop;
+}
+
+static ID3D12PipelineState* create_mesh(const ConsolePipelineState* pso, const PipelineOutputs& o,
+                                        ID3D12RootSignature* signature, u64 key, HRESULT* result,
+                                        PipelineOrigin* origin) {
+    ID3D12PipelineState* desktop = make_graphics(pso, o, signature, key, result, origin);
     return desktop;
 }
 
@@ -1020,8 +1034,11 @@ static PipelineVariant* add_variant(ConsolePipelineState* pso, const PipelineOut
         v->outputs = key;
         v->state = VARIANT_BUILDING;
         v->builder = builder;
+        v->build_claimed = builder ? 1 : 0; // a builder builds what it adds
         v->wait_ran_out = false;
         v->held = 0;
+        v->hold_rank = 0;
+        v->front = 0;
         v->wanted = false;
         v->done_us = 0;
         v->desktop = nullptr;
@@ -1060,11 +1077,21 @@ struct CompileWant {
     bool urgent;
 };
 
-// Whether something waits for the variant now: a draw or dispatch asked for it (an urgent job), or one
-// came to wait for it while it was being built ahead.
-static bool compile_wanted(void* context) {
+// How much the variant is waited for now (CompilePriority): a queue holds work back for it, or a draw or
+// dispatch asked for it (an urgent job), or one came to wait for it while it was being built ahead.
+static u32 compile_priority(void* context, u64* rank) {
     const CompileWant* w = (const CompileWant*)context;
-    return w->urgent || w->variant->wanted || w->variant->held;
+    // A queue's front goes first; others by when their holds began (held but not ranked yet for a moment:
+    // ranked by its next look).
+    if (w->variant->front) {
+        *rank = 0;
+        return COMPILE_HELD;
+    }
+    if (w->variant->held && w->variant->hold_rank) {
+        *rank = w->variant->hold_rank;
+        return COMPILE_HELD;
+    }
+    return w->urgent || w->variant->wanted ? COMPILE_WANTED : COMPILE_AHEAD;
 }
 
 // Makes the desktop pipeline of an added variant with `signature`, admitted by memory
@@ -1074,19 +1101,25 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
                                             ID3D12RootSignature* signature, ID3DBlob* serialized,
                                             bool urgent) {
     CompileWant want = {v, urgent};
+    u64 key = store_key(pso, v->outputs, serialized);
     for (u32 attempt = 0;; attempt++) {
-        pipeline_compile_begin(compile_wanted, &want);
+        // A pipeline the store keeps is made from its blob in milliseconds, without the compiler's memory:
+        // it doesn't queue behind compiles for admission. (A blob the driver then refuses is compiled
+        // unadmitted, which is rare: kept blobs are checked against the description first.)
+        bool admitted = attempt > 0 || !pipeline_store_has(key);
+        if (admitted)
+            pipeline_compile_begin(compile_priority, &want);
         HRESULT hr = S_OK;
         ID3D12PipelineState* desktop = nullptr;
         // Timed for the pipeline book: the longest of these decide what is made before titles start.
         LARGE_INTEGER start, end, frequency;
         QueryPerformanceCounter(&start);
-        u64 key = store_key(pso, v->outputs, serialized);
         PipelineOrigin origin = PIPELINE_COMPILED;
         if (pso->compute)
             desktop = create_compute(pso, signature, key, &hr, &origin);
         else
-            desktop = create_graphics(pso, v->outputs, signature, key, &hr, &origin);
+            desktop = pso->mesh ? create_mesh(pso, v->outputs, signature, key, &hr, &origin)
+                                : create_graphics(pso, v->outputs, signature, key, &hr, &origin);
         QueryPerformanceCounter(&end);
         QueryPerformanceFrequency(&frequency);
         u32 driver_ms = (u32)((end.QuadPart - start.QuadPart) * 1000 / frequency.QuadPart);
@@ -1099,7 +1132,8 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
             note_compute_pipeline(pso, serialized, driver_ms);
         else if (desktop && serialized)
             note_graphics_pipeline(pso, v->outputs, serialized, driver_ms);
-        pipeline_compile_end();
+        if (admitted)
+            pipeline_compile_end();
         if (desktop || hr != E_OUTOFMEMORY || FAILED(g_device->GetDeviceRemovedReason()))
             return desktop;
         bool final = attempt == PIPELINE_COMPILE_OOM_RETRIES;
@@ -1152,14 +1186,50 @@ struct VariantJob {
 static void remember_variant(const ConsolePipelineState* pso, const PipelineOutputs& key,
                              bool stalled = false);
 
+// A variant may have two jobs (see console_pipeline_front): the first to run builds it.
 static void variant_job(void* context) {
     VariantJob* job = (VariantJob*)context;
-    build_variant(job->pso, job->variant, true);
-    // Only what could be made is built ahead next time: a failure would only fail again.
-    if (job->variant->state == VARIANT_READY)
-        remember_variant(job->pso, job->variant->outputs);
+    if (!InterlockedExchange(&job->variant->build_claimed, 1)) {
+        build_variant(job->pso, job->variant, true);
+        // Only what could be made is built ahead next time: a failure would only fail again.
+        if (job->variant->state == VARIANT_READY)
+            remember_variant(job->pso, job->variant->outputs);
+    }
     console_release(job->pso);
     free(job);
+}
+
+// --- the fronts of queues ----------------------------------------------------------------------------
+//
+// A deferred dispatch at the front of a queue's held-back work keeps all of it back, and the title stands
+// still behind it (its watchdog ends the run after tens of seconds). Its variant's job may wait in the
+// urgent lane behind the longest compiles, with every worker busy compiling or waiting for memory to start
+// a compile, for longer than that. So the variant at a queue's front gets a compile of its own on a thread
+// pool thread, unless a job took it on already, and goes before every other compile (rank 0 in
+// gpu/pipeline_admission.h).
+
+static void CALLBACK front_build(PTP_CALLBACK_INSTANCE, void* context) {
+    variant_job(context);
+}
+
+void console_pipeline_front(ConsolePipelineState* pso, PipelineVariant* v) {
+    if (v->state != VARIANT_BUILDING || v->front || InterlockedExchange(&v->front, 1))
+        return;
+    if (v->build_claimed)
+        return; // a worker builds it: its compile goes first from its next look at admission
+    VariantJob* job = (VariantJob*)malloc(sizeof(VariantJob));
+    if (!job || !console_try_add_ref(pso)) {
+        free(job);
+        return; // its job builds it
+    }
+    job->pso = pso;
+    job->variant = v;
+    if (!TrySubmitThreadpoolCallback(front_build, job, nullptr)) {
+        LOG_W_ONCE("d3d12", "cannot hand a pipeline a queue waits for to a thread of its own (%lu); it waits for "
+                            "a worker", GetLastError());
+        console_release(pso);
+        free(job);
+    }
 }
 
 // Waits until the variant is made or `deadline_us` passes; false if it isn't made by then.
@@ -1190,6 +1260,18 @@ static u64 variant_estimate(const ConsolePipelineState* pso) {
     return pso->programs[0] ? pso->programs[0]->code_size / 10 : 0;
 }
 
+// The order of urgent compute work (gpu_job_queue's estimates: larger first). Variants something asks for
+// go first; then those built ahead that were dispatched in earlier runs, then the others; each band longest
+// first.
+#define URGENT_BAND       (1ull << 21) // estimates (milliseconds) are clamped below this
+#define URGENT_ASKED      (2 * URGENT_BAND)
+#define URGENT_AHEAD_KNOWN URGENT_BAND
+
+static u64 urgent_estimate(const ConsolePipelineState* pso, u64 band) {
+    u64 ms = variant_estimate(pso);
+    return band + (ms < URGENT_BAND ? ms : URGENT_BAND - 1);
+}
+
 // A new variant a draw needs, built on a worker ahead of other work.
 static PipelineVariant* request_variant(ConsolePipelineState* pso, const PipelineOutputs& key) {
     bool added;
@@ -1204,7 +1286,7 @@ static PipelineVariant* request_variant(ConsolePipelineState* pso, const Pipelin
     }
     job->pso = pso;
     job->variant = v;
-    if (!gpu_job_queue(variant_job, job, !pso->compute, variant_estimate(pso))) {
+    if (!gpu_job_queue(variant_job, job, !pso->compute, urgent_estimate(pso, URGENT_ASKED))) {
         console_release(pso);
         free(job);
         finish_variant(v, nullptr, nullptr);
@@ -1432,6 +1514,7 @@ ID3D12PipelineState* console_pipeline_desktop(ConsolePipelineState* pso, const P
 // ends here then, and so does finish_variant's wake, which queues may need: other threads saw the flag
 // set and deferred their dispatches without holding the variant themselves.
 static void hold_variant(PipelineVariant* v) {
+    static volatile LONG64 s_holds; // the ranks
     if (v->held)
         return;
     shader_hold_begin();
@@ -1439,6 +1522,7 @@ static void hold_variant(PipelineVariant* v) {
         shader_hold_end(); // held by another thread meanwhile
         return;
     }
+    v->hold_rank = (u64)InterlockedIncrement64(&s_holds);
     if (v->state != VARIANT_BUILDING && InterlockedExchange(&v->held, 0) != 0) {
         shader_hold_end();
         console_queues_wake();
@@ -1822,17 +1906,16 @@ static u64 pipeline_identity(const ConsolePipelineState* pso) {
 
 struct PrepareJob {
     ConsolePipelineState* pso; // referenced for the job
-    u64 cost;                  // its place in the background queue (prepare_cost)
+    u64 cost;                  // its place in the background queue (prepare_cost), or its estimate as urgent work
+    bool urgent;               // compute pipelines: built as urgent compute work (pipeline_created)
     u32 count;
     PipelineOutputs outputs[KNOWN_PER_PIPELINE];
 };
 
-// Compute pipelines are built ahead of every graphics one: a dispatch waits until its pipeline is made,
-// draws only within their budget (gpu/shader_schedule.h), and a loading screen creates thousands of
-// graphics pipelines that would otherwise come first. Titles create far more compute pipelines than a
-// load dispatches (the driver takes seconds over each of the largest), so those dispatched in earlier
-// runs (`known`) come first, the smallest first; the others after them. Those the driver took a second
-// or more over before (the pipeline book) are slow jobs, which take only some of the workers.
+// Where a pipeline built ahead goes in the background queue (compute pipelines are urgent work instead, see
+// pipeline_created): graphics ones after the programs. For compute, as background work: those dispatched
+// in earlier runs (`known`) first, the smallest first, the others after them; those the driver took a
+// second or more over before (the pipeline book) are slow jobs, which take only some of the workers.
 static u64 prepare_cost(const ConsolePipelineState* pso, bool known) {
     if (!pso->compute)
         return SHADER_GRAPHICS_COST_CLASS;
@@ -1869,9 +1952,14 @@ static void prepare_job(void* context) {
     ConsolePipelineState* pso = job->pso;
     // Runs again once a program not built yet is (its build may wait for memory, or come last as one of
     // the costliest).
-    for (u32 i = 0; i < 2; i++)
-        if (pso->programs[i] && shader_program_then(pso->programs[i], prepare_job, job, job->cost))
+    for (u32 i = 0; i < 2; i++) {
+        if (!pso->programs[i])
+            continue;
+        if (job->urgent)
+            shader_program_hurry(pso->programs[i]);
+        if (shader_program_then(pso->programs[i], prepare_job, job, job->cost, job->urgent))
             return;
+    }
     if (programs_ready(pso) && desktop_signature_exists(pso)) {
         u32 worker = gpu_job_worker();
         for (u32 i = 0; i < job->count; i++) {
@@ -1956,13 +2044,20 @@ static void pipeline_created(ConsolePipelineState* pso) {
     found.count = known_find(pso->identity, found.outputs);
     if (!pso->compute && found.count < KNOWN_PER_PIPELINE)
         found.count = add_book_outputs(pso->identity, found.outputs, found.count);
-    found.cost = prepare_cost(pso, found.count != 0);
+    bool known = found.count != 0;
+    found.cost = prepare_cost(pso, known);
     // Compute pipelines have one variant (no outputs): built as soon as the program is, so the first
-    // dispatch, which waits until its pipeline is made, doesn't also wait for the driver's compile.
+    // dispatch, which waits until its pipeline is made, doesn't also wait for the driver's compile. As
+    // urgent work: titles create their few thousand before the world that dispatches with them, often
+    // while loading, when background work waits for the title (which stands still on the first dispatch
+    // of one not made; the largest take the driver tens of seconds).
     if (!found.count && pso->compute) {
         found.outputs[0] = variant_key(pso, nullptr);
         found.count = 1;
     }
+    found.urgent = pso->compute;
+    if (found.urgent)
+        found.cost = urgent_estimate(pso, known ? URGENT_AHEAD_KNOWN : 0);
     if (!found.count)
         return;
     PrepareJob* job = (PrepareJob*)malloc(sizeof(PrepareJob));
@@ -1974,7 +2069,9 @@ static void pipeline_created(ConsolePipelineState* pso) {
     job->pso = pso;
     if (pso->compute)
         InterlockedIncrement(&g_compute_ahead);
-    if (!gpu_job_queue_background(prepare_job, job, job->cost)) {
+    bool queued = job->urgent ? gpu_job_queue(prepare_job, job, false, job->cost)
+                              : gpu_job_queue_background(prepare_job, job, job->cost);
+    if (!queued) {
         compute_ahead_done(pso);
         console_release(pso);
         free(job);

@@ -116,10 +116,12 @@ void shader_program_hurry(ShaderProgram* program);
 ShaderWaitResult shader_program_wait(ShaderProgram* program, u64 deadline_us);
 
 // For jobs that need `program` built: queues `run(context)` as a background job (at `cost`, see
-// gpu_job_queue_background) once it is (ready or
-// failed) and returns true; false if it already is (or out of memory), and the caller goes on. Jobs
-// never wait for programs on a worker: the worker might be what the program waits for.
-bool shader_program_then(ShaderProgram* program, void (*run)(void* context), void* context, u64 cost = 0);
+// gpu_job_queue_background), or with `urgent` as urgent compute work (`cost` its estimate, see
+// gpu_job_queue), once it is (ready or failed) and returns true; false if it already is (or out of
+// memory), and the caller goes on. Jobs never wait for programs on a worker: the worker might be what the
+// program waits for.
+bool shader_program_then(ShaderProgram* program, void (*run)(void* context), void* context, u64 cost = 0,
+                         bool urgent = false);
 
 // The geometry shader drawing console rectangle lists: each triangle of three rectangle corners
 // becomes the whole rectangle, for vertex shaders exporting `param_mask`. Compiled on first use and
