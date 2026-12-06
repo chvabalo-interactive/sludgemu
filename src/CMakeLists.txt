@@ -184,6 +184,7 @@ add_executable(sludgemu WIN32
     gpu/list_pool.cpp
     gpu/texture_untile.h
     gpu/texture_untile.cpp
+    gpu/depth_plane_pass.cpp
     gpu/indirect_check.h
     gpu/indirect_check.cpp
     gpu/frame_dump.h
@@ -283,6 +284,9 @@ sludge_shader(sludgemu gpu/shaders/frame_dump.hlsl cs_thumbnail cs_6_0 frame_dum
 sludge_shader(sludgemu gpu/shaders/frame_dump.hlsl cs_stats cs_6_0 frame_dump_stats_cs)
 sludge_shader(sludgemu gpu/shaders/frame_dump.hlsl cs_stats cs_6_0 frame_dump_stats_int_cs INTEGER_TEXTURE)
 sludge_shader(sludgemu gpu/shaders/timestamp_convert.hlsl cs_main cs_6_0 timestamp_convert_cs)
+sludge_shader(sludgemu gpu/shaders/depth_plane.hlsl vs_main vs_6_0 depth_plane_vs)
+sludge_shader(sludgemu gpu/shaders/depth_plane.hlsl ps_main ps_6_0 depth_plane_steps_ps STEPS)
+sludge_shader(sludgemu gpu/shaders/depth_plane.hlsl ps_main ps_6_0 depth_plane_floats_ps)
 target_include_directories(sludgemu PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 
 # The shader cache generation: a hash of every source that can change what a translated program comes

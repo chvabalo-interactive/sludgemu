@@ -63,6 +63,12 @@ bool depth_twin_range(const D3D12_BARRIER_SUBRESOURCE_RANGE& s, u32 mips, u32 sl
     return true;
 }
 
+bool depth_twin_range_takes_stencil(const D3D12_BARRIER_SUBRESOURCE_RANGE& s) {
+    if (s.NumMipLevels == 0)
+        return s.IndexOrFirstMipLevel == 0xffffffffu;
+    return s.FirstPlane == 0 && s.NumPlanes >= 2;
+}
+
 // The twin's part of a barrier: plane 0 of `range`.
 static D3D12_BARRIER_SUBRESOURCE_RANGE twin_subresources(const DepthTwinRange& range) {
     if (range.all)
@@ -132,7 +138,7 @@ static D3D12_TEXTURE_BARRIER depth_before_copy(const D3D12_TEXTURE_BARRIER& dept
 // would become every access of its layout, and that doesn't go with every UAV stage (UAV clears). Naming
 // the copies also orders the copy back after the copy in, whatever ran in between.
 void depth_twin_barriers(const DepthTwinPlan& plan, const D3D12_TEXTURE_BARRIER& depth, ID3D12Resource* twin,
-                         const DepthTwinRange& range, DepthTwinBarriers* out) {
+                         ID3D12Resource* stencil, const DepthTwinRange& range, DepthTwinBarriers* out) {
     const D3D12_BARRIER_LAYOUT ua = D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS;
     const D3D12_BARRIER_ACCESS ua_access = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
     D3D12_TEXTURE_BARRIER d = depth;
@@ -192,6 +198,19 @@ void depth_twin_barriers(const DepthTwinPlan& plan, const D3D12_TEXTURE_BARRIER&
         break;
     }
     }
+    // The stencil plane's twin goes along with the depth plane's.
+    if (stencil) {
+        for (u32 i = 0, n = out->before_count; i < n; i++)
+            if (out->before[i].pResource == twin) {
+                out->before[out->before_count] = out->before[i];
+                out->before[out->before_count++].pResource = stencil;
+            }
+        for (u32 i = 0, n = out->after_count; i < n; i++)
+            if (out->after[i].pResource == twin) {
+                out->after[out->after_count] = out->after[i];
+                out->after[out->after_count++].pResource = stencil;
+            }
+    }
 }
 
 void depth_twin_record_copy(ID3D12GraphicsCommandList* list, DepthTwinCopy copy, ID3D12Resource* depth,
@@ -224,6 +243,58 @@ DXGI_FORMAT depth_twin_format(DXGI_FORMAT depth) {
     if (depth == DXGI_FORMAT_R32G8X24_TYPELESS)
         return DXGI_FORMAT_R32_TYPELESS;
     return DXGI_FORMAT_UNKNOWN;
+}
+
+void depth_twin_formats(DXGI_FORMAT depth, bool steps, DXGI_FORMAT* plane, DXGI_FORMAT* stencil) {
+    *stencil = DXGI_FORMAT_UNKNOWN;
+    *plane = depth_twin_format(depth);
+    if (depth == DXGI_FORMAT_R24G8_TYPELESS || depth == DXGI_FORMAT_R32G8X24_TYPELESS) {
+        *stencil = DXGI_FORMAT_R8_TYPELESS;
+        if (depth == DXGI_FORMAT_R24G8_TYPELESS)
+            *plane = steps ? DXGI_FORMAT_R16_TYPELESS : DXGI_FORMAT_R32_TYPELESS;
+    }
+}
+
+bool depth_twin_plane_copies(DXGI_FORMAT depth) {
+    return depth != DXGI_FORMAT_R24G8_TYPELESS;
+}
+
+bool depth_twin_through_layout(ID3D12Device* device, const D3D12_RESOURCE_DESC& depth,
+                               const D3D12_RESOURCE_DESC& plane, DepthTwinThrough* out) {
+    u32 count = (u32)depth.MipLevels * depth.DepthOrArraySize;
+    if (!count || count > DEPTH_TWIN_THROUGH_MAX)
+        return false;
+    u64 stencil_bytes = 0, plane_bytes = 0;
+    // The stencil plane's subresources follow the depth plane's.
+    device->GetCopyableFootprints(&depth, count, count, 0, out->stencil, nullptr, nullptr, &stencil_bytes);
+    u64 base = (stencil_bytes + D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1) &
+               ~(u64)(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1);
+    device->GetCopyableFootprints(&plane, 0, count, base, out->plane, nullptr, nullptr, &plane_bytes);
+    if (stencil_bytes == UINT64_MAX || plane_bytes == UINT64_MAX)
+        return false;
+    out->count = count;
+    out->size = base + plane_bytes;
+    return true;
+}
+
+void depth_twin_record_buffer_copy(ID3D12GraphicsCommandList* list, ID3D12Resource* texture, u32 first,
+                                   ID3D12Resource* buffer, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT* footprints,
+                                   DXGI_FORMAT format, const DepthTwinRange& range, u32 mips, bool to_buffer) {
+    for (u32 slice = range.first_slice; slice < range.first_slice + range.slice_count; slice++) {
+        for (u32 mip = range.first_mip; mip < range.first_mip + range.mip_count; mip++) {
+            u32 i = mip + slice * mips;
+            D3D12_TEXTURE_COPY_LOCATION t = {texture, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+            t.SubresourceIndex = first + i;
+            D3D12_TEXTURE_COPY_LOCATION b = {buffer, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+            b.PlacedFootprint = footprints[i];
+            if (format != DXGI_FORMAT_UNKNOWN)
+                b.PlacedFootprint.Footprint.Format = format;
+            if (to_buffer)
+                list->CopyTextureRegion(&b, 0, 0, 0, &t, nullptr);
+            else
+                list->CopyTextureRegion(&t, 0, 0, 0, &b, nullptr);
+        }
+    }
 }
 
 DXGI_FORMAT depth_twin_view_format(DXGI_FORMAT twin, DXGI_FORMAT view) {
@@ -264,10 +335,9 @@ void depth_twins_report() {
     if (any)
         LOG_I("d3d12",
               "depth textures with UAV access (last 10 s): %ld twins made, %ld copies twin to depth, %ld "
-              "depth to "
-              "twin, %ld UAV views on twins, %ld UAV views kept null (depth-stencil, multisampled, or a view "
-              "the twin "
-              "can't take)",
+              "depth to twin, %ld UAV views on twins, %ld UAV views kept null (multisampled, or a view the "
+              "twin can't take); %ld depth planes drawn from their twins, %ld not given to them",
               c[DEPTH_TWIN_MADE], c[DEPTH_TWIN_COPIES_TO_DEPTH], c[DEPTH_TWIN_COPIES_TO_TWIN],
-              c[DEPTH_TWIN_VIEWS], c[DEPTH_TWIN_VIEWS_NULL]);
+              c[DEPTH_TWIN_VIEWS], c[DEPTH_TWIN_VIEWS_NULL], c[DEPTH_TWIN_PLANE_PASSES],
+              c[DEPTH_TWIN_PLANES_KEPT]);
 }

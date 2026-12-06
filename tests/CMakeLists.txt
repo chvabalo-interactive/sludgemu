@@ -66,6 +66,7 @@ add_executable(sludgemu_tests
     ${PROJECT_SOURCE_DIR}/src/hle/d3d12/view_records.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/d3d12/placed_targets.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/d3d12/depth_twins.cpp
+    ${PROJECT_SOURCE_DIR}/src/gpu/depth_plane_pass.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/d3d12/command_args.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/d3d12/command_fixups.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/d3d12/console_object.cpp
@@ -81,6 +82,9 @@ add_executable(sludgemu_tests
 sludge_shader(sludgemu_tests ../src/gpu/shaders/indirect_check.hlsl cs_main cs_6_0 indirect_check_cs)
 sludge_shader(sludgemu_tests ../src/gpu/shaders/indirect_check.hlsl cs_main cs_6_0 indirect_check_wide_cs
     WIDE_DISPATCH_X)
+sludge_shader(sludgemu_tests ../src/gpu/shaders/depth_plane.hlsl vs_main vs_6_0 depth_plane_vs)
+sludge_shader(sludgemu_tests ../src/gpu/shaders/depth_plane.hlsl ps_main ps_6_0 depth_plane_steps_ps STEPS)
+sludge_shader(sludgemu_tests ../src/gpu/shaders/depth_plane.hlsl ps_main ps_6_0 depth_plane_floats_ps)
 sludge_shader(sludgemu_tests shaders/indirect_test.hlsl cs_main cs_6_0 indirect_test_cs)
 sludge_shader(sludgemu_tests shaders/indirect_test.hlsl ms_main ms_6_5 indirect_test_ms)
 sludge_shader(sludgemu_tests shaders/indirect_test.hlsl vs_main vs_6_0 indirect_test_vs)
