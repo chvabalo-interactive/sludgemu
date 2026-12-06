@@ -187,6 +187,45 @@ static HRESULT WINAPI XSystemGetXboxLiveSandboxId(RuntimeSelf, usize size, char*
     return S_OK;
 }
 
+static HRESULT WINAPI XSystemGetConsoleId(RuntimeSelf, usize size, char* console_id, usize* used) {
+    static const char k_console_id[] = "534C5544.47454D55.00000000.00000001.01";
+    static_assert(sizeof(k_console_id) == 39, "XSystemConsoleIdBytes mismatch");
+    if (!console_id)
+        return E_INVALIDARG;
+    if (size < sizeof(k_console_id))
+        return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+    memcpy(console_id, k_console_id, sizeof(k_console_id));
+    if (used)
+        *used = sizeof(k_console_id);
+    return S_OK;
+}
+
+static HRESULT WINAPI XSystemGetAppSpecificDeviceId(RuntimeSelf, usize size, char* device_id, usize* used) {
+    static const char k_device_id[] = "c2x1ZGdlbXUtZGV2aWNlLWlkLTAwMDAwMDAwMDAwMDA=";
+    static_assert(sizeof(k_device_id) == 45, "XSystemAppSpecificDeviceIdBytes mismatch");
+    if (!device_id)
+        return E_INVALIDARG;
+    if (size < sizeof(k_device_id))
+        return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+    memcpy(device_id, k_device_id, sizeof(k_device_id));
+    if (used)
+        *used = sizeof(k_device_id);
+    return S_OK;
+}
+
+// Offline telemetry events are dropped silently, matching retail offline behavior.
+static HRESULT WINAPI XGameEventWrite(RuntimeSelf, void* user, const char* service_config_id,
+                                      const char* play_session_id, const char* event_name,
+                                      const char* dimensions_json, const char* measurements_json) {
+    (void)user;
+    (void)service_config_id;
+    (void)play_session_id;
+    (void)event_name;
+    (void)dimensions_json;
+    (void)measurements_json;
+    return S_OK;
+}
+
 // --- feature availability ------------------------------------------------------------------------
 
 // Runtime feature areas, numbered as titles pass them.
@@ -232,9 +271,9 @@ static const GUID k_XSystem_iids[] = {
     {0x1861cf2e, 0xe18b, 0x4834, {0xa9, 0xf5, 0xb4, 0xa4, 0xe6, 0xef, 0xb4, 0xcf}},
 };
 static const RuntimeMethod k_XSystem_methods[] = {
-    {3, "XSystemGetConsoleId", nullptr},
+    {3, "XSystemGetConsoleId", (void*)&XSystemGetConsoleId},
     {4, "XSystemGetXboxLiveSandboxId", (void*)&XSystemGetXboxLiveSandboxId},
-    {5, "XSystemGetAppSpecificDeviceId", nullptr},
+    {5, "XSystemGetAppSpecificDeviceId", (void*)&XSystemGetAppSpecificDeviceId},
     {6, "XSystemHandleTrack", nullptr},
     {7, "XSystemIsHandleValid", nullptr},
     {8, "XSystemAllowFullDownloadBandwidth", nullptr},
@@ -321,7 +360,7 @@ static const GUID k_XGameEvent_iids[] = {
     {0xbbfbdcc7, 0xbfe7, 0x409b, {0xa5, 0xca, 0xed, 0xf0, 0x54, 0x96, 0x0b, 0x4d}},
 };
 static const RuntimeMethod k_XGameEvent_methods[] = {
-    {3, "XGameEventWrite", nullptr},
+    {3, "XGameEventWrite", (void*)&XGameEventWrite},
 };
 extern const RuntimeApi g_runtime_api_XGameEvent =
     RUNTIME_API("XGameEvent", &k_XGameEvent_provider, k_XGameEvent_iids, k_XGameEvent_methods);
