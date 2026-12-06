@@ -19,8 +19,8 @@ struct StoreHeader {
     u64 driver;
     u64 key;
     u32 blob_size;
-    u32 unused;
-    u64 checksum; // of the blob
+    u32 part_count; // digest parts following the header (0 in files written before digests)
+    u64 checksum;   // of the parts and the blob
 };
 
 static_assert(sizeof(StoreHeader) == 40, "pipeline store header layout");
@@ -36,16 +36,22 @@ static struct {
     u32 key_count;
     u64 bytes; // of the files held
     volatile long refused;
-} g_store = {false, 0, {}, SRWLOCK_INIT, nullptr, 0, 0, 0, 0};
+    volatile long other_descriptions;
+} g_store = {false, 0, {}, SRWLOCK_INIT, nullptr, 0, 0, 0, 0, 0};
 
-static u64 hash_bytes(const void* data, usize size) {
+#define HASH_BASIS 0xcbf29ce484222325ull
+
+u64 pipeline_digest_bytes(const void* data, usize size, u64 h) {
     const u8* p = (const u8*)data;
-    u64 h = 0xcbf29ce484222325ull;
     for (usize i = 0; i < size; i++) {
         h ^= p[i];
         h *= 0x100000001b3ull;
     }
     return h;
+}
+
+static u64 hash_bytes(const void* data, usize size) {
+    return pipeline_digest_bytes(data, size, HASH_BASIS);
 }
 
 // --- the key set (under g_store.lock) ------------------------------------------------------------------
@@ -229,8 +235,9 @@ void pipeline_store_usage(u32* count, u64* bytes) {
     ReleaseSRWLockShared(&g_store.lock);
 }
 
-// The blob kept for `key` (malloc'ed; nullptr if none or damaged, which is then deleted).
-static u8* load(u64 key, u32* size) {
+// The blob kept for `key` (malloc'ed; nullptr if none or damaged, which is then deleted), and the digest
+// it was made from (`parts`, PIPELINE_DIGEST_PARTS; *has_parts false for files without one).
+static u8* load(u64 key, u32* size, u64* parts, bool* has_parts) {
     wchar_t path[MAX_PATH];
     blob_path(path, key, L".pso");
     HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
@@ -248,9 +255,12 @@ static u8* load(u64 key, u32* size) {
     StoreHeader h = {};
     if (whole)
         memcpy(&h, file, sizeof(h));
-    u32 blob = whole ? (u32)(file_size.QuadPart - sizeof(h)) : 0;
+    usize parts_size = (h.part_count == PIPELINE_DIGEST_PARTS ? PIPELINE_DIGEST_PARTS : 0) * sizeof(u64);
+    usize rest = whole ? (usize)file_size.QuadPart - sizeof(h) : 0;
+    u32 blob = rest >= parts_size ? (u32)(rest - parts_size) : 0;
     if (!whole || h.magic != STORE_MAGIC || h.format != STORE_FORMAT || h.driver != g_store.driver ||
-        h.key != key || h.blob_size != blob || h.checksum != hash_bytes(file + sizeof(h), blob)) {
+        h.key != key || h.blob_size != blob || (h.part_count && !parts_size) || !blob ||
+        h.checksum != hash_bytes(file + sizeof(h), rest)) {
         free(file);
         if (whole) {
             DeleteFileW(path);
@@ -260,7 +270,10 @@ static u8* load(u64 key, u32* size) {
         }
         return nullptr;
     }
-    memmove(file, file + sizeof(h), blob);
+    *has_parts = parts_size != 0;
+    if (parts_size)
+        memcpy(parts, file + sizeof(h), parts_size);
+    memmove(file, file + sizeof(h) + parts_size, blob);
     *size = blob;
     return file;
 }
@@ -280,7 +293,7 @@ static void drop(u64 key) {
     ReleaseSRWLockExclusive(&g_store.lock);
 }
 
-static void keep(u64 key, ID3D12PipelineState* pso) {
+static void keep(u64 key, const PipelineDigest& digest, ID3D12PipelineState* pso) {
     ID3DBlob* blob = nullptr;
     if (FAILED(pso->GetCachedBlob(&blob)) || !blob)
         return;
@@ -289,13 +302,10 @@ static void keep(u64 key, ID3D12PipelineState* pso) {
         blob->Release();
         return;
     }
-    StoreHeader h = {STORE_MAGIC,
-                     STORE_FORMAT,
-                     g_store.driver,
-                     key,
-                     (u32)blob_size,
-                     0,
-                     hash_bytes(blob->GetBufferPointer(), blob_size)};
+    u64 checksum = pipeline_digest_bytes(blob->GetBufferPointer(), blob_size,
+                                         hash_bytes(digest.parts, sizeof(digest.parts)));
+    StoreHeader h = {STORE_MAGIC,    STORE_FORMAT,          g_store.driver, key,
+                     (u32)blob_size, PIPELINE_DIGEST_PARTS, checksum};
     // Written whole under a name of this thread's, then renamed: readers (other processes too) see the
     // old file or the new one, never a part.
     wchar_t temp[MAX_PATH], path[MAX_PATH], suffix[40];
@@ -306,7 +316,10 @@ static void keep(u64 key, ID3D12PipelineState* pso) {
     HANDLE f = CreateFileW(temp, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f != INVALID_HANDLE_VALUE) {
         DWORD written = 0, more = 0;
+        DWORD parts = 0;
         ok = WriteFile(f, &h, sizeof(h), &written, nullptr) && written == sizeof(h) &&
+             WriteFile(f, digest.parts, sizeof(digest.parts), &parts, nullptr) &&
+             parts == sizeof(digest.parts) &&
              WriteFile(f, blob->GetBufferPointer(), (DWORD)blob_size, &more, nullptr) && more == blob_size;
         CloseHandle(f);
         ok = ok && MoveFileExW(temp, path, MOVEFILE_REPLACE_EXISTING);
@@ -322,12 +335,32 @@ static void keep(u64 key, ID3D12PipelineState* pso) {
     }
     AcquireSRWLockExclusive(&g_store.lock);
     if (!keys_has(key))
-        g_store.bytes += sizeof(h) + blob_size;
+        g_store.bytes += sizeof(h) + sizeof(digest.parts) + blob_size;
     keys_add(key);
     ReleaseSRWLockExclusive(&g_store.lock);
 }
 
-HRESULT pipeline_store_make(u64 key,
+// Names the parts of a kept description that differ from `now` (a few times).
+static void report_other_description(u64 key, const u64* kept, const PipelineDigest& now) {
+    if (InterlockedIncrement(&g_store.other_descriptions) > 8)
+        return;
+    char names[160];
+    usize at = 0;
+    names[0] = 0;
+    for (u32 i = 0; i < PIPELINE_DIGEST_PARTS && at < sizeof(names); i++) {
+        if (kept[i] == now.parts[i])
+            continue;
+        int n =
+            snprintf(names + at, sizeof(names) - at, "%s%s", at ? ", " : "", now.names ? now.names[i] : "?");
+        at += n > 0 ? (usize)n : 0;
+    }
+    LOG_W("gpu",
+          "pipeline store: kept pipeline %016llx was made from another description (%s differ); it is "
+          "compiled again",
+          (unsigned long long)key, names);
+}
+
+HRESULT pipeline_store_make(u64 key, const PipelineDigest& digest,
                             HRESULT (*create)(void* context, const D3D12_CACHED_PIPELINE_STATE& cached,
                                               ID3D12PipelineState** out),
                             void* context, ID3D12PipelineState** out, PipelineOrigin* origin) {
@@ -336,7 +369,16 @@ HRESULT pipeline_store_make(u64 key,
     bool use = key && pipeline_store_has(key);
     if (use) {
         u32 size = 0;
-        u8* blob = load(key, &size);
+        u64 parts[PIPELINE_DIGEST_PARTS];
+        bool has_parts = false;
+        u8* blob = load(key, &size, parts, &has_parts);
+        if (blob && has_parts && memcmp(parts, digest.parts, sizeof(parts)) != 0) {
+            // Not the driver's to refuse: kept anew below, for this description.
+            report_other_description(key, parts, digest);
+            free(blob);
+            blob = nullptr;
+            *origin = PIPELINE_REFUSED;
+        }
         if (blob) {
             D3D12_CACHED_PIPELINE_STATE cached = {blob, size};
             HRESULT hr = create(context, cached, out);
@@ -363,7 +405,7 @@ HRESULT pipeline_store_make(u64 key,
     D3D12_CACHED_PIPELINE_STATE none = {};
     HRESULT hr = create(context, none, out);
     if (SUCCEEDED(hr) && key && g_store.open)
-        keep(key, *out);
+        keep(key, digest, *out);
     return hr;
 }
 
@@ -379,8 +421,32 @@ static HRESULT create_compute(void* context, const D3D12_CACHED_PIPELINE_STATE& 
     return m->device->CreateComputePipelineState(&m->desc, IID_PPV_ARGS(out));
 }
 
+// {6f3c2a51-8d04-4b7e-9c1a-5e2d7b40f913}: the private data a root signature's digest is kept as.
+static const GUID k_signature_digest = {
+    0x6f3c2a51, 0x8d04, 0x4b7e, {0x9c, 0x1a, 0x5e, 0x2d, 0x7b, 0x40, 0xf9, 0x13}};
+
+void pipeline_note_signature(ID3D12RootSignature* signature, const void* serialized, usize size) {
+    u64 digest = hash_bytes(serialized, size);
+    signature->SetPrivateData(k_signature_digest, sizeof(digest), &digest);
+}
+
+u64 pipeline_digest_signature(ID3D12RootSignature* signature) {
+    u64 digest = 0;
+    UINT size = sizeof(digest);
+    if (!signature || FAILED(signature->GetPrivateData(k_signature_digest, &size, &digest)) ||
+        size != sizeof(digest))
+        return 0;
+    return digest;
+}
+
 HRESULT pipeline_store_make_compute(ID3D12Device* device, const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc,
                                     u64 key, ID3D12PipelineState** out, PipelineOrigin* origin) {
+    static const char* const k_names[PIPELINE_DIGEST_PARTS] = {"compute shader", "", "", "", "", "",
+                                                               "root signature"};
+    PipelineDigest digest = {};
+    digest.parts[0] = hash_bytes(desc.CS.pShaderBytecode, desc.CS.BytecodeLength);
+    digest.parts[PIPELINE_DIGEST_SIGNATURE] = pipeline_digest_signature(desc.pRootSignature);
+    digest.names = k_names;
     ComputeMake m = {device, desc};
-    return pipeline_store_make(key, create_compute, &m, out, origin);
+    return pipeline_store_make(key, digest, create_compute, &m, out, origin);
 }

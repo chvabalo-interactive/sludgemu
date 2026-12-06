@@ -10,6 +10,7 @@
 #include "common/log.h"
 #include "gpu/address_directory.h"
 #include "gpu/gpu.h"
+#include "gpu/pipeline_store.h"
 #include "gpu/static_samplers.h"
 #include "hle/d3d12/d3d12_objects.h"
 #include "hle/d3d12/d3d12_tables.h"
@@ -418,6 +419,7 @@ static HRESULT create_desktop_signature(ConsoleRootSignature* rs, const SamplerS
         blob->Release();
         return hr;
     }
+    pipeline_note_signature(*out, blob->GetBufferPointer(), blob->GetBufferSize());
     // Kept: the pipeline book stores it, so that pipelines can be made again before titles start.
     *serialized = blob;
     return hr;

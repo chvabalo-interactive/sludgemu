@@ -1,7 +1,7 @@
 // The pipeline store on the machine's GPU: a compute pipeline is compiled and kept, then made from its
-// kept blob; a blob kept under the key of another pipeline is refused by the driver, deleted and the
-// pipeline compiled again; a damaged file is never handed to the driver; stores of other drivers are
-// removed when the store opens. Skipped without a D3D12 device.
+// kept blob; a blob kept under the key of another pipeline (made from another description) isn't handed to
+// the driver: deleted, and the pipeline compiled again; a damaged file is never handed to the driver; stores
+// of other drivers are removed when the store opens. Skipped without a D3D12 device.
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -139,15 +139,15 @@ void test_pipeline_store() {
     pipeline_store_usage(&count, &bytes);
     CHECK(count == 1 && bytes > 0);
 
-    // Another pipeline's blob under b's key (a copy of a's file): the driver refuses it, b is compiled
-    // and kept, and made from its own blob next time.
+    // Another pipeline's blob under b's key (a copy of a's file): its digest names another description, so
+    // b is compiled and kept, and made from its own blob next time.
     wchar_t path_a[MAX_PATH], path_b[MAX_PATH];
     _snwprintf(path_a, MAX_PATH, L"%spipelines\\%016llx\\%016llx.pso", shader_cache_folder(),
                (unsigned long long)driver, (unsigned long long)key_a);
     _snwprintf(path_b, MAX_PATH, L"%spipelines\\%016llx\\%016llx.pso", shader_cache_folder(),
                (unsigned long long)driver, (unsigned long long)key_b);
     CHECK(GetFileAttributesW(path_a) != INVALID_FILE_ATTRIBUTES);
-    // The header names its key: patched to b's, so only the driver can tell.
+    // The header names its key: patched to b's.
     HANDLE f = CreateFileW(path_a, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
     DWORD size = GetFileSize(f, nullptr), read = 0;
     u8* file = (u8*)malloc(size);
@@ -162,12 +162,8 @@ void test_pipeline_store() {
     pipeline_store_close();
     pipeline_store_open(driver);
     CHECK(pipeline_store_has(key_a) && pipeline_store_has(key_b));
-    CHECK(make(g.device, db, key_b, &origin));
-    // Some drivers take any blob that names the same shader stage; then it is "from the store".
-    printf("pipeline store: a foreign blob was %s\n", origin == PIPELINE_REFUSED ? "refused" : "taken");
-    CHECK(origin == PIPELINE_REFUSED || origin == PIPELINE_FROM_STORE);
-    if (origin == PIPELINE_REFUSED)
-        CHECK(make(g.device, db, key_b, &origin) && origin == PIPELINE_FROM_STORE);
+    CHECK(make(g.device, db, key_b, &origin) && origin == PIPELINE_REFUSED);
+    CHECK(make(g.device, db, key_b, &origin) && origin == PIPELINE_FROM_STORE);
 
     // A damaged file (one byte of the blob flipped): deleted unread by the driver, compiled again.
     f = CreateFileW(path_a, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);

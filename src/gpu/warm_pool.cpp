@@ -627,6 +627,8 @@ static WarmStatus make(ID3D12Device* device, const WarmList& list, u32 i, u32* m
     ID3D12RootSignature* rs = nullptr;
     WarmStatus status = WARM_BAD_SIGNATURE;
     HRESULT made = device->CreateRootSignature(0, e.signature, e.signature_size, IID_PPV_ARGS(&rs));
+    if (SUCCEEDED(made))
+        pipeline_note_signature(rs, e.signature, e.signature_size);
     if (FAILED(made) && no_verdict(device, made))
         status = WARM_LATER;
     if (SUCCEEDED(made) && e.fixed) {

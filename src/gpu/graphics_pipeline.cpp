@@ -412,11 +412,68 @@ static HRESULT create_described(void* context, const D3D12_CACHED_PIPELINE_STATE
     return g_device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(out));
 }
 
+static u64 digest_shader(const D3D12_SHADER_BYTECODE& code) {
+    return code.BytecodeLength ? pipeline_digest_bytes(code.pShaderBytecode, code.BytecodeLength, 1) : 0;
+}
+
+template <typename T> static u64 digest_value(const T& value, u64 h) {
+    return pipeline_digest_bytes(&value, sizeof(value), h);
+}
+
+// What a description says, part by part, without its pointers (gpu/pipeline_store.h).
+static void digest_described(const GraphicsPipelineDesc& desc, PipelineDigest* out) {
+    static const char* const k_names[PIPELINE_DIGEST_PARTS] = {
+        "vertex or mesh shader", "pixel shader", "geometry shader", "input layout",
+        "fixed state",           "outputs",      "root signature"};
+    memset(out, 0, sizeof(*out));
+    out->names = k_names;
+    if (desc.mesh) {
+        const MeshPipelineStream& s = desc.stream;
+        out->parts[PIPELINE_DIGEST_SIGNATURE] = pipeline_digest_signature(s.signature.value);
+        out->parts[0] = digest_shader(s.ms.value);
+        out->parts[1] = digest_shader(s.ps.value);
+        u64 h = digest_value(s.blend.value, 2);
+        h = digest_value(s.sample_mask.value, h);
+        h = digest_value(s.rasterizer.value, h);
+        out->parts[4] = digest_value(s.depth_stencil.value, h);
+        h = digest_value(s.targets.value, 3);
+        h = digest_value(s.depth_format.value, h);
+        out->parts[5] = digest_value(s.samples.value, h);
+        return;
+    }
+    const D3D12_GRAPHICS_PIPELINE_STATE_DESC& d = desc.vertex;
+    out->parts[PIPELINE_DIGEST_SIGNATURE] = pipeline_digest_signature(d.pRootSignature);
+    out->parts[0] = digest_shader(d.VS);
+    out->parts[1] = digest_shader(d.PS);
+    out->parts[2] = digest_shader(d.GS);
+    u64 h = 4;
+    for (u32 i = 0; i < d.InputLayout.NumElements; i++) {
+        const D3D12_INPUT_ELEMENT_DESC& e = d.InputLayout.pInputElementDescs[i];
+        u32 fields[6] = {e.SemanticIndex,     (u32)e.Format,         e.InputSlot,
+                         e.AlignedByteOffset, (u32)e.InputSlotClass, e.InstanceDataStepRate};
+        h = digest_value(fields, h);
+        h = pipeline_digest_bytes(e.SemanticName, strlen(e.SemanticName) + 1, h);
+    }
+    out->parts[3] = h;
+    h = digest_value(d.BlendState, 5);
+    h = digest_value(d.SampleMask, h);
+    h = digest_value(d.RasterizerState, h);
+    h = digest_value(d.DepthStencilState, h);
+    h = digest_value(d.IBStripCutValue, h);
+    out->parts[4] = digest_value(d.PrimitiveTopologyType, h);
+    h = digest_value(d.NumRenderTargets, 6);
+    h = digest_value(d.RTVFormats, h);
+    h = digest_value(d.DSVFormat, h);
+    out->parts[5] = digest_value(d.SampleDesc, h);
+}
+
 HRESULT graphics_pipeline_create(const GraphicsPipelineDesc& desc, u64 key, ID3D12PipelineState** out,
                                  PipelineOrigin* origin) {
     *out = nullptr;
     *origin = PIPELINE_COMPILED;
     if (desc.mesh ? !g_device2 : !g_device)
         return E_NOINTERFACE;
-    return pipeline_store_make(key, create_described, (void*)&desc, out, origin);
+    PipelineDigest digest;
+    digest_described(desc, &digest);
+    return pipeline_store_make(key, digest, create_described, (void*)&desc, out, origin);
 }

@@ -35,17 +35,38 @@ void pipeline_store_close();
 // Whether the store holds a pipeline (false while closed).
 bool pipeline_store_has(u64 key);
 
+// What a pipeline was described from, part by part (hashes; unused parts 0), kept with its blob: a kept
+// pipeline whose description differs isn't handed to the driver (which would refuse it), and the parts
+// that differ are named (a key that covers less than the description does).
+#define PIPELINE_DIGEST_PARTS     7
+#define PIPELINE_DIGEST_SIGNATURE (PIPELINE_DIGEST_PARTS - 1) // the root signature's part, in every digest
+struct PipelineDigest {
+    u64 parts[PIPELINE_DIGEST_PARTS];
+    const char* const* names; // of the parts, for reports
+};
+
+// A hash of bytes, for digests.
+u64 pipeline_digest_bytes(const void* data, usize size, u64 h);
+
+// Notes on desktop root signature `signature` what it was made from (its serialized form), for the digests
+// of pipelines made with it (pipeline_digest_signature). Every root signature pipelines are made with goes
+// through here once it is created.
+void pipeline_note_signature(ID3D12RootSignature* signature, const void* serialized, usize size);
+// What pipeline_note_signature noted on `signature` (0: nothing).
+u64 pipeline_digest_signature(ID3D12RootSignature* signature);
+
 // How a pipeline was made through the store.
 enum PipelineOrigin : u8 {
     PIPELINE_COMPILED,   // compiled (no blob kept, or the store is closed)
     PIPELINE_FROM_STORE, // made from its kept blob
-    PIPELINE_REFUSED,    // the driver refused its kept blob (deleted); compiled
+    PIPELINE_REFUSED,    // its kept blob was made from another description, or the driver refused it
+                         // (deleted); compiled
 };
 
-// Makes a pipeline with `create(context, cached)`, which creates it from its description with `cached`
-// as its cached blob (empty: compile): first from the blob kept for `key` (0: none), then without, keeping
-// the blob of a pipeline compiled. Returns what the last create returned.
-HRESULT pipeline_store_make(u64 key,
+// Makes a pipeline with `create(context, cached)`, which creates it from its description (`digest`) with
+// `cached` as its cached blob (empty: compile): first from the blob kept for `key` (0: none), then without,
+// keeping the blob of a pipeline compiled. Returns what the last create returned.
+HRESULT pipeline_store_make(u64 key, const PipelineDigest& digest,
                             HRESULT (*create)(void* context, const D3D12_CACHED_PIPELINE_STATE& cached,
                                               ID3D12PipelineState** out),
                             void* context, ID3D12PipelineState** out, PipelineOrigin* origin);
