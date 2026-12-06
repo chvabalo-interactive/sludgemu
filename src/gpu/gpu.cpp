@@ -182,6 +182,68 @@ static ID3D12Fence* g_removal_fence = nullptr;
 static HANDLE g_removal_event = nullptr;
 static HANDLE g_removal_wait = nullptr;
 
+static const char* breadcrumb_op_name(D3D12_AUTO_BREADCRUMB_OP op) {
+    switch (op) {
+    case D3D12_AUTO_BREADCRUMB_OP_SETMARKER:
+        return "SETMARKER";
+    case D3D12_AUTO_BREADCRUMB_OP_BEGINEVENT:
+        return "BEGINEVENT";
+    case D3D12_AUTO_BREADCRUMB_OP_ENDEVENT:
+        return "ENDEVENT";
+    case D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED:
+        return "DRAWINSTANCED";
+    case D3D12_AUTO_BREADCRUMB_OP_DRAWINDEXEDINSTANCED:
+        return "DRAWINDEXEDINSTANCED";
+    case D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT:
+        return "EXECUTEINDIRECT";
+    case D3D12_AUTO_BREADCRUMB_OP_DISPATCH:
+        return "DISPATCH";
+    case D3D12_AUTO_BREADCRUMB_OP_COPYBUFFERREGION:
+        return "COPYBUFFERREGION";
+    case D3D12_AUTO_BREADCRUMB_OP_COPYTEXTUREREGION:
+        return "COPYTEXTUREREGION";
+    case D3D12_AUTO_BREADCRUMB_OP_COPYRESOURCE:
+        return "COPYRESOURCE";
+    case D3D12_AUTO_BREADCRUMB_OP_COPYTILES:
+        return "COPYTILES";
+    case D3D12_AUTO_BREADCRUMB_OP_RESOLVESUBRESOURCE:
+        return "RESOLVESUBRESOURCE";
+    case D3D12_AUTO_BREADCRUMB_OP_CLEARRENDERTARGETVIEW:
+        return "CLEARRENDERTARGETVIEW";
+    case D3D12_AUTO_BREADCRUMB_OP_CLEARUNORDEREDACCESSVIEW:
+        return "CLEARUNORDEREDACCESSVIEW";
+    case D3D12_AUTO_BREADCRUMB_OP_CLEARDEPTHSTENCILVIEW:
+        return "CLEARDEPTHSTENCILVIEW";
+    case D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER:
+        return "RESOURCEBARRIER";
+    case D3D12_AUTO_BREADCRUMB_OP_EXECUTEBUNDLE:
+        return "EXECUTEBUNDLE";
+    case D3D12_AUTO_BREADCRUMB_OP_PRESENT:
+        return "PRESENT";
+    case D3D12_AUTO_BREADCRUMB_OP_RESOLVEQUERYDATA:
+        return "RESOLVEQUERYDATA";
+    case D3D12_AUTO_BREADCRUMB_OP_WRITEBUFFERIMMEDIATE:
+        return "WRITEBUFFERIMMEDIATE";
+    case D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH:
+        return "DISPATCHMESH";
+    case D3D12_AUTO_BREADCRUMB_OP_BARRIER:
+        return "BARRIER";
+    case D3D12_AUTO_BREADCRUMB_OP_BEGIN_COMMAND_LIST:
+        return "BEGIN_COMMAND_LIST";
+    default:
+        return "OP";
+    }
+}
+
+static const wchar_t* breadcrumb_context(const D3D12_AUTO_BREADCRUMB_NODE1* n, u32 index) {
+    if (!n->pBreadcrumbContexts)
+        return nullptr;
+    for (u32 c = 0; c < n->BreadcrumbContextsCount; c++)
+        if (n->pBreadcrumbContexts[c].BreadcrumbIndex == index)
+            return n->pBreadcrumbContexts[c].pContextString;
+    return nullptr;
+}
+
 // Unfinished command lists (with the operations around where each stopped) and the GPU page fault.
 static void log_dred(ID3D12Device* device) {
     ID3D12DeviceRemovedExtendedData1* dred = nullptr;
@@ -197,9 +259,29 @@ static void log_dred(ID3D12Device* device) {
                   "  list %p (%ls) on queue %p (%ls) stopped after %u of %u operations:", n->pCommandList,
                   n->pCommandListDebugNameW ? n->pCommandListDebugNameW : L"", n->pCommandQueue,
                   n->pCommandQueueDebugNameW ? n->pCommandQueueDebugNameW : L"", done, n->BreadcrumbCount);
-            u32 from = done > 4 ? done - 4 : 0;
-            for (u32 i = from; i < n->BreadcrumbCount && i <= done + 2; i++)
-                LOG_E("gpu", "    %s operation %u: %d", i == done ? ">" : " ", i, (int)n->pCommandHistory[i]);
+            u32 from = done > 12 ? done - 12 : 0;
+            if (n->pBreadcrumbContexts) {
+                const D3D12_DRED_BREADCRUMB_CONTEXT* last = nullptr;
+                for (u32 c = 0; c < n->BreadcrumbContextsCount; c++) {
+                    const D3D12_DRED_BREADCRUMB_CONTEXT& ctx = n->pBreadcrumbContexts[c];
+                    if (ctx.BreadcrumbIndex <= done && ctx.pContextString &&
+                        (!last || ctx.BreadcrumbIndex >= last->BreadcrumbIndex))
+                        last = &ctx;
+                }
+                if (last && last->BreadcrumbIndex < from)
+                    LOG_E("gpu", "    last marker before stop (op %u): %ls", last->BreadcrumbIndex,
+                          last->pContextString);
+            }
+            for (u32 i = from; i < n->BreadcrumbCount && i <= done + 4; i++) {
+                D3D12_AUTO_BREADCRUMB_OP op = n->pCommandHistory[i];
+                const wchar_t* ctx = breadcrumb_context(n, i);
+                if (ctx)
+                    LOG_E("gpu", "    %s operation %u: %s (%d) -- %ls", i == done ? ">" : " ", i,
+                          breadcrumb_op_name(op), (int)op, ctx);
+                else
+                    LOG_E("gpu", "    %s operation %u: %s (%d)", i == done ? ">" : " ", i,
+                          breadcrumb_op_name(op), (int)op);
+            }
         }
     }
     D3D12_DRED_PAGE_FAULT_OUTPUT1 fault = {};
@@ -267,6 +349,7 @@ static BOOL CALLBACK create_device(PINIT_ONCE, void*, void**) {
         if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&dred)))) {
             dred->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
             dred->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+            dred->SetBreadcrumbContextEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
             dred->Release();
             LOG_I("gpu", "device removal reports (DRED) enabled");
         } else {

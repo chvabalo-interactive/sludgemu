@@ -1,9 +1,12 @@
 #include "hle/d3d12/deferred_dispatch.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 
 #include "gpu/gpu.h"
+#include "gpu/shader_programs.h"
 #include "hle/d3d12/barriers.h"
 
 DeferredDispatch* deferred_dispatch_capture(ConsoleCommandList* list, const PipelineRequest& request) {
@@ -106,6 +109,18 @@ bool deferred_dispatch_record(const DeferredDispatch* d, ID3D12GraphicsCommandLi
     if (d->predication)
         l->SetPredication(d->predication, d->predication_offset, d->predication_op);
     list_emit_user_data(l, false, d->user_data);
+    if (gpu_options().dred || gpu_options().debug_layer) {
+        u64 k0 = d->pso && d->pso->programs[0] ? d->pso->programs[0]->key : 0ull;
+        wchar_t buf[128];
+        if (d->signature)
+            _snwprintf(buf, ARRAY_COUNT(buf), L"DEF EI %016llx (max=%u)", (unsigned long long)k0,
+                       d->max_count);
+        else
+            _snwprintf(buf, ARRAY_COUNT(buf), L"DEF CS %016llx (%ux%ux%u)", (unsigned long long)k0,
+                       d->groups[0], d->groups[1], d->groups[2]);
+        buf[ARRAY_COUNT(buf) - 1] = 0;
+        l->SetMarker(0, buf, (UINT)((wcslen(buf) + 1) * sizeof(wchar_t)));
+    }
     if (d->signature)
         l->ExecuteIndirect(d->signature, d->max_count, d->arguments, d->arguments_offset, d->count,
                            d->count_offset);
