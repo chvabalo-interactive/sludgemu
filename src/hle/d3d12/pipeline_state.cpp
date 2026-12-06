@@ -2311,6 +2311,9 @@ static void compute_ahead_done(const ConsolePipelineState* pso) {
     }
 }
 
+#define SPECULATIVE_COMPUTE_DXIL_MAX (128u << 10)
+static volatile long g_deferred_large_compute;
+
 static void prepare_job(void* context) {
     PrepareJob* job = (PrepareJob*)context;
     ConsolePipelineState* pso = job->pso;
@@ -2346,18 +2349,27 @@ static void prepare_job(void* context) {
                       pso->programs[1] ? (unsigned long long)pso->programs[1]->key : 0ull);
                 continue;
             }
-            // Uncached giant compute shaders (>= 1 MiB DXIL) can commit several GiB inside the driver
-            // compiler: record them in the pipeline book for isolated out-of-process warm-up (with its
-            // per-helper commit cap), and only compile them in-process if a dispatch actually uses them.
-            if (pso->compute && pso->programs[0] && pso->programs[0]->binary.dxil_size >= (1u << 20) &&
+            // Large uncached compute shaders (>= 128 KiB DXIL) can commit gigabytes inside the driver
+            // compiler and stall background lanes: record them in the pipeline book for isolated
+            // out-of-process warm-up (with its per-helper commit cap and clean process teardown), and
+            // only compile them in-process if a dispatch actually uses them.
+            if (pso->compute && pso->programs[0] &&
+                pso->programs[0]->binary.dxil_size >= SPECULATIVE_COMPUTE_DXIL_MAX &&
                 (!key || !pipeline_store_has(key))) {
                 if (serialized)
                     note_compute_pipeline(pso, serialized, 0);
-                LOG_I("d3d12",
-                      "deferring speculative compile of large compute pipeline %016llx (program %016llx, "
-                      "%u KiB DXIL) until warm-up or first dispatch",
-                      (unsigned long long)key, (unsigned long long)pso->programs[0]->key,
-                      (unsigned)(pso->programs[0]->binary.dxil_size >> 10));
+                long deferred = InterlockedIncrement(&g_deferred_large_compute);
+                if (deferred <= 8)
+                    LOG_I("d3d12",
+                          "deferring speculative compile of large compute pipeline %016llx (program %016llx, "
+                          "%u KiB DXIL) until warm-up or first dispatch",
+                          (unsigned long long)key, (unsigned long long)pso->programs[0]->key,
+                          (unsigned)(pso->programs[0]->binary.dxil_size >> 10));
+                else if ((deferred % 256) == 0)
+                    LOG_I("d3d12",
+                          "deferred %ld speculative uncached compute pipeline compiles (>= 128 KiB DXIL) for "
+                          "warm-up or first dispatch",
+                          deferred);
                 continue;
             }
             bool added;
