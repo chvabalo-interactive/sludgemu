@@ -902,6 +902,23 @@ bool pipeline_book_has_identity(u64 identity) {
     return has;
 }
 
+bool pipeline_book_any_entry(u64 identity, bool (*predicate)(u64 id)) {
+    if (!predicate)
+        return false;
+    AcquireSRWLockShared(&g_book.lock);
+    bool match = false;
+    if (g_book.open && g_book.book.index_size) {
+        for (u32 slot = home_slot(&g_book.book, identity); g_book.book.index[slot] && !match;
+             slot = (slot + 1) & (g_book.book.index_size - 1)) {
+            const BookPipeline& p = g_book.book.pipelines[g_book.book.index[slot] - 1];
+            if (p.identity == identity && predicate(book_entry_id(p)))
+                match = true;
+        }
+    }
+    ReleaseSRWLockShared(&g_book.lock);
+    return match;
+}
+
 bool pipeline_book_needs_signature(u64 hash, u32 size) {
     if (!size || size > BOOK_SIGNATURE_MAX)
         return false;

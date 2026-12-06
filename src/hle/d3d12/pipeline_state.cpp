@@ -2001,7 +2001,7 @@ static u64 prepare_cost(const ConsolePipelineState* pso, bool known) {
     }
     PipelineOutputs empty = {};
     u64 key = serialized ? store_key(pso, empty, serialized) : 0;
-    if (key && pipeline_store_has(key))
+    if ((key && pipeline_store_has(key)) || pipeline_book_any_entry(pso->identity, pipeline_store_has))
         return 0;
     u64 span = SHADER_GRAPHICS_COST_CLASS / 2;
     u64 size = pso->programs[0] ? pso->programs[0]->code_size : 0;
