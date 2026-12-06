@@ -177,27 +177,21 @@ static bool dred_markers_on() {
     return o.dred || o.debug_layer;
 }
 
-static void emit_dred_marker(ID3D12GraphicsCommandList* l, const wchar_t* text) {
-    if (l && text)
-        l->SetMarker(0, text, (UINT)((wcslen(text) + 1) * sizeof(wchar_t)));
-}
-
 static void emit_pipeline_marker(ID3D12GraphicsCommandList* l, const char* kind,
                                  const ConsolePipelineState* pso, u32 a, u32 b, u32 c, bool dims) {
     if (!dred_markers_on() || !l)
         return;
     u64 k0 = pso && pso->programs[0] ? pso->programs[0]->key : 0ull;
     u64 k1 = pso && pso->programs[1] ? pso->programs[1]->key : 0ull;
-    wchar_t buf[128];
+    char buf[96];
     if (dims)
-        _snwprintf(buf, ARRAY_COUNT(buf), L"%hs %016llx (%ux%ux%u)", kind, (unsigned long long)k0, a, b, c);
+        snprintf(buf, sizeof(buf), "%s %016llx (%ux%ux%u)", kind, (unsigned long long)k0, a, b, c);
     else if (k1)
-        _snwprintf(buf, ARRAY_COUNT(buf), L"%hs %016llx ps %016llx (%u)", kind, (unsigned long long)k0,
-                   (unsigned long long)k1, a);
+        snprintf(buf, sizeof(buf), "%s %016llx ps %016llx (%u)", kind, (unsigned long long)k0,
+                 (unsigned long long)k1, a);
     else
-        _snwprintf(buf, ARRAY_COUNT(buf), L"%hs %016llx (%u)", kind, (unsigned long long)k0, a);
-    buf[ARRAY_COUNT(buf) - 1] = 0;
-    emit_dred_marker(l, buf);
+        snprintf(buf, sizeof(buf), "%s %016llx (%u)", kind, (unsigned long long)k0, a);
+    gpu_dred_record_marker(l, buf);
 }
 
 static void WINAPI list_draw_instanced(ConsoleCommandList* self, UINT vertices, UINT instances,
@@ -365,7 +359,7 @@ static CheckRecorded check_indirect_records(ConsoleCommandList* self, const Indi
         // reused allocator memory, never read with a stale count.
         if (gpu_indirect_check_batch_put(cpu, 0, c)) {
             if (dred_markers_on())
-                emit_dred_marker(self->desktop, L"INDIRECT_CHECK_BATCH");
+                gpu_dred_record_marker(self->desktop, "INDIRECT_CHECK_BATCH");
             if (gpu_indirect_check_batch_begin(self->desktop, table, offset, capacity)) {
                 b.table = cpu;
                 b.count = 1;
@@ -375,7 +369,7 @@ static CheckRecorded check_indirect_records(ConsoleCommandList* self, const Indi
         }
     }
     if (dred_markers_on())
-        emit_dred_marker(self->desktop, L"INDIRECT_CHECK");
+        gpu_dred_record_marker(self->desktop, "INDIRECT_CHECK");
     return gpu_indirect_check(self->desktop, c) ? CHECK_PASS : CHECK_FAILED;
 }
 

@@ -58,6 +58,13 @@ bool gpu_video_memory(GpuVideoMemory* out);
 // layer). The removal is also reported on its own once the runtime notices it.
 bool gpu_device_lost(HRESULT hr);
 
+// DRED marker tracking (no-op unless --gpu-dred or --gpu-debug is enabled).
+// Call gpu_dred_reset_list after resetting a desktop command list, and gpu_dred_record_marker
+// for every SetMarker recorded on it (text != nullptr emits a desktop SetMarker too;
+// text == nullptr only advances the index for a title-emitted SetMarker).
+void gpu_dred_reset_list(ID3D12GraphicsCommandList* list);
+void gpu_dred_record_marker(ID3D12GraphicsCommandList* list, const char* text);
+
 // Command queues running translated work. Registering gives a queue a slot whose fence counts its
 // submissions; call gpu_queue_submitted after every ExecuteCommandLists. Unregistering waits for
 // the queue to finish its work.

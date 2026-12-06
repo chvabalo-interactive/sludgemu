@@ -111,15 +111,13 @@ bool deferred_dispatch_record(const DeferredDispatch* d, ID3D12GraphicsCommandLi
     list_emit_user_data(l, false, d->user_data);
     if (gpu_options().dred || gpu_options().debug_layer) {
         u64 k0 = d->pso && d->pso->programs[0] ? d->pso->programs[0]->key : 0ull;
-        wchar_t buf[128];
+        char buf[96];
         if (d->signature)
-            _snwprintf(buf, ARRAY_COUNT(buf), L"DEF EI %016llx (max=%u)", (unsigned long long)k0,
-                       d->max_count);
+            snprintf(buf, sizeof(buf), "DEF EI %016llx (max=%u)", (unsigned long long)k0, d->max_count);
         else
-            _snwprintf(buf, ARRAY_COUNT(buf), L"DEF CS %016llx (%ux%ux%u)", (unsigned long long)k0,
-                       d->groups[0], d->groups[1], d->groups[2]);
-        buf[ARRAY_COUNT(buf) - 1] = 0;
-        l->SetMarker(0, buf, (UINT)((wcslen(buf) + 1) * sizeof(wchar_t)));
+            snprintf(buf, sizeof(buf), "DEF CS %016llx (%ux%ux%u)", (unsigned long long)k0, d->groups[0],
+                     d->groups[1], d->groups[2]);
+        gpu_dred_record_marker(l, buf);
     }
     if (d->signature)
         l->ExecuteIndirect(d->signature, d->max_count, d->arguments, d->arguments_offset, d->count,

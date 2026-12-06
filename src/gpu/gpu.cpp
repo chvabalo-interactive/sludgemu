@@ -235,6 +235,75 @@ static const char* breadcrumb_op_name(D3D12_AUTO_BREADCRUMB_OP op) {
     }
 }
 
+struct DredListMarkers {
+    ID3D12GraphicsCommandList* list;
+    char (*entries)[96];
+    u32 count;
+    u32 capacity;
+};
+
+static SRWLOCK g_dred_markers_lock = SRWLOCK_INIT;
+static DredListMarkers* g_dred_markers = nullptr;
+static u32 g_dred_markers_count = 0;
+static u32 g_dred_markers_cap = 0;
+
+static DredListMarkers* find_dred_list(ID3D12GraphicsCommandList* list, bool create) {
+    for (u32 i = 0; i < g_dred_markers_count; i++)
+        if (g_dred_markers[i].list == list)
+            return &g_dred_markers[i];
+    if (!create)
+        return nullptr;
+    if (g_dred_markers_count == g_dred_markers_cap) {
+        u32 next = g_dred_markers_cap ? g_dred_markers_cap * 2 : 64;
+        DredListMarkers* grown = (DredListMarkers*)realloc(g_dred_markers, next * sizeof(DredListMarkers));
+        if (!grown)
+            return nullptr;
+        g_dred_markers = grown;
+        g_dred_markers_cap = next;
+    }
+    DredListMarkers* dm = &g_dred_markers[g_dred_markers_count++];
+    memset(dm, 0, sizeof(*dm));
+    dm->list = list;
+    return dm;
+}
+
+void gpu_dred_reset_list(ID3D12GraphicsCommandList* list) {
+    if (!(g_options.dred || g_options.debug_layer) || !list)
+        return;
+    AcquireSRWLockExclusive(&g_dred_markers_lock);
+    DredListMarkers* dm = find_dred_list(list, false);
+    if (dm)
+        dm->count = 0;
+    ReleaseSRWLockExclusive(&g_dred_markers_lock);
+}
+
+void gpu_dred_record_marker(ID3D12GraphicsCommandList* list, const char* text) {
+    if (!(g_options.dred || g_options.debug_layer) || !list)
+        return;
+    AcquireSRWLockExclusive(&g_dred_markers_lock);
+    DredListMarkers* dm = find_dred_list(list, true);
+    if (dm) {
+        if (dm->count == dm->capacity) {
+            u32 next = dm->capacity ? dm->capacity * 2 : 64;
+            char (*grown)[96] = (char (*)[96])realloc(dm->entries, next * sizeof(*dm->entries));
+            if (grown) {
+                dm->entries = grown;
+                dm->capacity = next;
+            }
+        }
+        if (dm->count < dm->capacity) {
+            const char* src = text ? text : "(title marker)";
+            snprintf(dm->entries[dm->count], sizeof(dm->entries[0]), "%s", src);
+            dm->count++;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_dred_markers_lock);
+    if (text) {
+        static const wchar_t k_mark[] = L"M";
+        list->SetMarker(0, k_mark, sizeof(k_mark));
+    }
+}
+
 static const wchar_t* breadcrumb_context(const D3D12_AUTO_BREADCRUMB_NODE1* n, u32 index) {
     if (!n->pBreadcrumbContexts)
         return nullptr;
@@ -260,28 +329,41 @@ static void log_dred(ID3D12Device* device) {
                   n->pCommandListDebugNameW ? n->pCommandListDebugNameW : L"", n->pCommandQueue,
                   n->pCommandQueueDebugNameW ? n->pCommandQueueDebugNameW : L"", done, n->BreadcrumbCount);
             u32 from = done > 12 ? done - 12 : 0;
-            if (n->pBreadcrumbContexts) {
-                const D3D12_DRED_BREADCRUMB_CONTEXT* last = nullptr;
-                for (u32 c = 0; c < n->BreadcrumbContextsCount; c++) {
-                    const D3D12_DRED_BREADCRUMB_CONTEXT& ctx = n->pBreadcrumbContexts[c];
-                    if (ctx.BreadcrumbIndex <= done && ctx.pContextString &&
-                        (!last || ctx.BreadcrumbIndex >= last->BreadcrumbIndex))
-                        last = &ctx;
-                }
-                if (last && last->BreadcrumbIndex < from)
-                    LOG_E("gpu", "    last marker before stop (op %u): %ls", last->BreadcrumbIndex,
-                          last->pContextString);
-            }
-            for (u32 i = from; i < n->BreadcrumbCount && i <= done + 4; i++) {
+            AcquireSRWLockShared(&g_dred_markers_lock);
+            DredListMarkers* dm = find_dred_list(n->pCommandList, false);
+            u32 marker_idx = 0;
+            const char* last_marker = nullptr;
+            u32 last_marker_op = 0;
+            for (u32 i = 0; i < n->BreadcrumbCount && i <= done + 4; i++) {
                 D3D12_AUTO_BREADCRUMB_OP op = n->pCommandHistory[i];
-                const wchar_t* ctx = breadcrumb_context(n, i);
-                if (ctx)
-                    LOG_E("gpu", "    %s operation %u: %s (%d) -- %ls", i == done ? ">" : " ", i,
-                          breadcrumb_op_name(op), (int)op, ctx);
-                else
-                    LOG_E("gpu", "    %s operation %u: %s (%d)", i == done ? ">" : " ", i,
-                          breadcrumb_op_name(op), (int)op);
+                const char* tracked = nullptr;
+                if (op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER) {
+                    if (dm && marker_idx < dm->count)
+                        tracked = dm->entries[marker_idx];
+                    marker_idx++;
+                    if (i <= done && tracked) {
+                        last_marker = tracked;
+                        last_marker_op = i;
+                    }
+                }
+                if (i == from && last_marker && last_marker_op < from)
+                    LOG_E("gpu", "    last marker before stop (op %u): %s", last_marker_op, last_marker);
+                if (i < from)
+                    continue;
+                if (tracked) {
+                    LOG_E("gpu", "    %s operation %u: %s (%d) -- %s", i == done ? ">" : " ", i,
+                          breadcrumb_op_name(op), (int)op, tracked);
+                } else {
+                    const wchar_t* ctx = breadcrumb_context(n, i);
+                    if (ctx)
+                        LOG_E("gpu", "    %s operation %u: %s (%d) -- %ls", i == done ? ">" : " ", i,
+                              breadcrumb_op_name(op), (int)op, ctx);
+                    else
+                        LOG_E("gpu", "    %s operation %u: %s (%d)", i == done ? ">" : " ", i,
+                              breadcrumb_op_name(op), (int)op);
+                }
             }
+            ReleaseSRWLockShared(&g_dred_markers_lock);
         }
     }
     D3D12_DRED_PAGE_FAULT_OUTPUT1 fault = {};
