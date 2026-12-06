@@ -581,6 +581,50 @@ static const u32 k_round_program[] = {
     0xbf810000,             // 0x7c: s_endpgm
 };
 
+// Both sources vary by lane. Pack a signaling NaN and a denormal, then overwrite only the lanes
+// in EXEC with a different pack that selects a high half and uses both sign modifiers.
+static const u32 k_pack_f16_program[] = {
+    0xbe8203c1,             // s_mov_b32 s2, -1
+    0xbe830380,             // s_mov_b32 s3, 0
+    0xd7650001, 0x020100c1, // v_mbcnt_lo_u32_b32 v1, -1, 0
+    0xd7660001, 0x020202c1, // v_mbcnt_hi_u32_b32 v1, -1, v1
+    0x34040282,             // v_lshlrev_b32 v2, 2, v1
+    0x380602ff, 0x3c00fc40, // v_or_b32 v3, 0x3c00fc40, v1
+    0x380a02ff, 0x80008040, // v_or_b32 v5, 0x80008040, v1
+    0xd7110004, 0x02020b03, // v_pack_b32_f16 v4, v3, v5
+    0xe0701000, 0x80000402, // buffer_store_dword v4, v2, s[0:3], 0 offen
+    0x92fe9c88,             // s_bfm_b64 exec, 8, 28 (lanes 28-35)
+    0xd7110b04, 0x22020705, // v_pack_b32_f16 v4, -|v5|, |v3| op_sel:[1,0,0]
+    0xbefe04c1,             // s_mov_b64 exec, -1
+    0xe0701100, 0x80000402, // buffer_store_dword v4, v2, s[0:3], 0 offen offset:256
+    0xbf810000,             // s_endpgm
+};
+
+// No LDS allocation. In-place swizzle under a partial EXEC, then full-wave quad, rotate and FFT.
+static const u32 k_swizzle_program[] = {
+    0xbe8203c1,             // s_mov_b32 s2, -1
+    0xbe830380,             // s_mov_b32 s3, 0
+    0xd7650001, 0x020100c1, // v_mbcnt_lo_u32_b32 v1, -1, 0
+    0xd7660001, 0x020202c1, // v_mbcnt_hi_u32_b32 v1, -1, v1
+    0x34040282,             // v_lshlrev_b32 v2, 2, v1
+    0x4a080281,             // v_add_nc_u32 v4, 1, v1
+    0x92fe9d86,             // s_bfm_b64 exec, 6, 29 (lanes 29-34)
+    0xd8d4041f, 0x04000004, // ds_swizzle_b32 v4, v4, SWAP 1
+    0xbefe04c1,             // s_mov_b64 exec, -1
+    0xe0701000, 0x80000402, // store region 0
+    0xd8d4801b, 0x05000001, // ds_swizzle_b32 v5, v1, quad [3,2,1,0]
+    0xe0701100, 0x80000502, // store region 1
+    0xd8d4c020, 0x05000001, // ds_swizzle_b32 v5, v1, rotate left one
+    0xe0701200, 0x80000502, // store region 2
+    0xd8d4c420, 0x05000001, // ds_swizzle_b32 v5, v1, rotate right one
+    0xe0701300, 0x80000502, // store region 3
+    0xd8d4ffe0, 0x05000001, // ds_swizzle_b32 v5, v1, FFT 0
+    0xe0701400, 0x80000502, // store region 4
+    0xd8d4ffff, 0x05000001, // ds_swizzle_b32 v5, v1, FFT 31
+    0xe0701500, 0x80000502, // store region 5
+    0xbf810000,
+};
+
 // Program M: one console wave of 64 lanes, regions as in program A. Signed integer instructions whose
 // results wrap at 32 bits: v_mul_i32_i24, v_mad_i32_i24 and v_mad_i32_i16 of per-lane values, and
 // s_absdiff_i32 of a difference that overflows. The HLSL path computes them with signed arithmetic DXC
@@ -2192,6 +2236,39 @@ static u32 spill_reuse_at(const void*, u32 n) {
 static u32 round_at(const void*, u32 n) {
     return round_expected(n / 64, n % 64);
 }
+static u32 pack_f16_at(const void*, u32 n) {
+    u32 lane = n % 64;
+    if (n >= 128)
+        return UNWRITTEN;
+    if (n >= 64 && lane >= 28 && lane < 36)
+        return 0x7C408000u | (lane << 16);
+    return 0x8040FC40u | (lane << 16) | lane;
+}
+static u32 swizzle_at(const void*, u32 n) {
+    u32 lane = n % 64, half = lane & 32u;
+    switch (n / 64) {
+    case 0:
+        if (lane < 29 || lane > 34)
+            return lane + 1;
+        return lane == 29 || lane == 34 ? 0 : (lane ^ 1u) + 1;
+    case 1:
+        return lane ^ 3u;
+    case 2:
+        return half | ((lane + 1) % 32);
+    case 3:
+        return half | ((lane + 31) % 32);
+    case 4: {
+        // AMD ISA §12.13.1 FFT 0 example, converted to zero-based lane numbers.
+        static const u8 k_fft[] = {0, 16, 8, 24, 4, 20, 12, 28, 2, 18, 10, 26, 6, 22, 14, 30,
+                                   1, 17, 9, 25, 5, 21, 13, 29, 3, 19, 11, 27, 7, 23, 15, 31};
+        return half | k_fft[lane % 32];
+    }
+    case 5:
+        return lane;
+    default:
+        return UNWRITTEN;
+    }
+}
 static u32 wrap_at(const void*, u32 n) {
     return wrap_expected(n / 64, n % 64);
 }
@@ -3308,6 +3385,10 @@ void test_shader_lanes() {
         {"program J", k_spill_reuse_program, sizeof(k_spill_reuse_program), compute_info(64, 0),
          spill_reuse_at, k_spill_lanes},
         {"program L", k_round_program, sizeof(k_round_program), compute_info(64, 0), round_at, nullptr},
+        {"v_pack_b32_f16", k_pack_f16_program, sizeof(k_pack_f16_program), compute_info(64, 0), pack_f16_at,
+         nullptr},
+        {"ds_swizzle_b32", k_swizzle_program, sizeof(k_swizzle_program), compute_info(64, 0), swizzle_at,
+         nullptr},
         {"program M", k_wrap_program, sizeof(k_wrap_program), compute_info(64, 0), wrap_at, nullptr, true},
         {"program N", k_lds_signed_program, sizeof(k_lds_signed_program), compute_info(64, 1024),
          lds_signed_at, nullptr},

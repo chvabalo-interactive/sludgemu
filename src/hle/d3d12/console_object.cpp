@@ -98,7 +98,7 @@ void* const* console_build_table(const char* interface_name, const char* const* 
     if (!table)
         FATAL("out of memory building the %s function table", interface_name);
     for (u32 i = 0; i < ARRAY_COUNT(k_common_entries); i++) {
-        if (is_common_entry(entry_names, k_common_entries[i].index))
+        if (k_common_entries[i].index < count && is_common_entry(entry_names, k_common_entries[i].index))
             table[k_common_entries[i].index] = k_common_entries[i].fn;
     }
     for (u32 i = 0; i < impl_count; i++) {

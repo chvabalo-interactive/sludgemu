@@ -1773,8 +1773,13 @@ static bool emit_vector(Translator& t, const RdnaInst& in) {
         return true;
     }
     case OP_V_PACK_B32_F16: {
-        const char* lo = fmt(t, "f16_rne(%s)", h(t, in, 0));
-        const char* hi = fmt(t, "f16_rne(%s)", h(t, in, 1));
+        // OMOD is ignored for B32 results. CLAMP and destination OPSEL are unspecified for this pack.
+        if (in.clamp || (in.op_sel & 8)) {
+            translator_fail(t, "%s with CLAMP or destination OPSEL", rdna_op_name(in.op));
+            return false;
+        }
+        const char* lo = h_bits(t, in, 0);
+        const char* hi = h_bits(t, in, 1);
         vwrite(t, in, fmt(t, "(%s | (%s << 16))", lo, hi));
         return true;
     }

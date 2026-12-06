@@ -8,3 +8,7 @@ HRESULT WINAPI console_serialize_versioned_root_signature(const D3D12_VERSIONED_
 HRESULT WINAPI console_serialize_root_signature(const D3D12_ROOT_SIGNATURE_DESC* desc,
                                                 D3D_ROOT_SIGNATURE_VERSION version, ID3DBlob** blob,
                                                 ID3DBlob** error);
+
+HRESULT WINAPI console_create_root_deserializer(const void* blob, SIZE_T size, REFIID iid, void** out);
+HRESULT WINAPI console_create_versioned_root_deserializer(const void* blob, SIZE_T size, REFIID iid,
+                                                           void** out);
