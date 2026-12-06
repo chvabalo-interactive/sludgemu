@@ -44,7 +44,7 @@ static IrVal load_input(IrTranslator& x, u32 element, u32 col, IrType type) {
 
 static void store_output(IrTranslator& x, u32 element, u32 col, IrVal value) {
     IrVal args[4] = {x.k(element), x.k(0), x.k(col), value};
-    ir_dxop(x.m, DXOP_StoreOutput, IR_F32, args, 4);
+    ir_dxop(x.m, DXOP_StoreOutput, ir_type(x.m, value) == IR_I32 ? IR_I32 : IR_F32, args, 4);
 }
 
 // --- signatures --------------------------------------------------------------------------------------
@@ -693,7 +693,8 @@ enum ExportFormat : u32 {
 // The four components a pixel export gives render target `target`, decoded as its export format says: the
 // console's pixel shaders convert their colours to the format the render target's blending and number type
 // need (v_cvt_pknorm_u16 and the like), and the colour buffer reads the export that way. Returns false if the
-// target isn't written.
+// target isn't written. Integer exports (UINT16, SINT16) give their integers' bits, as floats' bits: the
+// target's output is declared integer (Translator::target_integer).
 static bool decode_target_export(IrTranslator& x, const RdnaInst& in, u32 format, IrVal c[4]) {
     const RdnaExport& e = in.exp;
     IrVal zero = x.kf(0.0f), one = x.kf(1.0f);
@@ -717,10 +718,10 @@ static bool decode_target_export(IrTranslator& x, const RdnaInst& in, u32 format
                 c[i] = x.fmax(x.fdiv(ir_cast(x.m, IR_SITOFP, IR_F32, sext), x.kf(32767.0f)), x.kf(-1.0f));
                 break;
             case EXPORT_UINT16:
-                c[i] = ir_cast(x.m, IR_UITOFP, IR_F32, h);
+                c[i] = x.as_f(h);
                 break;
             case EXPORT_SINT16:
-                c[i] = ir_cast(x.m, IR_SITOFP, IR_F32, sext);
+                c[i] = x.as_f(sext);
                 break;
             default: // FP16 (and formats a compressed export doesn't come with)
                 c[i] = x.f16tof32(h);
@@ -786,6 +787,7 @@ bool ti_emit_export(IrTranslator& x, const RdnaInst& in) {
             return true; // the target takes nothing from this program
         t.out->ps_target_mask |= 1u << target;
         t.target_compressed[target] = e.compressed;
+        t.target_integer[target] = format == EXPORT_UINT16 ? 1 : format == EXPORT_SINT16 ? 2 : 0;
         for (u32 i = 0; i < 4; i++)
             ir_var_write(x.m, x.out_target[target][i], c[i]);
     } else if (target == EXP_MRTZ) {
@@ -896,8 +898,9 @@ static bool output_signature(IrTranslator& x, u32* count) {
         for (u32 i = 0; i < 8; i++) {
             if (!(t.out->ps_target_mask & (1u << i)))
                 continue;
-            DxilSigElement e =
-                sig_element("SV_Target", i, DXIL_SEM_TARGET, DXIL_COMP_F32, DXIL_INTERP_UNDEFINED, 4);
+            static const DxilComponentType k_types[3] = {DXIL_COMP_F32, DXIL_COMP_U32, DXIL_COMP_I32};
+            DxilSigElement e = sig_element("SV_Target", i, DXIL_SEM_TARGET, k_types[t.target_integer[i] % 3],
+                                           DXIL_INTERP_UNDEFINED, 4);
             e.start_row = (u8)i;
             add_element(x, out, &n, e);
         }
@@ -1003,7 +1006,11 @@ void ti_graphics_exit(IrTranslator& x) {
                 var = x.out_param[e.semantic_index & 31][c];
                 break;
             }
-            store_output(x, id, c, ir_var_read(x.m, var));
+            IrVal value = ir_var_read(x.m, var);
+            // Integer outputs store the bits their variables hold.
+            if (e.component_type == DXIL_COMP_U32 || e.component_type == DXIL_COMP_I32)
+                value = x.as_u(value);
+            store_output(x, id, c, value);
         }
     }
 }

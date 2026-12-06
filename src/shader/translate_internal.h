@@ -271,6 +271,9 @@ struct Translator {
     bool cull_written;
     bool mesh_primitive_exported;
     u8 target_compressed[8];
+    // Pixel shaders: per render target, 0 for float outputs, 1 unsigned and 2 signed integer ones (the
+    // export formats UINT16 and SINT16 are integer targets').
+    u8 target_integer[8];
     // Pixel shaders without a color or depth export: main returns nothing (see emit_program).
     bool ps_without_outputs;
     bool needs_descriptor_info;
