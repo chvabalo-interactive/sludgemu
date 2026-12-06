@@ -39,14 +39,15 @@ static volatile long g_deferred, g_oom_retries, g_oom_failed;
 static long g_reported[3];
 static volatile LONG64 g_report_ms;
 
-// The memory free now: RAM, or the commit the system can still give if that is less (the driver's
-// compilers commit far more than they touch, and a system out of commit fails every allocation, the
-// title's too). Unlimited when Windows doesn't tell (every compile starts then, as before admission).
+// The commit the system can still give: the driver's compilers commit far more than they touch, and a
+// system out of commit fails every allocation, the title's too. Free RAM isn't counted: Windows pages
+// rather than fails, and a title holding most of the RAM would leave too few compiles running for what it
+// waits on. Unlimited when Windows doesn't tell (every compile starts then, as before admission).
 static u64 available_memory() {
     MEMORYSTATUSEX m = {sizeof(m)};
     if (!GlobalMemoryStatusEx(&m))
         return ~0ull;
-    return m.ullAvailPageFile < m.ullAvailPhys ? m.ullAvailPageFile : m.ullAvailPhys;
+    return m.ullAvailPageFile;
 }
 
 // A low-rate line, only when a count moved: one thread reports, the others go on.
