@@ -11,8 +11,18 @@
 // Threads: one per element for elements of 4 bytes and more, one per destination dword (several
 // elements) for 1 and 2-byte elements, so every store is a whole dword.
 
+// Built with RETILE_UINT or RETILE_FLOAT, it goes the other way (cs_retile): mip 0 of slice 0 of a desktop
+// texture, read through a view of its own format (unsigned integers, or floats with 32-bit channels whose
+// bits are kept), is written into title memory where the console layout puts each element. For CPU reads
+// of textures the GPU writes (hle/d3d12/target_readback.h); elements of 4 bytes and more only.
+
+#if defined(RETILE_UINT) || defined(RETILE_FLOAT)
+#define RETILE
+#define ROOT_SIGNATURE "RootConstants(num32BitConstants=36, b0), DescriptorTable(SRV(t0)), UAV(u0)"
+#else
 #define ROOT_SIGNATURE                                                                                       \
     "RootConstants(num32BitConstants=36, b0), SRV(t0, flags=DATA_STATIC_WHILE_SET_AT_EXECUTE), UAV(u0)"
+#endif
 
 struct Params {
     uint base;            // the subresource's base, from the start of `src`
@@ -35,8 +45,10 @@ struct Params {
 };
 
 ConstantBuffer<Params> p : register(b0);
-ByteAddressBuffer src : register(t0);
 RWByteAddressBuffer dst : register(u0);
+#ifndef RETILE
+ByteAddressBuffer src : register(t0);
+#endif
 
 uint pattern_bits(uint first, uint count, uint v) {
     uint r = 0;
@@ -59,6 +71,37 @@ uint element_address(uint x, uint y, uint z) {
                     p.block_xor;
     return p.base + (z >> sz) * p.slice_stride + (block << sb) + in_block;
 }
+
+#ifdef RETILE
+
+#ifdef RETILE_FLOAT
+Texture2DArray<float4> tex : register(t0);
+uint4 texel(uint x, uint y) {
+    return asuint(tex.Load(int4(x, y, 0, 0)));
+}
+#else
+Texture2DArray<uint4> tex : register(t0);
+uint4 texel(uint x, uint y) {
+    return tex.Load(int4(x, y, 0, 0));
+}
+#endif
+
+[RootSignature(ROOT_SIGNATURE)]
+[numthreads(64, 1, 1)]
+void cs_retile(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= p.width)
+        return;
+    uint4 v = texel(id.x, id.y);
+    uint at = element_address(id.x, id.y, 0);
+    if (p.element_shift == 2)
+        dst.Store(at, v.x);
+    else if (p.element_shift == 3)
+        dst.Store2(at, v.xy);
+    else
+        dst.Store4(at, v);
+}
+
+#else
 
 [RootSignature(ROOT_SIGNATURE)]
 [numthreads(64, 1, 1)]
@@ -93,3 +136,5 @@ void cs_main(uint3 id : SV_DispatchThreadID) {
     }
     dst.Store(row + id.x * 4, value);
 }
+
+#endif

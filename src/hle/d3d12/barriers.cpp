@@ -8,8 +8,10 @@
 #include "common/log.h"
 #include "gpu/formats.h"
 #include "gpu/frame_dump.h"
+#include "hle/d3d12/target_readback.h"
 #include "gpu/shader_programs.h"
 #include "hle/d3d12/command_list.h"
+
 
 // Console resource states that desktop D3D12 doesn't have.
 #define CONSOLE_STATE_PRESENT       0x00100000u // desktop: COMMON
@@ -302,7 +304,10 @@ static bool writes_texture(D3D12_BARRIER_LAYOUT l) {
 static void note_dump(DumpCandidates* c, ConsoleCommandList* self, const ConsoleResource* r, ID3D12Resource* texture,
                       D3D12_BARRIER_LAYOUT layout, D3D12_BARRIER_LAYOUT before, D3D12_BARRIER_LAYOUT after,
                       const D3D12_BARRIER_SUBRESOURCE_RANGE& s) {
-    if (!frame_dump_armed() || self->type == D3D12_COMMAND_LIST_TYPE_COPY || c->count == BARRIER_BATCH)
+    // (Also the passes ending on textures the CPU reads, which write them back: hle/d3d12/target_readback.h.)
+    bool wanted = frame_dump_armed() || (r && r->readback);
+    if (!wanted || self->type == D3D12_COMMAND_LIST_TYPE_COPY || self->type == D3D12_COMMAND_LIST_TYPE_BUNDLE ||
+        c->count == BARRIER_BATCH)
         return;
     if (!writes_texture(before) || writes_texture(after) || after == D3D12_BARRIER_LAYOUT_UNDEFINED)
         return;
@@ -337,7 +342,9 @@ static void record_dumps(ConsoleCommandList* self, DumpCandidates* c) {
         source.read_kinds = self->dump_read_kinds;
         source.read_count = self->dump_read_count;
         source.reads_more = self->dump_reads_more;
-        recorded |= frame_dump_snapshot(self->desktop, d.texture, d.layout, source);
+        if (frame_dump_armed())
+            recorded |= frame_dump_snapshot(self->desktop, d.texture, d.layout, source);
+        recorded |= target_readback_record(self->desktop, d.r, d.texture, d.layout);
     }
     if (recorded)
         list_restore_state(self);

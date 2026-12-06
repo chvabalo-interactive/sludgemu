@@ -1,5 +1,7 @@
 #include "gpu/warm_pool.h"
 
+#include <windows.h>
+#include <psapi.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -252,6 +254,7 @@ struct Helper {
     u32 current;  // the entry being made, or NO_ENTRY
     u32 given;    // entries handed to it
     u64 since;    // GetTickCount64 at its start or when it was handed `current`
+    u64 commit_at_hello; // its commit when it said hello, before its first pipeline
 };
 
 struct Pool {
@@ -264,6 +267,10 @@ struct Pool {
     bool stopping;  // stopped early (`tick`): helpers are ended, their entries left without an outcome
     HANDLE job;
     HANDLE write_event;
+    // The most commit a helper took beyond its commit at hello (its peak): a helper makes one pipeline at
+    // a time, so this bounds what one of the driver's compiles takes.
+    u64 compile_commit_peak;
+    u32 measured; // helpers that peak was read from
 };
 
 static void close_handle(HANDLE* h) {
@@ -378,9 +385,22 @@ static bool start_helper(Pool* pool, Helper* h) {
 }
 
 // Frees the slot once the helper ended (stopping it if it won't).
-static void end_helper(Helper* h) {
+// Its peak commit beyond the commit it said hello with (the process must still be open).
+static void measure_helper(Pool* pool, Helper* h) {
+    PROCESS_MEMORY_COUNTERS m = {};
+    m.cb = sizeof(m);
+    if (!h->ready || !h->given || !K32GetProcessMemoryInfo(h->process, &m, sizeof(m)))
+        return;
+    u64 above = m.PeakPagefileUsage > h->commit_at_hello ? m.PeakPagefileUsage - h->commit_at_hello : 0;
+    if (above > pool->compile_commit_peak)
+        pool->compile_commit_peak = above;
+    pool->measured++;
+}
+
+static void end_helper(Pool* pool, Helper* h) {
     if (WaitForSingleObject(h->process, 2000) != WAIT_OBJECT_0)
         TerminateProcess(h->process, 1);
+    measure_helper(pool, h);
     if (h->pipe)
         CancelIoEx(h->pipe, &h->read);
     close_handle(&h->pipe);
@@ -406,7 +426,7 @@ static void helper_gone(Pool* pool, Helper* h) {
     if (h->current != NO_ENTRY && !pool->stopping)
         pool->desc->done(pool->desc->context, h->current, h->stopped ? WARM_HUNG : WARM_LOST, 0);
     h->current = NO_ENTRY;
-    end_helper(h);
+    end_helper(pool, h);
 }
 
 // Hands the helper its next entry, or closes its pipe once its batch is done or nothing is left.
@@ -439,11 +459,14 @@ static void on_reply(Pool* pool, Helper* h) {
                       r.entry == HELLO_ENTRY ? hello_reason(r.status) : "it doesn't follow the protocol");
             pool->broken = true;
             TerminateProcess(h->process, 1);
-            end_helper(h);
+            end_helper(pool, h);
             return;
         }
         h->ready = true;
         pool->any_ready = true;
+        PROCESS_MEMORY_COUNTERS m = {};
+        m.cb = sizeof(m);
+        h->commit_at_hello = K32GetProcessMemoryInfo(h->process, &m, sizeof(m)) ? m.PagefileUsage : 0;
     } else {
         if (r.entry != h->current || r.status > WARM_LATER) {
             LOG_W_ONCE("gpu", "pipeline warm-up: a helper process replied out of turn; stopped");
@@ -462,7 +485,7 @@ static void look_at(Pool* pool, Helper* h) {
     const WarmPool& d = *pool->desc;
     if (h->closing) {
         if (WaitForSingleObject(h->process, 0) == WAIT_OBJECT_0 || GetTickCount64() - h->since > d.silence_ms)
-            end_helper(h);
+            end_helper(pool, h);
         return;
     }
     DWORD n = 0;
@@ -548,6 +571,10 @@ bool warm_pool_run(const WarmPool& desc) {
                     TerminateProcess(pool->helpers[i].process, 1);
         }
     }
+    if (pool->measured)
+        LOG_I("gpu", "pipeline warm-up: a driver compile took up to %llu MiB of commit (the largest rise of %u "
+                     "helper processes, each making one pipeline at a time)",
+              (unsigned long long)(pool->compile_commit_peak >> 20), pool->measured);
     bool any = pool->any_ready || pool->stopping;
     if (!any)
         LOG_W("gpu", "pipeline warm-up: no helper process could make pipelines");

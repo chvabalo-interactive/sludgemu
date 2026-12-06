@@ -136,6 +136,8 @@ add_executable(sludgemu WIN32
     hle/d3d12/texture_sync.cpp
     hle/d3d12/target_tiles.h
     hle/d3d12/target_tiles.cpp
+    hle/d3d12/target_readback.h
+    hle/d3d12/target_readback.cpp
     hle/d3d12/target_writes.h
     hle/d3d12/target_writes.cpp
     hle/d3d12/placed_targets.h
@@ -201,6 +203,8 @@ add_executable(sludgemu WIN32
     gpu/page_entries.h
     gpu/page_entries.cpp
     gpu/shader_programs.h
+    gpu/shader_build.h
+    gpu/shader_build.cpp
     gpu/shader_programs.cpp
     gpu/shader_cache.h
     gpu/shader_cache.cpp
@@ -269,6 +273,8 @@ endfunction()
 sludge_shader(sludgemu gpu/shaders/present.hlsl vs_main vs_6_0 present_vs)
 sludge_shader(sludgemu gpu/shaders/present.hlsl ps_main ps_6_0 present_ps)
 sludge_shader(sludgemu gpu/shaders/untile.hlsl cs_main cs_6_0 untile_cs)
+sludge_shader(sludgemu gpu/shaders/untile.hlsl cs_retile cs_6_0 retile_uint_cs RETILE_UINT)
+sludge_shader(sludgemu gpu/shaders/untile.hlsl cs_retile cs_6_0 retile_float_cs RETILE_FLOAT)
 sludge_shader(sludgemu gpu/shaders/indirect_check.hlsl cs_main cs_6_0 indirect_check_cs)
 sludge_shader(sludgemu gpu/shaders/indirect_check.hlsl cs_main cs_6_0 indirect_check_wide_cs WIDE_DISPATCH_X)
 sludge_shader(sludgemu gpu/shaders/frame_dump.hlsl cs_thumbnail cs_6_0 frame_dump_thumb_cs)
@@ -282,7 +288,7 @@ target_include_directories(sludgemu PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 # out as (or how the cache stores it). Derived from the sources rather than bumped by hand, so that no
 # edit can leave stale translations in use: an unneeded rebuild of the cache is the worst case.
 set(SLUDGE_TRANSLATOR_SOURCES ${SLUDGE_SHADER_SOURCES}
-    gpu/shader_programs.h gpu/shader_programs.cpp gpu/shader_cache.h gpu/shader_cache.cpp)
+    gpu/shader_build.h gpu/shader_build.cpp gpu/shader_cache.h gpu/shader_cache.cpp)
 list(TRANSFORM SLUDGE_TRANSLATOR_SOURCES PREPEND ${CMAKE_CURRENT_SOURCE_DIR}/)
 set(translator_hash ${CMAKE_CURRENT_BINARY_DIR}/generated/shader_translator_hash.h)
 add_custom_command(OUTPUT ${translator_hash}

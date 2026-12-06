@@ -465,6 +465,8 @@ struct ConsoleResource {
     // to other textures, so it takes no tiles (texture_sync).
     volatile u32 view_first_mip; // 0xFFFFFFFF until a view (0 for textures the title made itself)
     u32 validation_flags;        // what the console debug layer checks for it: kept, nothing checks
+    // A texture the GPU writes and the CPU reads: its write-backs (hle/d3d12/target_readback.h), or nullptr.
+    struct TargetReadback* volatile readback;
 };
 
 void console_resource_init();
