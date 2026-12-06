@@ -234,12 +234,10 @@ static void WINAPI list_dispatch_x(ConsoleCommandList* self, UINT x, UINT y, UIN
 // start in user data slot 0 (see SHADER_MESH_GROUP_ROW). Unsplit dispatches find 0 there: the user data
 // flush writes it, and splits put it back.
 static void WINAPI list_dispatch_mesh(ConsoleCommandList* self, UINT x, UINT y, UINT z) {
-    if (y != 1 || z != 1) {
-        LOG_W_ONCE("d3d12",
-                   "DispatchMesh of %u x %u x %u groups (console mesh dispatches are one row) skipped", x, y,
-                   z);
-        return;
-    }
+    // The console's hardware takes X alone: Y and Z are whatever the caller left there.
+    if (y != 1 || z != 1)
+        LOG_W_ONCE("d3d12", "DispatchMesh of %u x %u x %u groups: launched as %u (console mesh dispatches are one row)",
+                   x, y, z, x);
     if (!x)
         return;
     note_draw_targets(self);

@@ -548,14 +548,14 @@ void test_indirect_check() {
     if (t.g.mesh) {
         const u32 meshes[] = {
             5,      1,   1,   // 5 groups
-            0x38f4, big, big, // zeroed
-            3,      2,   1,   // zeroed: two rows
+            0x38f4, big, big, // 0x38f4 groups: the hardware takes X alone
+            3,      0,   0,   // 3 groups (producers leave Y and Z as they like)
             70000,  1,   1,   // zeroed: a row longer than desktop dispatches take
             0,      4,   4,   // no groups: written as zeros, not counted
             0,      big, 1,   // the same
             65535,  1,   1,   // the limit
         };
-        expect(t, "mesh dispatches", INDIRECT_CHECK_DISPATCH_MESH, meshes, 7, 12, 7, ~0u, 5 + 65535, 3);
+        expect(t, "mesh dispatches", INDIRECT_CHECK_DISPATCH_MESH, meshes, 7, 12, 7, ~0u, 5 + 0x38f4 + 3 + 65535, 1);
     }
 
     // Batched checks need the batch pass's signature, which every desktop device with ExecuteIndirect makes.

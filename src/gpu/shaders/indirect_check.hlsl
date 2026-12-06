@@ -101,6 +101,10 @@ void cs_main(uint3 id : SV_DispatchThreadID) {
         return;
     }
     uint3 g = src.Load3(at);
+    // Console mesh dispatches are one row of groups (see list_dispatch_mesh): the hardware takes X alone,
+    // and producers leave Y and Z as they like (0 among them).
+    if (p.kind == KIND_DISPATCH_MESH)
+        g.yz = uint2(1, 1);
     if (g.x == 0 || g.y == 0 || g.z == 0) {
         dst.Store3(i * 12, uint3(0, 0, 0));
         return;
@@ -111,9 +115,6 @@ void cs_main(uint3 id : SV_DispatchThreadID) {
     if (p.kind == KIND_DISPATCH && g.x > MAX_GROUPS_PER_DIMENSION && max(g.y, g.z) <= MAX_GROUPS_PER_DIMENSION)
         outside = g.x > MAX_WIDE_GROUPS || g.y * g.z > MAX_WIDE_GROUPS / g.x;
 #endif
-    // Console mesh dispatches are one row of groups (see list_dispatch_mesh).
-    if (p.kind == KIND_DISPATCH_MESH)
-        outside = outside || g.y != 1 || g.z != 1;
     if (outside) {
         g = uint3(0, 0, 0);
         zeroed.InterlockedAdd(p.kind * 4, 1);
