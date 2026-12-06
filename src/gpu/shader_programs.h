@@ -98,6 +98,12 @@ void shader_wait_end(ShaderWait* wait);
 // until shader_hold_end, the workers schedule as if a title thread waited. Once per pipeline held for.
 void shader_hold_begin();
 void shader_hold_end();
+// Tracks urgent in-flight desktop PSO compiles and compile completion progress for scoped watchdog
+// mitigation (only active while a title thread or GPU queue is genuinely stalled on shader/PSO work).
+void shader_urgent_pso_begin();
+void shader_urgent_pso_end();
+void shader_compile_progress();
+bool shader_translation_stall_active();
 // Milliseconds until `deadline_us`, rounded up; 0 once it passed (or when it is 0).
 u32 shader_wait_ms_left(u64 deadline_us);
 

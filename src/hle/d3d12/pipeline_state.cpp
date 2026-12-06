@@ -40,6 +40,7 @@
 #include <string.h>
 
 #include "common/log.h"
+#include "common/profile.h"
 #include "gpu/formats.h"
 #include "gpu/gpu.h"
 #include "gpu/pipeline_admission.h"
@@ -737,7 +738,11 @@ static bool request_stream_pixel(ConsolePipelineState* pso, const StreamPipeline
     if (!sp.ps.pShaderBytecode || !sp.ps.BytecodeLength)
         return true;
     ConsoleContainerShader ps;
-    if (!console_container_open(sp.ps.pShaderBytecode, sp.ps.BytecodeLength, SHADER_PIXEL, &ps, why))
+    u64 ct0 = prof_enabled() ? prof_now_qpc() : 0;
+    bool opened = console_container_open(sp.ps.pShaderBytecode, sp.ps.BytecodeLength, SHADER_PIXEL, &ps, why);
+    if (ct0)
+        prof_record(PROF_CONTAINER_PARSE, prof_qpc_to_us(prof_now_qpc() - ct0), 0, "shader", "container_ps");
+    if (!opened)
         return false;
     ShaderInfo info;
     memset(&info, 0, sizeof(info));
@@ -756,7 +761,11 @@ static bool request_stream_pixel(ConsolePipelineState* pso, const StreamPipeline
 // Programs from the stream's vertex and pixel shader containers.
 static bool request_stream_programs(ConsolePipelineState* pso, const StreamPipeline& sp, const char** why) {
     ConsoleContainerShader vs;
-    if (!console_container_open(sp.vs.pShaderBytecode, sp.vs.BytecodeLength, SHADER_VERTEX, &vs, why))
+    u64 ct0 = prof_enabled() ? prof_now_qpc() : 0;
+    bool opened = console_container_open(sp.vs.pShaderBytecode, sp.vs.BytecodeLength, SHADER_VERTEX, &vs, why);
+    if (ct0)
+        prof_record(PROF_CONTAINER_PARSE, prof_qpc_to_us(prof_now_qpc() - ct0), 0, "shader", "container_vs");
+    if (!opened)
         return false;
     ShaderInfo info;
     memset(&info, 0, sizeof(info));
@@ -778,7 +787,11 @@ static bool request_stream_programs(ConsolePipelineState* pso, const StreamPipel
 static bool request_stream_mesh_programs(ConsolePipelineState* pso, const StreamPipeline& sp, const char** why) {
     pso->mesh = true;
     ConsoleContainerShader ms;
-    if (!console_container_open(sp.ms.pShaderBytecode, sp.ms.BytecodeLength, SHADER_MESH, &ms, why))
+    u64 ct0 = prof_enabled() ? prof_now_qpc() : 0;
+    bool opened = console_container_open(sp.ms.pShaderBytecode, sp.ms.BytecodeLength, SHADER_MESH, &ms, why);
+    if (ct0)
+        prof_record(PROF_CONTAINER_PARSE, prof_qpc_to_us(prof_now_qpc() - ct0), 0, "shader", "container_ms");
+    if (!opened)
         return false;
     ShaderInfo info;
     memset(&info, 0, sizeof(info));
@@ -809,7 +822,11 @@ static bool request_stream_mesh_programs(ConsolePipelineState* pso, const Stream
 // The program of a compute pipeline from its shader container.
 static bool request_compute_program(ConsolePipelineState* pso, const D3D12_SHADER_BYTECODE& cs, const char** why) {
     ConsoleContainerShader c;
-    if (!console_container_open(cs.pShaderBytecode, cs.BytecodeLength, SHADER_COMPUTE, &c, why))
+    u64 ct0 = prof_enabled() ? prof_now_qpc() : 0;
+    bool opened = console_container_open(cs.pShaderBytecode, cs.BytecodeLength, SHADER_COMPUTE, &c, why);
+    if (ct0)
+        prof_record(PROF_CONTAINER_PARSE, prof_qpc_to_us(prof_now_qpc() - ct0), 0, "shader", "container_cs");
+    if (!opened)
         return false;
     ShaderInfo info;
     memset(&info, 0, sizeof(info));
@@ -1026,6 +1043,30 @@ void console_pipeline_report_skip(ConsolePipelineState* pso, bool graphics) {
 // The desktop pipeline of a vertex or mesh pipeline drawn to `o`, described as the warm-up's helpers
 // describe it (gpu/graphics_pipeline.h): drivers take kept blobs (gpu/pipeline_store.h) only for identical
 // descriptions.
+static void dump_failed_pso_blob(u64 pso_key, const char* stage, u64 prog_key, const void* dxil,
+                                 usize dxil_size) {
+    if (!dxil || !dxil_size)
+        return;
+    const wchar_t* folder = shader_cache_folder();
+    if (!folder || !folder[0])
+        return;
+    wchar_t dir[MAX_PATH], path[MAX_PATH];
+    _snwprintf(dir, MAX_PATH, L"%sfailed_psos", folder);
+    dir[MAX_PATH - 1] = 0;
+    CreateDirectoryW(dir, nullptr);
+    _snwprintf(path, MAX_PATH, L"%s\\%016llx_%S_%016llx.dxil", dir, (unsigned long long)pso_key, stage,
+               (unsigned long long)prog_key);
+    path[MAX_PATH - 1] = 0;
+    if (GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES)
+        return;
+    HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f != INVALID_HANDLE_VALUE) {
+        DWORD written = 0;
+        WriteFile(f, dxil, (DWORD)dxil_size, &written, nullptr);
+        CloseHandle(f);
+    }
+}
+
 static ID3D12PipelineState* make_graphics(const ConsolePipelineState* pso, const PipelineOutputs& o,
                                           ID3D12RootSignature* signature, u64 key, HRESULT* result,
                                           PipelineOrigin* origin) {
@@ -1061,11 +1102,16 @@ static ID3D12PipelineState* make_graphics(const ConsolePipelineState* pso, const
         }
     }
     *result = hr;
-    if (FAILED(hr) && hr != E_OUTOFMEMORY) // out of memory: build_variant tries again
-        LOG_W("d3d12", "creating a translated %s pipeline failed (0x%08lx): %s %016llx ps %016llx",
-              pso->mesh ? "mesh" : "graphics", (unsigned long)hr, pso->mesh ? "ms" : "vs",
-              (unsigned long long)pso->programs[0]->key,
-              pso->programs[1] ? (unsigned long long)pso->programs[1]->key : 0ull);
+    if (FAILED(hr) && hr != E_OUTOFMEMORY) { // out of memory: build_variant tries again
+        LOG_W("d3d12",
+              "creating a translated %s pipeline failed (0x%08lx): key %016llx %s %016llx (%zu B) ps %016llx (%zu B)",
+              pso->mesh ? "mesh" : "graphics", (unsigned long)hr, (unsigned long long)key,
+              pso->mesh ? "ms" : "vs", (unsigned long long)pso->programs[0]->key, first.dxil_size,
+              pso->programs[1] ? (unsigned long long)pso->programs[1]->key : 0ull, ps ? ps->dxil_size : 0);
+        dump_failed_pso_blob(key, pso->mesh ? "ms" : "vs", pso->programs[0]->key, first.dxil, first.dxil_size);
+        if (ps && pso->programs[1])
+            dump_failed_pso_blob(key, "ps", pso->programs[1]->key, ps->dxil, ps->dxil_size);
+    }
     return desktop;
 }
 
@@ -1102,9 +1148,12 @@ static ID3D12PipelineState* create_compute(const ConsolePipelineState* pso, ID3D
         }
     }
     *result = hr;
-    if (FAILED(hr) && hr != E_OUTOFMEMORY)
-        LOG_W("d3d12", "creating a translated compute pipeline failed (0x%08lx): cs %016llx",
-              (unsigned long)hr, (unsigned long long)pso->programs[0]->key);
+    if (FAILED(hr) && hr != E_OUTOFMEMORY) {
+        LOG_W("d3d12", "creating a translated compute pipeline failed (0x%08lx): key %016llx cs %016llx (%zu B)",
+              (unsigned long)hr, (unsigned long long)key, (unsigned long long)pso->programs[0]->key,
+              cs.dxil_size);
+        dump_failed_pso_blob(key, "cs", pso->programs[0]->key, cs.dxil, cs.dxil_size);
+    }
     return desktop;
 }
 
@@ -1177,6 +1226,7 @@ static void finish_variant(PipelineVariant* v, ID3D12PipelineState* desktop, ID3
     v->signature = signature;
     v->desktop = desktop;
     v->done_us = shader_wait_now_us();
+    shader_compile_progress();
     InterlockedExchange((volatile LONG*)&v->state, desktop ? VARIANT_READY : VARIANT_FAILED);
     WakeByAddressAll((void*)&v->state);
     // Queues holding dispatches back for it take them on (after the state, which they look at).
@@ -1246,20 +1296,38 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
                             !small_urgent_graphics);
         if (admitted)
             pipeline_compile_begin(compile_priority, &want);
+        bool urgent_stall = admitted && (urgent || v->wanted || v->held || v->front);
+        if (urgent_stall)
+            shader_urgent_pso_begin();
+        const char* scope_name = pso->compute ? "CreateComputePipelineState"
+                                 : pso->mesh  ? "CreateMeshPipelineState"
+                                              : "CreateGraphicsPipelineState";
         HRESULT hr = S_OK;
         ID3D12PipelineState* desktop = nullptr;
         // Timed for the pipeline book: the longest of these decide what is made before titles start.
         LARGE_INTEGER start, end, frequency;
         QueryPerformanceCounter(&start);
         PipelineOrigin origin = PIPELINE_COMPILED;
-        if (pso->compute)
-            desktop = create_compute(pso, signature, key, &hr, &origin);
-        else
-            desktop = pso->mesh ? create_mesh(pso, v->outputs, signature, key, &hr, &origin)
-                                : create_graphics(pso, v->outputs, signature, key, &hr, &origin);
+        {
+            ProfActivityGuard act(scope_name, key);
+            if (pso->compute)
+                desktop = create_compute(pso, signature, key, &hr, &origin);
+            else
+                desktop = pso->mesh ? create_mesh(pso, v->outputs, signature, key, &hr, &origin)
+                                    : create_graphics(pso, v->outputs, signature, key, &hr, &origin);
+        }
         QueryPerformanceCounter(&end);
         QueryPerformanceFrequency(&frequency);
-        u32 driver_ms = (u32)((end.QuadPart - start.QuadPart) * 1000 / frequency.QuadPart);
+        if (urgent_stall)
+            shader_urgent_pso_end();
+        u64 dur_us = frequency.QuadPart
+                         ? ((u64)(end.QuadPart - start.QuadPart) * 1000000ull / (u64)frequency.QuadPart)
+                         : 0;
+        u32 driver_ms = (u32)(dur_us / 1000);
+        ProfStat pstat = pso->compute ? (origin == PIPELINE_FROM_STORE ? PROF_PSO_COMPUTE_STORE : PROF_PSO_COMPUTE_COLD)
+                         : pso->mesh  ? (origin == PIPELINE_FROM_STORE ? PROF_PSO_MESH_STORE : PROF_PSO_MESH_COLD)
+                                      : (origin == PIPELINE_FROM_STORE ? PROF_PSO_GRAPHICS_STORE : PROF_PSO_GRAPHICS_COLD);
+        prof_record(pstat, dur_us, key, "pso", scope_name);
         if (desktop)
             count_pipeline(pso->compute, origin, driver_ms);
         if (desktop && origin == PIPELINE_FROM_STORE) {
@@ -1438,11 +1506,13 @@ static void cold_compile_init() {
     g_cold.max_ahead = 2;
     u32 made = 0;
     for (u32 i = 0; i < threads; i++) {
-        HANDLE t = CreateThread(nullptr, 1 << 20, cold_worker_main, nullptr, CREATE_SUSPENDED, nullptr);
+        DWORD tid = 0;
+        HANDLE t = CreateThread(nullptr, 1 << 20, cold_worker_main, nullptr, CREATE_SUSPENDED, &tid);
         if (!t)
             continue;
         SetThreadPriority(t, THREAD_PRIORITY_BELOW_NORMAL);
         SetThreadDescription(t, L"sludgemu pipeline compiler");
+        prof_set_thread_name(tid, "sludgemu pipeline compiler");
         ResumeThread(t);
         CloseHandle(t);
         made++;
@@ -1704,7 +1774,10 @@ static ShaderWaitResult wait_programs(ConsolePipelineState* pso, ShaderWait* wai
         if (p->wait_ran_out && !pso->compute) // dispatches wait for good (see shader_schedule.h)
             return SHADER_WAIT_LATE;
         begin_wait(wait, begun, pso->compute);
+        ProfActivityGuard act("wait_program", p->key);
+        u64 wt0 = prof_now_qpc();
         ShaderWaitResult r = shader_program_wait(p, wait->deadline_us);
+        prof_record(PROF_WAIT_PROGRAM, prof_qpc_to_us(prof_now_qpc() - wt0), p->key, "wait", "wait_program");
         if (r != SHADER_WAIT_READY)
             return r;
     }
@@ -1796,7 +1869,12 @@ static ID3D12PipelineState* wait_for_pipeline(ConsolePipelineState* pso, const P
                 r = SHADER_WAIT_LATE;
             } else {
                 begin_wait(&wait, &begun, pso->compute);
-                if (!wait_variant(v, wait.deadline_us))
+                u64 pkey = pso->programs[0] ? pso->programs[0]->key : 0;
+                ProfActivityGuard act("wait_pipeline", pkey);
+                u64 wt0 = prof_now_qpc();
+                bool ok = wait_variant(v, wait.deadline_us);
+                prof_record(PROF_WAIT_PIPELINE, prof_qpc_to_us(prof_now_qpc() - wt0), pkey, "wait", "wait_pipeline");
+                if (!ok)
                     r = SHADER_WAIT_LATE;
             }
         }
@@ -1933,9 +2011,12 @@ void console_pipeline_dispatched(ConsolePipelineState* pso, const PipelineVarian
 }
 
 void console_pipeline_report_hold(const ConsolePipelineState* pso, u64 since_us, u64 until_us) {
+    u64 hold_us = until_us > since_us ? until_us - since_us : 0;
+    const ShaderProgram* cs = pso->programs[0];
+    if (hold_us)
+        prof_record(PROF_QUEUE_HOLD, hold_us, cs ? cs->key : 0, "wait", "queue_hold");
     if (until_us < since_us + 50000)
         return;
-    const ShaderProgram* cs = pso->programs[0];
     u64 ahead = since_us > pso->created_us ? since_us - pso->created_us : 0;
     LOG_I("d3d12",
           "a queue held a dispatch %llu ms for pipeline %p (program %016llx) to be made, created %llu ms "

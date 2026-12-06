@@ -1,0 +1,64 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <windows.h>
+
+#include "common/profile.h"
+#include "test.h"
+
+void test_profile() {
+    wchar_t temp[MAX_PATH], trace_path[MAX_PATH];
+    GetTempPathW(MAX_PATH, temp);
+    _snwprintf(trace_path, MAX_PATH, L"%ssludgemu_prof_test_%lu.json", temp, GetCurrentProcessId());
+    trace_path[MAX_PATH - 1] = 0;
+    DeleteFileW(trace_path);
+
+    prof_init(true, trace_path);
+    CHECK(prof_enabled());
+
+    DWORD tid = GetCurrentThreadId();
+    prof_set_thread_name(tid, "prof-test-worker");
+    char info[192] = {};
+    CHECK(prof_thread_activity(tid, info, sizeof(info)));
+    CHECK(strstr(info, "prof-test-worker") != nullptr);
+
+    {
+        ProfActivityGuard outer("outer_scope", 0x1111ull);
+        CHECK(prof_thread_activity(tid, info, sizeof(info)));
+        CHECK(strstr(info, "outer_scope") != nullptr && strstr(info, "0000000000001111") != nullptr);
+        {
+            ProfActivityGuard inner("inner_scope", 0x2222ull);
+            CHECK(prof_thread_activity(tid, info, sizeof(info)));
+            CHECK(strstr(info, "inner_scope") != nullptr && strstr(info, "0000000000002222") != nullptr);
+        }
+        CHECK(prof_thread_activity(tid, info, sizeof(info)));
+        CHECK(strstr(info, "outer_scope") != nullptr && strstr(info, "0000000000001111") != nullptr);
+    }
+    CHECK(prof_thread_activity(tid, info, sizeof(info)));
+    CHECK(strstr(info, "scope=") == nullptr);
+
+    prof_record(PROF_SHADER_IR_LIFT, 1250, 0xABCDull, "shader", "ir_lift");
+    prof_record(PROF_PSO_COMPUTE_STORE, 450, 0xBEEFull, "pso", "CreateComputePipelineState");
+    prof_frame_presented();
+    Sleep(2);
+    prof_frame_presented();
+    prof_dump_summary("unit_test");
+
+    HANDLE f = CreateFileW(trace_path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    CHECK(f != INVALID_HANDLE_VALUE);
+    if (f != INVALID_HANDLE_VALUE) {
+        DWORD sz = GetFileSize(f, nullptr), rd = 0;
+        char* buf = (char*)calloc(1, (usize)sz + 1);
+        CHECK(buf && sz > 0 && ReadFile(f, buf, sz, &rd, nullptr) && rd == sz);
+        if (buf) {
+            CHECK(strstr(buf, "\"traceEvents\"") != nullptr);
+            CHECK(strstr(buf, "\"prof-test-worker\"") != nullptr);
+            CHECK(strstr(buf, "\"ir_lift\"") != nullptr);
+            CHECK(strstr(buf, "0x000000000000abcd") != nullptr);
+            free(buf);
+        }
+        CloseHandle(f);
+    }
+    DeleteFileW(trace_path);
+    printf("profile: thread activity scopes, stage timings, frame percentiles and Chrome Trace JSON ok\n");
+}

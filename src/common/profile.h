@@ -1,0 +1,104 @@
+#pragma once
+
+#include <windows.h>
+
+#include "common/types.h"
+
+// Lightweight QPC profiler, per-thread active scope registry (for hang-detect/crash forensics),
+// frame-time percentile tracker, and Chrome Trace / Perfetto JSON exporter.
+//
+// Zero implicit TLS (no thread_local) and zero non-const function-local statics.
+
+enum ProfStat : u32 {
+    PROF_CONTAINER_PARSE,
+    PROF_SHADER_CACHE_HIT,
+    PROF_SHADER_IR_LIFT,
+    PROF_SHADER_DXIL_LOWER,
+    PROF_SHADER_HLSL_TRANS,
+    PROF_SHADER_DXC_COMPILE,
+    PROF_PSO_COMPUTE_STORE,
+    PROF_PSO_COMPUTE_COLD,
+    PROF_PSO_GRAPHICS_STORE,
+    PROF_PSO_GRAPHICS_COLD,
+    PROF_PSO_MESH_STORE,
+    PROF_PSO_MESH_COLD,
+    PROF_WAIT_PROGRAM,
+    PROF_WAIT_PIPELINE,
+    PROF_QUEUE_HOLD,
+    PROF_PRESENT,
+    PROF_PLACED_RESOURCE,
+    PROF_FENCE_WAIT,
+    PROF_STAT_COUNT,
+};
+
+// Initializes the profiler. Also honors SLUDGE_PROFILE=1 and SLUDGE_PROFILE_PATH=<path>.
+// When enabled and `trace_path` is null/empty, defaults to `sludgemu_profile.json` beside the log.
+void prof_init(bool enabled, const wchar_t* trace_path);
+
+// Fast check: true when detailed profiling and Chrome Trace recording are enabled.
+extern volatile long g_prof_enabled;
+inline bool prof_enabled() {
+    return g_prof_enabled != 0;
+}
+
+u64 prof_now_qpc();
+u64 prof_qpc_to_us(u64 ticks);
+
+// Thread name registry (always active for crash/hang-detect dumps).
+void prof_set_thread_name(DWORD tid, const char* name);
+void prof_set_thread_name_w(DWORD tid, const wchar_t* name);
+
+// Per-thread active scope slot (always active, lock-free on scope enter/exit).
+struct ThreadActivity {
+    volatile DWORD tid;
+    char name[64];
+    volatile const char* scope;
+    volatile u64 detail_hash;
+    volatile u64 start_qpc;
+};
+
+ThreadActivity* prof_current_activity();
+
+// Formats thread name and active scope/key/elapsed ms for `tid`. Returns true if any info exists.
+bool prof_thread_activity(DWORD tid, char* out, usize cap);
+
+struct ProfActivityGuard {
+    ThreadActivity* slot;
+    const char* prev_scope;
+    u64 prev_hash;
+    u64 prev_start;
+
+    ProfActivityGuard(const char* scope, u64 detail_hash = 0) {
+        slot = prof_current_activity();
+        if (slot) {
+            prev_scope = (const char*)slot->scope;
+            prev_hash = slot->detail_hash;
+            prev_start = slot->start_qpc;
+            slot->start_qpc = prof_now_qpc();
+            slot->detail_hash = detail_hash;
+            slot->scope = scope;
+        } else {
+            prev_scope = nullptr;
+            prev_hash = 0;
+            prev_start = 0;
+        }
+    }
+
+    ~ProfActivityGuard() {
+        if (slot) {
+            slot->scope = prev_scope;
+            slot->detail_hash = prev_hash;
+            slot->start_qpc = prev_start;
+        }
+    }
+};
+
+// Records a stage timing in microseconds (and appends a Chrome Trace event when prof_enabled()).
+void prof_record(ProfStat stat, u64 dur_us, u64 key = 0, const char* trace_cat = nullptr,
+                 const char* trace_name = nullptr);
+
+// Records a completed frame presentation for p50/p95/p99 frame-time telemetry.
+void prof_frame_presented();
+
+// Logs a structured profiling summary and flushes the Chrome Trace JSON file (if enabled).
+void prof_dump_summary(const char* reason);

@@ -9,6 +9,7 @@
 #include <dxcapi.h>
 
 #include "common/log.h"
+#include "common/profile.h"
 #include "core/memory.h"
 #include "generated/shader_translator_hash.h"
 #include "gpu/code_store.h"
@@ -93,6 +94,30 @@ static bool g_ready;
 static ShaderWaitBudget g_wait_budget;
 static u32 g_title_waits; // waits running
 static u32 g_gpu_holds;   // pipelines GPU work is held back for
+
+// Scoped stall tracking for watchdog mitigation: active only while a title wait, GPU queue hold, or
+// urgent PSO compile is in flight, bounded by a hard failsafe ceiling so real deadlocks still surface.
+#define STALL_NO_PROGRESS_FAILSAFE_US 180000000ull // 180 s without any shader/PSO finishing
+#define STALL_TOTAL_FAILSAFE_US       600000000ull // 10 min hard total ceiling
+static volatile long g_active_stalls = 0;
+static volatile LONG64 g_stall_begin_us = 0;
+static volatile LONG64 g_stall_last_progress_us = 0;
+static volatile long g_stall_failsafe_logged = 0;
+
+static void stall_counter_inc() {
+    if (InterlockedIncrement(&g_active_stalls) == 1) {
+        u64 now = shader_wait_now_us();
+        InterlockedExchange64(&g_stall_begin_us, (LONG64)now);
+        InterlockedExchange64(&g_stall_last_progress_us, (LONG64)now);
+        InterlockedExchange(&g_stall_failsafe_logged, 0);
+    }
+}
+
+static void stall_counter_dec() {
+    if (InterlockedDecrement(&g_active_stalls) <= 0) {
+        InterlockedExchange64(&g_stall_begin_us, 0);
+    }
+}
 
 static LARGE_INTEGER g_clock_start, g_clock_frequency;
 
@@ -291,8 +316,10 @@ void shader_wait_begin(ShaderWait* wait, bool dispatch) {
     wait->start_us = shader_wait_now_us();
     AcquireSRWLockExclusive(&g_job_lock);
     wait->deadline_us = shader_wait_budget_begin(&g_wait_budget, wait->start_us, dispatch);
-    if (wait->deadline_us)
+    if (wait->deadline_us) {
         g_title_waits++;
+        stall_counter_inc();
+    }
     ReleaseSRWLockExclusive(&g_job_lock);
 }
 
@@ -302,22 +329,58 @@ void shader_wait_end(ShaderWait* wait) {
     u64 now = shader_wait_now_us();
     AcquireSRWLockExclusive(&g_job_lock);
     shader_wait_budget_end(&g_wait_budget, now);
-    if (g_title_waits)
+    if (g_title_waits) {
         g_title_waits--;
+        stall_counter_dec();
+    }
     ReleaseSRWLockExclusive(&g_job_lock);
 }
 
 void shader_hold_begin() {
     AcquireSRWLockExclusive(&g_job_lock);
     g_gpu_holds++;
+    stall_counter_inc();
     ReleaseSRWLockExclusive(&g_job_lock);
 }
 
 void shader_hold_end() {
     AcquireSRWLockExclusive(&g_job_lock);
-    if (g_gpu_holds)
+    if (g_gpu_holds) {
         g_gpu_holds--;
+        stall_counter_dec();
+    }
     ReleaseSRWLockExclusive(&g_job_lock);
+}
+
+void shader_urgent_pso_begin() {
+    stall_counter_inc();
+}
+
+void shader_urgent_pso_end() {
+    stall_counter_dec();
+}
+
+void shader_compile_progress() {
+    InterlockedExchange64(&g_stall_last_progress_us, (LONG64)shader_wait_now_us());
+}
+
+bool shader_translation_stall_active() {
+    if (g_active_stalls <= 0)
+        return false;
+    u64 now = shader_wait_now_us();
+    u64 last = (u64)InterlockedCompareExchange64(&g_stall_last_progress_us, 0, 0);
+    u64 begin = (u64)InterlockedCompareExchange64(&g_stall_begin_us, 0, 0);
+    if ((last && now > last && now - last >= STALL_NO_PROGRESS_FAILSAFE_US) ||
+        (begin && now > begin && now - begin >= STALL_TOTAL_FAILSAFE_US)) {
+        if (!InterlockedExchange(&g_stall_failsafe_logged, 1))
+            LOG_W("gpu",
+                  "watchdog mitigation failsafe tripped (%llu s without shader/PSO progress, %llu s total); "
+                  "releasing title clocks",
+                  (unsigned long long)(last && now > last ? (now - last) / 1000000ull : 0ull),
+                  (unsigned long long)(begin && now > begin ? (now - begin) / 1000000ull : 0ull));
+        return false;
+    }
+    return true;
 }
 
 u32 shader_wait_ms_left(u64 deadline_us) {
@@ -504,7 +567,10 @@ static void check_translation(const ShaderProgram* p, const TranslatedShader& t)
 
 // Translates the program to HLSL in `t`; false (logged, and the HLSL released) if it can't be.
 static bool translate_program(const ShaderProgram* p, TranslatedShader* t) {
+    ProfActivityGuard act("shader_hlsl_trans", p->key);
+    u64 t0 = prof_now_qpc();
     bool translated = shader_translate(p->code, p->code_size, p->info, g_target, t);
+    prof_record(PROF_SHADER_HLSL_TRANS, prof_qpc_to_us(prof_now_qpc() - t0), p->key, "shader", "hlsl_trans");
     check_translation(p, *t);
     if (!translated) {
         LOG_W("gpu", "shader %016llx: translation failed: %s", (unsigned long long)p->key, t->error);
@@ -524,6 +590,8 @@ static bool translate_program(const ShaderProgram* p, TranslatedShader* t) {
 // Compiles the translation into `out` using `compiler`; false (logged) if it can't be.
 static bool compile_program_with(IDxcCompiler3* compiler, const ShaderProgram* p, const TranslatedShader& t,
                                  ShaderBinary* out) {
+    ProfActivityGuard act("shader_dxc_compile", p->key);
+    u64 t0 = prof_now_qpc();
     DxcBuffer source = {t.hlsl.data, t.hlsl.length, DXC_CP_UTF8};
     const wchar_t* args[SHADER_BUILD_OPTIONS];
     u32 count = shader_build_options(p->stage, g_target, args);
@@ -531,6 +599,7 @@ static bool compile_program_with(IDxcCompiler3* compiler, const ShaderProgram* p
     HRESULT status = E_FAIL;
     if (SUCCEEDED(compiler->Compile(&source, args, count, nullptr, IID_PPV_ARGS(&result))))
         result->GetStatus(&status);
+    prof_record(PROF_SHADER_DXC_COMPILE, prof_qpc_to_us(prof_now_qpc() - t0), p->key, "shader", "dxc_compile");
     IDxcBlob* object = nullptr;
     if (SUCCEEDED(status))
         result->GetOutput(DXC_OUT_OBJECT, IID_PPV_ARGS(&object), nullptr);
@@ -670,6 +739,7 @@ static void finish_program(ShaderProgram* p, bool ready, const ShaderBinary& b) 
               (unsigned long long)p->key, stage_name(p->stage));
     p->binary = b;
     release_code(p);
+    shader_compile_progress();
     InterlockedExchange((volatile LONG*)&p->state, ready ? PROGRAM_READY : PROGRAM_FAILED);
     WakeByAddressAll((void*)&p->state);
     AcquireSRWLockExclusive(&g_job_lock);
@@ -815,16 +885,28 @@ enum DxilBuild : u32 {
 // translation in `t`. Programs the front end doesn't handle yet, and the few the lowering or the device
 // can't take, are refused (logged once per reason).
 static DxilBuild build_dxil(Worker& w, const ShaderProgram* p, TranslatedShader* t, ShaderBinary* out) {
-    if (!shader_translate_ir(p->code, p->code_size, p->info, g_target, w.ir, w.ir_desc, t)) {
-        note_fallback(p, "IR front end", t->error);
-        return DXIL_REFUSED;
+    {
+        ProfActivityGuard act("shader_ir_lift", p->key);
+        u64 t0 = prof_now_qpc();
+        bool ok = shader_translate_ir(p->code, p->code_size, p->info, g_target, w.ir, w.ir_desc, t);
+        prof_record(PROF_SHADER_IR_LIFT, prof_qpc_to_us(prof_now_qpc() - t0), p->key, "shader", "ir_lift");
+        if (!ok) {
+            note_fallback(p, "IR front end", t->error);
+            return DXIL_REFUSED;
+        }
     }
     check_translation(p, *t);
     char error[256];
     w.dxil.clear();
-    if (!dxil_from_ir(w.lowering, w.ir, w.ir_desc->desc, g_dxil_hash, &w.dxil, error, sizeof(error))) {
-        note_fallback(p, "DXIL lowering", error);
-        return DXIL_REFUSED;
+    {
+        ProfActivityGuard act("shader_dxil_lower", p->key);
+        u64 t0 = prof_now_qpc();
+        bool ok = dxil_from_ir(w.lowering, w.ir, w.ir_desc->desc, g_dxil_hash, &w.dxil, error, sizeof(error));
+        prof_record(PROF_SHADER_DXIL_LOWER, prof_qpc_to_us(prof_now_qpc() - t0), p->key, "shader", "dxil_lower");
+        if (!ok) {
+            note_fallback(p, "DXIL lowering", error);
+            return DXIL_REFUSED;
+        }
     }
     u64 lacking =
         (w.ir_desc->desc.flags | dxil_lowering_stats(w.lowering).implied_flags) & g_dxil_unsupported;
@@ -893,7 +975,9 @@ static void build_program(Worker& w, ShaderProgram* p, bool urgent) {
     ShaderBinary b;
     memset(&b, 0, sizeof(b));
     // Dumps are made by building, so they bypass the cache (and refresh it).
+    u64 cache_t0 = prof_now_qpc();
     if (!g_dump_dir[0] && shader_cache_load(p->key, p->code_size, &b)) {
+        prof_record(PROF_SHADER_CACHE_HIT, prof_qpc_to_us(prof_now_qpc() - cache_t0), p->key, "shader", "cache_hit");
         InterlockedIncrement(&g_stats.cached);
         finish_program(p, true, b);
         return;
@@ -1334,6 +1418,7 @@ bool shader_programs_init(ID3D12Device* device, const ShaderTarget& target, cons
             FATAL("cannot start shader workers");
         lowered &= set_worker_priority(w);
         SetThreadDescription(w.thread, L"sludgemu shader worker");
+        prof_set_thread_name(w.thread_id, "sludgemu shader worker");
         g_worker_count = i + 1; // gpu_job_worker looks at started workers only
         ResumeThread(w.thread);
     }

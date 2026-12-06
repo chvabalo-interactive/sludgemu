@@ -6,6 +6,7 @@
 #include <stdlib.h>
 
 #include "common/log.h"
+#include "common/profile.h"
 #include "core/memory.h"
 #include "hle/d3d12/barriers.h"
 #include "hle/d3d12/d3d12_objects.h"
@@ -832,6 +833,7 @@ HRESULT console_create_placed_resource(ConsoleDevice* device, u64 gpu_address,
         return E_INVALIDARG;
     if (desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && desc->Width == 0)
         return E_INVALIDARG;
+    u64 pt0 = prof_enabled() ? prof_now_qpc() : 0;
     LOG_D("d3d12",
           "placed resource at 0x%llx: dim %d, %llux%ux%u, mips %u, format %d, layout 0x%x, flags 0x%x",
           gpu_address, desc->Dimension, desc->Width, desc->Height, desc->DepthOrArraySize, desc->MipLevels,
@@ -854,7 +856,11 @@ HRESULT console_create_placed_resource(ConsoleDevice* device, u64 gpu_address,
         if (info.SizeInBytes != UINT64_MAX)
             texture_sync_supersede(gpu_address, gpu_address + info.SizeInBytes);
     }
-    return console_return(r, iid, out);
+    HRESULT hr = console_return(r, iid, out);
+    if (pt0)
+        prof_record(PROF_PLACED_RESOURCE, prof_qpc_to_us(prof_now_qpc() - pt0), gpu_address, "d3d12",
+                    "CreatePlacedResourceX");
+    return hr;
 }
 
 // --- render target, depth and UAV textures by address -----------------------------------------------

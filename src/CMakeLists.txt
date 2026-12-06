@@ -56,6 +56,8 @@ add_executable(sludgemu WIN32
     common/types.h
     common/log.h
     common/log.cpp
+    common/profile.h
+    common/profile.cpp
     common/str.h
     common/str.cpp
     common/thread_slot.h

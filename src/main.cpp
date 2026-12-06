@@ -29,6 +29,7 @@
 #include <stdlib.h>
 
 #include "common/log.h"
+#include "common/profile.h"
 #include "common/str.h"
 #include "core/console_profile.h"
 #include "core/cpu_compat.h"
@@ -53,6 +54,8 @@ struct Options {
     bool gpu_serialize;
     bool gpu_warp;
     bool frame_stats;
+    bool profile;
+    wchar_t profile_path[MAX_PATH];
     bool frame_dump;
     wchar_t frame_dump_dir[MAX_PATH];
     u32 frame_dump_at;
@@ -106,6 +109,12 @@ static bool parse_options(int argc, wchar_t** argv, Options* opt) {
             opt->gpu_warp = true;
         } else if (wcscmp(a, L"--frame-stats") == 0) {
             opt->frame_stats = true;
+        } else if (wcscmp(a, L"--profile") == 0) {
+            opt->profile = true;
+        } else if (wcsncmp(a, L"--profile=", 10) == 0) {
+            opt->profile = true;
+            if (!GetFullPathNameW(a + 10, MAX_PATH, opt->profile_path, nullptr))
+                opt->profile_path[0] = 0;
         } else if (wcscmp(a, L"--frame-dump") == 0) {
             opt->frame_dump = true;
         } else if (wcsncmp(a, L"--frame-dump-at=", 16) == 0) {
@@ -214,6 +223,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     _snwprintf(log_path, MAX_PATH, L"%s\\sludgemu.log", self_dir);
     _snwprintf(dump_path, MAX_PATH, L"%s\\sludgemu_crash.dmp", self_dir);
     log_init(log_path, opt.log_level);
+    prof_set_thread_name(GetCurrentThreadId(), "sludgemu main");
+    prof_init(opt.profile, opt.profile_path[0] ? opt.profile_path : nullptr);
     LOG_I("main", "sludgemu starting");
 
     TitleInfo& title = g_title;
