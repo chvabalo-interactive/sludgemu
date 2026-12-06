@@ -112,6 +112,12 @@ struct TagState {
     // SGPRs holding a value known at translation time (moved from constants).
     u32 constant[128];
     u64 constant_known[2];
+    // SGPRs read as a sampler: the constant in `constant` holds where paths join a constant with paths
+    // holding a lane mask or plain data, which no sampler is made of (sampler_constant). Compilers sink a
+    // constant sampler into a block skipped while EXEC is empty, where the register keeps what it held.
+    // Paths with different constants (or a descriptor) conflict.
+    u64 sampler_known[2];
+    u64 sampler_conflict[2];
     // Exact lanes: SGPRs nothing has written yet (0 in the translation; see merge_tag), and SGPRs
     // holding data that is all clear or all set (uniform booleans): the same in mask form.
     u64 unwritten[2];
@@ -136,6 +142,15 @@ inline bool vgpr_constant(const TagState& s, u32 reg, u32* value) {
     if (!s.vgpr_const[reg] || (s.vgpr_exec[reg] != EXEC_ANY && s.vgpr_exec[reg] != s.exec_version))
         return false;
     *value = s.vgpr_val[reg];
+    return true;
+}
+
+// The constant SGPR `reg` holds where it is read as a sampler (see TagState::sampler_known).
+inline bool sampler_constant(const TagState& s, u32 reg, u32* value) {
+    reg &= 127;
+    if (!(s.sampler_known[reg / 64] & (1ull << (reg % 64))))
+        return false;
+    *value = s.constant[reg];
     return true;
 }
 

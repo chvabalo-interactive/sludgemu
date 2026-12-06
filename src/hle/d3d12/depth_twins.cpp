@@ -272,8 +272,17 @@ bool depth_twin_through_layout(ID3D12Device* device, const D3D12_RESOURCE_DESC& 
     device->GetCopyableFootprints(&plane, 0, count, base, out->plane, nullptr, nullptr, &plane_bytes);
     if (stencil_bytes == UINT64_MAX || plane_bytes == UINT64_MAX)
         return false;
+    u64 size = base + plane_bytes;
+    if (!depth_twin_plane_copies(depth.Format)) {
+        u64 depth_bytes = 0;
+        base = (size + D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1) & ~(u64)(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1);
+        device->GetCopyableFootprints(&depth, 0, count, base, out->depth, nullptr, nullptr, &depth_bytes);
+        if (depth_bytes == UINT64_MAX)
+            return false;
+        size = base + depth_bytes;
+    }
     out->count = count;
-    out->size = base + plane_bytes;
+    out->size = size;
     return true;
 }
 
@@ -336,8 +345,8 @@ void depth_twins_report() {
         LOG_I("d3d12",
               "depth textures with UAV access (last 10 s): %ld twins made, %ld copies twin to depth, %ld "
               "depth to twin, %ld UAV views on twins, %ld UAV views kept null (multisampled, or a view the "
-              "twin can't take); %ld depth planes drawn from their twins, %ld not given to them",
+              "twin can't take); %ld depth planes drawn from their twins, %ld given to them (%ld not)",
               c[DEPTH_TWIN_MADE], c[DEPTH_TWIN_COPIES_TO_DEPTH], c[DEPTH_TWIN_COPIES_TO_TWIN],
               c[DEPTH_TWIN_VIEWS], c[DEPTH_TWIN_VIEWS_NULL], c[DEPTH_TWIN_PLANE_PASSES],
-              c[DEPTH_TWIN_PLANES_KEPT]);
+              c[DEPTH_TWIN_PLANES_TAKEN], c[DEPTH_TWIN_PLANES_KEPT]);
 }

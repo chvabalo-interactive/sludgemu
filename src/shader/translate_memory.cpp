@@ -2250,17 +2250,14 @@ static bool emit_image(Translator& t, const RdnaInst& in) {
         grad_at = (s32)at;
         at += grads * 2;
     }
-    u32 coords = in.op == OP_IMAGE_GET_RESINFO ? 0u : k_dim_coords[m.dim];
+    // Size queries name a mip alone, whatever the dimension.
+    u32 coords = in.op == OP_IMAGE_GET_RESINFO ? 0 : k_dim_coords[m.dim];
     u32 coord_at = at;
-    if (in.op == OP_IMAGE_GET_RESINFO) {
+    at += coords;
+    if (form.lod || form.mip || in.op == OP_IMAGE_MSAA_LOAD)
         lod_at = (s32)at++;
-    } else {
-        at += coords;
-        if (form.lod || form.mip || in.op == OP_IMAGE_MSAA_LOAD)
-            lod_at = (s32)at++;
-        if (form.clamp)
-            clamp_at = (s32)at++;
-    }
+    if (form.clamp)
+        clamp_at = (s32)at++;
     if (at > components) {
         translator_fail(t, "%s at 0x%x: address layout mismatch", rdna_op_name(in.op), in.offset);
         return false;

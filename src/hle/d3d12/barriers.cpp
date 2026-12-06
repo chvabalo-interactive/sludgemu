@@ -267,9 +267,9 @@ static void buffer_barrier(ID3D12GraphicsCommandList7* list, ID3D12Resource* buf
 // The copy of item `t` of a depth-stencil texture (both sides in their copy layouts), through the twins'
 // buffer: the stencil plane both ways, the depth plane by a copy where it copies as it is and else, into the
 // texture, by the pass drawing it from the buffer (the texture taken to the depth write layout for it, and
-// t->after starting from there). Entering UAV access, a depth plane no colour format holds isn't given to
-// its twin (depth_twins.h). Each use of the buffer starts by waiting for the reads of the one before (a list
-// may take the texture into and out of UAV access more than once).
+// t->after starting from there); into the twin, by a dispatch converting it in the buffer between the copies.
+// Each use of the buffer starts by waiting for the reads of the one before (a list may take the texture into
+// and out of UAV access more than once).
 static void record_depth_stencil_copy(ConsoleCommandList* self, TwinCopy* t) {
     ID3D12GraphicsCommandList8* list = self->desktop;
     D3D12_RESOURCE_DESC d = t->depth->GetDesc();
@@ -280,10 +280,16 @@ static void record_depth_stencil_copy(ConsoleCommandList* self, TwinCopy* t) {
     bool to_depth = t->copy == DEPTH_TWIN_COPY_TO_DEPTH;
     bool plane_copies = depth_twin_plane_copies(d.Format);
     bool pass = to_depth && !plane_copies;
+    bool take = !to_depth && !plane_copies;
     if (pass && self->type != D3D12_COMMAND_LIST_TYPE_DIRECT) {
         LOG_W_ONCE("d3d12", "a depth-stencil texture with UAV access leaves UAV access on a list that can't draw: "
                             "its depth plane keeps what it held");
         pass = false;
+    }
+    if (take && self->type == D3D12_COMMAND_LIST_TYPE_COPY) {
+        LOG_W_ONCE("d3d12", "a depth-stencil texture enters UAV access on a list that can't dispatch: its depth "
+                            "plane's twin keeps what UAVs last wrote");
+        take = false;
     }
     const D3D12_BARRIER_SYNC copy = D3D12_BARRIER_SYNC_COPY;
     const D3D12_BARRIER_SYNC copy_or_pixel = (D3D12_BARRIER_SYNC)(D3D12_BARRIER_SYNC_COPY | D3D12_BARRIER_SYNC_PIXEL_SHADING);
@@ -303,9 +309,32 @@ static void record_depth_stencil_copy(ConsoleCommandList* self, TwinCopy* t) {
     if (pass)
         depth_twin_record_buffer_copy(list, t->twin, 0, buffer, through.plane, DXGI_FORMAT_UNKNOWN, t->range,
                                       t->mips, true);
+    D3D12_BARRIER_SYNC written = copy;
+    D3D12_BARRIER_ACCESS written_access = D3D12_BARRIER_ACCESS_COPY_DEST;
+    if (take) {
+        // The depth plane copied in, converted to the twin's texels beside it, outside the title's
+        // predication, then the title's state again.
+        depth_twin_record_buffer_copy(list, t->depth, 0, buffer, through.depth, DXGI_FORMAT_UNKNOWN, t->range,
+                                      t->mips, true);
+        buffer_barrier(list, buffer, copy, D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                       D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
+        if (self->state.predication)
+            list->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+        bool steps = t->twin->GetDesc().Format == DXGI_FORMAT_R16_TYPELESS;
+        for (u32 slice = t->range.first_slice; slice < t->range.first_slice + t->range.slice_count; slice++) {
+            for (u32 mip = t->range.first_mip; mip < t->range.first_mip + t->range.mip_count; mip++) {
+                u32 i = mip + slice * t->mips;
+                if (depth_plane_take_record(list, buffer, through.depth[i], through.plane[i], steps))
+                    depth_twins_count(DEPTH_TWIN_PLANES_TAKEN);
+            }
+        }
+        list_restore_state(self);
+        written = (D3D12_BARRIER_SYNC)(copy | D3D12_BARRIER_SYNC_COMPUTE_SHADING);
+        written_access = (D3D12_BARRIER_ACCESS)(D3D12_BARRIER_ACCESS_COPY_DEST | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
+    }
 
     // Out of it.
-    buffer_barrier(list, buffer, copy, D3D12_BARRIER_ACCESS_COPY_DEST, copy_or_pixel, read);
+    buffer_barrier(list, buffer, written, written_access, copy_or_pixel, read);
     if (t->stencil) {
         if (to_depth)
             depth_twin_record_buffer_copy(list, t->depth, through.count, buffer, through.stencil,
@@ -316,6 +345,9 @@ static void record_depth_stencil_copy(ConsoleCommandList* self, TwinCopy* t) {
     }
     if (plane_copies) {
         depth_twin_record_copy(list, t->copy, t->depth, t->twin, t->range, t->mips);
+    } else if (take) {
+        depth_twin_record_buffer_copy(list, t->twin, 0, buffer, through.plane, DXGI_FORMAT_UNKNOWN, t->range,
+                                      t->mips, false);
     } else if (!to_depth) {
         depth_twins_count(DEPTH_TWIN_PLANES_KEPT);
     } else if (pass) {

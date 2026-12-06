@@ -1703,6 +1703,16 @@ static IrVal sampler_handle(IrTranslator& x, const RdnaInst& in, bool compare) {
     }
     if (origin == ORIGIN_HEAP)
         return ti_heap_sampler(x, x.lshri(ti_sgpr(x, samp), 4), compare, false);
+    // A constant sampler on the paths where the program sets it, a mask or plain data where it doesn't
+    // (see TagState::sampler_known): the constant is the only sampler the register can be.
+    u32 words[4];
+    bool known = true;
+    for (u32 i = 0; i < 4; i++)
+        known &= sampler_constant(t.tags, samp + i, &words[i]);
+    if (known) {
+        s32 index = inline_sampler(t, in, words, compare);
+        return index < 0 ? IR_NONE : ti_inline_sampler(x, (u32)index, compare);
+    }
     translator_fail(t, "%s at 0x%x with a sampler %s", rdna_op_name(in.op), in.offset, origin_text(origin));
     return IR_NONE;
 }
@@ -2314,19 +2324,14 @@ static bool emit_image(IrTranslator& x, const RdnaInst& in) {
         a.grad_at = (s32)at;
         at += a.grads * 2;
     }
-    if (in.op == OP_IMAGE_GET_RESINFO) {
-        a.coords = 0;
-        a.coord_at = at;
+    // Size queries name a mip alone, whatever the dimension.
+    a.coords = in.op == OP_IMAGE_GET_RESINFO ? 0 : k_dim_coords[m.dim];
+    a.coord_at = at;
+    at += a.coords;
+    if (form.lod || form.mip || in.op == OP_IMAGE_MSAA_LOAD)
         a.lod_at = (s32)at++;
-    } else {
-        a.coords = k_dim_coords[m.dim];
-        a.coord_at = at;
-        at += a.coords;
-        if (form.lod || form.mip || in.op == OP_IMAGE_MSAA_LOAD)
-            a.lod_at = (s32)at++;
-        if (form.clamp)
-            a.clamp_at = (s32)at++;
-    }
+    if (form.clamp)
+        a.clamp_at = (s32)at++;
     if (at > components) {
         translator_fail(t, "%s at 0x%x: address layout mismatch", rdna_op_name(in.op), in.offset);
         return false;
