@@ -1433,7 +1433,7 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
                             !small_urgent_graphics);
         if (admitted)
             pipeline_compile_begin(compile_priority, &want);
-        bool urgent_stall = admitted && (urgent || v->wanted || v->held || v->front);
+        bool urgent_stall = admitted && (v->held || v->front);
         if (urgent_stall)
             shader_urgent_pso_begin();
 

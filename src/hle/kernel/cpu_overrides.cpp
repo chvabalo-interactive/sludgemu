@@ -256,10 +256,19 @@ static BOOL WINAPI hk_QueryPerformanceCounter(LARGE_INTEGER* out) {
     if (!QueryPerformanceCounter(&raw))
         return FALSE;
     bool stalled = shader_translation_stall_active();
-    if (!stalled && !g_qpc_frozen) {
+    // Steady-state shared-lock fast path for both normal (1x) and dilated (1/16x) modes so
+    // hot QPC spin loops never contend on an exclusive lock and always make forward progress.
+    if ((!stalled && !g_qpc_frozen) || (stalled && g_qpc_frozen)) {
         AcquireSRWLockShared(&g_qpc_lock);
-        if (!g_qpc_frozen) {
+        if (!stalled && !g_qpc_frozen) {
             s64 val = raw.QuadPart - g_qpc_offset;
+            ReleaseSRWLockShared(&g_qpc_lock);
+            out->QuadPart = bump_monotonic_qpc(val);
+            return TRUE;
+        }
+        if (stalled && g_qpc_frozen) {
+            s64 elapsed = raw.QuadPart > g_qpc_freeze_start ? (raw.QuadPart - g_qpc_freeze_start) : 0;
+            s64 val = (g_qpc_freeze_start - g_qpc_offset) + (elapsed >> 4);
             ReleaseSRWLockShared(&g_qpc_lock);
             out->QuadPart = bump_monotonic_qpc(val);
             return TRUE;
@@ -271,21 +280,29 @@ static BOOL WINAPI hk_QueryPerformanceCounter(LARGE_INTEGER* out) {
         g_qpc_freeze_start = raw.QuadPart;
         g_qpc_frozen = 1;
     } else if (!stalled && g_qpc_frozen) {
-        s64 paused = raw.QuadPart - g_qpc_freeze_start;
-        if (paused > 0)
-            g_qpc_offset += paused;
+        s64 elapsed = raw.QuadPart > g_qpc_freeze_start ? (raw.QuadPart - g_qpc_freeze_start) : 0;
+        s64 discounted = elapsed - (elapsed >> 4);
+        if (discounted > 0)
+            g_qpc_offset += discounted;
         g_qpc_frozen = 0;
         LARGE_INTEGER freq;
         if (QueryPerformanceFrequency(&freq) && freq.QuadPart) {
-            s64 ms = paused * 1000 / freq.QuadPart;
-            if (ms >= 1000)
+            s64 disc_ms = discounted * 1000 / freq.QuadPart;
+            s64 tot_ms = elapsed * 1000 / freq.QuadPart;
+            if (disc_ms >= 1000)
                 LOG_I("kernel",
-                      "watchdog mitigation: paused title QPC clock for %lld ms during active shader/PSO "
-                      "compile stall",
-                      (long long)ms);
+                      "watchdog mitigation: dilated title QPC clock (discounted %lld ms of %lld ms) during "
+                      "active shader/PSO compile stall",
+                      (long long)disc_ms, (long long)tot_ms);
         }
     }
-    s64 val = g_qpc_frozen ? (g_qpc_freeze_start - g_qpc_offset) : (raw.QuadPart - g_qpc_offset);
+    s64 val;
+    if (g_qpc_frozen) {
+        s64 elapsed = raw.QuadPart > g_qpc_freeze_start ? (raw.QuadPart - g_qpc_freeze_start) : 0;
+        val = (g_qpc_freeze_start - g_qpc_offset) + (elapsed >> 4);
+    } else {
+        val = raw.QuadPart - g_qpc_offset;
+    }
     ReleaseSRWLockExclusive(&g_qpc_lock);
     out->QuadPart = bump_monotonic_qpc(val);
     return TRUE;
@@ -310,10 +327,17 @@ static u64 bump_monotonic_tick(u64 candidate) {
 static ULONGLONG WINAPI hk_GetTickCount64() {
     u64 raw = GetTickCount64();
     bool stalled = shader_translation_stall_active();
-    if (!stalled && !g_tick_frozen) {
+    if ((!stalled && !g_tick_frozen) || (stalled && g_tick_frozen)) {
         AcquireSRWLockShared(&g_tick_lock);
-        if (!g_tick_frozen) {
+        if (!stalled && !g_tick_frozen) {
             u64 val = raw > g_tick_offset ? raw - g_tick_offset : 0;
+            ReleaseSRWLockShared(&g_tick_lock);
+            return bump_monotonic_tick(val);
+        }
+        if (stalled && g_tick_frozen) {
+            u64 elapsed = raw > g_tick_freeze_start ? raw - g_tick_freeze_start : 0;
+            u64 base = g_tick_freeze_start > g_tick_offset ? g_tick_freeze_start - g_tick_offset : 0;
+            u64 val = base + (elapsed >> 4);
             ReleaseSRWLockShared(&g_tick_lock);
             return bump_monotonic_tick(val);
         }
@@ -324,39 +348,21 @@ static ULONGLONG WINAPI hk_GetTickCount64() {
         g_tick_freeze_start = raw;
         g_tick_frozen = 1;
     } else if (!stalled && g_tick_frozen) {
-        if (raw > g_tick_freeze_start)
-            g_tick_offset += raw - g_tick_freeze_start;
+        u64 elapsed = raw > g_tick_freeze_start ? raw - g_tick_freeze_start : 0;
+        u64 discounted = elapsed - (elapsed >> 4);
+        g_tick_offset += discounted;
         g_tick_frozen = 0;
     }
-    u64 ref = g_tick_frozen ? g_tick_freeze_start : raw;
-    u64 val = ref > g_tick_offset ? ref - g_tick_offset : 0;
+    u64 val;
+    if (g_tick_frozen) {
+        u64 elapsed = raw > g_tick_freeze_start ? raw - g_tick_freeze_start : 0;
+        u64 base = g_tick_freeze_start > g_tick_offset ? g_tick_freeze_start - g_tick_offset : 0;
+        val = base + (elapsed >> 4);
+    } else {
+        val = raw > g_tick_offset ? raw - g_tick_offset : 0;
+    }
     ReleaseSRWLockExclusive(&g_tick_lock);
     return bump_monotonic_tick(val);
-}
-
-static DWORD WINAPI hk_SleepEx(DWORD ms, BOOL alertable) {
-    DWORD rc = SleepEx(ms, alertable);
-    if (rc == 0 && ms >= 500 && shader_translation_stall_active()) {
-        u64 t0 = GetTickCount64();
-        while (shader_translation_stall_active()) {
-            DWORD step = SleepEx(100, alertable);
-            if (step != 0) {
-                rc = step;
-                break;
-            }
-        }
-        u64 extra = GetTickCount64() - t0;
-        if (extra >= 1000)
-            LOG_I("kernel",
-                  "watchdog mitigation: extended title Sleep(%lu ms) by %llu ms on thread %lu during active "
-                  "shader/PSO compile stall",
-                  ms, (unsigned long long)extra, GetCurrentThreadId());
-    }
-    return rc;
-}
-
-static void WINAPI hk_Sleep(DWORD ms) {
-    hk_SleepEx(ms, FALSE);
 }
 
 const HleExport g_cpu_overrides[] = {
@@ -370,7 +376,5 @@ const HleExport g_cpu_overrides[] = {
     HLE_EXPORT_AS(hk_RaiseFailFastException, "RaiseFailFastException"),
     HLE_EXPORT_AS(hk_QueryPerformanceCounter, "QueryPerformanceCounter"),
     HLE_EXPORT_AS(hk_GetTickCount64, "GetTickCount64"),
-    HLE_EXPORT_AS(hk_Sleep, "Sleep"),
-    HLE_EXPORT_AS(hk_SleepEx, "SleepEx"),
 };
 const u32 g_cpu_override_count = ARRAY_COUNT(g_cpu_overrides);
