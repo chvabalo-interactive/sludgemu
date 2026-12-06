@@ -134,6 +134,8 @@ add_executable(sludgemu WIN32
     hle/d3d12/texture_sync.cpp
     hle/d3d12/target_tiles.h
     hle/d3d12/target_tiles.cpp
+    hle/d3d12/target_readback.h
+    hle/d3d12/target_readback.cpp
     hle/d3d12/target_writes.h
     hle/d3d12/target_writes.cpp
     hle/d3d12/placed_targets.h
@@ -267,6 +269,8 @@ endfunction()
 sludge_shader(sludgemu gpu/shaders/present.hlsl vs_main vs_6_0 present_vs)
 sludge_shader(sludgemu gpu/shaders/present.hlsl ps_main ps_6_0 present_ps)
 sludge_shader(sludgemu gpu/shaders/untile.hlsl cs_main cs_6_0 untile_cs)
+sludge_shader(sludgemu gpu/shaders/untile.hlsl cs_retile cs_6_0 retile_uint_cs RETILE_UINT)
+sludge_shader(sludgemu gpu/shaders/untile.hlsl cs_retile cs_6_0 retile_float_cs RETILE_FLOAT)
 sludge_shader(sludgemu gpu/shaders/indirect_check.hlsl cs_main cs_6_0 indirect_check_cs)
 sludge_shader(sludgemu gpu/shaders/indirect_check.hlsl cs_main cs_6_0 indirect_check_wide_cs WIDE_DISPATCH_X)
 sludge_shader(sludgemu gpu/shaders/frame_dump.hlsl cs_thumbnail cs_6_0 frame_dump_thumb_cs)

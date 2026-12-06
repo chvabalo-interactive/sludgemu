@@ -12,6 +12,7 @@
 #include "hle/d3d12/depth_twins.h"
 #include "hle/d3d12/placed_targets.h"
 #include "hle/d3d12/target_tiles.h"
+#include "hle/d3d12/target_readback.h"
 #include "hle/d3d12/texture_sync.h"
 #include "hle/d3d12/d3d12_tables.h"
 #include "gpu/console_layout.h"
@@ -604,6 +605,7 @@ static void resource_destroy(void* object) {
         forget_written_texture(r);
     if (texture_sync_tracks(r->desc))
         texture_sync_remove(r);
+    target_readback_forget(r);
     uncount_texture(r);
     target_tiles_remove(r);
     gpu_retire(r->texture);
@@ -657,18 +659,12 @@ static HRESULT WINAPI resource_map(ConsoleResource* self, UINT subresource, cons
         LOG_W("d3d12", "ID3D12Resource::Map: subresource %u not supported", subresource);
         return E_INVALIDARG;
     }
-    // What the GPU writes into a texture stays in its desktop texture: its title memory, which the CPU
-    // reads through this pointer, doesn't get it.
+    // What the GPU writes into a texture stays in its desktop texture: the CPU reads its title memory
+    // through this pointer, which passes writing the texture write back to from now on.
     const u32 written = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
                         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-    static volatile LONG reported;
-    if (self->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && (self->desc.Flags & written) &&
-        InterlockedIncrement(&reported) <= 32)
-        LOG_W("d3d12",
-              "ID3D12Resource::Map of a texture the GPU writes (%llux%u, format %u, flags 0x%x, at 0x%llx): "
-              "the CPU reads title memory, which GPU writes don't reach",
-              (unsigned long long)self->desc.Width, self->desc.Height, (u32)self->desc.Format,
-              (u32)self->desc.Flags, (unsigned long long)self->gpu_address);
+    if (self->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && (self->desc.Flags & written))
+        target_readback_register(self);
     if (data)
         *data = (void*)self->gpu_address;
     return S_OK;
