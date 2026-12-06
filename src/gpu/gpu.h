@@ -10,6 +10,7 @@
 
 struct GpuOptions {
     bool debug_layer; // D3D12 debug layer + GPU-based validation off (too slow for a title)
+    bool dred;        // DRED auto-breadcrumbs and page fault reporting (also implied by debug_layer)
     bool warp;        // use the software rasterizer instead of the GPU
     bool serialize;   // every title submission waits for the GPU to finish it (diagnostics)
     bool frame_stats; // log presents per second and the longest frame interval (diagnostics)
@@ -23,6 +24,9 @@ const GpuOptions& gpu_options();
 // adapter exists.
 ID3D12Device13* gpu_device();
 IDXGIFactory6* gpu_factory();
+// Releases and recreates the desktop D3D12 device after pipeline warm-up (before any queues or title
+// D3D12 objects exist) so the driver's disk pipeline cache picks up entries written by warm-up helpers.
+bool gpu_reopen_device();
 // Whether the device does 64-bit atomics on typed views in the descriptor heap (after gpu_device()).
 bool gpu_int64_image_atomics();
 // Whether the device loads `format` through typed unordered access views (after gpu_device()): typed buffer
@@ -56,6 +60,13 @@ bool gpu_video_memory(GpuVideoMemory* out);
 // True if `hr` says the device is lost. The first time, logs why (DRED details with the debug
 // layer). The removal is also reported on its own once the runtime notices it.
 bool gpu_device_lost(HRESULT hr);
+
+// DRED marker tracking (no-op unless --gpu-dred or --gpu-debug is enabled).
+// Call gpu_dred_reset_list after resetting a desktop command list, and gpu_dred_record_marker
+// for every SetMarker recorded on it (text != nullptr emits a desktop SetMarker too;
+// text == nullptr only advances the index for a title-emitted SetMarker).
+void gpu_dred_reset_list(ID3D12GraphicsCommandList* list);
+void gpu_dred_record_marker(ID3D12GraphicsCommandList* list, const char* text);
 
 // Command queues running translated work. Registering gives a queue a slot whose fence counts its
 // submissions; call gpu_queue_submitted after every ExecuteCommandLists. Unregistering waits for

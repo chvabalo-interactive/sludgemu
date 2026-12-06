@@ -76,6 +76,9 @@ u64 sampler_list_digest(const SamplerRecord* records, u32 count);
 // process adds the samplers it meets to the file (the title's); otherwise it only reads it (helpers).
 // Without a list file nothing is created; a list that can't be read is logged and ignored.
 void static_samplers_open(ID3D12Device* device, const wchar_t* cache_root, bool may_append);
+// Releases all kept sampler root signatures on the previous device and, when `device` is non-null,
+// recreates every listed sampler in order on the new device (for gpu_reopen_device after warm-up).
+void static_samplers_rebind(ID3D12Device* device);
 
 // Samplers about to be created in a root signature: those not listed yet are listed and created first, in
 // order. Thread safe; cheap once all are known (a lookup per sampler).

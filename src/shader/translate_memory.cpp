@@ -2488,8 +2488,8 @@ static bool emit_bpermute(Translator& t, const RdnaInst& in, u32 offset) {
     u32 addr = in.src[0].reg, data = in.src[1].reg, dst = in.dst[0].reg;
     if (t.lanes == 1) {
         emit(t,
-             "{ uint i_ = ((%s + %uu) >> 2) & 31u; uint r_ = WaveReadLaneAt(%s, i_); bool e_ = "
-             "WaveReadLaneAt(EXEC ? 1u : 0u, i_) != 0u;",
+             "{ uint i_ = ((%s + %uu) >> 2) & 31u; uint r_ = read_lane(%s, i_); bool e_ = "
+             "read_lane(EXEC ? 1u : 0u, i_) != 0u;",
              vgpr(t, addr), offset, vgpr(t, data));
         t.depth++;
         write_vgpr(t, in, dst, "(e_ ? r_ : 0u)");
@@ -2501,7 +2501,7 @@ static bool emit_bpermute(Translator& t, const RdnaInst& in, u32 offset) {
     t.depth++;
     for (u32 h = 0; h < 2; h++) {
         emit(t, "uint i%u_ = ((%s + %uu) >> 2) & 31u;", h, vgpr_half(t, addr, h), offset);
-        emit(t, "uint r%u_ = WaveReadLaneAt(%s, i%u_); bool e%u_ = WaveReadLaneAt(%s, i%u_) != 0u;", h,
+        emit(t, "uint r%u_ = read_lane(%s, i%u_); bool e%u_ = read_lane(%s, i%u_) != 0u;", h,
              vgpr_half(t, data, h), h, h, h ? "s127" : "s126", h);
     }
     emit(t, "if (EXEC0) %s = e0_ ? r0_ : 0u; if (EXEC1) %s = e1_ ? r1_ : 0u;", vgpr_half(t, dst, 0),
@@ -2686,23 +2686,32 @@ static bool emit_lds(Translator& t, const RdnaInst& in) {
                     "uint f_ = b0_ != 0u ? firstbitlow(b0_) : firstbitlow(b1_); uint o_ = 0u;");
             t.depth++;
             emit(t,
-                 "if (n_ != 0u && WaveGetLaneIndex() == (f_ & 31u)) InterlockedAdd(g_lds[lds_at(((s124 & "
+                 "if (n_ != 0u && sub_lane() == (f_ & 31u)) InterlockedAdd(g_lds[lds_at(((s124 & "
                  "0xffffu) + "
                  "%uu) >> 2)], %s, o_);",
                  offset, delta);
-            emit(t, "o_ = WaveReadLaneAt(o_, f_ & 31u);");
+            emit(t, "o_ = read_uniform_lane(o_, f_ & 31u);");
             emit(t, "if (EXEC0) %s = o_; if (EXEC1) %s = o_;", vgpr_half(t, in.dst[0].reg, 0),
                  vgpr_half(t, in.dst[0].reg, 1));
             t.depth--;
             emit(t, "}");
             return true;
         }
-        emit(t,
-             "{ uint o_ = 0u; if (EXEC) { uint n_ = wave_count(s126); uint lane_ = wave_first(s126); "
-             "if (WaveGetLaneIndex() == lane_) InterlockedAdd(g_lds[lds_at(((s124 & 0xffffu) + %uu) >> 2)], "
-             "%s, o_); "
-             "o_ = WaveReadLaneAt(o_, lane_); }",
-             offset, delta);
+        if (t.exact) {
+            emit(t,
+                 "{ uint b_ = mask_bits(s126); uint n_ = countbits(b_); uint lane_ = firstbitlow(b_); uint o_ = 0u; "
+                 "if (n_ != 0u && sub_lane() == lane_) InterlockedAdd(g_lds[lds_at(((s124 & 0xffffu) + %uu) >> 2)], "
+                 "%s, o_); "
+                 "o_ = read_uniform_lane(o_, lane_ & 31u);",
+                 offset, delta);
+        } else {
+            emit(t,
+                 "{ uint o_ = 0u; if (EXEC) { uint n_ = wave_count(s126); uint lane_ = wave_first(s126); "
+                 "if (WaveGetLaneIndex() == lane_) InterlockedAdd(g_lds[lds_at(((s124 & 0xffffu) + %uu) >> 2)], "
+                 "%s, o_); "
+                 "o_ = WaveReadLaneAt(o_, lane_); }",
+                 offset, delta);
+        }
         t.depth++;
         write_vgpr(t, in, in.dst[0].reg, "o_");
         t.depth--;

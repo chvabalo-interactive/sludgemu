@@ -871,6 +871,13 @@ u32 pipeline_book_driver_ms(u64 identity) {
     return ms;
 }
 
+bool pipeline_book_has_identity(u64 identity) {
+    AcquireSRWLockShared(&g_book.lock);
+    bool has = g_book.open && has_identity(&g_book.book, identity);
+    ReleaseSRWLockShared(&g_book.lock);
+    return has;
+}
+
 bool pipeline_book_needs_signature(u64 hash, u32 size) {
     if (!size || size > BOOK_SIGNATURE_MAX)
         return false;
@@ -1050,4 +1057,46 @@ void warm_log_close() {
     g_book.warm_added.release();
     ReleaseSRWLockExclusive(&g_book.lock);
     ReleaseSRWLockExclusive(&g_book.file_lock);
+}
+
+void warm_log_load_bad(const wchar_t* folder, u64 fingerprint) {
+    if (!folder || !folder[0])
+        return;
+    AcquireSRWLockShared(&g_book.lock);
+    bool skip = g_book.warm != INVALID_HANDLE_VALUE || g_book.warm_done.ids.count != 0;
+    ReleaseSRWLockShared(&g_book.lock);
+    if (skip)
+        return;
+    wchar_t path[MAX_PATH];
+    _snwprintf(path, MAX_PATH, L"%s%s", folder, WARM_FILE);
+    path[MAX_PATH - 1] = 0;
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (f == INVALID_HANDLE_VALUE)
+        return;
+    usize size = 0;
+    u8* data = read_all(f, &size);
+    CloseHandle(f);
+    WarmSet loaded = {};
+    if (data)
+        warm_log_decode(data, size, fingerprint, &loaded);
+    free(data);
+    warm_set_sort(&loaded);
+    AcquireSRWLockExclusive(&g_book.lock);
+    if (g_book.warm == INVALID_HANDLE_VALUE && g_book.warm_done.ids.count == 0) {
+        g_book.warm_fingerprint = fingerprint;
+        for (u32 i = 0; i < loaded.ids.count; i++)
+            g_book.warm_done.ids.push(loaded.ids[i]);
+    }
+    ReleaseSRWLockExclusive(&g_book.lock);
+    loaded.ids.release();
+}
+
+bool warm_log_is_bad(u64 id) {
+    if (!id)
+        return false;
+    AcquireSRWLockShared(&g_book.lock);
+    bool bad = warm_known(id);
+    ReleaseSRWLockShared(&g_book.lock);
+    return bad;
 }

@@ -34,6 +34,10 @@ void pipeline_store_close();
 
 // Whether the store holds a pipeline (false while closed).
 bool pipeline_store_has(u64 key);
+// Notes a pipeline kept by another process (e.g. a warm-up helper) so this process finds it in the store.
+void pipeline_store_note(u64 key);
+// Deletes a kept pipeline from the store (no-op while closed or absent).
+void pipeline_store_drop(u64 key);
 
 // What a pipeline was described from, part by part (hashes; unused parts 0), kept with its blob: a kept
 // pipeline whose description differs isn't handed to the driver (which would refuse it), and the parts
@@ -62,6 +66,10 @@ enum PipelineOrigin : u8 {
     PIPELINE_REFUSED,    // its kept blob was made from another description, or the driver refused it
                          // (deleted); compiled
 };
+
+// Returned when the GPU driver raises an access violation while compiling a pipeline (caught by SEH
+// around Create*PipelineState so callers can fall back to compiling through HLSL/DXC).
+#define PIPELINE_E_DRIVER_CRASH ((HRESULT)0xE0534C44L)
 
 // Makes a pipeline with `create(context, cached)`, which creates it from its description (`digest`) with
 // `cached` as its cached blob (empty: compile): first from the blob kept for `key` (0: none), then without,

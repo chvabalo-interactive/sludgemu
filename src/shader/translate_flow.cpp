@@ -790,6 +790,7 @@ struct Structurer {
     Translator* t;
     Flow* f;
     u32* loop_caps; // see flow_loop_caps
+    bool break_at_cap; // multi-wave groups with s_barrier: break out of loops instead of returning
     bool emitting; // pass 2: writing the program; pass 1 only decides which labels need a switch
     bool ok;
     const char* why; // what made it give up
@@ -1190,13 +1191,22 @@ static void emit_tree(Structurer& s, u32 x) {
         t.depth++;
         if (cap) {
             // A wave about to run the body more often than the cap notes the program and skips the rest of
-            // it (see SHADER_LOOP_CAP_PIXEL and emit_capped in translate_ir.cpp).
-            Jump end = {JUMP_RETURN, 0, 0, FLOW_NONE};
+            // it (see SHADER_LOOP_CAP_PIXEL and emit_capped in translate_ir.cpp). Multi-wave groups with
+            // s_barrier break out of loops instead of returning so waves still converge at s_barrier.
             t.needs_loop_cap_note = true;
             t.out->uses_miss_record = true;
-            emit(t, "if (++loop_%u > %uu) { note_loop_cap(%uu, %uu); %s%s }", x, cap, block_offset(t, x),
-                 loop_cap_info(t, cap), t.info->stage == SHADER_PIXEL ? "discard; " : "",
-                 jump_statement(s, end));
+            if (s.break_at_cap) {
+                t.needs_loop_cap_flag = true;
+                emit(t,
+                     "if (capped_ || ++loop_%u > %uu) { if (!capped_) { capped_ = true; note_loop_cap(%uu, "
+                     "%uu); } break; }",
+                     x, cap, block_offset(t, x), loop_cap_info(t, cap));
+            } else {
+                Jump end = {JUMP_RETURN, 0, 0, FLOW_NONE};
+                emit(t, "if (++loop_%u > %uu) { note_loop_cap(%uu, %uu); %s%s }", x, cap, block_offset(t, x),
+                     loop_cap_info(t, cap), t.info->stage == SHADER_PIXEL ? "discard; " : "",
+                     jump_statement(s, end));
+            }
         }
     }
     for (u32 i = end; i-- > split && s.ok;)
@@ -1305,6 +1315,18 @@ void emit_control_flow(Translator& t) {
     s.t = &t;
     s.f = &f;
     s.loop_caps = loop_caps;
+    if ((t.info->stage == SHADER_COMPUTE || t.info->stage == SHADER_MESH) && t.group_waves > 1) {
+        for (u32 b = 0; b < p.block_count && !s.break_at_cap; b++) {
+            if (!t.block_reached[b])
+                continue;
+            for (u32 i = p.blocks[b].first; i < p.blocks[b].end; i++) {
+                if (p.insts[i].enc == ENC_SOPP && p.insts[i].op == OP_S_BARRIER) {
+                    s.break_at_cap = true;
+                    break;
+                }
+            }
+        }
+    }
     if (!why && !structure_pass(s, false))
         why = s.why;
     if (!why) {

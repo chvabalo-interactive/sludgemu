@@ -1048,12 +1048,18 @@ static bool emit_vector(Translator& t, const RdnaInst& in) {
                     "b1_ != 0u ? 32u + firstbitlow(b1_) : 0u;");
             t.depth++;
             write_sgpr(t, in.dst[0], 0,
-                       fmt(t, "WaveReadLaneAt(f_ < 32u ? %s : %s, f_ & 31u)", vgpr_half(t, in.src[0].reg, 0),
+                       fmt(t, "read_uniform_lane(f_ < 32u ? %s : %s, f_ & 31u)", vgpr_half(t, in.src[0].reg, 0),
                            vgpr_half(t, in.src[0].reg, 1)));
             t.depth--;
             emit(t, "}");
         } else if (t.exact && in.src[0].kind != OPND_VGPR) {
             write_sgpr(t, in.dst[0], 0, u(t, in, 0)); // the same in every lane
+        } else if (t.exact) {
+            emit(t, "{ uint b_ = mask_bits(s126); uint f_ = b_ != 0u ? firstbitlow(b_) : 0u;");
+            t.depth++;
+            write_sgpr(t, in.dst[0], 0, fmt(t, "read_uniform_lane(%s, f_)", u(t, in, 0)));
+            t.depth--;
+            emit(t, "}");
         } else {
             write_sgpr(t, in.dst[0], 0, fmt(t, "read_first(%s, s126)", u(t, in, 0)));
         }
@@ -1076,13 +1082,16 @@ static bool emit_vector(Translator& t, const RdnaInst& in) {
             u32 r = in.src[0].reg;
             if (constant_lane(t, in.src[1], &lane)) {
                 write_sgpr(t, in.dst[0], 0,
-                           fmt(t, "WaveReadLaneAt(%s, %uu)", vgpr_half(t, r, lane >> 5), lane & 31u));
+                           fmt(t, "%s(%s, %uu)", mesh_subwave(t) ? "read_uniform_lane" : "WaveReadLaneAt",
+                               vgpr_half(t, r, lane >> 5), lane & 31u));
             } else {
                 const char* n = u(t, in, 1);
                 write_sgpr(t, in.dst[0], 0,
-                           fmt(t, "WaveReadLaneAt((%s & 32u) != 0u ? %s : %s, %s & 31u)", n,
+                           fmt(t, "read_uniform_lane((%s & 32u) != 0u ? %s : %s, %s & 31u)", n,
                                vgpr_half(t, r, 1), vgpr_half(t, r, 0), n));
             }
+        } else if (t.exact && (mesh_subwave(t) || !constant_lane(t, in.src[1], &lane))) {
+            write_sgpr(t, in.dst[0], 0, fmt(t, "read_uniform_lane(%s, %s & 31u)", u(t, in, 0), u(t, in, 1)));
         } else {
             write_sgpr(t, in.dst[0], 0, fmt(t, "WaveReadLaneAt(%s, %s & 31u)", u(t, in, 0), u(t, in, 1)));
         }
@@ -1106,14 +1115,14 @@ static bool emit_vector(Translator& t, const RdnaInst& in) {
         // The value first: reading a mask's bits takes the whole wave.
         u32 r = in.dst[0].reg;
         if (t.lanes == 1)
-            emit(t, "{ uint x_ = %s; if (WaveGetLaneIndex() == (%s & 31u)) %s = x_; }", u(t, in, 0),
+            emit(t, "{ uint x_ = %s; if (sub_lane() == (%s & 31u)) %s = x_; }", u(t, in, 0),
                  u(t, in, 1), vgpr(t, r));
         else if (constant_lane(t, in.src[1], &lane))
-            emit(t, "{ uint x_ = %s; if (WaveGetLaneIndex() == %uu) %s = x_; }", u(t, in, 0), lane & 31u,
+            emit(t, "{ uint x_ = %s; if (sub_lane() == %uu) %s = x_; }", u(t, in, 0), lane & 31u,
                  vgpr_half(t, r, lane >> 5));
         else
             emit(t,
-                 "{ uint x_ = %s, n_ = %s & 63u; if (WaveGetLaneIndex() == (n_ & 31u)) { if (n_ < 32u) %s = "
+                 "{ uint x_ = %s, n_ = %s & 63u; if (sub_lane() == (n_ & 31u)) { if (n_ < 32u) %s = "
                  "x_; "
                  "else %s = x_; } }",
                  u(t, in, 0), u(t, in, 1), vgpr_half(t, r, 0), vgpr_half(t, r, 1));
@@ -1128,8 +1137,8 @@ static bool emit_vector(Translator& t, const RdnaInst& in) {
             // this one: LO counts lanes 0-31, HI lanes 32-63. The second half's lanes have all of 0-31
             // below them.
             const char* below =
-                all ? "WaveGetLaneIndex()"
-                    : fmt(t, "countbits(%s & ((1u << WaveGetLaneIndex()) - 1u))", u(t, in, 0));
+                all ? "sub_lane()"
+                    : fmt(t, "countbits(%s & ((1u << sub_lane()) - 1u))", u(t, in, 0));
             const char* whole = all ? "32u" : fmt(t, "countbits(%s)", u(t, in, 0));
             const char* count = lo ? (t.half ? whole : below) : (t.half ? below : nullptr);
             vwrite(t, in, count ? fmt(t, "(%s + %s)", count, u(t, in, 1)) : u(t, in, 1));
@@ -1754,17 +1763,19 @@ static bool emit_vector(Translator& t, const RdnaInst& in) {
         bool fi = (in.op_sel & 1) != 0;
         bool bc = (in.op_sel & 2) != 0;
         // The lane select is {S2, S1}: S1 holds the nibbles of lanes 0-7 of each row, S2 those of 8-15.
-        emit(t, "{ uint l_ = WaveGetLaneIndex(); uint idx_ = l_ & 15u; uint m_ = idx_ < 8u ? %s : %s;",
-             u(t, in, 1), u(t, in, 2));
+        const char* lane_fn = t.exact ? "sub_lane()" : "WaveGetLaneIndex()";
+        const char* read_fn = t.exact ? "read_lane" : "WaveReadLaneAt";
+        emit(t, "{ uint l_ = %s; uint idx_ = l_ & 15u; uint m_ = idx_ < 8u ? %s : %s;",
+             lane_fn, u(t, in, 1), u(t, in, 2));
         t.depth++;
         emit(t, "uint sl_ = (%s) | ((m_ >> ((idx_ & 7u) * 4u)) & 15u);",
              x16 ? "((l_ & ~15u) ^ 16u)" : "(l_ & ~15u)");
         if (fi) {
-            emit(t, "uint r_ = WaveReadLaneAt(%s, sl_);", u(t, in, 0));
+            emit(t, "uint r_ = %s(%s, sl_);", read_fn, u(t, in, 0));
         } else {
             // Both reads run in every lane: a lane may only be read while it takes part in the read.
-            emit(t, "uint v_ = WaveReadLaneAt(%s, sl_); bool act_ = WaveReadLaneAt(%s ? 1u : 0u, sl_) != 0u;",
-                 u(t, in, 0), exec_cond(t));
+            emit(t, "uint v_ = %s(%s, sl_); bool act_ = %s(%s ? 1u : 0u, sl_) != 0u;",
+                 read_fn, u(t, in, 0), read_fn, exec_cond(t));
             emit(t, "uint r_ = act_ ? v_ : %s;", bc ? "0u" : vgpr(t, in.dst[0].reg));
         }
         vwrite(t, in, "r_");
@@ -2007,7 +2018,9 @@ static bool begin_dpp(Translator& t, const RdnaInst& in) {
         translator_fail(t, "DPP row_mask 0x%x splits wave64 halves at 0x%x", in.dpp.row_mask, in.offset);
         return false;
     }
-    emit(t, "{ uint l_ = WaveGetLaneIndex(); %s", addr);
+    const char* lane_fn = t.exact ? "sub_lane()" : "WaveGetLaneIndex()";
+    const char* read_fn = t.exact ? "read_lane" : "WaveReadLaneAt";
+    emit(t, "{ uint l_ = %s; %s", lane_fn, addr);
     t.depth++;
     // Without FI, inactive source lanes are invalid sources: they read 0 with BOUND_CTRL (and in DPP8)
     // and leave the destination unwritten otherwise, like source lanes out of the row.
@@ -2016,9 +2029,9 @@ static bool begin_dpp(Translator& t, const RdnaInst& in) {
     // The reads run in every lane (a lane may only be read while it takes part); bounds apply after.
     // Rows never cross a 32-lane half, so with exact lanes the source is in the desktop wave.
     const char* wrap = t.exact ? "31u" : "(WaveGetLaneCount() - 1u)";
-    emit(t, "uint dpp0_ = WaveReadLaneAt(%s, sl_ & %s);", src_expr, wrap);
+    emit(t, "uint dpp0_ = %s(%s, sl_ & %s);", read_fn, src_expr, wrap);
     if (check_source)
-        emit(t, "bool sa_ = WaveReadLaneAt(%s ? 1u : 0u, sl_ & %s) != 0u;", exec_cond(t), wrap);
+        emit(t, "bool sa_ = %s(%s ? 1u : 0u, sl_ & %s) != 0u;", read_fn, exec_cond(t), wrap);
     if (!always_in_bounds)
         emit(t, "dpp0_ = b_ ? dpp0_ : 0u;");
     bool bounds_disable = !always_in_bounds && !in.dpp.bound_ctrl;

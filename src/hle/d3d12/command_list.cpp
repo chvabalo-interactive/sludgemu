@@ -487,8 +487,10 @@ static HRESULT begin_segment(ConsoleCommandList* self, u32 index) {
     else
         hr = self->device->CreateCommandList(0, self->type, self->allocator->desktop, nullptr,
                                              IID_PPV_ARGS(&seg.list));
-    if (SUCCEEDED(hr))
+    if (SUCCEEDED(hr)) {
         gpu_set_name(seg.list, "title list %p part %u", (void*)self, index);
+        gpu_dred_reset_list(seg.list);
+    }
     if (FAILED(hr)) {
         LOG_E("d3d12", "cannot start part %u of a command list (0x%08lx)", index, (unsigned long)hr);
         return hr;
@@ -754,6 +756,9 @@ static void WINAPI list_set_descriptor_heaps(ConsoleCommandList* self, UINT coun
         desktop[n++] = heap->visible;
     }
     self->desktop->SetDescriptorHeaps(n, desktop);
+    // Re-bind root signatures after a heap change: AMD RDNA requires SetDescriptorHeaps before
+    // Set*RootSignature for CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED root signatures (as apply_state does).
+    self->state.bound_signature[0] = self->state.bound_signature[1] = nullptr;
     // Tables are placed in the bound heaps and the shadow is the resource heap's: both go again.
     self->state.user_data_dirty[0] = self->state.user_data_dirty[1] = true;
 }
@@ -1111,6 +1116,7 @@ static void WINAPI list_execute_bundle(ConsoleCommandList* self, ConsoleCommandL
 
 // PIX event data passes through as is, so graphics debuggers show the title's own markers.
 static void WINAPI list_set_marker(ConsoleCommandList* self, UINT metadata, const void* data, UINT size) {
+    gpu_dred_record_marker(self->desktop, nullptr);
     self->desktop->SetMarker(metadata, data, size);
 }
 

@@ -26,6 +26,7 @@
 // (book_warm_order), so the wait is spent on those the title is known to need.
 #define WARM_TITLE_WAIT_MS (180 * 1000)
 #define WARM_COMMIT_HEADROOM GiB(4) // the largest pipelines take the driver about a gigabyte each
+#define WARM_COMPILE_COMMIT_LIMIT GiB(3) // cap runaway driver shader compiles in a helper process
 // RAM per helper: one of the largest pipelines (about a gigabyte), the helper's device, and as much
 // again left to the system and the parent.
 #define WARM_MEMORY_PER_HELPER GiB(2)
@@ -43,6 +44,7 @@ struct Warmup {
     BookPipeline* entries; // compute pipelines, in the order handed out (list order)
     BookRecipe* recipes;   // graphics pipelines, the same
     WarmCounts counts[2];  // compute, graphics
+    u32 dispatched, dispatched_done; // compute: known-dispatched pipelines handed to helpers and finished
     // Translating the programs this generation's shader cache lacks, before any pipeline is made.
     bool translating;
     u32 programs, programs_done;
@@ -143,6 +145,8 @@ static const char* status_name(WarmStatus status) {
         return "its helper process crashed";
     case WARM_HUNG:
         return "its helper process hung on it and was stopped";
+    case WARM_TOO_MUCH_MEMORY:
+        return "its helper process exceeded the compile commit limit";
     default:
         return "?";
     }
@@ -161,8 +165,11 @@ static void on_done(void* context, u32 index, WarmStatus status, u32 ms) {
         program = w->entries[index].program;
     }
     c.finished++;
+    if (!w->graphics && (w->entries[index].flags & BOOK_DISPATCHED))
+        w->dispatched_done++;
     if (status == WARM_MADE) {
         c.made++; // kept in the pipeline store by the helper
+        pipeline_store_note(id);
         // The time of a cold compile, which the book keeps the longest of (slow pipelines are scheduled
         // apart in the title's process).
         if (w->graphics) {
@@ -224,12 +231,14 @@ static bool on_tick(void* context) {
             w->title_finished = progress;
         }
     }
-    // Translating compute programs isn't cut short: the title's dispatches would wait for them anyway.
-    // Graphics programs are only built ahead, as their pipelines are.
-    if ((!w->translating || w->graphics) && !w->out_of_time && elapsed_ms(w) >= WARM_TITLE_WAIT_MS) {
+    // Translating compute programs and making compute pipelines earlier runs dispatched aren't cut short:
+    // the title's dispatches wait for them (and large ones can exceed title GPU watchdogs). Graphics
+    // programs and undispatched compute pipelines are cut off at WARM_TITLE_WAIT_MS and continue next run.
+    bool must_finish = !w->graphics && (w->translating || w->dispatched_done < w->dispatched);
+    if (!must_finish && !w->out_of_time && elapsed_ms(w) >= WARM_TITLE_WAIT_MS) {
         w->out_of_time = true;
         LOG_I("gpu", "pipeline warm-up: the title starts after %u s; the rest waits for the next run",
-              WARM_TITLE_WAIT_MS / 1000);
+              elapsed_ms(w) / 1000);
     }
     return !w->closed && !w->out_of_time;
 }
@@ -589,6 +598,10 @@ static bool run_phase(Warmup* w, ID3D12Device* device, const wchar_t* exe_path, 
             processes = count;
         if (processes == 0)
             processes = 1;
+        if (!w->graphics) {
+            w->dispatched = dispatched;
+            w->dispatched_done = 0;
+        }
         w->counts[w->graphics].count = count;
         if (w->graphics)
             LOG_I(
@@ -609,6 +622,7 @@ static bool run_phase(Warmup* w, ID3D12Device* device, const wchar_t* exe_path, 
         pool.batch = WARM_BATCH;
         pool.silence_ms = WARM_SILENCE_MS;
         pool.commit_headroom = WARM_COMMIT_HEADROOM;
+        pool.compile_commit_limit = WARM_COMPILE_COMMIT_LIMIT;
         pool.done = on_done;
         pool.tick = on_tick;
         pool.context = w;
@@ -714,6 +728,8 @@ void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path) {
             "failed, %u skipped, %u for next run, %u left (%u not started); %.1f s",
             c.made, c.bad, c.skipped, c.later, c.count - c.finished, g.made, g.bad, g.skipped, g.later,
             g.count - g.finished, w.graphics ? 0 : ordered_recipes, (f64)elapsed_ms(&w) / 1000.0);
+    if (open && (c.made || g.made))
+        gpu_reopen_device();
     if (!open) {
         LOG_I("gpu", "pipeline warm-up: window closed; quitting");
         log_shutdown();

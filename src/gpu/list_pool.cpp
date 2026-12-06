@@ -43,6 +43,8 @@ ID3D12GraphicsCommandList8* gpu_list_pool_begin(GpuListPool* pool, u64 completed
         hr = l.allocator->Reset(); // the GPU finished its last submission (reuse_take)
         if (SUCCEEDED(hr))
             hr = l.list->Reset(l.allocator, nullptr);
+        if (SUCCEEDED(hr))
+            gpu_dred_reset_list(l.list);
     }
     if (FAILED(hr)) {
         if (!gpu_device_lost(hr))

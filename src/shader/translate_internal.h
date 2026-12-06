@@ -280,6 +280,7 @@ struct Translator {
     bool needs_indexed_offset; // the HLSL helper indexed_offset (see buffer_bounds_readable)
     bool needs_write_miss;     // the HLSL helper note_read_only_store (see SHADER_SHADOW_READ_ONLY)
     bool needs_loop_cap_note;  // the HLSL helper note_loop_cap (see SHADER_LOOP_CAP_PIXEL)
+    bool needs_loop_cap_flag;  // the HLSL local capped_ for breaking loops in groups with s_barrier
     bool uses_lds;
     // How the program orders memory between the waves of its dispatch (find_memory_ordering): whether it
     // writes memory other waves read (stores and atomics through descriptors), invalidates L1 (gl1_inv:
@@ -406,6 +407,13 @@ bool check_intersection_form(Translator& t, const RdnaInst& in);
 // the wrong one).
 inline bool in_xor_swap(const Translator& t) {
     return t.xor_swap_role && t.xor_swap_role[t.inst_index] != SWAP_NONE;
+}
+
+// Mesh shaders cannot pin [WaveSize(32)] in DXIL, so on GPUs whose waves may exceed 32 lanes (e.g. AMD
+// RDNA Wave64), each 64-lane desktop wave runs two independent 32-lane subwaves (lanes 0..31 and 32..63),
+// one console wave each.
+inline bool mesh_subwave(const Translator& t) {
+    return t.info->stage == SHADER_MESH && (t.target->wave_min != 32 || t.target->wave_max != 32);
 }
 // A v_readlane/v_writelane lane operand known at translation time (a literal or inline integer), in the
 // wave's lane range.

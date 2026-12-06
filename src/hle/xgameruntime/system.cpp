@@ -187,6 +187,45 @@ static HRESULT WINAPI XSystemGetXboxLiveSandboxId(RuntimeSelf, usize size, char*
     return S_OK;
 }
 
+static HRESULT WINAPI XSystemGetConsoleId(RuntimeSelf, usize size, char* console_id, usize* used) {
+    static const char k_console_id[] = "534C5544.47454D55.00000000.00000001.01";
+    static_assert(sizeof(k_console_id) == 39, "XSystemConsoleIdBytes mismatch");
+    if (!console_id)
+        return E_INVALIDARG;
+    if (size < sizeof(k_console_id))
+        return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+    memcpy(console_id, k_console_id, sizeof(k_console_id));
+    if (used)
+        *used = sizeof(k_console_id);
+    return S_OK;
+}
+
+static HRESULT WINAPI XSystemGetAppSpecificDeviceId(RuntimeSelf, usize size, char* device_id, usize* used) {
+    static const char k_device_id[] = "c2x1ZGdlbXUtZGV2aWNlLWlkLTAwMDAwMDAwMDAwMDA=";
+    static_assert(sizeof(k_device_id) == 45, "XSystemAppSpecificDeviceIdBytes mismatch");
+    if (!device_id)
+        return E_INVALIDARG;
+    if (size < sizeof(k_device_id))
+        return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+    memcpy(device_id, k_device_id, sizeof(k_device_id));
+    if (used)
+        *used = sizeof(k_device_id);
+    return S_OK;
+}
+
+// Offline telemetry events are dropped silently, matching retail offline behavior.
+static HRESULT WINAPI XGameEventWrite(RuntimeSelf, void* user, const char* service_config_id,
+                                      const char* play_session_id, const char* event_name,
+                                      const char* dimensions_json, const char* measurements_json) {
+    (void)user;
+    (void)service_config_id;
+    (void)play_session_id;
+    (void)event_name;
+    (void)dimensions_json;
+    (void)measurements_json;
+    return S_OK;
+}
+
 // --- feature availability ------------------------------------------------------------------------
 
 // Runtime feature areas, numbered as titles pass them.
@@ -200,6 +239,30 @@ static bool WINAPI XGameRuntimeIsFeatureAvailable(RuntimeSelf, u32 feature) {
     return feature != FEATURE_GAME_STREAMING;
 }
 
+// --- networking ----------------------------------------------------------------------------------
+
+struct NetworkingConnectivityHint {
+    u32 connectivity_level; // 1 = None (offline console)
+    u32 connectivity_cost;  // 0 = Unknown
+    u32 iana_interface_type;
+    bool network_initialized;
+    bool approaching_data_limit;
+    bool over_data_limit;
+    bool roaming;
+};
+
+static_assert(sizeof(NetworkingConnectivityHint) == 16, "NetworkingConnectivityHint size mismatch");
+
+// Report an initialized offline network so titles don't stall on Xbox Live authentication.
+static HRESULT WINAPI XNetworkingGetConnectivityHint(RuntimeSelf, NetworkingConnectivityHint* hint) {
+    if (!hint)
+        return E_INVALIDARG;
+    memset(hint, 0, sizeof(*hint));
+    hint->connectivity_level = 1; // None
+    hint->network_initialized = true;
+    return S_OK;
+}
+
 // --- interface tables ----------------------------------------------------------------------------
 
 static const GUID k_XSystem_provider = {
@@ -208,9 +271,9 @@ static const GUID k_XSystem_iids[] = {
     {0x1861cf2e, 0xe18b, 0x4834, {0xa9, 0xf5, 0xb4, 0xa4, 0xe6, 0xef, 0xb4, 0xcf}},
 };
 static const RuntimeMethod k_XSystem_methods[] = {
-    {3, "XSystemGetConsoleId", nullptr},
+    {3, "XSystemGetConsoleId", (void*)&XSystemGetConsoleId},
     {4, "XSystemGetXboxLiveSandboxId", (void*)&XSystemGetXboxLiveSandboxId},
-    {5, "XSystemGetAppSpecificDeviceId", nullptr},
+    {5, "XSystemGetAppSpecificDeviceId", (void*)&XSystemGetAppSpecificDeviceId},
     {6, "XSystemHandleTrack", nullptr},
     {7, "XSystemIsHandleValid", nullptr},
     {8, "XSystemAllowFullDownloadBandwidth", nullptr},
@@ -297,7 +360,7 @@ static const GUID k_XGameEvent_iids[] = {
     {0xbbfbdcc7, 0xbfe7, 0x409b, {0xa5, 0xca, 0xed, 0xf0, 0x54, 0x96, 0x0b, 0x4d}},
 };
 static const RuntimeMethod k_XGameEvent_methods[] = {
-    {3, "XGameEventWrite", nullptr},
+    {3, "XGameEventWrite", (void*)&XGameEventWrite},
 };
 extern const RuntimeApi g_runtime_api_XGameEvent =
     RUNTIME_API("XGameEvent", &k_XGameEvent_provider, k_XGameEvent_iids, k_XGameEvent_methods);
@@ -337,7 +400,7 @@ static const RuntimeMethod k_XNetworking_methods[] = {
     {12, "XNetworkingQuerySecurityInformationForUrlUtf16AsyncResultSize", nullptr},
     {13, "XNetworkingQuerySecurityInformationForUrlUtf16AsyncResult", nullptr},
     {14, "XNetworkingVerifyServerCertificate", nullptr},
-    {15, "XNetworkingGetConnectivityHint", nullptr},
+    {15, "XNetworkingGetConnectivityHint", (void*)&XNetworkingGetConnectivityHint},
     {16, "XNetworkingRegisterConnectivityHintChanged", nullptr},
     {17, "XNetworkingUnregisterConnectivityHintChanged", nullptr},
     {18, "XNetworkingQueryConfigurationSetting", nullptr},

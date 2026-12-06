@@ -521,14 +521,15 @@ static bool translate_program(const ShaderProgram* p, TranslatedShader* t) {
     return translated;
 }
 
-// Compiles the translation into `out`; false (logged) if it can't be.
-static bool compile_program(Worker& w, const ShaderProgram* p, const TranslatedShader& t, ShaderBinary* out) {
+// Compiles the translation into `out` using `compiler`; false (logged) if it can't be.
+static bool compile_program_with(IDxcCompiler3* compiler, const ShaderProgram* p, const TranslatedShader& t,
+                                 ShaderBinary* out) {
     DxcBuffer source = {t.hlsl.data, t.hlsl.length, DXC_CP_UTF8};
     const wchar_t* args[SHADER_BUILD_OPTIONS];
     u32 count = shader_build_options(p->stage, g_target, args);
     IDxcResult* result = nullptr;
     HRESULT status = E_FAIL;
-    if (SUCCEEDED(w.compiler->Compile(&source, args, count, nullptr, IID_PPV_ARGS(&result))))
+    if (SUCCEEDED(compiler->Compile(&source, args, count, nullptr, IID_PPV_ARGS(&result))))
         result->GetStatus(&status);
     IDxcBlob* object = nullptr;
     if (SUCCEEDED(status))
@@ -556,12 +557,66 @@ static bool compile_program(Worker& w, const ShaderProgram* p, const TranslatedS
     return ok;
 }
 
+static bool compile_program(Worker& w, const ShaderProgram* p, const TranslatedShader& t, ShaderBinary* out) {
+    return compile_program_with(w.compiler, p, t, out);
+}
+
+static SRWLOCK g_code_lock = SRWLOCK_INIT;
+
 // One holder of the program's code is done with it; the last frees it.
 static void release_code(ShaderProgram* p) {
     if (InterlockedDecrement(&p->code_refs) == 0) {
-        free(p->code);
+        AcquireSRWLockExclusive(&g_code_lock);
+        u8* old = p->code;
         p->code = nullptr;
+        ReleaseSRWLockExclusive(&g_code_lock);
+        free(old);
     }
+}
+
+bool shader_program_compile_hlsl(const ShaderProgram* p, ShaderBinary* out) {
+    if (!p || !out || !g_ready || !g_dxc_create || g_backend != BACKEND_DXIL)
+        return false;
+    memset(out, 0, sizeof(*out));
+    u8* code = nullptr;
+    u32 code_size = 0;
+    ShaderInfo info = {};
+    if (!code_store_get(p->key, &code, &code_size, &info)) {
+        AcquireSRWLockShared(&g_code_lock);
+        if (p->code && p->code_size) {
+            code = (u8*)malloc(p->code_size);
+            if (code) {
+                memcpy(code, p->code, p->code_size);
+                code_size = p->code_size;
+                info = p->info;
+            }
+        }
+        ReleaseSRWLockShared(&g_code_lock);
+        if (!code && !code_store_get(p->key, &code, &code_size, &info))
+            return false;
+    }
+    ShaderProgram tmp = {};
+    tmp.stage = p->stage;
+    tmp.key = p->key;
+    tmp.code = code;
+    tmp.code_size = code_size;
+    tmp.info = info;
+    TranslatedShader t = {};
+    if (!translate_program(&tmp, &t)) {
+        free(code);
+        return false;
+    }
+    IDxcCompiler3* compiler = nullptr;
+    bool ok = false;
+    if (SUCCEEDED(g_dxc_create(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler))) && compiler) {
+        ok = compile_program_with(compiler, &tmp, t, out);
+        compiler->Release();
+    }
+    t.hlsl.release();
+    free(code);
+    if (ok && g_cache_open)
+        shader_cache_store(p->key, p->code_size, *out);
+    return ok;
 }
 
 // Keeps the program's code in the code store (a background job): later translator builds can then

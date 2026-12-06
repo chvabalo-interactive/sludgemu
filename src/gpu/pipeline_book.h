@@ -210,6 +210,8 @@ void pipeline_book_close();
 
 // The longest creation recorded for the identity (0: none).
 u32 pipeline_book_driver_ms(u64 identity);
+// Whether the book has any compute entry for the identity (cheap: no file access).
+bool pipeline_book_has_identity(u64 identity);
 // Whether noting the root signature (`size` bytes serialized) would add it: false while the book isn't
 // open, or for one too large to store.
 bool pipeline_book_needs_signature(u64 hash, u32 size);
@@ -233,3 +235,8 @@ void pipeline_book_release();
 bool warm_log_open(const wchar_t* folder, u64 fingerprint, WarmSet* done);
 bool warm_log_append(u64 id, WarmOutcome outcome);
 void warm_log_close();
+// Loads the failures from `folder`\warmed.log read-only (no-op if warm_log_open already opened it),
+// so runs with --no-warm-pipelines can still query warm_log_is_bad.
+void warm_log_load_bad(const wchar_t* folder, u64 fingerprint);
+// Whether `id` was marked WARM_OUTCOME_BAD for the current driver/generation.
+bool warm_log_is_bad(u64 id);

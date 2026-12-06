@@ -334,15 +334,17 @@ static void plane_barriers(ID3D12GraphicsCommandList7* list, const PresentPlane*
 
 // --- frame capture (diagnostics) ---------------------------------------------------------------------
 //
-// SLUDGE_CAPTURE_FRAMES=<first>,<count> writes presented frames <first> .. <first + count - 1> as BMP
-// files (to SLUDGE_CAPTURE_DIR, or next to the log): what reaches the window frame by frame, for
-// flicker and other things window screenshots don't show. Captured frames wait for the GPU.
+// SLUDGE_CAPTURE_FRAMES=<first>,<count>[,<stride>] writes <count> presented frames starting at
+// <first>, spaced by <stride> (default 1), as BMP files (to SLUDGE_CAPTURE_DIR, or next to the
+// log): what reaches the window frame by frame, for flicker and other things window screenshots
+// don't show. Captured frames wait for the GPU.
 
 static struct {
-    u64 first, count;
+    u64 first, count, stride;
     char dir[260];
     u64 presented;
     ID3D12Resource* readback;
+    u64 readback_bytes;
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint;
     u64 width, height;
 } g_capture;
@@ -354,17 +356,33 @@ static void capture_init() {
         return;
     char* comma = nullptr;
     g_capture.first = strtoull(spec, &comma, 10);
-    g_capture.count = comma && *comma == ',' ? strtoull(comma + 1, nullptr, 10) : 1;
+    g_capture.count = 1;
+    g_capture.stride = 1;
+    if (comma && *comma == ',') {
+        char* comma2 = nullptr;
+        g_capture.count = strtoull(comma + 1, &comma2, 10);
+        if (comma2 && *comma2 == ',') {
+            u64 s = strtoull(comma2 + 1, nullptr, 10);
+            g_capture.stride = s ? s : 1;
+        }
+    }
     const char* dir = getenv("SLUDGE_CAPTURE_DIR");
     strcpy_s(g_capture.dir, dir && strlen(dir) < sizeof(g_capture.dir) ? dir : ".");
-    LOG_I("present", "capturing frames %llu..%llu to %s", g_capture.first, g_capture.first + g_capture.count - 1,
-          g_capture.dir);
+    if (g_capture.stride > 1)
+        LOG_I("present", "capturing %llu frames from %llu (stride %llu) to %s", g_capture.count,
+              g_capture.first, g_capture.stride, g_capture.dir);
+    else
+        LOG_I("present", "capturing frames %llu..%llu to %s", g_capture.first,
+              g_capture.first + g_capture.count - 1, g_capture.dir);
 }
 
 // Whether to capture the frame being presented; makes the readback buffer for its size.
 static bool capture_this_frame(ID3D12Resource* buffer) {
     u64 index = g_capture.presented++;
-    if (!g_capture.count || index < g_capture.first || index >= g_capture.first + g_capture.count)
+    if (!g_capture.count || index < g_capture.first)
+        return false;
+    u64 delta = index - g_capture.first;
+    if (delta % g_capture.stride != 0 || delta / g_capture.stride >= g_capture.count)
         return false;
     D3D12_RESOURCE_DESC desc = buffer->GetDesc();
     if (!g_capture.readback || desc.Width != g_capture.width || desc.Height != g_capture.height) {
@@ -390,6 +408,7 @@ static bool capture_this_frame(ID3D12Resource* buffer) {
             g_capture.count = 0;
             return false;
         }
+        g_capture.readback_bytes = bytes;
         g_capture.width = desc.Width;
         g_capture.height = desc.Height;
     }
@@ -423,7 +442,7 @@ static void capture_record(ID3D12GraphicsCommandList7* list, ID3D12Resource* buf
 // Writes the captured frame (10-bit channels, cut to 8) once the GPU is done with it.
 static void capture_write(u64 index) {
     u8* data = nullptr;
-    D3D12_RANGE all = {0, (SIZE_T)(g_capture.footprint.Footprint.RowPitch * g_capture.height)};
+    D3D12_RANGE all = {0, (SIZE_T)g_capture.readback_bytes};
     HRESULT hr = g_capture.readback->Map(0, &all, (void**)&data);
     if (FAILED(hr)) {
         LOG_E("present", "cannot map the frame capture buffer (0x%08lx)", (unsigned long)hr);

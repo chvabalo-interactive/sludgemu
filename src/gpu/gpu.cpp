@@ -144,6 +144,8 @@ static void CALLBACK on_debug_message(D3D12_MESSAGE_CATEGORY, D3D12_MESSAGE_SEVE
         LOG_D("d3d12dbg", "[%d] %s", id, description);
 }
 
+static DWORD g_debug_cookie = 0;
+
 // Debug layer messages go to our log, next to what the title was doing.
 static void route_debug_messages(ID3D12Device* device) {
     ID3D12InfoQueue1* queue = nullptr;
@@ -169,6 +171,8 @@ static void route_debug_messages(ID3D12Device* device) {
     if (FAILED(queue->RegisterMessageCallback(on_debug_message, D3D12_MESSAGE_CALLBACK_FLAG_NONE, nullptr,
                                               &cookie)))
         LOG_W("gpu", "cannot register for debug layer messages");
+    else
+        g_debug_cookie = cookie;
     queue->Release();
 }
 
@@ -181,6 +185,137 @@ static void route_debug_messages(ID3D12Device* device) {
 static ID3D12Fence* g_removal_fence = nullptr;
 static HANDLE g_removal_event = nullptr;
 static HANDLE g_removal_wait = nullptr;
+
+static const char* breadcrumb_op_name(D3D12_AUTO_BREADCRUMB_OP op) {
+    switch (op) {
+    case D3D12_AUTO_BREADCRUMB_OP_SETMARKER:
+        return "SETMARKER";
+    case D3D12_AUTO_BREADCRUMB_OP_BEGINEVENT:
+        return "BEGINEVENT";
+    case D3D12_AUTO_BREADCRUMB_OP_ENDEVENT:
+        return "ENDEVENT";
+    case D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED:
+        return "DRAWINSTANCED";
+    case D3D12_AUTO_BREADCRUMB_OP_DRAWINDEXEDINSTANCED:
+        return "DRAWINDEXEDINSTANCED";
+    case D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT:
+        return "EXECUTEINDIRECT";
+    case D3D12_AUTO_BREADCRUMB_OP_DISPATCH:
+        return "DISPATCH";
+    case D3D12_AUTO_BREADCRUMB_OP_COPYBUFFERREGION:
+        return "COPYBUFFERREGION";
+    case D3D12_AUTO_BREADCRUMB_OP_COPYTEXTUREREGION:
+        return "COPYTEXTUREREGION";
+    case D3D12_AUTO_BREADCRUMB_OP_COPYRESOURCE:
+        return "COPYRESOURCE";
+    case D3D12_AUTO_BREADCRUMB_OP_COPYTILES:
+        return "COPYTILES";
+    case D3D12_AUTO_BREADCRUMB_OP_RESOLVESUBRESOURCE:
+        return "RESOLVESUBRESOURCE";
+    case D3D12_AUTO_BREADCRUMB_OP_CLEARRENDERTARGETVIEW:
+        return "CLEARRENDERTARGETVIEW";
+    case D3D12_AUTO_BREADCRUMB_OP_CLEARUNORDEREDACCESSVIEW:
+        return "CLEARUNORDEREDACCESSVIEW";
+    case D3D12_AUTO_BREADCRUMB_OP_CLEARDEPTHSTENCILVIEW:
+        return "CLEARDEPTHSTENCILVIEW";
+    case D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER:
+        return "RESOURCEBARRIER";
+    case D3D12_AUTO_BREADCRUMB_OP_EXECUTEBUNDLE:
+        return "EXECUTEBUNDLE";
+    case D3D12_AUTO_BREADCRUMB_OP_PRESENT:
+        return "PRESENT";
+    case D3D12_AUTO_BREADCRUMB_OP_RESOLVEQUERYDATA:
+        return "RESOLVEQUERYDATA";
+    case D3D12_AUTO_BREADCRUMB_OP_WRITEBUFFERIMMEDIATE:
+        return "WRITEBUFFERIMMEDIATE";
+    case D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH:
+        return "DISPATCHMESH";
+    case D3D12_AUTO_BREADCRUMB_OP_BARRIER:
+        return "BARRIER";
+    case D3D12_AUTO_BREADCRUMB_OP_BEGIN_COMMAND_LIST:
+        return "BEGIN_COMMAND_LIST";
+    default:
+        return "OP";
+    }
+}
+
+struct DredListMarkers {
+    ID3D12GraphicsCommandList* list;
+    char (*entries)[96];
+    u32 count;
+    u32 capacity;
+};
+
+static SRWLOCK g_dred_markers_lock = SRWLOCK_INIT;
+static DredListMarkers* g_dred_markers = nullptr;
+static u32 g_dred_markers_count = 0;
+static u32 g_dred_markers_cap = 0;
+
+static DredListMarkers* find_dred_list(ID3D12GraphicsCommandList* list, bool create) {
+    for (u32 i = 0; i < g_dred_markers_count; i++)
+        if (g_dred_markers[i].list == list)
+            return &g_dred_markers[i];
+    if (!create)
+        return nullptr;
+    if (g_dred_markers_count == g_dred_markers_cap) {
+        u32 next = g_dred_markers_cap ? g_dred_markers_cap * 2 : 64;
+        DredListMarkers* grown = (DredListMarkers*)realloc(g_dred_markers, next * sizeof(DredListMarkers));
+        if (!grown)
+            return nullptr;
+        g_dred_markers = grown;
+        g_dred_markers_cap = next;
+    }
+    DredListMarkers* dm = &g_dred_markers[g_dred_markers_count++];
+    memset(dm, 0, sizeof(*dm));
+    dm->list = list;
+    return dm;
+}
+
+void gpu_dred_reset_list(ID3D12GraphicsCommandList* list) {
+    if (!(g_options.dred || g_options.debug_layer) || !list)
+        return;
+    AcquireSRWLockExclusive(&g_dred_markers_lock);
+    DredListMarkers* dm = find_dred_list(list, false);
+    if (dm)
+        dm->count = 0;
+    ReleaseSRWLockExclusive(&g_dred_markers_lock);
+}
+
+void gpu_dred_record_marker(ID3D12GraphicsCommandList* list, const char* text) {
+    if (!(g_options.dred || g_options.debug_layer) || !list)
+        return;
+    AcquireSRWLockExclusive(&g_dred_markers_lock);
+    DredListMarkers* dm = find_dred_list(list, true);
+    if (dm) {
+        if (dm->count == dm->capacity) {
+            u32 next = dm->capacity ? dm->capacity * 2 : 64;
+            char (*grown)[96] = (char (*)[96])realloc(dm->entries, next * sizeof(*dm->entries));
+            if (grown) {
+                dm->entries = grown;
+                dm->capacity = next;
+            }
+        }
+        if (dm->count < dm->capacity) {
+            const char* src = text ? text : "(title marker)";
+            snprintf(dm->entries[dm->count], sizeof(dm->entries[0]), "%s", src);
+            dm->count++;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_dred_markers_lock);
+    if (text) {
+        static const wchar_t k_mark[] = L"M";
+        list->SetMarker(0, k_mark, sizeof(k_mark));
+    }
+}
+
+static const wchar_t* breadcrumb_context(const D3D12_AUTO_BREADCRUMB_NODE1* n, u32 index) {
+    if (!n->pBreadcrumbContexts)
+        return nullptr;
+    for (u32 c = 0; c < n->BreadcrumbContextsCount; c++)
+        if (n->pBreadcrumbContexts[c].BreadcrumbIndex == index)
+            return n->pBreadcrumbContexts[c].pContextString;
+    return nullptr;
+}
 
 // Unfinished command lists (with the operations around where each stopped) and the GPU page fault.
 static void log_dred(ID3D12Device* device) {
@@ -197,9 +332,42 @@ static void log_dred(ID3D12Device* device) {
                   "  list %p (%ls) on queue %p (%ls) stopped after %u of %u operations:", n->pCommandList,
                   n->pCommandListDebugNameW ? n->pCommandListDebugNameW : L"", n->pCommandQueue,
                   n->pCommandQueueDebugNameW ? n->pCommandQueueDebugNameW : L"", done, n->BreadcrumbCount);
-            u32 from = done > 4 ? done - 4 : 0;
-            for (u32 i = from; i < n->BreadcrumbCount && i <= done + 2; i++)
-                LOG_E("gpu", "    %s operation %u: %d", i == done ? ">" : " ", i, (int)n->pCommandHistory[i]);
+            u32 from = done > 12 ? done - 12 : 0;
+            AcquireSRWLockShared(&g_dred_markers_lock);
+            DredListMarkers* dm = find_dred_list(n->pCommandList, false);
+            u32 marker_idx = 0;
+            const char* last_marker = nullptr;
+            u32 last_marker_op = 0;
+            for (u32 i = 0; i < n->BreadcrumbCount && i <= done + 4; i++) {
+                D3D12_AUTO_BREADCRUMB_OP op = n->pCommandHistory[i];
+                const char* tracked = nullptr;
+                if (op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER) {
+                    if (dm && marker_idx < dm->count)
+                        tracked = dm->entries[marker_idx];
+                    marker_idx++;
+                    if (i <= done && tracked) {
+                        last_marker = tracked;
+                        last_marker_op = i;
+                    }
+                }
+                if (i == from && last_marker && last_marker_op < from)
+                    LOG_E("gpu", "    last marker before stop (op %u): %s", last_marker_op, last_marker);
+                if (i < from)
+                    continue;
+                if (tracked) {
+                    LOG_E("gpu", "    %s operation %u: %s (%d) -- %s", i == done ? ">" : " ", i,
+                          breadcrumb_op_name(op), (int)op, tracked);
+                } else {
+                    const wchar_t* ctx = breadcrumb_context(n, i);
+                    if (ctx)
+                        LOG_E("gpu", "    %s operation %u: %s (%d) -- %ls", i == done ? ">" : " ", i,
+                              breadcrumb_op_name(op), (int)op, ctx);
+                    else
+                        LOG_E("gpu", "    %s operation %u: %s (%d)", i == done ? ">" : " ", i,
+                              breadcrumb_op_name(op), (int)op);
+                }
+            }
+            ReleaseSRWLockShared(&g_dred_markers_lock);
         }
     }
     D3D12_DRED_PAGE_FAULT_OUTPUT1 fault = {};
@@ -222,7 +390,7 @@ static void report_removal() {
         return;
     LOG_E("gpu", "the D3D12 device was removed (reason 0x%08lx)",
           (unsigned long)g_device->GetDeviceRemovedReason());
-    if (g_options.debug_layer)
+    if (g_options.debug_layer || g_options.dred)
         log_dred(g_device);
 }
 
@@ -250,6 +418,8 @@ static void watch_for_removal(ID3D12Device* device) {
 
 // --- device ------------------------------------------------------------------------------------------
 
+static u64 driver_fingerprint_locked();
+
 static BOOL CALLBACK create_device(PINIT_ONCE, void*, void**) {
     if (g_options.debug_layer) {
         ID3D12Debug* debug = nullptr;
@@ -261,12 +431,13 @@ static BOOL CALLBACK create_device(PINIT_ONCE, void*, void**) {
             LOG_W("gpu", "D3D12 debug layer requested but unavailable");
         }
     }
-    if (g_options.debug_layer) {
+    if (g_options.debug_layer || g_options.dred) {
         // Breadcrumbs and page fault reports, for explaining device removals.
         ID3D12DeviceRemovedExtendedDataSettings1* dred = nullptr;
         if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&dred)))) {
             dred->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
             dred->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+            dred->SetBreadcrumbContextEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
             dred->Release();
             LOG_I("gpu", "device removal reports (DRED) enabled");
         } else {
@@ -339,19 +510,14 @@ static BOOL CALLBACK create_device(PINIT_ONCE, void*, void**) {
     // Static samplers in the order earlier runs met them, the layer's own first, before anything creates a
     // root signature: pipelines then compile as they did in the warm-up's helpers (gpu/static_samplers.h).
     static_samplers_open(g_device, shader_cache_root(), true);
-    pipeline_store_open(gpu_driver_fingerprint());
+    pipeline_store_open(driver_fingerprint_locked());
     usize present_size = 0;
     const void* present = presenter_root_signature(&present_size);
     static_samplers_note_signature(present, present_size);
     return TRUE;
 }
 
-ID3D12Device13* gpu_device() {
-    InitOnceExecuteOnce(&g_init_once, create_device, nullptr, nullptr);
-    return g_device;
-}
-
-u64 gpu_driver_fingerprint() {
+static u64 driver_fingerprint_locked() {
     if (!g_adapter)
         return 0;
     DXGI_ADAPTER_DESC1 desc = {};
@@ -371,9 +537,63 @@ u64 gpu_driver_fingerprint() {
     return h;
 }
 
+ID3D12Device13* gpu_device() {
+    InitOnceExecuteOnce(&g_init_once, create_device, nullptr, nullptr);
+    return g_device;
+}
+
+u64 gpu_driver_fingerprint() {
+    InitOnceExecuteOnce(&g_init_once, create_device, nullptr, nullptr);
+    return driver_fingerprint_locked();
+}
+
 IDXGIFactory6* gpu_factory() {
     InitOnceExecuteOnce(&g_init_once, create_device, nullptr, nullptr);
     return g_factory;
+}
+
+bool gpu_reopen_device() {
+    if (!g_device || !g_adapter || g_options.device_only)
+        return false;
+    if (g_removal_wait) {
+        UnregisterWaitEx(g_removal_wait, INVALID_HANDLE_VALUE);
+        g_removal_wait = nullptr;
+    }
+    if (g_removal_fence) {
+        g_removal_fence->Release();
+        g_removal_fence = nullptr;
+    }
+    if (g_removal_event) {
+        CloseHandle(g_removal_event);
+        g_removal_event = nullptr;
+    }
+    if (g_options.debug_layer && g_debug_cookie) {
+        ID3D12InfoQueue1* queue = nullptr;
+        if (SUCCEEDED(g_device->QueryInterface(IID_PPV_ARGS(&queue)))) {
+            queue->UnregisterMessageCallback(g_debug_cookie);
+            queue->Release();
+        }
+        g_debug_cookie = 0;
+    }
+    static_samplers_rebind(nullptr);
+    ULONG rem = g_device->Release();
+    g_device = nullptr;
+    if (rem != 0)
+        LOG_W("gpu", "reopening D3D12 device after pipeline warm-up: %lu references remained on the previous device",
+              (unsigned long)rem);
+    ID3D12Device13* fresh = nullptr;
+    HRESULT hr = D3D12CreateDevice(g_adapter, D3D_FEATURE_LEVEL_12_1, IID_PPV_ARGS(&fresh));
+    if (FAILED(hr) || !fresh) {
+        LOG_E("gpu", "reopening D3D12 device after pipeline warm-up failed (0x%08lx)", (unsigned long)hr);
+        return false;
+    }
+    g_device = fresh;
+    if (g_options.debug_layer)
+        route_debug_messages(g_device);
+    watch_for_removal(g_device);
+    static_samplers_rebind(g_device);
+    LOG_I("gpu", "reopened D3D12 device after pipeline warm-up (old refs left: %lu)", (unsigned long)rem);
+    return true;
 }
 
 bool gpu_video_memory(GpuVideoMemory* out) {

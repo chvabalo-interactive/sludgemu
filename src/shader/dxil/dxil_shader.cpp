@@ -285,6 +285,11 @@ bool dxil_shader_metadata(DxilModule* m, DxilValue entry, const DxilShaderDesc& 
         return false;
     }
     dxil_module_set_native_16bit(m, (d.flags & DXIL_FLAG_NATIVE_LOW_PRECISION) != 0);
+    // Emit !llvm.ident as DXC does: AMD's D3D12 shader compiler (amdxc64.dll) looks up
+    // "llvm.ident" without checking for null when testing for dxbc2dxil shaders.
+    DxilMd ident_str = dxil_md_string(m, "sludgemu");
+    DxilMd ident = dxil_md_node(m, &ident_str, 1);
+    dxil_md_named(m, "llvm.ident", &ident, 1);
     DxilMd version[2] = {dxil_md_i32(m, 1), dxil_md_i32(m, d.sm_minor)};
     DxilMd v = dxil_md_node(m, version, 2);
     dxil_md_named(m, "dx.version", &v, 1);

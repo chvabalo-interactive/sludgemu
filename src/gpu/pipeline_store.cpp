@@ -228,6 +228,30 @@ bool pipeline_store_has(u64 key) {
     return has;
 }
 
+void pipeline_store_note(u64 key) {
+    if (!key)
+        return;
+    wchar_t path[MAX_PATH];
+    AcquireSRWLockShared(&g_store.lock);
+    bool check = g_store.open && !keys_has(key);
+    if (check)
+        blob_path(path, key, L".pso");
+    ReleaseSRWLockShared(&g_store.lock);
+    if (!check)
+        return;
+    WIN32_FILE_ATTRIBUTE_DATA a;
+    if (!GetFileAttributesExW(path, GetFileExInfoStandard, &a) ||
+        (a.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+        return;
+    u64 size = ((u64)a.nFileSizeHigh << 32) | a.nFileSizeLow;
+    AcquireSRWLockExclusive(&g_store.lock);
+    if (g_store.open && !keys_has(key)) {
+        keys_add(key);
+        g_store.bytes += size;
+    }
+    ReleaseSRWLockExclusive(&g_store.lock);
+}
+
 void pipeline_store_usage(u32* count, u64* bytes) {
     AcquireSRWLockShared(&g_store.lock);
     *count = g_store.key_count;
@@ -291,6 +315,11 @@ static void drop(u64 key) {
     if (deleted && g_store.bytes >= size)
         g_store.bytes -= size;
     ReleaseSRWLockExclusive(&g_store.lock);
+}
+
+void pipeline_store_drop(u64 key) {
+    if (key && g_store.open)
+        drop(key);
 }
 
 static void keep(u64 key, const PipelineDigest& digest, ID3D12PipelineState* pso) {
@@ -414,11 +443,22 @@ struct ComputeMake {
     D3D12_COMPUTE_PIPELINE_STATE_DESC desc;
 };
 
+static HRESULT call_create_compute(ID3D12Device* device, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc,
+                                   ID3D12PipelineState** out) {
+    __try {
+        return device->CreateComputePipelineState(desc, IID_PPV_ARGS(out));
+    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER
+                                                                 : EXCEPTION_CONTINUE_SEARCH) {
+        *out = nullptr;
+        return PIPELINE_E_DRIVER_CRASH;
+    }
+}
+
 static HRESULT create_compute(void* context, const D3D12_CACHED_PIPELINE_STATE& cached,
                               ID3D12PipelineState** out) {
     ComputeMake* m = (ComputeMake*)context;
     m->desc.CachedPSO = cached;
-    return m->device->CreateComputePipelineState(&m->desc, IID_PPV_ARGS(out));
+    return call_create_compute(m->device, &m->desc, out);
 }
 
 // {6f3c2a51-8d04-4b7e-9c1a-5e2d7b40f913}: the private data a root signature's digest is kept as.

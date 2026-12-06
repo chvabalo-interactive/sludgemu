@@ -1443,11 +1443,11 @@ static bool emit_vector(IrTranslator& x, const RdnaInst& in) {
                                 x.sel(x.nonzero(b1), x.add(x.k(32), firstbitlow(x, b1)), x.k(0)));
             IrVal v = x.sel(x.icmp(IR_ICMP_ULT, first, x.k(32)), ti_vgpr_half(x, in.src[0].reg, 0),
                             ti_vgpr_half(x, in.src[0].reg, 1));
-            value = ti_read_lane(x, v, x.band(first, x.k(31)));
+            value = ti_read_uniform_lane(x, v, x.band(first, x.k(31)));
         } else {
             // read_first: the value of the first lane in EXEC, lane 0's if none.
             IrVal first = firstbitlow(x, ti_mask_bits(x, ti_sgpr(x, SRC_EXEC_LO)));
-            value = ti_read_lane(x, u(x, in, 0), x.sel(x.eq(first, x.k(0xFFFFFFFFu)), x.k(0), first));
+            value = ti_read_uniform_lane(x, u(x, in, 0), x.sel(x.eq(first, x.k(0xFFFFFFFFu)), x.k(0), first));
         }
         ti_write_sgpr(x, in.dst[0], 0, value);
         t.exec_bits = false;
@@ -1470,14 +1470,14 @@ static bool emit_vector(IrTranslator& x, const RdnaInst& in) {
             // The lane is the same in every thread: so is the half it is in.
             u32 r = in.src[0].reg;
             if (constant_lane(t, in.src[1], &lane)) {
-                value = ti_read_lane(x, ti_vgpr_half(x, r, lane >> 5), x.k(lane & 31u));
+                value = ti_read_uniform_lane(x, ti_vgpr_half(x, r, lane >> 5), x.k(lane & 31u));
             } else {
                 IrVal n = u(x, in, 1);
                 IrVal v = x.sel(x.nonzero(x.band(n, x.k(32))), ti_vgpr_half(x, r, 1), ti_vgpr_half(x, r, 0));
-                value = ti_read_lane(x, v, x.band(n, x.k(31)));
+                value = ti_read_uniform_lane(x, v, x.band(n, x.k(31)));
             }
         } else {
-            value = ti_read_lane(x, u(x, in, 0), x.band(u(x, in, 1), x.k(31)));
+            value = ti_read_uniform_lane(x, u(x, in, 0), x.band(u(x, in, 1), x.k(31)));
         }
         ti_write_sgpr(x, in.dst[0], 0, value);
         t.exec_bits = false;

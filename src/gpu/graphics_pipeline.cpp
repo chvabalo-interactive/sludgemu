@@ -8,6 +8,7 @@ static ID3D12Device* g_device = nullptr;
 static ID3D12Device2* g_device2 = nullptr; // pipeline state streams (mesh pipelines)
 static bool g_logic_ops = false;           // the device has output merger logic operations
 static bool g_alpha_blend_factor = false;  // the blend constant's alpha can be a color factor
+static volatile long g_mesh_cache_refused = 0;
 
 void graphics_pipeline_init(ID3D12Device* device) {
     g_device = device;
@@ -16,6 +17,7 @@ void graphics_pipeline_init(ID3D12Device* device) {
     g_device2 = nullptr;
     g_logic_ops = false;
     g_alpha_blend_factor = false;
+    InterlockedExchange(&g_mesh_cache_refused, 0);
     if (!device)
         return;
     if (FAILED(device->QueryInterface(IID_PPV_ARGS(&g_device2))))
@@ -395,21 +397,50 @@ struct CachedMeshStream {
     StreamPart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO, D3D12_CACHED_PIPELINE_STATE> cached;
 };
 
+static HRESULT call_create_stream(ID3D12Device2* device2, const D3D12_PIPELINE_STATE_STREAM_DESC* stream,
+                                  ID3D12PipelineState** out) {
+    __try {
+        return device2->CreatePipelineState(stream, IID_PPV_ARGS(out));
+    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER
+                                                                 : EXCEPTION_CONTINUE_SEARCH) {
+        *out = nullptr;
+        return PIPELINE_E_DRIVER_CRASH;
+    }
+}
+
+static HRESULT call_create_graphics(ID3D12Device* device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc,
+                                    ID3D12PipelineState** out) {
+    __try {
+        return device->CreateGraphicsPipelineState(desc, IID_PPV_ARGS(out));
+    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER
+                                                                 : EXCEPTION_CONTINUE_SEARCH) {
+        *out = nullptr;
+        return PIPELINE_E_DRIVER_CRASH;
+    }
+}
+
 static HRESULT create_described(void* context, const D3D12_CACHED_PIPELINE_STATE& cached,
                                 ID3D12PipelineState** out) {
     const GraphicsPipelineDesc& desc = *(const GraphicsPipelineDesc*)context;
     if (desc.mesh) {
-        CachedMeshStream s;
+        CachedMeshStream s = {};
         s.stream = desc.stream;
         s.cached.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO;
         s.cached.value = cached;
         D3D12_PIPELINE_STATE_STREAM_DESC stream = {
             cached.CachedBlobSizeInBytes ? sizeof(s) : sizeof(s.stream), &s};
-        return g_device2->CreatePipelineState(&stream, IID_PPV_ARGS(out));
+        HRESULT hr = call_create_stream(g_device2, &stream, out);
+        if (cached.CachedBlobSizeInBytes && hr == E_INVALIDARG &&
+            InterlockedExchange(&g_mesh_cache_refused, 1) == 0)
+            LOG_I("gpu",
+                  "pipeline store: the driver refuses cached blobs for mesh pipelines (0x%08lx); "
+                  "mesh pipelines will be compiled without cached blobs",
+                  (unsigned long)hr);
+        return hr;
     }
     D3D12_GRAPHICS_PIPELINE_STATE_DESC d = desc.vertex;
     d.CachedPSO = cached;
-    return g_device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(out));
+    return call_create_graphics(g_device, &d, out);
 }
 
 static u64 digest_shader(const D3D12_SHADER_BYTECODE& code) {
@@ -475,5 +506,13 @@ HRESULT graphics_pipeline_create(const GraphicsPipelineDesc& desc, u64 key, ID3D
         return E_NOINTERFACE;
     PipelineDigest digest;
     digest_described(desc, &digest);
-    return pipeline_store_make(key, digest, create_described, (void*)&desc, out, origin);
+    u64 use_key = (desc.mesh && g_mesh_cache_refused) ? 0 : key;
+    HRESULT hr = pipeline_store_make(use_key, digest, create_described, (void*)&desc, out, origin);
+    if (desc.mesh && use_key && g_mesh_cache_refused)
+        pipeline_store_drop(use_key);
+    return hr;
+}
+
+bool graphics_pipeline_mesh_cached() {
+    return g_mesh_cache_refused == 0;
 }

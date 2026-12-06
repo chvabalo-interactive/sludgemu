@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "common/log.h"
+#include "hle/input/gameinput.h"
 #include "hle/xgameruntime/async.h"
 #include "hle/xgameruntime/user.h"
 
@@ -287,6 +288,75 @@ static bool WINAPI XUserUnregisterForChangeEvent(RuntimeSelf, RegistrationToken 
     return true;
 }
 
+// --- device association --------------------------------------------------------------------------
+
+static volatile LONG64 g_device_assoc_token = 0;
+
+static HRESULT WINAPI XUserFindForDevice(RuntimeSelf, const u8* device_id, UserHandle* user) {
+    if (!device_id || !user)
+        return E_INVALIDARG;
+    bool nonzero = false;
+    for (u32 i = 0; i < 32; i++) {
+        if (device_id[i]) {
+            nonzero = true;
+            break;
+        }
+    }
+    if (!nonzero)
+        return E_GAMEUSER_USER_NOT_FOUND;
+    *user = duplicate_user();
+    return S_OK;
+}
+
+static HRESULT WINAPI XUserRegisterForDeviceAssociationChanged(RuntimeSelf, void* queue, void* context,
+                                                               void* callback, RegistrationToken* token) {
+    (void)queue;
+    (void)context;
+    if (!callback || !token)
+        return E_INVALIDARG;
+    token->value = (u64)InterlockedIncrement64(&g_device_assoc_token);
+    return S_OK;
+}
+
+static bool WINAPI XUserUnregisterForDeviceAssociationChanged(RuntimeSelf, RegistrationToken token,
+                                                              bool wait) {
+    (void)token;
+    (void)wait;
+    return true;
+}
+
+static const char k_find_controller_identity[] = "XUserFindControllerForUserWithUiAsync";
+
+static HRESULT CALLBACK find_controller_provider(XAsyncOp op, const XAsyncProviderData* data) {
+    switch (op) {
+    case XASYNC_OP_BEGIN:
+        return XAsyncSchedule(nullptr, data->async, 0);
+    case XASYNC_OP_DO_WORK:
+        XAsyncComplete(nullptr, data->async, S_OK, 32);
+        return S_OK;
+    case XASYNC_OP_GET_RESULT:
+        memcpy(data->buffer, gameinput_virtual_gamepad_id(), 32);
+        return S_OK;
+    default:
+        return S_OK;
+    }
+}
+
+static HRESULT WINAPI XUserFindControllerForUserWithUiAsync(RuntimeSelf, UserHandle user,
+                                                            XAsyncBlock* async) {
+    if (user != &g_local_user || !async)
+        return E_INVALIDARG;
+    return XAsyncBegin(nullptr, async, nullptr, k_find_controller_identity, k_find_controller_identity,
+                       find_controller_provider);
+}
+
+static HRESULT WINAPI XUserFindControllerForUserWithUiResult(RuntimeSelf, XAsyncBlock* async,
+                                                             u8* device_id) {
+    if (!device_id)
+        return E_INVALIDARG;
+    return XAsyncGetResult(nullptr, async, k_find_controller_identity, 32, device_id, nullptr);
+}
+
 // --- interface tables ----------------------------------------------------------------------------
 
 static const GUID k_XUser_provider = {
@@ -367,16 +437,16 @@ static const GUID k_XUserDevice_iids[] = {
     {0x0cc6a956, 0xe7e1, 0x4fdf, {0x93, 0x41, 0x9d, 0x5d, 0xa6, 0x49, 0xeb, 0xc8}},
 };
 static const RuntimeMethod k_XUserDevice_methods[] = {
-    {3, "XUserFindForDevice", nullptr},
-    {4, "XUserRegisterForDeviceAssociationChanged", nullptr},
-    {5, "XUserUnregisterForDeviceAssociationChanged", nullptr},
+    {3, "XUserFindForDevice", (void*)&XUserFindForDevice},
+    {4, "XUserRegisterForDeviceAssociationChanged", (void*)&XUserRegisterForDeviceAssociationChanged},
+    {5, "XUserUnregisterForDeviceAssociationChanged", (void*)&XUserUnregisterForDeviceAssociationChanged},
     {6, "XUserGetDefaultAudioEndpointUtf16", (void*)&XUserGetDefaultAudioEndpointUtf16},
     {7, "XUserRegisterForDefaultAudioEndpointUtf16Changed",
      (void*)&XUserRegisterForDefaultAudioEndpointUtf16Changed},
     {8, "XUserUnregisterForDefaultAudioEndpointUtf16Changed",
      (void*)&XUserUnregisterForDefaultAudioEndpointUtf16Changed},
-    {9, "XUserFindControllerForUserWithUiAsync", nullptr},
-    {10, "XUserFindControllerForUserWithUiResult", nullptr},
+    {9, "XUserFindControllerForUserWithUiAsync", (void*)&XUserFindControllerForUserWithUiAsync},
+    {10, "XUserFindControllerForUserWithUiResult", (void*)&XUserFindControllerForUserWithUiResult},
 };
 extern const RuntimeApi g_runtime_api_XUserDevice =
     RUNTIME_API("XUserDevice", &k_XUserDevice_provider, k_XUserDevice_iids, k_XUserDevice_methods);

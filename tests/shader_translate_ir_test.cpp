@@ -918,6 +918,32 @@ static void test_loop_caps(IrModule* ir, IrShaderDesc* desc, TranslatedShader* o
     CHECK(shader_translate(k_loop_pixel, sizeof(k_loop_pixel), pixel, {32, 32}, &hlsl));
     CHECK(hlsl.hlsl.data &&
           strstr(hlsl.hlsl.data, "> 256u) { note_loop_cap(4u, 33554688u); discard; return output; }"));
+
+    // Multi-wave compute groups with s_barrier break out of capped loops instead of returning early so
+    // waves still converge at s_barrier.
+    static const u32 k_loop_barrier[] = {
+        0xd4c40008, 0x000200c0, // v_cmp_gt_u32 s[8:9], 64, v0
+        0xbefe0408,             // s_mov_b64 exec, s[8:9]
+        0xbf880006,             // s_cbranch_execz +6
+        0x4a0800ff, 0x00002710, // v_add_nc_u32 v4, 10000, v0
+        0x7e140504,             // v_readfirstlane_b32 s10, v4
+        0x800ac10a,             // s_add_u32 s10, s10, -1
+        0xbf01800a,             // s_cmp_lg_i32 s10, 0
+        0xbf85fffd,             // s_cbranch_scc1 -3
+        0xbefe04c1,             // s_mov_b64 exec, -1
+        0xbf8a0000,             // s_barrier
+        0x34040082,             // v_lshlrev_b32 v2, 2, v0
+        STORE_V4,   END,
+    };
+    ShaderInfo two_waves = wave64_info();
+    two_waves.threads[0] = 128;
+    CHECK(translate_with(ir, k_loop_barrier, sizeof(k_loop_barrier), two_waves, false, desc, out, dump));
+    CHECK(out->uses_miss_record && count(*dump, ", 8192\n") == 1 && count(*dump, "ret void") == 1);
+    CHECK(count(*dump, "@dx.op.barrier(i32 80, i32 13)") == 1);
+    CHECK(shader_translate(k_loop_barrier, sizeof(k_loop_barrier), two_waves, {32, 32}, &hlsl));
+    CHECK(hlsl.uses_miss_record && hlsl.hlsl.data && strstr(hlsl.hlsl.data, "bool capped_ = false;") &&
+          strstr(hlsl.hlsl.data, "capped_ = true; note_loop_cap(") &&
+          strstr(hlsl.hlsl.data, "} break; }"));
     hlsl.hlsl.release();
 }
 

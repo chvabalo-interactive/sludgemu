@@ -494,16 +494,16 @@ void test_shader_mesh() {
         u32 groups;
         u32 base; // user data slot 0
     };
-    static const ShaderTarget k_fixed = {32, 32};
+    const ShaderTarget device_target = {b.g.wave_min, b.g.wave_max};
     static const ShaderTarget k_any = {16, 64}; // a run-time lane count check (it passes on this device)
     const Case cases[] = {
-        {"program G", k_grid_program, sizeof(k_grid_program), grid_info(), k_fixed, 2, 0},
-        {"program G, group 1 by the base", k_grid_program, sizeof(k_grid_program), grid_info(), k_fixed, 1,
-         1},
+        {"program G", k_grid_program, sizeof(k_grid_program), grid_info(), device_target, 2, 0},
+        {"program G, group 1 by the base", k_grid_program, sizeof(k_grid_program), grid_info(), device_target,
+         1, 1},
         {"program G, lane count checked", k_grid_program, sizeof(k_grid_program), grid_info(), k_any, 2, 0},
-        {"program L", k_lines_program, sizeof(k_lines_program), lines_info(), k_fixed, 1, 0},
-        {"program L, group 2 by the base", k_lines_program, sizeof(k_lines_program), lines_info(), k_fixed, 1,
-         2},
+        {"program L", k_lines_program, sizeof(k_lines_program), lines_info(), device_target, 1, 0},
+        {"program L, group 2 by the base", k_lines_program, sizeof(k_lines_program), lines_info(),
+         device_target, 1, 2},
     };
     u32 drawn = 0;
     for (u32 i = 0; i < ARRAY_COUNT(cases) && ps_ok; i++) {

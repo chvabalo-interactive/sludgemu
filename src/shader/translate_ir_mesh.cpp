@@ -136,13 +136,13 @@ void ti_mesh_start(IrTranslator& x) {
     IrModule* m = x.m;
     IrVal counts[2] = {x.k(info.mesh_max_vertices), x.k(info.mesh_max_primitives)};
     ir_dxop(m, DXOP_SetMeshOutputCounts, IR_VOID, counts, 2);
-    if (t.target->wave_min == 32 && t.target->wave_max == 32)
+    if (t.target->wave_min >= 32 && t.target->wave_max <= 64)
         return;
-    // Desktop waves of any other size output nothing (the HLSL loops over the slots from the thread's
-    // index; here the loop is unrolled, at most MESH_MAX_OUTPUTS / 32 steps).
+    // Desktop waves of any size other than 32 or 64 output nothing (the HLSL loops over the slots from the
+    // thread's index; here the loop is unrolled, at most MESH_MAX_OUTPUTS / 32 steps).
     IrBlock wrong = ir_block(m), right = ir_block(m);
     IrVal lanes = ir_dxop(m, DXOP_WaveGetLaneCount, IR_VOID, nullptr, 0);
-    ir_cbr(m, x.ne(lanes, x.k(32)), wrong, right);
+    ir_cbr(m, x.land(x.ne(lanes, x.k(32)), x.ne(lanes, x.k(64))), wrong, right);
     ir_seal(m, wrong);
     ir_set_block(m, wrong);
     u32 threads = t.group_waves * 32;

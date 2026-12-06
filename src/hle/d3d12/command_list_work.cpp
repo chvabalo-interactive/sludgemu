@@ -1,10 +1,15 @@
 // Console command list entries that do work: draws, dispatches, copies, clears, queries and memory
 // writes.
 
+#include <stdio.h>
+#include <wchar.h>
+
 #include "common/log.h"
 #include "gpu/formats.h"
+#include "gpu/gpu.h"
 #include "gpu/gpu_window.h"
 #include "gpu/indirect_check.h"
+#include "gpu/shader_programs.h"
 #include "gpu/timestamps.h"
 #include "hle/d3d12/barriers.h"
 #include "hle/d3d12/command_args.h"
@@ -167,18 +172,44 @@ static DispatchPrepared prepare_dispatch(ConsoleCommandList* self, DeferredDispa
     return DISPATCH_SKIPPED;
 }
 
+static bool dred_markers_on() {
+    const GpuOptions& o = gpu_options();
+    return o.dred || o.debug_layer;
+}
+
+static void emit_pipeline_marker(ID3D12GraphicsCommandList* l, const char* kind,
+                                 const ConsolePipelineState* pso, u32 a, u32 b, u32 c, bool dims) {
+    if (!dred_markers_on() || !l)
+        return;
+    u64 k0 = pso && pso->programs[0] ? pso->programs[0]->key : 0ull;
+    u64 k1 = pso && pso->programs[1] ? pso->programs[1]->key : 0ull;
+    char buf[96];
+    if (dims)
+        snprintf(buf, sizeof(buf), "%s %016llx (%ux%ux%u)", kind, (unsigned long long)k0, a, b, c);
+    else if (k1)
+        snprintf(buf, sizeof(buf), "%s %016llx ps %016llx (%u)", kind, (unsigned long long)k0,
+                 (unsigned long long)k1, a);
+    else
+        snprintf(buf, sizeof(buf), "%s %016llx (%u)", kind, (unsigned long long)k0, a);
+    gpu_dred_record_marker(l, buf);
+}
+
 static void WINAPI list_draw_instanced(ConsoleCommandList* self, UINT vertices, UINT instances,
                                        UINT first_vertex, UINT first_instance) {
     note_draw_targets(self);
-    if (prepare(self, true))
+    if (prepare(self, true)) {
+        emit_pipeline_marker(self->desktop, "GFX", self->state.pipeline, vertices, instances, 0, false);
         self->desktop->DrawInstanced(vertices, instances, first_vertex, first_instance);
+    }
 }
 
 static void WINAPI list_draw_indexed_instanced(ConsoleCommandList* self, UINT indices, UINT instances,
                                                UINT first_index, INT base_vertex, UINT first_instance) {
     note_draw_targets(self);
-    if (prepare(self, true))
+    if (prepare(self, true)) {
+        emit_pipeline_marker(self->desktop, "GFXI", self->state.pipeline, indices, instances, 0, false);
         self->desktop->DrawIndexedInstanced(indices, instances, first_index, base_vertex, first_instance);
+    }
 }
 
 // An indexed draw with its own index buffer.
@@ -194,6 +225,7 @@ static void WINAPI list_draw_indexed_x(ConsoleCommandList* self, UINT64 index_bu
     view.BufferLocation = translate(index_buffer, view.SizeInBytes, GPU_READ, &a);
     view.Format = format;
     self->desktop->IASetIndexBuffer(&view);
+    emit_pipeline_marker(self->desktop, "GFXX", self->state.pipeline, indices, 1, 0, false);
     self->desktop->DrawIndexedInstanced(indices, 1, first_index, 0, 0);
     // DrawIndexedX leaves the bound index buffer undefined (titles set one again before other indexed
     // draws): the draw's stays bound, and the list state names it, so that a split list binds the same
@@ -206,6 +238,7 @@ static void WINAPI list_dispatch(ConsoleCommandList* self, UINT x, UINT y, UINT 
     DeferredDispatch* deferred;
     switch (prepare_dispatch(self, &deferred)) {
     case DISPATCH_NOW:
+        emit_pipeline_marker(self->desktop, "CS", self->state.pipeline, x, y, z, true);
         self->desktop->Dispatch(x, y, z);
         break;
     case DISPATCH_DEFERRED:
@@ -244,6 +277,7 @@ static void WINAPI list_dispatch_mesh(ConsoleCommandList* self, UINT x, UINT y, 
     if (!prepare(self, true, true))
         return;
     ID3D12GraphicsCommandList8* l = self->desktop;
+    emit_pipeline_marker(l, "MS", self->state.pipeline, x, 1, 1, false);
     if (x <= SHADER_MESH_GROUP_ROW) {
         l->DispatchMesh(x, 1, 1);
         return;
@@ -323,14 +357,19 @@ static CheckRecorded check_indirect_records(ConsoleCommandList* self, const Indi
             capacity = INDIRECT_CHECK_BATCH_MAX;
         // The first entry (and the entry count) goes in before the pass is recorded: the table is
         // reused allocator memory, never read with a stale count.
-        if (gpu_indirect_check_batch_put(cpu, 0, c) &&
-            gpu_indirect_check_batch_begin(self->desktop, table, offset, capacity)) {
-            b.table = cpu;
-            b.count = 1;
-            b.capacity = capacity;
-            return CHECK_PASS;
+        if (gpu_indirect_check_batch_put(cpu, 0, c)) {
+            if (dred_markers_on())
+                gpu_dred_record_marker(self->desktop, "INDIRECT_CHECK_BATCH");
+            if (gpu_indirect_check_batch_begin(self->desktop, table, offset, capacity)) {
+                b.table = cpu;
+                b.count = 1;
+                b.capacity = capacity;
+                return CHECK_PASS;
+            }
         }
     }
+    if (dred_markers_on())
+        gpu_dred_record_marker(self->desktop, "INDIRECT_CHECK");
     return gpu_indirect_check(self->desktop, c) ? CHECK_PASS : CHECK_FAILED;
 }
 
@@ -364,9 +403,11 @@ static void WINAPI list_execute_indirect(ConsoleCommandList* self, void* signatu
     // signature (records packed at their own size) reads the title's records as they are.
     if (sig->work == INDIRECT_DRAW && self->type == D3D12_COMMAND_LIST_TYPE_BUNDLE &&
         sig->byte_stride == gpu_indirect_check_record_bytes(INDIRECT_CHECK_DRAW)) {
-        if (prepare(self, graphics))
+        if (prepare(self, graphics)) {
+            emit_pipeline_marker(self->desktop, "EI GFX", self->state.pipeline, max_count, 0, 0, false);
             self->desktop->ExecuteIndirect(sig->desktop, max_count, args, base + arguments_offset, count,
                                            count ? count_base + count_offset : 0);
+        }
         return;
     }
 
@@ -429,6 +470,8 @@ static void WINAPI list_execute_indirect(ConsoleCommandList* self, void* signatu
             return;
         }
     }
+    emit_pipeline_marker(self->desktop, !graphics ? "EI CS" : mesh ? "EI MS" : "EI GFX",
+                         self->state.pipeline, max_count, 0, 0, false);
     self->desktop->ExecuteIndirect(sig->desktop, max_count, c.destination, c.offset, checked_count,
                                    count ? count_at : 0);
     gpu_indirect_check_report(self->desktop, false);

@@ -13,17 +13,18 @@
 #include <dxcapi.h>
 
 #include "dxil_test_gpu.h"
+#include "gpu/graphics_pipeline.h"
 #include "gpu/pipeline_store.h"
 #include "gpu/shader_cache.h"
 #include "test.h"
 
-static IDxcBlob* compile_cs(const char* source) {
+static IDxcBlob* compile_shader(const char* source, const wchar_t* profile) {
     DxcCreateInstanceProc create = dxc_entry(L"dxcompiler.dll");
     IDxcCompiler3* compiler = nullptr;
     if (!create || FAILED(create(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler))))
         return nullptr;
     DxcBuffer buffer = {source, strlen(source), DXC_CP_UTF8};
-    const wchar_t* args[] = {L"-E", L"main", L"-T", L"cs_6_0"};
+    const wchar_t* args[] = {L"-E", L"main", L"-T", profile};
     IDxcResult* result = nullptr;
     HRESULT status = E_FAIL;
     if (SUCCEEDED(compiler->Compile(&buffer, args, ARRAY_COUNT(args), nullptr, IID_PPV_ARGS(&result))))
@@ -35,6 +36,10 @@ static IDxcBlob* compile_cs(const char* source) {
         result->Release();
     compiler->Release();
     return object;
+}
+
+static IDxcBlob* compile_cs(const char* source) {
+    return compile_shader(source, L"cs_6_0");
 }
 
 static ID3D12RootSignature* uav_signature(ID3D12Device* device) {
@@ -52,8 +57,9 @@ static ID3D12RootSignature* uav_signature(ID3D12Device* device) {
         error->Release();
     ID3D12RootSignature* signature = nullptr;
     if (blob) {
-        device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
-                                    IID_PPV_ARGS(&signature));
+        if (SUCCEEDED(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
+                                                  IID_PPV_ARGS(&signature))))
+            pipeline_note_signature(signature, blob->GetBufferPointer(), blob->GetBufferSize());
         blob->Release();
     }
     return signature;
@@ -173,7 +179,102 @@ void test_pipeline_store() {
     CloseHandle(f);
     CHECK(make(g.device, da, key_a, &origin) && origin == PIPELINE_COMPILED);
     CHECK(make(g.device, da, key_a, &origin) && origin == PIPELINE_FROM_STORE);
+
+    // A pipeline written by another process (e.g. a warm-up helper) while this store is open: noting it
+    // registers the file so this process loads it from disk without reopening the store.
+    const u64 key_c = 0xC44C;
+    wchar_t path_c[MAX_PATH];
+    _snwprintf(path_c, MAX_PATH, L"%spipelines\\%016llx\\%016llx.pso", shader_cache_folder(),
+               (unsigned long long)driver, (unsigned long long)key_c);
+    memcpy(file + 16, &key_c, sizeof(key_c)); // StoreHeader.key
+    f = CreateFileW(path_c, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    CHECK(f != INVALID_HANDLE_VALUE && WriteFile(f, file, size, &written, nullptr) && written == size);
+    if (f != INVALID_HANDLE_VALUE)
+        CloseHandle(f);
+    u32 before_count = 0, after_count = 0, again_count = 0;
+    u64 before_bytes = 0, after_bytes = 0, again_bytes = 0;
+    pipeline_store_usage(&before_count, &before_bytes);
+    CHECK(!pipeline_store_has(key_c));
+    pipeline_store_note(0xDEADull);
+    CHECK(!pipeline_store_has(0xDEADull));
+    pipeline_store_note(key_c);
+    CHECK(pipeline_store_has(key_c));
+    pipeline_store_usage(&after_count, &after_bytes);
+    CHECK(after_count == before_count + 1 && after_bytes == before_bytes + size);
+    pipeline_store_note(key_c);
+    pipeline_store_usage(&again_count, &again_bytes);
+    CHECK(again_count == after_count && again_bytes == after_bytes);
+    CHECK(make(g.device, da, key_c, &origin) && origin == PIPELINE_FROM_STORE);
     free(file);
+
+    // Mesh pipeline round-trip through the pipeline store (when the GPU supports mesh shaders).
+    D3D12_FEATURE_DATA_D3D12_OPTIONS7 o7 = {};
+    if (SUCCEEDED(g.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &o7, sizeof(o7))) &&
+        o7.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED) {
+        IDxcBlob* ms = compile_shader(
+            "struct V { float4 pos : SV_Position; };\n"
+            "[outputtopology(\"triangle\")] [numthreads(1, 1, 1)]\n"
+            "void main(out vertices V verts[3], out indices uint3 tris[1]) {\n"
+            "    SetMeshOutputCounts(3, 1);\n"
+            "    verts[0].pos = float4(0, 0.5, 0, 1);\n"
+            "    verts[1].pos = float4(0.5, -0.5, 0, 1);\n"
+            "    verts[2].pos = float4(-0.5, -0.5, 0, 1);\n"
+            "    tris[0] = uint3(0, 1, 2);\n"
+            "}\n",
+            L"ms_6_6");
+        IDxcBlob* ps = compile_shader("float4 main() : SV_Target { return float4(1, 0, 0, 1); }\n", L"ps_6_6");
+        CHECK(ms && ps);
+        if (ms && ps) {
+            graphics_pipeline_init(g.device);
+            PipelineFixedState fixed = {};
+            fixed.blend.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+            fixed.rasterizer.FillMode = D3D12_FILL_MODE_SOLID;
+            fixed.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
+            fixed.rasterizer.DepthClipEnable = TRUE;
+            fixed.sample_mask = UINT_MAX;
+            fixed.topology_type = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+            PipelineOutputs outputs = {};
+            outputs.render_target_count = 1;
+            outputs.render_target_formats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+            outputs.sample_count = 1;
+            ShaderBinary ms_bin = {}, ps_bin = {};
+            ms_bin.dxil = ms->GetBufferPointer();
+            ms_bin.dxil_size = ms->GetBufferSize();
+            ps_bin.dxil = ps->GetBufferPointer();
+            ps_bin.dxil_size = ps->GetBufferSize();
+            GraphicsPipelineDesc* mesh_desc = (GraphicsPipelineDesc*)malloc(sizeof(GraphicsPipelineDesc));
+            CHECK(mesh_desc && graphics_pipeline_describe(fixed, outputs, true, signature, ms_bin, &ps_bin,
+                                                          nullptr, mesh_desc));
+            if (mesh_desc) {
+                const u64 key_m = 0xC33C;
+                ID3D12PipelineState *pso1 = nullptr, *pso2 = nullptr, *pso3 = nullptr;
+                PipelineOrigin o1 = PIPELINE_COMPILED, o2 = PIPELINE_COMPILED, o3 = PIPELINE_COMPILED;
+                HRESULT hr1 = graphics_pipeline_create(*mesh_desc, key_m, &pso1, &o1);
+                HRESULT hr2 = graphics_pipeline_create(*mesh_desc, key_m, &pso2, &o2);
+                CHECK(SUCCEEDED(hr1) && pso1 && o1 == PIPELINE_COMPILED);
+                CHECK(SUCCEEDED(hr2) && pso2);
+                HRESULT hr3 = graphics_pipeline_create(*mesh_desc, key_m, &pso3, &o3);
+                CHECK(SUCCEEDED(hr3) && pso3);
+                if (graphics_pipeline_mesh_cached()) {
+                    CHECK(o2 == PIPELINE_FROM_STORE && o3 == PIPELINE_FROM_STORE);
+                } else {
+                    CHECK(!pipeline_store_has(key_m) && o3 == PIPELINE_COMPILED);
+                }
+                if (pso1)
+                    pso1->Release();
+                if (pso2)
+                    pso2->Release();
+                if (pso3)
+                    pso3->Release();
+                free(mesh_desc);
+            }
+            graphics_pipeline_init(nullptr);
+        }
+        if (ms)
+            ms->Release();
+        if (ps)
+            ps->Release();
+    }
 
     pipeline_store_close();
     CHECK(!pipeline_store_has(key_a));

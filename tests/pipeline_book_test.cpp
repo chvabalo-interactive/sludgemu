@@ -778,6 +778,40 @@ static void test_recipe_files() {
     RemoveDirectoryW(root);
 }
 
+static void test_warm_log_bad_query() {
+    wchar_t temp[MAX_PATH], folder[MAX_PATH];
+    GetTempPathW(MAX_PATH, temp);
+    _snwprintf(folder, MAX_PATH, L"%ssludgemu_warm_bad_%lu\\", temp, GetCurrentProcessId());
+    remove_folder(folder);
+    CHECK(CreateDirectoryW(folder, nullptr));
+
+    const u64 fp = 0x1122334455667788ull;
+    const u64 bad_id = 0xDEADBEEFCAFE0001ull;
+    const u64 good_id = 0xDEADBEEFCAFE0002ull;
+    WarmSet done = {};
+    CHECK(warm_log_open(folder, fp, &done));
+    CHECK(!warm_log_is_bad(bad_id));
+    CHECK(warm_log_append(bad_id, WARM_OUTCOME_BAD));
+    CHECK(warm_log_is_bad(bad_id));
+    CHECK(!warm_log_is_bad(good_id));
+    warm_log_close();
+    done.ids.release();
+
+    // Read-only load (as in --no-warm-pipelines runs) still reports bad entries.
+    CHECK(!warm_log_is_bad(bad_id));
+    warm_log_load_bad(folder, fp);
+    CHECK(warm_log_is_bad(bad_id));
+    CHECK(!warm_log_is_bad(good_id));
+    warm_log_close();
+
+    // Another driver fingerprint ignores earlier failures.
+    warm_log_load_bad(folder, fp ^ 1ull);
+    CHECK(!warm_log_is_bad(bad_id));
+    warm_log_close();
+
+    remove_folder(folder);
+}
+
 void test_pipeline_book() {
     test_merge();
     test_records();
@@ -789,4 +823,5 @@ void test_pipeline_book() {
     test_carry_over();
     test_recipes();
     test_recipe_files();
+    test_warm_log_bad_query();
 }

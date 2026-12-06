@@ -121,11 +121,26 @@ bool title_resolve(const wchar_t* path, TitleInfo* out, wchar_t* error, usize er
             xml_attr(exe_tag, "Name", exe_name, sizeof(exe_name));
             xml_attr(exe_tag, "OverrideDisplayName", display, sizeof(display));
         }
-        if (!display[0]) {
-            if (const char* sv = xml_find_tag(config, "ShellVisuals"))
+        if (const char* sv = xml_find_tag(config, "ShellVisuals")) {
+            if (!display[0])
                 xml_attr(sv, "DefaultDisplayName", display, sizeof(display));
+            xml_attr(sv, "Description", out->description, sizeof(out->description));
+            xml_attr(sv, "PublisherDisplayName", out->publisher_display_name, sizeof(out->publisher_display_name));
         }
         xml_text(xml_find_tag(config, "TitleId"), out->title_id, sizeof(out->title_id));
+        xml_text(xml_find_tag(config, "StoreId"), out->store_id, sizeof(out->store_id));
+        if (const char* id_tag = xml_find_tag(config, "Identity")) {
+            char ver[64] = {};
+            if (xml_attr(id_tag, "Version", ver, sizeof(ver))) {
+                unsigned a = 0, b = 0, c = 0, d = 0;
+                if (sscanf(ver, "%u.%u.%u.%u", &a, &b, &c, &d) >= 1) {
+                    out->version_major = (u16)a;
+                    out->version_minor = (u16)b;
+                    out->version_build = (u16)c;
+                    out->version_revision = (u16)d;
+                }
+            }
+        }
         char mode[32];
         if (xml_text(xml_find_tag(config, "XboxAnacondaTitleMemory"), mode, sizeof(mode)))
             out->advanced_memory_series_x = _stricmp(mode, "Advanced") == 0;

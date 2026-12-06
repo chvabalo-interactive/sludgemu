@@ -118,11 +118,34 @@ static ID3D12Resource* make_buffer(ID3D12Device* device, D3D12_HEAP_TYPE heap, D
     return r;
 }
 
+static void CALLBACK debug_cb(D3D12_MESSAGE_CATEGORY, D3D12_MESSAGE_SEVERITY sev, D3D12_MESSAGE_ID id,
+                              LPCSTR desc, void*) {
+    if (sev <= D3D12_MESSAGE_SEVERITY_WARNING)
+        printf("D3D12[%d]: %s\n", (int)id, desc);
+}
+
 bool gpu_init(Gpu& g, const char** why) {
     memset(&g, 0, sizeof(g));
+    char dbg[8];
+    bool use_debug = GetEnvironmentVariableA("SLUDGE_TEST_GPU_DEBUG", dbg, sizeof(dbg)) && dbg[0] == '1';
+    if (use_debug) {
+        ID3D12Debug* debug = nullptr;
+        if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) {
+            debug->EnableDebugLayer();
+            debug->Release();
+        }
+    }
     if (FAILED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&g.device)))) {
         *why = "no D3D12 device";
         return false;
+    }
+    if (use_debug) {
+        ID3D12InfoQueue1* iq = nullptr;
+        if (SUCCEEDED(g.device->QueryInterface(IID_PPV_ARGS(&iq)))) {
+            DWORD cookie = 0;
+            iq->RegisterMessageCallback(debug_cb, D3D12_MESSAGE_CALLBACK_FLAG_NONE, nullptr, &cookie);
+            iq->Release();
+        }
     }
     D3D12_FEATURE_DATA_SHADER_MODEL sm = {D3D_SHADER_MODEL_6_6};
     if (FAILED(g.device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm))) ||
@@ -138,8 +161,12 @@ bool gpu_init(Gpu& g, const char** why) {
     g.doubles = SUCCEEDED(g.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &o0, sizeof(o0))) &&
                 o0.DoublePrecisionFloatShaderOps;
     D3D12_FEATURE_DATA_D3D12_OPTIONS1 o1 = {};
-    g.wave32 = SUCCEEDED(g.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &o1, sizeof(o1))) &&
-               o1.WaveOps && o1.WaveLaneCountMin <= 32 && o1.WaveLaneCountMax >= 32;
+    if (SUCCEEDED(g.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &o1, sizeof(o1))) &&
+        o1.WaveOps) {
+        g.wave_min = (u8)(o1.WaveLaneCountMin < 255 ? o1.WaveLaneCountMin : 255);
+        g.wave_max = (u8)(o1.WaveLaneCountMax < 255 ? o1.WaveLaneCountMax : 255);
+        g.wave32 = o1.WaveLaneCountMin <= 32 && o1.WaveLaneCountMax >= 32;
+    }
     D3D12_FEATURE_DATA_D3D12_OPTIONS4 o4 = {};
     g.native16 = SUCCEEDED(g.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, &o4, sizeof(o4))) &&
                  o4.Native16BitShaderOpsSupported;
@@ -247,7 +274,8 @@ static bool execute_and_wait(Gpu& g) {
     g.fence->SetEventOnCompletion(g.fence_value, done);
     WaitForSingleObject(done, 10000);
     CloseHandle(done);
-    return g.fence->GetCompletedValue() >= g.fence_value;
+    u64 completed = g.fence->GetCompletedValue();
+    return completed != UINT64_MAX && completed >= g.fence_value;
 }
 
 bool run_compute(Gpu& g, const char* what, const DxilBytes& code, Binding binding, const u32* constants,
@@ -298,14 +326,13 @@ bool run_compute(Gpu& g, const char* what, const DxilBytes& code, Binding bindin
     g.allocator->Reset();
     g.list->Reset(g.allocator, pso);
     barrier(g.list, g.output, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    if (binding == BIND_HEAP || binding == BIND_SAMPLE)
+        g.list->SetDescriptorHeaps(1, &g.heap);
     g.list->SetComputeRootSignature(root);
-    if (binding == BIND_HEAP) {
-        g.list->SetDescriptorHeaps(1, &g.heap);
-    } else if (binding == BIND_SAMPLE) {
-        g.list->SetDescriptorHeaps(1, &g.heap);
+    if (binding == BIND_SAMPLE) {
         g.list->SetComputeRootUnorderedAccessView(0, g.output->GetGPUVirtualAddress());
         g.list->SetComputeRootShaderResourceView(1, g.info->GetGPUVirtualAddress());
-    } else {
+    } else if (binding != BIND_HEAP) {
         g.list->SetComputeRootUnorderedAccessView(0, g.output->GetGPUVirtualAddress());
         if (binding == BIND_ROOT_UAV_AND_CONSTANTS)
             g.list->SetComputeRoot32BitConstants(1, 8, constants, 0);
@@ -318,13 +345,18 @@ bool run_compute(Gpu& g, const char* what, const DxilBytes& code, Binding bindin
     release(pso);
     release(root);
     if (!finished) {
-        printf("FAIL dxil: %s: the GPU did not finish\n", what);
+        HRESULT reason = g.device->GetDeviceRemovedReason();
+        printf("FAIL dxil: %s: the GPU did not finish (removed reason 0x%08lx)\n", what, (unsigned long)reason);
         return false;
     }
     u32* p = nullptr;
     D3D12_RANGE range = {0, THREADS * 4};
-    if (FAILED(g.readback->Map(0, &range, (void**)&p)))
+    HRESULT map_hr = g.readback->Map(0, &range, (void**)&p);
+    if (FAILED(map_hr)) {
+        printf("FAIL dxil: %s: readback Map failed (0x%08lx, removed 0x%08lx)\n", what, (unsigned long)map_hr,
+               (unsigned long)g.device->GetDeviceRemovedReason());
         return false;
+    }
     memcpy(out, p, THREADS * 4);
     D3D12_RANGE none = {0, 0};
     g.readback->Unmap(0, &none);

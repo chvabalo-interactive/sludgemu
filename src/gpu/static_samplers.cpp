@@ -198,10 +198,10 @@ static bool read_records(HANDLE f, Array<SamplerRecord>* out, usize* size_out) {
     return ok;
 }
 
-// Creates `r` in a root signature of its own, kept for the process (under the list's lock).
-static void create(const SamplerRecord& r) {
-    g_list.records.push(r);
-    g_list.hashes.push(record_hash(r));
+// Creates `r` in a root signature of its own on `g_list.device`, kept for the process (under the list's lock).
+static void create_sampler_signature(const SamplerRecord& r) {
+    if (!g_list.device)
+        return;
     D3D12_STATIC_SAMPLER_DESC1 sampler;
     sampler_record_to_desc(r, 0, &sampler);
     D3D12_VERSIONED_ROOT_SIGNATURE_DESC d = {};
@@ -229,6 +229,13 @@ static void create(const SamplerRecord& r) {
         return;
     }
     g_list.keep.push(rs);
+}
+
+// Records `r` in creation order and creates its root signature on `g_list.device` (under the list's lock).
+static void create(const SamplerRecord& r) {
+    g_list.records.push(r);
+    g_list.hashes.push(record_hash(r));
+    create_sampler_signature(r);
 }
 
 static bool known(u64 hash, const SamplerRecord& r) {
@@ -270,6 +277,24 @@ void static_samplers_open(ID3D12Device* device, const wchar_t* cache_root, bool 
     if (listed.count)
         LOG_I("gpu", "static sampler list: %u samplers created in their listed order", g_list.records.count);
     listed.release();
+    ReleaseSRWLockExclusive(&g_list.lock);
+}
+
+void static_samplers_rebind(ID3D12Device* device) {
+    AcquireSRWLockExclusive(&g_list.lock);
+    if (!g_list.open) {
+        ReleaseSRWLockExclusive(&g_list.lock);
+        return;
+    }
+    for (u32 i = 0; i < g_list.keep.count; i++)
+        if (g_list.keep[i])
+            g_list.keep[i]->Release();
+    g_list.keep.clear();
+    g_list.device = device;
+    if (device) {
+        for (u32 i = 0; i < g_list.records.count; i++)
+            create_sampler_signature(g_list.records[i]);
+    }
     ReleaseSRWLockExclusive(&g_list.lock);
 }
 

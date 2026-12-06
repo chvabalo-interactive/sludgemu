@@ -487,10 +487,12 @@ static void resolve(TargetTexture* t) {
                 add_tile(t->texture, &s_unmap, r, n, nullptr, GPU_NO_TILE);
         }
         // Remaps of a texture in use get no discard (nor zeros): its layout is the title's by then. Their
-        // fresh tiles keep what the pool's last user left.
+        // fresh tiles keep what the pool's last user left. A new render target or depth texture whose
+        // region shares tiles (`kept`) can't discard without clobbering the aliased texture, and D3D12
+        // forbids CopyTiles on an uninitialized target subresource without a discard, so skip zeroing it.
         bool discard = !t->initialized && !kept;
         bool zeroed = g_targets.fresh_count != fresh_before;
-        if (zeroed && !(g_targets.zeros && add_zeroed(t, r, discard))) {
+        if (zeroed && ((!t->initialized && !discard) || !(g_targets.zeros && add_zeroed(t, r, discard)))) {
             g_targets.fresh_count = fresh_before; // its tiles keep old contents
             zeroed = false;
         }
