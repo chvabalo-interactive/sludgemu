@@ -1297,7 +1297,7 @@ static bool store_loads_fast() {
 #define ISOLATED_COMPUTE_DXIL_MIN       (512u * 1024u)
 #define ISOLATED_COMPUTE_HARD_MAX       (1024u * 1024u)
 #define ISOLATED_COMPUTE_COMMIT_LIMIT   GiB(3)
-#define ISOLATED_COMPUTE_SILENCE_MS     (90u * 1000u)
+#define ISOLATED_COMPUTE_SILENCE_MS     (150u * 1000u)
 #define ISOLATED_COMPUTE_MAX_CONCURRENT 2u
 
 static SRWLOCK g_isolated_lock = SRWLOCK_INIT;
@@ -1329,7 +1329,7 @@ static const char* isolated_status_text(WarmStatus s) {
     case WARM_TOO_MUCH_MEMORY:
         return "exceeded 3 GiB commit cap";
     case WARM_HUNG:
-        return "hung (>90 s)";
+        return "hung (>150 s)";
     case WARM_LOST:
         return "crashed helper";
     case WARM_FAILED:
@@ -1611,6 +1611,8 @@ struct ColdCompileJob {
 static struct {
     SRWLOCK lock;
     CONDITION_VARIABLE ready;
+    ColdCompileJob* held_head;
+    ColdCompileJob* held_tail;
     ColdCompileJob* urgent_head;
     ColdCompileJob* urgent_tail;
     ColdCompileJob* ahead_head;
@@ -1640,6 +1642,24 @@ static ColdCompileJob* cold_pop(ColdCompileJob** head, ColdCompileJob** tail) {
     return job;
 }
 
+static ColdCompileJob* cold_unlink_variant(ColdCompileJob** head, ColdCompileJob** tail,
+                                           const PipelineVariant* v) {
+    ColdCompileJob* prev = nullptr;
+    for (ColdCompileJob* cur = *head; cur; prev = cur, cur = cur->next) {
+        if (cur->variant != v)
+            continue;
+        if (prev)
+            prev->next = cur->next;
+        else
+            *head = cur->next;
+        if (*tail == cur)
+            *tail = prev;
+        cur->next = nullptr;
+        return cur;
+    }
+    return nullptr;
+}
+
 static void run_cold_job_claimed(ColdCompileJob* job) {
     ID3D12PipelineState* desktop =
         compile_variant(job->pso, job->variant, job->signature, job->serialized, job->urgent);
@@ -1662,6 +1682,11 @@ static DWORD WINAPI cold_worker_main(void*) {
         bool is_ahead = false;
         AcquireSRWLockExclusive(&g_cold.lock);
         for (;;) {
+            if (g_cold.held_head) {
+                job = cold_pop(&g_cold.held_head, &g_cold.held_tail);
+                is_ahead = false;
+                break;
+            }
             if (g_cold.urgent_head) {
                 job = cold_pop(&g_cold.urgent_head, &g_cold.urgent_tail);
                 is_ahead = false;
@@ -1675,7 +1700,7 @@ static DWORD WINAPI cold_worker_main(void*) {
             }
             SleepConditionVariableSRW(&g_cold.ready, &g_cold.lock, INFINITE, 0);
         }
-        bool more = g_cold.urgent_head != nullptr ||
+        bool more = g_cold.held_head != nullptr || g_cold.urgent_head != nullptr ||
                     (g_cold.ahead_head != nullptr && g_cold.ahead_active < g_cold.max_ahead);
         ReleaseSRWLockExclusive(&g_cold.lock);
         if (more)
@@ -1726,26 +1751,30 @@ static void cold_compile_init() {
     }
 }
 
-// Moves a queued background cold compile to the urgent lane when a draw or dispatch waits for it.
+// Moves a queued cold compile to the held lane (if a queue holds dispatches back for it) or urgent lane
+// (if a draw waits for it) so blocking compute pipelines never sit behind non-blocking draws.
 static void cold_compile_promote(const PipelineVariant* v) {
     if (!g_cold.started || !v)
         return;
     bool promoted = false;
+    bool is_held = v->held != 0 || v->front != 0;
     AcquireSRWLockExclusive(&g_cold.lock);
-    ColdCompileJob* prev = nullptr;
-    for (ColdCompileJob* cur = g_cold.ahead_head; cur; prev = cur, cur = cur->next) {
-        if (cur->variant != v)
-            continue;
-        if (prev)
-            prev->next = cur->next;
-        else
-            g_cold.ahead_head = cur->next;
-        if (g_cold.ahead_tail == cur)
-            g_cold.ahead_tail = prev;
-        cur->urgent = true;
-        cold_push(&g_cold.urgent_head, &g_cold.urgent_tail, cur);
-        promoted = true;
-        break;
+    if (is_held) {
+        ColdCompileJob* cur = cold_unlink_variant(&g_cold.urgent_head, &g_cold.urgent_tail, v);
+        if (!cur)
+            cur = cold_unlink_variant(&g_cold.ahead_head, &g_cold.ahead_tail, v);
+        if (cur) {
+            cur->urgent = true;
+            cold_push(&g_cold.held_head, &g_cold.held_tail, cur);
+            promoted = true;
+        }
+    } else {
+        ColdCompileJob* cur = cold_unlink_variant(&g_cold.ahead_head, &g_cold.ahead_tail, v);
+        if (cur) {
+            cur->urgent = true;
+            cold_push(&g_cold.urgent_head, &g_cold.urgent_tail, cur);
+            promoted = true;
+        }
     }
     ReleaseSRWLockExclusive(&g_cold.lock);
     if (promoted)
@@ -1816,7 +1845,10 @@ static void build_variant(ConsolePipelineState* pso, PipelineVariant* v, bool ur
                 return;
             }
             AcquireSRWLockExclusive(&g_cold.lock);
-            if (cjob->urgent || v->wanted || v->held || v->front) {
+            if (v->held || v->front) {
+                cjob->urgent = true;
+                cold_push(&g_cold.held_head, &g_cold.held_tail, cjob);
+            } else if (cjob->urgent || v->wanted) {
                 cjob->urgent = true;
                 cold_push(&g_cold.urgent_head, &g_cold.urgent_tail, cjob);
             } else {
