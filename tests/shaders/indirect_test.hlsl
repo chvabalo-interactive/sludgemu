@@ -28,5 +28,6 @@ void ms_main(out vertices Vertex v[1], out indices uint3 t[1]) {
 
 [RootSignature(ROOT_SIGNATURE)]
 float4 vs_main(uint id : SV_VertexID) : SV_Position {
-    return float4(0, 0, 0, 1);
+    // Outside clip space so nothing rasterizes, while a depth target keeps the draw live for IA stats.
+    return float4(2, 2, 0, 1);
 }

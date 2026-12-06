@@ -34,6 +34,8 @@ struct IndirectTest {
     ID3D12Resource* indices; // INDEX_COUNT 16-bit indices
     ID3D12Resource* table;   // upload heap: a batch table, then filler for the scratch
     u8* table_mapped;
+    ID3D12Resource* depth; // 1x1 D32_FLOAT so AMD RDNA doesn't skip null-output draws in IA stats
+    ID3D12DescriptorHeap* dsv_heap;
 };
 
 // Bytes of the batch table buffer; its second half holds the filler.
@@ -128,6 +130,28 @@ static bool setup(IndirectTest& t) {
     D3D12_COMPUTE_PIPELINE_STATE_DESC cd = {};
     cd.pRootSignature = t.signature;
     cd.CS = {k_indirect_test_cs, sizeof(k_indirect_test_cs)};
+    D3D12_HEAP_PROPERTIES def_heap = {D3D12_HEAP_TYPE_DEFAULT};
+    D3D12_RESOURCE_DESC depth_desc = {};
+    depth_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    depth_desc.Width = 1;
+    depth_desc.Height = 1;
+    depth_desc.DepthOrArraySize = 1;
+    depth_desc.MipLevels = 1;
+    depth_desc.Format = DXGI_FORMAT_D32_FLOAT;
+    depth_desc.SampleDesc.Count = 1;
+    depth_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    D3D12_CLEAR_VALUE depth_clear = {};
+    depth_clear.Format = DXGI_FORMAT_D32_FLOAT;
+    depth_clear.DepthStencil.Depth = 1.0f;
+    D3D12_DESCRIPTOR_HEAP_DESC dsv_hd = {};
+    dsv_hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
+    dsv_hd.NumDescriptors = 1;
+    if (FAILED(d->CreateCommittedResource(&def_heap, D3D12_HEAP_FLAG_NONE, &depth_desc,
+                                          D3D12_RESOURCE_STATE_DEPTH_WRITE, &depth_clear,
+                                          IID_PPV_ARGS(&t.depth))) ||
+        FAILED(d->CreateDescriptorHeap(&dsv_hd, IID_PPV_ARGS(&t.dsv_heap))))
+        return false;
+    d->CreateDepthStencilView(t.depth, nullptr, t.dsv_heap->GetCPUDescriptorHandleForHeapStart());
     D3D12_GRAPHICS_PIPELINE_STATE_DESC gd = {};
     gd.pRootSignature = t.signature;
     gd.VS = {k_indirect_test_vs, sizeof(k_indirect_test_vs)};
@@ -135,6 +159,11 @@ static bool setup(IndirectTest& t) {
     gd.SampleMask = 0xffffffffu;
     gd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
     gd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    gd.RasterizerState.DepthClipEnable = TRUE;
+    gd.DepthStencilState.DepthEnable = TRUE;
+    gd.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+    gd.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+    gd.DSVFormat = DXGI_FORMAT_D32_FLOAT;
     gd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT;
     gd.SampleDesc.Count = 1;
     if (FAILED(d->CreateComputePipelineState(&cd, IID_PPV_ARGS(&t.compute))) ||
@@ -170,6 +199,8 @@ static bool setup(IndirectTest& t) {
 }
 
 static void teardown(IndirectTest& t) {
+    release(t.dsv_heap);
+    release(t.depth);
     release(t.table);
     release(t.indices);
     release(t.mesh);
@@ -264,6 +295,10 @@ static u32 run(IndirectTest& t, IndirectCheckKind kind, const u32* records, u32 
         D3D12_RECT sc = {0, 0, 1, 1};
         t.list->RSSetViewports(1, &vp);
         t.list->RSSetScissorRects(1, &sc);
+        if (kind != INDIRECT_CHECK_DISPATCH_MESH) {
+            D3D12_CPU_DESCRIPTOR_HANDLE dsv = t.dsv_heap->GetCPUDescriptorHandleForHeapStart();
+            t.list->OMSetRenderTargets(0, nullptr, FALSE, &dsv);
+        }
     }
     if (checked) {
         t.list->BeginQuery(t.stats, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0);
@@ -427,6 +462,8 @@ static void expect_batched(IndirectTest& t) {
         D3D12_RECT sc = {0, 0, 1, 1};
         t.list->RSSetViewports(1, &vp);
         t.list->RSSetScissorRects(1, &sc);
+        D3D12_CPU_DESCRIPTOR_HANDLE dsv = t.dsv_heap->GetCPUDescriptorHandleForHeapStart();
+        t.list->OMSetRenderTargets(0, nullptr, FALSE, &dsv);
         t.list->BeginQuery(t.stats, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0);
         t.list->ExecuteIndirect(draw, cases[3].max_count, t.scratch, cases[3].offset, nullptr, 0);
         t.list->EndQuery(t.stats, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0);
