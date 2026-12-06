@@ -9,14 +9,18 @@
 #define OOM_RETRY_MAX_MS   10000 // and at most this long for memory to free up
 #define REPORT_INTERVAL_MS 10000
 
-bool pipeline_compile_admissible(u64 available, u32 running, u64 reserve, u64 floor, u32 priority, u64 rank,
-                                 u32 others_wanted, u64 oldest_held) {
-    if (priority == COMPILE_AHEAD && others_wanted)
-        return false;
-    if (running == 0 || (priority == COMPILE_HELD && rank < oldest_held))
-        return true;
+bool pipeline_compile_fits(u64 available, u32 running, u64 reserve, u64 floor) {
     u64 reserved = (u64)running * reserve;
     return available > reserved && available - reserved >= floor;
+}
+
+bool pipeline_compile_admissible(u64 available, u32 running, u64 reserve, u64 floor, u32 priority, u64 rank,
+                                 u32 others_wanted, u64 oldest_held, u32 past_memory) {
+    if (priority == COMPILE_AHEAD && others_wanted)
+        return false;
+    if (running == 0 || pipeline_compile_fits(available, running, reserve, floor))
+        return true;
+    return priority == COMPILE_HELD && rank < oldest_held && past_memory == 0;
 }
 
 static SRWLOCK g_lock = SRWLOCK_INIT;
@@ -27,6 +31,7 @@ static u32 g_running; // compiles under way
 static u64 g_held_ranks[MAX_HELD_RUNNING];
 static u32 g_held_running;
 static u32 g_wanted_waiting; // deferred compiles something waits for
+static u32 g_past_memory;    // compiles running that started past the memory check (one at most)
 static u32 g_ended;          // compiles that ended, for waits after a refusal
 
 // For the report: what moved since the last one.
@@ -34,10 +39,14 @@ static volatile long g_deferred, g_oom_retries, g_oom_failed;
 static long g_reported[3];
 static volatile LONG64 g_report_ms;
 
-// RAM free now; unlimited when Windows doesn't tell (every compile starts then, as before admission).
-static u64 available_ram() {
+// The memory free now: RAM, or the commit the system can still give if that is less (the driver's
+// compilers commit far more than they touch, and a system out of commit fails every allocation, the
+// title's too). Unlimited when Windows doesn't tell (every compile starts then, as before admission).
+static u64 available_memory() {
     MEMORYSTATUSEX m = {sizeof(m)};
-    return GlobalMemoryStatusEx(&m) ? m.ullAvailPhys : ~0ull;
+    if (!GlobalMemoryStatusEx(&m))
+        return ~0ull;
+    return m.ullAvailPageFile < m.ullAvailPhys ? m.ullAvailPageFile : m.ullAvailPhys;
 }
 
 // A low-rate line, only when a count moved: one thread reports, the others go on.
@@ -68,8 +77,9 @@ static u64 oldest_held() {
     return oldest;
 }
 
-// The rank (plus one; 0 for others) of the held compile the thread runs: pipeline_compile_end counts it
-// out. A thread runs one compile at a time.
+// The rank (plus one; 0 for others) of the held compile the thread runs, and PAST_MEMORY_BIT if it started
+// past the memory check: pipeline_compile_end counts it out. A thread runs one compile at a time.
+#define PAST_MEMORY_BIT (1ull << 63)
 static DWORD g_held_tls = TLS_OUT_OF_INDEXES;
 static INIT_ONCE g_tls_once = INIT_ONCE_STATIC_INIT;
 
@@ -83,6 +93,7 @@ void pipeline_compile_begin(u32 (*priority)(void* context, u64* rank), void* con
     bool deferred = false, counted = false;
     u32 now = COMPILE_AHEAD;
     u64 rank = PIPELINE_NO_HELD_RANK;
+    bool past = false;
     AcquireSRWLockExclusive(&g_lock);
     for (;;) {
         rank = PIPELINE_NO_HELD_RANK;
@@ -93,9 +104,13 @@ void pipeline_compile_begin(u32 (*priority)(void* context, u64* rank), void* con
             counted = true;
         }
         u32 others = g_wanted_waiting - (counted ? 1 : 0);
-        if (pipeline_compile_admissible(available_ram(), g_running, PIPELINE_COMPILE_RESERVE,
-                                        PIPELINE_COMPILE_FLOOR, now, rank, others, oldest_held()))
+        u64 available = available_memory();
+        if (pipeline_compile_admissible(available, g_running, PIPELINE_COMPILE_RESERVE, PIPELINE_COMPILE_FLOOR,
+                                        now, rank, others, oldest_held(), g_past_memory)) {
+            past = g_running != 0 &&
+                   !pipeline_compile_fits(available, g_running, PIPELINE_COMPILE_RESERVE, PIPELINE_COMPILE_FLOOR);
             break;
+        }
         if (!deferred) {
             deferred = true;
             InterlockedIncrement(&g_deferred);
@@ -109,18 +124,22 @@ void pipeline_compile_begin(u32 (*priority)(void* context, u64* rank), void* con
             WakeAllConditionVariable(&g_changed); // compiles made ahead may go on
     }
     g_running++;
+    g_past_memory += past;
     bool held = now == COMPILE_HELD && g_held_running < MAX_HELD_RUNNING;
     if (held)
         g_held_ranks[g_held_running++] = rank;
     ReleaseSRWLockExclusive(&g_lock);
     if (g_held_tls != TLS_OUT_OF_INDEXES)
-        TlsSetValue(g_held_tls, (void*)(uintptr_t)(held ? rank + 1 : 0));
+        TlsSetValue(g_held_tls, (void*)(uintptr_t)((held ? rank + 1 : 0) | (past ? PAST_MEMORY_BIT : 0)));
 }
 
 void pipeline_compile_end() {
-    u64 held = g_held_tls != TLS_OUT_OF_INDEXES ? (u64)(uintptr_t)TlsGetValue(g_held_tls) : 0;
+    u64 noted = g_held_tls != TLS_OUT_OF_INDEXES ? (u64)(uintptr_t)TlsGetValue(g_held_tls) : 0;
+    u64 held = noted & ~PAST_MEMORY_BIT;
     AcquireSRWLockExclusive(&g_lock);
     g_running--;
+    if (noted & PAST_MEMORY_BIT)
+        g_past_memory--;
     for (u32 i = 0; held && i < g_held_running; i++) {
         if (g_held_ranks[i] == held - 1) {
             g_held_ranks[i] = g_held_ranks[--g_held_running];
@@ -147,7 +166,7 @@ void pipeline_compile_wait_after_oom() {
         if (waited >= OOM_RETRY_MAX_MS)
             break;
         if (waited >= OOM_RETRY_DELAY_MS &&
-            (g_ended != ended || available_ram() >= PIPELINE_COMPILE_FLOOR + PIPELINE_COMPILE_RESERVE))
+            (g_ended != ended || available_memory() >= PIPELINE_COMPILE_FLOOR + PIPELINE_COMPILE_RESERVE))
             break;
         u64 left = (waited < OOM_RETRY_DELAY_MS ? OOM_RETRY_DELAY_MS : OOM_RETRY_MAX_MS) - waited;
         SleepConditionVariableSRW(&g_changed, &g_lock, (DWORD)(left < RECHECK_MS ? left : RECHECK_MS), 0);
