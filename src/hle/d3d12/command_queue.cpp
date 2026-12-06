@@ -186,6 +186,10 @@ static u64 deferred_held_until(const DeferredDispatch* d) {
 // Hands one held-back op to the desktop queue. Queue lock held.
 static void run_op(BacklogOp& op, void* queue) {
     ConsoleCommandQueue* self = (ConsoleCommandQueue*)queue;
+    // Held work may have waited for data a title streamed into textures meanwhile (released by the fence
+    // the storage request signals): those uploads go first, on the tile queue, which the work follows.
+    if ((op.kind == BACKLOG_EXECUTE && op.count) || op.kind == BACKLOG_DEFERRED)
+        run_uploads_on_tile_queue();
     switch (op.kind) {
     case BACKLOG_EXECUTE:
         if (op.count) {

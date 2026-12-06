@@ -261,7 +261,9 @@ static bool translate(u64 address, u64 size, bool quiet, bool open_chunk, bool b
         found = mem_backing_block((const void*)address, &block);
     }
     if (!found) {
-        LOG_E("gpu", "GPU access to unmapped title memory 0x%llx+0x%llx", address, size);
+        // (Quiet callers have a way without a window: streamed textures partly mapped are loaded staged.)
+        if (!quiet)
+            LOG_E("gpu", "GPU access to unmapped title memory 0x%llx+0x%llx", address, size);
         return false;
     }
     if (size > (u64)block.base + block.size - address) {
