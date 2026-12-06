@@ -81,6 +81,7 @@ static void pipeline_state_destroy(void* object) {
 }
 
 static void load_known_variants();
+static void cold_compile_init();
 
 // --- entries -----------------------------------------------------------------------------------------
 //
@@ -142,6 +143,7 @@ void console_pipeline_state_init() {
     g_device = gpu_device(); // opens the shader cache, which holds the variants drawn before
     graphics_pipeline_init(g_device);
     load_known_variants();
+    cold_compile_init();
 }
 
 static ConsolePipelineState* new_pipeline_state(bool compute, void* root_signature, const void* packet,
@@ -1123,6 +1125,16 @@ static u32 compile_priority(void* context, u64* rank) {
     return w->urgent || w->variant->wanted ? COMPILE_WANTED : COMPILE_AHEAD;
 }
 
+static bool is_small_urgent_graphics(const ConsolePipelineState* pso, bool urgent) {
+    if (pso->compute || !urgent)
+        return false;
+    u64 dxil_bytes = 0;
+    for (u32 i = 0; i < 2; i++)
+        if (pso->programs[i])
+            dxil_bytes += pso->programs[i]->binary.dxil_size;
+    return dxil_bytes <= 64u * 1024u;
+}
+
 // Makes the desktop pipeline of an added variant with `signature`, admitted by memory
 // (gpu/pipeline_admission.h). The driver's refusals for want of memory are tried again a few times, the
 // variant still building meanwhile (draws waiting on it keep their budget); a lost device is final.
@@ -1137,14 +1149,7 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
         // UI/2D shaders) likewise take little compiler memory and should not wait behind long background
         // compute compiles on low free RAM; if the driver still refuses with E_OUTOFMEMORY, retries go
         // through normal admission.
-        bool small_urgent_graphics = false;
-        if (!pso->compute && urgent && attempt == 0) {
-            u64 dxil_bytes = 0;
-            for (u32 i = 0; i < 2; i++)
-                if (pso->programs[i])
-                    dxil_bytes += pso->programs[i]->binary.dxil_size;
-            small_urgent_graphics = dxil_bytes <= 64u * 1024u;
-        }
+        bool small_urgent_graphics = attempt == 0 && is_small_urgent_graphics(pso, urgent);
         bool admitted = attempt > 0 || (!pipeline_store_has(key) && !small_urgent_graphics);
         if (admitted)
             pipeline_compile_begin(compile_priority, &want);
@@ -1195,9 +1200,176 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
     }
 }
 
+static void remember_variant(const ConsolePipelineState* pso, const PipelineOutputs& key,
+                             bool stalled = false);
+static void compute_ahead_done(const ConsolePipelineState* pso);
+
+// --- cold driver pipeline compiles -------------------------------------------------------------------
+//
+// Cold desktop pipeline compiles (not in the pipeline store) can take seconds in the driver and block in
+// pipeline_compile_begin waiting for memory. Running them directly on shader_programs workers ties up every
+// worker when memory is tight, starving fast shader translations and cached pipeline loads in g_requested
+// (including dispatches waiting in shader_program_wait). They run on a dedicated pool instead, keeping two
+// threads reserved for urgent compiles so background builds never starve draws or dispatches either.
+struct ColdCompileJob {
+    ColdCompileJob* next;
+    ConsolePipelineState* pso; // referenced for the job
+    PipelineVariant* variant;
+    ID3D12RootSignature* signature;
+    ID3DBlob* serialized;
+    bool urgent;
+    bool remember;
+    bool count_ahead;
+};
+
+static struct {
+    SRWLOCK lock;
+    CONDITION_VARIABLE ready;
+    ColdCompileJob* urgent_head;
+    ColdCompileJob* urgent_tail;
+    ColdCompileJob* ahead_head;
+    ColdCompileJob* ahead_tail;
+    u32 ahead_active;
+    u32 max_ahead;
+    bool started;
+} g_cold = {SRWLOCK_INIT, CONDITION_VARIABLE_INIT};
+
+static void cold_push(ColdCompileJob** head, ColdCompileJob** tail, ColdCompileJob* job) {
+    job->next = nullptr;
+    if (*tail)
+        (*tail)->next = job;
+    else
+        *head = job;
+    *tail = job;
+}
+
+static ColdCompileJob* cold_pop(ColdCompileJob** head, ColdCompileJob** tail) {
+    ColdCompileJob* job = *head;
+    if (!job)
+        return nullptr;
+    *head = job->next;
+    if (!*head)
+        *tail = nullptr;
+    job->next = nullptr;
+    return job;
+}
+
+static void run_cold_job_claimed(ColdCompileJob* job) {
+    ID3D12PipelineState* desktop =
+        compile_variant(job->pso, job->variant, job->signature, job->serialized, job->urgent);
+    finish_variant(job->variant, desktop, job->signature);
+    if (job->remember && job->variant->state == VARIANT_READY)
+        remember_variant(job->pso, job->variant->outputs);
+    if (job->count_ahead)
+        compute_ahead_done(job->pso);
+    console_release(job->pso);
+    free(job);
+}
+
+static void CALLBACK cold_front_cb(PTP_CALLBACK_INSTANCE, void* context) {
+    run_cold_job_claimed((ColdCompileJob*)context);
+}
+
+static DWORD WINAPI cold_worker_main(void*) {
+    for (;;) {
+        ColdCompileJob* job = nullptr;
+        bool is_ahead = false;
+        AcquireSRWLockExclusive(&g_cold.lock);
+        for (;;) {
+            if (g_cold.urgent_head) {
+                job = cold_pop(&g_cold.urgent_head, &g_cold.urgent_tail);
+                is_ahead = false;
+                break;
+            }
+            if (g_cold.ahead_head && g_cold.ahead_active < g_cold.max_ahead) {
+                job = cold_pop(&g_cold.ahead_head, &g_cold.ahead_tail);
+                g_cold.ahead_active++;
+                is_ahead = true;
+                break;
+            }
+            SleepConditionVariableSRW(&g_cold.ready, &g_cold.lock, INFINITE, 0);
+        }
+        bool more = g_cold.urgent_head != nullptr ||
+                    (g_cold.ahead_head != nullptr && g_cold.ahead_active < g_cold.max_ahead);
+        ReleaseSRWLockExclusive(&g_cold.lock);
+        if (more)
+            WakeConditionVariable(&g_cold.ready);
+
+        if (!InterlockedExchange(&job->variant->build_claimed, 1)) {
+            run_cold_job_claimed(job);
+        } else {
+            if (job->count_ahead)
+                compute_ahead_done(job->pso);
+            console_release(job->pso);
+            free(job);
+        }
+
+        if (is_ahead) {
+            AcquireSRWLockExclusive(&g_cold.lock);
+            g_cold.ahead_active--;
+            bool wake = g_cold.ahead_head != nullptr && g_cold.ahead_active < g_cold.max_ahead;
+            ReleaseSRWLockExclusive(&g_cold.lock);
+            if (wake)
+                WakeConditionVariable(&g_cold.ready);
+        }
+    }
+}
+
+static void cold_compile_init() {
+    if (g_cold.started)
+        return;
+    u32 workers = shader_programs_schedule().workers;
+    u32 threads = workers < 4 ? 4 : (workers > 8 ? 8 : workers);
+    g_cold.max_ahead = threads > 2 ? threads - 2 : 1;
+    u32 made = 0;
+    for (u32 i = 0; i < threads; i++) {
+        HANDLE t = CreateThread(nullptr, 1 << 20, cold_worker_main, nullptr, CREATE_SUSPENDED, nullptr);
+        if (!t)
+            continue;
+        SetThreadPriority(t, THREAD_PRIORITY_BELOW_NORMAL);
+        SetThreadDescription(t, L"sludgemu pipeline compiler");
+        ResumeThread(t);
+        CloseHandle(t);
+        made++;
+    }
+    if (made) {
+        g_cold.started = true;
+        LOG_I("d3d12", "cold pipeline compilers: %u threads (at most %u for background builds)", made,
+              g_cold.max_ahead);
+    }
+}
+
+// Moves a queued background cold compile to the urgent lane when a draw or dispatch waits for it.
+static void cold_compile_promote(const PipelineVariant* v) {
+    if (!g_cold.started || !v)
+        return;
+    bool promoted = false;
+    AcquireSRWLockExclusive(&g_cold.lock);
+    ColdCompileJob* prev = nullptr;
+    for (ColdCompileJob* cur = g_cold.ahead_head; cur; prev = cur, cur = cur->next) {
+        if (cur->variant != v)
+            continue;
+        if (prev)
+            prev->next = cur->next;
+        else
+            g_cold.ahead_head = cur->next;
+        if (g_cold.ahead_tail == cur)
+            g_cold.ahead_tail = prev;
+        cur->urgent = true;
+        cold_push(&g_cold.urgent_head, &g_cold.urgent_tail, cur);
+        promoted = true;
+        break;
+    }
+    ReleaseSRWLockExclusive(&g_cold.lock);
+    if (promoted)
+        WakeConditionVariable(&g_cold.ready);
+}
+
 // Builds an added variant. Runs on worker threads; the programs are ready. `urgent`: a draw or dispatch
-// asked for it (it isn't being built ahead).
-static void build_variant(ConsolePipelineState* pso, PipelineVariant* v, bool urgent) {
+// asked for it (it isn't being built ahead). Cold compiles are offloaded when `allow_defer` is set so
+// shader workers stay free for fast translations and cached pipeline loads.
+static void build_variant(ConsolePipelineState* pso, PipelineVariant* v, bool urgent, bool remember,
+                          bool count_ahead, bool allow_defer) {
     // The programs' inline samplers go to the root signature, each stage's for that stage.
     SamplerSet sets[2];
     u32 set_count = 0;
@@ -1215,8 +1387,53 @@ static void build_variant(ConsolePipelineState* pso, PipelineVariant* v, bool ur
         console_root_signature_desktop(pso->root_signature, sets, set_count, &serialized);
     if (signature && serialized && pso->compute)
         note_compute_pipeline(pso, serialized, 0);
-    ID3D12PipelineState* desktop = signature ? compile_variant(pso, v, signature, serialized, urgent) : nullptr;
+    if (!signature) {
+        finish_variant(v, nullptr, nullptr);
+        if (count_ahead)
+            compute_ahead_done(pso);
+        return;
+    }
+    u64 key = store_key(pso, v->outputs, serialized);
+    bool fast = (key && pipeline_store_has(key)) || is_small_urgent_graphics(pso, urgent);
+    if (allow_defer && !fast && g_cold.started) {
+        ColdCompileJob* cjob = (ColdCompileJob*)malloc(sizeof(ColdCompileJob));
+        if (cjob && console_try_add_ref(pso)) {
+            cjob->next = nullptr;
+            cjob->pso = pso;
+            cjob->variant = v;
+            cjob->signature = signature;
+            cjob->serialized = serialized;
+            cjob->urgent = urgent || v->wanted || v->held || v->front;
+            cjob->remember = remember;
+            cjob->count_ahead = count_ahead;
+            // Release the claim while queued so console_pipeline_front can claim and run it on a thread
+            // pool thread if a queue stalls on it; check v->front right after in case it raced us.
+            InterlockedExchange(&v->build_claimed, 0);
+            if (v->front && !InterlockedExchange(&v->build_claimed, 1)) {
+                cjob->urgent = true;
+                if (!TrySubmitThreadpoolCallback(cold_front_cb, cjob, nullptr))
+                    run_cold_job_claimed(cjob);
+                return;
+            }
+            AcquireSRWLockExclusive(&g_cold.lock);
+            if (cjob->urgent || v->wanted || v->held || v->front) {
+                cjob->urgent = true;
+                cold_push(&g_cold.urgent_head, &g_cold.urgent_tail, cjob);
+            } else {
+                cold_push(&g_cold.ahead_head, &g_cold.ahead_tail, cjob);
+            }
+            ReleaseSRWLockExclusive(&g_cold.lock);
+            WakeConditionVariable(&g_cold.ready);
+            return;
+        }
+        free(cjob);
+    }
+    ID3D12PipelineState* desktop = compile_variant(pso, v, signature, serialized, urgent);
     finish_variant(v, desktop, signature);
+    if (remember && v->state == VARIANT_READY)
+        remember_variant(pso, v->outputs);
+    if (count_ahead)
+        compute_ahead_done(pso);
 }
 
 struct VariantJob {
@@ -1224,18 +1441,11 @@ struct VariantJob {
     PipelineVariant* variant;
 };
 
-static void remember_variant(const ConsolePipelineState* pso, const PipelineOutputs& key,
-                             bool stalled = false);
-
 // A variant may have two jobs (see console_pipeline_front): the first to run builds it.
 static void variant_job(void* context) {
     VariantJob* job = (VariantJob*)context;
-    if (!InterlockedExchange(&job->variant->build_claimed, 1)) {
-        build_variant(job->pso, job->variant, true);
-        // Only what could be made is built ahead next time: a failure would only fail again.
-        if (job->variant->state == VARIANT_READY)
-            remember_variant(job->pso, job->variant->outputs);
-    }
+    if (!InterlockedExchange(&job->variant->build_claimed, 1))
+        build_variant(job->pso, job->variant, true, true, false, true);
     console_release(job->pso);
     free(job);
 }
@@ -1250,7 +1460,11 @@ static void variant_job(void* context) {
 // gpu/pipeline_admission.h).
 
 static void CALLBACK front_build(PTP_CALLBACK_INSTANCE, void* context) {
-    variant_job(context);
+    VariantJob* job = (VariantJob*)context;
+    if (!InterlockedExchange(&job->variant->build_claimed, 1))
+        build_variant(job->pso, job->variant, true, true, false, false);
+    console_release(job->pso);
+    free(job);
 }
 
 void console_pipeline_front(ConsolePipelineState* pso, PipelineVariant* v) {
@@ -1454,6 +1668,7 @@ static ID3D12PipelineState* wait_for_pipeline(ConsolePipelineState* pso, const P
             }
             // One built ahead may be waiting for memory behind those something waits for.
             v->wanted = true;
+            cold_compile_promote(v);
             if (v->wait_ran_out && !pso->compute) {
                 r = SHADER_WAIT_LATE;
             } else {
@@ -1578,6 +1793,7 @@ PipelineAvailability console_pipeline_request(ConsolePipelineState* pso, Pipelin
             note_compute_pipeline_now(pso, BOOK_DISPATCHED);
         v->wanted = true;
         hold_variant(v);
+        cold_compile_promote(v);
         if (v->state == VARIANT_BUILDING)
             return PIPELINE_BUILDING;
     }
@@ -1980,16 +2196,22 @@ static void prepare_job(void* context) {
     for (u32 i = 0; i < 2; i++)
         if (pso->programs[i] && shader_program_then(pso->programs[i], prepare_job, job))
             return;
+    bool delegated_ahead = false;
     if (programs_ready(pso) && desktop_signature_exists(pso)) {
         u32 worker = gpu_job_worker();
         for (u32 i = 0; i < job->count; i++) {
             bool added;
             PipelineVariant* v = add_variant(pso, job->outputs[i], worker, &added);
-            if (added)
-                build_variant(pso, v, false);
+            if (added) {
+                bool count_ahead = pso->compute && i == 0;
+                if (count_ahead)
+                    delegated_ahead = true;
+                build_variant(pso, v, false, false, count_ahead, true);
+            }
         }
     }
-    compute_ahead_done(pso);
+    if (!delegated_ahead)
+        compute_ahead_done(pso);
     console_release(pso);
     free(job);
 }
