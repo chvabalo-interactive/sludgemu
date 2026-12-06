@@ -329,6 +329,9 @@ void write_vgpr(Translator& t, const RdnaInst& in, u32 reg, const char* value) {
             value = fmt(t, "((%s & 0x%08xu) | %s)", dst, ~field, bits);
             if (lane_write_replaces(t, in))
                 t.lane_check_failed = true;
+        } else if (in.sdwa.dst_unused == 1) {
+            u32 ext = 32u - shift - width;
+            value = fmt(t, "((uint)((int)(%s << %uu) >> %uu))", bits, ext, ext);
         } else {
             value = bits;
         }
@@ -400,10 +403,12 @@ bool vgpr_live_in(const Translator& t, u32 reg) {
     const Program& p = t.program;
     for (u32 i = 0; i < p.count; i++) {
         const RdnaInst& in = p.insts[i];
+        if (relative_vgpr_read(t, in, reg))
+            return true;
         for (u32 j = 0; j < in.num_src; j++)
             if (covers(in.src[j], reg))
                 return true;
-        if (covers(in.dst[0], reg) || covers(in.dst[1], reg))
+        if ((!relative_vgpr_dst(in.op) && covers(in.dst[0], reg)) || covers(in.dst[1], reg))
             return false;
     }
     return false;
@@ -738,11 +743,15 @@ static bool emit_instruction(Translator& t, const RdnaInst& in) {
         case OP_S_ICACHE_INV:
         case OP_S_TTRACEDATA:
         case OP_S_TTRACEDATA_IMM:
-        case OP_S_ROUND_MODE:
-        case OP_S_DENORM_MODE:
         case OP_S_INCPERFLEVEL:
         case OP_S_DECPERFLEVEL:
-            return true; // scheduling, waits and modes: nothing to do on the desktop
+            return true; // scheduling and waits
+        case OP_S_ROUND_MODE:
+            emit(t, "float_mode = (float_mode & 0xf0u) | %uu;", (u32)in.simm16 & 15u);
+            return true;
+        case OP_S_DENORM_MODE:
+            emit(t, "float_mode = (float_mode & 0x0fu) | %uu;", ((u32)in.simm16 & 15u) << 4);
+            return true;
         case OP_S_BARRIER:
             // Programs writing memory other waves read also fence it (see the IR front end's s_barrier);
             // HLSL's only such barrier with a sync fences at device scope.
@@ -1034,6 +1043,28 @@ static const char k_preamble[] =
     "uint d = q + (hf & (rest | (q & 1u))); uint r = a < 0x38800000u ? d : n; "
     "r = a > 0x7f800000u ? (((a >> 13) & 0x3ffu) | 0x7e00u) : r; return r | sg; }\n"
     "uint cvt_pkrtz(float a, float b) { return f32tof16(a) | (f32tof16(b) << 16); }\n"
+    "uint norm_f16(uint h, uint mode, bool is_signed) {\n"
+    "    uint a = h & 0x7fffu, c = min(a, 0x3c00u), e = c >> 10, f = c & 1023u;\n"
+    "    bool neg = h >= 0x8000u;\n"
+    "    uint m = e == 0u ? ((mode & 64u) != 0u ? f : 0u) : f | 1024u;\n"
+    "    uint s = 25u - max(e, 1u), p = m * (is_signed ? 32767u : 65535u);\n"
+    "    uint q = p >> s, r = p - (q << s), rnd = (mode >> 2) & 3u;\n"
+    "    q += rnd == 0u ? r + (q & 1u) > (1u << (s - 1u)) : r != 0u && rnd == (neg ? 2u : 1u);\n"
+    "    return a > 0x7c00u ? 0u : (neg ? (is_signed ? 0u - q : 0u) : q) & 0xffffu;\n"
+    "}\n"
+    "uint narrow_f64(uint lo, uint hi, uint mode) {\n"
+    "    uint sign = hi & 0x80000000u, e = (hi >> 20) & 2047u, rnd = mode & 3u;\n"
+    "    uint64_t f = ((uint64_t)(hi & 0xfffffu) << 32) | lo;\n"
+    "    if (e == 2047u) return sign | (f == 0 ? 0x7f800000u : 0x7fc00000u | (uint)(f >> 29));\n"
+    "    bool outward = rnd == (sign == 0u ? 1u : 2u);\n"
+    "    if (e >= 1151u) return sign | (rnd == 0u || outward ? 0x7f800000u : 0x7f7fffffu);\n"
+    "    uint64_t sig = e != 0u ? f | ((uint64_t)1 << 52) : ((mode & 64u) != 0u ? f : 0);\n"
+    "    uint s = 29u + min(897u - min(e, 897u), 25u);\n"
+    "    uint64_t q = sig >> s, r = sig - (q << s);\n"
+    "    q += rnd == 0u ? r + (q & 1u) > ((uint64_t)1 << (s - 1u)) : outward && r != 0;\n"
+    "    uint body = (uint)q + ((max(e, 897u) - 897u) << 23);\n"
+    "    return sign | (body < 0x800000u && (mode & 32u) == 0u ? 0u : body);\n"
+    "}\n"
     "uint quad_any(uint m) { uint q = m != 0u ? 1u : 0u; q |= QuadReadAcrossX(q) | QuadReadAcrossY(q) | "
     "QuadReadAcrossDiagonal(q); return q != 0u ? 0xffffffffu : 0u; }\n"
     "bool cmp_class(float f, uint c) { uint u = asuint(f); bool neg = (u >> 31) != 0u; uint e = (u >> 23) & "
@@ -1514,6 +1545,7 @@ static void write_declarations(Translator& t, Text& h) {
     } else {
         write_compute_head(t, h);
     }
+    h.put("    uint float_mode = 0x%xu;\n", info.has_initial_float_mode ? info.initial_float_mode : 0xc0u);
 
     // Registers: user SGPRs from the root constants, system values, the rest zero. The graphics system
     // values in s0..s7 have no desktop counterpart and are 0 (their root constants are never written).

@@ -121,10 +121,7 @@ struct IrTranslator {
     IrVar capped_compare[3]; // the way out's compare: its operands, one more than its code offset (or 0s)
     IrVar capped_hit;        // multi-wave groups with s_barrier: wave hit a cap and breaks enclosing loops
     bool break_at_cap;       // multi-wave groups with s_barrier: break out of capped loops instead of returning
-    // MODE bits 3:2, how 16-bit (and 64-bit) float results round: 0 to nearest even (what programs start
-    // with), 3 toward zero (titles set that around 16-bit interpolation). Written by s_setreg and
-    // s_round_mode; constant where the program's writes are, so the choice folds away.
-    IrVar round16;
+    IrVar float_mode; // MODE bits 7:0; scalar writes follow the shader's control flow
     bool capped_compares;    // some latch has one (the capped block notes them)
     // The program's ends jump to the exit block rather than return where they are: graphics stages that
     // store their outputs there, and mesh shaders with a capped loop (see emit_capped).

@@ -437,7 +437,7 @@ static const u32 k_consume[] = {
     STORE_V4, END,
 };
 
-// Not translated (as in the HLSL front end): ds_swizzle_b32, and the counters in GDS.
+// Swizzle uses no LDS memory. GDS counters are still unsupported.
 static const u32 k_swizzle[] = {
     0xd8d4041f,
     0x04000000, // ds_swizzle_b32 v4, v0 offset:swizzle(SWAP,1)
@@ -717,8 +717,17 @@ static void test_cross_lane(IrModule* ir, IrShaderDesc* desc, TranslatedShader* 
 
     // A lane read like ds_bpermute_b32's, its lane from the pattern: one per half (the EXEC reads fold under
     // the known EXEC).
-    CHECK(translate_with(ir, k_swizzle, sizeof(k_swizzle), lds, true, desc, out, dump));
+    CHECK(translate(ir, k_swizzle, sizeof(k_swizzle), true, desc, out, dump));
     CHECK(count(*dump, "waveReadLaneAt") == 2);
+    TranslatedShader hlsl = {};
+    CHECK(shader_translate(k_swizzle, sizeof(k_swizzle), wave64_info(), {32, 32}, &hlsl));
+    CHECK(strstr(hlsl.hlsl.data, "g_lds[") == nullptr);
+    u32 masked[] = {0xd8d4c021, 0x04000000, STORE_V4, END};
+    CHECK(!translate(ir, masked, sizeof(masked), true, desc, out, dump));
+    CHECK(strstr(out->error, "masked rotation") != nullptr);
+    CHECK(!shader_translate(masked, sizeof(masked), wave64_info(), {32, 32}, &hlsl));
+    CHECK(strstr(hlsl.error, "masked rotation") != nullptr);
+    hlsl.hlsl.release();
     CHECK(!translate_with(ir, k_gds_append, sizeof(k_gds_append), lds, true, desc, out, dump));
     CHECK(strstr(out->error, "GDS access") != nullptr);
 
@@ -980,6 +989,33 @@ static void test_exact_unorm() {
     CHECK(unorm_like_translation(255, 8) == 1.0f && unorm_like_translation(65535, 16) == 1.0f);
 }
 
+static void test_pack_f16(IrModule* ir, IrShaderDesc* desc, TranslatedShader* out, Text* dump) {
+    u32 code[] = {
+        0x7e0802ff, 0x7d233c00, // v_mov_b32 v4, 0x7d233c00 (high: signaling NaN)
+        0x7e0a02ff, 0x80014000, // v_mov_b32 v5, 0x80014000 (high: negative denormal)
+        0xd7111904, 0x22020b04, // v_pack_b32_f16 v4, -|v4|, v5 op_sel:[1,1,0]
+        STORE_V4,   END,
+    };
+    CHECK(translate(ir, code, sizeof(code), true, desc, out, dump));
+    CHECK(count(*dump, "store i32 0x8001FD23") == 2); // one store per half, no quieting or flushing
+    code[5] |= 1u << 27; // Raw OMOD bits decode, but cannot scale the B32 result.
+    CHECK(translate(ir, code, sizeof(code), true, desc, out, dump));
+    CHECK(count(*dump, "store i32 0x8001FD23") == 2);
+    code[5] &= ~(1u << 27);
+
+    TranslatedShader hlsl = {};
+    const u32 pack = code[4];
+    const u32 modifiers[] = {0x8000u, 0x4000u}; // CLAMP, destination OPSEL
+    for (u32 modifier : modifiers) {
+        code[4] = pack | modifier;
+        CHECK(!translate(ir, code, sizeof(code), true, desc, out, dump));
+        CHECK(strstr(out->error, "v_pack_b32_f16 with CLAMP or destination OPSEL") != nullptr);
+        CHECK(!shader_translate(code, sizeof(code), wave64_info(), {32, 32}, &hlsl));
+        CHECK(strstr(hlsl.error, "v_pack_b32_f16 with CLAMP or destination OPSEL") != nullptr);
+    }
+    hlsl.hlsl.release();
+}
+
 void test_shader_translate_ir() {
     test_exact_unorm();
     rdna_init();
@@ -1013,6 +1049,14 @@ void test_shader_translate_ir() {
     test_cross_lane(ir, &desc, &out, &dump);
     test_endless_paths(ir, &desc, &out, &dump);
     test_loop_caps(ir, &desc, &out, &dump);
+    test_pack_f16(ir, &desc, &out, &dump);
+    const u32 relative[] = {0x7e088705, STORE_V4, END}; // v_movrels_b32 v4, v5
+    CHECK(!translate(ir, relative, sizeof(relative), true, &desc, &out, &dump));
+    CHECK(strstr(out.error, "VGPR allocation is unknown or unsupported") != nullptr);
+    TranslatedShader hlsl = {};
+    CHECK(!shader_translate(relative, sizeof(relative), wave64_info(), {32, 32}, &hlsl));
+    CHECK(strstr(hlsl.error, "VGPR allocation is unknown or unsupported") != nullptr);
+    hlsl.hlsl.release();
 
     CHECK(translate(ir, k_mul_zero, sizeof(k_mul_zero), true, &desc, &out, &dump));
     CHECK(strstr(dump.data, "fmul") != nullptr);

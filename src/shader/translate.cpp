@@ -1180,6 +1180,18 @@ static void transfer(const Translator& t, TagState& s, const RdnaInst& in, u32 i
     if (!writes_destination(in))
         return;
     switch (in.op) {
+    case OP_V_MOVRELD_B32:
+    case OP_V_MOVRELS_B32:
+    case OP_V_MOVRELSD_B32:
+    case OP_V_MOVRELSD_2_B32: {
+        // A dynamic destination may write any allocated register at or above its base. Forget
+        // the static facts for all candidates, not just for the register named in the encoding.
+        const RdnaOperand& dst = in.dst[0];
+        u32 end = relative_vgpr_dst(in.op) ? t.vgpr_count : (dst.reg < t.vgpr_count ? dst.reg + 1u : 0u);
+        for (u32 r = dst.reg; r < end; r++)
+            set_tag(s, dst, r - dst.reg, TAG_NONE);
+        return;
+    }
     case OP_S_MOV_B32:
     case OP_S_CMOV_B32: {
         // (With exact lanes, the emitter refuses conditional moves between masks and data.)
@@ -1767,10 +1779,51 @@ static bool reads_any(const RdnaInst& in, u32 reg, u32 width) {
                    in.op == OP_V_DIV_FMAS_F64);
 }
 
+bool relative_vgpr_move(RdnaOp op) {
+    return op == OP_V_MOVRELD_B32 || op == OP_V_MOVRELS_B32 || op == OP_V_MOVRELSD_B32 ||
+           op == OP_V_MOVRELSD_2_B32;
+}
+
+bool relative_vgpr_read(const Translator& t, const RdnaInst& in, u32 reg) {
+    const RdnaOperand& src = in.src[0];
+    return relative_vgpr_move(in.op) && src.kind == OPND_VGPR &&
+           (relative_vgpr_src(in.op) ? reg == 0 || (reg >= src.reg && reg < t.vgpr_count)
+                                     : reg == (src.reg < t.vgpr_count ? src.reg : 0u));
+}
+
+bool check_relative_vgpr_move(Translator& t, const RdnaInst& in) {
+    const char* name = rdna_op_name(in.op);
+    if (!t.vgpr_count) {
+        translator_fail(t, "%s at 0x%x: VGPR allocation is unknown or unsupported", name, in.offset);
+        return false;
+    }
+    const RdnaOperand& src = in.src[0];
+    if ((relative_vgpr_src(in.op) && src.kind != OPND_VGPR) || in.has_sdwa || in.has_dpp ||
+        in.op_sel || src.abs || src.neg || in.clamp || in.omod) {
+        translator_fail(t, "%s at 0x%x: unsupported operand or modifiers", name, in.offset);
+        return false;
+    }
+    // A selected register may hold an address in Sludgemu's descriptor representation rather
+    // than guest bits. Do not lose that information silently at a dynamic read or write.
+    if (t.tags.sgpr[SRC_M0] != TAG_NONE ||
+        (src.kind != OPND_VGPR && tag_kind(tag_of(t.tags, src)) != TAG_MASK &&
+         tag_of(t.tags, src) != TAG_NONE)) {
+        translator_fail(t, "%s at 0x%x: translated address used as index or source", name, in.offset);
+        return false;
+    }
+    u32 end = relative_vgpr_dst(in.op) ? t.vgpr_count : in.dst[0].reg + 1u;
+    for (u32 r = 0; r < t.vgpr_count; r++) {
+        if ((relative_vgpr_read(t, in, r) || (r >= in.dst[0].reg && r < end)) && t.tags.vgpr[r] != TAG_NONE) {
+            translator_fail(t, "%s at 0x%x: dynamically addressed v%u has a non-data tag", name, in.offset, r);
+            return false;
+        }
+    }
+    return true;
+}
+
 bool picks_registers_at_run_time(RdnaOp op) {
     return op == OP_S_MOVRELS_B32 || op == OP_S_MOVRELS_B64 || op == OP_S_MOVRELD_B32 ||
-           op == OP_S_MOVRELD_B64 || op == OP_S_MOVRELSD_2_B32 || op == OP_V_MOVRELD_B32 ||
-           op == OP_V_MOVRELS_B32 || op == OP_V_MOVRELSD_B32 || op == OP_V_MOVRELSD_2_B32;
+           op == OP_S_MOVRELD_B64 || op == OP_S_MOVRELSD_2_B32 || relative_vgpr_move(op);
 }
 
 // Three-XOR register swaps (a ^= b; b ^= a; a ^= b), which compilers emit to exchange two registers
@@ -2147,8 +2200,7 @@ static void find_spill_vgprs(Translator& t) {
     bool written[256] = {}, other[256] = {};
     for (u32 i = 0; i < p.count; i++) {
         const RdnaInst& in = p.insts[i];
-        if (in.op == OP_V_MOVRELD_B32 || in.op == OP_V_MOVRELS_B32 || in.op == OP_V_MOVRELSD_B32 ||
-            in.op == OP_V_MOVRELSD_2_B32)
+        if (relative_vgpr_move(in.op))
             return; // registers picked at run time: any VGPR may be touched
         u32 lane;
         bool writelane = in.op == OP_V_WRITELANE_B32 && constant_lane(t, in.src[1], &lane);
@@ -2654,6 +2706,10 @@ bool translate_prepare(Translator& t, const void* code, u32 size, const ShaderIn
     t.ray_tracing = ok && has_bvh_intersection(t.program);
     if (ok) {
         detect_wave_size(t);
+        // PGM_RSRC1.VGPRS is in blocks of four (wave64) or eight (wave32); see AMDGPU Usage,
+        // GRANULATED_WORKITEM_VGPR_COUNT. A container already carries a decoded count.
+        u32 count = info.vgpr_count ? info.vgpr_count : info.vgpr_blocks * (t.wave32 ? 8u : 4u);
+        t.vgpr_count = count <= 256 ? count : 0;
         ok = choose_lanes(t) && analyze_tags(t);
     }
     if (ok) {

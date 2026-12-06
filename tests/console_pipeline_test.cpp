@@ -40,6 +40,8 @@ static void test_vertex_pipeline() {
     u8 md[160];
     usize md_size = make_metadata(md, sizeof(md), true);
     put_u32(packet, PACKET_CONFIG, 4);
+    put_u32(packet, PACKET_VS_RSRC1, (0xC0u << 12) | 7u);
+    put_u32(packet, PACKET_PS_RSRC1, (0x20u << 12) | 1u);
     put_u32(packet, PACKET_VS_RSRC2, 9u << 1);
     put_u32(packet, PACKET_PS_RSRC2, 12u << 1);
     usize context = console_graphics_context_offset(packet, sizeof(packet));
@@ -54,6 +56,11 @@ static void test_vertex_pipeline() {
     CHECK(!g.geometry);
     CHECK(g.vs_user_sgprs == 9);
     CHECK(g.ps_user_sgprs == 12);
+    ShaderInfo info = {};
+    console_shader_launch(g.vs_rsrc1, false, &info);
+    CHECK(info.vgpr_blocks == 8 && info.has_initial_float_mode && info.initial_float_mode == 0xC0);
+    console_shader_launch(g.ps_rsrc1, g.ps_shared_vgprs, &info);
+    CHECK(info.vgpr_blocks == 2 && info.initial_float_mode == 0x20);
     CHECK(g.ps_input_ena == 0x2);
     CHECK(g.ps_color_format == 0x4);
     CHECK(g.vs_out_cntl == 0x01400303);

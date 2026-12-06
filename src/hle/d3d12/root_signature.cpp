@@ -2,7 +2,7 @@
 //
 // Console root signature descriptions are the desktop ones (versions 1.0 and 1.1) plus a few
 // console flags in the high bits that select console shader ABIs. Our serializer writes the
-// desktop format, since CreateRootSignature, also ours, is its only consumer.
+// desktop format for both CreateRootSignature and the d3d12_xs deserializer factories.
 
 #include <stdlib.h>
 #include <string.h>

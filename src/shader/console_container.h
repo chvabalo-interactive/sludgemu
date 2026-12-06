@@ -28,6 +28,8 @@ struct ConsoleContainerShader {
     u32 code_size;
     u8 user_sgprs;
     bool wave32;   // the code runs 32 lanes per wave (else 64)
+    u16 vgpr_count;
+    u8 float_mode;
     u32 lds_bytes; // LDS the stage uses (mesh shaders)
     u32 compute_rsrc2; // compute shaders: COMPUTE_PGM_RSRC2 (system SGPRs and VGPRs, LDS size)
     u32 threads[3];    // compute shaders: the thread group size

@@ -242,6 +242,7 @@ struct Translator {
     u32 code_size;
     u32 code_tag; // shader_code_tag of the code: the program's name in the miss record
     Program program;
+    u32 vgpr_count; // logical guest allocation, 0 if unknown
     TagState* block_entry; // tags at each block's start
     bool* block_reached;   // per block: control can get there (the others aren't emitted)
     u8* xor_swap_role;     // per-instruction: a XorSwapRole
@@ -432,6 +433,11 @@ bool sgpr_live_in(const Translator& t, u32 block, u32 reg);
 // Exact lanes: whether an SGPR holds data that reads the same as a mask (all bits clear or set).
 bool sgpr_neutral(const TagState& s, u32 reg);
 bool picks_registers_at_run_time(RdnaOp op);
+bool relative_vgpr_move(RdnaOp op);
+inline bool relative_vgpr_src(RdnaOp op) { return relative_vgpr_move(op) && op != OP_V_MOVRELD_B32; }
+inline bool relative_vgpr_dst(RdnaOp op) { return relative_vgpr_move(op) && op != OP_V_MOVRELS_B32; }
+bool check_relative_vgpr_move(Translator& t, const RdnaInst& in);
+bool relative_vgpr_read(const Translator& t, const RdnaInst& in, u32 reg);
 // Whether destination `d` is a lane mask result (compares, carries, saveexec): one dword in wave32,
 // whatever the operand says.
 bool writes_lane_mask(const RdnaInst& in, u32 d);

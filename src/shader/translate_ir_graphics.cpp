@@ -198,6 +198,8 @@ static bool read_when_reached(const Translator& t, u32 reg) {
         if (!t.block_reached[b])
             continue;
         for (u32 i = p.blocks[b].first; i < p.blocks[b].end; i++) {
+            if (relative_vgpr_read(t, p.insts[i], reg))
+                return true;
             u8 regs[256] = {};
             vector_registers_read(p.insts[i], regs);
             if (regs[reg & 255])

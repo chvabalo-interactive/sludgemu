@@ -349,6 +349,9 @@ static void mark_input_vgprs(Translator& t) {
             continue;
         for (u32 i = p.blocks[b].first; i < p.blocks[b].end; i++) {
             const RdnaInst& in = p.insts[i];
+            for (u32 r = 0; r < MESH_INPUT_VGPRS; r++)
+                if (relative_vgpr_read(t, in, r))
+                    t.vgpr_used[r] = 1;
             for (u32 s = 0; s < in.num_src + 2u; s++) {
                 const RdnaOperand& o = s < in.num_src ? in.src[s] : in.dst[s - in.num_src];
                 if (o.kind != OPND_VGPR)

@@ -342,6 +342,7 @@ static void request_pixel_program(ConsolePipelineState* pso, const ConsoleSerial
     ShaderInfo info;
     memset(&info, 0, sizeof(info));
     info.stage = SHADER_PIXEL;
+    console_shader_launch(g.ps_rsrc1, g.ps_shared_vgprs, &info);
     console_user_data_layout(pso->root_signature->layout, CONSOLE_FIRST_ROOT_SGPR_GRAPHICS, &info);
     info.user_sgprs = g.ps_user_sgprs;
     info.ps_input_addr = g.ps_input_ena;
@@ -359,6 +360,7 @@ static void request_graphics_programs(ConsolePipelineState* pso, const ConsoleSe
     ShaderInfo info;
     memset(&info, 0, sizeof(info));
     info.stage = SHADER_VERTEX;
+    console_shader_launch(g.vs_rsrc1, false, &info);
     console_user_data_layout(rs->layout, CONSOLE_FIRST_ROOT_SGPR_GRAPHICS, &info);
     info.user_sgprs = g.vs_user_sgprs;
     info.element_count = g.element_count;
@@ -389,6 +391,7 @@ static void request_mesh_programs(ConsolePipelineState* pso, const ConsoleSerial
     ShaderInfo info;
     memset(&info, 0, sizeof(info));
     info.stage = SHADER_MESH;
+    console_shader_launch(g.gs_rsrc1, g.gs_shared_vgprs, &info);
     u32 root_end = console_user_data_layout(rs->layout, CONSOLE_MESH_FIRST_ROOT_SGPR, &info);
     if (root_end != CONSOLE_MESH_FIRST_USER_SGPR + g.gs_user_sgprs)
         LOG_W_ONCE(
@@ -441,6 +444,7 @@ HRESULT console_deserialize_pipeline_state(ConsoleDevice*, bool compute, const C
             ShaderInfo info;
             memset(&info, 0, sizeof(info));
             info.stage = SHADER_COMPUTE;
+            console_shader_launch(c.rsrc1, false, &info);
             console_user_data_layout(pso->root_signature->layout, CONSOLE_FIRST_ROOT_SGPR_COMPUTE, &info);
             info.user_sgprs = c.user_sgprs;
             memcpy(info.threads, c.threads, sizeof(info.threads));
@@ -747,6 +751,9 @@ static bool request_stream_pixel(ConsolePipelineState* pso, const StreamPipeline
     ShaderInfo info;
     memset(&info, 0, sizeof(info));
     info.stage = SHADER_PIXEL;
+    info.vgpr_count = ps.vgpr_count;
+    info.initial_float_mode = ps.float_mode;
+    info.has_initial_float_mode = true;
     console_user_data_layout(pso->root_signature->layout, CONSOLE_FIRST_ROOT_SGPR_GRAPHICS, &info);
     info.user_sgprs = ps.user_sgprs;
     info.ps_input_addr = ps.ps_input_addr;
@@ -770,6 +777,9 @@ static bool request_stream_programs(ConsolePipelineState* pso, const StreamPipel
     ShaderInfo info;
     memset(&info, 0, sizeof(info));
     info.stage = SHADER_VERTEX;
+    info.vgpr_count = vs.vgpr_count;
+    info.initial_float_mode = vs.float_mode;
+    info.has_initial_float_mode = true;
     console_user_data_layout(pso->root_signature->layout, CONSOLE_FIRST_ROOT_SGPR_GRAPHICS, &info);
     info.user_sgprs = vs.user_sgprs;
     info.vs_out_cntl = vs.vs_out_cntl;
@@ -796,6 +806,9 @@ static bool request_stream_mesh_programs(ConsolePipelineState* pso, const Stream
     ShaderInfo info;
     memset(&info, 0, sizeof(info));
     info.stage = SHADER_MESH;
+    info.vgpr_count = ms.vgpr_count;
+    info.initial_float_mode = ms.float_mode;
+    info.has_initial_float_mode = true;
     u32 root_end = console_user_data_layout(pso->root_signature->layout, CONSOLE_MESH_FIRST_ROOT_SGPR, &info);
     if (root_end != CONSOLE_MESH_FIRST_USER_SGPR + ms.user_sgprs)
         LOG_W_ONCE("d3d12",
@@ -831,6 +844,9 @@ static bool request_compute_program(ConsolePipelineState* pso, const D3D12_SHADE
     ShaderInfo info;
     memset(&info, 0, sizeof(info));
     info.stage = SHADER_COMPUTE;
+    info.vgpr_count = c.vgpr_count;
+    info.initial_float_mode = c.float_mode;
+    info.has_initial_float_mode = true;
     console_user_data_layout(pso->root_signature->layout, CONSOLE_FIRST_ROOT_SGPR_COMPUTE, &info);
     u32 rsrc2 = c.compute_rsrc2;
     info.user_sgprs = c.user_sgprs;

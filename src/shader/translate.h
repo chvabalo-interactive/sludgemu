@@ -185,6 +185,10 @@ struct ShaderInfo {
     // depth and stencil tests before the program, unless it exports depth, stencil or a coverage mask
     // (bits 0-2, 8): pixels the tests reject don't run it, so its unordered access stores are skipped too.
     u32 ps_db_shader_control;
+    u16 vgpr_count; // logical allocation from the launch, 0 if not recorded
+    u8 initial_float_mode;
+    bool has_initial_float_mode; // older captures and raw code retain the default 0xC0
+    u8 vgpr_blocks; // encoded packet VGPRS + 1; translated using the program's wave size
 };
 
 // Mesh shaders: groups along X per row of a desktop dispatch. A translated mesh program's group is

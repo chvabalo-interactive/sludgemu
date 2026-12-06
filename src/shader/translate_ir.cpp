@@ -382,6 +382,8 @@ void ti_write_vgpr(IrTranslator& x, const RdnaInst& in, u32 reg, IrVal value) {
             value = x.bor(x.band(old, x.k(~field)), bits);
             if (lane_write_replaces(t, in))
                 t.lane_check_failed = true;
+        } else if (in.sdwa.dst_unused == 1) { // sign-extend above the selected field, zero below
+            value = x.ashri(x.shli(bits, 32u - shift - width), 32u - shift - width);
         } else {
             value = bits;
         }
@@ -801,6 +803,8 @@ bool ti_emit_instruction(IrTranslator& x, const RdnaInst& in) {
             ti_set_mode(x, 1, 0, 4, x.k((u32)in.simm16 & 0xFu)); // MODE bits 3:0 are the round modes
             return true;
         case OP_S_DENORM_MODE:
+            ti_set_mode(x, 1, 4, 4, x.k((u32)in.simm16 & 0xFu));
+            return true;
         case OP_S_INCPERFLEVEL:
         case OP_S_DECPERFLEVEL:
             return true; // scheduling, waits and modes: nothing to do on the desktop
@@ -1763,7 +1767,7 @@ static bool build(IrTranslator& x) {
         x.capped_compare[i] = ir_var(m, IR_I32);
     x.break_at_cap = has_groups(t) && t.group_waves > 1 && program_has_barrier(t);
     x.capped_hit = ir_var(m, IR_I1);
-    x.round16 = ir_var(m, IR_I32);
+    x.float_mode = ir_var(m, IR_I32);
     if (t.info->stage == SHADER_MESH)
         ti_mesh_outputs(x);
     IrBlock prologue = ir_block(m);
@@ -1782,7 +1786,7 @@ static bool build(IrTranslator& x) {
 
     ir_set_block(m, prologue);
     ir_seal(m, prologue);
-    ir_var_write(m, x.round16, x.k(0)); // programs start rounding to nearest even (FLOAT_MODE 0xC0)
+    ir_var_write(m, x.float_mode, x.k(t.info->has_initial_float_mode ? t.info->initial_float_mode : 0xC0u));
     emit_prologue(x);
     // (The prologue decides store_outputs.) Mesh shaders whose waves may leave a loop at its cap end in one
     // place, which that way out reaches too (see emit_capped).
