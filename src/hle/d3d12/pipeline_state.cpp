@@ -1677,11 +1677,19 @@ static void run_cold_job_claimed(ColdCompileJob* job) {
     free(job);
 }
 
+static void thread_opt_out_eco_qos() {
+    THREAD_POWER_THROTTLING_STATE throttle = {THREAD_POWER_THROTTLING_CURRENT_VERSION,
+                                              THREAD_POWER_THROTTLING_EXECUTION_SPEED, 0};
+    SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, &throttle, sizeof(throttle));
+}
+
 static void CALLBACK cold_front_cb(PTP_CALLBACK_INSTANCE, void* context) {
+    thread_opt_out_eco_qos();
     run_cold_job_claimed((ColdCompileJob*)context);
 }
 
 static DWORD WINAPI cold_worker_main(void*) {
+    thread_opt_out_eco_qos();
     for (;;) {
         ColdCompileJob* job = nullptr;
         bool is_ahead = false;
