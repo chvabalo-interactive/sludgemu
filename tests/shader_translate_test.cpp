@@ -1022,6 +1022,26 @@ static void test_long_branches() {
         CHECK(!translate(a, info));
         CHECK(error_has("registers don't hold its target"));
     }
+    {
+        // A long branch's s_getpc_b64 targets code, not constant data: code_data_base must ignore it so
+        // the code pool holds only the trailing data table (not the instructions in between).
+        Asm a = {};
+        a.sopp(SOPP_CBRANCH_EXECNZ, 5);           // 0x00 -> 0x18
+        long_branch(a, 20, 0x18);                 // 0x04..0x14 -> 0x20 (code target, must be ignored)
+        a.vop1(VOP1_MOV_B32, 1, ZERO + 1);        // 0x18
+        a.sopp(SOPP_BRANCH, 1);                   // 0x1C -> 0x24
+        a.vop1(VOP1_MOV_B32, 1, ZERO + 2);        // 0x20
+        a.sop1(SOP1_GETPC_B64, 24, 0);            // 0x24 (next pc = 0x28)
+        a.sop2(SOP2_ADD_U32, 24, 24, LIT, 0x18u); // 0x28..0x2C -> 0x40 (data table)
+        a.sop2(SOP2_ADDC_U32, 25, 25, ZERO);      // 0x30
+        a.smem(SMEM_LOAD_DWORD, 10, 24, 0);       // 0x34..0x38
+        a.end();                                  // 0x3C
+        a.put(0x11223344u);                       // 0x40: data[0]
+        a.put(0x55667788u);                       // 0x44: data[1]
+        CHECK(translate(a, info));
+        CHECK(hlsl_has("static const uint g_pc_0_end = 2u;"));
+        CHECK(hlsl_has("0x11223344u, 0x55667788u"));
+    }
 }
 
 // --- control flow --------------------------------------------------------------------------------------

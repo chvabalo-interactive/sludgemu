@@ -572,11 +572,11 @@ static void test_memory(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out,
     CHECK(count(dump, "ashr i32") == 2 && count(dump, "legacyF16ToF32") == 2);
     CHECK(count(dump, "fptoui") == 0 && count(dump, "fptosi") == 0);
     // Loads from integer views give the texels' bits; only the float views' convert (to bits, to halves).
-    // Nothing writes through the slot, so the run of loads branches on the view's kind first, then on the
-    // type in each arm: two arms of two types, each loading the texel both loads read once.
+    // Nothing writes through the slot, so the run of loads switches across the 4 (view kind x element type)
+    // arms in one flat switch, each loading the texel both loads read once.
     CHECK(translate_with(ir, k_image_load_types, sizeof(k_image_load_types), wave32, false, &desc, &out,
                          &dump));
-    CHECK(count(dump, "br i1") == 3);
+    CHECK(count(dump, "switch i32") == 1 && count(dump, "br i1") == 0);
     CHECK(count(dump, "textureLoad.i32") == 2 && count(dump, "textureLoad.f32") == 2);
     // (Halves round to nearest even, as the console's do, in integer operations on the floats' bits: no
     // legacyF32ToF16.)
@@ -639,12 +639,13 @@ static void test_memory(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out,
     CHECK(count(dump, "br i1") == 0 && count(dump, "createHandleFromHeap") == 1);
     CHECK(count(dump, "rawBufferLoad") == 3); // both halves, and the bias once
 
-    // Both halves of both formatted loads under one branch on the descriptor's kind, then one on the type of
-    // value its view holds in each arm (the kind dword read once): each of the four arms loads each half's
-    // element once through its typed view (the two loads read the same element).
+    // Both halves of both formatted loads under one flat 4-way switch on the descriptor's kind and element
+    // type (the kind dword read once): each of the four arms loads each half's element once through its typed
+    // view (the two loads read the same element).
     CHECK(translate_with(ir, k_halves_by_kind, sizeof(k_halves_by_kind), memory_info(64), false, &desc, &out,
                          &dump));
-    CHECK(count(dump, "br i1") == 3 && count(dump, "createHandleFromHeap") == 1);
+    CHECK(count(dump, "switch i32") == 1 && count(dump, "br i1") == 0 &&
+          count(dump, "createHandleFromHeap") == 1);
     CHECK(count(dump, "rawBufferLoad") == 1 && count(dump, "dx.op.bufferLoad") == 8);
     CHECK(declares(desc, DXIL_CLASS_SRV, SHADER_DESCRIPTOR_SHADOW_SPACE));
 

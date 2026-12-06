@@ -495,10 +495,51 @@ bool ti_emit_view_region(IrTranslator& x, u32 first, u32 block_end, u32* next) {
     u32 reg, dwords;
     if (x.stub_memory || !reads_by_shadow(t, t.program.insts[first], &reg, &dwords))
         return false;
-    x.region_tags = t.tags; // for the second arm
+    x.region_tags = t.tags; // for subsequent arms
     u32 end = run_end(t, first, block_end, reg, continues_view_run, x.region_tags);
+    bool elements = false;
+    if (!x.element_forced) {
+        for (u32 i = first; i < end && !elements; i++) {
+            const RdnaInst& in = t.program.insts[i];
+            elements =
+                (in.enc == ENC_MIMG && image_takes_element(image_form(in.op))) || typed_buffer_access(in);
+        }
+    }
+    IrVal is_uav = region_kind_is_uav(x, reg, t.program.block_of[first]);
+    if (elements) {
+        // Combine view kind (UAV vs SRV) and element type (float vs integer) into one flat 4-way switch:
+        // 5 blocks and 1 phi join instead of nested diamonds (9 blocks and 3 phi joins).
+        IrVal element = shadow_element(x, reg);
+        IrVal is_float = x.eq(element, x.k(SHADOW_ELEMENT_FLOAT));
+        IrVal slot = ti_heap_slot(x, ti_sgpr(x, reg));
+        x.dx(DXOP_CreateHandleFromHeap, IR_VOID, slot, x.kbool(false), x.kbool(false));
+        IrVal key = x.bor(x.sel(is_uav, x.k(2), x.k(0)), x.sel(is_float, x.k(0), x.k(1)));
+        IrBlock arms[4] = {ir_block(x.m), ir_block(x.m), ir_block(x.m), ir_block(x.m)};
+        IrBlock join = ir_block(x.m);
+        u32 cases[3] = {0, 1, 2};
+        ir_switch(x.m, key, arms[3], cases, arms, 3);
+        for (u32 a = 0; a < 4; a++)
+            ir_seal(x.m, arms[a]);
+        x.view_forced = true;
+        x.element_forced = true;
+        for (u32 a = 0; a < 4 && !t.failed; a++) {
+            t.tags = x.region_tags;
+            ir_set_block(x.m, arms[a]);
+            x.view_read_write = (a & 2) != 0;
+            x.element_integer = (a & 1) != 0;
+            for (u32 i = first; i < end && !t.failed; i++)
+                ti_emit_one(x, i);
+            ir_br(x.m, join);
+        }
+        x.element_forced = false;
+        x.view_forced = false;
+        ir_seal(x.m, join);
+        ir_set_block(x.m, join);
+        *next = end;
+        return true;
+    }
     IrBlock read_only, join;
-    open_view_branch(x, reg, region_kind_is_uav(x, reg, t.program.block_of[first]), &read_only, &join);
+    open_view_branch(x, reg, is_uav, &read_only, &join);
     x.view_forced = true;
     for (u32 pass = 0; pass < 2 && !t.failed; pass++) {
         if (pass == 1) {
@@ -506,7 +547,8 @@ bool ti_emit_view_region(IrTranslator& x, u32 first, u32 block_end, u32* next) {
             ir_set_block(x.m, read_only);
         }
         x.view_read_write = pass == 0;
-        emit_element_run(x, reg, first, end);
+        for (u32 i = first; i < end && !t.failed; i++)
+            ti_emit_one(x, i);
         ir_br(x.m, join);
     }
     x.view_forced = false;
