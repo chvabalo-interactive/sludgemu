@@ -343,6 +343,7 @@ static struct {
     char dir[260];
     u64 presented;
     ID3D12Resource* readback;
+    u64 readback_bytes;
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint;
     u64 width, height;
 } g_capture;
@@ -390,6 +391,7 @@ static bool capture_this_frame(ID3D12Resource* buffer) {
             g_capture.count = 0;
             return false;
         }
+        g_capture.readback_bytes = bytes;
         g_capture.width = desc.Width;
         g_capture.height = desc.Height;
     }
@@ -423,7 +425,7 @@ static void capture_record(ID3D12GraphicsCommandList7* list, ID3D12Resource* buf
 // Writes the captured frame (10-bit channels, cut to 8) once the GPU is done with it.
 static void capture_write(u64 index) {
     u8* data = nullptr;
-    D3D12_RANGE all = {0, (SIZE_T)(g_capture.footprint.Footprint.RowPitch * g_capture.height)};
+    D3D12_RANGE all = {0, (SIZE_T)g_capture.readback_bytes};
     HRESULT hr = g_capture.readback->Map(0, &all, (void**)&data);
     if (FAILED(hr)) {
         LOG_E("present", "cannot map the frame capture buffer (0x%08lx)", (unsigned long)hr);
