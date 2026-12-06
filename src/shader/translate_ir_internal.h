@@ -110,6 +110,9 @@ struct IrTranslator {
     // Per block: whether LDS may have been written since the last fence on some path into it (see
     // plan_lds_fences), where IrTranslator::lds_written starts.
     u8* lds_written_at;
+    // Mesh shaders: per block, whether its s_barrier is left out (plan_mesh_barriers); the block emitted.
+    u8* no_barrier;
+    u32 block;
     IrVar* loop_counter;
     u32* rpo_index;
     IrBlock capped_block;
