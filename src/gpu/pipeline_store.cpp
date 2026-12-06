@@ -228,6 +228,30 @@ bool pipeline_store_has(u64 key) {
     return has;
 }
 
+void pipeline_store_note(u64 key) {
+    if (!key)
+        return;
+    wchar_t path[MAX_PATH];
+    AcquireSRWLockShared(&g_store.lock);
+    bool check = g_store.open && !keys_has(key);
+    if (check)
+        blob_path(path, key, L".pso");
+    ReleaseSRWLockShared(&g_store.lock);
+    if (!check)
+        return;
+    WIN32_FILE_ATTRIBUTE_DATA a;
+    if (!GetFileAttributesExW(path, GetFileExInfoStandard, &a) ||
+        (a.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+        return;
+    u64 size = ((u64)a.nFileSizeHigh << 32) | a.nFileSizeLow;
+    AcquireSRWLockExclusive(&g_store.lock);
+    if (g_store.open && !keys_has(key)) {
+        keys_add(key);
+        g_store.bytes += size;
+    }
+    ReleaseSRWLockExclusive(&g_store.lock);
+}
+
 void pipeline_store_usage(u32* count, u64* bytes) {
     AcquireSRWLockShared(&g_store.lock);
     *count = g_store.key_count;

@@ -179,6 +179,32 @@ void test_pipeline_store() {
     CloseHandle(f);
     CHECK(make(g.device, da, key_a, &origin) && origin == PIPELINE_COMPILED);
     CHECK(make(g.device, da, key_a, &origin) && origin == PIPELINE_FROM_STORE);
+
+    // A pipeline written by another process (e.g. a warm-up helper) while this store is open: noting it
+    // registers the file so this process loads it from disk without reopening the store.
+    const u64 key_c = 0xC44C;
+    wchar_t path_c[MAX_PATH];
+    _snwprintf(path_c, MAX_PATH, L"%spipelines\\%016llx\\%016llx.pso", shader_cache_folder(),
+               (unsigned long long)driver, (unsigned long long)key_c);
+    memcpy(file + 16, &key_c, sizeof(key_c)); // StoreHeader.key
+    f = CreateFileW(path_c, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    CHECK(f != INVALID_HANDLE_VALUE && WriteFile(f, file, size, &written, nullptr) && written == size);
+    if (f != INVALID_HANDLE_VALUE)
+        CloseHandle(f);
+    u32 before_count = 0, after_count = 0, again_count = 0;
+    u64 before_bytes = 0, after_bytes = 0, again_bytes = 0;
+    pipeline_store_usage(&before_count, &before_bytes);
+    CHECK(!pipeline_store_has(key_c));
+    pipeline_store_note(0xDEADull);
+    CHECK(!pipeline_store_has(0xDEADull));
+    pipeline_store_note(key_c);
+    CHECK(pipeline_store_has(key_c));
+    pipeline_store_usage(&after_count, &after_bytes);
+    CHECK(after_count == before_count + 1 && after_bytes == before_bytes + size);
+    pipeline_store_note(key_c);
+    pipeline_store_usage(&again_count, &again_bytes);
+    CHECK(again_count == after_count && again_bytes == after_bytes);
+    CHECK(make(g.device, da, key_c, &origin) && origin == PIPELINE_FROM_STORE);
     free(file);
 
     // Mesh pipeline round-trip through the pipeline store (when the GPU supports mesh shaders).

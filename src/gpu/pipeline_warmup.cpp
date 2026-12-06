@@ -166,6 +166,7 @@ static void on_done(void* context, u32 index, WarmStatus status, u32 ms) {
         w->dispatched_done++;
     if (status == WARM_MADE) {
         c.made++; // kept in the pipeline store by the helper
+        pipeline_store_note(id);
         // The time of a cold compile, which the book keeps the longest of (slow pipelines are scheduled
         // apart in the title's process).
         if (w->graphics) {

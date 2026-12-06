@@ -34,6 +34,8 @@ void pipeline_store_close();
 
 // Whether the store holds a pipeline (false while closed).
 bool pipeline_store_has(u64 key);
+// Notes a pipeline kept by another process (e.g. a warm-up helper) so this process finds it in the store.
+void pipeline_store_note(u64 key);
 
 // What a pipeline was described from, part by part (hashes; unused parts 0), kept with its blob: a kept
 // pipeline whose description differs isn't handed to the driver (which would refuse it), and the parts
