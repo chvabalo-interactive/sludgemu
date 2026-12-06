@@ -109,21 +109,37 @@ static BOOL WINAPI hk_MoveFileExW(LPCWSTR from, LPCWSTR to, DWORD flags) {
     return MoveFileExW(host_path(from, from_buf), host_path(to, to_buf), flags);
 }
 
-// Whether reads on `file` complete before ReadFile returns: handles opened without
-// FILE_FLAG_OVERLAPPED, also when the caller passes an OVERLAPPED just for the file offset.
-static bool synchronous_handle(HANDLE file) {
-    struct IoStatus {
-        LONG_PTR status;
-        ULONG_PTR information;
-    };
-    typedef LONG(WINAPI * QueryFn)(HANDLE, IoStatus*, void*, ULONG, int);
+struct FileIoStatus {
+    LONG_PTR status;
+    ULONG_PTR information;
+};
+
+typedef LONG(WINAPI* NtQueryInformationFileFn)(HANDLE, FileIoStatus*, void*, ULONG, int);
+
+static void* volatile g_nt_query_info_file = nullptr;
+static volatile long g_read_bounced_logged = 0;
+static volatile long g_read_fail_logged = 0;
+
+static const ULONG k_file_no_intermediate_buffering = 0x00000008;
+static const ULONG k_file_synchronous_io = 0x00000010 | 0x00000020; // ALERT | NONALERT
+
+// Returns NtQueryInformationFile(FileModeInformation) flags for `file`, or 0 on failure.
+static ULONG file_mode_flags(HANDLE file) {
     const int FILE_MODE_INFORMATION_CLASS = 16;
-    const ULONG SYNCHRONOUS_IO = 0x00000010 | 0x00000020; // FILE_SYNCHRONOUS_IO_ALERT, _NONALERT
-    static QueryFn query = (QueryFn)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationFile");
-    IoStatus io;
+    NtQueryInformationFileFn query = (NtQueryInformationFileFn)g_nt_query_info_file;
+    if (!query) {
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        void* fn = ntdll ? (void*)GetProcAddress(ntdll, "NtQueryInformationFile") : nullptr;
+        if (fn) {
+            InterlockedCompareExchangePointer(&g_nt_query_info_file, fn, nullptr);
+            query = (NtQueryInformationFileFn)fn;
+        }
+    }
+    FileIoStatus io = {};
     ULONG mode = 0;
-    return query && query(file, &io, &mode, sizeof(mode), FILE_MODE_INFORMATION_CLASS) >= 0 &&
-           (mode & SYNCHRONOUS_IO);
+    if (!query || query(file, &io, &mode, sizeof(mode), FILE_MODE_INFORMATION_CLASS) < 0)
+        return 0;
+    return mode;
 }
 
 // The kernel reads and writes title buffers without faulting them in, so their pages are backed
@@ -133,9 +149,11 @@ static bool synchronous_handle(HANDLE file) {
 // memory is unprotected instead.
 static BOOL WINAPI hk_ReadFile(HANDLE file, LPVOID buffer, DWORD size, LPDWORD read,
                                LPOVERLAPPED overlapped) {
+    ULONG mode = file_mode_flags(file);
+    bool is_sync = !overlapped || (mode & k_file_synchronous_io) != 0;
     BOOL ok = FALSE;
     bool done = false;
-    if (size && mem_is_tracked(buffer) && (!overlapped || synchronous_handle(file))) {
+    if (size && mem_is_tracked(buffer) && is_sync) {
         // Page aligned, as unbuffered reads need sector-aligned buffers.
         void* bounce = VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
         if (bounce) {
@@ -156,11 +174,73 @@ static BOOL WINAPI hk_ReadFile(HANDLE file, LPVOID buffer, DWORD size, LPDWORD r
         ok = ReadFile(file, buffer, size, read, overlapped);
     }
     DWORD error = GetLastError();
+    if (!ok && error == ERROR_INVALID_PARAMETER && size && size <= (64u << 20) &&
+        (mode & k_file_no_intermediate_buffering) && is_sync) {
+        u64 offset = 0;
+        bool have_offset = false;
+        if (overlapped) {
+            offset = ((u64)overlapped->OffsetHigh << 32) | overlapped->Offset;
+            have_offset = true;
+        } else {
+            LARGE_INTEGER zero = {};
+            LARGE_INTEGER cur = {};
+            if (SetFilePointerEx(file, zero, &cur, FILE_CURRENT)) {
+                offset = (u64)cur.QuadPart;
+                have_offset = true;
+            }
+        }
+        if (have_offset) {
+            u64 aligned_offset = offset & ~4095ull;
+            u32 lead = (u32)(offset - aligned_offset);
+            usize aligned_size = ((usize)lead + size + 4095u) & ~4095u;
+            void* bounce = VirtualAlloc(nullptr, aligned_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            if (bounce) {
+                OVERLAPPED ov = {};
+                ov.Offset = (DWORD)aligned_offset;
+                ov.OffsetHigh = (DWORD)(aligned_offset >> 32);
+                DWORD got = 0;
+                BOOL rok = ReadFile(file, bounce, (DWORD)aligned_size, &got, &ov);
+                DWORD rerr = GetLastError();
+                if (rok || (rerr == ERROR_HANDLE_EOF && got > lead)) {
+                    DWORD copied = got > lead ? (got - lead < size ? got - lead : size) : 0;
+                    memcpy(buffer, (const u8*)bounce + lead, copied);
+                    if (!overlapped) {
+                        LARGE_INTEGER next = {};
+                        next.QuadPart = (LONGLONG)(offset + copied);
+                        SetFilePointerEx(file, next, nullptr, FILE_BEGIN);
+                    } else {
+                        overlapped->Internal = 0;
+                        overlapped->InternalHigh = copied;
+                        if (overlapped->hEvent)
+                            SetEvent(overlapped->hEvent);
+                    }
+                    if (read)
+                        *read = copied;
+                    ok = TRUE;
+                    error = ERROR_SUCCESS;
+                    if (InterlockedIncrement(&g_read_bounced_logged) <= 8)
+                        LOG_I("file",
+                              "ReadFile(%p, %u bytes at 0x%llx into %p): bounced unaligned unbuffered read "
+                              "(%u bytes)",
+                              file, size, offset, buffer, copied);
+                } else {
+                    error = rerr;
+                }
+                VirtualFree(bounce, 0, MEM_RELEASE);
+                SetLastError(error);
+            }
+        }
+    }
     if (!ok && error != ERROR_IO_PENDING && error != ERROR_HANDLE_EOF) {
-        static volatile long logged = 0;
-        if (InterlockedIncrement(&logged) <= 16)
-            LOG_W("file", "ReadFile(%p, %u bytes into %p%s) failed (%lu)", file, size, buffer,
-                  overlapped ? ", overlapped" : "", error);
+        if (InterlockedIncrement(&g_read_fail_logged) <= 16) {
+            wchar_t path_buf[PATH_CAP] = {};
+            DWORD path_len = GetFinalPathNameByHandleW(file, path_buf, PATH_CAP, FILE_NAME_NORMALIZED);
+            if (!path_len || path_len >= PATH_CAP)
+                path_buf[0] = 0;
+            u64 off = overlapped ? (((u64)overlapped->OffsetHigh << 32) | overlapped->Offset) : 0;
+            LOG_W("file", "ReadFile(%p, %u bytes into %p%s, off=0x%llx, mode=0x%lx, path=%ls) failed (%lu)",
+                  file, size, buffer, overlapped ? ", overlapped" : "", off, mode, path_buf, error);
+        }
         SetLastError(error);
     }
     return ok;
