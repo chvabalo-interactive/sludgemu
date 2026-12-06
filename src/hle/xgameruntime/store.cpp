@@ -187,6 +187,23 @@ static bool WINAPI XStoreUnregisterGameLicenseChanged(RuntimeSelf, void* context
     return true;
 }
 
+static HRESULT WINAPI XStoreRegisterPackageLicenseLost(RuntimeSelf, void* license, void* queue,
+                                                       void* cb_context, void* callback, u64* token) {
+    (void)queue;
+    (void)cb_context;
+    if (!license || !callback || !token)
+        return E_INVALIDARG;
+    *token = (u64)InterlockedIncrement64(&g_license_changed_token);
+    return S_OK;
+}
+
+static bool WINAPI XStoreUnregisterPackageLicenseLost(RuntimeSelf, void* license, u64 token, bool wait) {
+    (void)license;
+    (void)token;
+    (void)wait;
+    return true;
+}
+
 } // namespace
 
 // --- interface tables ----------------------------------------------------------------------------
@@ -262,8 +279,8 @@ static const RuntimeMethod k_XStore_methods[] = {
     {65, "XStoreQueryPackageIdentifier", nullptr},
     {66, "XStoreRegisterGameLicenseChanged", (void*)&XStoreRegisterGameLicenseChanged},
     {67, "XStoreUnregisterGameLicenseChanged", (void*)&XStoreUnregisterGameLicenseChanged},
-    {68, "XStoreRegisterPackageLicenseLost", nullptr},
-    {69, "XStoreUnregisterPackageLicenseLost", nullptr},
+    {68, "XStoreRegisterPackageLicenseLost", (void*)&XStoreRegisterPackageLicenseLost},
+    {69, "XStoreUnregisterPackageLicenseLost", (void*)&XStoreUnregisterPackageLicenseLost},
     {70, "XStoreIsAvailabilityPurchasable", nullptr},
     {71, "XStoreAcquireLicenseForDurablesAsync", (void*)&XStoreAcquireLicenseForDurablesAsync},
     {72, "XStoreAcquireLicenseForDurablesResult", (void*)&XStoreAcquireLicenseForDurablesResult},
