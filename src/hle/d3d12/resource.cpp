@@ -657,6 +657,18 @@ static HRESULT WINAPI resource_map(ConsoleResource* self, UINT subresource, cons
         LOG_W("d3d12", "ID3D12Resource::Map: subresource %u not supported", subresource);
         return E_INVALIDARG;
     }
+    // What the GPU writes into a texture stays in its desktop texture: its title memory, which the CPU
+    // reads through this pointer, doesn't get it.
+    const u32 written = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+                        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    static volatile LONG reported;
+    if (self->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && (self->desc.Flags & written) &&
+        InterlockedIncrement(&reported) <= 32)
+        LOG_W("d3d12",
+              "ID3D12Resource::Map of a texture the GPU writes (%llux%u, format %u, flags 0x%x, at 0x%llx): "
+              "the CPU reads title memory, which GPU writes don't reach",
+              (unsigned long long)self->desc.Width, self->desc.Height, (u32)self->desc.Format,
+              (u32)self->desc.Flags, (unsigned long long)self->gpu_address);
     if (data)
         *data = (void*)self->gpu_address;
     return S_OK;
