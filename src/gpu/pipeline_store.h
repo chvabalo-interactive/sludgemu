@@ -63,6 +63,10 @@ enum PipelineOrigin : u8 {
                          // (deleted); compiled
 };
 
+// Returned when the GPU driver raises an access violation while compiling a pipeline (caught by SEH
+// around Create*PipelineState so callers can fall back to compiling through HLSL/DXC).
+#define PIPELINE_E_DRIVER_CRASH ((HRESULT)0xE0534C44L)
+
 // Makes a pipeline with `create(context, cached)`, which creates it from its description (`digest`) with
 // `cached` as its cached blob (empty: compile): first from the blob kept for `key` (0: none), then without,
 // keeping the blob of a pipeline compiled. Returns what the last create returned.

@@ -414,11 +414,22 @@ struct ComputeMake {
     D3D12_COMPUTE_PIPELINE_STATE_DESC desc;
 };
 
+static HRESULT call_create_compute(ID3D12Device* device, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc,
+                                   ID3D12PipelineState** out) {
+    __try {
+        return device->CreateComputePipelineState(desc, IID_PPV_ARGS(out));
+    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER
+                                                                 : EXCEPTION_CONTINUE_SEARCH) {
+        *out = nullptr;
+        return PIPELINE_E_DRIVER_CRASH;
+    }
+}
+
 static HRESULT create_compute(void* context, const D3D12_CACHED_PIPELINE_STATE& cached,
                               ID3D12PipelineState** out) {
     ComputeMake* m = (ComputeMake*)context;
     m->desc.CachedPSO = cached;
-    return m->device->CreateComputePipelineState(&m->desc, IID_PPV_ARGS(out));
+    return call_create_compute(m->device, &m->desc, out);
 }
 
 // {6f3c2a51-8d04-4b7e-9c1a-5e2d7b40f913}: the private data a root signature's digest is kept as.

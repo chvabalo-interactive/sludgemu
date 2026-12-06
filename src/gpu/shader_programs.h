@@ -123,6 +123,11 @@ ShaderWaitResult shader_program_wait(ShaderProgram* program, u64 deadline_us);
 bool shader_program_then(ShaderProgram* program, void (*run)(void* context), void* context, u64 cost = 0,
                          bool urgent = false);
 
+// Recompiles a ready direct-DXIL program through the HLSL -> DXC (-O3) path into `*out` (caller owns
+// `out->dxil` and must free it), and updates the disk shader cache on success so later runs load the
+// DXC-compiled binary directly. Used when a GPU driver crashes compiling unoptimized direct DXIL.
+bool shader_program_compile_hlsl(const ShaderProgram* program, ShaderBinary* out);
+
 // The geometry shader drawing console rectangle lists: each triangle of three rectangle corners
 // becomes the whole rectangle, for vertex shaders exporting `param_mask`. Compiled on first use and
 // kept; nullptr (logged) if it can't be.

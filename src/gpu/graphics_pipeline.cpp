@@ -395,6 +395,28 @@ struct CachedMeshStream {
     StreamPart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO, D3D12_CACHED_PIPELINE_STATE> cached;
 };
 
+static HRESULT call_create_stream(ID3D12Device2* device2, const D3D12_PIPELINE_STATE_STREAM_DESC* stream,
+                                  ID3D12PipelineState** out) {
+    __try {
+        return device2->CreatePipelineState(stream, IID_PPV_ARGS(out));
+    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER
+                                                                 : EXCEPTION_CONTINUE_SEARCH) {
+        *out = nullptr;
+        return PIPELINE_E_DRIVER_CRASH;
+    }
+}
+
+static HRESULT call_create_graphics(ID3D12Device* device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc,
+                                    ID3D12PipelineState** out) {
+    __try {
+        return device->CreateGraphicsPipelineState(desc, IID_PPV_ARGS(out));
+    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER
+                                                                 : EXCEPTION_CONTINUE_SEARCH) {
+        *out = nullptr;
+        return PIPELINE_E_DRIVER_CRASH;
+    }
+}
+
 static HRESULT create_described(void* context, const D3D12_CACHED_PIPELINE_STATE& cached,
                                 ID3D12PipelineState** out) {
     const GraphicsPipelineDesc& desc = *(const GraphicsPipelineDesc*)context;
@@ -405,11 +427,11 @@ static HRESULT create_described(void* context, const D3D12_CACHED_PIPELINE_STATE
         s.cached.value = cached;
         D3D12_PIPELINE_STATE_STREAM_DESC stream = {
             cached.CachedBlobSizeInBytes ? sizeof(s) : sizeof(s.stream), &s};
-        return g_device2->CreatePipelineState(&stream, IID_PPV_ARGS(out));
+        return call_create_stream(g_device2, &stream, out);
     }
     D3D12_GRAPHICS_PIPELINE_STATE_DESC d = desc.vertex;
     d.CachedPSO = cached;
-    return g_device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(out));
+    return call_create_graphics(g_device, &d, out);
 }
 
 static u64 digest_shader(const D3D12_SHADER_BYTECODE& code) {

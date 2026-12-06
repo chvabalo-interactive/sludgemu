@@ -958,6 +958,23 @@ static ID3D12PipelineState* make_graphics(const ConsolePipelineState* pso, const
     graphics_pipeline_describe(pso->fixed, o, pso->mesh, signature, first, ps, gs, &d);
     ID3D12PipelineState* desktop = nullptr;
     HRESULT hr = graphics_pipeline_create(d, key, &desktop, origin);
+    if (hr == PIPELINE_E_DRIVER_CRASH) {
+        LOG_W("d3d12", "driver crashed compiling %s pipeline (%s %016llx ps %016llx); retrying via HLSL/DXC",
+              pso->mesh ? "mesh" : "graphics", pso->mesh ? "ms" : "vs",
+              (unsigned long long)pso->programs[0]->key,
+              pso->programs[1] ? (unsigned long long)pso->programs[1]->key : 0ull);
+        ShaderBinary fb_first = {}, fb_ps = {};
+        bool got_first = shader_program_compile_hlsl(pso->programs[0], &fb_first);
+        bool got_ps = pso->programs[1] && shader_program_compile_hlsl(pso->programs[1], &fb_ps);
+        if (got_first || got_ps) {
+            const ShaderBinary& use_first = got_first ? fb_first : first;
+            const ShaderBinary* use_ps = got_ps ? &fb_ps : ps;
+            graphics_pipeline_describe(pso->fixed, o, pso->mesh, signature, use_first, use_ps, gs, &d);
+            hr = graphics_pipeline_create(d, key, &desktop, origin);
+            free(fb_first.dxil);
+            free(fb_ps.dxil);
+        }
+    }
     *result = hr;
     if (FAILED(hr) && hr != E_OUTOFMEMORY) // out of memory: build_variant tries again
         LOG_W("d3d12", "creating a translated %s pipeline failed (0x%08lx): %s %016llx ps %016llx",
@@ -989,6 +1006,16 @@ static ID3D12PipelineState* create_compute(const ConsolePipelineState* pso, ID3D
     d.CS = {cs.dxil, cs.dxil_size};
     ID3D12PipelineState* desktop = nullptr;
     HRESULT hr = pipeline_store_make_compute(g_device, d, key, &desktop, origin);
+    if (hr == PIPELINE_E_DRIVER_CRASH) {
+        LOG_W("d3d12", "driver crashed compiling compute pipeline (cs %016llx); retrying via HLSL/DXC",
+              (unsigned long long)pso->programs[0]->key);
+        ShaderBinary fallback = {};
+        if (shader_program_compile_hlsl(pso->programs[0], &fallback)) {
+            d.CS = {fallback.dxil, fallback.dxil_size};
+            hr = pipeline_store_make_compute(g_device, d, key, &desktop, origin);
+            free(fallback.dxil);
+        }
+    }
     *result = hr;
     if (FAILED(hr) && hr != E_OUTOFMEMORY)
         LOG_W("d3d12", "creating a translated compute pipeline failed (0x%08lx): cs %016llx",
