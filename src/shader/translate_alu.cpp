@@ -672,8 +672,16 @@ static bool emit_scalar_op(Translator& t, const RdnaInst& in) {
         write_sgpr(t, d, 0, "0u"); // hardware registers: nothing a translated program depends on
         return true;
     case OP_S_SETREG_B32:
-    case OP_S_SETREG_IMM32_B32:
-        return true; // float modes and the like
+    case OP_S_SETREG_IMM32_B32: {
+        u32 h = (u32)in.simm16 & 0xFFFFu, offset = (h >> 6) & 31u, size = (h >> 11) + 1;
+        if ((h & 63u) == 1 && offset < 8) {
+            u32 mask = (0xFFu >> (8u - (size < 8 ? size : 8))) << offset & 0xFFu;
+            const char* value = in.op == OP_S_SETREG_IMM32_B32 ? src(t, in, 0) : sgpr_data(t, d.reg);
+            emit(t, "float_mode = (float_mode & 0x%xu) | ((%s << %uu) & 0x%xu);", 0xFFu ^ mask, value,
+                 offset, mask);
+        }
+        return true;
+    }
     case OP_S_CMP_EQ_I32:
     case OP_S_CMP_LG_I32:
     case OP_S_CMP_GT_I32:
@@ -1018,6 +1026,41 @@ static bool emit_readlane_wave64(Translator& t, const RdnaInst& in) {
     return true;
 }
 
+static bool emit_relative_move(Translator& t, const RdnaInst& in) {
+    if (!check_relative_vgpr_move(t, in))
+        return false;
+    const char* m0 = sgpr_data(t, SRC_M0);
+    bool split = in.op == OP_V_MOVRELSD_2_B32;
+    u32 src = in.src[0].reg, dst = in.dst[0].reg;
+    if (relative_vgpr_src(in.op)) {
+        emit(t, "{ uint val_ = %s; switch (%s%s) {", vgpr_data(t, 0), m0, split ? " & 1023u" : "");
+        t.depth++;
+        for (u32 r = src; r < t.vgpr_count; r++)
+            emit(t, "case %uu: val_ = %s; break;", r - src, vgpr_data(t, r));
+        emit(t, "default: break;");
+        emit(t, "}");
+    } else {
+        const char* data = in.src[0].kind == OPND_VGPR && src >= t.vgpr_count ? vgpr_data(t, 0) : u(t, in, 0);
+        emit(t, "{ uint val_ = %s;", data);
+        t.depth++;
+    }
+    if (relative_vgpr_dst(in.op)) {
+        const char* index = split ? fmt(t, "((%s >> 16) & 1023u)", m0) : m0;
+        emit(t, "if (%s) switch (%s) {", exec_cond(t), index);
+        t.depth++;
+        for (u32 r = dst; r < t.vgpr_count; r++)
+            emit(t, "case %uu: %s = val_; break;", r - dst, vgpr(t, r));
+        emit(t, "default: break;");
+        t.depth--;
+        emit(t, "}");
+    } else if (dst < t.vgpr_count) {
+        vwrite(t, in, "val_");
+    }
+    t.depth--;
+    emit(t, "}");
+    return true;
+}
+
 static bool emit_vector(Translator& t, const RdnaInst& in) {
     if (in.has_dpp && (in.op == OP_V_SWAP_B32 || in.op == OP_V_READFIRSTLANE_B32 ||
                        in.op == OP_V_READLANE_B32 || in.op == OP_V_WRITELANE_B32)) {
@@ -1032,6 +1075,11 @@ static bool emit_vector(Translator& t, const RdnaInst& in) {
     case OP_V_MOV_B32:
         vwrite(t, in, u(t, in, 0));
         return true;
+    case OP_V_MOVRELD_B32:
+    case OP_V_MOVRELS_B32:
+    case OP_V_MOVRELSD_B32:
+    case OP_V_MOVRELSD_2_B32:
+        return emit_relative_move(t, in);
     case OP_V_CNDMASK_B32:
         if (in.enc == ENC_VOP3 && (in.src[0].abs || in.src[0].neg || in.src[1].abs || in.src[1].neg))
             vwrite(t, in,
@@ -1298,6 +1346,21 @@ static bool emit_vector(Translator& t, const RdnaInst& in) {
     case OP_V_CVT_F32_F16:
         vfloat(t, in, h(t, in, 0));
         return true;
+    case OP_V_CVT_F32_F64: {
+        if (in.has_dpp || in.has_sdwa || in.omod || in.clamp || in.op_sel) {
+            translator_fail(t, "%s with unsupported modifiers", rdna_op_name(in.op));
+            return false;
+        }
+        const RdnaOperand& src = in.src[0];
+        const char* lo = src.kind == OPND_LITERAL ? "0u" : src_u32(t, in, 0, TYPE_64, 0);
+        const char* hi = src.kind == OPND_LITERAL ? fmt(t, "0x%xu", src.value) : src_u32(t, in, 0, TYPE_64, 1);
+        if (src.abs)
+            hi = fmt(t, "(%s & 0x7fffffffu)", hi);
+        if (src.neg)
+            hi = fmt(t, "(%s ^ 0x80000000u)", hi);
+        vwrite(t, in, fmt(t, "narrow_f64(%s, %s, float_mode)", lo, hi));
+        return true;
+    }
     case OP_V_CVT_PKRTZ_F16_F32:
         vwrite(t, in, fmt(t, "cvt_pkrtz(%s, %s)", f(t, in, 0), f(t, in, 1)));
         return true;
@@ -1631,6 +1694,15 @@ static bool emit_vector(Translator& t, const RdnaInst& in) {
         return true;
     case OP_V_CVT_I16_F16:
         vhalf_u16(t, in, fmt(t, "(uint)clamp(f32_to_i32(%s), -32768, 32767)", h(t, in, 0)));
+        return true;
+    case OP_V_CVT_NORM_I16_F16:
+    case OP_V_CVT_NORM_U16_F16:
+        if (in.clamp || in.omod || in.op_sel) {
+            translator_fail(t, "%s with output modifiers or OPSEL", rdna_op_name(in.op));
+            return false;
+        }
+        vwrite(t, in, fmt(t, "norm_f16(%s, float_mode, %s)", h_bits(t, in, 0),
+                          in.op == OP_V_CVT_NORM_I16_F16 ? "true" : "false"));
         return true;
     case OP_V_RCP_F16:
         vhalf(t, in, fmt(t, "rcp(%s)", h(t, in, 0)));
