@@ -248,9 +248,10 @@ struct Helper {
     OVERLAPPED read;
     Reply reply;
     u32 received; // bytes of `reply` read
-    bool ready;   // said hello
-    bool stopped; // terminated by us (silent too long)
-    bool closing; // given its batch: the pipe is closed, waiting for it to end
+    bool ready;       // said hello
+    bool stopped;     // terminated by us (silent too long or exceeded compile_commit_limit)
+    bool mem_stopped; // terminated because compile_commit_limit was exceeded
+    bool closing;     // given its batch: the pipe is closed, waiting for it to end
     u32 current;  // the entry being made, or NO_ENTRY
     u32 given;    // entries handed to it
     u64 since;    // GetTickCount64 at its start or when it was handed `current`
@@ -424,7 +425,8 @@ static void helper_gone(Pool* pool, Helper* h) {
         pool->broken = true;
     }
     if (h->current != NO_ENTRY && !pool->stopping)
-        pool->desc->done(pool->desc->context, h->current, h->stopped ? WARM_HUNG : WARM_LOST, 0);
+        pool->desc->done(pool->desc->context, h->current,
+                         h->mem_stopped ? WARM_TOO_MUCH_MEMORY : h->stopped ? WARM_HUNG : WARM_LOST, 0);
     h->current = NO_ENTRY;
     end_helper(pool, h);
 }
@@ -475,7 +477,15 @@ static void on_reply(Pool* pool, Helper* h) {
             return;
         }
         h->current = NO_ENTRY;
-        d.done(d.context, r.entry, (WarmStatus)r.status, r.ms);
+        WarmStatus status = (WarmStatus)r.status;
+        if (status == WARM_LATER && d.compile_commit_limit) {
+            PROCESS_MEMORY_COUNTERS m = {};
+            m.cb = sizeof(m);
+            if (K32GetProcessMemoryInfo(h->process, &m, sizeof(m)) &&
+                m.PeakPagefileUsage > h->commit_at_hello + d.compile_commit_limit)
+                status = WARM_TOO_MUCH_MEMORY;
+        }
+        d.done(d.context, r.entry, status, r.ms);
     }
     hand_next(pool, h);
 }
@@ -501,6 +511,19 @@ static void look_at(Pool* pool, Helper* h) {
         helper_gone(pool, h);
         return;
     }
+    if (d.compile_commit_limit && h->ready && h->current != NO_ENTRY && !h->stopped) {
+        PROCESS_MEMORY_COUNTERS m = {};
+        m.cb = sizeof(m);
+        if (K32GetProcessMemoryInfo(h->process, &m, sizeof(m))) {
+            u64 above = m.PagefileUsage > h->commit_at_hello ? m.PagefileUsage - h->commit_at_hello : 0;
+            if (above > d.compile_commit_limit) {
+                h->stopped = true;
+                h->mem_stopped = true;
+                TerminateProcess(h->process, 1);
+                return;
+            }
+        }
+    }
     if (GetTickCount64() - h->since > d.silence_ms && !h->stopped) {
         // Hung in the driver (or starting): stopped, which breaks the pipe; the next look reports it.
         h->stopped = true;
@@ -520,6 +543,10 @@ bool warm_pool_run(const WarmPool& desc) {
     pool->job = CreateJobObjectW(nullptr, nullptr);
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {};
     limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (desc.compile_commit_limit) {
+        limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+        limits.ProcessMemoryLimit = (SIZE_T)(desc.compile_commit_limit + GiB(1));
+    }
     pool->write_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!pool->job || !pool->write_event ||
         !SetInformationJobObject(pool->job, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) {

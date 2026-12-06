@@ -24,6 +24,9 @@ const GpuOptions& gpu_options();
 // adapter exists.
 ID3D12Device13* gpu_device();
 IDXGIFactory6* gpu_factory();
+// Releases and recreates the desktop D3D12 device after pipeline warm-up (before any queues or title
+// D3D12 objects exist) so the driver's disk pipeline cache picks up entries written by warm-up helpers.
+bool gpu_reopen_device();
 // Whether the device does 64-bit atomics on typed views in the descriptor heap (after gpu_device()).
 bool gpu_int64_image_atomics();
 // Whether the device loads `format` through typed unordered access views (after gpu_device()): typed buffer

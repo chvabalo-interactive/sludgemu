@@ -71,8 +71,9 @@ enum WarmStatus : u32 {
     WARM_BAD_SIGNATURE, // the root signature isn't accepted
     WARM_FAILED,        // the pipeline isn't accepted
     WARM_LATER, // the device was lost or out of memory: no verdict (the helper ends; a new one goes on)
-    WARM_LOST,  // the helper ended (crashed) while making it
-    WARM_HUNG,  // the helper was silent too long while making it, and was stopped
+    WARM_LOST,            // the helper ended (crashed) while making it
+    WARM_HUNG,            // the helper was silent too long while making it, and was stopped
+    WARM_TOO_MUCH_MEMORY, // the helper exceeded compile_commit_limit while making it, and was stopped
 };
 
 struct WarmPool {
@@ -88,6 +89,7 @@ struct WarmPool {
     // On the calling thread, about every 100 ms and whenever its messages arrive; false stops early.
     bool (*tick)(void* context);
     void* context;
+    u64 compile_commit_limit; // 0: no per-helper compile commit cap
 };
 
 // Runs helpers until every entry has an outcome (or `tick` stops it). Returns false, logged, when no

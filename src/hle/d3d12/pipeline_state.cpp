@@ -45,6 +45,7 @@
 #include "gpu/pipeline_admission.h"
 #include "gpu/pipeline_book.h"
 #include "gpu/presenter.h"
+#include "gpu/shader_cache.h"
 #include "gpu/shader_programs.h"
 #include "gpu/shader_schedule.h"
 #include "hle/d3d12/d3d12_objects.h"
@@ -141,6 +142,10 @@ void console_pipeline_state_init() {
                                                  ARRAY_COUNT(k_pipeline_state_entries), k_pipeline_state_impl,
                                                  ARRAY_COUNT(k_pipeline_state_impl));
     g_device = gpu_device(); // opens the shader cache, which holds the variants drawn before
+    if (shader_cache_folder()[0]) {
+        u64 what[2] = {shader_cache_generation(), gpu_driver_fingerprint()};
+        warm_log_load_bad(shader_cache_folder(), book_hash(what, sizeof(what)));
+    }
     graphics_pipeline_init(g_device);
     load_known_variants();
     cold_compile_init();
@@ -1212,6 +1217,13 @@ static bool is_small_urgent_graphics(const ConsolePipelineState* pso, bool urgen
     return dxil_bytes <= 64u * 1024u;
 }
 
+static volatile long g_store_slow_streak = 0;
+static volatile long g_store_slow_warnings = 0;
+
+static bool store_loads_fast() {
+    return g_store_slow_streak < 3;
+}
+
 // Makes the desktop pipeline of an added variant with `signature`, admitted by memory
 // (gpu/pipeline_admission.h). The driver's refusals for want of memory are tried again a few times, the
 // variant still building meanwhile (draws waiting on it keep their budget); a lost device is final.
@@ -1228,7 +1240,8 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
         // through normal admission.
         bool small_urgent_graphics = attempt == 0 && is_small_urgent_graphics(pso, urgent);
         bool admitted =
-            attempt > 0 || ((!pipeline_store_has(key) || (pso->mesh && !graphics_pipeline_mesh_cached())) &&
+            attempt > 0 || ((!pipeline_store_has(key) || !store_loads_fast() ||
+                             (pso->mesh && !graphics_pipeline_mesh_cached())) &&
                             !small_urgent_graphics);
         if (admitted)
             pipeline_compile_begin(compile_priority, &want);
@@ -1248,6 +1261,29 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
         u32 driver_ms = (u32)((end.QuadPart - start.QuadPart) * 1000 / frequency.QuadPart);
         if (desktop)
             count_pipeline(pso->compute, origin, driver_ms);
+        if (desktop && origin == PIPELINE_FROM_STORE) {
+            if (driver_ms >= 500) {
+                long streak = InterlockedIncrement(&g_store_slow_streak);
+                if (streak > 64)
+                    InterlockedExchange(&g_store_slow_streak, 64);
+                if (InterlockedIncrement(&g_store_slow_warnings) <= 8)
+                    LOG_W("d3d12",
+                          "pipeline store: kept %s pipeline %016llx (programs %016llx %016llx) took %u ms "
+                          "(possible driver cache miss/recompile)",
+                          pso->compute ? "compute" : pso->mesh ? "mesh" : "graphics",
+                          (unsigned long long)key,
+                          pso->programs[0] ? (unsigned long long)pso->programs[0]->key : 0ull,
+                          pso->programs[1] ? (unsigned long long)pso->programs[1]->key : 0ull, driver_ms);
+            } else if (driver_ms < 250) {
+                InterlockedExchange(&g_store_slow_streak, 0);
+            }
+        } else if (desktop && admitted && driver_ms >= 5000) {
+            LOG_I("d3d12", "slow cold %s pipeline compile: %u ms (key %016llx, programs %016llx %016llx)",
+                  pso->compute ? "compute" : pso->mesh ? "mesh" : "graphics", driver_ms,
+                  (unsigned long long)key,
+                  pso->programs[0] ? (unsigned long long)pso->programs[0]->key : 0ull,
+                  pso->programs[1] ? (unsigned long long)pso->programs[1]->key : 0ull);
+        }
         // Times of pipelines made from the store say nothing of what compiling them costs.
         if (origin == PIPELINE_FROM_STORE)
             driver_ms = 0;
@@ -1473,7 +1509,20 @@ static void build_variant(ConsolePipelineState* pso, PipelineVariant* v, bool ur
         return;
     }
     u64 key = store_key(pso, v->outputs, serialized);
-    bool fast = (key && (!pso->mesh || graphics_pipeline_mesh_cached()) && pipeline_store_has(key)) ||
+    if (!urgent && !v->wanted && !v->held && !v->front && key && warm_log_is_bad(key)) {
+        LOG_W("d3d12",
+              "skipping background compile of %s pipeline %016llx (programs %016llx %016llx): marked bad by "
+              "pipeline warm-up",
+              pso->compute ? "compute" : pso->mesh ? "mesh" : "graphics", (unsigned long long)key,
+              pso->programs[0] ? (unsigned long long)pso->programs[0]->key : 0ull,
+              pso->programs[1] ? (unsigned long long)pso->programs[1]->key : 0ull);
+        finish_variant(v, nullptr, nullptr);
+        if (count_ahead)
+            compute_ahead_done(pso);
+        return;
+    }
+    bool fast = (key && store_loads_fast() && (!pso->mesh || graphics_pipeline_mesh_cached()) &&
+                 pipeline_store_has(key)) ||
                 is_small_urgent_graphics(pso, urgent);
     if (allow_defer && !fast && g_cold.started) {
         ColdCompileJob* cjob = (ColdCompileJob*)malloc(sizeof(ColdCompileJob));

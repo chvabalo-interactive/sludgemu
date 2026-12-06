@@ -26,6 +26,7 @@
 // (book_warm_order), so the wait is spent on those the title is known to need.
 #define WARM_TITLE_WAIT_MS (180 * 1000)
 #define WARM_COMMIT_HEADROOM GiB(4) // the largest pipelines take the driver about a gigabyte each
+#define WARM_COMPILE_COMMIT_LIMIT GiB(3) // cap runaway driver shader compiles in a helper process
 // RAM per helper: one of the largest pipelines (about a gigabyte), the helper's device, and as much
 // again left to the system and the parent.
 #define WARM_MEMORY_PER_HELPER GiB(2)
@@ -144,6 +145,8 @@ static const char* status_name(WarmStatus status) {
         return "its helper process crashed";
     case WARM_HUNG:
         return "its helper process hung on it and was stopped";
+    case WARM_TOO_MUCH_MEMORY:
+        return "its helper process exceeded the compile commit limit";
     default:
         return "?";
     }
@@ -619,6 +622,7 @@ static bool run_phase(Warmup* w, ID3D12Device* device, const wchar_t* exe_path, 
         pool.batch = WARM_BATCH;
         pool.silence_ms = WARM_SILENCE_MS;
         pool.commit_headroom = WARM_COMMIT_HEADROOM;
+        pool.compile_commit_limit = WARM_COMPILE_COMMIT_LIMIT;
         pool.done = on_done;
         pool.tick = on_tick;
         pool.context = w;
@@ -724,6 +728,8 @@ void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path) {
             "failed, %u skipped, %u for next run, %u left (%u not started); %.1f s",
             c.made, c.bad, c.skipped, c.later, c.count - c.finished, g.made, g.bad, g.skipped, g.later,
             g.count - g.finished, w.graphics ? 0 : ordered_recipes, (f64)elapsed_ms(&w) / 1000.0);
+    if (open && (c.made || g.made))
+        gpu_reopen_device();
     if (!open) {
         LOG_I("gpu", "pipeline warm-up: window closed; quitting");
         log_shutdown();

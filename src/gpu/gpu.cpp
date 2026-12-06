@@ -144,6 +144,8 @@ static void CALLBACK on_debug_message(D3D12_MESSAGE_CATEGORY, D3D12_MESSAGE_SEVE
         LOG_D("d3d12dbg", "[%d] %s", id, description);
 }
 
+static DWORD g_debug_cookie = 0;
+
 // Debug layer messages go to our log, next to what the title was doing.
 static void route_debug_messages(ID3D12Device* device) {
     ID3D12InfoQueue1* queue = nullptr;
@@ -169,6 +171,8 @@ static void route_debug_messages(ID3D12Device* device) {
     if (FAILED(queue->RegisterMessageCallback(on_debug_message, D3D12_MESSAGE_CALLBACK_FLAG_NONE, nullptr,
                                               &cookie)))
         LOG_W("gpu", "cannot register for debug layer messages");
+    else
+        g_debug_cookie = cookie;
     queue->Release();
 }
 
@@ -546,6 +550,50 @@ u64 gpu_driver_fingerprint() {
 IDXGIFactory6* gpu_factory() {
     InitOnceExecuteOnce(&g_init_once, create_device, nullptr, nullptr);
     return g_factory;
+}
+
+bool gpu_reopen_device() {
+    if (!g_device || !g_adapter || g_options.device_only)
+        return false;
+    if (g_removal_wait) {
+        UnregisterWaitEx(g_removal_wait, INVALID_HANDLE_VALUE);
+        g_removal_wait = nullptr;
+    }
+    if (g_removal_fence) {
+        g_removal_fence->Release();
+        g_removal_fence = nullptr;
+    }
+    if (g_removal_event) {
+        CloseHandle(g_removal_event);
+        g_removal_event = nullptr;
+    }
+    if (g_options.debug_layer && g_debug_cookie) {
+        ID3D12InfoQueue1* queue = nullptr;
+        if (SUCCEEDED(g_device->QueryInterface(IID_PPV_ARGS(&queue)))) {
+            queue->UnregisterMessageCallback(g_debug_cookie);
+            queue->Release();
+        }
+        g_debug_cookie = 0;
+    }
+    static_samplers_rebind(nullptr);
+    ULONG rem = g_device->Release();
+    g_device = nullptr;
+    if (rem != 0)
+        LOG_W("gpu", "reopening D3D12 device after pipeline warm-up: %lu references remained on the previous device",
+              (unsigned long)rem);
+    ID3D12Device13* fresh = nullptr;
+    HRESULT hr = D3D12CreateDevice(g_adapter, D3D_FEATURE_LEVEL_12_1, IID_PPV_ARGS(&fresh));
+    if (FAILED(hr) || !fresh) {
+        LOG_E("gpu", "reopening D3D12 device after pipeline warm-up failed (0x%08lx)", (unsigned long)hr);
+        return false;
+    }
+    g_device = fresh;
+    if (g_options.debug_layer)
+        route_debug_messages(g_device);
+    watch_for_removal(g_device);
+    static_samplers_rebind(g_device);
+    LOG_I("gpu", "reopened D3D12 device after pipeline warm-up (old refs left: %lu)", (unsigned long)rem);
+    return true;
 }
 
 bool gpu_video_memory(GpuVideoMemory* out) {
