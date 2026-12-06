@@ -25,9 +25,9 @@
 // depth with stencil (whose shaders write 16-bit steps), R32 otherwise. A 32-bit float depth plane copies to
 // and from its twin as it is. No colour format holds a 24-bit depth plane (the desktop stand-in of the
 // console's 16-bit one too), so its twin reaches the plane by a draw of ours (gpu/depth_plane_pass.h), read
-// through the buffer; the plane isn't given to the twin (titles write such planes only through UAVs, their
-// draws test against them). Barriers taking part of a depth-stencil texture's planes move only the planes
-// they take. Multisampled textures keep null UAV views (logged once per format).
+// through the buffer, and the plane reaches the twin through the buffer too: copied there, converted there
+// by a dispatch of ours, copied into the twin. Barriers taking part of a depth-stencil texture's planes
+// move only the planes they take. Multisampled textures keep null UAV views (logged once per format).
 //
 // This file holds what doesn't need console objects (the decisions, barriers and copies), so tests run it;
 // hle/d3d12/resource.cpp makes the twins, barriers.cpp, views.cpp and command_list_work.cpp use them.
@@ -103,12 +103,13 @@ void depth_twin_formats(DXGI_FORMAT depth, bool steps, DXGI_FORMAT* plane, DXGI_
 bool depth_twin_plane_copies(DXGI_FORMAT depth);
 
 // The buffer a depth-stencil texture's planes are copied through: its stencil plane's subresources, then its
-// depth plane twin's, as copies lay them out (subresource i is mip + slice * mips). Textures of more
-// subresources get no twins.
+// depth plane twin's, then (where the depth plane doesn't copy to its twin as it is) its depth plane's, as
+// copies lay them out (subresource i is mip + slice * mips). Textures of more subresources get no twins.
 #define DEPTH_TWIN_THROUGH_MAX 64
 struct DepthTwinThrough {
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT stencil[DEPTH_TWIN_THROUGH_MAX];
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT plane[DEPTH_TWIN_THROUGH_MAX];
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT depth[DEPTH_TWIN_THROUGH_MAX]; // unset where the plane copies
     u32 count; // subresources of one plane
     u64 size;  // bytes
 };
@@ -138,7 +139,8 @@ enum DepthTwinCounter : u32 {
     DEPTH_TWIN_VIEWS_NULL, // UAV views of them kept null (no twin: multisampled; or a view the twin can't
                            // take)
     DEPTH_TWIN_PLANE_PASSES, // depth plane subresources drawn from their twins
-    DEPTH_TWIN_PLANES_KEPT,  // ... not given to their twins (24-bit depth planes)
+    DEPTH_TWIN_PLANES_TAKEN, // ... given to their twins by a dispatch (24-bit depth planes)
+    DEPTH_TWIN_PLANES_KEPT,  // ... not given to them (a list that can't dispatch)
     DEPTH_TWIN_COUNTER_KINDS,
 };
 void depth_twins_count(DepthTwinCounter counter);

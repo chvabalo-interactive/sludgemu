@@ -289,6 +289,8 @@ sludge_shader(sludgemu gpu/shaders/timestamp_convert.hlsl cs_main cs_6_0 timesta
 sludge_shader(sludgemu gpu/shaders/depth_plane.hlsl vs_main vs_6_0 depth_plane_vs)
 sludge_shader(sludgemu gpu/shaders/depth_plane.hlsl ps_main ps_6_0 depth_plane_steps_ps STEPS)
 sludge_shader(sludgemu gpu/shaders/depth_plane.hlsl ps_main ps_6_0 depth_plane_floats_ps)
+sludge_shader(sludgemu gpu/shaders/depth_plane_take.hlsl cs_main cs_6_0 depth_plane_take_steps_cs STEPS)
+sludge_shader(sludgemu gpu/shaders/depth_plane_take.hlsl cs_main cs_6_0 depth_plane_take_floats_cs)
 target_include_directories(sludgemu PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 
 # The shader cache generation: a hash of every source that can change what a translated program comes

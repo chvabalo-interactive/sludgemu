@@ -88,6 +88,8 @@ sludge_shader(sludgemu_tests ../src/gpu/shaders/indirect_check.hlsl cs_main cs_6
 sludge_shader(sludgemu_tests ../src/gpu/shaders/depth_plane.hlsl vs_main vs_6_0 depth_plane_vs)
 sludge_shader(sludgemu_tests ../src/gpu/shaders/depth_plane.hlsl ps_main ps_6_0 depth_plane_steps_ps STEPS)
 sludge_shader(sludgemu_tests ../src/gpu/shaders/depth_plane.hlsl ps_main ps_6_0 depth_plane_floats_ps)
+sludge_shader(sludgemu_tests ../src/gpu/shaders/depth_plane_take.hlsl cs_main cs_6_0 depth_plane_take_steps_cs STEPS)
+sludge_shader(sludgemu_tests ../src/gpu/shaders/depth_plane_take.hlsl cs_main cs_6_0 depth_plane_take_floats_cs)
 sludge_shader(sludgemu_tests shaders/indirect_test.hlsl cs_main cs_6_0 indirect_test_cs)
 sludge_shader(sludgemu_tests shaders/indirect_test.hlsl ms_main ms_6_5 indirect_test_ms)
 sludge_shader(sludgemu_tests shaders/indirect_test.hlsl vs_main vs_6_0 indirect_test_vs)

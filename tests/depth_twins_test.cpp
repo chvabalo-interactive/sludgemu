@@ -464,7 +464,7 @@ static void run_round(TwinGpu& g, DXGI_FORMAT typeless) {
 
 // --- 24-bit depth with stencil -------------------------------------------------------------------------
 
-static ID3D12Resource* make_buffer(TwinGpu& g, D3D12_HEAP_TYPE type, u64 size) {
+static ID3D12Resource* make_buffer(TwinGpu& g, D3D12_HEAP_TYPE type, u64 size, bool unordered = false) {
     D3D12_HEAP_PROPERTIES heap = {type};
     D3D12_RESOURCE_DESC1 d = {};
     d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
@@ -474,6 +474,8 @@ static ID3D12Resource* make_buffer(TwinGpu& g, D3D12_HEAP_TYPE type, u64 size) {
     d.MipLevels = 1;
     d.SampleDesc.Count = 1;
     d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    if (unordered)
+        d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     ID3D12Resource* r = nullptr;
     if (FAILED(g.device->CreateCommittedResource3(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_BARRIER_LAYOUT_UNDEFINED,
                                                   nullptr, nullptr, 0, nullptr, IID_PPV_ARGS(&r))))
@@ -537,19 +539,23 @@ static void run_round_24(TwinGpu& g) {
     bool laid = depth && plane && depth_twin_through_layout(g.device, depth->GetDesc(), plane->GetDesc(), &t);
     CHECK(laid && t.count == SUBRESOURCES);
     // Read back: the depth texture's planes (its subresources 0 to 2 * SUBRESOURCES - 1), then the stencil
-    // twin's subresources.
-    D3D12_PLACED_SUBRESOURCE_FOOTPRINT back[3 * SUBRESOURCES];
-    u64 depth_bytes = 0, twin_bytes = 0;
+    // twin's subresources, then the depth plane twin's.
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT back[4 * SUBRESOURCES];
+    u64 depth_bytes = 0, twin_bytes = 0, plane_bytes = 0;
     if (laid) {
-        D3D12_RESOURCE_DESC dd = depth->GetDesc(), sd = stencil->GetDesc();
+        D3D12_RESOURCE_DESC dd = depth->GetDesc(), sd = stencil->GetDesc(), pd = plane->GetDesc();
         g.device->GetCopyableFootprints(&dd, 0, 2 * SUBRESOURCES, 0, back, nullptr, nullptr, &depth_bytes);
-        g.device->GetCopyableFootprints(&sd, 0, SUBRESOURCES, (depth_bytes + 511) & ~511ull, back + 2 * SUBRESOURCES,
-                                        nullptr, nullptr, &twin_bytes);
+        depth_bytes = (depth_bytes + 511) & ~511ull;
+        g.device->GetCopyableFootprints(&sd, 0, SUBRESOURCES, depth_bytes, back + 2 * SUBRESOURCES, nullptr,
+                                        nullptr, &twin_bytes);
+        twin_bytes = (twin_bytes + 511) & ~511ull;
+        g.device->GetCopyableFootprints(&pd, 0, SUBRESOURCES, depth_bytes + twin_bytes, back + 3 * SUBRESOURCES,
+                                        nullptr, nullptr, &plane_bytes);
     }
-    ID3D12Resource* through = laid ? make_buffer(g, D3D12_HEAP_TYPE_DEFAULT, t.size) : nullptr;
+    ID3D12Resource* through = laid ? make_buffer(g, D3D12_HEAP_TYPE_DEFAULT, t.size, true) : nullptr;
     ID3D12Resource* upload = laid ? make_buffer(g, D3D12_HEAP_TYPE_UPLOAD, t.size) : nullptr;
     ID3D12Resource* readback =
-        laid ? make_buffer(g, D3D12_HEAP_TYPE_READBACK, ((depth_bytes + 511) & ~511ull) + twin_bytes) : nullptr;
+        laid ? make_buffer(g, D3D12_HEAP_TYPE_READBACK, depth_bytes + twin_bytes + plane_bytes) : nullptr;
     D3D12_DESCRIPTOR_HEAP_DESC dsv_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_DSV, SUBRESOURCES};
     ID3D12DescriptorHeap* dsvs = nullptr;
     bool ok = laid && stencil && through && upload && readback &&
@@ -640,8 +646,8 @@ static void run_round_24(TwinGpu& g) {
         }
     CHECK(drawn);
 
-    // The stencil plane cleared, then the barrier into unordered access: the stencil plane through the buffer
-    // into its twin (the depth plane isn't given to its twin). The depth texture is read back first.
+    // The stencil plane cleared, then the barrier into unordered access: both planes through the buffer into
+    // their twins, the depth plane converted there. The depth texture is read back first.
     D3D12_DESCRIPTOR_HEAP_DESC hd = dsvs->GetDesc();
     UINT dsv_size = g.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
     (void)hd;
@@ -677,18 +683,38 @@ static void run_round_24(TwinGpu& g) {
                            D3D12_BARRIER_LAYOUT_COPY_SOURCE);
     b[1] = texture_barrier(stencil, copy, D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_LAYOUT_COPY_SOURCE, copy,
                            D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_LAYOUT_COPY_DEST);
-    barrier(g.list, b, 2);
+    b[2] = b[1];
+    b[2].pResource = plane;
+    barrier(g.list, b, 3);
     buffer_barrier(g.list, through, copy_or_pixel, read, copy,
                    D3D12_BARRIER_ACCESS_COPY_DEST);
     depth_twin_record_buffer_copy(g.list, depth, t.count, through, t.stencil, DXGI_FORMAT_UNKNOWN, all, MIPS, true);
-    buffer_barrier(g.list, through, copy, D3D12_BARRIER_ACCESS_COPY_DEST, copy, D3D12_BARRIER_ACCESS_COPY_SOURCE);
+    depth_twin_record_buffer_copy(g.list, depth, 0, through, t.depth, DXGI_FORMAT_UNKNOWN, all, MIPS, true);
+    buffer_barrier(g.list, through, copy, D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                   D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
+    bool taken = true;
+    for (u32 i = 0; i < SUBRESOURCES; i++)
+        taken &= depth_plane_take_record(g.list, through, t.depth[i], t.plane[i], true);
+    CHECK(taken);
+    buffer_barrier(g.list, through, (D3D12_BARRIER_SYNC)(copy | D3D12_BARRIER_SYNC_COMPUTE_SHADING),
+                   (D3D12_BARRIER_ACCESS)(D3D12_BARRIER_ACCESS_COPY_DEST | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
+                   copy, D3D12_BARRIER_ACCESS_COPY_SOURCE);
     depth_twin_record_buffer_copy(g.list, stencil, 0, through, t.stencil, DXGI_FORMAT_R8_TYPELESS, all, MIPS, false);
+    depth_twin_record_buffer_copy(g.list, plane, 0, through, t.plane, DXGI_FORMAT_UNKNOWN, all, MIPS, false);
     b[0] = texture_barrier(stencil, copy, D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_LAYOUT_COPY_DEST, copy,
                            D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_LAYOUT_COPY_SOURCE);
-    barrier(g.list, b, 1);
+    b[1] = b[0];
+    b[1].pResource = plane;
+    barrier(g.list, b, 2);
     src.pResource = stencil;
     for (u32 i = 0; i < SUBRESOURCES; i++) {
         dst.PlacedFootprint = back[2 * SUBRESOURCES + i];
+        src.SubresourceIndex = i;
+        g.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    }
+    src.pResource = plane;
+    for (u32 i = 0; i < SUBRESOURCES; i++) {
+        dst.PlacedFootprint = back[3 * SUBRESOURCES + i];
         src.SubresourceIndex = i;
         g.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
     }
@@ -702,6 +728,7 @@ static void run_round_24(TwinGpu& g) {
             const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& d = back[i];
             const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& s = back[SUBRESOURCES + i];
             const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& w = back[2 * SUBRESOURCES + i];
+            const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& p = back[3 * SUBRESOURCES + i];
             for (u32 y = 0; y < d.Footprint.Height; y++)
                 for (u32 x = 0; x < d.Footprint.Width; x++) {
                     // The step as 24-bit unorm, within a unit (the float conversion rounds either way).
@@ -710,12 +737,14 @@ static void run_round_24(TwinGpu& g) {
                     u32 want = (u32)((f64)step / 65535.0 * 16777215.0 + 0.5);
                     u32 s8 = data[s.Offset + y * s.Footprint.RowPitch + x];
                     u32 t8 = data[w.Offset + y * w.Footprint.RowPitch + x];
+                    u32 taken_step = *(const u16*)(data + p.Offset + y * p.Footprint.RowPitch + x * 2);
                     bool bad = (got > want ? got - want : want - got) > 1 || s8 != stencil_value(x, y, i) ||
-                               t8 != CLEARED_STENCIL;
+                               t8 != CLEARED_STENCIL || taken_step != step;
                     if (bad && wrong++ < 4)
                         printf("depth twins (%s): subresource %u texel %u,%u: depth %06x (want %06x), stencil "
-                               "%02x (want %02x), stencil twin %02x (want %02x)\n",
-                               what, i, x, y, got, want, s8, stencil_value(x, y, i), t8, CLEARED_STENCIL);
+                               "%02x (want %02x), stencil twin %02x (want %02x), depth twin %04x (want %04x)\n",
+                               what, i, x, y, got, want, s8, stencil_value(x, y, i), t8, CLEARED_STENCIL,
+                               taken_step, step);
                 }
         }
         readback->Unmap(0, nullptr);
@@ -723,8 +752,8 @@ static void run_round_24(TwinGpu& g) {
     CHECK(wrong == 0);
     u32 errors = debug_errors(g, what);
     CHECK(errors == 0);
-    printf("depth twins (%s): twins -> planes (stencil through the buffer, depth plane drawn) and stencil -> "
-           "twin %s, debug layer errors %u\n",
+    printf("depth twins (%s): twins -> planes (stencil through the buffer, depth plane drawn) -> twins (depth "
+           "plane converted in the buffer) %s, debug layer errors %u\n",
            what, ran && !wrong ? "match" : "DIFFER", errors);
     release(dsvs), release(readback), release(upload), release(through), release(stencil), release(plane),
         release(depth);

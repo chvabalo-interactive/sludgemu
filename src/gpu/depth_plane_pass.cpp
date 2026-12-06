@@ -1,10 +1,13 @@
-// Draws depth values into a depth texture's depth plane from a buffer (see depth_plane_pass.h).
+// Draws depth values into a depth texture's depth plane from a buffer, and takes them back (see
+// depth_plane_pass.h).
 
 #include "gpu/depth_plane_pass.h"
 
 #include "common/log.h"
 #include "shaders/depth_plane_floats_ps.h"
 #include "shaders/depth_plane_steps_ps.h"
+#include "shaders/depth_plane_take_floats_cs.h"
+#include "shaders/depth_plane_take_steps_cs.h"
 #include "shaders/depth_plane_vs.h"
 
 // Depth views of the targets, in a CPU-only heap used as a ring: a view is read when the list records the
@@ -28,6 +31,12 @@ static volatile long g_next_view;
 static PlanePipeline g_pipelines[PLANE_PIPELINES];
 static u32 g_pipeline_count;
 static bool g_broken; // the root signature or the view heap couldn't be made
+
+// The dispatch taking depth planes into their twins: its root signature and pipelines (steps, floats), made
+// on first use.
+static ID3D12RootSignature* g_take_signature;
+static ID3D12PipelineState* g_take[2];
+static bool g_take_tried;
 
 // The depth format of a depth texture's own (typeless) format.
 static DXGI_FORMAT depth_view_format(DXGI_FORMAT texture) {
@@ -103,6 +112,52 @@ static ID3D12PipelineState* pipeline_for(ID3D12Device* device, DXGI_FORMAT forma
     }
     ReleaseSRWLockExclusive(&g_lock);
     return found;
+}
+
+// The take pipeline for `steps`, made on `device` on first use (one device a process); nullptr if it can't be.
+static ID3D12PipelineState* take_pipeline_for(ID3D12Device* device, bool steps) {
+    AcquireSRWLockExclusive(&g_lock);
+    if (!g_take_tried) {
+        g_take_tried = true;
+        HRESULT hr = device->CreateRootSignature(0, k_depth_plane_take_steps_cs, sizeof(k_depth_plane_take_steps_cs),
+                                                 IID_PPV_ARGS(&g_take_signature));
+        for (u32 i = 0; i < 2 && SUCCEEDED(hr); i++) {
+            D3D12_COMPUTE_PIPELINE_STATE_DESC d = {};
+            d.pRootSignature = g_take_signature;
+            d.CS = i ? D3D12_SHADER_BYTECODE{k_depth_plane_take_steps_cs, sizeof(k_depth_plane_take_steps_cs)}
+                     : D3D12_SHADER_BYTECODE{k_depth_plane_take_floats_cs, sizeof(k_depth_plane_take_floats_cs)};
+            hr = device->CreateComputePipelineState(&d, IID_PPV_ARGS(&g_take[i]));
+        }
+        if (FAILED(hr))
+            LOG_E("gpu", "cannot make the pipelines giving 24-bit depth planes to their twins (0x%08lx); UAVs of "
+                         "them read what they last wrote",
+                  (unsigned long)hr);
+    }
+    ID3D12PipelineState* found = g_take_signature ? g_take[steps ? 1 : 0] : nullptr;
+    ReleaseSRWLockExclusive(&g_lock);
+    return found;
+}
+
+bool depth_plane_take_record(ID3D12GraphicsCommandList* list, ID3D12Resource* buffer,
+                             const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& plane,
+                             const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& twin, bool steps) {
+    ID3D12Device* device = nullptr;
+    if (FAILED(list->GetDevice(IID_PPV_ARGS(&device))))
+        return false;
+    ID3D12PipelineState* pipeline = take_pipeline_for(device, steps);
+    device->Release();
+    if (!pipeline)
+        return false;
+    u32 width = plane.Footprint.Width, height = plane.Footprint.Height;
+    u32 params[6] = {(u32)plane.Offset, plane.Footprint.RowPitch, (u32)twin.Offset, twin.Footprint.RowPitch,
+                     width, height};
+    u32 columns = steps ? (width + 1) / 2 : width; // threads a row
+    list->SetPipelineState(pipeline);
+    list->SetComputeRootSignature(g_take_signature);
+    list->SetComputeRoot32BitConstants(0, 6, params, 0);
+    list->SetComputeRootUnorderedAccessView(1, buffer->GetGPUVirtualAddress());
+    list->Dispatch((columns + 7) / 8, (height + 7) / 8, 1);
+    return true;
 }
 
 bool depth_plane_pass_record(ID3D12GraphicsCommandList* list, ID3D12Resource* depth, u32 mip, u32 slice,

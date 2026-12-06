@@ -558,6 +558,7 @@ static ID3D12Resource* create_depth_twins(ConsoleResource* r, ID3D12Resource* de
         b.MipLevels = 1;
         b.SampleDesc.Count = 1;
         b.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        b.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS; // 24-bit depth planes converted in it
         D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_DEFAULT};
         HRESULT hr = stencil ? gpu_device()->CreateCommittedResource3(&heap, D3D12_HEAP_FLAG_NONE, &b,
                                                                       D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, nullptr,
