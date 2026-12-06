@@ -203,9 +203,11 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
 
     // A pipeline warm-up helper (gpu/warm_pool.h): its device as the title's process makes it, nothing else.
-    if (argc == 4 && wcscmp(argv[1], L"--warm-pipelines") == 0) {
+    if ((argc == 4 || (argc == 5 && wcscmp(argv[4], L"--gpu-dred") == 0)) &&
+        wcscmp(argv[1], L"--warm-pipelines") == 0) {
         GpuOptions helper = {};
         helper.device_only = true;
+        helper.dred = argc == 5;
         gpu_set_options(helper);
         ID3D12Device* device = gpu_device();
         int code = warm_helper_main(argv[2], argv[3], device, gpu_driver_fingerprint());

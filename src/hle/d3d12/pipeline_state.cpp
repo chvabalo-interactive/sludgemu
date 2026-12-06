@@ -1244,12 +1244,15 @@ static void count_pipeline(bool compute, PipelineOrigin origin, u32 driver_ms);
 static u64 store_key(const ConsolePipelineState* pso, const PipelineOutputs& outputs, ID3DBlob* serialized);
 static void note_graphics_pipeline(const ConsolePipelineState* pso, const PipelineOutputs& outputs,
                                    ID3DBlob* signature, u32 driver_ms);
+static void cold_compile_wake();
 
 static void variant_arm_stall(PipelineVariant* v) {
     if (v->state == VARIANT_BUILDING && InterlockedCompareExchange(&v->stall_counted, 1, 0) == 0) {
         shader_urgent_pso_begin();
-        if (v->state != VARIANT_BUILDING && InterlockedExchange(&v->stall_counted, 0) == 1)
+        if (v->state != VARIANT_BUILDING && InterlockedExchange(&v->stall_counted, 0) == 1) {
             shader_urgent_pso_end();
+            cold_compile_wake();
+        }
     }
 }
 
@@ -1260,13 +1263,19 @@ static void finish_variant(PipelineVariant* v, ID3D12PipelineState* desktop, ID3
     shader_compile_progress();
     InterlockedExchange((volatile LONG*)&v->state, desktop ? VARIANT_READY : VARIANT_FAILED);
     WakeByAddressAll((void*)&v->state);
-    if (InterlockedExchange(&v->stall_counted, 0) == 1)
+    bool stall_cleared = false;
+    if (InterlockedExchange(&v->stall_counted, 0) == 1) {
         shader_urgent_pso_end();
+        stall_cleared = true;
+    }
     // Queues holding dispatches back for it take them on (after the state, which they look at).
     if (InterlockedExchange(&v->held, 0)) {
         shader_hold_end();
         console_queues_wake();
+        stall_cleared = true;
     }
+    if (stall_cleared)
+        cold_compile_wake();
 }
 
 struct CompileWant {
@@ -1407,6 +1416,7 @@ static bool compile_compute_isolated(ConsolePipelineState* pso, u64 key, ID3DBlo
     pool.done = isolated_done_cb;
     pool.unflushed = isolated_unflushed_cb;
     pool.context = &res;
+    pool.dred = gpu_options().dred;
     bool ran = warm_pool_run(pool);
 
     AcquireSRWLockExclusive(&g_isolated_lock);
@@ -1688,6 +1698,11 @@ static void CALLBACK cold_front_cb(PTP_CALLBACK_INSTANCE, void* context) {
     run_cold_job_claimed((ColdCompileJob*)context);
 }
 
+static void cold_compile_wake() {
+    if (g_cold.started)
+        WakeAllConditionVariable(&g_cold.ready);
+}
+
 static DWORD WINAPI cold_worker_main(void*) {
     thread_opt_out_eco_qos();
     for (;;) {
@@ -1705,16 +1720,19 @@ static DWORD WINAPI cold_worker_main(void*) {
                 is_ahead = false;
                 break;
             }
-            if (g_cold.ahead_head && g_cold.ahead_active < g_cold.max_ahead) {
+            if (g_cold.ahead_head && g_cold.ahead_active < g_cold.max_ahead &&
+                !shader_translation_stall_active()) {
                 job = cold_pop(&g_cold.ahead_head, &g_cold.ahead_tail);
                 g_cold.ahead_active++;
                 is_ahead = true;
                 break;
             }
-            SleepConditionVariableSRW(&g_cold.ready, &g_cold.lock, INFINITE, 0);
+            DWORD wait_ms = (g_cold.ahead_head && g_cold.ahead_active < g_cold.max_ahead) ? 250 : INFINITE;
+            SleepConditionVariableSRW(&g_cold.ready, &g_cold.lock, wait_ms, 0);
         }
         bool more = g_cold.held_head != nullptr || g_cold.urgent_head != nullptr ||
-                    (g_cold.ahead_head != nullptr && g_cold.ahead_active < g_cold.max_ahead);
+                    (g_cold.ahead_head != nullptr && g_cold.ahead_active < g_cold.max_ahead &&
+                     !shader_translation_stall_active());
         ReleaseSRWLockExclusive(&g_cold.lock);
         if (more)
             WakeConditionVariable(&g_cold.ready);
@@ -1731,7 +1749,8 @@ static DWORD WINAPI cold_worker_main(void*) {
         if (is_ahead) {
             AcquireSRWLockExclusive(&g_cold.lock);
             g_cold.ahead_active--;
-            bool wake = g_cold.ahead_head != nullptr && g_cold.ahead_active < g_cold.max_ahead;
+            bool wake = g_cold.ahead_head != nullptr && g_cold.ahead_active < g_cold.max_ahead &&
+                        !shader_translation_stall_active();
             ReleaseSRWLockExclusive(&g_cold.lock);
             if (wake)
                 WakeConditionVariable(&g_cold.ready);
