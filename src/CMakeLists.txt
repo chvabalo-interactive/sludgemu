@@ -95,6 +95,8 @@ add_executable(sludgemu WIN32
     hle/audio/xma_tables.h
     hle/audio/xapu.cpp
     hle/audio/xdsp.cpp
+    hle/input/gameinput.h
+    hle/input/gameinput.cpp
     hle/kernel/overrides.h
     hle/kernel/module_overrides.cpp
     hle/kernel/memory_overrides.cpp
