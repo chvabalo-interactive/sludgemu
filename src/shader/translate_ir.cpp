@@ -9,12 +9,48 @@
 
 // --- registers ---------------------------------------------------------------------------------------
 
+static void write_var(IrTranslator& x, IrVar var, IrVal value) {
+    ir_var_write(x.m, var, value);
+}
+
+static u32 exec_part_for_half(const Translator& t, u32 h) {
+    return t.lanes == 2 ? (h & 1u) : lane_mask_part(t);
+}
+
+static void flush_one_lazy_vgpr(IrTranslator& x, u32 r, u32 h) {
+    TiLazyVgpr& l = x.lazy_vgpr[r][h];
+    if (!l.active)
+        return;
+    l.active = false;
+    if (l.new_val != l.old_val)
+        write_var(x, x.vgpr_var[r][h], x.sel(l.exec_cond, l.new_val, l.old_val));
+}
+
+void ti_flush_lazy_vgprs(IrTranslator& x) {
+    for (u32 i = 0; i < x.lazy_count; i++) {
+        u32 entry = x.lazy_list[i];
+        u32 r = entry >> 1, h = entry & 1;
+        flush_one_lazy_vgpr(x, r, h);
+        x.lazy_vgpr[r][h].in_list = false;
+    }
+    x.lazy_count = 0;
+}
+
 IrVal ti_sgpr(IrTranslator& x, u32 reg) {
     return ir_var_read(x.m, x.sgpr_var[reg & 127]);
 }
 
 IrVal ti_vgpr_half(IrTranslator& x, u32 reg, u32 half) {
-    return ir_var_read(x.m, x.vgpr_var[reg & 255][x.t.lanes == 2 ? half & 1 : 0]);
+    u32 r = reg & 255;
+    u32 h = x.t.lanes == 2 ? (half & 1u) : 0u;
+    TiLazyVgpr& l = x.lazy_vgpr[r][h];
+    if (l.active) {
+        IrVal cur_exec = ti_sgpr(x, SRC_EXEC_LO + exec_part_for_half(x.t, h));
+        if (x.lazy_vgpr_ok && l.exec_val == cur_exec)
+            return l.new_val;
+        flush_one_lazy_vgpr(x, r, h);
+    }
+    return ir_var_read(x.m, x.vgpr_var[r][h]);
 }
 
 IrVal ti_vgpr(IrTranslator& x, u32 reg) {
@@ -23,10 +59,6 @@ IrVal ti_vgpr(IrTranslator& x, u32 reg) {
 
 IrVal ti_spill(IrTranslator& x, u32 slot, u32 lane) {
     return ir_var_read(x.m, x.spill_var[slot][lane & 63]);
-}
-
-static void write_var(IrTranslator& x, IrVar var, IrVal value) {
-    ir_var_write(x.m, var, value);
 }
 
 bool ti_sgpr_is_mask(IrTranslator& x, u32 reg) {
@@ -365,14 +397,19 @@ IrVal ti_float_result(IrTranslator& x, const RdnaInst& in, IrVal value) {
 
 void ti_write_vgpr(IrTranslator& x, const RdnaInst& in, u32 reg, IrVal value) {
     Translator& t = x.t;
-    IrVar var = x.vgpr_var[reg & 255][t.lanes == 2 ? t.half & 1 : 0];
-    IrVal old = ir_var_read(x.m, var);
+    u32 r = reg & 255;
+    u32 h = t.lanes == 2 ? (t.half & 1u) : 0u;
+    IrVar var = x.vgpr_var[r][h];
+    TiLazyVgpr& l = x.lazy_vgpr[r][h];
     const RdnaOperand& d = in.dst[0];
     u32 at = (reg - d.reg) & 255;
     bool in_destination = d.kind == OPND_VGPR && at < (d.count ? d.count : 1u);
     if (in_destination && at < 32)
         t.lane_written |= 1u << at;
     if (in.has_sdwa && in.sdwa.dst_sel != SDWA_DWORD) {
+        if (l.active)
+            flush_one_lazy_vgpr(x, r, h);
+        IrVal old = ir_var_read(x.m, var);
         u32 sel = in.sdwa.dst_sel;
         u32 shift = sel <= SDWA_BYTE_3 ? sel * 8 : (sel - SDWA_WORD_0) * 16;
         u32 width = sel <= SDWA_BYTE_3 ? 8 : 16;
@@ -388,20 +425,57 @@ void ti_write_vgpr(IrTranslator& x, const RdnaInst& in, u32 reg, IrVal value) {
             value = bits;
         }
     }
-    if (value == old)
-        return; // a move onto itself
     if (t.write_all_lanes) {
         // The lanes outside EXEC are never read again (see translate_lanes.cpp): write them all, so
         // that the old value dies here. Only the destination the analysis knows may be written so.
         if (!in_destination || t.dpp_has_mask)
             t.lane_check_failed = true;
-        write_var(x, var, value);
+        l.active = false;
+        IrVal cur = ir_var_read(x.m, var);
+        if (value != cur)
+            write_var(x, var, value);
         return;
     }
     if (x.guard_join != IR_NO_BLOCK) {
-        write_var(x, var, value); // only the guarded lanes run here
+        l.active = false;
+        IrVal cur = ir_var_read(x.m, var);
+        if (value != cur)
+            write_var(x, var, value); // only the guarded lanes run here
         return;
     }
+    if (x.lazy_vgpr_ok && !t.dpp_has_mask && !in.has_sdwa) {
+        IrVal exec_val = ti_sgpr(x, SRC_EXEC_LO + lane_mask_part(t));
+        u64 c;
+        if (!ir_const_value(x.m, exec_val, &c)) {
+            if (l.active && l.exec_val == exec_val) {
+                if (value == l.old_val)
+                    l.active = false;
+                else
+                    l.new_val = value;
+                return;
+            }
+            if (l.active)
+                flush_one_lazy_vgpr(x, r, h);
+            IrVal old = ir_var_read(x.m, var);
+            if (value == old)
+                return;
+            l.old_val = old;
+            l.exec_val = exec_val;
+            l.exec_cond = x.ne(exec_val, x.k(0));
+            l.new_val = value;
+            l.active = true;
+            if (!l.in_list) {
+                l.in_list = true;
+                x.lazy_list[x.lazy_count++] = (u16)((r << 1) | h);
+            }
+            return;
+        }
+    }
+    if (l.active)
+        flush_one_lazy_vgpr(x, r, h);
+    IrVal old = ir_var_read(x.m, var);
+    if (value == old)
+        return; // a move onto itself
     IrVal cond = ti_exec_cond(x);
     if (t.dpp_has_mask)
         cond = x.land(cond, x.dpp_enable);
@@ -417,6 +491,8 @@ void ti_write_sgpr(IrTranslator& x, const RdnaOperand& dst, u32 part, IrVal valu
         return;
     }
     u32 reg = (dst.reg + part) & 127;
+    if (reg == SRC_EXEC_LO || reg == SRC_EXEC_HI)
+        ti_flush_lazy_vgprs(x);
     if (t.exec_bits && (reg == SRC_EXEC_LO || reg == SRC_EXEC_HI))
         value = ti_lane_mask(x, value);
     write_var(x, x.sgpr_var[reg], value);
@@ -438,6 +514,7 @@ IrVal ti_scc(IrTranslator& x) {
 // --- guards ------------------------------------------------------------------------------------------
 
 void ti_begin_guard(IrTranslator& x, IrVal cond) {
+    ti_flush_lazy_vgprs(x);
     if (x.guard_join != IR_NO_BLOCK) {
         translator_fail(x.t, "IR: nested guard at 0x%x", x.t.inst_offset);
         return;
@@ -911,6 +988,54 @@ static void emit_lanes(IrTranslator& x, const RdnaInst& in) {
     x.hoisted_count = 0;
 }
 
+static bool inst_writes_exec(const RdnaInst& in) {
+    for (u32 d = 0; d < 2; d++)
+        if (in.dst[d].kind == OPND_SPECIAL &&
+            (in.dst[d].reg == SRC_EXEC_LO || in.dst[d].reg == SRC_EXEC_HI))
+            return true;
+    if ((in.op >= OP_S_AND_SAVEEXEC_B64 && in.op <= OP_S_ANDN2_WREXEC_B64) ||
+        (in.op >= OP_S_AND_SAVEEXEC_B32 && in.op <= OP_S_ANDN2_WREXEC_B32))
+        return true;
+    return in.op == OP_S_WQM_B32 || in.op == OP_S_WQM_B64 || in.op == OP_S_QUADMASK_B32 ||
+           in.op == OP_S_QUADMASK_B64;
+}
+
+static bool is_pure_lane_local_valu(const RdnaInst& in) {
+    if (in.has_dpp || in.has_sdwa || inst_writes_exec(in))
+        return false;
+    RdnaEncoding base = rdna_op_encoding(in.op);
+    if (base != ENC_VOP1 && base != ENC_VOP2 && base != ENC_VOPC && base != ENC_VOP3 && base != ENC_VOP3P)
+        return false;
+    switch (in.op) {
+    case OP_V_READFIRSTLANE_B32:
+    case OP_V_READLANE_B32:
+    case OP_V_WRITELANE_B32:
+    case OP_V_SWAP_B32:
+    case OP_V_PERMLANE16_B32:
+    case OP_V_PERMLANEX16_B32:
+    case OP_V_DIV_SCALE_F32:
+    case OP_V_DIV_SCALE_F64:
+        return false;
+    default:
+        break;
+    }
+    if (base == ENC_VOPC && strstr(rdna_op_name(in.op), "_cmpx_") != nullptr)
+        return false;
+    return true;
+}
+
+static bool is_scalar_non_exec(const RdnaInst& in) {
+    if (inst_writes_exec(in))
+        return false;
+    RdnaEncoding base = rdna_op_encoding(in.op);
+    if (base == ENC_SOP1 || base == ENC_SOP2 || base == ENC_SOPC || base == ENC_SOPK || base == ENC_SMEM)
+        return true;
+    if (base == ENC_SOPP)
+        return in.op == OP_S_NOP || in.op == OP_S_WAITCNT || in.op == OP_S_WAITCNT_VSCNT ||
+               in.op == OP_S_WAITCNT_DEPCTR;
+    return false;
+}
+
 void ti_emit_one(IrTranslator& x, u32 i) {
     Translator& t = x.t;
     const RdnaInst& in = t.program.insts[i];
@@ -920,10 +1045,16 @@ void ti_emit_one(IrTranslator& x, u32 i) {
     t.write_all_lanes = t.lane_write[i] != 0;
     t.lane_written = 0;
     x.scc_live = x.scc_live_after[i] != 0;
+    bool pure_valu = (x.guard_join == IR_NO_BLOCK) && is_pure_lane_local_valu(in);
+    bool keep_lazy = pure_valu || ((x.guard_join == IR_NO_BLOCK) && is_scalar_non_exec(in));
+    if (!keep_lazy)
+        ti_flush_lazy_vgprs(x);
+    x.lazy_vgpr_ok = pure_valu;
     if (!t.exact || whole_wave(t, in))
         ti_emit_instruction(x, in);
     else
         emit_lanes(x, in);
+    x.lazy_vgpr_ok = false;
     t.write_all_lanes = false;
     if (x.guard_join != IR_NO_BLOCK) {
         translator_fail(t, "IR: %s at 0x%x left a guard open", rdna_op_name(in.op), in.offset);
@@ -1037,12 +1168,15 @@ static void emit_block_body(IrTranslator& x, u32 b) {
     t.tags = t.block_entry[b];
     x.block = b;
     x.lds_written = x.lds_written_at[b] != 0;
+    x.lazy_count = 0;
+    x.lazy_vgpr_ok = false;
     for (u32 i = blk.first; i < blk.end && !t.failed;) {
         // Reads whose view a descriptor's kind decides go in runs under one branch on it, image loads,
         // stores and gathers in runs under one branch on the type of value their view holds.
         if (!ti_emit_view_region(x, i, blk.end, &i) && !ti_emit_element_region(x, i, blk.end, &i))
             ti_emit_one(x, i++);
     }
+    ti_flush_lazy_vgprs(x);
 }
 
 // --- control flow ------------------------------------------------------------------------------------
