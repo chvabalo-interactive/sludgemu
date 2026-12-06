@@ -210,6 +210,8 @@ void pipeline_book_close();
 
 // The longest creation recorded for the identity (0: none).
 u32 pipeline_book_driver_ms(u64 identity);
+// Whether the book has any compute entry for the identity (cheap: no file access).
+bool pipeline_book_has_identity(u64 identity);
 // Whether noting the root signature (`size` bytes serialized) would add it: false while the book isn't
 // open, or for one too large to store.
 bool pipeline_book_needs_signature(u64 hash, u32 size);

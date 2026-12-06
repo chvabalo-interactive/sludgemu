@@ -414,6 +414,8 @@ static void watch_for_removal(ID3D12Device* device) {
 
 // --- device ------------------------------------------------------------------------------------------
 
+static u64 driver_fingerprint_locked();
+
 static BOOL CALLBACK create_device(PINIT_ONCE, void*, void**) {
     if (g_options.debug_layer) {
         ID3D12Debug* debug = nullptr;
@@ -504,19 +506,14 @@ static BOOL CALLBACK create_device(PINIT_ONCE, void*, void**) {
     // Static samplers in the order earlier runs met them, the layer's own first, before anything creates a
     // root signature: pipelines then compile as they did in the warm-up's helpers (gpu/static_samplers.h).
     static_samplers_open(g_device, shader_cache_root(), true);
-    pipeline_store_open(gpu_driver_fingerprint());
+    pipeline_store_open(driver_fingerprint_locked());
     usize present_size = 0;
     const void* present = presenter_root_signature(&present_size);
     static_samplers_note_signature(present, present_size);
     return TRUE;
 }
 
-ID3D12Device13* gpu_device() {
-    InitOnceExecuteOnce(&g_init_once, create_device, nullptr, nullptr);
-    return g_device;
-}
-
-u64 gpu_driver_fingerprint() {
+static u64 driver_fingerprint_locked() {
     if (!g_adapter)
         return 0;
     DXGI_ADAPTER_DESC1 desc = {};
@@ -534,6 +531,16 @@ u64 gpu_driver_fingerprint() {
         for (usize i = 0; i < sizes[k]; i++)
             h = (h ^ bytes[k][i]) * 0x100000001b3ull;
     return h;
+}
+
+ID3D12Device13* gpu_device() {
+    InitOnceExecuteOnce(&g_init_once, create_device, nullptr, nullptr);
+    return g_device;
+}
+
+u64 gpu_driver_fingerprint() {
+    InitOnceExecuteOnce(&g_init_once, create_device, nullptr, nullptr);
+    return driver_fingerprint_locked();
 }
 
 IDXGIFactory6* gpu_factory() {

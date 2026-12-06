@@ -43,6 +43,7 @@ struct Warmup {
     BookPipeline* entries; // compute pipelines, in the order handed out (list order)
     BookRecipe* recipes;   // graphics pipelines, the same
     WarmCounts counts[2];  // compute, graphics
+    u32 dispatched, dispatched_done; // compute: known-dispatched pipelines handed to helpers and finished
     // Translating the programs this generation's shader cache lacks, before any pipeline is made.
     bool translating;
     u32 programs, programs_done;
@@ -161,6 +162,8 @@ static void on_done(void* context, u32 index, WarmStatus status, u32 ms) {
         program = w->entries[index].program;
     }
     c.finished++;
+    if (!w->graphics && (w->entries[index].flags & BOOK_DISPATCHED))
+        w->dispatched_done++;
     if (status == WARM_MADE) {
         c.made++; // kept in the pipeline store by the helper
         // The time of a cold compile, which the book keeps the longest of (slow pipelines are scheduled
@@ -224,12 +227,14 @@ static bool on_tick(void* context) {
             w->title_finished = progress;
         }
     }
-    // Translating compute programs isn't cut short: the title's dispatches would wait for them anyway.
-    // Graphics programs are only built ahead, as their pipelines are.
-    if ((!w->translating || w->graphics) && !w->out_of_time && elapsed_ms(w) >= WARM_TITLE_WAIT_MS) {
+    // Translating compute programs and making compute pipelines earlier runs dispatched aren't cut short:
+    // the title's dispatches wait for them (and large ones can exceed title GPU watchdogs). Graphics
+    // programs and undispatched compute pipelines are cut off at WARM_TITLE_WAIT_MS and continue next run.
+    bool must_finish = !w->graphics && (w->translating || w->dispatched_done < w->dispatched);
+    if (!must_finish && !w->out_of_time && elapsed_ms(w) >= WARM_TITLE_WAIT_MS) {
         w->out_of_time = true;
         LOG_I("gpu", "pipeline warm-up: the title starts after %u s; the rest waits for the next run",
-              WARM_TITLE_WAIT_MS / 1000);
+              elapsed_ms(w) / 1000);
     }
     return !w->closed && !w->out_of_time;
 }
@@ -590,6 +595,10 @@ static bool run_phase(Warmup* w, ID3D12Device* device, const wchar_t* exe_path, 
             processes = count;
         if (processes == 0)
             processes = 1;
+        if (!w->graphics) {
+            w->dispatched = dispatched;
+            w->dispatched_done = 0;
+        }
         w->counts[w->graphics].count = count;
         if (w->graphics)
             LOG_I(

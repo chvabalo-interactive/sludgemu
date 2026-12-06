@@ -28,6 +28,12 @@ void test_pipeline_admission() {
     CHECK(pipeline_compile_admissible(GiB(64), 4, reserve, floor, COMPILE_HELD, 5, 0, 3));
     // Younger held compiles running don't keep an older one waiting.
     CHECK(pipeline_compile_admissible(0, 4, reserve, floor, COMPILE_HELD, 2, 0, 3));
+    // A second held compile uses half the floor so back-to-back held dispatches overlap under moderate RAM,
+    // while non-held compiles still require the full floor.
+    CHECK(pipeline_compile_admissible(reserve + floor / 2, 1, reserve, floor, COMPILE_HELD, 5, 0, 3));
+    CHECK(!pipeline_compile_admissible(reserve + floor / 2 - 1, 1, reserve, floor, COMPILE_HELD, 5, 0, 3));
+    CHECK(!pipeline_compile_admissible(reserve + floor / 2, 1, reserve, floor, COMPILE_WANTED,
+                                       PIPELINE_NO_HELD_RANK, 0, 3));
 
     // The gate: begin and end balance, and a lone compile is never held back.
     pipeline_compile_begin(nullptr, nullptr);

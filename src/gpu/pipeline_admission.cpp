@@ -16,7 +16,8 @@ bool pipeline_compile_admissible(u64 available, u32 running, u64 reserve, u64 fl
     if (running == 0 || (priority == COMPILE_HELD && rank < oldest_held))
         return true;
     u64 reserved = (u64)running * reserve;
-    return available > reserved && available - reserved >= floor;
+    u64 need_floor = priority == COMPILE_HELD ? floor / 2 : floor;
+    return available > reserved && available - reserved >= need_floor;
 }
 
 static SRWLOCK g_lock = SRWLOCK_INIT;

@@ -184,7 +184,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
         GpuOptions helper = {};
         helper.device_only = true;
         gpu_set_options(helper);
-        return warm_helper_main(argv[2], argv[3], gpu_device(), gpu_driver_fingerprint());
+        ID3D12Device* device = gpu_device();
+        return warm_helper_main(argv[2], argv[3], device, gpu_driver_fingerprint());
     }
 
     Options opt;

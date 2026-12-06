@@ -895,6 +895,13 @@ u32 pipeline_book_driver_ms(u64 identity) {
     return ms;
 }
 
+bool pipeline_book_has_identity(u64 identity) {
+    AcquireSRWLockShared(&g_book.lock);
+    bool has = g_book.open && has_identity(&g_book.book, identity);
+    ReleaseSRWLockShared(&g_book.lock);
+    return has;
+}
+
 bool pipeline_book_needs_signature(u64 hash, u32 size) {
     if (!size || size > BOOK_SIGNATURE_MAX)
         return false;

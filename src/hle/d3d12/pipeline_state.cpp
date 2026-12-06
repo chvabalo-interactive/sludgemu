@@ -1080,7 +1080,9 @@ static PipelineVariant* add_variant(ConsolePipelineState* pso, const PipelineOut
     return v;
 }
 
-static void note_compute_pipeline(ConsolePipelineState* pso, ID3DBlob* signature, u32 driver_ms);
+static void note_compute_pipeline(ConsolePipelineState* pso, ID3DBlob* signature, u32 driver_ms,
+                                  u32 flags = 0);
+static void note_compute_pipeline_now(ConsolePipelineState* pso, u32 flags);
 static void count_pipeline(bool compute, PipelineOrigin origin, u32 driver_ms);
 static u64 store_key(const ConsolePipelineState* pso, const PipelineOutputs& outputs, ID3DBlob* serialized);
 static void note_graphics_pipeline(const ConsolePipelineState* pso, const PipelineOutputs& outputs,
@@ -1211,6 +1213,8 @@ static void build_variant(ConsolePipelineState* pso, PipelineVariant* v, bool ur
     ID3DBlob* serialized = nullptr;
     ID3D12RootSignature* signature =
         console_root_signature_desktop(pso->root_signature, sets, set_count, &serialized);
+    if (signature && serialized && pso->compute)
+        note_compute_pipeline(pso, serialized, 0);
     ID3D12PipelineState* desktop = signature ? compile_variant(pso, v, signature, serialized, urgent) : nullptr;
     finish_variant(v, desktop, signature);
 }
@@ -1467,8 +1471,11 @@ static ID3D12PipelineState* wait_for_pipeline(ConsolePipelineState* pso, const P
             r = SHADER_WAIT_FAILED;
         } else if (v->state == VARIANT_BUILDING) {
             // A dispatch's pipeline is known from now on, as in console_pipeline_request.
-            if (pso->compute)
+            if (pso->compute) {
                 remember_variant(pso, key, true);
+                if (!pso->dispatch_book_noted && !InterlockedExchange(&pso->dispatch_book_noted, 1))
+                    note_compute_pipeline_now(pso, BOOK_DISPATCHED);
+            }
             // One built ahead is made at background speed (urgent jobs run at full speed already), and
             // may be waiting for memory behind those something waits for.
             v->wanted = true;
@@ -1594,6 +1601,8 @@ PipelineAvailability console_pipeline_request(ConsolePipelineState* pso, Pipelin
         // Known from now on, not once made: a run that ends before the driver is done (the title's
         // watchdog, a lost device) would otherwise leave it at the back of the next run's queue again.
         remember_variant(pso, key, true);
+        if (!pso->dispatch_book_noted && !InterlockedExchange(&pso->dispatch_book_noted, 1))
+            note_compute_pipeline_now(pso, BOOK_DISPATCHED);
         // One built ahead is made at background speed (urgent jobs run at full speed already).
         v->wanted = true;
         if (v->builder)
@@ -1750,8 +1759,12 @@ static void book_job(void* context) {
     free(job);
 }
 
-// Queues a note for the book, which writes its file: in the background (the write may block, and this
-// may be a title thread or a worker whose next job a draw waits for).
+static void CALLBACK book_job_tp(PTP_CALLBACK_INSTANCE, void* context) {
+    book_job(context);
+}
+
+// Queues a note for the book, which writes its file: off title and shader worker threads so tiny appends
+// never block the title and never starve behind long background pipeline compiles.
 static void queue_book_note(const BookPipeline& entry, const void* blob, u32 blob_size) {
     // A signature the book lacks is noted even when the entry is known (an earlier note of it was lost).
     bool new_signature = blob && pipeline_book_needs_signature(entry.signature, blob_size);
@@ -1766,13 +1779,13 @@ static void queue_book_note(const BookPipeline& entry, const void* blob, u32 blo
     job->blob_size = blob ? blob_size : 0;
     if (job->blob_size)
         memcpy(job + 1, blob, blob_size);
-    if (!gpu_job_queue_background(book_job, job))
+    if (!TrySubmitThreadpoolCallback(book_job_tp, job, nullptr) && !gpu_job_queue(book_job, job))
         free(job);
 }
 
-// A desktop compute pipeline was made, the driver taking `driver_ms`. Runs on the worker that made it,
-// before the variant is published (dispatches read book_signature after that).
-static void note_compute_pipeline(ConsolePipelineState* pso, ID3DBlob* signature, u32 driver_ms) {
+// A desktop compute pipeline (created, dispatched, or made with `driver_ms`).
+static void note_compute_pipeline(ConsolePipelineState* pso, ID3DBlob* signature, u32 driver_ms,
+                                  u32 flags) {
     const ShaderProgram* cs = pso->programs[0];
     if (!pso->identity || !cs)
         return;
@@ -1781,9 +1794,25 @@ static void note_compute_pipeline(ConsolePipelineState* pso, ID3DBlob* signature
     entry.signature = book_hash(signature->GetBufferPointer(), signature->GetBufferSize());
     entry.program = cs->key;
     entry.code_size = cs->code_size;
+    entry.flags = flags;
     entry.driver_ms = driver_ms;
     pso->book_signature = entry.signature;
     queue_book_note(entry, signature->GetBufferPointer(), (u32)signature->GetBufferSize());
+}
+
+// Records a compute pipeline in the book once its program is ready, without waiting for driver compilation.
+static void note_compute_pipeline_now(ConsolePipelineState* pso, u32 flags) {
+    if (!pso->compute || !pso->identity || !programs_ready(pso) || !desktop_signature_exists(pso))
+        return;
+    SamplerSet sets[1];
+    u32 set_count = 0;
+    const ShaderProgram* p = pso->programs[0];
+    if (p && p->binary.sampler_count)
+        sets[set_count++] = {p->binary.samplers, p->binary.sampler_count, D3D12_SHADER_VISIBILITY_ALL};
+    ID3DBlob* serialized = nullptr;
+    console_root_signature_desktop(pso->root_signature, sets, set_count, &serialized);
+    if (serialized)
+        note_compute_pipeline(pso, serialized, 0, flags);
 }
 
 // The pipeline's first dispatch (once per pipeline; its desktop pipeline is made).
@@ -1854,6 +1883,10 @@ static void recipe_job(void* context) {
     free(job);
 }
 
+static void CALLBACK recipe_job_tp(PTP_CALLBACK_INSTANCE, void* context) {
+    recipe_job(context);
+}
+
 // A desktop graphics pipeline was made for a draw (or ahead of one, for formats drawn with before), the
 // driver taking `driver_ms`: its recipe goes to the pipeline book, so that the warm-up can make it again
 // before the title starts, and it is counted. Runs on the worker that made it.
@@ -1885,7 +1918,7 @@ static void note_graphics_pipeline(const ConsolePipelineState* pso, const Pipeli
     job->blob_size = new_signature ? blob_size : 0;
     if (job->blob_size)
         memcpy(job + 1, blob, blob_size);
-    if (!gpu_job_queue_background(recipe_job, job))
+    if (!TrySubmitThreadpoolCallback(recipe_job_tp, job, nullptr) && !gpu_job_queue(recipe_job, job))
         free(job);
 }
 
@@ -1954,6 +1987,22 @@ struct PrepareJob {
 static u64 prepare_cost(const ConsolePipelineState* pso, bool known) {
     if (!pso->compute)
         return SHADER_GRAPHICS_COST_CLASS;
+    // A compute pipeline already kept in the pipeline store loads in milliseconds without compiling: run it
+    // ahead of every cold compile and never put it in the slow lane.
+    ID3DBlob* serialized = nullptr;
+    if (pso->root_signature) {
+        if (programs_ready(pso) && pso->programs[0] && pso->programs[0]->binary.sampler_count) {
+            SamplerSet set = {pso->programs[0]->binary.samplers, pso->programs[0]->binary.sampler_count,
+                              D3D12_SHADER_VISIBILITY_ALL};
+            console_root_signature_desktop(pso->root_signature, &set, 1, &serialized);
+        } else {
+            serialized = pso->root_signature->desktop_blob;
+        }
+    }
+    PipelineOutputs empty = {};
+    u64 key = serialized ? store_key(pso, empty, serialized) : 0;
+    if (key && pipeline_store_has(key))
+        return 0;
     u64 span = SHADER_GRAPHICS_COST_CLASS / 2;
     u64 size = pso->programs[0] ? pso->programs[0]->code_size : 0;
     if (size >= span)
@@ -1962,6 +2011,12 @@ static u64 prepare_cost(const ConsolePipelineState* pso, bool known) {
     if (pipeline_book_driver_ms(pso->identity) >= SHADER_SLOW_JOB_MS)
         cost |= SHADER_COST_SLOW;
     return cost;
+}
+
+static void record_compute_job(void* context) {
+    ConsolePipelineState* pso = (ConsolePipelineState*)context;
+    note_compute_pipeline_now(pso, 0);
+    console_release(pso);
 }
 
 // Compute pipelines queued to be built ahead and not built yet, and how many were built since there were
@@ -2075,6 +2130,19 @@ static void pipeline_created(ConsolePipelineState* pso) {
     pso->twin = find_twin_or_list(pso);
     if (pso->twin)
         return;
+    // Record new compute pipelines in the book as soon as their program is ready (not after driver
+    // compilation), so the warm-up learns about large uncompiled compute pipelines even if this run ends
+    // before background workers reach them.
+    if (pso->compute && !pipeline_book_has_identity(pso->identity)) {
+        if (programs_ready(pso)) {
+            note_compute_pipeline_now(pso, 0);
+        } else if (pso->programs[0] && console_try_add_ref(pso)) {
+            if (!shader_program_then(pso->programs[0], record_compute_job, pso, 0, true)) {
+                note_compute_pipeline_now(pso, 0);
+                console_release(pso);
+            }
+        }
+    }
     PrepareJob found;
     found.count = known_find(pso->identity, found.outputs);
     if (!pso->compute && found.count < KNOWN_PER_PIPELINE)

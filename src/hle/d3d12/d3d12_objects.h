@@ -891,6 +891,7 @@ struct ConsolePipelineState {
     bool listed;
     u64 created_us;                    // shader_wait_now_us() at creation, for the log of long waits
     volatile long dispatch_remembered; // compute: dispatched, and remembered for later runs
+    volatile long dispatch_book_noted; // compute: BOOK_DISPATCHED noted in the pipeline book
     u64 book_signature; // compute: its desktop root signature in the pipeline book (set before READY)
 
     // Variants are only added (under the lock), each filled in before the count that publishes it:

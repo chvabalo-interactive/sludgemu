@@ -421,7 +421,7 @@ static HRESULT create_described(void* context, const D3D12_CACHED_PIPELINE_STATE
                                 ID3D12PipelineState** out) {
     const GraphicsPipelineDesc& desc = *(const GraphicsPipelineDesc*)context;
     if (desc.mesh) {
-        CachedMeshStream s;
+        CachedMeshStream s = {};
         s.stream = desc.stream;
         s.cached.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO;
         s.cached.value = cached;
