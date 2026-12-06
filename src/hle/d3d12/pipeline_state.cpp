@@ -522,7 +522,7 @@ static const u8 k_subobject_align[30] = {8, 8, 8, 8, 8, 8, 8, 8, 4, 4, 4, 4, 8, 
 
 struct StreamPipeline {
     ConsoleRootSignature* root_signature;
-    D3D12_SHADER_BYTECODE vs, ps;
+    D3D12_SHADER_BYTECODE vs, ps, ms, cs;
     D3D12_INPUT_LAYOUT_DESC layout; // the title's, valid while the pipeline is made
     PipelineFixedState fixed;
 };
@@ -595,16 +595,20 @@ static bool read_stream(const D3D12_PIPELINE_STATE_STREAM_DESC* desc, StreamPipe
         case STREAM_PS:
             memcpy(&out->ps, p, sizeof(out->ps));
             break;
+        case STREAM_MS:
+            memcpy(&out->ms, p, sizeof(out->ms));
+            break;
+        case STREAM_CS:
+            memcpy(&out->cs, p, sizeof(out->cs));
+            break;
         case STREAM_DS:
         case STREAM_HS:
         case STREAM_GS:
-        case STREAM_CS:
-        case STREAM_AS:
-        case STREAM_MS: {
+        case STREAM_AS: {
             D3D12_SHADER_BYTECODE b;
             memcpy(&b, p, sizeof(b));
             if (b.BytecodeLength) {
-                *why = "tessellation, geometry, mesh or compute stages";
+                *why = "tessellation, geometry or amplification stages";
                 return false;
             }
             break;
@@ -642,8 +646,11 @@ static bool read_stream(const D3D12_PIPELINE_STATE_STREAM_DESC* desc, StreamPipe
         }
         at = ALIGN_UP(inner + k_subobject_size[type], (usize)8);
     }
-    if (!out->vs.pShaderBytecode || !out->vs.BytecodeLength) {
-        *why = "no vertex shader";
+    bool vs = out->vs.pShaderBytecode && out->vs.BytecodeLength;
+    bool ms = out->ms.pShaderBytecode && out->ms.BytecodeLength;
+    bool cs = out->cs.pShaderBytecode && out->cs.BytecodeLength;
+    if ((u32)vs + (u32)ms + (u32)cs != 1) {
+        *why = vs + ms + cs ? "a vertex, mesh or compute shader with another of them" : "no vertex, mesh or compute shader";
         return false;
     }
     return true;
@@ -715,56 +722,124 @@ static void link_pixel_inputs(const ConsoleContainerShader& vs, const ConsoleCon
         memcpy(info->ps_input_param, link, sizeof(link));
 }
 
-// Programs from the stream's shader containers.
-static bool request_stream_programs(ConsolePipelineState* pso, const StreamPipeline& sp, const char** why) {
-    const ConsoleRootSignature* rs = pso->root_signature;
-    if (!rs) {
-        *why = "no root signature";
+// The pixel program of a stream pipeline, its inputs linked to the outputs of `exporter` (the vertex or mesh
+// shader's container).
+static bool request_stream_pixel(ConsolePipelineState* pso, const StreamPipeline& sp,
+                                 const ConsoleContainerShader& exporter, const char** why) {
+    if (!sp.ps.pShaderBytecode || !sp.ps.BytecodeLength)
+        return true;
+    ConsoleContainerShader ps;
+    if (!console_container_open(sp.ps.pShaderBytecode, sp.ps.BytecodeLength, SHADER_PIXEL, &ps, why))
         return false;
-    }
-    ConsoleContainerShader vs, ps;
+    ShaderInfo info;
+    memset(&info, 0, sizeof(info));
+    info.stage = SHADER_PIXEL;
+    console_user_data_layout(pso->root_signature->layout, CONSOLE_FIRST_ROOT_SGPR_GRAPHICS, &info);
+    info.user_sgprs = ps.user_sgprs;
+    info.ps_input_addr = ps.ps_input_addr;
+    info.ps_color_format = ps.ps_color_format;
+    info.ps_db_shader_control = ps.db_shader_control;
+    link_pixel_inputs(exporter, ps, &info);
+    pso->programs[1] = shader_program_get(ps.code, ps.code_size, info);
+    console_container_close(&ps);
+    return true;
+}
+
+// Programs from the stream's vertex and pixel shader containers.
+static bool request_stream_programs(ConsolePipelineState* pso, const StreamPipeline& sp, const char** why) {
+    ConsoleContainerShader vs;
     if (!console_container_open(sp.vs.pShaderBytecode, sp.vs.BytecodeLength, SHADER_VERTEX, &vs, why))
         return false;
     ShaderInfo info;
     memset(&info, 0, sizeof(info));
     info.stage = SHADER_VERTEX;
-    console_user_data_layout(rs->layout, CONSOLE_FIRST_ROOT_SGPR_GRAPHICS, &info);
+    console_user_data_layout(pso->root_signature->layout, CONSOLE_FIRST_ROOT_SGPR_GRAPHICS, &info);
     info.user_sgprs = vs.user_sgprs;
     info.vs_out_cntl = vs.vs_out_cntl;
     info.element_count = pso->fixed.element_count;
     memcpy(info.elements, pso->fixed.elements, sizeof(info.elements));
     fetch_layout(sp.layout, vs, &info);
     pso->programs[0] = shader_program_get(vs.code, vs.code_size, info);
-    if (sp.ps.pShaderBytecode && sp.ps.BytecodeLength) {
-        if (!console_container_open(sp.ps.pShaderBytecode, sp.ps.BytecodeLength, SHADER_PIXEL, &ps, why)) {
-            console_container_close(&vs);
-            return false;
-        }
-        memset(&info, 0, sizeof(info));
-        info.stage = SHADER_PIXEL;
-        console_user_data_layout(rs->layout, CONSOLE_FIRST_ROOT_SGPR_GRAPHICS, &info);
-        info.user_sgprs = ps.user_sgprs;
-        info.ps_input_addr = ps.ps_input_addr;
-        info.ps_color_format = ps.ps_color_format;
-        info.ps_db_shader_control = ps.db_shader_control;
-        link_pixel_inputs(vs, ps, &info);
-        pso->programs[1] = shader_program_get(ps.code, ps.code_size, info);
-        console_container_close(&ps);
-    }
+    bool pixel = request_stream_pixel(pso, sp, vs, why);
     console_container_close(&vs);
+    return pixel && pso->programs[0] != nullptr;
+}
+
+// Programs from the stream's mesh and pixel shader containers. The mesh shader runs in the geometry stage,
+// user SGPRs and root parameters placed as in request_mesh_programs.
+static bool request_stream_mesh_programs(ConsolePipelineState* pso, const StreamPipeline& sp, const char** why) {
+    pso->mesh = true;
+    ConsoleContainerShader ms;
+    if (!console_container_open(sp.ms.pShaderBytecode, sp.ms.BytecodeLength, SHADER_MESH, &ms, why))
+        return false;
+    ShaderInfo info;
+    memset(&info, 0, sizeof(info));
+    info.stage = SHADER_MESH;
+    u32 root_end = console_user_data_layout(pso->root_signature->layout, CONSOLE_MESH_FIRST_ROOT_SGPR, &info);
+    if (root_end != CONSOLE_MESH_FIRST_USER_SGPR + ms.user_sgprs)
+        LOG_W_ONCE("d3d12",
+                   "a mesh pipeline's root data ends at s%u, but its user SGPRs at s%u: its mesh shader isn't "
+                   "translated",
+                   root_end, CONSOLE_MESH_FIRST_USER_SGPR + ms.user_sgprs);
+    info.mesh_root_end = (u8)root_end;
+    info.user_sgpr_first = CONSOLE_MESH_FIRST_USER_SGPR;
+    info.user_sgprs = ms.user_sgprs;
+    info.wave_size = ms.wave32 ? 32 : 64;
+    info.lds_bytes = ms.lds_bytes;
+    info.mesh_topology = ms.mesh_lines ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    info.mesh_threads = ms.mesh_threads;
+    info.mesh_max_vertices = ms.mesh_max_vertices;
+    info.mesh_max_primitives = ms.mesh_max_primitives;
+    info.vs_out_cntl = ms.vs_out_cntl;
+    pso->programs[0] = shader_program_get(ms.code, ms.code_size, info);
+    pso->fixed.topology_type = (D3D12_PRIMITIVE_TOPOLOGY_TYPE)info.mesh_topology;
+    bool pixel = request_stream_pixel(pso, sp, ms, why);
+    console_container_close(&ms);
+    return pixel && pso->programs[0] != nullptr;
+}
+
+// The program of a compute pipeline from its shader container.
+static bool request_compute_program(ConsolePipelineState* pso, const D3D12_SHADER_BYTECODE& cs, const char** why) {
+    ConsoleContainerShader c;
+    if (!console_container_open(cs.pShaderBytecode, cs.BytecodeLength, SHADER_COMPUTE, &c, why))
+        return false;
+    ShaderInfo info;
+    memset(&info, 0, sizeof(info));
+    info.stage = SHADER_COMPUTE;
+    console_user_data_layout(pso->root_signature->layout, CONSOLE_FIRST_ROOT_SGPR_COMPUTE, &info);
+    u32 rsrc2 = c.compute_rsrc2;
+    info.user_sgprs = c.user_sgprs;
+    for (u32 i = 0; i < 3; i++)
+        info.threads[i] = c.threads[i];
+    info.group_id_mask = (u8)((rsrc2 >> 7) & 7) | (u8)(((rsrc2 >> 10) & 1) << 3); // TGID_X/Y/Z_EN, TG_SIZE_EN
+    info.thread_id_count = (u8)(((rsrc2 >> 11) & 3) + 1);
+    info.lds_bytes = ((rsrc2 >> 15) & 0x1FF) * 512;
+    info.wave_size = c.wave32 ? 32 : 64;
+    pso->programs[0] = shader_program_get(c.code, c.code_size, info);
+    console_container_close(&c);
     return pso->programs[0] != nullptr;
 }
 
 // A graphics pipeline from shader containers and fixed state, read from a stream or a description.
 static HRESULT create_stream_pipeline(const StreamPipeline& sp, bool readable, const char* why, REFIID iid,
                                       void** out) {
-    ConsolePipelineState* pso = new_pipeline_state(false, readable ? sp.root_signature : nullptr, nullptr, 0);
+    bool compute = readable && sp.cs.pShaderBytecode && sp.cs.BytecodeLength;
+    ConsolePipelineState* pso = new_pipeline_state(compute, readable ? sp.root_signature : nullptr, nullptr, 0);
+    if (readable && !pso->root_signature) {
+        why = "no root signature";
+        readable = false;
+    }
     if (readable) {
         pso->fixed = sp.fixed;
         if (pso->fixed.topology_type >= D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH ||
             pso->fixed.topology_type == D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED)
             pso->fixed.topology_type = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-        pso->translated = request_stream_programs(pso, sp, &why);
+        if (compute)
+            pso->translated = request_compute_program(pso, sp.cs, &why);
+        else if (sp.ms.pShaderBytecode && sp.ms.BytecodeLength)
+            pso->translated = request_stream_mesh_programs(pso, sp, &why);
+        else
+            pso->translated = request_stream_programs(pso, sp, &why);
         pipeline_created(pso);
     }
     if (!pso->translated)
@@ -825,10 +900,12 @@ HRESULT console_create_compute_pipeline_state(ConsoleDevice*, const D3D12_COMPUT
         return E_INVALIDARG;
     if (!out)
         return E_POINTER;
-    LOG_W_ONCE("d3d12",
-               "compute pipeline states from shader containers are not translated yet; dispatches with "
-               "them are skipped");
-    return console_return(new_pipeline_state(true, desc->pRootSignature, nullptr, 0), iid, out);
+    StreamPipeline sp;
+    memset(&sp, 0, sizeof(sp));
+    sp.root_signature = (ConsoleRootSignature*)desc->pRootSignature;
+    sp.cs = desc->CS;
+    bool readable = sp.cs.pShaderBytecode && sp.cs.BytecodeLength;
+    return create_stream_pipeline(sp, readable, readable ? nullptr : "no compute shader", iid, out);
 }
 
 // Console derived state descriptions: a type, then the description it replaces.

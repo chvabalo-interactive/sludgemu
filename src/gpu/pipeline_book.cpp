@@ -8,9 +8,10 @@
 #include "common/log.h"
 
 #define BOOK_MAGIC       0x42504c53u // "SLPB"
-// Format 2 added recipes; format 1 books (compute entries and signatures only) are read as well.
-#define BOOK_FORMAT      2u
-#define BOOK_FORMAT_V1   1u
+// Format 3: pipelines as titles create them from their descriptions. Books of formats 1 and 2 hold the
+// console runtime's precompiled pipelines, which are refused now (titles create others in their place):
+// they are neither read nor carried over.
+#define BOOK_FORMAT      3u
 #define BOOK_FILE        L"pipelines.book"
 #define WARM_MAGIC       0x57504c53u // "SLPW"
 #define WARM_FORMAT      1u
@@ -628,16 +629,11 @@ static void book_header(u64 generation, u8* out) {
 }
 
 // The format of the book in `data` if its header names `generation` (which seeds its records' checks) and
-// a format this build reads, else 0.
+// the format this build reads, else 0.
 static u32 book_format(const u8* data, usize size, u64 generation) {
     u8 header[16];
-    const u32 formats[2] = {BOOK_FORMAT, BOOK_FORMAT_V1};
-    for (u32 i = 0; i < 2; i++) {
-        book_header_of(formats[i], generation, header);
-        if (data && size >= sizeof(header) && memcmp(data, header, sizeof(header)) == 0)
-            return formats[i];
-    }
-    return 0;
+    book_header_of(BOOK_FORMAT, generation, header);
+    return data && size >= sizeof(header) && memcmp(data, header, sizeof(header)) == 0 ? BOOK_FORMAT : 0;
 }
 
 // --- carrying a book over ---
@@ -830,17 +826,6 @@ void pipeline_book_open(const wchar_t* root, const wchar_t* folder, u64 generati
                 book_decode(&g_book.book, data + sizeof(header), size - sizeof(header), generation);
     u32 entries = g_book.book.pipelines.count;
     u32 signatures = g_book.book.signatures.count;
-    // A book of the older format (written by an earlier build with this translator) is written again in
-    // this one, as a carried over book is: its records are this format's too, under another header.
-    u8* rewrite = nullptr;
-    usize rewrite_size = 0;
-    if (owner && format == BOOK_FORMAT_V1) {
-        rewrite_size = book_encoded_bytes(&g_book.book);
-        rewrite = (u8*)malloc(rewrite_size + 1);
-        if (rewrite)
-            rewrite_size = book_encode_all(&g_book.book, generation, rewrite);
-        valid = 0;
-    }
     ReleaseSRWLockExclusive(&g_book.lock);
     free(data);
     if (owner && !cut_back(f, valid, header, sizeof(header))) {
@@ -848,15 +833,6 @@ void pipeline_book_open(const wchar_t* root, const wchar_t* folder, u64 generati
         f = INVALID_HANDLE_VALUE;
         owner = false;
     }
-    if (owner && rewrite && rewrite_size && !append(f, rewrite, rewrite_size)) {
-        LOG_W("gpu",
-              "pipeline book: cannot write it in the current format (error %lu); this run records "
-              "nothing more",
-              GetLastError());
-        CloseHandle(f);
-        f = INVALID_HANDLE_VALUE;
-    }
-    free(rewrite);
     if (!owner && f != INVALID_HANDLE_VALUE) {
         CloseHandle(f);
         f = INVALID_HANDLE_VALUE;

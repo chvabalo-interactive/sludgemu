@@ -27,15 +27,23 @@ struct ConsoleContainerShader {
     u8* code; // machine code, inside `object`; pixel shader exports patched
     u32 code_size;
     u8 user_sgprs;
+    bool wave32;   // the code runs 32 lanes per wave (else 64)
+    u32 lds_bytes; // LDS the stage uses (mesh shaders)
+    u32 compute_rsrc2; // compute shaders: COMPUTE_PGM_RSRC2 (system SGPRs and VGPRs, LDS size)
+    u32 threads[3];    // compute shaders: the thread group size
+    u16 mesh_threads;  // mesh shaders: the thread group size in lanes
+    u16 mesh_max_vertices, mesh_max_primitives;
+    bool mesh_lines; // mesh shaders: the primitives are lines (else triangles)
     u32 ps_input_addr;   // pixel shaders: SPI_PS_INPUT_ADDR layout of the input VGPRs
     u32 ps_color_format; // pixel shaders: export format per render target (4 bits each)
     u32 db_shader_control; // pixel shaders: DB_SHADER_CONTROL (see ShaderInfo::ps_db_shader_control)
-    u32 vs_out_cntl;     // vertex shaders: PA_CL_VS_OUT_CNTL (ShaderInfo::vs_out_cntl)
+    u32 vs_out_cntl;     // vertex and mesh shaders: PA_CL_VS_OUT_CNTL (ShaderInfo::vs_out_cntl)
     // Vertex shaders: the inputs the input layout feeds; pixel shaders: the inputs vertex shader
     // exports feed (system values left out).
     u8 input_count;
     ContainerInput inputs[CONTAINER_MAX_INPUTS];
-    // Vertex shaders: the outputs, exported as parameters in register order (system values left out).
+    // Vertex and mesh shaders: the outputs, exported as parameters in register order (system values left
+    // out).
     u8 output_count;
     ContainerInput outputs[CONTAINER_MAX_INPUTS];
 };
@@ -44,8 +52,8 @@ struct ConsoleContainerShader {
 // after the system values (vertex ID, two others, instance ID).
 #define CONTAINER_FETCH_FIRST_VGPR 4
 
-// Opens a container for `stage` (vertex or pixel). Pixel shader exports are patched to export all
-// four components as 32-bit values, which desktop render target writes convert. False, with the
+// Opens a container for `stage` (vertex, pixel, mesh or compute). Pixel shader exports are patched to export
+// all four components as 32-bit values, which desktop render target writes convert. False, with the
 // reason in `error`, if the container is not in a known form.
 bool console_container_open(const void* bytecode, usize size, ShaderStage stage, ConsoleContainerShader* out,
                             const char** error);

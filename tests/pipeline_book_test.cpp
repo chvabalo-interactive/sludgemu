@@ -683,10 +683,10 @@ static void test_recipes() {
     book_free(&b);
 }
 
-// Writes a book file of the first format (compute entries only) for `generation`.
-static void write_v1_book(const wchar_t* path, u64 generation, const u8* blob, u32 blob_size, u64 sig) {
+// Writes a book file of an older format (2: precompiled pipelines) for `generation`.
+static void write_old_book(const wchar_t* path, u64 generation, const u8* blob, u32 blob_size, u64 sig) {
     u8 data[1024];
-    u32 head[2] = {0x42504c53u, 1};
+    u32 head[2] = {0x42504c53u, 2};
     memcpy(data, head, 8);
     memcpy(data + 8, &generation, 8);
     usize size = 16;
@@ -710,8 +710,8 @@ static u32 book_file_format(const wchar_t* path) {
     return head[1];
 }
 
-// Recipe files: notes survive a reopen; a book of the first format is read and written again in the
-// current one (its own generation's, or carried over from another).
+// Recipe files: notes survive a reopen and carry over to another generation; a book of an older format is
+// neither read (its own generation's: started again in the current one) nor carried over.
 static void test_recipe_files() {
     wchar_t temp[MAX_PATH], root[MAX_PATH], folder[MAX_PATH], path[MAX_PATH];
     GetTempPathW(MAX_PATH, temp);
@@ -732,11 +732,13 @@ static void test_recipe_files() {
     u64 sig = book_hash(blob, sizeof(blob));
     generation_folder(folder, root, gen);
     book_file(path, root, gen);
-    write_v1_book(path, gen, blob, sizeof(blob), sig);
+    write_old_book(path, gen, blob, sizeof(blob), sig);
 
     pipeline_book_open(root, folder, gen, nullptr);
-    CHECK(pipeline_book_driver_ms(1) == 2500);
-    CHECK(book_file_format(path) == 2);
+    CHECK(pipeline_book_driver_ms(1) == 0); // the older book's entry isn't read
+    CHECK(book_file_format(path) == 3);
+    BookPipeline e = entry(1, sig, 11, BOOK_DISPATCHED, 2500);
+    pipeline_book_note(e, blob, sizeof(blob));
     BookRecipe r = recipe(5, sig, 105, 205, 28, 700);
     CHECK(pipeline_book_recipe_would_change(r));
     pipeline_book_note_recipe(r, nullptr, 0);
@@ -745,7 +747,7 @@ static void test_recipe_files() {
     pipeline_book_note_recipe(r2, nullptr, 0);
     pipeline_book_close();
     pipeline_book_open(root, folder, gen, nullptr);
-    CHECK(pipeline_book_driver_ms(1) == 2500); // the compute entry kept through the rewrite
+    CHECK(pipeline_book_driver_ms(1) == 2500); // the compute entry kept through the reopen
     PipelineOutputs outs[4];
     CHECK(pipeline_book_recipe_outputs(5, outs, 4) == 2 && outs[0].render_target_formats[0] == 28 &&
           outs[1].render_target_formats[0] == 87);
@@ -756,7 +758,7 @@ static void test_recipe_files() {
     pipeline_book_close();
     CHECK(pipeline_book_recipe_outputs(5, outs, 4) == 0); // no book open
 
-    // Another generation starts from it, recipes included; a first-format book is a source too.
+    // Another generation starts from it, recipes included; an older-format book is no source.
     generation_folder(folder, root, gen2);
     pipeline_book_open(root, folder, gen2, nullptr);
     CHECK(pipeline_book_driver_ms(1) == 2500 && pipeline_book_recipe_outputs(5, outs, 4) == 2);
@@ -764,9 +766,9 @@ static void test_recipe_files() {
     book_file(path, root, gen2);
     DeleteFileW(path);
     book_file(path, root, gen);
-    write_v1_book(path, gen, blob, sizeof(blob), sig);
+    write_old_book(path, gen, blob, sizeof(blob), sig);
     pipeline_book_open(root, folder, gen2, nullptr);
-    CHECK(pipeline_book_driver_ms(1) == 2500);
+    CHECK(pipeline_book_driver_ms(1) == 0);
     pipeline_book_close();
 
     for (u32 i = 0; i < 2; i++) {
