@@ -222,7 +222,7 @@ static void report_removal() {
         return;
     LOG_E("gpu", "the D3D12 device was removed (reason 0x%08lx)",
           (unsigned long)g_device->GetDeviceRemovedReason());
-    if (g_options.debug_layer)
+    if (g_options.debug_layer || g_options.dred)
         log_dred(g_device);
 }
 
@@ -261,7 +261,7 @@ static BOOL CALLBACK create_device(PINIT_ONCE, void*, void**) {
             LOG_W("gpu", "D3D12 debug layer requested but unavailable");
         }
     }
-    if (g_options.debug_layer) {
+    if (g_options.debug_layer || g_options.dred) {
         // Breadcrumbs and page fault reports, for explaining device removals.
         ID3D12DeviceRemovedExtendedDataSettings1* dred = nullptr;
         if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&dred)))) {

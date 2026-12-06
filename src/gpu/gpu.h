@@ -10,6 +10,7 @@
 
 struct GpuOptions {
     bool debug_layer; // D3D12 debug layer + GPU-based validation off (too slow for a title)
+    bool dred;        // DRED auto-breadcrumbs and page fault reporting (also implied by debug_layer)
     bool warp;        // use the software rasterizer instead of the GPU
     bool serialize;   // every title submission waits for the GPU to finish it (diagnostics)
     bool frame_stats; // log presents per second and the longest frame interval (diagnostics)
