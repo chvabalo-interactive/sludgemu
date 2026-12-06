@@ -805,6 +805,8 @@ bool ti_emit_instruction(IrTranslator& x, const RdnaInst& in) {
         case OP_S_DECPERFLEVEL:
             return true; // scheduling, waits and modes: nothing to do on the desktop
         case OP_S_BARRIER:
+            if (x.no_barrier && x.no_barrier[x.block])
+                return true; // see plan_mesh_barriers
             // Sync the group, fence groupshared memory, and unordered access memory where the program writes
             // any: console code makes its stores visible to the group's other waves with a wait before the
             // barrier (and a near-cache invalidation after it), which DXIL only orders with a fence (graphics
@@ -970,11 +972,66 @@ static void plan_lds_fences(IrTranslator& x, const u32* rpo, u32 reached) {
     }
 }
 
+// Mesh shaders' barriers order their lanes' LDS accesses; the console's output allocation request needs them
+// too, but the desktop doesn't. One lane sends that request, and what it dominates (the path for counts out
+// of range) runs in that lane alone: a group barrier there would hang the desktop GPU, where the console's
+// barrier counts waves, not places in the code. Those blocks' barriers are left out, and every barrier of a
+// mesh shader without LDS (as larp does). Without the memory, nothing is marked.
+static void plan_mesh_barriers(IrTranslator& x) {
+    const Translator& t = x.t;
+    const Program& p = t.program;
+    if (t.info->stage != SHADER_MESH || !x.no_barrier)
+        return;
+    if (!t.info->lds_bytes) {
+        memset(x.no_barrier, 1, p.block_count);
+        return;
+    }
+    u32* stack = (u32*)malloc(p.block_count * sizeof(u32));
+    u8* seen = (u8*)malloc(p.block_count);
+    if (!stack || !seen) {
+        free(stack);
+        free(seen);
+        return;
+    }
+    for (u32 a = 0; a < p.block_count; a++) {
+        bool alloc = false;
+        for (u32 i = p.blocks[a].first; i < p.blocks[a].end && !alloc; i++) {
+            const RdnaInst& in = p.insts[i];
+            alloc = in.enc == ENC_SOPP && in.op == OP_S_SENDMSG && (in.simm16 & 0xF) == SENDMSG_GS_ALLOC_REQ;
+        }
+        if (!alloc)
+            continue;
+        // The blocks reached from the entry without passing block a: the others (a included) it dominates.
+        memset(seen, 0, p.block_count);
+        u32 top = 0;
+        if (a != 0) {
+            seen[0] = 1;
+            stack[top++] = 0;
+        }
+        while (top) {
+            u32 b = stack[--top];
+            for (u32 k = 0; k < 2; k++) {
+                s32 next = p.blocks[b].next[k];
+                if (next >= 0 && (u32)next != a && !seen[next]) {
+                    seen[next] = 1;
+                    stack[top++] = (u32)next;
+                }
+            }
+        }
+        for (u32 b = 0; b < p.block_count; b++)
+            if (!seen[b])
+                x.no_barrier[b] = 1;
+    }
+    free(stack);
+    free(seen);
+}
+
 // A block's instructions (emit_block); t.tags ends as the state where it ends.
 static void emit_block_body(IrTranslator& x, u32 b) {
     Translator& t = x.t;
     const Block& blk = t.program.blocks[b];
     t.tags = t.block_entry[b];
+    x.block = b;
     x.lds_written = x.lds_written_at[b] != 0;
     for (u32 i = blk.first; i < blk.end && !t.failed;) {
         // Reads whose view a descriptor's kind decides go in runs under one branch on it, image loads,
@@ -1658,6 +1715,7 @@ static bool build(IrTranslator& x) {
     x.loop_counter = (IrVar*)calloc(p.block_count + 1, sizeof(IrVar));
     x.rpo_index = (u32*)calloc(p.block_count + 1, sizeof(u32));
     x.lds_written_at = (u8*)calloc(p.block_count + 1, 1);
+    x.no_barrier = (u8*)calloc(p.block_count + 1, 1);
     if (!rpo || !x.block_ir || !x.edges_expected || !x.edges_emitted || !x.loop_cap || !x.loop_counter ||
         !x.rpo_index || !x.lds_written_at || !analyze_scc(x)) {
         free(rpo);
@@ -1737,6 +1795,7 @@ static bool build(IrTranslator& x) {
     if (x.break_at_cap)
         write_var(x, x.capped_hit, x.kbool(false));
     plan_lds_fences(x, rpo, reached); // (once the prologue made the LDS)
+    plan_mesh_barriers(x);
     ir_br(m, x.block_ir[0]);
     edge_done(x, 0);
     for (u32 i = 0; i < reached && !t.failed; i++) {
@@ -1827,6 +1886,7 @@ static bool translate_ir_once(const void* code, u32 size, const ShaderInfo& info
     free(x->loop_counter);
     free(x->rpo_index);
     free(x->lds_written_at);
+    free(x->no_barrier);
     free(x->scc_live_after);
     free(x);
     return ok;
