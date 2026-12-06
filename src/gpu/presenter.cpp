@@ -157,6 +157,7 @@ static bool setup(Presenter* p, ID3D12CommandQueue* queue) {
     queue->AddRef();
     LOG_I("present", "swap chain %ux%u, %s", p->width, p->height,
           p->tearing ? "tearing allowed" : "no tearing");
+    window_ensure_visible();
     return true;
 }
 
