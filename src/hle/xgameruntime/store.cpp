@@ -25,6 +25,7 @@ struct StoreGameLicense {
 static_assert(sizeof(StoreGameLicense) == 104, "StoreGameLicense size mismatch");
 
 static void* const k_store_context = (void*)(uintptr_t)0x58535452ull;
+static void* const k_store_license = (void*)(uintptr_t)0x58534C49ull;
 static volatile LONG64 g_license_changed_token = 0;
 
 static HRESULT WINAPI XStoreCreateContext(RuntimeSelf, void* user, void** context) {
@@ -37,6 +38,61 @@ static HRESULT WINAPI XStoreCreateContext(RuntimeSelf, void* user, void** contex
 
 static void WINAPI XStoreCloseContextHandle(RuntimeSelf, void* context) {
     (void)context;
+}
+
+static const char k_package_license_identity[] = "XStoreAcquireLicenseForPackageAsync";
+static const char k_durable_license_identity[] = "XStoreAcquireLicenseForDurablesAsync";
+
+static HRESULT CALLBACK license_handle_provider(XAsyncOp op, const XAsyncProviderData* data) {
+    switch (op) {
+    case XASYNC_OP_BEGIN:
+        return XAsyncSchedule(nullptr, data->async, 0);
+    case XASYNC_OP_DO_WORK:
+        XAsyncComplete(nullptr, data->async, S_OK, sizeof(void*));
+        return S_OK;
+    case XASYNC_OP_GET_RESULT:
+        *(void**)data->buffer = k_store_license;
+        return S_OK;
+    default:
+        return S_OK;
+    }
+}
+
+static HRESULT WINAPI XStoreAcquireLicenseForPackageAsync(RuntimeSelf, void* context,
+                                                          const char* package_identifier,
+                                                          XAsyncBlock* async) {
+    if (!context || !package_identifier || !async)
+        return E_INVALIDARG;
+    return XAsyncBegin(nullptr, async, nullptr, k_package_license_identity, k_package_license_identity,
+                       license_handle_provider);
+}
+
+static HRESULT WINAPI XStoreAcquireLicenseForPackageResult(RuntimeSelf, XAsyncBlock* async, void** license) {
+    if (!license)
+        return E_INVALIDARG;
+    return XAsyncGetResult(nullptr, async, k_package_license_identity, sizeof(void*), license, nullptr);
+}
+
+static bool WINAPI XStoreIsLicenseValid(RuntimeSelf, void* license) {
+    return license == k_store_license;
+}
+
+static void WINAPI XStoreCloseLicenseHandle(RuntimeSelf, void* license) {
+    (void)license;
+}
+
+static HRESULT WINAPI XStoreAcquireLicenseForDurablesAsync(RuntimeSelf, void* context, const char* store_id,
+                                                           XAsyncBlock* async) {
+    if (!context || !store_id || !async)
+        return E_INVALIDARG;
+    return XAsyncBegin(nullptr, async, nullptr, k_durable_license_identity, k_durable_license_identity,
+                       license_handle_provider);
+}
+
+static HRESULT WINAPI XStoreAcquireLicenseForDurablesResult(RuntimeSelf, XAsyncBlock* async, void** license) {
+    if (!license)
+        return E_INVALIDARG;
+    return XAsyncGetResult(nullptr, async, k_durable_license_identity, sizeof(void*), license, nullptr);
 }
 
 static const char k_game_license_identity[] = "XStoreQueryGameLicenseAsync";
@@ -161,10 +217,10 @@ static const RuntimeMethod k_XStore_methods[] = {
     {17, "XStoreProductsQueryNextPageAsync", nullptr},
     {18, "XStoreProductsQueryNextPageResult", nullptr},
     {19, "XStoreCloseProductsQueryHandle", nullptr},
-    {20, "XStoreAcquireLicenseForPackageAsync", nullptr},
-    {21, "XStoreAcquireLicenseForPackageResult", nullptr},
-    {22, "XStoreIsLicenseValid", nullptr},
-    {23, "XStoreCloseLicenseHandle", nullptr},
+    {20, "XStoreAcquireLicenseForPackageAsync", (void*)&XStoreAcquireLicenseForPackageAsync},
+    {21, "XStoreAcquireLicenseForPackageResult", (void*)&XStoreAcquireLicenseForPackageResult},
+    {22, "XStoreIsLicenseValid", (void*)&XStoreIsLicenseValid},
+    {23, "XStoreCloseLicenseHandle", (void*)&XStoreCloseLicenseHandle},
     {24, "XStoreCanAcquireLicenseForStoreIdAsync", nullptr},
     {25, "XStoreCanAcquireLicenseForStoreIdResult", nullptr},
     {26, "XStoreCanAcquireLicenseForPackageAsync", nullptr},
@@ -209,8 +265,8 @@ static const RuntimeMethod k_XStore_methods[] = {
     {68, "XStoreRegisterPackageLicenseLost", nullptr},
     {69, "XStoreUnregisterPackageLicenseLost", nullptr},
     {70, "XStoreIsAvailabilityPurchasable", nullptr},
-    {71, "XStoreAcquireLicenseForDurablesAsync", nullptr},
-    {72, "XStoreAcquireLicenseForDurablesResult", nullptr},
+    {71, "XStoreAcquireLicenseForDurablesAsync", (void*)&XStoreAcquireLicenseForDurablesAsync},
+    {72, "XStoreAcquireLicenseForDurablesResult", (void*)&XStoreAcquireLicenseForDurablesResult},
     {73, "XStoreShowAssociatedProductsUIAsync", nullptr},
     {74, "XStoreShowAssociatedProductsUIResult", nullptr},
     {75, "XStoreShowProductPageUIAsync", nullptr},
