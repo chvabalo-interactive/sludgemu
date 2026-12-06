@@ -38,16 +38,46 @@ static u32 WINAPI XDisplayTryEnableHdrMode(RuntimeSelf, u32 preference, void* in
 }
 
 // --- persistent local storage --------------------------------------------------------------------
-// A per-title directory under the user's local app data, with the quota the package declares.
+// A per-title directory under the user's local app data, with the quota the package declares. It is
+// the title data folder's storage\, the name other compatibility layers use, so a copied folder works
+// as it is. Builds before called it PersistentLocalStorage: that folder is moved once.
 
 struct PlsSpaceInfo {
     u64 available_free_bytes;
     u64 total_free_bytes;
+    u64 used_bytes;
+    u64 total_bytes;
 };
+
+static BOOL CALLBACK move_old_pls(INIT_ONCE*, void*, void**) {
+    wchar_t dir[MAX_PATH], old[MAX_PATH];
+    if (!title_data_dir(L"storage", dir, MAX_PATH))
+        return TRUE;
+    usize n = wcslen(dir);
+    if (n < 9)
+        return TRUE;
+    dir[n - 1] = 0; // no trailing backslash
+    _snwprintf(old, MAX_PATH, L"%.*sPersistentLocalStorage", (int)(n - 8), dir);
+    old[MAX_PATH - 1] = 0;
+    // Only into an empty storage folder (RemoveDirectoryW refuses others).
+    if (GetFileAttributesW(old) != INVALID_FILE_ATTRIBUTES && RemoveDirectoryW(dir)) {
+        if (MoveFileW(old, dir))
+            LOG_I("xgr", "persistent local storage moved to the storage folder");
+        else
+            CreateDirectoryW(dir, nullptr);
+    }
+    return TRUE;
+}
+
+static bool pls_dir(wchar_t* out, usize cap) {
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    InitOnceExecuteOnce(&once, move_old_pls, nullptr, nullptr);
+    return title_data_dir(L"storage", out, cap);
+}
 
 static bool pls_path(char* out, usize cap, usize* used) {
     wchar_t dir[MAX_PATH];
-    if (!title_data_dir(L"PersistentLocalStorage", dir, MAX_PATH))
+    if (!pls_dir(dir, MAX_PATH))
         return false;
     int n = WideCharToMultiByte(CP_UTF8, 0, dir, -1, out, (int)cap, nullptr, nullptr);
     if (n <= 0)
@@ -105,12 +135,14 @@ static HRESULT WINAPI XPersistentLocalStorageGetPath(RuntimeSelf, usize size, ch
 
 static HRESULT WINAPI XPersistentLocalStorageGetSpaceInfo(RuntimeSelf, PlsSpaceInfo* info) {
     wchar_t dir[MAX_PATH];
-    if (!info || !title_data_dir(L"PersistentLocalStorage", dir, MAX_PATH))
+    if (!info || !pls_dir(dir, MAX_PATH))
         return E_FAIL;
     u64 used = directory_size(dir);
     u64 free_bytes = g_title.pls_quota > used ? g_title.pls_quota - used : 0;
     info->available_free_bytes = free_bytes;
     info->total_free_bytes = free_bytes;
+    info->used_bytes = used;
+    info->total_bytes = g_title.pls_quota;
     return S_OK;
 }
 

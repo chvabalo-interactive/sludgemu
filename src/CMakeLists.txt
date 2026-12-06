@@ -235,6 +235,9 @@ add_executable(sludgemu WIN32
     hle/xgameruntime/system.cpp
     hle/xgameruntime/user.cpp
     hle/xgameruntime/game_save.cpp
+    hle/xgameruntime/game_save_store.h
+    hle/xgameruntime/game_save_store.cpp
+    hle/xgameruntime/user.h
     hle/xgameruntime/package.cpp
     hle/xgameruntime/store.cpp
     hle/xgameruntime/services.cpp

@@ -122,6 +122,11 @@ Bug reports and pull requests are welcome.
 
 sludgemu is free software, licensed under the [GNU General Public License v3.0 or later](LICENSE).
 
+Parts of sludgemu are ported from [larp](https://github.com/gamingwithhomie/larp) and the
+[VIctory](https://github.com/Marvisak/VIctory) layer it is based on (both GPL-3.0-or-later): game save
+storage (`src/hle/xgameruntime/game_save_store.cpp`) keeps their on-disk layout, so saves move between the
+layers unchanged. Thanks to their authors.
+
 The XMA decoder is derived from [FFmpeg](https://ffmpeg.org/) (**LGPL-2.1-or-later**). Build-time dependencies retain their respective licenses; see [THIRD_PARTY.md](THIRD_PARTY.md).
 
 <div align="center">

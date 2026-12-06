@@ -8,6 +8,7 @@
 
 #include "common/log.h"
 #include "hle/xgameruntime/async.h"
+#include "hle/xgameruntime/user.h"
 
 // --- audio endpoints -------------------------------------------------------------------------------
 //
@@ -113,7 +114,6 @@ static bool WINAPI XUserUnregisterForDefaultAudioEndpointUtf16Changed(RuntimeSel
 
 #define E_GAMEUSER_USER_NOT_FOUND ((HRESULT)0x89245104L)
 
-#define LOCAL_USER_ID       1ull // Xbox user ID (XUID)
 #define LOCAL_USER_LOCAL_ID 1ull // the console's local ID for the session's users
 #define LOCAL_USER_GAMERTAG "Player"
 
@@ -207,14 +207,14 @@ static HRESULT WINAPI XUserFindUserByLocalId(RuntimeSelf, UserLocalId id, UserHa
 static HRESULT WINAPI XUserGetId(RuntimeSelf, UserHandle user, u64* id) {
     if (user != &g_local_user || !id)
         return E_INVALIDARG;
-    *id = LOCAL_USER_ID;
+    *id = LOCAL_USER_XUID;
     return S_OK;
 }
 
 static HRESULT WINAPI XUserFindUserById(RuntimeSelf, u64 id, UserHandle* user) {
     if (!user)
         return E_INVALIDARG;
-    if (id != LOCAL_USER_ID)
+    if (id != LOCAL_USER_XUID)
         return E_GAMEUSER_USER_NOT_FOUND;
     *user = duplicate_user();
     return S_OK;

@@ -38,6 +38,7 @@ add_executable(sludgemu_tests
     pipeline_admission_test.cpp
     static_samplers_test.cpp
     command_fixups_test.cpp
+    game_save_test.cpp
     ${PROJECT_SOURCE_DIR}/src/common/log.cpp
     ${PROJECT_SOURCE_DIR}/src/core/memory.cpp
     ${PROJECT_SOURCE_DIR}/src/core/memory_tracking.cpp
@@ -72,6 +73,7 @@ add_executable(sludgemu_tests
     ${PROJECT_SOURCE_DIR}/src/hle/audio/xma_decoder.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/agility.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/indirect_check.cpp
+    ${PROJECT_SOURCE_DIR}/src/hle/xgameruntime/game_save_store.cpp
 )
 sludge_shader(sludgemu_tests ../src/gpu/shaders/indirect_check.hlsl cs_main cs_6_0 indirect_check_cs)
 sludge_shader(sludgemu_tests ../src/gpu/shaders/indirect_check.hlsl cs_main cs_6_0 indirect_check_wide_cs

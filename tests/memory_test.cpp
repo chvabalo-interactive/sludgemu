@@ -947,6 +947,7 @@ void test_shader_mesh();
 void test_shader_graphics();
 void test_indirect_check();
 void test_view_records();
+void test_game_save();
 void test_placed_targets();
 void test_depth_twins();
 void test_srgb_uav();
@@ -1005,6 +1006,7 @@ int main() {
     test_shader_graphics();
     test_indirect_check();
     test_view_records();
+    test_game_save();
     test_placed_targets();
     test_depth_twins();
     test_srgb_uav();
