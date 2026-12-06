@@ -2426,13 +2426,17 @@ static void test_mesh_shaders() {
     info.mesh_root_end = 17;
     CHECK(!translate_mesh(info));
     CHECK(error_has("root data ends at s17, but its user SGPRs at s16"));
-    // Devices whose waves aren't fixed at 32 lanes check the lane count at run time.
+    // Devices whose waves may fall outside 32 and 64 lanes check the lane count at run time; 32-64 run in
+    // subwaves without a bailout.
     static const ShaderTarget k_any = {16, 64};
+    static const ShaderTarget k_rdna = {32, 64};
     info = mesh_info();
     Asm a = {};
     put_words(a, k_mesh_program, ARRAY_COUNT(k_mesh_program));
     CHECK(shader_translate(a.w, a.n * 4, info, k_any, &g_out));
-    CHECK(hlsl_has("if (WaveGetLaneCount() != 32u) {"));
+    CHECK(hlsl_has("if (WaveGetLaneCount() != 32u && WaveGetLaneCount() != 64u) {"));
+    CHECK(shader_translate(a.w, a.n * 4, info, k_rdna, &g_out));
+    CHECK(!hlsl_has("WaveGetLaneCount()"));
 }
 
 void test_shader_translate() {

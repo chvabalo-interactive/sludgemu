@@ -42,6 +42,7 @@ struct Gpu {
     ID3D12DescriptorHeap* heap; // slot 0: raw UAV of `output`, slot 1: null Texture2D
     bool bypass;                // the runtime accepts the BYPASS digest
     bool wave32;                // compute can run waves of 32 lanes ([WaveSize(32)])
+    u8 wave_min, wave_max;      // D3D12_FEATURE_DATA_D3D12_OPTIONS1 WaveLaneCountMin/Max
     bool mesh;                  // mesh shaders are supported
     bool native16;              // native 16-bit shader operations are supported
     bool doubles;               // double precision shader operations are supported

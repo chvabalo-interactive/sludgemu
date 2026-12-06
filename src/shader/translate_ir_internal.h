@@ -128,8 +128,10 @@ struct IrTranslator {
     bool ends_at_exit;
 
     // Values the prologue computes once (they dominate every block).
-    IrVal lane;      // WaveGetLaneIndex
-    IrVal thread[2]; // the console flat thread index of each half's lane
+    IrVal lane;         // WaveGetLaneIndex (masked to 0..31 when mesh_subwave)
+    IrVal raw_lane;     // raw WaveGetLaneIndex (0..63 on Wave64); equals `lane` unless mesh_subwave
+    IrVal subwave_base; // raw_lane & 32u (0 or 32) when mesh_subwave, else IR_NONE
+    IrVal thread[2];    // the console flat thread index of each half's lane
     IrArray lds;     // groupshared memory, program_lds_bytes / 4 dwords; ~0u without LDS
     u32 lds_dwords;  // its size, which LDS accesses are bounded to (see translate_ir_memory.cpp)
 

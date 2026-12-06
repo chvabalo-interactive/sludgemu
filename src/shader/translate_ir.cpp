@@ -87,7 +87,8 @@ IrVal ti_mask_bits(IrTranslator& x, IrVal mask) {
     if (cached)
         return cached;
     IrVal ballot = x.dx(DXOP_WaveActiveBallot, IR_VOID, x.ne(mask, x.k(0)));
-    IrVal bits = ir_extract(x.m, ballot, 0);
+    IrVal lo = ir_extract(x.m, ballot, 0);
+    IrVal bits = x.subwave_base ? x.sel(x.nonzero(x.subwave_base), ir_extract(x.m, ballot, 1), lo) : lo;
     wave_remember(x, TI_WAVE_BALLOT, mask, bits);
     return bits;
 }
@@ -101,7 +102,15 @@ IrVal ti_wave_any(IrTranslator& x, IrVal cond) {
     IrVal cached = wave_cached(x, TI_WAVE_ANY, cond);
     if (cached)
         return cached;
-    IrVal any = x.dx(DXOP_WaveAnyTrue, IR_VOID, cond);
+    IrVal any;
+    if (x.subwave_base) {
+        IrVal ballot = x.dx(DXOP_WaveActiveBallot, IR_VOID, cond);
+        IrVal bits =
+            x.sel(x.nonzero(x.subwave_base), ir_extract(x.m, ballot, 1), ir_extract(x.m, ballot, 0));
+        any = x.nonzero(bits);
+    } else {
+        any = x.dx(DXOP_WaveAnyTrue, IR_VOID, cond);
+    }
     wave_remember(x, TI_WAVE_ANY, cond, any);
     return any;
 }
@@ -117,7 +126,8 @@ IrVal ti_read_lane(IrTranslator& x, IrVal value, IrVal lane) {
     IrVal cached = wave_cached(x, TI_WAVE_LANE, value, lane);
     if (cached)
         return cached;
-    IrVal read = x.dx(DXOP_WaveReadLaneAt, IR_I32, value, lane);
+    IrVal target = x.subwave_base ? x.bor(lane, x.subwave_base) : lane;
+    IrVal read = x.dx(DXOP_WaveReadLaneAt, IR_I32, value, target);
     wave_remember(x, TI_WAVE_LANE, value, read, lane);
     return read;
 }
@@ -125,11 +135,25 @@ IrVal ti_read_lane(IrTranslator& x, IrVal value, IrVal lane) {
 // Uniform-lane read (v_readfirstlane, v_readlane, ds_append/ds_consume): constant lanes stay WaveReadLaneAt,
 // while dynamic lanes under exact lanes use WaveActiveBitOr(lane_idx == lane ? value : 0) to avoid an AMD
 // RDNA 4 (amdxc64) compiler bug that hangs the GPU on dynamic-lane WaveReadLaneAt in multi-wave shaders with
-// groupshared atomics.
+// groupshared atomics. Under mesh_subwave, both constant and dynamic lanes isolate each 32-lane subwave
+// via two WaveActiveBitOr reductions.
 IrVal ti_read_uniform_lane(IrTranslator& x, IrVal value, IrVal lane) {
     u64 c;
     if (ir_const_value(x.m, value, &c))
         return value;
+    if (x.subwave_base) {
+        if (value == x.lane)
+            return lane;
+        IrVal cached = wave_cached(x, TI_WAVE_LANE, value, lane);
+        if (cached)
+            return cached;
+        IrVal r0 = x.dx(DXOP_WaveActiveBit, IR_I32, x.sel(x.eq(x.raw_lane, lane), value, x.k(0)), x.k(1));
+        IrVal r1 = x.dx(DXOP_WaveActiveBit, IR_I32,
+                        x.sel(x.eq(x.raw_lane, x.bor(lane, x.k(32))), value, x.k(0)), x.k(1));
+        IrVal read = x.sel(x.nonzero(x.subwave_base), r1, r0);
+        wave_remember(x, TI_WAVE_LANE, value, read, lane);
+        return read;
+    }
     if (ir_const_value(x.m, lane, &c))
         return ti_read_lane(x, value, lane);
     if (x.t.exact) {
@@ -1348,7 +1372,8 @@ static void emit_prologue(IrTranslator& x) {
     IrModule* m = x.m;
     if (!t.exact) {
         // Graphics: each desktop thread runs a console lane (see translate.h).
-        x.lane = ir_dxop(m, DXOP_WaveGetLaneIndex, IR_VOID, nullptr, 0);
+        x.lane = x.raw_lane = ir_dxop(m, DXOP_WaveGetLaneIndex, IR_VOID, nullptr, 0);
+        x.subwave_base = IR_NONE;
         ti_graphics_prologue(x);
         write_var(x, x.scc_var, x.kbool(false));
         for (u32 slot = 0; slot < t.spill_vgpr_count; slot++)
@@ -1375,7 +1400,10 @@ static void emit_prologue(IrTranslator& x) {
             tg_size_sgpr = at & 127; // written once the wave knows its place
     }
 
-    x.lane = ir_dxop(m, DXOP_WaveGetLaneIndex, IR_VOID, nullptr, 0);
+    bool subwave = mesh_subwave(t);
+    x.raw_lane = ir_dxop(m, DXOP_WaveGetLaneIndex, IR_VOID, nullptr, 0);
+    x.lane = subwave ? x.band(x.raw_lane, x.k(31)) : x.raw_lane;
+    x.subwave_base = subwave ? x.band(x.raw_lane, x.k(32)) : IR_NONE;
     u32 lds_bytes = program_lds_bytes(t);
     if (lds_bytes) {
         x.lds = ir_array(m, IR_ARRAY_GROUPSHARED, lds_bytes / 4);
@@ -1395,10 +1423,17 @@ static void emit_prologue(IrTranslator& x) {
         x.dx(DXOP_Barrier, IR_VOID, x.k(9));
         IrVar first = ir_var(m, IR_I32);
         write_var(x, first, x.k(0));
+        IrVal step = x.k(1);
+        if (subwave) {
+            IrVal active_hi = ir_extract(m, x.dx(DXOP_WaveActiveBallot, IR_VOID, x.kbool(true)), 1);
+            step = x.sel(x.nonzero(active_hi), x.k(2), x.k(1));
+        }
         ti_begin_guard(x, ir_dxop(m, DXOP_WaveIsFirstLane, IR_VOID, nullptr, 0));
-        write_var(x, first, ir_atomic(m, IR_ATOMIC_ADD, counter, x.k(0), x.k(1)));
+        write_var(x, first, ir_atomic(m, IR_ATOMIC_ADD, counter, x.k(0), step));
         ti_end_guard(x);
         wave_index = x.dx(DXOP_WaveReadLaneFirst, IR_I32, ir_var_read(m, first));
+        if (subwave)
+            wave_index = x.add(wave_index, x.lshri(x.raw_lane, 5u));
         if (borrow)
             x.dx(DXOP_Barrier, IR_VOID, x.k(9));
     }
@@ -1739,9 +1774,11 @@ static bool translate_ir_once(const void* code, u32 size, const ShaderInfo& info
     // The float math of translated programs keeps NaNs, infinities and signed zeros, as the console's
     // does (dxil_from_ir declares no fast math): the IR folds only what holds for every value.
     ir_set_fast_math(ir, false);
-    // Compute waves are pinned to 32 lanes (describe: wave_size); mesh programs run their code only in
-    // waves of 32 lanes (ti_mesh_start); vertex and pixel shader waves have the size the device picks.
-    bool any_wave_size = info.stage == SHADER_VERTEX || info.stage == SHADER_PIXEL;
+    // Compute waves are pinned to 32 lanes (describe: wave_size); mesh programs on GPUs whose waves may
+    // exceed 32 lanes run in 32-lane subwaves (mesh_subwave), so WaveGetLaneIndex is not bounded to 32;
+    // vertex and pixel shader waves have the size the device picks.
+    bool any_wave_size = info.stage == SHADER_VERTEX || info.stage == SHADER_PIXEL ||
+                         (info.stage == SHADER_MESH && (target.wave_min != 32 || target.wave_max != 32));
     ir_set_wave_lanes(ir, any_wave_size ? 0 : 32);
     *recheck = false;
     IrTranslator* x = (IrTranslator*)calloc(1, sizeof(IrTranslator));

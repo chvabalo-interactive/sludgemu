@@ -138,8 +138,12 @@ bool gpu_init(Gpu& g, const char** why) {
     g.doubles = SUCCEEDED(g.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &o0, sizeof(o0))) &&
                 o0.DoublePrecisionFloatShaderOps;
     D3D12_FEATURE_DATA_D3D12_OPTIONS1 o1 = {};
-    g.wave32 = SUCCEEDED(g.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &o1, sizeof(o1))) &&
-               o1.WaveOps && o1.WaveLaneCountMin <= 32 && o1.WaveLaneCountMax >= 32;
+    if (SUCCEEDED(g.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &o1, sizeof(o1))) &&
+        o1.WaveOps) {
+        g.wave_min = (u8)(o1.WaveLaneCountMin < 255 ? o1.WaveLaneCountMin : 255);
+        g.wave_max = (u8)(o1.WaveLaneCountMax < 255 ? o1.WaveLaneCountMax : 255);
+        g.wave32 = o1.WaveLaneCountMin <= 32 && o1.WaveLaneCountMax >= 32;
+    }
     D3D12_FEATURE_DATA_D3D12_OPTIONS4 o4 = {};
     g.native16 = SUCCEEDED(g.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, &o4, sizeof(o4))) &&
                  o4.Native16BitShaderOpsSupported;

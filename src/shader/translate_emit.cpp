@@ -155,8 +155,9 @@ static const char* mask_nonzero(Translator& t, u32 reg) {
         return "false";
     }
     if (mask)
-        return t.lanes == 2 ? fmt(t, "mask_any(%s, %s)", sgpr(t, reg), sgpr(t, reg + 1))
-                            : fmt(t, "wave_any(%s)", sgpr(t, reg));
+        return t.lanes == 2
+                   ? fmt(t, "mask_any(%s, %s)", sgpr(t, reg), sgpr(t, reg + 1))
+                   : fmt(t, mesh_subwave(t) ? "sub_wave_any(%s)" : "wave_any(%s)", sgpr(t, reg));
     return t.wave32 ? fmt(t, "(%s != 0u)", sgpr(t, reg))
                     : fmt(t, "((%s | %s) != 0u)", sgpr(t, reg), sgpr(t, reg + 1));
 }
@@ -300,9 +301,10 @@ const char* float_result(Translator& t, const RdnaInst& in, const char* value) {
 // are bounds-checked and contained, and translated code already reads them in every lane.
 static bool computable_in_every_lane(const char* value) {
     static const char* const k_lane_bound[] = {
-        "g_root",   "WaveActive", "WavePrefix", "WaveRead",      "WaveMatch",   "WaveMulti", "QuadRead",
-        "wave_any", "wave_count", "wave_first", "wave_last",     "read_first",  "quad_any",  "mask_bits",
-        "mask_any", "Sample",     "Gather",     "LevelOfDetail", "Interlocked",
+        "g_root",        "WaveActive",   "WavePrefix",   "WaveRead",      "WaveMatch", "WaveMulti",
+        "QuadRead",      "wave_any",     "sub_wave_any", "wave_count",    "wave_first", "wave_last",
+        "read_first",    "read_lane",    "read_uniform_lane", "quad_any", "mask_bits", "mask_any",
+        "Sample",        "Gather",       "LevelOfDetail", "Interlocked",
     };
     for (u32 i = 0; i < ARRAY_COUNT(k_lane_bound); i++)
         if (strstr(value, k_lane_bound[i]))
@@ -950,10 +952,25 @@ static const char k_exec_two[] = "#define EXEC0 (s126 != 0u)\n#define EXEC1 (s12
 
 // Exact lanes (desktop waves of 32 lanes): masks between broadcast form and bits.
 static const char k_exact_helpers[] =
+    "uint sub_lane() { return WaveGetLaneIndex(); }\n"
     "uint mask_bits(uint m) { return WaveActiveBallot(m != 0u).x; }\n"
     "bool mask_any(uint lo, uint hi) { return WaveActiveAnyTrue(lo != 0u || hi != 0u); }\n"
+    "bool sub_wave_any(uint m) { return WaveActiveAnyTrue(m != 0u); }\n"
     "uint lane_mask(uint bits) { return mask_of(((bits >> WaveGetLaneIndex()) & 1u) != 0u); }\n"
+    "uint read_lane(uint v, uint lane) { return WaveReadLaneAt(v, lane); }\n"
     "uint read_uniform_lane(uint v, uint lane) { return WaveActiveBitOr(WaveGetLaneIndex() == lane ? v : 0u); }\n";
+
+// Mesh shaders on GPUs whose waves may be 32 or 64 lanes: each 64-lane desktop wave runs two independent
+// 32-lane subwaves (lanes 0..31 and 32..63), one console wave each.
+static const char k_exact_helpers_subwave[] =
+    "uint sub_lane() { return WaveGetLaneIndex() & 31u; }\n"
+    "uint sub_base() { return WaveGetLaneIndex() & 32u; }\n"
+    "uint mask_bits(uint m) { uint4 b = WaveActiveBallot(m != 0u); return sub_base() != 0u ? b.y : b.x; }\n"
+    "bool mask_any(uint lo, uint hi) { uint4 b = WaveActiveBallot(lo != 0u || hi != 0u); return (sub_base() != 0u ? b.y : b.x) != 0u; }\n"
+    "bool sub_wave_any(uint m) { return mask_bits(m) != 0u; }\n"
+    "uint lane_mask(uint bits) { return mask_of(((bits >> sub_lane()) & 1u) != 0u); }\n"
+    "uint read_lane(uint v, uint lane) { return WaveReadLaneAt(v, lane | sub_base()); }\n"
+    "uint read_uniform_lane(uint v, uint lane) { uint l = WaveGetLaneIndex(); uint r0 = WaveActiveBitOr(l == lane ? v : 0u); uint r1 = WaveActiveBitOr(l == (lane | 32u) ? v : 0u); return (l & 32u) != 0u ? r1 : r0; }\n";
 
 // Mesh shaders: primitive exports (see emit_mesh_export) as desktop vertex indices, clamped to the vertex
 // outputs (MESH_LAST_VERTEX).
@@ -1263,19 +1280,28 @@ static void write_mesh_head(Translator& t, Text& h) {
           info.mesh_max_vertices, lines ? "uint2" : "uint3", info.mesh_max_primitives);
     h.put("    SetMeshOutputCounts(%uu, %uu);\n", info.mesh_max_vertices, info.mesh_max_primitives);
     const char* none = lines ? "uint2(0u, 0u)" : "uint3(0u, 0u, 0u)";
-    if (t.target->wave_min != 32 || t.target->wave_max != 32)
-        h.put("    if (WaveGetLaneCount() != 32u) {\n"
+    if (t.target->wave_min < 32 || t.target->wave_max > 64)
+        h.put("    if (WaveGetLaneCount() != 32u && WaveGetLaneCount() != 64u) {\n"
               "        for (uint i = gi; i < %uu; i += %uu) prims[i] = %s;\n"
               "        return;\n    }\n",
               info.mesh_max_primitives, threads, none);
     if (counted) {
         h.put("    if (gi == 0u) g_wave_counter = 0u;\n    GroupMemoryBarrierWithGroupSync();\n");
-        h.put("    uint wave_index = 0u;\n"
-              "    if (WaveIsFirstLane()) InterlockedAdd(g_wave_counter, 1u, wave_index);\n");
-        h.put("    wave_index = WaveReadLaneFirst(wave_index);\n");
-        h.put("    uint thread0 = wave_index * %uu + WaveGetLaneIndex();\n", t.lanes * 32u);
+        h.put("    uint wave_index = 0u;\n");
+        if (mesh_subwave(t)) {
+            h.put("    uint subwaves_ = WaveActiveBallot(true).y != 0u ? 2u : 1u;\n"
+                  "    if (WaveIsFirstLane()) InterlockedAdd(g_wave_counter, subwaves_, wave_index);\n"
+                  "    wave_index = WaveReadLaneFirst(wave_index) + (WaveGetLaneIndex() >> 5u);\n"
+                  "    uint thread0 = wave_index * %uu + sub_lane();\n",
+                  t.lanes * 32u);
+        } else {
+            h.put("    if (WaveIsFirstLane()) InterlockedAdd(g_wave_counter, 1u, wave_index);\n"
+                  "    wave_index = WaveReadLaneFirst(wave_index);\n"
+                  "    uint thread0 = wave_index * %uu + WaveGetLaneIndex();\n",
+                  t.lanes * 32u);
+        }
     } else {
-        h.put("    uint wave_index = 0u;\n    uint thread0 = WaveGetLaneIndex();\n");
+        h.put("    uint wave_index = 0u;\n    uint thread0 = sub_lane();\n");
     }
     if (t.lanes == 2)
         h.put("    uint thread1 = thread0 + 32u;\n");
@@ -1292,7 +1318,7 @@ static void write_declarations(Translator& t, Text& h) {
     h.put("%s%s", k_preamble_head, t.lanes == 2 ? k_exec_two : k_exec_one);
     h.put("%s", k_preamble);
     if (t.exact)
-        h.put("%s", k_exact_helpers);
+        h.put("%s", mesh_subwave(t) ? k_exact_helpers_subwave : k_exact_helpers);
     if (info.stage == SHADER_MESH)
         h.put("#define MESH_LAST_VERTEX %uu\n%s", info.mesh_max_vertices ? info.mesh_max_vertices - 1u : 0u,
               k_mesh_helpers);

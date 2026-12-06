@@ -1470,7 +1470,7 @@ static bool emit_vector(IrTranslator& x, const RdnaInst& in) {
             // The lane is the same in every thread: so is the half it is in.
             u32 r = in.src[0].reg;
             if (constant_lane(t, in.src[1], &lane)) {
-                value = ti_read_lane(x, ti_vgpr_half(x, r, lane >> 5), x.k(lane & 31u));
+                value = ti_read_uniform_lane(x, ti_vgpr_half(x, r, lane >> 5), x.k(lane & 31u));
             } else {
                 IrVal n = u(x, in, 1);
                 IrVal v = x.sel(x.nonzero(x.band(n, x.k(32))), ti_vgpr_half(x, r, 1), ti_vgpr_half(x, r, 0));
