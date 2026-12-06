@@ -1248,30 +1248,6 @@ static bool wait_variant(PipelineVariant* v, u64 deadline_us) {
     }
 }
 
-// How long the driver is expected to take over a compute pipeline, in milliseconds: the longest it took
-// before (the pipeline book), else a guess from the code size (the driver's time grows with the program:
-// about 10 bytes of console code per millisecond for the largest).
-static u64 variant_estimate(const ConsolePipelineState* pso) {
-    if (!pso->compute)
-        return 0;
-    u32 ms = pipeline_book_driver_ms(pso->identity);
-    if (ms)
-        return ms;
-    return pso->programs[0] ? pso->programs[0]->code_size / 10 : 0;
-}
-
-// The order of urgent compute work (gpu_job_queue's estimates: larger first). Variants something asks for
-// go first; then those built ahead that were dispatched in earlier runs, then the others; each band longest
-// first.
-#define URGENT_BAND       (1ull << 21) // estimates (milliseconds) are clamped below this
-#define URGENT_ASKED      (2 * URGENT_BAND)
-#define URGENT_AHEAD_KNOWN URGENT_BAND
-
-static u64 urgent_estimate(const ConsolePipelineState* pso, u64 band) {
-    u64 ms = variant_estimate(pso);
-    return band + (ms < URGENT_BAND ? ms : URGENT_BAND - 1);
-}
-
 // A new variant a draw needs, built on a worker ahead of other work.
 static PipelineVariant* request_variant(ConsolePipelineState* pso, const PipelineOutputs& key) {
     bool added;
@@ -1286,7 +1262,7 @@ static PipelineVariant* request_variant(ConsolePipelineState* pso, const Pipelin
     }
     job->pso = pso;
     job->variant = v;
-    if (!gpu_job_queue(variant_job, job, !pso->compute, urgent_estimate(pso, URGENT_ASKED))) {
+    if (!gpu_job_queue(variant_job, job)) {
         console_release(pso);
         free(job);
         finish_variant(v, nullptr, nullptr);
@@ -1405,8 +1381,6 @@ static PipelineVariant* wait_screen_pass(ConsolePipelineState* pso, const Pipeli
         v = request_variant(pso, key);
     if (!v)
         return nullptr;
-    if (v->builder)
-        gpu_job_hurry(v->builder);
     bool made = wait_variant(v, deadline) && v->state == VARIANT_READY;
     LOG_I("d3d12", "a screen pass draw waited %llu ms past the budget for pipeline %p (programs %016llx %016llx): %s",
           (unsigned long long)((shader_wait_now_us() - start) / 1000), (void*)pso,
@@ -1434,11 +1408,8 @@ static ID3D12PipelineState* wait_for_pipeline(ConsolePipelineState* pso, const P
             // A dispatch's pipeline is known from now on, as in console_pipeline_request.
             if (pso->compute)
                 remember_variant(pso, key, true);
-            // One built ahead is made at background speed (urgent jobs run at full speed already), and
-            // may be waiting for memory behind those something waits for.
+            // One built ahead may be waiting for memory behind those something waits for.
             v->wanted = true;
-            if (v->builder)
-                gpu_job_hurry(v->builder);
             if (v->wait_ran_out && !pso->compute) {
                 r = SHADER_WAIT_LATE;
             } else {
@@ -1559,10 +1530,7 @@ PipelineAvailability console_pipeline_request(ConsolePipelineState* pso, Pipelin
         // Known from now on, not once made: a run that ends before the driver is done (the title's
         // watchdog, a lost device) would otherwise leave it at the back of the next run's queue again.
         remember_variant(pso, key, true);
-        // One built ahead is made at background speed (urgent jobs run at full speed already).
         v->wanted = true;
-        if (v->builder)
-            gpu_job_hurry(v->builder);
         hold_variant(v);
         if (v->state == VARIANT_BUILDING)
             return PIPELINE_BUILDING;
@@ -1906,28 +1874,9 @@ static u64 pipeline_identity(const ConsolePipelineState* pso) {
 
 struct PrepareJob {
     ConsolePipelineState* pso; // referenced for the job
-    u64 cost;                  // its place in the background queue (prepare_cost), or its estimate as urgent work
-    bool urgent;               // compute pipelines: built as urgent compute work (pipeline_created)
     u32 count;
     PipelineOutputs outputs[KNOWN_PER_PIPELINE];
 };
-
-// Where a pipeline built ahead goes in the background queue (compute pipelines are urgent work instead, see
-// pipeline_created): graphics ones after the programs. For compute, as background work: those dispatched
-// in earlier runs (`known`) first, the smallest first, the others after them; those the driver took a
-// second or more over before (the pipeline book) are slow jobs, which take only some of the workers.
-static u64 prepare_cost(const ConsolePipelineState* pso, bool known) {
-    if (!pso->compute)
-        return SHADER_GRAPHICS_COST_CLASS;
-    u64 span = SHADER_GRAPHICS_COST_CLASS / 2;
-    u64 size = pso->programs[0] ? pso->programs[0]->code_size : 0;
-    if (size >= span)
-        size = span - 1;
-    u64 cost = known ? size : span + size;
-    if (pipeline_book_driver_ms(pso->identity) >= SHADER_SLOW_JOB_MS)
-        cost |= SHADER_COST_SLOW;
-    return cost;
-}
 
 // Compute pipelines queued to be built ahead and not built yet, and how many were built since there were
 // none: the moment they are all built is logged, as the title's loads stall on any that aren't.
@@ -1952,14 +1901,9 @@ static void prepare_job(void* context) {
     ConsolePipelineState* pso = job->pso;
     // Runs again once a program not built yet is (its build may wait for memory, or come last as one of
     // the costliest).
-    for (u32 i = 0; i < 2; i++) {
-        if (!pso->programs[i])
-            continue;
-        if (job->urgent)
-            shader_program_hurry(pso->programs[i]);
-        if (shader_program_then(pso->programs[i], prepare_job, job, job->cost, job->urgent))
+    for (u32 i = 0; i < 2; i++)
+        if (pso->programs[i] && shader_program_then(pso->programs[i], prepare_job, job))
             return;
-    }
     if (programs_ready(pso) && desktop_signature_exists(pso)) {
         u32 worker = gpu_job_worker();
         for (u32 i = 0; i < job->count; i++) {
@@ -2044,20 +1988,14 @@ static void pipeline_created(ConsolePipelineState* pso) {
     found.count = known_find(pso->identity, found.outputs);
     if (!pso->compute && found.count < KNOWN_PER_PIPELINE)
         found.count = add_book_outputs(pso->identity, found.outputs, found.count);
-    bool known = found.count != 0;
-    found.cost = prepare_cost(pso, known);
-    // Compute pipelines have one variant (no outputs): built as soon as the program is, so the first
-    // dispatch, which waits until its pipeline is made, doesn't also wait for the driver's compile. As
-    // urgent work: titles create their few thousand before the world that dispatches with them, often
-    // while loading, when background work waits for the title (which stands still on the first dispatch
-    // of one not made; the largest take the driver tens of seconds).
+    // Compute pipelines have one variant (no outputs): queued at creation, as larp queues every pipeline,
+    // so the first dispatch, which waits until its pipeline is made, doesn't also wait for the driver's
+    // compile. A dispatch asking for one requests it (request_variant), and one a queue holds back for
+    // gets a compile of its own (console_pipeline_front).
     if (!found.count && pso->compute) {
         found.outputs[0] = variant_key(pso, nullptr);
         found.count = 1;
     }
-    found.urgent = pso->compute;
-    if (found.urgent)
-        found.cost = urgent_estimate(pso, known ? URGENT_AHEAD_KNOWN : 0);
     if (!found.count)
         return;
     PrepareJob* job = (PrepareJob*)malloc(sizeof(PrepareJob));
@@ -2069,9 +2007,7 @@ static void pipeline_created(ConsolePipelineState* pso) {
     job->pso = pso;
     if (pso->compute)
         InterlockedIncrement(&g_compute_ahead);
-    bool queued = job->urgent ? gpu_job_queue(prepare_job, job, false, job->cost)
-                              : gpu_job_queue_background(prepare_job, job, job->cost);
-    if (!queued) {
+    if (!gpu_job_queue_background(prepare_job, job)) {
         compute_ahead_done(pso);
         console_release(pso);
         free(job);

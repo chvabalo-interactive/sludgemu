@@ -1,20 +1,13 @@
-// How the shader workers share the machine with the title: how many there are, how much of them work
-// nothing waits for may take, which job runs next, and how much memory compiles may hold at once. Kept
-// free of threads and Windows calls so the decisions can be tested (tests/shader_schedule_test.cpp);
-// gpu/shader_programs runs them.
+// How the shader workers share the machine with the title: how many there are, which job runs next, and
+// how much memory compiles may hold at once. Kept free of threads and Windows calls so the decisions can
+// be tested (tests/shader_schedule_test.cpp); gpu/shader_programs runs them.
 //
-// Background work (programs titles merely created, pipelines built ahead) yields to the title: it may
-// take only part of the workers, so work the title needs always finds one free (a running compile
-// can't be interrupted), it runs cheapest first, so most programs are cached early and the few huge
-// ones (tens of seconds and about a gigabyte of compiler memory each) come last, and compiles start
-// only while their estimated memory fits a budget. Work the title needs is never held back: it goes
-// first, on every worker but the background ones' slots, and on the burst workers, which take nothing
-// else. The title is stalled on a build while a title thread waits for one, or while a queue holds GPU
-// work back until one is done (deferred dispatches, hle/d3d12/deferred_dispatch.h); background work
-// keeps its slots then (no more, so the CPU isn't taken from the title for work it may never use).
-// Compiles of work the title needs pass the memory budget only while a title thread is blocked on them (draws
-// that skip what isn't built make it urgent without blocking, so urgent work alone may be many of the largest
-// compiles at once).
+// As larp's pipeline maker: three quarters of the logical processors make programs and pipelines, below
+// the title's threads in priority, and every one takes what something asks for now (requested work)
+// before what was merely created (queued work), each in its order. A worker is busy for the whole of a
+// compile, so the title's needs go first by order, not by holding workers back for them: workers held
+// back for work that may come left the thousands of programs and pipelines titles create ahead of use
+// unmade until they were needed, behind a few background slots.
 //
 // Title threads wait for what their draws need for a bounded time only (the wait budget below).
 
@@ -24,22 +17,15 @@
 
 struct ShaderProgram;
 
-#define SHADER_MAX_WORKERS 4
-#define SHADER_MAX_THREADS 16 // workers and burst workers
+#define SHADER_MAX_WORKERS 24
 
 // What the workers may use, derived from the machine.
 struct ShaderSchedule {
-    u32 workers;          // worker threads
-    u32 background_slots; // background jobs running at once at most (fewer than `workers`)
-    // More threads that take urgent work only: the driver takes seconds over the largest compute
-    // pipelines, and a frame on a cold driver cache needs dozens of them at once (its dispatches are held
-    // until they are made), which `workers` threads alone would build for minutes. They sleep while no
-    // urgent work is queued, so they cost nothing the rest of the time.
-    u32 burst_workers;
+    u32 workers;        // worker threads
     u64 compile_budget; // estimated memory of the compiles running at once, in bytes
 };
 
-ShaderSchedule shader_schedule_for(u32 physical_cores, u64 physical_memory);
+ShaderSchedule shader_schedule_for(u32 logical_processors, u64 physical_memory);
 
 // The memory a compile of `hlsl_bytes` of HLSL is estimated to take at most.
 u64 shader_compile_cost(u64 hlsl_bytes);
@@ -58,37 +44,7 @@ struct ShaderJob {
     void* context;
 };
 
-// Added to graphics programs' cost (their code size) to queue them after every compute program, whose
-// dispatches wait until they are built (programs are far smaller than this).
-#define SHADER_GRAPHICS_COST_CLASS (1ull << 23)
-
-// --- slow jobs ---
-//
-// Background jobs known to hold a worker for a second or more: desktop pipelines the driver took that
-// long over before (gpu/pipeline_book.h; the driver's own cache makes most of them quick in later runs,
-// but not after it is cleared or the driver updated). The few dozen largest, queued together, would hold
-// every worker for minutes while the jobs behind them, most of which take milliseconds, wait (dispatches
-// wait for those). So they take at most a quarter of the threads at once (at least one); one something
-// waits for is urgent, as any other job. They are marked by SHADER_COST_SLOW in the cost they are
-// queued at, and wait in a queue of their own.
-#define SHADER_SLOW_JOB_MS 1000
-#define SHADER_COST_SLOW   (1ull << 63)
-
-// Slow jobs running at once at most, of `threads` (workers and burst workers).
-u32 shader_slow_slots(u32 threads);
-
-enum ShaderLane : u32 {
-    LANE_NONE,   // no background job may start
-    LANE_NORMAL, // the cheapest job of the normal queue
-    LANE_SLOW,   // the cheapest slow job
-};
-
-// The queue the next background job comes from, by the cost of each one's cheapest job
-// (shader_job_heap_top_cost, ~0 when empty): the cheaper, the slow one only while `slow_running` is
-// below `slow_slots`. Equal costs go to the normal queue: its jobs end sooner.
-ShaderLane shader_background_lane(u64 normal_top, u64 slow_top, u32 slow_running, u32 slow_slots);
-
-// Background jobs in order of cost, cheapest first; equal costs in the order queued.
+// Jobs in order of cost, cheapest first; equal costs in the order queued (programs waiting for memory).
 struct ShaderJobHeap {
     struct Entry {
         u64 order; // cost in the high bits, then a sequence number
@@ -111,16 +67,10 @@ bool shader_job_heap_pop(ShaderJobHeap* heap, ShaderJob* job);
 // The cheapest job's cost (capped, see shader_job_heap_push), or ~0 if there is none.
 u64 shader_job_heap_top_cost(const ShaderJobHeap* heap);
 
-// What the queues hold and run, for picking a worker's next job.
+// What the queues hold, for picking a worker's next job.
 struct ShaderQueueState {
-    u32 urgent_queued;      // jobs something waits for
-    u32 background_queued;  // jobs nothing waits for yet
-    u32 background_running; // background jobs (and compiles that waited for memory) running
-    u32 background_slots;
-    bool burst_worker; // the worker picking is one of the burst workers
-    // The title is stalled on a build: a title thread is blocked on a program or pipeline, or a queue
-    // holds GPU work back until a pipeline is made.
-    bool title_waiting;
+    u32 requested;         // jobs something waits for
+    u32 queued;            // jobs nothing waits for yet
     bool compile_waiting;  // a translated program waits for memory to compile in
     u64 compile_cost;      // the cheapest such program's estimate
     u64 compile_in_flight; // the estimates of the compiles running
@@ -129,18 +79,14 @@ struct ShaderQueueState {
 };
 
 enum ShaderPick : u32 {
-    PICK_NOTHING,    // sleep until something changes
-    PICK_URGENT,     // the next urgent job
-    PICK_BACKGROUND, // the cheapest background job
-    PICK_COMPILE,    // the cheapest program waiting for memory, which now fits
+    PICK_NOTHING,   // sleep until something changes
+    PICK_REQUESTED, // the first requested job
+    PICK_QUEUED,    // the first queued job
+    PICK_COMPILE,   // the cheapest program waiting for memory, which now fits
 };
 
-// Urgent work first, on any thread. Burst workers take nothing else. Background work only on a free
-// background slot, the same few whether or not the title is stalled on a build: it builds ahead what the
-// title created and notes the pipeline book (stopped while stalled, it stopped for good during loads,
-// where draws wait all the time), and the other workers and the burst workers are free for urgent work.
-// Then a compile that waited for memory as soon as it fits (it was translated already, and what waits
-// holds its HLSL), else the cheapest queued job.
+// Requested work first, then a compile that waited for memory as soon as it fits (it was translated
+// already, and what waits holds its HLSL), then queued work.
 ShaderPick shader_pick(const ShaderQueueState& s);
 
 // --- the wait budget ---

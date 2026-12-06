@@ -577,12 +577,11 @@ static bool run_phase(Warmup* w, ID3D12Device* device, const wchar_t* exe_path, 
     free(geometry);
 
     if (listed) {
-        // Helpers on every core but two, as the shader workers' bursts: nothing else runs before the
-        // title. At most one per WARM_MEMORY_PER_HELPER of RAM: the longest go first, so the first
-        // helpers all start on the largest pipelines together, and the commit check only holds back
-        // helpers not started yet.
+        // As many helpers as shader workers: nothing else runs before the title. At most one per
+        // WARM_MEMORY_PER_HELPER of RAM: the longest go first, so the first helpers all start on the
+        // largest pipelines together, and the commit check only holds back helpers not started yet.
         ShaderSchedule schedule = shader_programs_schedule();
-        u32 processes = schedule.workers + schedule.burst_workers;
+        u32 processes = schedule.workers;
         MEMORYSTATUSEX memory = {sizeof(memory)};
         if (GlobalMemoryStatusEx(&memory) && memory.ullTotalPhys / WARM_MEMORY_PER_HELPER < processes)
             processes = (u32)(memory.ullTotalPhys / WARM_MEMORY_PER_HELPER);

@@ -1,6 +1,6 @@
 // The shader workers' scheduling decisions: how many workers and how much memory a machine gives them,
-// compile admission against the memory budget, the background queue's order (cheapest first, first
-// queued first among equals), which job a worker takes next and the budget of the title's waits.
+// compile admission against the memory budget, the queue of programs waiting for memory (cheapest first,
+// first queued first among equals), which job a worker takes next and the budget of the title's waits.
 
 #include <stdlib.h>
 #include <string.h>
@@ -9,30 +9,18 @@
 #include "test.h"
 
 static void test_schedule_for_machine() {
-    // Half the cores, at most four workers, half of them for background work.
-    ShaderSchedule s = shader_schedule_for(24, GiB(32));
-    CHECK(s.workers == SHADER_MAX_WORKERS);
-    CHECK(s.background_slots == 2);
+    // Three quarters of the logical processors, 2 to SHADER_MAX_WORKERS (larp's pipeline workers).
+    ShaderSchedule s = shader_schedule_for(20, GiB(32));
+    CHECK(s.workers == 15);
     CHECK(s.compile_budget == GiB(2));
-    // Bursts: all cores but two, workers included, at most SHADER_MAX_THREADS.
-    CHECK(s.burst_workers == SHADER_MAX_THREADS - SHADER_MAX_WORKERS);
-    CHECK(shader_schedule_for(14, GiB(16)).burst_workers == 8);
-    s = shader_schedule_for(6, GiB(16));
-    CHECK(s.workers == 3 && s.background_slots == 1);
-    CHECK(s.burst_workers == 1);
-    CHECK(s.compile_budget == GiB(1));
-    // Few cores: still two workers, one of them always free of background work.
-    for (u32 cores = 0; cores <= 4; cores++) {
-        s = shader_schedule_for(cores, GiB(8));
-        CHECK(s.workers == 2 && s.background_slots == 1);
-    }
-    // Every machine: some background work, and some workers kept free of it.
-    for (u32 cores = 0; cores <= 64; cores++) {
-        s = shader_schedule_for(cores, GiB(16));
+    CHECK(shader_schedule_for(8, GiB(16)).workers == 6);
+    CHECK(shader_schedule_for(64, GiB(16)).workers == SHADER_MAX_WORKERS);
+    // Few or unknown processors: still two workers (unknown counts as four).
+    for (u32 n = 0; n <= 3; n++)
+        CHECK(shader_schedule_for(n, GiB(8)).workers == (n == 0 ? 3u : 2u));
+    for (u32 n = 0; n <= 128; n++) {
+        s = shader_schedule_for(n, GiB(16));
         CHECK(s.workers >= 2 && s.workers <= SHADER_MAX_WORKERS);
-        CHECK(s.background_slots >= 1 && s.background_slots < s.workers);
-        CHECK(s.workers + s.burst_workers <= SHADER_MAX_THREADS);
-        CHECK(cores < 4 || s.workers + s.burst_workers <= cores - 2 || s.burst_workers == 0);
     }
     // The budget has a floor (memory unknown or a small machine) and a ceiling.
     CHECK(shader_schedule_for(8, 0).compile_budget == MiB(512));
@@ -123,11 +111,6 @@ static void test_job_heap_order() {
     CHECK(shader_job_heap_pop(&heap, &job) && (uintptr_t)job.context == 3);
     CHECK(shader_job_heap_pop(&heap, &job) && (uintptr_t)job.context == 1);
     CHECK(shader_job_heap_pop(&heap, &job) && (uintptr_t)job.context == 2);
-    // Compute programs before graphics ones, however large.
-    CHECK(shader_job_heap_push(&heap, job_with(1), 300 + SHADER_GRAPHICS_COST_CLASS));
-    CHECK(shader_job_heap_push(&heap, job_with(2), 600000));
-    CHECK(shader_job_heap_pop(&heap, &job) && (uintptr_t)job.context == 2);
-    CHECK(shader_job_heap_pop(&heap, &job) && (uintptr_t)job.context == 1);
     shader_job_heap_free(&heap);
 
     // Against a sort, with jobs going in and out in between.
@@ -166,7 +149,6 @@ static void test_job_heap_order() {
 static ShaderQueueState idle_queues() {
     ShaderQueueState s;
     memset(&s, 0, sizeof(s));
-    s.background_slots = 2;
     s.compile_budget = GiB(1);
     s.commit_room = ROOM;
     return s;
@@ -175,22 +157,18 @@ static ShaderQueueState idle_queues() {
 static void test_pick() {
     ShaderQueueState s = idle_queues();
     CHECK(shader_pick(s) == PICK_NOTHING);
-    // Urgent work first, whatever runs in the background or waits for memory.
-    s.urgent_queued = 1;
-    s.background_queued = 5;
-    s.background_running = 2;
+    // Requested work first, whatever is queued or waits for memory.
+    s.requested = 1;
+    s.queued = 5;
     s.compile_waiting = true;
     s.compile_cost = MiB(100);
-    CHECK(shader_pick(s) == PICK_URGENT);
-    // Background work only on a free slot.
-    s.urgent_queued = 0;
-    CHECK(shader_pick(s) == PICK_NOTHING);
-    s.background_running = 1;
+    CHECK(shader_pick(s) == PICK_REQUESTED);
     // A compile that waited for memory, once it fits, ahead of queued jobs (it holds its HLSL).
+    s.requested = 0;
     CHECK(shader_pick(s) == PICK_COMPILE);
     s.compile_in_flight = GiB(1) - MiB(50);
-    CHECK(shader_pick(s) == PICK_BACKGROUND);
-    s.background_queued = 0;
+    CHECK(shader_pick(s) == PICK_QUEUED);
+    s.queued = 0;
     CHECK(shader_pick(s) == PICK_NOTHING);
     s.compile_in_flight = GiB(1) - MiB(100);
     CHECK(shader_pick(s) == PICK_COMPILE);
@@ -202,78 +180,10 @@ static void test_pick() {
     // Not while the system is short of commit, even with nothing compiling; queued jobs still run.
     s.commit_room = GiB(3) - 1;
     CHECK(shader_pick(s) == PICK_NOTHING);
-    s.background_queued = 1;
-    CHECK(shader_pick(s) == PICK_BACKGROUND);
+    s.queued = 1;
+    CHECK(shader_pick(s) == PICK_QUEUED);
     s.commit_room = GiB(3);
     CHECK(shader_pick(s) == PICK_COMPILE);
-    // No slot: still nothing, even for a compile that fits.
-    s.background_running = 2;
-    CHECK(shader_pick(s) == PICK_NOTHING);
-    // The title stalled on a build (a thread blocked, or GPU work held for a pipeline): background work
-    // stays on its slots (no more, no fewer), urgent work first.
-    s.background_running = 0;
-    s.title_waiting = true;
-    CHECK(shader_pick(s) == PICK_COMPILE);
-    s.compile_waiting = false;
-    CHECK(shader_pick(s) == PICK_BACKGROUND);
-    s.background_running = 2;
-    CHECK(shader_pick(s) == PICK_NOTHING);
-    s.urgent_queued = 3;
-    CHECK(shader_pick(s) == PICK_URGENT);
-    s.urgent_queued = 0;
-    s.background_running = 0;
-    s.title_waiting = false;
-    CHECK(shader_pick(s) == PICK_BACKGROUND);
-    s.compile_waiting = true;
-    CHECK(shader_pick(s) == PICK_COMPILE);
-    // Urgent work never queues behind background work: it is picked first whatever runs, and the slots
-    // keep workers free of background work.
-    s.background_running = 2;
-    s.urgent_queued = 1;
-    CHECK(shader_pick(s) == PICK_URGENT);
-    s.urgent_queued = 0;
-    CHECK(shader_pick(s) == PICK_NOTHING);
-    // Burst workers: urgent jobs only, whether or not the title is stalled, never background work or
-    // compiles that waited for memory, whatever the slots.
-    s.burst_worker = true;
-    s.background_running = 0;
-    s.background_queued = 1;
-    CHECK(shader_pick(s) == PICK_NOTHING);
-    s.title_waiting = true;
-    CHECK(shader_pick(s) == PICK_NOTHING);
-    s.urgent_queued = 1;
-    CHECK(shader_pick(s) == PICK_URGENT);
-    s.title_waiting = false;
-    CHECK(shader_pick(s) == PICK_URGENT);
-    s.urgent_queued = 0;
-    s.burst_worker = false;
-    s.background_running = 0;
-}
-
-// Slow jobs (desktop pipelines the driver took a second or more over before): a quarter of the threads at
-// most, at least one, and otherwise in cost order with the rest.
-static void test_slow_lane() {
-    CHECK(shader_slow_slots(1) == 1);
-    CHECK(shader_slow_slots(4) == 1);
-    CHECK(shader_slow_slots(7) == 1);
-    CHECK(shader_slow_slots(8) == 2);
-    CHECK(shader_slow_slots(14) == 3);
-    CHECK(shader_slow_slots(16) == 4);
-    const u64 none = ~0ull;
-    CHECK(shader_background_lane(none, none, 0, 2) == LANE_NONE);
-    // The cheaper job first, whichever queue it is in; equal costs to the normal queue.
-    CHECK(shader_background_lane(100, 50, 0, 2) == LANE_SLOW);
-    CHECK(shader_background_lane(50, 100, 0, 2) == LANE_NORMAL);
-    CHECK(shader_background_lane(50, 50, 0, 2) == LANE_NORMAL);
-    CHECK(shader_background_lane(none, 100, 1, 2) == LANE_SLOW);
-    // Slots taken: the normal queue goes on, slow jobs wait however cheap.
-    CHECK(shader_background_lane(100, 50, 2, 2) == LANE_NORMAL);
-    CHECK(shader_background_lane(none, 50, 2, 2) == LANE_NONE);
-    // Dispatched-before ordering survives: a slow job dispatched before (cheap cost class) still goes ahead
-    // of normal jobs never dispatched while it has a slot.
-    u64 span = SHADER_GRAPHICS_COST_CLASS / 2;
-    CHECK(shader_background_lane(span + 10, 4000, 0, 1) == LANE_SLOW);
-    CHECK(shader_background_lane(SHADER_GRAPHICS_COST_CLASS, span + 4000, 0, 1) == LANE_SLOW);
 }
 
 #define BURST SHADER_WAIT_BURST_US
@@ -414,7 +324,6 @@ void test_shader_schedule() {
     test_compile_admission();
     test_job_heap_order();
     test_pick();
-    test_slow_lane();
     test_wait_budget();
     test_wait_budget_bounds();
 }

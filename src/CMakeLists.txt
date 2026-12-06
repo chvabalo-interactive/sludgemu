@@ -201,6 +201,8 @@ add_executable(sludgemu WIN32
     gpu/page_entries.h
     gpu/page_entries.cpp
     gpu/shader_programs.h
+    gpu/shader_build.h
+    gpu/shader_build.cpp
     gpu/shader_programs.cpp
     gpu/shader_cache.h
     gpu/shader_cache.cpp
@@ -284,7 +286,7 @@ target_include_directories(sludgemu PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 # out as (or how the cache stores it). Derived from the sources rather than bumped by hand, so that no
 # edit can leave stale translations in use: an unneeded rebuild of the cache is the worst case.
 set(SLUDGE_TRANSLATOR_SOURCES ${SLUDGE_SHADER_SOURCES}
-    gpu/shader_programs.h gpu/shader_programs.cpp gpu/shader_cache.h gpu/shader_cache.cpp)
+    gpu/shader_build.h gpu/shader_build.cpp gpu/shader_cache.h gpu/shader_cache.cpp)
 list(TRANSFORM SLUDGE_TRANSLATOR_SOURCES PREPEND ${CMAKE_CURRENT_SOURCE_DIR}/)
 set(translator_hash ${CMAKE_CURRENT_BINARY_DIR}/generated/shader_translator_hash.h)
 add_custom_command(OUTPUT ${translator_hash}

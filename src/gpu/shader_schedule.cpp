@@ -4,26 +4,18 @@
 
 // --- the machine -------------------------------------------------------------------------------------
 
-ShaderSchedule shader_schedule_for(u32 physical_cores, u64 physical_memory) {
+ShaderSchedule shader_schedule_for(u32 logical_processors, u64 physical_memory) {
     ShaderSchedule s;
-    // Half the cores, at most four: the title's own threads come first, and its loading screens are when
-    // it needs the CPU most too. Cores rather than logical processors: a build on the other half of a
-    // core the title runs on takes much of that core's speed and adds little of its own.
-    if (physical_cores == 0)
-        physical_cores = 4;
-    s.workers = physical_cores / 2 > 2 ? physical_cores / 2 : 2;
+    // Three quarters of the logical processors, 2 to 24 (larp's pipeline workers): a worker is busy for
+    // the whole of a compile (the driver's compiler runs on the calling thread), and the driver's compiles
+    // run side by side well (in larp's measurements, eight at once took 1.24 times as long each).
+    if (logical_processors == 0)
+        logical_processors = 4;
+    s.workers = logical_processors * 3 / 4;
+    if (s.workers < 2)
+        s.workers = 2;
     if (s.workers > SHADER_MAX_WORKERS)
         s.workers = SHADER_MAX_WORKERS;
-    // Half for background work: the rest are free for work draws wait for whatever runs in the
-    // background, which can't be interrupted (a huge compile runs for a minute).
-    s.background_slots = s.workers / 2;
-    if (s.background_slots == 0)
-        s.background_slots = 1;
-    // Bursts leave two cores to the title's threads still running (its streaming, its own waits).
-    u32 burst_total = physical_cores > 2 ? physical_cores - 2 : 0;
-    if (burst_total > SHADER_MAX_THREADS)
-        burst_total = SHADER_MAX_THREADS;
-    s.burst_workers = burst_total > s.workers ? burst_total - s.workers : 0;
     // A sixteenth of the memory: 1 GiB on a 16 GiB machine, enough for one of the largest programs
     // at a time, or for several ordinary ones next to it.
     s.compile_budget = physical_memory / 16;
@@ -133,35 +125,16 @@ bool shader_job_heap_pop(ShaderJobHeap* heap, ShaderJob* job) {
     return true;
 }
 
-// --- slow jobs ---------------------------------------------------------------------------------------
-
-u32 shader_slow_slots(u32 threads) {
-    return threads / 4 ? threads / 4 : 1;
-}
-
-ShaderLane shader_background_lane(u64 normal_top, u64 slow_top, u32 slow_running, u32 slow_slots) {
-    bool normal = normal_top != ~0ull;
-    bool slow = slow_top != ~0ull && slow_running < slow_slots;
-    if (slow && (!normal || slow_top < normal_top))
-        return LANE_SLOW;
-    return normal ? LANE_NORMAL : LANE_NONE;
-}
-
 // --- picking ------------------------------------------------------------------------------------------
 
 ShaderPick shader_pick(const ShaderQueueState& s) {
-    if (s.urgent_queued)
-        return PICK_URGENT;
-    // Background work on its slots only, whether or not the title is stalled: it builds ahead what the
-    // title created (and notes the pipeline book), while urgent work, which always goes first, has the
-    // other workers and the burst workers to itself.
-    if (s.burst_worker || s.background_running >= s.background_slots)
-        return PICK_NOTHING;
+    if (s.requested)
+        return PICK_REQUESTED;
     if (s.compile_waiting &&
         shader_compile_admitted(s.compile_in_flight, s.compile_cost, s.compile_budget, s.commit_room, false))
         return PICK_COMPILE;
-    if (s.background_queued)
-        return PICK_BACKGROUND;
+    if (s.queued)
+        return PICK_QUEUED;
     return PICK_NOTHING;
 }
 
