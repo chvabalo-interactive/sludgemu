@@ -2314,7 +2314,8 @@ static bool emit_image(IrTranslator& x, const RdnaInst& in) {
         a.grad_at = (s32)at;
         at += a.grads * 2;
     }
-    a.coords = k_dim_coords[m.dim];
+    // Size queries name a mip alone, whatever the dimension.
+    a.coords = in.op == OP_IMAGE_GET_RESINFO ? 0 : k_dim_coords[m.dim];
     a.coord_at = at;
     at += a.coords;
     if (form.lod || form.mip || in.op == OP_IMAGE_MSAA_LOAD)
