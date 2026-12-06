@@ -475,12 +475,10 @@ static bool emit_scalar_op(Translator& t, const RdnaInst& in) {
         break;
     }
     case OP_S_BFE_U32:
-        emit(t, "{ uint c_ = %s; uint r_ = bfe_u32(%s, c_, c_ >> 16); scc = r_ != 0u;", src(t, in, 1),
-             src(t, in, 0));
+        emit(t, "{ uint r_ = s_bfe_u32(%s, %s); scc = r_ != 0u;", src(t, in, 0), src(t, in, 1));
         break;
     case OP_S_BFE_I32:
-        emit(t, "{ uint c_ = %s; uint r_ = (uint)bfe_i32(%s, c_, c_ >> 16); scc = r_ != 0u;", src(t, in, 1),
-             src(t, in, 0));
+        emit(t, "{ uint r_ = s_bfe_i32(%s, %s); scc = r_ != 0u;", src(t, in, 0), src(t, in, 1));
         break;
     case OP_S_BFM_B32:
         emit(t, "{ uint r_ = ((1u << (%s & 31u)) - 1u) << (%s & 31u);", src(t, in, 0), src(t, in, 1));
@@ -808,9 +806,9 @@ static void vhalf(Translator& t, const RdnaInst& in, const char* value) {
     const char* v = in.clamp ? fmt(t, "saturate(%s)", value) : value;
     const char* dst = dst_value(t, in);
     if (in.op_sel & 8)
-        vwrite(t, in, fmt(t, "((%s & 0xffffu) | (f32tof16(%s) << 16))", dst, v));
+        vwrite(t, in, fmt(t, "((%s & 0xffffu) | (f16_rne(%s) << 16))", dst, v));
     else
-        vwrite(t, in, fmt(t, "((%s & 0xffff0000u) | f32tof16(%s))", dst, v));
+        vwrite(t, in, fmt(t, "((%s & 0xffff0000u) | f16_rne(%s))", dst, v));
 }
 
 // A 16-bit integer result: low half, or the high half with op_sel bit 3; the other half is kept.
@@ -1775,8 +1773,8 @@ static bool emit_vector(Translator& t, const RdnaInst& in) {
         return true;
     }
     case OP_V_PACK_B32_F16: {
-        const char* lo = fmt(t, "f32tof16(%s)", h(t, in, 0));
-        const char* hi = fmt(t, "f32tof16(%s)", h(t, in, 1));
+        const char* lo = fmt(t, "f16_rne(%s)", h(t, in, 0));
+        const char* hi = fmt(t, "f16_rne(%s)", h(t, in, 1));
         vwrite(t, in, fmt(t, "(%s | (%s << 16))", lo, hi));
         return true;
     }
@@ -1786,8 +1784,8 @@ static bool emit_vector(Translator& t, const RdnaInst& in) {
         const char* d = dst_value(t, in);
         emit(t, "{ uint a_ = %s, b_ = %s, d_ = %s;", a, b, d);
         t.depth++;
-        emit(t, "uint lo_ = f32tof16(mad(f16tof32(a_), f16tof32(b_), f16tof32(d_)));");
-        emit(t, "uint hi_ = f32tof16(mad(f16tof32(a_ >> 16), f16tof32(b_ >> 16), f16tof32(d_ >> 16)));");
+        emit(t, "uint lo_ = f16_rne(mad(f16tof32(a_), f16tof32(b_), f16tof32(d_)));");
+        emit(t, "uint hi_ = f16_rne(mad(f16tof32(a_ >> 16), f16tof32(b_ >> 16), f16tof32(d_ >> 16)));");
         vwrite(t, in, "(lo_ | (hi_ << 16))");
         t.depth--;
         emit(t, "}");
@@ -1850,9 +1848,9 @@ static bool emit_vop3p(Translator& t, const RdnaInst& in) {
             v = fmt(t, "saturate(%s)", v);
         const char* dst = dst_value(t, in);
         if (in.op == OP_V_FMA_MIXLO_F16)
-            vwrite(t, in, fmt(t, "((%s & 0xffff0000u) | f32tof16(%s))", dst, v));
+            vwrite(t, in, fmt(t, "((%s & 0xffff0000u) | f16_rne(%s))", dst, v));
         else
-            vwrite(t, in, fmt(t, "((%s & 0xffffu) | (f32tof16(%s) << 16))", dst, v));
+            vwrite(t, in, fmt(t, "((%s & 0xffffu) | (f16_rne(%s) << 16))", dst, v));
         return true;
     }
     case OP_V_PK_ADD_F16:
@@ -1884,7 +1882,7 @@ static bool emit_vop3p(Translator& t, const RdnaInst& in) {
             if (in.clamp)
                 r[hi] = fmt(t, "saturate(%s)", r[hi]);
         }
-        vwrite(t, in, fmt(t, "(f32tof16(%s) | (f32tof16(%s) << 16))", r[0], r[1]));
+        vwrite(t, in, fmt(t, "(f16_rne(%s) | (f16_rne(%s) << 16))", r[0], r[1]));
         return true;
     }
     case OP_V_PK_LSHLREV_B16:

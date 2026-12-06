@@ -466,7 +466,7 @@ static const u32 k_count_exec[] = {
     END,
 };
 
-// A product with a zero factor: fast math folds it to 0, precise math keeps it (-0 for a negative v0).
+// A product with a zero factor: kept, as the console computes it (NaN for an infinite v0, -0 for a negative one).
 static const u32 k_mul_zero[] = {
     0x10080080, // v_mul_f32_e32 v4, 0, v0
     STORE_V4,
@@ -578,7 +578,9 @@ static void test_memory(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out,
                          &dump));
     CHECK(count(dump, "br i1") == 3);
     CHECK(count(dump, "textureLoad.i32") == 2 && count(dump, "textureLoad.f32") == 2);
-    CHECK(count(dump, "bitcast float") == 2 && count(dump, "legacyF32ToF16") == 4);
+    // (Halves round to nearest even, as the console's do, in integer operations on the floats' bits: no
+    // legacyF32ToF16.)
+    CHECK(count(dump, "bitcast float") == 4 && count(dump, "legacyF32ToF16") == 0);
     CHECK(count(dump, "fptoui") == 0 && count(dump, "fptosi") == 0);
     // The HLSL front end makes the same choice.
     CHECK(shader_translate(k_image_store_types, sizeof(k_image_store_types), wave32, {32, 32}, &hlsl));
@@ -637,12 +639,13 @@ static void test_memory(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out,
     CHECK(count(dump, "br i1") == 0 && count(dump, "createHandleFromHeap") == 1);
     CHECK(count(dump, "rawBufferLoad") == 3); // both halves, and the bias once
 
-    // Both halves of both formatted loads under one branch on the descriptor's kind (read once): each arm
-    // loads each half's element once through its typed view (the two loads read the same element).
+    // Both halves of both formatted loads under one branch on the descriptor's kind, then one on the type of
+    // value its view holds in each arm (the kind dword read once): each of the four arms loads each half's
+    // element once through its typed view (the two loads read the same element).
     CHECK(translate_with(ir, k_halves_by_kind, sizeof(k_halves_by_kind), memory_info(64), false, &desc, &out,
                          &dump));
-    CHECK(count(dump, "br i1") == 1 && count(dump, "createHandleFromHeap") == 1);
-    CHECK(count(dump, "rawBufferLoad") == 1 && count(dump, "dx.op.bufferLoad") == 4);
+    CHECK(count(dump, "br i1") == 3 && count(dump, "createHandleFromHeap") == 1);
+    CHECK(count(dump, "rawBufferLoad") == 1 && count(dump, "dx.op.bufferLoad") == 8);
     CHECK(declares(desc, DXIL_CLASS_SRV, SHADER_DESCRIPTOR_SHADOW_SPACE));
 
     CHECK(translate_with(ir, k_guarded_root_load, sizeof(k_guarded_root_load), wave32, false, &desc, &out,
@@ -872,6 +875,8 @@ static void test_loop_caps(IrModule* ir, IrShaderDesc* desc, TranslatedShader* o
     // 100000 runs pass the ceiling: capped there (the counter is stepped on the unconditional jump back).
     CHECK(translate(ir, k_loop_fixed_long, sizeof(k_loop_fixed_long), false, desc, out, dump));
     CHECK(count(*dump, ", 0x10000\n") == 1 && count(*dump, "i32 0x3010000)") == 1);
+    // Its way out is decided by a scalar compare: the capped wave notes its operands and offset too.
+    CHECK(count(*dump, "atomicCompareExchange") == 6);
 
     // A pixel shader at the cap discards every lane, then stores its outputs as they are at the end.
     ShaderInfo pixel = {};
@@ -981,7 +986,7 @@ void test_shader_translate_ir() {
     test_loop_caps(ir, &desc, &out, &dump);
 
     CHECK(translate(ir, k_mul_zero, sizeof(k_mul_zero), true, &desc, &out, &dump));
-    CHECK(strstr(dump.data, "fmul") == nullptr);
+    CHECK(strstr(dump.data, "fmul") != nullptr);
     CHECK(translate_with(ir, k_mul_zero, sizeof(k_mul_zero), wave64_info(), true, &desc, &out, &dump, true));
     CHECK(strstr(dump.data, "fmul") != nullptr);
 

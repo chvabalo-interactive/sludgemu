@@ -41,8 +41,8 @@
 // ones): it starts at the base rounded down to 16 bytes, so the shadow record gives it the base's low bits
 // as its bias (see SHADER_SHADOW_BIAS_SHIFT). Copies of the slot carry it with the view.
 #define DESCRIPTOR_MARKER_RAW_VIEW 0x80000u
-// An image view: the type of the values its desktop view's format holds (ShadowElement, from this bit on),
-// which its shadow record gives translated programs (see SHADER_SHADOW_ELEMENT_SHIFT).
+// An image or typed buffer view: the type of the values its desktop view's format holds (ShadowElement, from
+// this bit on), which its shadow record gives translated programs (see SHADER_SHADOW_ELEMENT_SHIFT).
 #define DESCRIPTOR_MARKER_ELEMENT_SHIFT 20
 
 // Desktop views of title buffer views. A console buffer descriptor is the same whatever kind of view the

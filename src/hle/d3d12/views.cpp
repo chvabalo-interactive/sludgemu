@@ -237,9 +237,12 @@ static void buffer_descriptor_bits(u64 buffer_address, u64 first_element, u32 nu
 }
 
 // What a buffer view's slot marker adds: that raw and structured views are raw views on desktop (whose bias
-// the shadow records, see DESCRIPTOR_MARKER_RAW_VIEW).
-static u32 buffer_marker_bits(u32 structure_stride, bool raw) {
-    return raw || structure_stride ? DESCRIPTOR_MARKER_RAW_VIEW : 0u;
+// the shadow records, see DESCRIPTOR_MARKER_RAW_VIEW), and the type of value a typed view's desktop format
+// holds (DESCRIPTOR_MARKER_ELEMENT_SHIFT; `viewed`: the view isn't a null view, which holds floats).
+static u32 buffer_marker_bits(u32 structure_stride, bool raw, DXGI_FORMAT format, bool viewed) {
+    if (raw || structure_stride)
+        return DESCRIPTOR_MARKER_RAW_VIEW;
+    return viewed ? (u32)desktop_view_element(format) << DESCRIPTOR_MARKER_ELEMENT_SHIFT : 0u;
 }
 
 static D3D12_SHADER_RESOURCE_VIEW_DESC null_srv(D3D12_SRV_DIMENSION dimension);
@@ -710,7 +713,7 @@ static void write_title_buffer_srv(const DescriptorSlot& slot, u64 address,
     u32 bits[4];
     buffer_descriptor_bits(address, d.Buffer.FirstElement, d.Buffer.NumElements, d.Format, stride, raw,
                            desktop != nullptr, bits);
-    finish_buffer_write(slot, plan, bits, buffer_marker_bits(stride, raw), &key);
+    finish_buffer_write(slot, plan, bits, buffer_marker_bits(stride, raw, v.format, desktop != nullptr), &key);
 }
 
 // An unordered access view the title made of buffer memory at `address`, with its counter at
@@ -731,7 +734,7 @@ static void write_title_buffer_uav(const DescriptorSlot& slot, u64 address,
     u32 bits[4];
     buffer_descriptor_bits(address, d.Buffer.FirstElement, d.Buffer.NumElements, d.Format, stride, raw,
                            desktop != nullptr, bits);
-    finish_buffer_write(slot, plan, bits, buffer_marker_bits(stride, raw), &key);
+    finish_buffer_write(slot, plan, bits, buffer_marker_bits(stride, raw, v.format, desktop != nullptr), &key);
 }
 
 static bool is_buffer(void* resource) {

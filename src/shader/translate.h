@@ -148,7 +148,9 @@ struct ShaderInfo {
 
     // Compute shaders.
     u16 threads[3];
-    u8 group_id_mask;   // which of x/y/z workgroup IDs follow the user SGPRs
+    // Which of x/y/z workgroup IDs follow the user SGPRs (bits 0-2), and bit 3: the group's size SGPR
+    // (TG_SIZE: waves in the group in bits 5:0, the wave's place among them in bits 11:6) follows those.
+    u8 group_id_mask;
     u8 thread_id_count; // thread ID VGPRs: 1..3
     u32 lds_bytes;
 
@@ -179,6 +181,10 @@ struct ShaderInfo {
     // Pixel shaders: 1 + the vertex shader export attribute i reads where that isn't export i (the
     // console runtime links container pipelines by semantic), else 0.
     u8 ps_input_param[32];
+    // Pixel shaders: DB_SHADER_CONTROL. Bit 12 (DEPTH_BEFORE_SHADER, HLSL's [earlydepthstencil]) runs the
+    // depth and stencil tests before the program, unless it exports depth, stencil or a coverage mask
+    // (bits 0-2, 8): pixels the tests reject don't run it, so its unordered access stores are skipped too.
+    u32 ps_db_shader_control;
 };
 
 // Mesh shaders: groups along X per row of a desktop dispatch. A translated mesh program's group is
@@ -244,7 +250,8 @@ struct InlineSampler {
 // Translated loads, stores and gathers from mip 0 that compare nothing, through heap image descriptors,
 // branch on this field (one uniform test) to a float handle or, for integer views, a uint one. Signed views
 // take a uint handle too: the DXIL calls are the same (32-bit integers), and the view converts by its own
-// format. 0 (float) for null views, buffer views and data slots.
+// format. Typed buffer views carry it too (formatted heap buffer accesses branch the same way). 0 (float)
+// for null views, raw buffer views and data slots.
 #define SHADER_SHADOW_ELEMENT_SHIFT 13
 #define SHADER_SHADOW_ELEMENT_MASK  3u
 // Console byte offsets into heap buffers clamp to this before the bias is added: an offset this large is
@@ -290,6 +297,14 @@ enum ShadowElement : u32 {
 // (P * SHADER_DIRECTORY_MISS_HASH) >> (32 - SHADER_DIRECTORY_MISS_SLOT_BITS) if that slot is empty (a
 // compare-exchange): every lane reading a page notes it in the same slot, so a page is noted once however
 // many lanes miss it, and pages that collide with one noted first wait for the next clear.
+//
+// Pages of a shader-visible resource heap's memory hold our slot markers, not console descriptors (see
+// hle/d3d12/descriptor_shadow.h), yet titles read descriptors there through addresses of their own (a
+// table's address kept in constant data, then loaded from). Their entries are
+// (SHADER_DIRECTORY_DESCRIPTORS << 16) | the page's index in the heap's memory: translated code reads such
+// a page from the descriptor shadow, where the slot's console descriptor is (heap byte address
+// index << 16 | the address' low 16 bits).
+#define SHADER_DIRECTORY_DESCRIPTORS     0xFFFFu
 #define SHADER_DIRECTORY_SPACE           104
 #define SHADER_DIRECTORY_PAGE_SHIFT      16
 #define SHADER_DIRECTORY_GRANULE_SHIFT   31
@@ -313,14 +328,16 @@ enum ShadowElement : u32 {
 #define SHADER_WRITE_MISS_ENTRY_BITS  4
 #define SHADER_WRITE_MISS_ENTRIES     (1u << SHADER_WRITE_MISS_ENTRY_BITS)
 #define SHADER_WRITE_MISS_ENTRY_BYTES 16u
-// The miss record's third part: waves that left a loop at its iteration cap (below). An entry of 4 dwords
+// The miss record's third part: waves that left a loop at its iteration cap (below). An entry of 8 dwords
 // per program, placed and claimed as write miss entries are (same hash, same entry index): dword 0 the tag,
 // dword 1 how many waves hit a cap, dword 2 one more than the code offset of the first capped loop's header
-// noted, dword 3 ((stage + 1) << 24) | that loop's cap (the ShaderStage; 0 stays "empty").
+// noted, dword 3 ((stage + 1) << 24) | that loop's cap (the ShaderStage; 0 stays "empty"); where the back
+// edge the wave left from is decided by a 32-bit scalar compare, dwords 4 and 5 the compare's operands then
+// (the loop's counter and bound, usually: what ran away), dword 6 one more than the compare's code offset.
 #define SHADER_LOOP_CAP_OFFSET                                                                               \
     (SHADER_WRITE_MISS_OFFSET + SHADER_WRITE_MISS_ENTRIES * SHADER_WRITE_MISS_ENTRY_BYTES)
 #define SHADER_LOOP_CAP_ENTRIES     SHADER_WRITE_MISS_ENTRIES
-#define SHADER_LOOP_CAP_ENTRY_BYTES 16u
+#define SHADER_LOOP_CAP_ENTRY_BYTES 32u
 #define SHADER_MISS_RECORD_BYTES                                                                             \
     (SHADER_LOOP_CAP_OFFSET + SHADER_LOOP_CAP_ENTRIES * SHADER_LOOP_CAP_ENTRY_BYTES)
 
@@ -372,8 +389,8 @@ struct TranslatedShader {
     // Reads title GPU memory through the address directory (SHADER_DIRECTORY_SPACE): declares the
     // directory's SRV.
     bool uses_address_directory;
-    // Notes misses in the directory's miss record (SHADER_DIRECTORY_SPACE): directory reads missing a page, and
-    // stores through views registered read-only (SHADER_WRITE_MISS_OFFSET); declares the record's UAV. A
+    // Notes misses in the directory's miss record (SHADER_DIRECTORY_SPACE): directory reads missing a page,
+    // and stores through views registered read-only (SHADER_WRITE_MISS_OFFSET); declares the record's UAV. A
     // separate root parameter from the directory's, so that programs only noting stores still build where a
     // root signature has room for the record alone.
     bool uses_miss_record;

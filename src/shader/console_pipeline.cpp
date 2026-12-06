@@ -124,6 +124,7 @@ bool console_parse_graphics(const void* packet, usize packet_size, const void* m
     }
     out->ps_input_ena = read_u32(pk + context + CTX_PS_INPUT_ENA);
     out->ps_color_format = read_u32(pk + context + CTX_PS_COLOR_FORMAT);
+    out->db_shader_control = read_u32(pk + context + CTX_DB_SHADER_CONTROL);
     out->vs_out_cntl = read_u32(pk + context + CTX_VS_OUT_CNTL);
 
     out->sample_mask = read_u32(md + 28);
@@ -181,7 +182,7 @@ bool console_parse_compute(const void* packet, usize packet_size, ConsoleCompute
     out->wave32 = ((z >> 20) & 1u) != 0;
     u32 rsrc2 = read_u32(pk + 24);
     out->user_sgprs = (u8)((rsrc2 >> 1) & 31);
-    out->group_id_mask = (u8)((rsrc2 >> 7) & 7);
+    out->group_id_mask = (u8)((rsrc2 >> 7) & 7) | (u8)(((rsrc2 >> 10) & 1) << 3); // TGID_X/Y/Z_EN, TG_SIZE_EN
     out->thread_id_count = (u8)(((rsrc2 >> 11) & 3) + 1);
     out->lds_bytes = ((rsrc2 >> 15) & 0x1FF) * 512;
     return out->threads[0] && out->threads[1] && out->threads[2];

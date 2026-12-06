@@ -338,6 +338,7 @@ static void request_pixel_program(ConsolePipelineState* pso, const ConsoleSerial
     info.user_sgprs = g.ps_user_sgprs;
     info.ps_input_addr = g.ps_input_ena;
     info.ps_color_format = g.ps_color_format;
+    info.ps_db_shader_control = g.db_shader_control;
     pso->programs[1] = shader_program_get(ps.code, (u32)ps.code_size, info);
 }
 
@@ -745,6 +746,7 @@ static bool request_stream_programs(ConsolePipelineState* pso, const StreamPipel
         info.user_sgprs = ps.user_sgprs;
         info.ps_input_addr = ps.ps_input_addr;
         info.ps_color_format = ps.ps_color_format;
+        info.ps_db_shader_control = ps.db_shader_control;
         link_pixel_inputs(vs, ps, &info);
         pso->programs[1] = shader_program_get(ps.code, ps.code_size, info);
         console_container_close(&ps);

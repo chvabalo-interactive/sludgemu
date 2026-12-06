@@ -43,8 +43,8 @@ struct IrTranslateOptions {
     // failing translation, so that the rest of a program is translated as far as it goes. The result is
     // not a working program.
     bool stub_memory;
-    // Float math without fast-math assumptions: the IR folds only what holds for every value (signed
-    // zeros, NaNs and infinities kept), for programs lowered in precise mode (dxil_lowering_set_precise).
+    // For programs lowered in precise mode (dxil_lowering_set_precise). The IR folds only what holds for
+    // every value (signed zeros, NaNs and infinities kept) whatever this says.
     bool precise;
 };
 

@@ -36,12 +36,12 @@ void console_sanitize_sampler(D3D12_SAMPLER_DESC2* d, bool aniso_point_mip) {
     if (aniso && D3D12_DECODE_MIP_FILTER(filter) == D3D12_FILTER_TYPE_POINT && !aniso_point_mip)
         filter |= (u32)D3D12_FILTER_TYPE_LINEAR << D3D12_MIP_FILTER_SHIFT;
     d->Filter = (D3D12_FILTER)filter;
+    // The comparison function stays the title's whatever the filter: on console the instruction decides
+    // whether a sample compares (image_sample_c), with the sampler's function, so programs compare through
+    // samplers made without a comparison filter too.
     bool comparison = D3D12_DECODE_FILTER_REDUCTION(filter) == D3D12_FILTER_REDUCTION_TYPE_COMPARISON;
-    if (!comparison)
-        d->ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
-    else if (d->ComparisonFunc < D3D12_COMPARISON_FUNC_NEVER ||
-             d->ComparisonFunc > D3D12_COMPARISON_FUNC_ALWAYS)
-        d->ComparisonFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL; // the usual depth test
+    if (d->ComparisonFunc < D3D12_COMPARISON_FUNC_NEVER || d->ComparisonFunc > D3D12_COMPARISON_FUNC_ALWAYS)
+        d->ComparisonFunc = comparison ? D3D12_COMPARISON_FUNC_LESS_EQUAL : D3D12_COMPARISON_FUNC_NEVER;
     d->MinLOD = clamp_lod(d->MinLOD, -D3D12_FLOAT32_MAX, D3D12_FLOAT32_MAX, 0.0f);
     d->MaxLOD = clamp_lod(d->MaxLOD, -D3D12_FLOAT32_MAX, D3D12_FLOAT32_MAX, D3D12_FLOAT32_MAX);
     if (d->MaxLOD < d->MinLOD)

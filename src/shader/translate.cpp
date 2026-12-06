@@ -1700,8 +1700,8 @@ static void tags_entry(const Translator& t, const ShaderInfo& info, TagState& s)
                 s.unwritten[r / 64] |= 1ull << (r % 64);
     } else if (t.exact) {
         u32 inputs = info.user_sgprs;
-        for (u32 axis = 0; axis < 3; axis++)
-            inputs += (info.group_id_mask >> axis) & 1u;
+        for (u32 bit = 0; bit < 4; bit++) // the group IDs, then the group's size
+            inputs += (info.group_id_mask >> bit) & 1u;
         for (u32 r = inputs; r < SRC_EXEC_LO; r++)
             s.unwritten[r / 64] |= 1ull << (r % 64);
     }

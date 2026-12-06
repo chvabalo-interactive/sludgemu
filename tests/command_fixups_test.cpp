@@ -59,11 +59,12 @@ static void test_samplers() {
     console_sanitize_sampler(&d, false);
     CHECK(d.Filter == D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT);
 
-    // Comparison functions: canonical without comparison, valid with it.
+    // Comparison functions stay the title's without a comparison filter too (console programs compare by
+    // instruction); invalid ones become valid.
     d = sampler(D3D12_FILTER_MIN_MAG_MIP_LINEAR);
-    d.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+    d.ComparisonFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
     console_sanitize_sampler(&d, true);
-    CHECK(d.ComparisonFunc == D3D12_COMPARISON_FUNC_NEVER);
+    CHECK(d.ComparisonFunc == D3D12_COMPARISON_FUNC_LESS_EQUAL);
     d = sampler(D3D12_FILTER_MAXIMUM_MIN_MAG_MIP_LINEAR);
     d.ComparisonFunc = (D3D12_COMPARISON_FUNC)0;
     console_sanitize_sampler(&d, true);

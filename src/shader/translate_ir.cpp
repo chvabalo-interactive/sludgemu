@@ -733,6 +733,8 @@ bool ti_emit_instruction(IrTranslator& x, const RdnaInst& in) {
         case OP_S_TTRACEDATA:
         case OP_S_TTRACEDATA_IMM:
         case OP_S_ROUND_MODE:
+            ti_set_mode(x, 1, 0, 4, x.k((u32)in.simm16 & 0xFu)); // MODE bits 3:0 are the round modes
+            return true;
         case OP_S_DENORM_MODE:
         case OP_S_INCPERFLEVEL:
         case OP_S_DECPERFLEVEL:
@@ -862,11 +864,54 @@ void ti_emit_one(IrTranslator& x, u32 i) {
     tags_transfer(t, t.tags, in, i);
 }
 
+// IrTranslator::lds_written where block `b` ends, from `written` where it starts: as emit_lds and s_barrier
+// change it.
+static bool lds_written_after(const Translator& t, u32 b, bool written) {
+    const Block& blk = t.program.blocks[b];
+    for (u32 i = blk.first; i < blk.end; i++) {
+        const RdnaInst& in = t.program.insts[i];
+        bool reads, writes;
+        ti_lds_effect(in, &reads, &writes);
+        if (reads && written)
+            written = false; // the fence before the read
+        if (writes)
+            written = true;
+        if (in.enc == ENC_SOPP && in.op == OP_S_BARRIER)
+            written = false;
+    }
+    return written;
+}
+
+// Where each block starts, whether LDS may have been written since the last fence on some path into it
+// (IrTranslator::lds_written_at): blocks are emitted in reverse postorder, so the state as emission leaves it
+// would miss writes reaching a block over a loop's back edge, or past a fence on another path into a join.
+// Iterated to a fixed point (the state only grows; one pass for programs without loops).
+static void plan_lds_fences(IrTranslator& x, const u32* rpo, u32 reached) {
+    const Translator& t = x.t;
+    if (x.lds == ~0u)
+        return;
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (u32 i = 0; i < reached; i++) {
+            u32 b = rpo[i];
+            bool out = lds_written_after(t, b, x.lds_written_at[b] != 0);
+            for (u32 k = 0; k < 2 && out; k++) {
+                s32 next = t.program.blocks[b].next[k];
+                if (next >= 0 && !x.lds_written_at[next]) {
+                    x.lds_written_at[next] = 1;
+                    changed = true;
+                }
+            }
+        }
+    }
+}
+
 // A block's instructions (emit_block); t.tags ends as the state where it ends.
 static void emit_block_body(IrTranslator& x, u32 b) {
     Translator& t = x.t;
     const Block& blk = t.program.blocks[b];
     t.tags = t.block_entry[b];
+    x.lds_written = x.lds_written_at[b] != 0;
     for (u32 i = blk.first; i < blk.end && !t.failed;) {
         // Reads whose view a descriptor's kind decides go in runs under one branch on it, image loads,
         // stores and gathers in runs under one branch on the type of value their view holds.
@@ -998,13 +1043,51 @@ static IrBlock capped_block(IrTranslator& x) {
 
 // The jump back to capped header `h` (ending the current block): one more run of the body, unless that
 // passes the cap.
-static void emit_latch(IrTranslator& x, s32 h) {
+//
+// The compare deciding a way out of the loop headed by `h` with latch `b`, for the loop cap report: the first
+// block placed between them in the reverse postorder (the loop's body) that leaves that span on SCC, if its
+// last scalar instruction is a 32-bit compare of data. nullptr if there is none.
+static const RdnaInst* exit_compare(IrTranslator& x, u32 b, s32 h) {
+    const Program& p = x.t.program;
+    u32 lo = x.rpo_index[h], hi = x.rpo_index[b];
+    for (u32 k = 0; k < p.block_count; k++) {
+        const Block& blk = p.blocks[k];
+        const RdnaInst& last = p.insts[blk.end - 1];
+        if (x.rpo_index[k] < lo || x.rpo_index[k] > hi ||
+            (last.op != OP_S_CBRANCH_SCC0 && last.op != OP_S_CBRANCH_SCC1))
+            continue;
+        bool leaves = false;
+        for (u32 j = 0; j < 2; j++)
+            leaves =
+                leaves || blk.next[j] < 0 || x.rpo_index[blk.next[j]] < lo || x.rpo_index[blk.next[j]] > hi;
+        if (!leaves)
+            continue;
+        for (u32 i = blk.end - 1; i-- > blk.first;) {
+            const RdnaInst& in = p.insts[i];
+            if (in.enc != ENC_SOP1 && in.enc != ENC_SOP2 && in.enc != ENC_SOPC && in.enc != ENC_SOPK)
+                continue;
+            bool data = in.num_src == 2 && in.src[0].kind != OPND_SPECIAL && in.src[1].kind != OPND_SPECIAL;
+            if (in.op >= OP_S_CMP_EQ_I32 && in.op <= OP_S_CMP_LE_U32 && data)
+                return &in;
+            break;
+        }
+    }
+    return nullptr;
+}
+
+static void emit_latch(IrTranslator& x, u32 b, s32 h) {
     u32 cap = x.loop_cap[h];
     IrVal runs = x.add(ir_var_read(x.m, x.loop_counter[h]), x.k(1));
     ir_var_write(x.m, x.loop_counter[h], runs);
     // The loop the capped block notes if the wave leaves from here (only the capped block reads these).
     ir_var_write(x.m, x.capped_site, x.k(x.t.program.insts[x.t.program.blocks[h].first].offset));
     ir_var_write(x.m, x.capped_info, x.k(loop_cap_info(x.t, cap)));
+    // And the operands of the compare deciding the way out (a counter and its bound, usually), as they are.
+    const RdnaInst* compare = exit_compare(x, b, h);
+    x.capped_compares = x.capped_compares || compare;
+    ir_var_write(x.m, x.capped_compare[0], compare ? ti_raw_operand(x, *compare, 0, 0) : x.k(0));
+    ir_var_write(x.m, x.capped_compare[1], compare ? ti_raw_operand(x, *compare, 1, 0) : x.k(0));
+    ir_var_write(x.m, x.capped_compare[2], x.k(compare ? compare->offset + 1 : 0));
     ir_cbr(x.m, x.icmp(IR_ICMP_ULT, runs, x.k(cap)), x.block_ir[h], capped_block(x));
 }
 
@@ -1032,11 +1115,16 @@ static void emit_capped(IrTranslator& x) {
     IrVal empty = x.sel(mine, x.k(0), x.k(0xFFFFFFFFu));
     IrVal hits[6] = {handle, x.k(DX_ATOMIC_ADD), x.k(entry + 4), undef, undef, x.sel(mine, x.k(1), x.k(0))};
     ir_dxop(m, DXOP_AtomicBinOp, IR_I32, hits, 6);
-    IrVal site[6] = {handle, x.k(entry + 8), undef, undef, empty,
-                     x.add(ir_var_read(m, x.capped_site), x.k(1))};
+    IrVal site[6] = {handle, x.k(entry + 8), undef,
+                     undef,  empty,          x.add(ir_var_read(m, x.capped_site), x.k(1))};
     ir_dxop(m, DXOP_AtomicCompareExchange, IR_I32, site, 6);
     IrVal info[6] = {handle, x.k(entry + 12), undef, undef, empty, ir_var_read(m, x.capped_info)};
     ir_dxop(m, DXOP_AtomicCompareExchange, IR_I32, info, 6);
+    for (u32 i = 0; i < 3 && x.capped_compares; i++) {
+        IrVal value[6] = {
+            handle, x.k(entry + 16 + 4 * i), undef, undef, empty, ir_var_read(m, x.capped_compare[i])};
+        ir_dxop(m, DXOP_AtomicCompareExchange, IR_I32, value, 6);
+    }
     ir_br(m, join);
     ir_seal(m, join);
     ir_set_block(m, join);
@@ -1065,7 +1153,7 @@ static void fill_edge(IrTranslator& x, u32 b, IrBlock edge, s32 next) {
     ir_set_block(x.m, edge);
     join_conversions(x, next, true);
     if (capped_back_edge(x, b, next))
-        emit_latch(x, next);
+        emit_latch(x, b, next);
     else
         ir_br(x.m, x.block_ir[next]);
 }
@@ -1088,7 +1176,7 @@ static void emit_jump(IrTranslator& x, u32 b) {
         }
         join_conversions(x, taken, true);
         if (capped_back_edge(x, b, taken))
-            emit_latch(x, taken);
+            emit_latch(x, b, taken);
         else
             ir_br(x.m, x.block_ir[taken]);
         edge_done(x, taken);
@@ -1180,6 +1268,7 @@ static void emit_prologue(IrTranslator& x) {
         return;
     }
     bool mesh = info.stage == SHADER_MESH;
+    u32 tg_size_sgpr = ~0u;
     if (mesh) {
         ti_mesh_start(x);
     } else {
@@ -1190,6 +1279,8 @@ static void emit_prologue(IrTranslator& x) {
         for (u32 axis = 0; axis < 3; axis++)
             if (info.group_id_mask & (1u << axis))
                 write_var(x, x.sgpr_var[at++ & 127], x.dx(DXOP_GroupId, IR_I32, x.k(axis)));
+        if (info.group_id_mask & 8u)
+            tg_size_sgpr = at & 127; // written once the wave knows its place
     }
 
     x.lane = ir_dxop(m, DXOP_WaveGetLaneIndex, IR_VOID, nullptr, 0);
@@ -1200,7 +1291,7 @@ static void emit_prologue(IrTranslator& x) {
     }
     IrVal wave_index = x.k(0);
     // Mesh shaders always number their waves: the outputs go by thread index.
-    if (t.group_waves > 1 && (mesh || thread_ids_read(t))) {
+    if (t.group_waves > 1 && (mesh || thread_ids_read(t) || tg_size_sgpr != ~0u)) {
         // Without room for the counter next to the program's LDS, its first dword holds it at the start:
         // console LDS starts undefined. (Mesh shaders keep it apart: check_mesh_program counts it.)
         bool borrow = !mesh && lds_bytes + 4 > DESKTOP_MAX_LDS_BYTES;
@@ -1219,6 +1310,8 @@ static void emit_prologue(IrTranslator& x) {
         if (borrow)
             x.dx(DXOP_Barrier, IR_VOID, x.k(9));
     }
+    if (tg_size_sgpr != ~0u)
+        write_var(x, x.sgpr_var[tg_size_sgpr], x.bor(x.shli(wave_index, 6u), x.k(t.group_waves & 0x3Fu)));
     x.thread[0] = x.add(x.mul(wave_index, x.k(t.lanes * 32u)), x.lane);
     x.thread[1] = x.add(x.thread[0], x.k(32));
     if (mesh)
@@ -1435,8 +1528,9 @@ static bool build(IrTranslator& x) {
     x.loop_cap = (u32*)calloc(p.block_count + 1, sizeof(u32));
     x.loop_counter = (IrVar*)calloc(p.block_count + 1, sizeof(IrVar));
     x.rpo_index = (u32*)calloc(p.block_count + 1, sizeof(u32));
+    x.lds_written_at = (u8*)calloc(p.block_count + 1, 1);
     if (!rpo || !x.block_ir || !x.edges_expected || !x.edges_emitted || !x.loop_cap || !x.loop_counter ||
-        !x.rpo_index || !analyze_scc(x)) {
+        !x.rpo_index || !x.lds_written_at || !analyze_scc(x)) {
         free(rpo);
         translator_fail(t, "out of memory");
         return false;
@@ -1478,6 +1572,9 @@ static bool build(IrTranslator& x) {
             x.loop_counter[rpo[i]] = ir_var(m, IR_I32);
     x.capped_site = ir_var(m, IR_I32);
     x.capped_info = ir_var(m, IR_I32);
+    for (u32 i = 0; i < 3; i++)
+        x.capped_compare[i] = ir_var(m, IR_I32);
+    x.round16 = ir_var(m, IR_I32);
     if (t.info->stage == SHADER_MESH)
         ti_mesh_outputs(x);
     IrBlock prologue = ir_block(m);
@@ -1496,6 +1593,7 @@ static bool build(IrTranslator& x) {
 
     ir_set_block(m, prologue);
     ir_seal(m, prologue);
+    ir_var_write(m, x.round16, x.k(0)); // programs start rounding to nearest even (FLOAT_MODE 0xC0)
     emit_prologue(x);
     // (The prologue decides store_outputs.) Mesh shaders whose waves may leave a loop at its cap end in one
     // place, which that way out reaches too (see emit_capped).
@@ -1505,6 +1603,7 @@ static bool build(IrTranslator& x) {
     for (u32 i = 0; i < reached; i++)
         if (x.loop_cap[rpo[i]])
             write_var(x, x.loop_counter[rpo[i]], x.k(0));
+    plan_lds_fences(x, rpo, reached); // (once the prologue made the LDS)
     ir_br(m, x.block_ir[0]);
     edge_done(x, 0);
     for (u32 i = 0; i < reached && !t.failed; i++) {
@@ -1541,10 +1640,9 @@ static bool translate_ir_once(const void* code, u32 size, const ShaderInfo& info
     out->hlsl.clear();
     memset(desc, 0, sizeof(*desc));
     ir_reset(ir);
-    // The float math of translated programs is fast math, as the HLSL path's (DXC without `precise`) and
-    // as dxil_from_ir declares it by default: the IR may fold with the same assumptions. Not for programs
-    // lowered in precise mode, whose folds must keep what the precise instructions would compute.
-    ir_set_fast_math(ir, !options.precise);
+    // The float math of translated programs keeps NaNs, infinities and signed zeros, as the console's
+    // does (dxil_from_ir declares no fast math): the IR folds only what holds for every value.
+    ir_set_fast_math(ir, false);
     // Compute waves are pinned to 32 lanes (describe: wave_size); mesh programs run their code only in
     // waves of 32 lanes (ti_mesh_start); vertex and pixel shader waves have the size the device picks.
     bool any_wave_size = info.stage == SHADER_VERTEX || info.stage == SHADER_PIXEL;
@@ -1593,6 +1691,7 @@ static bool translate_ir_once(const void* code, u32 size, const ShaderInfo& info
     free(x->loop_cap);
     free(x->loop_counter);
     free(x->rpo_index);
+    free(x->lds_written_at);
     free(x->scc_live_after);
     free(x);
     return ok;

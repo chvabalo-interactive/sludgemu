@@ -590,7 +590,7 @@ bool ti_emit_interpolation(IrTranslator& x, const RdnaInst& in) {
     if (in.clamp)
         value = x.saturate(value);
     IrVal d = ti_vgpr(x, in.dst[0].reg);
-    IrVal bits = x.f32tof16(value);
+    IrVal bits = ti_f16_narrow(x, value);
     if (in.op_sel & 8)
         ti_write_vgpr(x, in, in.dst[0].reg, x.bor(x.band(d, x.k(0xFFFFu)), x.shli(bits, 16u)));
     else
@@ -676,6 +676,80 @@ static bool emit_vertex_export(IrTranslator& x, u32 target, const IrVal c[4]) {
     return true;
 }
 
+// SPI_SHADER_COL_FORMAT's export formats: what a pixel export carries for its render target.
+enum ExportFormat : u32 {
+    EXPORT_ZERO = 0,     // nothing: the target isn't written
+    EXPORT_32_R = 1,     // red as a 32-bit value
+    EXPORT_32_GR = 2,    // red, green
+    EXPORT_32_AR = 3,    // red, alpha
+    EXPORT_FP16 = 4,     // four halves, compressed
+    EXPORT_UNORM16 = 5,  // four 16-bit unorms, compressed
+    EXPORT_SNORM16 = 6,  // four 16-bit snorms, compressed
+    EXPORT_UINT16 = 7,   // four 16-bit unsigned integers, compressed
+    EXPORT_SINT16 = 8,   // four 16-bit signed integers, compressed
+    EXPORT_32_ABGR = 9,  // four 32-bit values
+};
+
+// The four components a pixel export gives render target `target`, decoded as its export format says: the
+// console's pixel shaders convert their colours to the format the render target's blending and number type
+// need (v_cvt_pknorm_u16 and the like), and the colour buffer reads the export that way. Returns false if the
+// target isn't written.
+static bool decode_target_export(IrTranslator& x, const RdnaInst& in, u32 format, IrVal c[4]) {
+    const RdnaExport& e = in.exp;
+    IrVal zero = x.kf(0.0f), one = x.kf(1.0f);
+    // A component's register, or 0 where disabled (disabled fields name no register).
+    IrVal reg[4];
+    for (u32 i = 0; i < 4; i++)
+        reg[i] = (e.enable & (1u << i)) ? ti_vgpr(x, in.src[i].reg) : x.k(0);
+    if (e.compressed) {
+        // Two registers, two 16-bit components each.
+        IrVal lo = (e.enable & 3u) ? ti_vgpr(x, in.src[0].reg) : x.k(0);
+        IrVal hi = (e.enable & 0xCu) ? ti_vgpr(x, in.src[1].reg) : x.k(0);
+        IrVal halves[4] = {x.band(lo, x.k(0xFFFFu)), x.lshri(lo, 16u), x.band(hi, x.k(0xFFFFu)), x.lshri(hi, 16u)};
+        for (u32 i = 0; i < 4; i++) {
+            IrVal h = halves[i];
+            IrVal sext = x.ashri(x.shli(h, 16u), 16u);
+            switch (format) {
+            case EXPORT_UNORM16:
+                c[i] = x.fdiv(ir_cast(x.m, IR_UITOFP, IR_F32, h), x.kf(65535.0f));
+                break;
+            case EXPORT_SNORM16:
+                c[i] = x.fmax(x.fdiv(ir_cast(x.m, IR_SITOFP, IR_F32, sext), x.kf(32767.0f)), x.kf(-1.0f));
+                break;
+            case EXPORT_UINT16:
+                c[i] = ir_cast(x.m, IR_UITOFP, IR_F32, h);
+                break;
+            case EXPORT_SINT16:
+                c[i] = ir_cast(x.m, IR_SITOFP, IR_F32, sext);
+                break;
+            default: // FP16 (and formats a compressed export doesn't come with)
+                c[i] = x.f16tof32(h);
+                break;
+            }
+        }
+        return format != EXPORT_ZERO;
+    }
+    switch (format) {
+    case EXPORT_ZERO:
+        return false;
+    case EXPORT_32_R:
+        c[0] = x.as_f(reg[0]), c[1] = zero, c[2] = zero, c[3] = one;
+        return true;
+    case EXPORT_32_GR:
+        c[0] = x.as_f(reg[0]), c[1] = x.as_f(reg[1]), c[2] = zero, c[3] = one;
+        return true;
+    case EXPORT_32_AR:
+        // Alpha comes in the second component (or the fourth, where that is the one enabled).
+        c[0] = x.as_f(reg[0]), c[1] = zero, c[2] = zero;
+        c[3] = x.as_f((e.enable & 8u) ? reg[3] : reg[1]);
+        return true;
+    default:
+        for (u32 i = 0; i < 4; i++)
+            c[i] = (e.enable & (1u << i)) ? x.as_f(reg[i]) : zero;
+        return true;
+    }
+}
+
 bool ti_emit_export(IrTranslator& x, const RdnaInst& in) {
     Translator& t = x.t;
     const RdnaExport& e = in.exp;
@@ -704,6 +778,12 @@ bool ti_emit_export(IrTranslator& x, const RdnaInst& in) {
         x.dx(DXOP_Discard, IR_VOID, x.lnot(ti_exec_cond(x)));
     }
     if (target < 8) {
+        // A pipeline whose register is all zeros exports to no target; programs described without it (tests,
+        // dumps of older builds) have none, and get their exports as they come.
+        u32 formats = t.info->ps_color_format ? t.info->ps_color_format : 0x99999999u;
+        u32 format = (formats >> (target * 4)) & 0xFu;
+        if (!decode_target_export(x, in, format, c))
+            return true; // the target takes nothing from this program
         t.out->ps_target_mask |= 1u << target;
         t.target_compressed[target] = e.compressed;
         for (u32 i = 0; i < 4; i++)
@@ -988,5 +1068,11 @@ bool ti_graphics_describe(IrTranslator& x, DxilShaderDesc& s) {
     s.inputs = {x.desc->inputs, x.input_count};
     if (x.input_barycentrics != NO_ELEMENT && pixel)
         s.flags |= DXIL_FLAG_BARYCENTRICS;
+    // Depth and stencil tests before the program, as the console runs them (see
+    // ShaderInfo::ps_db_shader_control): never for a program writing depth, which the tests need first.
+    const u32 depth_before_shader = 1u << 12, exports = 0x7u | 1u << 8;
+    u32 dbsc = t.info->ps_db_shader_control;
+    if (pixel && (dbsc & depth_before_shader) && !(dbsc & exports) && !t.out->ps_writes_depth)
+        s.flags |= DXIL_FLAG_EARLY_DEPTH_STENCIL;
     return true;
 }

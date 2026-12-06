@@ -257,12 +257,24 @@ static IrVal bfe_u32(IrTranslator& x, IrVal v, IrVal o, IrVal w) {
     return x.sel(x.eq(w, x.k(0)), x.k(0), field);
 }
 
-// bfe_i32(v, o, w): o &= 31; w &= 31; w == 0 ? 0 : (int)(v << (32 - o - w)) >> (32 - w)
+// bfe_i32(v, o, w): o &= 31; w &= 31; w == 0 ? 0 : the field sign-extended from its top bit. A field running past
+// bit 31 takes the bits above as the sign, as the console does: v >> o (arithmetic), then the low w bits
+// sign-extended.
 static IrVal bfe_i32(IrTranslator& x, IrVal v, IrVal o, IrVal w) {
     o = x.band(o, x.k(31));
     w = x.band(w, x.k(31));
-    IrVal field = x.ashr(x.shl(v, x.sub(x.sub(x.k(32), o), w)), x.sub(x.k(32), w));
+    IrVal shifted = x.ashr(v, o);
+    IrVal field = x.ashr(x.shl(shifted, x.sub(x.k(32), w)), x.sub(x.k(32), w));
     return x.sel(x.eq(w, x.k(0)), x.k(0), field);
+}
+
+// The scalar forms take a 7-bit width (S1[22:16]): 32 and more take every bit from the offset on.
+static IrVal s_bfe(IrTranslator& x, IrVal v, IrVal c, bool is_signed) {
+    IrVal o = x.band(c, x.k(31));
+    IrVal w = x.band(x.lshri(c, 16u), x.k(0x7Fu));
+    IrVal whole = is_signed ? x.ashr(v, o) : x.lshr(v, o);
+    IrVal field = is_signed ? bfe_i32(x, v, o, w) : bfe_u32(x, v, o, w);
+    return x.sel(x.icmp(IR_ICMP_UGE, w, x.k(32)), whole, field);
 }
 
 static IrVal firstbitlow(IrTranslator& x, IrVal v) {
@@ -586,14 +598,12 @@ static bool emit_scalar_op(IrTranslator& x, const RdnaInst& in) {
         break;
     }
     case OP_S_BFE_U32: {
-        IrVal c = src(x, in, 1);
-        r = bfe_u32(x, src(x, in, 0), c, x.lshri(c, 16u));
+        r = s_bfe(x, src(x, in, 0), src(x, in, 1), false);
         ti_set_scc(x, x.nonzero(r));
         break;
     }
     case OP_S_BFE_I32: {
-        IrVal c = src(x, in, 1);
-        r = bfe_i32(x, src(x, in, 0), c, x.lshri(c, 16u));
+        r = s_bfe(x, src(x, in, 0), src(x, in, 1), true);
         ti_set_scc(x, x.nonzero(r));
         break;
     }
@@ -778,8 +788,13 @@ static bool emit_scalar_op(IrTranslator& x, const RdnaInst& in) {
         ti_write_sgpr(x, d, 0, x.k(0)); // hardware registers: nothing a translated program depends on
         return true;
     case OP_S_SETREG_B32:
-    case OP_S_SETREG_IMM32_B32:
-        return true; // float modes and the like
+    case OP_S_SETREG_IMM32_B32: {
+        // hwreg(id, offset, size): the 16-bit round mode is the only field translated programs depend on.
+        u32 h = (u32)in.simm16 & 0xFFFFu;
+        IrVal value = in.op == OP_S_SETREG_IMM32_B32 ? x.k(in.src[0].value) : ti_sgpr_data(x, in.dst[0].reg);
+        ti_set_mode(x, h & 0x3Fu, (h >> 6) & 0x1Fu, ((h >> 11) & 0x1Fu) + 1, value);
+        return true;
+    }
     case OP_S_CMP_EQ_I32:
     case OP_S_CMP_LG_I32:
     case OP_S_CMP_GT_I32:
@@ -909,14 +924,72 @@ static void vfloat(IrTranslator& x, const RdnaInst& in, IrVal value) {
     vwrite(x, in, ti_float_result(x, in, value));
 }
 
-// A 16-bit float result: low half, or the high half with op_sel bit 3; the other half is kept.
+IrVal ti_f16_bits(IrTranslator& x, IrVal f, bool rtz) {
+    // Ported from larp (f16_bits).
+    IrVal bits = x.as_u(f);
+    IrVal sign = x.band(x.lshri(bits, 16u), x.k(0x8000u));
+    IrVal a = x.band(bits, x.k(0x7FFFFFFFu));
+    // Normal halves: the exponent rebased, the mantissa rounded.
+    IrVal rebased = x.sub(a, x.k(0x38000000u));
+    IrVal normal;
+    if (rtz) {
+        normal = x.lshri(rebased, 13u);
+    } else {
+        IrVal lsb = x.band(x.lshri(rebased, 13u), x.k(1));
+        normal = x.lshri(x.add(x.add(rebased, x.k(0xFFFu)), lsb), 13u);
+    }
+    normal = x.sel(x.icmp(IR_ICMP_UGE, normal, x.k(0x7C00u)), x.k(rtz ? 0x7BFFu : 0x7C00u), normal);
+    normal = x.sel(x.eq(a, x.k(0x7F800000u)), x.k(0x7C00u), normal);
+    // Denormal halves: the mantissa shifted into units of 2^-24.
+    IrVal e = x.lshri(a, 23u);
+    IrVal s = x.sub(x.k(126), e);
+    s = x.sel(x.icmp(IR_ICMP_UGT, s, x.k(31)), x.k(31), s);
+    IrVal mant = x.bor(x.band(a, x.k(0x7FFFFFu)), x.k(0x800000u));
+    mant = x.sel(x.eq(e, x.k(0)), x.k(0), mant);
+    IrVal q = x.lshr(mant, s);
+    IrVal denormal = q;
+    if (!rtz) {
+        IrVal s1 = x.sub(s, x.k(1));
+        IrVal half = x.band(x.lshr(mant, s1), x.k(1));
+        IrVal rest = x.bool32(x.ne(x.band(mant, x.sub(x.shl(x.k(1), s1), x.k(1))), x.k(0)));
+        IrVal up = x.band(half, x.bor(rest, x.band(q, x.k(1))));
+        denormal = x.add(q, up);
+    }
+    IrVal r = x.sel(x.icmp(IR_ICMP_ULT, a, x.k(0x38800000u)), denormal, normal);
+    IrVal nan = x.bor(x.band(x.lshri(a, 13u), x.k(0x3FFu)), x.k(0x7E00u));
+    r = x.sel(x.icmp(IR_ICMP_UGT, a, x.k(0x7F800000u)), nan, r);
+    return x.bor(r, sign);
+}
+
+IrVal ti_f16_narrow(IrTranslator& x, IrVal f) {
+    // Rounding toward +-infinity (modes 1 and 2) rounds to nearest even: titles don't use them.
+    IrVal rtz = x.eq(ir_var_read(x.m, x.round16), x.k(3));
+    return x.sel(rtz, ti_f16_bits(x, f, true), ti_f16_bits(x, f, false));
+}
+
+void ti_set_mode(IrTranslator& x, u32 id, u32 offset, u32 size, IrVal value) {
+    // MODE is hardware register 1; a write that misses bits 3:2 leaves them.
+    if (id != 1 || offset >= 4 || offset + size <= 2)
+        return;
+    u32 field = size >= 32 ? 0xFFFFFFFFu : (1u << size) - 1;
+    u32 mask = (field << offset) & 0xCu; // the bits of 3:2 the write covers
+    IrVal written = x.band(x.shli(x.band(value, x.k(field)), offset), x.k(mask));
+    IrVal old = x.shli(ir_var_read(x.m, x.round16), 2u);
+    ir_var_write(x.m, x.round16, x.lshri(x.bor(x.band(old, x.k(~mask & 0xCu)), written), 2u));
+}
+
+// A 16-bit float result: low half, or the high half with op_sel bit 3; the other half is kept. The output
+// modifier, then the clamp, before rounding to 16 bits as MODE says.
 static void vhalf(IrTranslator& x, const RdnaInst& in, IrVal value) {
-    IrVal v = in.clamp ? x.saturate(value) : value;
+    static const f32 k_omod[4] = {1.0f, 2.0f, 4.0f, 0.5f};
+    IrVal v = in.omod ? x.fmul(value, x.kf(k_omod[in.omod & 3])) : value;
+    v = in.clamp ? x.saturate(v) : v;
     IrVal dst = dst_value(x, in);
+    IrVal bits = ti_f16_narrow(x, v);
     if (in.op_sel & 8)
-        vwrite(x, in, x.bor(x.band(dst, x.k(0xFFFFu)), x.shli(x.f32tof16(v), 16u)));
+        vwrite(x, in, x.bor(x.band(dst, x.k(0xFFFFu)), x.shli(bits, 16u)));
     else
-        vwrite(x, in, x.bor(x.band(dst, x.k(0xFFFF0000u)), x.f32tof16(v)));
+        vwrite(x, in, x.bor(x.band(dst, x.k(0xFFFF0000u)), bits));
 }
 
 // A 16-bit integer result: low half, or the high half with op_sel bit 3; the other half is kept.
@@ -954,17 +1027,23 @@ static IrVal lanes_enabled(IrTranslator& x) {
     return x.t.dpp_has_mask ? x.land(c, x.dpp_enable) : c;
 }
 
+// Whether a float is NaN, tested on its bits: drivers fold float NaN tests (x != x, unordered compares)
+// as if NaNs never occur, which the console's hardware doesn't assume.
+static IrVal is_nan(IrTranslator& x, IrVal v) {
+    return x.icmp(IR_ICMP_UGT, x.band(x.as_u(v), x.k(0x7FFFFFFFu)), x.k(0x7F800000u));
+}
+
 // f32_to_u32: NaN 0, saturating, rounding toward zero.
 static IrVal f32_to_u32(IrTranslator& x, IrVal v) {
     return x.sel(
-        x.fcmp(IR_FCMP_UNE, v, v), x.k(0),
-        x.sel(x.fcmp(IR_FCMP_OGE, v, x.kf(4294967040.0f)), x.k(0xFFFFFFFFu),
+        is_nan(x, v), x.k(0),
+        x.sel(x.fcmp(IR_FCMP_OGE, v, x.kf(4294967296.0f)), x.k(0xFFFFFFFFu),
               x.sel(x.fcmp(IR_FCMP_OLE, v, x.kf(0.0f)), x.k(0), ir_cast(x.m, IR_FPTOUI, IR_I32, v))));
 }
 
 static IrVal f32_to_i32(IrTranslator& x, IrVal v) {
-    return x.sel(x.fcmp(IR_FCMP_UNE, v, v), x.k(0),
-                 x.sel(x.fcmp(IR_FCMP_OGE, v, x.kf(2147483520.0f)), x.k(0x7FFFFFFFu),
+    return x.sel(is_nan(x, v), x.k(0),
+                 x.sel(x.fcmp(IR_FCMP_OGE, v, x.kf(2147483648.0f)), x.k(0x7FFFFFFFu),
                        x.sel(x.fcmp(IR_FCMP_OLE, v, x.kf(-2147483648.0f)), x.k(0x80000000u),
                              ir_cast(x.m, IR_FPTOSI, IR_I32, v))));
 }
@@ -983,8 +1062,57 @@ static IrVal mul_legacy(IrTranslator& x, IrVal a, IrVal b) {
     return x.sel(x.lor(x.fcmp(IR_FCMP_OEQ, a, zero), x.fcmp(IR_FCMP_OEQ, b, zero)), zero, x.fmul(a, b));
 }
 
+// med3 of floats: the median, or with a NaN among them the minimum of the three (the host's minimum, like
+// the console's, skips NaNs). Ported from larp.
+// min/max of floats: as DXIL's FMin/FMax (a NaN gives the other operand), but -0 orders below +0, as on the
+// console, where the host may give either zero. Ported from larp.
+static IrVal min_max(IrTranslator& x, bool max, IrVal a, IrVal b) {
+    IrVal r = max ? x.fmax(a, b) : x.fmin(a, b);
+    IrVal ia = x.as_u(a), ib = x.as_u(b);
+    IrVal zeros = x.eq(x.band(x.bor(ia, ib), x.k(0x7FFFFFFFu)), x.k(0));
+    // Of two zeros: +0 unless both are -0 (max), -0 unless neither is (min).
+    return x.sel(zeros, x.as_f(max ? x.band(ia, ib) : x.bor(ia, ib)), r);
+}
+
 static IrVal med3_f32(IrTranslator& x, IrVal a, IrVal b, IrVal c) {
-    return x.fmax(x.fmin(a, b), x.fmin(x.fmax(a, b), c));
+    IrVal lo = x.fmin(a, b);
+    IrVal median = x.fmax(lo, x.fmin(x.fmax(a, b), c));
+    IrVal nan = x.lor(x.lor(is_nan(x, a), is_nan(x, b)), is_nan(x, c));
+    return x.sel(nan, x.fmin(lo, c), median);
+}
+
+// fract: x - floor(x), which on the console never reaches 1.0: where it would round to it (a tiny
+// negative x) the result is `below_one`, the largest value under 1.0 of the width. The compare is against
+// a threshold distinct from `below_one`, else drivers fold the select into a minimum that swallows NaNs.
+// Ported from larp.
+static IrVal fract(IrTranslator& x, IrVal v, f32 threshold, f32 below_one) {
+    IrVal r = x.funary(DXOP_Frc, v);
+    return x.sel(x.fcmp(IR_FCMP_OGE, r, x.kf(threshold)), x.kf(below_one), r);
+}
+
+static f32 f32_from_bits(u32 bits) {
+    f32 f;
+    memcpy(&f, &bits, 4);
+    return f;
+}
+
+// 2^e for e in [-126, 127], made from its bits (exact, unlike exp2 on some hosts).
+static IrVal pow2(IrTranslator& x, IrVal e) {
+    return x.as_f(x.shli(x.add(e, x.k(127)), 23u));
+}
+
+static IrVal clamp_exponent(IrTranslator& x, IrVal e) {
+    return x.imin(x.imax(e, x.k((u32)-126)), x.k(127));
+}
+
+// ldexp: x * 2^e in three exact factors, so that large exponents neither overflow 2^e nor lose a
+// product that is still finite (or still above zero).
+static IrVal ldexp_f32(IrTranslator& x, IrVal v, IrVal e) {
+    IrVal e1 = clamp_exponent(x, e);
+    IrVal rest = x.sub(e, e1);
+    IrVal e2 = clamp_exponent(x, rest);
+    IrVal e3 = clamp_exponent(x, x.sub(rest, e2));
+    return x.fmul(x.fmul(x.fmul(v, pow2(x, e1)), pow2(x, e2)), pow2(x, e3));
 }
 
 static IrVal med3_i32(IrTranslator& x, IrVal a, IrVal b, IrVal c) {
@@ -1003,9 +1131,18 @@ static IrVal fclamp(IrTranslator& x, IrVal v, f32 lo, f32 hi) {
     return x.fmin(x.fmax(v, x.kf(lo)), x.kf(hi));
 }
 
-// sin_rev / cos_rev: the console's sine and cosine take turns, not radians.
+// sin_rev / cos_rev: the console's sine and cosine take turns, not radians. Whole turns go first (x -
+// round_even(x) is exact and within half a turn), so a large angle keeps its fraction where scaling to
+// radians first would round it away; a zero passes unreduced (the sine of -0 is -0). The sine of a half turn
+// and the cosine of a quarter turn are exactly zero on the console, where the host's function of the
+// rounded angle gives about 1e-7. Infinities and NaN give NaN. Ported from larp.
 static IrVal sin_rev(IrTranslator& x, DxilOpcode op, IrVal v) {
-    return x.funary(op, x.fmul(v, x.kf(6.28318530718f)));
+    IrVal turn = x.fsub(v, x.funary(DXOP_Round_ne, v));
+    turn = x.sel(x.fcmp(IR_FCMP_OEQ, v, x.kf(0.0f)), v, turn);
+    IrVal r = x.funary(op, x.fmul(turn, x.kf(6.28318530718f)));
+    IrVal magnitude = x.funary(DXOP_FAbs, turn);
+    IrVal zero_at = x.fcmp(IR_FCMP_OEQ, magnitude, x.kf(op == DXOP_Sin ? 0.5f : 0.25f));
+    return x.sel(zero_at, x.kf(0.0f), r);
 }
 
 // frexp as DXC lowers it: the mantissa in [0.5, 1) with the exponent's bits replaced (0 for 0), the
@@ -1175,13 +1312,14 @@ static bool emit_compare(IrTranslator& x, const RdnaInst& in) {
     else if (!strcmp(c, "t") || !strcmp(c, "tru"))
         e = x.kbool(true);
     else if (!strcmp(c, "lg")) // a < b || a > b
-        e = is_float ? x.fcmp(IR_FCMP_ONE, a, b) : x.ne(a, b);
+        // Ordered compares both ways: AMD's driver runs fcmp one as unordered (true for NaN).
+        e = is_float ? x.lor(x.fcmp(IR_FCMP_OLT, a, b), x.fcmp(IR_FCMP_OGT, a, b)) : x.ne(a, b);
     else if (!strcmp(c, "nlg"))
-        e = is_float ? x.fcmp(IR_FCMP_UEQ, a, b) : x.eq(a, b);
+        e = is_float ? x.lor(x.lor(is_nan(x, a), is_nan(x, b)), x.fcmp(IR_FCMP_OEQ, a, b)) : x.eq(a, b);
     else if (!strcmp(c, "o")) // a == a && b == b
-        e = is_float ? x.fcmp(IR_FCMP_ORD, a, b) : x.kbool(true);
+        e = is_float ? x.lnot(x.lor(is_nan(x, a), is_nan(x, b))) : x.kbool(true);
     else if (!strcmp(c, "u")) // a != a || b != b
-        e = is_float ? x.fcmp(IR_FCMP_UNO, a, b) : x.kbool(false);
+        e = is_float ? x.lor(is_nan(x, a), is_nan(x, b)) : x.kbool(false);
     else if (c[0] != 'n' || !strcmp(c, "ne"))
         e = compare(x, kind, c, a, b);
     else if ((e = compare(x, kind, c + 1, a, b)) != IR_NONE) // nge, ngt, nle, nlt, neq
@@ -1278,7 +1416,11 @@ static bool emit_vector(IrTranslator& x, const RdnaInst& in) {
     case OP_V_CLREXCP:
         return true;
     case OP_V_MOV_B32:
-        vwrite(x, in, u(x, in, 0));
+        // With a float modifier (VOP3 abs/neg, clamp, omod) the move reads and writes a float.
+        if (in.enc == ENC_VOP3 && (in.src[0].abs || in.src[0].neg || in.clamp || in.omod))
+            vfloat(x, in, f(x, in, 0));
+        else
+            vwrite(x, in, u(x, in, 0));
         return true;
     case OP_V_CNDMASK_B32:
         if (in.enc == ENC_VOP3 && (in.src[0].abs || in.src[0].neg || in.src[1].abs || in.src[1].neg))
@@ -1412,22 +1554,26 @@ static bool emit_vector(IrTranslator& x, const RdnaInst& in) {
         vfloat(x, in, mul_legacy(x, f(x, in, 0), f(x, in, 1)));
         return true;
     case OP_V_MIN_F32:
-        vfloat(x, in, x.fmin(f(x, in, 0), f(x, in, 1)));
+        vfloat(x, in, min_max(x, false, f(x, in, 0), f(x, in, 1)));
         return true;
     case OP_V_MAX_F32:
-        vfloat(x, in, x.fmax(f(x, in, 0), f(x, in, 1)));
+        vfloat(x, in, min_max(x, true, f(x, in, 0), f(x, in, 1)));
         return true;
     case OP_V_FMAC_F32:
-    case OP_V_MAC_F32:
         vfloat(x, in, x.fmad(f(x, in, 0), f(x, in, 1), x.as_f(dst_value(x, in))));
+        return true;
+    case OP_V_MAC_F32: // not fused on the console: the product is rounded
+        vfloat(x, in, x.fadd(x.fmul(f(x, in, 0), f(x, in, 1)), x.as_f(dst_value(x, in))));
         return true;
     case OP_V_FMAC_LEGACY_F32:
         vfloat(x, in, x.fadd(mul_legacy(x, f(x, in, 0), f(x, in, 1)), x.as_f(dst_value(x, in))));
         return true;
-    case OP_V_FMA_F32:
-    case OP_V_MAD_F32:
+    case OP_V_MAD_F32: // not fused on the console: the product is rounded
     case OP_V_MADMK_F32:
     case OP_V_MADAK_F32:
+        vfloat(x, in, x.fadd(x.fmul(f(x, in, 0), f(x, in, 1)), f(x, in, 2)));
+        return true;
+    case OP_V_FMA_F32:
     case OP_V_FMAMK_F32:
     case OP_V_FMAAK_F32:
     case OP_V_DIV_FMAS_F32:
@@ -1437,16 +1583,16 @@ static bool emit_vector(IrTranslator& x, const RdnaInst& in) {
         vfloat(x, in, x.fadd(mul_legacy(x, f(x, in, 0), f(x, in, 1)), f(x, in, 2)));
         return true;
     case OP_V_MIN3_F32:
-        vfloat(x, in, x.fmin(x.fmin(f(x, in, 0), f(x, in, 1)), f(x, in, 2)));
+        vfloat(x, in, min_max(x, false, min_max(x, false, f(x, in, 0), f(x, in, 1)), f(x, in, 2)));
         return true;
     case OP_V_MAX3_F32:
-        vfloat(x, in, x.fmax(x.fmax(f(x, in, 0), f(x, in, 1)), f(x, in, 2)));
+        vfloat(x, in, min_max(x, true, min_max(x, true, f(x, in, 0), f(x, in, 1)), f(x, in, 2)));
         return true;
     case OP_V_MED3_F32:
         vfloat(x, in, med3_f32(x, f(x, in, 0), f(x, in, 1), f(x, in, 2)));
         return true;
     case OP_V_FRACT_F32:
-        vfloat(x, in, x.funary(DXOP_Frc, f(x, in, 0)));
+        vfloat(x, in, fract(x, f(x, in, 0), 1.0f, f32_from_bits(0x3F7FFFFFu)));
         return true;
     case OP_V_TRUNC_F32:
         vfloat(x, in, x.funary(DXOP_Round_z, f(x, in, 0)));
@@ -1482,8 +1628,8 @@ static bool emit_vector(IrTranslator& x, const RdnaInst& in) {
     case OP_V_COS_F32:
         vfloat(x, in, sin_rev(x, DXOP_Cos, f(x, in, 0)));
         return true;
-    case OP_V_LDEXP_F32: // ldexp(x, e) is x * exp2(e)
-        vfloat(x, in, x.fmul(x.funary(DXOP_Exp, sitofp(x, u(x, in, 1))), f(x, in, 0)));
+    case OP_V_LDEXP_F32:
+        vfloat(x, in, ldexp_f32(x, f(x, in, 0), u(x, in, 1)));
         return true;
     case OP_V_FREXP_MANT_F32:
         vfloat(x, in, frexp_mant(x, f(x, in, 0)));
@@ -1533,7 +1679,8 @@ static bool emit_vector(IrTranslator& x, const RdnaInst& in) {
         vfloat(x, in, h(x, in, 0));
         return true;
     case OP_V_CVT_PKRTZ_F16_F32:
-        vwrite(x, in, x.bor(x.f32tof16(f(x, in, 0)), x.shli(x.f32tof16(f(x, in, 1)), 16u)));
+        // Always toward zero, whatever MODE says.
+        vwrite(x, in, x.bor(ti_f16_bits(x, f(x, in, 0), true), x.shli(ti_f16_bits(x, f(x, in, 1), true), 16u)));
         return true;
     case OP_V_CVT_F32_UBYTE0:
     case OP_V_CVT_F32_UBYTE1:
@@ -1572,7 +1719,8 @@ static bool emit_vector(IrTranslator& x, const RdnaInst& in) {
     }
     case OP_V_CVT_PK_U8_F32: {
         IrVal byte = x.mul(x.band(u(x, in, 1), x.k(3)), x.k(8));
-        IrVal v = x.band(f32_to_u32(x, x.funary(DXOP_Round_ne, f(x, in, 0))), x.k(0xFFu));
+        // Rounded to nearest even, saturated to [0, 255] (NaN 0).
+        IrVal v = x.umin(f32_to_u32(x, x.funary(DXOP_Round_ne, f(x, in, 0))), x.k(0xFFu));
         vwrite(x, in, x.bor(x.band(u(x, in, 2), x.bnot(x.shl(x.k(0xFFu), byte))), x.shl(v, byte)));
         return true;
     }
@@ -1803,11 +1951,11 @@ static bool emit_vector(IrTranslator& x, const RdnaInst& in) {
         return true;
     }
     case OP_V_MAD_U64_U32: {
-        IrVal w = x.add(x.mul(x.zext(u(x, in, 0), IR_I64), x.zext(u(x, in, 1), IR_I64)),
-                        x.wide(ti_src_u32(x, in, 2, TYPE_64, 0), ti_src_u32(x, in, 2, TYPE_64, 1)));
+        IrVal addend = x.wide(ti_src_u32(x, in, 2, TYPE_64, 0), ti_src_u32(x, in, 2, TYPE_64, 1));
+        IrVal w = x.add(x.mul(x.zext(u(x, in, 0), IR_I64), x.zext(u(x, in, 1), IR_I64)), addend);
         ti_write_vgpr(x, in, in.dst[0].reg, x.trunc(w));
         ti_write_vgpr(x, in, in.dst[0].reg + 1, x.hi32(w));
-        write_lane_mask(x, in.dst[1], x.k(0));
+        write_lane_mask(x, in.dst[1], x.icmp(IR_ICMP_ULT, w, addend)); // the 64-bit add's carry
         return true;
     }
     // 16-bit floats.
@@ -1824,16 +1972,17 @@ static bool emit_vector(IrTranslator& x, const RdnaInst& in) {
         vhalf(x, in, x.fmul(h(x, in, 0), h(x, in, 1)));
         return true;
     case OP_V_MAX_F16:
-        vhalf(x, in, x.fmax(h(x, in, 0), h(x, in, 1)));
+        vhalf(x, in, min_max(x, true, h(x, in, 0), h(x, in, 1)));
         return true;
     case OP_V_MIN_F16:
-        vhalf(x, in, x.fmin(h(x, in, 0), h(x, in, 1)));
+        vhalf(x, in, min_max(x, false, h(x, in, 0), h(x, in, 1)));
         return true;
     case OP_V_FMA_F16:
         vhalf(x, in, x.fmad(h(x, in, 0), h(x, in, 1), h(x, in, 2)));
         return true;
     case OP_V_FMAC_F16: {
-        IrVal acc = x.f16tof32(dst_value(x, in));
+        IrVal d = dst_value(x, in);
+        IrVal acc = x.f16tof32((in.op_sel & 8) ? x.lshri(d, 16u) : d); // the half op_sel bit 3 names
         vhalf(x, in, x.fmad(h(x, in, 0), h(x, in, 1), acc));
         return true;
     }
@@ -1844,7 +1993,7 @@ static bool emit_vector(IrTranslator& x, const RdnaInst& in) {
         vhalf(x, in, sitofp(x, x.ashri(x.shli(u(x, in, 0), 16u), 16u)));
         return true;
     case OP_V_CVT_U16_F16:
-        vwrite(x, in, x.band(f32_to_u32(x, h(x, in, 0)), x.k(0xFFFFu)));
+        vhalf_u16(x, in, x.umin(f32_to_u32(x, h(x, in, 0)), x.k(0xFFFFu)));
         return true;
     case OP_V_CVT_I16_F16:
         vhalf_u16(x, in, iclamp(x, f32_to_i32(x, h(x, in, 0)), x.k((u32)-32768), x.k(32767)));
@@ -1865,7 +2014,8 @@ static bool emit_vector(IrTranslator& x, const RdnaInst& in) {
         vhalf(x, in, x.funary(DXOP_Log, h(x, in, 0)));
         return true;
     case OP_V_FRACT_F16:
-        vhalf(x, in, x.funary(DXOP_Frc, h(x, in, 0)));
+        // The f32 result is rounded to a half: the largest half under 1.0 is 1 - 2^-11.
+        vhalf(x, in, fract(x, h(x, in, 0), 1.0f - 1.0f / 4096.0f, 1.0f - 1.0f / 2048.0f));
         return true;
     case OP_V_FLOOR_F16:
         vhalf(x, in, x.funary(DXOP_Round_ni, h(x, in, 0)));
@@ -1998,12 +2148,12 @@ static bool emit_vector(IrTranslator& x, const RdnaInst& in) {
         return true;
     }
     case OP_V_PACK_B32_F16:
-        vwrite(x, in, x.bor(x.f32tof16(h(x, in, 0)), x.shli(x.f32tof16(h(x, in, 1)), 16u)));
+        vwrite(x, in, x.bor(ti_f16_narrow(x, h(x, in, 0)), x.shli(ti_f16_narrow(x, h(x, in, 1)), 16u)));
         return true;
     case OP_V_PK_FMAC_F16: {
         IrVal a = pk_f16_pair(x, in, 0), b = pk_f16_pair(x, in, 1), d = dst_value(x, in);
-        IrVal lo = x.f32tof16(x.fmad(x.f16tof32(a), x.f16tof32(b), x.f16tof32(d)));
-        IrVal hi = x.f32tof16(
+        IrVal lo = ti_f16_narrow(x, x.fmad(x.f16tof32(a), x.f16tof32(b), x.f16tof32(d)));
+        IrVal hi = ti_f16_narrow(x, 
             x.fmad(x.f16tof32(x.lshri(a, 16u)), x.f16tof32(x.lshri(b, 16u)), x.f16tof32(x.lshri(d, 16u))));
         vwrite(x, in, x.bor(lo, x.shli(hi, 16u)));
         return true;
@@ -2066,9 +2216,9 @@ static bool emit_vop3p(IrTranslator& x, const RdnaInst& in) {
             v = x.saturate(v);
         IrVal dst = dst_value(x, in);
         if (in.op == OP_V_FMA_MIXLO_F16)
-            vwrite(x, in, x.bor(x.band(dst, x.k(0xFFFF0000u)), x.f32tof16(v)));
+            vwrite(x, in, x.bor(x.band(dst, x.k(0xFFFF0000u)), ti_f16_narrow(x, v)));
         else
-            vwrite(x, in, x.bor(x.band(dst, x.k(0xFFFFu)), x.shli(x.f32tof16(v), 16u)));
+            vwrite(x, in, x.bor(x.band(dst, x.k(0xFFFFu)), x.shli(ti_f16_narrow(x, v), 16u)));
         return true;
     }
     case OP_V_PK_ADD_F16:
@@ -2099,7 +2249,7 @@ static bool emit_vop3p(IrTranslator& x, const RdnaInst& in) {
             if (in.clamp)
                 r[hi] = x.saturate(r[hi]);
         }
-        vwrite(x, in, x.bor(x.f32tof16(r[0]), x.shli(x.f32tof16(r[1]), 16u)));
+        vwrite(x, in, x.bor(ti_f16_narrow(x, r[0]), x.shli(ti_f16_narrow(x, r[1]), 16u)));
         return true;
     }
     case OP_V_PK_LSHLREV_B16:

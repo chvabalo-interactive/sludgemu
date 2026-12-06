@@ -499,9 +499,9 @@ static bool emit_interpolation(Translator& t, const RdnaInst& in) {
             v = fmt(t, "saturate(%s)", v);
         const char* d = vgpr(t, in.dst[0].reg);
         if (in.op_sel & 8)
-            write_vgpr(t, in, in.dst[0].reg, fmt(t, "((%s & 0xffffu) | (f32tof16(%s) << 16))", d, v));
+            write_vgpr(t, in, in.dst[0].reg, fmt(t, "((%s & 0xffffu) | (f16_rne(%s) << 16))", d, v));
         else
-            write_vgpr(t, in, in.dst[0].reg, fmt(t, "((%s & 0xffff0000u) | f32tof16(%s))", d, v));
+            write_vgpr(t, in, in.dst[0].reg, fmt(t, "((%s & 0xffff0000u) | f16_rne(%s))", d, v));
         return true;
     }
     // Read through a per-mode name the declarations define (see write_attribute_declarations).
@@ -980,16 +980,19 @@ static const char k_preamble[] =
     "0xffffffffu); "
     "return WaveActiveBitOr(WaveGetLaneIndex() == (lane == 0xffffffffu ? 0u : lane) ? v : 0u); }\n"
     "float mul_legacy(float a, float b) { return (a == 0.0f || b == 0.0f) ? 0.0f : a * b; }\n"
-    "uint f32_to_u32(float f) { return f != f ? 0u : f >= 4294967040.0f ? 0xffffffffu : f <= 0.0f ? 0u : "
+    "uint f32_to_u32(float f) { return f != f ? 0u : f >= 4294967296.0f ? 0xffffffffu : f <= 0.0f ? 0u : "
     "(uint)f; }\n"
-    "int f32_to_i32(float f) { return f != f ? 0 : f >= 2147483520.0f ? 2147483647 : f <= -2147483648.0f ? "
+    "int f32_to_i32(float f) { return f != f ? 0 : f >= 2147483648.0f ? 2147483647 : f <= -2147483648.0f ? "
     "(-2147483647 - 1) : (int)f; }\n"
     "uint bfe_u32(uint v, uint o, uint w) { o &= 31u; w &= 31u; return w == 0u ? 0u : (v >> o) & ((1u << w) "
     "- "
     "1u); }\n"
-    "int bfe_i32(uint v, uint o, uint w) { o &= 31u; w &= 31u; return w == 0u ? 0 : ((int)(v << (32u - o - "
-    "w))) "
-    ">> (32u - w); }\n"
+    "int bfe_i32(uint v, uint o, uint w) { o &= 31u; w &= 31u; return w == 0u ? 0 : ((int)((uint)((int)v >> o) "
+    "<< (32u - w))) >> (32u - w); }\n"
+    "uint s_bfe_u32(uint v, uint c) { uint o = c & 31u; uint w = (c >> 16) & 0x7fu; return w >= 32u ? v >> o : "
+    "bfe_u32(v, o, w); }\n"
+    "uint s_bfe_i32(uint v, uint c) { uint o = c & 31u; uint w = (c >> 16) & 0x7fu; return w >= 32u ? "
+    "(uint)((int)v >> o) : (uint)bfe_i32(v, o, w); }\n"
     "uint med3_u32(uint a, uint b, uint c) { return max(min(a, b), min(max(a, b), c)); }\n"
     "int med3_i32(int a, int b, int c) { return max(min(a, b), min(max(a, b), c)); }\n"
     "float med3_f32(float a, float b, float c) { return max(min(a, b), min(max(a, b), c)); }\n"
@@ -1005,6 +1008,13 @@ static const char k_preamble[] =
     "(perm_byte(hi, lo, s >> 16) << 16) | (perm_byte(hi, lo, s >> 24) << 24); }\n"
     "float sin_rev(float x) { return sin(x * 6.28318530718f); }\n"
     "float cos_rev(float x) { return cos(x * 6.28318530718f); }\n"
+    "uint f16_rne(float f) { uint b = asuint(f); uint sg = (b >> 16) & 0x8000u; uint a = b & 0x7fffffffu; "
+    "uint rb = a - 0x38000000u; uint n = (rb + 0xfffu + ((rb >> 13) & 1u)) >> 13; n = n >= 0x7c00u ? 0x7c00u : n; "
+    "n = a == 0x7f800000u ? 0x7c00u : n; uint e = a >> 23; uint s = 126u - e; s = s > 31u ? 31u : s; "
+    "uint m = e == 0u ? 0u : ((a & 0x7fffffu) | 0x800000u); uint q = m >> s; uint s1 = s - 1u; "
+    "uint hf = (m >> s1) & 1u; uint rest = (m & ((1u << s1) - 1u)) != 0u ? 1u : 0u; "
+    "uint d = q + (hf & (rest | (q & 1u))); uint r = a < 0x38800000u ? d : n; "
+    "r = a > 0x7f800000u ? (((a >> 13) & 0x3ffu) | 0x7e00u) : r; return r | sg; }\n"
     "uint cvt_pkrtz(float a, float b) { return f32tof16(a) | (f32tof16(b) << 16); }\n"
     "uint quad_any(uint m) { uint q = m != 0u ? 1u : 0u; q |= QuadReadAcrossX(q) | QuadReadAcrossY(q) | "
     "QuadReadAcrossDiagonal(q); return q != 0u ? 0xffffffffu : 0u; }\n"
@@ -1356,12 +1366,16 @@ static void write_declarations(Translator& t, Text& h) {
               "}\n",
               SHADER_DIRECTORY_GRANULES / 2, SHADER_DIRECTORY_MISS_HASH,
               32 - SHADER_DIRECTORY_MISS_SLOT_BITS);
+        // Pages of descriptor heap memory read the descriptor shadow (SHADER_DIRECTORY_DESCRIPTORS).
         h.put("uint directory_read(uint e, uint a) {\n"
+              "    bool descriptors = (e >> 16) == %uu;\n"
+              "    uint offset = ((e & 0xffffu) << 16) | (a & 0xfffcu);\n"
               "    ByteAddressBuffer b = ResourceDescriptorHeap[NonUniformResourceIndex(g_directory.Load(0) "
-              "+ (e "
-              ">> 16))];\n"
-              "    return b.Load(((e & 0xffffu) << 16) | (a & 0xfffcu));\n"
-              "}\n");
+              "+ (descriptors ? 0u : e >> 16))];\n"
+              "    uint shadow = g_descriptor_info.Load(shadow_at(descriptors ? offset : 0u));\n"
+              "    return descriptors ? shadow : b.Load(offset);\n"
+              "}\n",
+              SHADER_DIRECTORY_DESCRIPTORS);
     }
     if (t.needs_write_miss) {
         // The program's miss record entry for stores through views registered read-only (see

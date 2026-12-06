@@ -44,8 +44,15 @@ void gpu_directory_remove_heap(ID3D12DescriptorHeap* heap);
 
 // For the page tables, under their lock. Title page `address` (64 KiB aligned) is read through `buffer` at
 // byte `offset` (the page's start, 64 KiB aligned), or nowhere (`buffer` null): the entry changes at the
-// next gpu_directory_record.
+// next gpu_directory_record. Pages of descriptor heap memory (gpu_directory_add_descriptors) keep theirs.
 void gpu_directory_set(u64 address, ID3D12Resource* buffer, u64 offset);
+
+// The `bytes` bytes of a shader-visible resource heap's memory from `address` (64 KiB aligned) whose slots
+// keep their index on desktop (so the descriptor shadow holds their console descriptors): translated
+// programs read descriptors there from the shadow (SHADER_DIRECTORY_DESCRIPTORS), not the slot markers the
+// memory holds. Removed with the heap; its pages then read nothing until the page tables route them again.
+void gpu_directory_add_descriptors(u64 address, u64 bytes);
+void gpu_directory_remove_descriptors(u64 address);
 // Records the upload of the entries changed since the last call on `list`, a list of the page tables'
 // queue, staged in `staging`; true if it recorded any.
 bool gpu_directory_record(ID3D12GraphicsCommandList* list, GpuRing* staging);

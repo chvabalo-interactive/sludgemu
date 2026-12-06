@@ -22,6 +22,7 @@
 #define VS_OUT_CNTL           0x2B4
 #define PS_RSRC2              0x23C
 #define PS_INPUT_ADDR         0x248
+#define PS_DB_SHADER_CONTROL  0x24C
 #define PS_TARGET_MASK        0x250
 #define PS_PATCH_DWORDS       0x25C
 #define PS_PATCHES            0x260
@@ -175,6 +176,7 @@ bool console_container_open(const void* bytecode, usize size, ShaderStage stage,
     }
     out->user_sgprs = (u8)((read_u32(object + PS_RSRC2) >> 1) & 31);
     out->ps_input_addr = read_u32(object + PS_INPUT_ADDR);
+    out->db_shader_control = read_u32(object + PS_DB_SHADER_CONTROL);
     u32 isg_size = 0;
     const u8* isg = container_part((const u8*)bytecode, size, PART_ISG1, &isg_size);
     if (!isg || !read_signature(isg, isg_size, out->inputs, &out->input_count))
@@ -186,10 +188,11 @@ bool console_container_open(const void* bytecode, usize size, ShaderStage stage,
         console_container_close(out);
         return false;
     }
-    // One patch per render target written, in target order; each gets the 32-bit RGBA variant.
+    // A patch slot per render target, in target order: the code offset of its export (in dwords, ~0: none),
+    // then its variant for each export format. Each target written gets the 32-bit RGBA variant.
     const u32 patch_bytes = 4 + EXPORT_FORMATS * EXPORT_VARIANT_DWORDS * 4;
-    u32 at = PS_PATCHES;
     for (u32 target = 0; target < 8; target++) {
+        u32 at = PS_PATCHES + target * patch_bytes;
         if (!((target_mask >> (target * 4)) & 0xF))
             continue;
         if ((u64)at + patch_bytes > decompressed) {
@@ -197,7 +200,14 @@ bool console_container_open(const void* bytecode, usize size, ShaderStage stage,
             console_container_close(out);
             return false;
         }
-        u32 offset = read_u32(object + at) * 4;
+        u32 slot = read_u32(object + at);
+        if (slot == ~0u) {
+            // Nothing to patch: the export stays as compiled, in a format the container doesn't say.
+            *error = "a render target written without an export patch";
+            console_container_close(out);
+            return false;
+        }
+        u32 offset = slot * 4;
         if (offset > code_size || patch_dwords * 4 > code_size - offset) {
             *error = "export patch outside the code";
             console_container_close(out);
@@ -206,7 +216,6 @@ bool console_container_open(const void* bytecode, usize size, ShaderStage stage,
         const u8* variant = object + at + 4 + EXPORT_32_ABGR * EXPORT_VARIANT_DWORDS * 4;
         memcpy(out->code + offset, variant, patch_dwords * 4);
         out->ps_color_format |= (u32)EXPORT_32_ABGR << (target * 4);
-        at += patch_bytes;
     }
     return true;
 }

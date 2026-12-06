@@ -29,6 +29,7 @@ struct ConsoleContainerShader {
     u8 user_sgprs;
     u32 ps_input_addr;   // pixel shaders: SPI_PS_INPUT_ADDR layout of the input VGPRs
     u32 ps_color_format; // pixel shaders: export format per render target (4 bits each)
+    u32 db_shader_control; // pixel shaders: DB_SHADER_CONTROL (see ShaderInfo::ps_db_shader_control)
     u32 vs_out_cntl;     // vertex shaders: PA_CL_VS_OUT_CNTL (ShaderInfo::vs_out_cntl)
     // Vertex shaders: the inputs the input layout feeds; pixel shaders: the inputs vertex shader
     // exports feed (system values left out).

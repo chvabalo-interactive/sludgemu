@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "common/log.h"
 #include "shader/translate_internal.h"
 
 static Tag sgpr_tag(const Translator& t, u32 reg) {
@@ -401,6 +402,7 @@ static void emit_directory_read(Translator& t, const char* lo, const char* hi, u
                                 const char* const* in_range, const char* record) {
     t.out->uses_address_directory = true;
     t.out->uses_miss_record = true; // directory_miss
+    t.needs_descriptor_info = true; // directory_read: pages of descriptor heap memory
     u32 last = 4 * (dwords - 1);
     emit(t, "uint al_ = %s;", lo);
     emit(t, "uint ah_ = %s;", hi);
@@ -1553,8 +1555,11 @@ bool decode_sampler(const u32 w[4], bool compare, InlineSampler* out, const char
     u32 mag = (w[2] >> 20) & 3, min = (w[2] >> 22) & 3, mip = (w[2] >> 26) & 3;
     out->border_color = (u8)((w[3] >> 30) & 3);
     if (out->border_color == 3) {
-        *why = "a border color from the border color table";
-        return false;
+        // A colour from the device's border colour table: desktop static samplers take only the fixed
+        // colours, so transparent black stands in (only texels outside the image see it).
+        LOG_W_ONCE("shader", "a sampler built from constants takes its border colour from the border colour "
+                             "table: transparent black stands in");
+        out->border_color = 0;
     }
     if (filter_mode == 3) {
         *why = "an unknown reduction mode";

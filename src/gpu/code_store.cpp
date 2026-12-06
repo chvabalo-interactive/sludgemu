@@ -78,6 +78,7 @@ u64 code_store_info_layout() {
         INFO_FIELD(ShaderInfo, vs_out_cntl),
         INFO_FIELD(ShaderInfo, mesh_root_end),
         INFO_FIELD(ShaderInfo, ps_input_param),
+        INFO_FIELD(ShaderInfo, ps_db_shader_control),
         (u32)sizeof(UserDataParameter),
         INFO_FIELD(UserDataParameter, kind),
         INFO_FIELD(UserDataParameter, sgpr),

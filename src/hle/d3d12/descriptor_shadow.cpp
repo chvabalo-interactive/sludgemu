@@ -415,8 +415,8 @@ void shadow_record(const u8* slot, const u32* view, u32 record[SHADER_SHADOW_REC
             bias = record[0] & SHADER_RAW_VIEW_BIAS_MASK;
         if (view && !(type_word & DESCRIPTOR_MARKER_IMAGE) && (type_word & DESCRIPTOR_MARKER_READ_ONLY))
             read_only = SHADER_SHADOW_READ_ONLY;
-        // A slot whose record is gone gets a null view, of a float format.
-        if (view && (type_word & DESCRIPTOR_MARKER_IMAGE))
+        // A slot whose record is gone gets a null view, of a float format. (Raw views' markers carry 0.)
+        if (view)
             element = (type_word >> DESCRIPTOR_MARKER_ELEMENT_SHIFT) & SHADER_SHADOW_ELEMENT_MASK;
     }
     record[SHADER_SHADOW_KIND_OFFSET / 4] =

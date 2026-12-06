@@ -1046,6 +1046,8 @@ static void descriptor_heap_destroy(void* object) {
     unwatch_heap(heap);
     if (heap->visible)
         gpu_directory_remove_heap(heap->visible); // a no-op for heaps without its views
+    if (heap->shadow)
+        gpu_directory_remove_descriptors((u64)heap->memory);
     gpu_retire(heap->cpu);
     gpu_retire(heap->visible);
     release_shadow(heap);
@@ -1250,6 +1252,10 @@ HRESULT console_create_descriptor_heap(ConsoleDevice* device, const D3D12_DESCRI
         watch_heap(heap); // shader-visible resource heaps (the ones with a shadow)
     if (visible && directory_views)
         gpu_directory_add_heap(visible);
+    // Descriptors titles read by address of their own come from the shadow: in the slots that keep their
+    // index (the shadow's records are of desktop slots).
+    if (shadow)
+        gpu_directory_add_descriptors((u64)heap->memory, (u64)heap->identity_count * heap->stride);
     LOG_D("d3d12", "descriptor heap type %d, %u descriptors, flags 0x%x at %p", desc->Type,
           desc->NumDescriptors, desc->Flags, memory);
     return console_return(heap, iid, out);

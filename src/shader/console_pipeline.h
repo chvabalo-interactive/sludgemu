@@ -60,6 +60,7 @@ struct ConsoleRootLayout {
 #define PACKET_GS_ONCHIP 112 // VGT_GS_ONCHIP_CNTL: vertices per group in bits 10:0, primitives in 21:11
 // Context register block offsets the shaders depend on.
 #define CTX_PS_INPUT_ENA    0  // SPI_PS_INPUT_ENA
+#define CTX_DB_SHADER_CONTROL 16 // DB_SHADER_CONTROL
 #define CTX_PS_COLOR_FORMAT 24 // SPI_SHADER_COL_FORMAT
 #define CTX_VS_OUT_CNTL     64 // PA_CL_VS_OUT_CNTL: clip and cull distances (see ShaderInfo::vs_out_cntl)
 
@@ -88,6 +89,7 @@ struct ConsoleGraphicsShaders {
     u8 ps_user_sgprs;
     u32 ps_input_ena;
     u32 ps_color_format;
+    u32 db_shader_control;
     u32 vs_out_cntl; // PA_CL_VS_OUT_CNTL
 
     // Geometry-stage pipelines (config bit 1). The hardware launches max(vertices, primitives) threads

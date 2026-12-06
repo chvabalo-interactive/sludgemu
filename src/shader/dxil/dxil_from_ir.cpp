@@ -593,8 +593,9 @@ static void lower_block(DxilLowering* l, const IrModule* ir, IrBlock b) {
         DxilValue r = DXIL_NO_VALUE;
         switch (in.opcode) {
         case IR_OP_BINOP: {
-            u8 flags = (in.sub >= IR_FADD && !l->precise) ? (u8)DXIL_FAST : (u8)0;
-            r = dxil_binop(m, k_binops[in.sub], operand(l, a[0]), operand(l, a[1]), flags);
+            // No fast-math flags: the console's float math keeps NaNs, infinities and signed zeros, and
+            // titles rely on it (NaN tests, infinities clamped later).
+            r = dxil_binop(m, k_binops[in.sub], operand(l, a[0]), operand(l, a[1]), 0);
             break;
         }
         case IR_OP_ICMP:

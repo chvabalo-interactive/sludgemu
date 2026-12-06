@@ -34,6 +34,8 @@ static_assert(GRANULE_DWORD + SHADER_DIRECTORY_GRANULES + 1 <= HEADER_DWORDS, "t
 static_assert(SHADER_MISS_RECORD_BYTES <= REPORT_SLOT_BYTES, "a copy of the miss record fits a slot");
 // Translated programs bound heap slots to view 0 of the directory, the null view (SHADER_HEAP_NULL_SLOT).
 static_assert(GPU_DIRECTORY_VIEW_BASE == SHADER_HEAP_NULL_SLOT, "the heap's null slot is directory view 0");
+static_assert(GPU_DIRECTORY_VIEWS <= SHADER_DIRECTORY_DESCRIPTORS,
+              "the descriptor shadow's entry names no view");
 
 // Programs already reported for stores through views registered read-only (see report_write_misses).
 #define MAX_REPORTED_PROGRAMS 256
@@ -47,6 +49,13 @@ struct View {
 };
 
 #define MAX_HEAPS 16
+
+// Descriptor heap memory read from the shadow (gpu_directory_add_descriptors): title pages [first, end).
+struct DescriptorPages {
+    u64 first;
+    u64 end;
+};
+#define MAX_DESCRIPTOR_RANGES MAX_HEAPS
 
 static struct {
     SRWLOCK lock;
@@ -63,6 +72,8 @@ static struct {
     u32 last_view;  // the view the last change named (changes come in runs over one buffer)
     ID3D12DescriptorHeap* heaps[MAX_HEAPS];
     u32 heap_count;
+    DescriptorPages descriptors[MAX_DESCRIPTOR_RANGES];
+    u32 descriptor_count;
     // The CPU's copy: the header (view base, granule table) and the blocks, with what changed since the
     // last upload.
     u32 header[HEADER_DWORDS];
@@ -253,8 +264,10 @@ static u32 view_of(ID3D12Resource* buffer, u32 part) {
 
 // An entry stops naming view `slot`. Directory lock held.
 static void release_view(u32 slot) {
+    if (slot == 0 || slot >= GPU_DIRECTORY_VIEWS) // the null view, the descriptor shadow
+        return;
     View& v = g_dir.views[slot];
-    if (slot == 0 || !v.buffer || --v.users)
+    if (!v.buffer || --v.users)
         return;
     gpu_retire_point(&v.freed); // work submitted until now may still read through the view
     gpu_retire(v.buffer);
@@ -263,25 +276,17 @@ static void release_view(u32 slot) {
         g_dir.last_view = 0;
 }
 
-void gpu_directory_set(u64 address, ID3D12Resource* buffer, u64 offset) {
-    if (!g_dir.directory)
-        return;
-    u64 page = address >> SHADER_DIRECTORY_PAGE_SHIFT;
-    u64 granule = address >> SHADER_DIRECTORY_GRANULE_SHIFT;
-    if (granule >= SHADER_DIRECTORY_GRANULES)
-        return; // nothing is read there (translated programs read past the granules as zeros)
-    AcquireSRWLockExclusive(&g_dir.lock);
-    u32 entry = 0, view = 0;
-    if (buffer && (offset & 0xFFFF)) {
-        LOG_W_ONCE("gpu",
-                   "title page 0x%llx sits at 0x%llx in its buffer, off a page boundary: translated "
-                   "programs read it as zeros",
-                   address, offset);
-    } else if (buffer) {
-        view = view_of(buffer, (u32)(offset >> VIEW_PART_SHIFT));
-        if (view)
-            entry = view << 16 | (u32)((offset & ((1ull << VIEW_PART_SHIFT) - 1)) >> 16);
-    }
+static bool descriptor_page(u64 page) {
+    for (u32 i = 0; i < g_dir.descriptor_count; i++)
+        if (page >= g_dir.descriptors[i].first && page < g_dir.descriptors[i].end)
+            return true;
+    return false;
+}
+
+// Sets the entry of title page `page` (its granule below SHADER_DIRECTORY_GRANULES) to `entry`, which names
+// view `view` (0: none) and takes a user of it. Directory lock held.
+static void put_entry(u64 page, u32 entry, u32 view) {
+    u64 granule = page >> (SHADER_DIRECTORY_GRANULE_SHIFT - SHADER_DIRECTORY_PAGE_SHIFT);
     u32& block = g_dir.header[GRANULE_DWORD + granule];
     if (!block && entry) {
         u32* entries = g_dir.block_count < MAX_BLOCKS ? (u32*)calloc(BLOCK_ENTRIES, sizeof(u32)) : nullptr;
@@ -314,6 +319,73 @@ void gpu_directory_set(u64 address, ID3D12Resource* buffer, u64 offset) {
         g_dir.views[view].users = 1;
         release_view(view);
     }
+}
+
+void gpu_directory_add_descriptors(u64 address, u64 bytes) {
+    u64 first = address >> SHADER_DIRECTORY_PAGE_SHIFT;
+    u64 end = (address + bytes) >> SHADER_DIRECTORY_PAGE_SHIFT; // whole pages only: slots past `bytes` aren't
+    if (!g_dir.directory || end <= first)                       // the shadow's
+        return;
+    if ((address & 0xFFFF) || end - first > 0xFFFF ||
+        (end - 1) >> (SHADER_DIRECTORY_GRANULE_SHIFT - SHADER_DIRECTORY_PAGE_SHIFT) >=
+            SHADER_DIRECTORY_GRANULES) {
+        LOG_W("gpu",
+              "descriptor heap memory at 0x%llx (%llu bytes) can't be read from the descriptor shadow; "
+              "translated programs reading descriptors there by address read its bytes",
+              address, bytes);
+        return;
+    }
+    AcquireSRWLockExclusive(&g_dir.lock);
+    if (g_dir.descriptor_count < MAX_DESCRIPTOR_RANGES) {
+        g_dir.descriptors[g_dir.descriptor_count++] = {first, end};
+        // Translated programs read the shadow of the heap they are bound to.
+        if (g_dir.descriptor_count == 2)
+            LOG_W_ONCE("gpu", "more than one shader-visible resource heap: descriptors read by address in a "
+                              "heap other than the bound one read the bound one's");
+        for (u64 p = first; p < end; p++)
+            put_entry(p, SHADER_DIRECTORY_DESCRIPTORS << 16 | (u32)(p - first), 0);
+    }
+    ReleaseSRWLockExclusive(&g_dir.lock);
+}
+
+void gpu_directory_remove_descriptors(u64 address) {
+    u64 first = address >> SHADER_DIRECTORY_PAGE_SHIFT;
+    AcquireSRWLockExclusive(&g_dir.lock);
+    for (u32 i = 0; i < g_dir.descriptor_count; i++) {
+        if (g_dir.descriptors[i].first != first)
+            continue;
+        for (u64 p = first; p < g_dir.descriptors[i].end; p++)
+            put_entry(p, 0, 0);
+        g_dir.descriptors[i] = g_dir.descriptors[--g_dir.descriptor_count];
+        break;
+    }
+    ReleaseSRWLockExclusive(&g_dir.lock);
+}
+
+void gpu_directory_set(u64 address, ID3D12Resource* buffer, u64 offset) {
+    if (!g_dir.directory)
+        return;
+    u64 page = address >> SHADER_DIRECTORY_PAGE_SHIFT;
+    u64 granule = address >> SHADER_DIRECTORY_GRANULE_SHIFT;
+    if (granule >= SHADER_DIRECTORY_GRANULES)
+        return; // nothing is read there (translated programs read past the granules as zeros)
+    AcquireSRWLockExclusive(&g_dir.lock);
+    if (descriptor_page(page)) {
+        ReleaseSRWLockExclusive(&g_dir.lock);
+        return;
+    }
+    u32 entry = 0, view = 0;
+    if (buffer && (offset & 0xFFFF)) {
+        LOG_W_ONCE("gpu",
+                   "title page 0x%llx sits at 0x%llx in its buffer, off a page boundary: translated "
+                   "programs read it as zeros",
+                   address, offset);
+    } else if (buffer) {
+        view = view_of(buffer, (u32)(offset >> VIEW_PART_SHIFT));
+        if (view)
+            entry = view << 16 | (u32)((offset & ((1ull << VIEW_PART_SHIFT) - 1)) >> 16);
+    }
+    put_entry(page, entry, view);
     ReleaseSRWLockExclusive(&g_dir.lock);
 }
 
@@ -464,7 +536,7 @@ static void report_write_misses() {
 // garbage). The program is named by its key, as every other shader log line names it.
 static void report_loop_caps() {
     struct Hit {
-        u32 tag, waves, site, info;
+        u32 tag, waves, site, info, compare[3];
     };
     Hit hits[REPORT_SLOTS * SHADER_LOOP_CAP_ENTRIES];
     u32 count = 0;
@@ -472,7 +544,7 @@ static void report_loop_caps() {
         volatile u32* copy = g_dir.copies + s * (REPORT_SLOT_BYTES / 4) + SHADER_LOOP_CAP_OFFSET / 4;
         for (u32 e = 0; e < SHADER_LOOP_CAP_ENTRIES; e++) {
             volatile u32* entry = copy + e * (SHADER_LOOP_CAP_ENTRY_BYTES / 4);
-            Hit h = {entry[0], entry[1], entry[2], entry[3]};
+            Hit h = {entry[0], entry[1], entry[2], entry[3], {entry[4], entry[5], entry[6]}};
             if (!h.tag)
                 continue;
             for (u32 i = 0; i < SHADER_LOOP_CAP_ENTRY_BYTES / 4; i++)
@@ -489,6 +561,7 @@ static void report_loop_caps() {
             if (!hits[i].site) {
                 hits[i].site = h.site;
                 hits[i].info = h.info;
+                memcpy(hits[i].compare, h.compare, sizeof(h.compare));
             }
         }
     }
@@ -498,11 +571,16 @@ static void report_loop_caps() {
         u64 key = 0;
         u32 programs = shader_programs_of_code_tag(h.tag, &key);
         // The loop is noted after the tag: a copy taken in between has it still at 0.
-        char loop[96] = "loop not noted yet";
+        char loop[192] = "loop not noted yet";
         u32 stage = (h.info >> 24) - 1;
-        if (h.site && h.info)
-            snprintf(loop, sizeof(loop), "%s program, loop at code offset 0x%x, cap %u runs of its body",
-                     stage < 4 ? k_stages[stage] : "?", h.site - 1, h.info & 0xFFFFFFu);
+        if (h.site && h.info) {
+            int n =
+                snprintf(loop, sizeof(loop), "%s program, loop at code offset 0x%x, cap %u runs of its body",
+                         stage < 4 ? k_stages[stage] : "?", h.site - 1, h.info & 0xFFFFFFu);
+            if (h.compare[2] && n > 0 && (usize)n < sizeof(loop))
+                snprintf(loop + n, sizeof(loop) - n, "; its compare at 0x%x was of 0x%x and 0x%x then",
+                         h.compare[2] - 1, h.compare[0], h.compare[1]);
+        }
         LOG_W("gpu",
               "shader %016llx (code tag %08x, %u program(s) with this code): %u waves left a loop at its "
               "iteration cap since the last look and skipped the rest of their work (%s)",

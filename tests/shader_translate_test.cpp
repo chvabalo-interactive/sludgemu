@@ -1983,8 +1983,8 @@ static void test_half_interpolation() {
                      "f16tof32(asuint(GetAttributeAtVertex(input.p3, 0).c) >> s) * input.barycentrics.x + "));
         CHECK(hlsl_has("#define attr4_center input.p4"));
         // The low half written, the high half kept; the clamp saturates.
-        CHECK(hlsl_has("((v2 & 0xffff0000u) | f32tof16(attr3_center_half(y, 0)))"));
-        CHECK(hlsl_has("((v3 & 0xffff0000u) | f32tof16(saturate(attr3_center_half(y, 16))))"));
+        CHECK(hlsl_has("((v2 & 0xffff0000u) | f16_rne(attr3_center_half(y, 0)))"));
+        CHECK(hlsl_has("((v3 & 0xffff0000u) | f16_rne(saturate(attr3_center_half(y, 16))))"));
         CHECK(hlsl_has("asuint(attr4_center.x)"));
     }
     {
@@ -2037,8 +2037,8 @@ static void test_half_interpolation() {
         Asm a = {};
         put_words(a, k_modified, ARRAY_COUNT(k_modified));
         CHECK(translate(a, info));
-        CHECK(hlsl_has("((v2 & 0xffffu) | (f32tof16((attr3_center_half(y, 0) * 2.0f)) << 16))"));
-        CHECK(hlsl_has("((v3 & 0xffffu) | (f32tof16(saturate((attr3_center_half(y, 16) * 0.5f))) << 16))"));
+        CHECK(hlsl_has("((v2 & 0xffffu) | (f16_rne((attr3_center_half(y, 0) * 2.0f)) << 16))"));
+        CHECK(hlsl_has("((v3 & 0xffffu) | (f16_rne(saturate((attr3_center_half(y, 16) * 0.5f))) << 16))"));
         RdnaInst in;
         char text[128];
         CHECK(rdna_decode(k_modified, ARRAY_COUNT(k_modified), 0x08, &in));

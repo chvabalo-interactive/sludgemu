@@ -107,11 +107,20 @@ struct IrTranslator {
     // (an edge to a header placed no later than the edge's start goes back). Waves at a cap leave by one
     // block (made when needed), which notes the loop the variables name.
     u32* loop_cap;
+    // Per block: whether LDS may have been written since the last fence on some path into it (see
+    // plan_lds_fences), where IrTranslator::lds_written starts.
+    u8* lds_written_at;
     IrVar* loop_counter;
     u32* rpo_index;
     IrBlock capped_block;
-    IrVar capped_site; // the capped loop header's code offset
-    IrVar capped_info; // loop_cap_info of its cap
+    IrVar capped_site;       // the capped loop header's code offset
+    IrVar capped_info;       // loop_cap_info of its cap
+    IrVar capped_compare[3]; // the way out's compare: its operands, one more than its code offset (or 0s)
+    // MODE bits 3:2, how 16-bit (and 64-bit) float results round: 0 to nearest even (what programs start
+    // with), 3 toward zero (titles set that around 16-bit interpolation). Written by s_setreg and
+    // s_round_mode; constant where the program's writes are, so the choice folds away.
+    IrVar round16;
+    bool capped_compares;    // some latch has one (the capped block notes them)
     // The program's ends jump to the exit block rather than return where they are: graphics stages that
     // store their outputs there, and mesh shaders with a capped loop (see emit_capped).
     bool ends_at_exit;
@@ -301,6 +310,17 @@ struct IrTranslator {
 
 // One instruction (both halves are the caller's business: see emit_lanes). Dispatches by encoding.
 bool ti_emit_instruction(IrTranslator& x, const RdnaInst& in);
+
+// `f` as a 16-bit float in the low bits, rounded on the bits toward zero (`rtz`) or to nearest even. The host's
+// own conversion (LegacyF32ToF16) may round as it likes, and drivers round toward zero; the console rounds 16-bit
+// results as MODE says. f32 denormals read as zero, an overflow is infinity to nearest (the largest half toward
+// zero), a NaN keeps the top of its payload, quieted.
+IrVal ti_f16_bits(IrTranslator& x, IrVal f, bool rtz);
+// A 16-bit float result from f32 `f` (the exact result of halves, or a value narrowed), rounded as MODE says at
+// this point of the program (round16).
+IrVal ti_f16_narrow(IrTranslator& x, IrVal f);
+// MODE written: `value` (bits at `offset`, `size` of them) of hardware register `id`.
+void ti_set_mode(IrTranslator& x, u32 id, u32 offset, u32 size, IrVal value);
 // Program instruction `i` with all the bookkeeping around it (lane analysis, halves, tags after it), as
 // a block emits it.
 void ti_emit_one(IrTranslator& x, u32 i);
@@ -310,6 +330,9 @@ void ti_emit_one(IrTranslator& x, u32 i);
 // Orders the program's LDS writes so far before its next LDS read, as within a console wave (see
 // IrTranslator::lds_written).
 void ti_emit_lds_fence(IrTranslator& x);
+// Whether `in` reads and writes LDS as emit_lds sees it (GDS and the wave operations of DS encoding touch
+// none of the program's LDS).
+void ti_lds_effect(const RdnaInst& in, bool* reads, bool* writes);
 void ti_emit_cache_invalidation(IrTranslator& x);
 
 // --- operands (translate_ir.cpp) ---------------------------------------------------------------------
