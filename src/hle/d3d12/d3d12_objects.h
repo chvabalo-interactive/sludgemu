@@ -338,6 +338,16 @@ struct ConsoleCommandList {
         u32 count;
         u32 capacity;
     } indirect_batch;
+    // With frame dumps enabled (gpu/frame_dump.h): the names of the title's open debug events (of the four
+    // outermost levels) and how deep they nest; snapshots are labelled with the innermost name kept.
+    char dump_events[4][48];
+    u32 dump_event_depth;
+    // While a dump records: what draws and dispatches read since the list's last snapshot
+    // (FrameDumpSource::reads; as many as FRAME_DUMP_MAX_READS).
+    u64 dump_reads[32];
+    char dump_read_kinds[32];
+    u32 dump_read_count;
+    bool dump_reads_more;
     ListState state;
 
     // Descriptor tables the recording uses, mirrored again when the list is submitted: titles may
@@ -653,6 +663,12 @@ void console_allocator_release_relocations(ConsoleCommandAllocator* allocator);
 
 HRESULT console_create_descriptor_heap(ConsoleDevice* device, const D3D12_DESCRIPTOR_HEAP_DESC* desc,
                                        REFIID iid, void** out);
+
+// What console slot `slot` of resource heap `heap` views, for diagnostics (frame dumps): the title GPU
+// address of the viewed resource or buffer range, and a letter for the view's kind ('t' texture, 'u'
+// unordered access texture, 'b' buffer view, 'w' unordered access buffer view, 'c' constant buffer the title
+// wrote). False for empty slots, null views, samplers and slots holding data.
+bool console_descriptor_target(const ConsoleDescriptorHeap* heap, u32 slot, u64* address, char* kind);
 
 // Finds where `count` descriptors starting at a console CPU or GPU handle live. False (logged) if
 // they are not all inside one live heap and within what its desktop mirror holds.

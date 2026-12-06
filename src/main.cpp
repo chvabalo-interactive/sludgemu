@@ -9,6 +9,9 @@
 //   --gpu-serialize    wait for the GPU after every title submission (timing diagnostics)
 //   --gpu-warp         render with the software rasterizer (WARP) instead of the GPU
 //   --frame-stats      log presents per second and the longest frame interval, every second
+//   --frame-dump[=DIR] F9 dumps what every pass of the next frame wrote (default DIR: frame_dumps next to
+//                      sludgemu.exe; see gpu/frame_dump.h)
+//   --frame-dump-at=S  also dump the frame presented S seconds after start (implies --frame-dump)
 //   --model=MODEL      console to present as: series-x or series-s (default: what the host fits)
 //   --no-warm-pipelines  start the title without first making the compute pipelines earlier runs
 //                        recorded that the driver doesn't have cached (gpu/pipeline_warmup.h)
@@ -30,6 +33,7 @@
 #include "core/cpu_compat.h"
 #include "core/title.h"
 #include "gpu/console_layout.h"
+#include "gpu/frame_dump.h"
 #include "gpu/gpu.h"
 #include "gpu/pipeline_warmup.h"
 #include "gpu/warm_pool.h"
@@ -47,6 +51,9 @@ struct Options {
     bool gpu_serialize;
     bool gpu_warp;
     bool frame_stats;
+    bool frame_dump;
+    wchar_t frame_dump_dir[MAX_PATH];
+    u32 frame_dump_at;
     bool no_warm_pipelines;
     ConsoleModel model;
     bool model_given;
@@ -95,6 +102,16 @@ static bool parse_options(int argc, wchar_t** argv, Options* opt) {
             opt->gpu_warp = true;
         } else if (wcscmp(a, L"--frame-stats") == 0) {
             opt->frame_stats = true;
+        } else if (wcscmp(a, L"--frame-dump") == 0) {
+            opt->frame_dump = true;
+        } else if (wcsncmp(a, L"--frame-dump-at=", 16) == 0) {
+            opt->frame_dump = true;
+            opt->frame_dump_at = (u32)_wtoi(a + 16);
+        } else if (wcsncmp(a, L"--frame-dump=", 13) == 0) {
+            opt->frame_dump = true;
+            // Relative to where sludgemu started: the working directory becomes the title's later.
+            if (!GetFullPathNameW(a + 13, MAX_PATH, opt->frame_dump_dir, nullptr))
+                opt->frame_dump_dir[0] = 0;
         } else if (wcscmp(a, L"--no-warm-pipelines") == 0) {
             opt->no_warm_pipelines = true;
         } else if (wcscmp(a, L"--break-on-stub") == 0) {
@@ -222,6 +239,16 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     gpu_options.serialize = opt.gpu_serialize;
     gpu_options.frame_stats = opt.frame_stats;
     gpu_set_options(gpu_options);
+    if (opt.frame_dump) {
+        wchar_t frame_dumps[MAX_PATH];
+        if (opt.frame_dump_dir[0])
+            str_copy_w(frame_dumps, MAX_PATH, opt.frame_dump_dir);
+        else
+            _snwprintf(frame_dumps, MAX_PATH, L"%s\\frame_dumps", self_dir);
+        frame_dump_set_directory(frame_dumps);
+        if (opt.frame_dump_at)
+            frame_dump_schedule(opt.frame_dump_at);
+    }
     window_init(title.display_name);
 
     // Before the title is mapped, so this helper thread never runs title thread-attach code.

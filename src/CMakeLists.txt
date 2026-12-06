@@ -181,6 +181,8 @@ add_executable(sludgemu WIN32
     gpu/texture_untile.cpp
     gpu/indirect_check.h
     gpu/indirect_check.cpp
+    gpu/frame_dump.h
+    gpu/frame_dump.cpp
     gpu/timestamps.h
     gpu/timestamps.cpp
     gpu/gpu_window.h
@@ -267,6 +269,10 @@ sludge_shader(sludgemu gpu/shaders/present.hlsl ps_main ps_6_0 present_ps)
 sludge_shader(sludgemu gpu/shaders/untile.hlsl cs_main cs_6_0 untile_cs)
 sludge_shader(sludgemu gpu/shaders/indirect_check.hlsl cs_main cs_6_0 indirect_check_cs)
 sludge_shader(sludgemu gpu/shaders/indirect_check.hlsl cs_main cs_6_0 indirect_check_wide_cs WIDE_DISPATCH_X)
+sludge_shader(sludgemu gpu/shaders/frame_dump.hlsl cs_thumbnail cs_6_0 frame_dump_thumb_cs)
+sludge_shader(sludgemu gpu/shaders/frame_dump.hlsl cs_thumbnail cs_6_0 frame_dump_thumb_int_cs INTEGER_TEXTURE)
+sludge_shader(sludgemu gpu/shaders/frame_dump.hlsl cs_stats cs_6_0 frame_dump_stats_cs)
+sludge_shader(sludgemu gpu/shaders/frame_dump.hlsl cs_stats cs_6_0 frame_dump_stats_int_cs INTEGER_TEXTURE)
 sludge_shader(sludgemu gpu/shaders/timestamp_convert.hlsl cs_main cs_6_0 timestamp_convert_cs)
 target_include_directories(sludgemu PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 

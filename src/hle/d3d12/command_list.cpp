@@ -22,6 +22,7 @@
 #include "common/log.h"
 #include "core/memory.h"
 #include "gpu/address_directory.h"
+#include "gpu/frame_dump.h"
 #include "gpu/gpu.h"
 #include "gpu/shader_programs.h"
 #include "hle/d3d12/barriers.h"
@@ -280,6 +281,38 @@ static u32 table_reach(const ConsolePipelineState* pso, u32 index, u32 declared)
     return extent;
 }
 
+// While a dump records (gpu/frame_dump.h): notes a texture a draw or dispatch reads, for the list's next
+// snapshot (only textures: dumps snapshot nothing else).
+static void note_dump_read(ConsoleCommandList* self, u64 address, char kind) {
+    if (kind != 't' && kind != 'u')
+        return;
+    for (u32 i = 0; i < self->dump_read_count; i++)
+        if (self->dump_reads[i] == address)
+            return;
+    if (self->dump_read_count == ARRAY_COUNT(self->dump_reads)) {
+        self->dump_reads_more = true;
+        return;
+    }
+    self->dump_reads[self->dump_read_count] = address;
+    self->dump_read_kinds[self->dump_read_count++] = kind;
+}
+
+// Tables reaching further are looked through only this far (bindless heaps): the rest is "more".
+#define DUMP_TABLE_SLOTS 1024
+
+static void note_dump_table(ConsoleCommandList* self, const ConsoleDescriptorHeap* heap, u32 first, u32 count) {
+    if (count > DUMP_TABLE_SLOTS) {
+        count = DUMP_TABLE_SLOTS;
+        self->dump_reads_more = true;
+    }
+    for (u32 i = 0; i < count; i++) {
+        u64 address;
+        char kind;
+        if (console_descriptor_target(heap, first + i, &address, &kind))
+            note_dump_read(self, address, kind);
+    }
+}
+
 static void add_view(UserData* u, s8 parameter, bool unordered, u64 address) {
     if (parameter >= 0 && u->view_count < ARRAY_COUNT(u->views))
         u->views[u->view_count++] = {(u8)parameter, unordered, address};
@@ -312,6 +345,8 @@ void list_build_user_data(ConsoleCommandList* self, bool graphics, UserData* out
             if (desktop_first != ~0u) {
                 console_descriptor_mirror(heap, (u32)v, extent, desktop_first);
                 list_note_table(self, heap, (u32)v, extent, desktop_first);
+                if (!p.sampler_table && frame_dump_armed())
+                    note_dump_table(self, heap, (u32)v, extent);
             } else {
                 LOG_W_ONCE("d3d12", "descriptor table at slot %llu has no shader-visible place", v);
                 desktop_first = 0;
@@ -599,6 +634,9 @@ static HRESULT WINAPI list_reset_x(ConsoleCommandList* self, ConsoleCommandAlloc
     // A new recording: desktop D3D12 lets it run while the last one still does.
     self->submitted_slot = GPU_NO_QUEUE;
     self->open_queries = 0;
+    self->dump_event_depth = 0;
+    self->dump_read_count = 0;
+    self->dump_reads_more = false;
     self->open_occlusion_count = 0;
     InterlockedIncrement(&g_root_view_epoch); // root views resolved before are resolved again
     memset(&self->state, 0, sizeof(self->state));
@@ -1063,10 +1101,18 @@ static void WINAPI list_set_marker(ConsoleCommandList* self, UINT metadata, cons
 
 static void WINAPI list_begin_event(ConsoleCommandList* self, UINT metadata, const void* data, UINT size) {
     self->desktop->BeginEvent(metadata, data, size);
+    if (frame_dump_enabled()) {
+        if (self->dump_event_depth < ARRAY_COUNT(self->dump_events))
+            frame_dump_event_name(metadata, data, size, self->dump_events[self->dump_event_depth],
+                                  sizeof(self->dump_events[0]));
+        self->dump_event_depth++;
+    }
 }
 
 static void WINAPI list_end_event(ConsoleCommandList* self) {
     self->desktop->EndEvent();
+    if (self->dump_event_depth)
+        self->dump_event_depth--;
 }
 
 // --- memory from the allocator -------------------------------------------------------------------------

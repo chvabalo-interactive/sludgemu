@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include "common/log.h"
+#include "gpu/frame_dump.h"
 #include "gpu/gpu.h"
 #include "gpu/page_tables.h"
 #include "gpu/presenter.h"
@@ -838,6 +839,7 @@ static HRESULT WINAPI queue_present_x(ConsoleCommandQueue* self, UINT plane_coun
     (void)parameters; // immediate flips, tearing and VRR preferences
     if (gpu_options().frame_stats)
         count_frame();
+    frame_dump_present();
     if (plane_count > PRESENT_MAX_PLANES || (plane_count && !planes))
         return E_INVALIDARG;
     PresentPlane out[PRESENT_MAX_PLANES] = {};

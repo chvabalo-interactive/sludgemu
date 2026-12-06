@@ -855,6 +855,37 @@ static void mirror_slot(ConsoleDescriptorHeap* heap, u32 i, u32 d, const u8* con
         mirror_data_slot(heap, i, d, console);
 }
 
+bool console_descriptor_target(const ConsoleDescriptorHeap* heap, u32 slot, u64* address, char* kind) {
+    if (heap->desktop_type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV || slot >= heap->desc.NumDescriptors)
+        return false;
+    u8 console[CONSOLE_DESCRIPTOR_SIZE_RESOURCE] = {};
+    memcpy(console, heap->memory + (u64)slot * heap->stride, sizeof(console));
+    u32 type_word;
+    u64 names, records;
+    if (native_constant_buffer(heap, console, address, &records)) {
+        *kind = 'c';
+        return true;
+    }
+    if (!slot_marker(heap, console, &type_word, &names) || !(type_word & DESCRIPTOR_MARKER_RECORD))
+        return false;
+    const ViewRecord* r = view_records_use(&record_table(heap->desktop_type)->records, names);
+    if (!r || !r->key.resource)
+        return false;
+    bool unordered = ((type_word >> 8) & 0xFF) == SHADOW_VIEW_UAV;
+    if (type_word & DESCRIPTOR_MARKER_IMAGE) {
+        const ConsoleResource* texture = (const ConsoleResource*)r->key.keeper;
+        if (!texture)
+            return false;
+        *address = texture->gpu_address;
+        *kind = unordered ? 'u' : 't';
+        return true;
+    }
+    // Buffer views keep their range's start in the shadow descriptor's first dwords.
+    *address = (u64)r->key.bits[0] | (u64)(r->key.bits[1] & 0xFFFFu) << 32;
+    *kind = unordered ? 'w' : 'b';
+    return true;
+}
+
 void console_descriptor_mirror(ConsoleDescriptorHeap* heap, u32 first, u32 count, u32 desktop_first) {
     if (!heap->visible || first >= heap->desc.NumDescriptors || desktop_first >= heap->visible_count)
         return;
