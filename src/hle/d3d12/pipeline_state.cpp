@@ -1579,12 +1579,17 @@ static void build_variant(ConsolePipelineState* pso, PipelineVariant* v, bool ur
         return;
     }
     u64 key = store_key(pso, v->outputs, serialized);
-    if (key && warm_log_is_bad(key))
+    if (key && warm_log_is_bad(key)) {
         LOG_W("d3d12",
-              "compiling %s pipeline %016llx (programs %016llx %016llx) on demand despite warm-up failure",
+              "skipping %s pipeline %016llx (programs %016llx %016llx): failed/hung driver compiler during warm-up",
               pso->compute ? "compute" : pso->mesh ? "mesh" : "graphics", (unsigned long long)key,
               pso->programs[0] ? (unsigned long long)pso->programs[0]->key : 0ull,
               pso->programs[1] ? (unsigned long long)pso->programs[1]->key : 0ull);
+        finish_variant(v, nullptr, nullptr);
+        if (count_ahead)
+            compute_ahead_done(pso);
+        return;
+    }
     bool fast = (key && store_loads_fast() && (!pso->mesh || graphics_pipeline_mesh_cached()) &&
                  pipeline_store_has(key)) ||
                 is_small_urgent_graphics(pso, urgent);
