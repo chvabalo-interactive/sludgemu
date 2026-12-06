@@ -18,7 +18,9 @@
 #include "gpu/warm_pool.h"
 
 #define WARM_BATCH           40 // pipelines per helper: then it ends, giving back the compiler's memory
-#define WARM_SILENCE_MS      (180 * 1000) // a helper this long on one pipeline is taken for hung
+#define WARM_SILENCE_MS      (120 * 1000) // a helper this long on one pipeline is taken for hung
+#define WARM_RECYCLE_MS      (20 * 1000) // cleanly recycle helpers periodically so driver caches flush
+#define WARM_STUB_MAX_BYTES  4096u       // small cache-key stubs dropped if a helper dies before flushing
 #define WARM_SHOW_AFTER_MS   1000
 // The longest the title waits for the warm-up. After a translator change every pipeline is new to the driver,
 // which takes about an hour on a laptop to make them all: past this the title starts, making what it needs
@@ -34,7 +36,7 @@
 // What became of one phase's pipelines.
 struct WarmCounts {
     u32 count; // handed to the helpers
-    u32 finished, made, bad, skipped, later;
+    u32 finished, made, bad, skipped, later, unflushed;
 };
 
 // Compute pipelines are made first (dispatches wait until theirs are made), then graphics pipelines (draws
@@ -216,6 +218,17 @@ static void on_done(void* context, u32 index, WarmStatus status, u32 ms) {
               "this driver",
               w->graphics ? "graphics" : "compute", (unsigned long long)program, (unsigned long long)pixel,
               status_name(status));
+    }
+}
+
+static void on_unflushed(void* context, u32 index) {
+    Warmup* w = (Warmup*)context;
+    WarmCounts& c = w->counts[w->graphics];
+    u64 id = w->graphics ? book_recipe_id(w->recipes[index]) : book_entry_id(w->entries[index]);
+    if (pipeline_store_drop_if_small(id, WARM_STUB_MAX_BYTES)) {
+        if (c.made)
+            c.made--;
+        c.unflushed++;
     }
 }
 
@@ -583,8 +596,10 @@ static void run_pool(Warmup* w, const wchar_t* exe_path, u32 count, u32 processe
     pool.silence_ms = WARM_SILENCE_MS;
     pool.commit_headroom = WARM_COMMIT_HEADROOM;
     pool.compile_commit_limit = commit_limit;
+    pool.recycle_ms = WARM_RECYCLE_MS;
     pool.done = on_done;
     pool.tick = on_tick;
+    pool.unflushed = on_unflushed;
     pool.context = w;
     warm_pool_run(pool);
     DeleteFileW(w->list_path);
@@ -679,6 +694,16 @@ static bool run_phase(Warmup* w, ID3D12Device* device, const wchar_t* exe_path, 
     return !w->closed;
 }
 
+static int compare_untimed_size(const void* a, const void* b) {
+    const BookPipeline* x = (const BookPipeline*)a;
+    const BookPipeline* y = (const BookPipeline*)b;
+    if (x->code_size != y->code_size)
+        return x->code_size < y->code_size ? -1 : 1;
+    if (x->identity != y->identity)
+        return x->identity < y->identity ? -1 : 1;
+    return x->signature < y->signature ? -1 : x->signature > y->signature;
+}
+
 void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path) {
     if (gpu_options().warp)
         return;                          // nothing to cache for the software rasterizer
@@ -728,6 +753,15 @@ void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path) {
         ordered = 0;
     for (u32 i = 0; i < ordered; i++)
         w.entries[i] = book->pipelines[order[i]];
+    // Keep dispatched and previously timed compute pipelines in book_warm_order; sort the trailing
+    // undispatched untimed slice smallest-first so thousands of fast shaders aren't trapped behind
+    // huge undispatched shaders.
+    u32 untimed = 0;
+    while (untimed < ordered &&
+           ((w.entries[untimed].flags & BOOK_DISPATCHED) || w.entries[untimed].driver_ms != 0))
+        untimed++;
+    if (ordered - untimed > 1)
+        qsort(w.entries + untimed, ordered - untimed, sizeof(BookPipeline), compare_untimed_size);
     u32 ordered_recipes = order ? book_recipe_warm_order(book, &done, order) : 0;
     w.recipes = (BookRecipe*)malloc(((usize)ordered_recipes + 1) * sizeof(BookRecipe));
     if (!w.recipes)
@@ -775,6 +809,11 @@ void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path) {
             "failed, %u skipped, %u for next run, %u left (%u not started); %.1f s",
             c.made, c.bad, c.skipped, c.later, c.count - c.finished, g.made, g.bad, g.skipped, g.later,
             g.count - g.finished, w.graphics ? 0 : ordered_recipes, (f64)elapsed_ms(&w) / 1000.0);
+    if (c.unflushed || g.unflushed)
+        LOG_I("gpu",
+              "pipeline warm-up: dropped %u compute and %u graphics unflushed cache-key stubs from terminated "
+              "helpers (retried next run)",
+              c.unflushed, g.unflushed);
     if (open && (c.made || g.made))
         gpu_reopen_device();
     if (!open) {

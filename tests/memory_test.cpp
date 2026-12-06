@@ -954,6 +954,7 @@ void test_srgb_uav();
 void test_pipeline_admission();
 void test_static_samplers();
 void test_command_fixups();
+void test_profile();
 void test_root_deserializer();
 
 int main() {
@@ -1008,6 +1009,7 @@ int main() {
     test_indirect_check();
     test_view_records();
     test_game_save();
+    test_profile();
     test_placed_targets();
     test_depth_twins();
     test_srgb_uav();

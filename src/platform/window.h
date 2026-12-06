@@ -16,3 +16,4 @@ HWND window_main();
 void window_client_size(u32* width, u32* height);
 bool window_is_fullscreen();
 void window_toggle_fullscreen();
+void window_ensure_visible();

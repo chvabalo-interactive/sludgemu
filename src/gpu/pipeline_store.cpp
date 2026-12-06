@@ -322,6 +322,28 @@ void pipeline_store_drop(u64 key) {
         drop(key);
 }
 
+bool pipeline_store_drop_if_small(u64 key, u32 max_bytes) {
+    if (!key)
+        return false;
+    wchar_t path[MAX_PATH];
+    AcquireSRWLockShared(&g_store.lock);
+    bool open = g_store.open;
+    if (open)
+        blob_path(path, key, L".pso");
+    ReleaseSRWLockShared(&g_store.lock);
+    if (!open)
+        return false;
+    WIN32_FILE_ATTRIBUTE_DATA a;
+    if (!GetFileAttributesExW(path, GetFileExInfoStandard, &a) ||
+        (a.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+        return false;
+    u64 size = ((u64)a.nFileSizeHigh << 32) | a.nFileSizeLow;
+    if (size > max_bytes)
+        return false;
+    drop(key);
+    return true;
+}
+
 static void keep(u64 key, const PipelineDigest& digest, ID3D12PipelineState* pso) {
     ID3DBlob* blob = nullptr;
     if (FAILED(pso->GetCachedBlob(&blob)) || !blob)

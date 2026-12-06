@@ -13,6 +13,7 @@
 #include <string.h>
 
 #include "common/log.h"
+#include "common/profile.h"
 #include "gpu/frame_dump.h"
 #include "gpu/gpu.h"
 #include "gpu/page_tables.h"
@@ -876,6 +877,7 @@ static void count_frame() {
 static HRESULT WINAPI queue_present_x(ConsoleCommandQueue* self, UINT plane_count,
                                       const ConsolePresentPlane* planes, const void* parameters) {
     (void)parameters; // immediate flips, tearing and VRR preferences
+    prof_frame_presented();
     if (gpu_options().frame_stats)
         count_frame();
     frame_dump_present();
@@ -911,7 +913,10 @@ static HRESULT WINAPI queue_present_x(ConsoleCommandQueue* self, UINT plane_coun
                 out[i].texture->AddRef();
         }
     } else {
+        u64 pt0 = prof_enabled() ? prof_now_qpc() : 0;
         u64 done = presenter_present(self->desktop, self->slot, 0, out, plane_count);
+        if (pt0)
+            prof_record(PROF_PRESENT, prof_qpc_to_us(prof_now_qpc() - pt0), 0, "present", "PresentX");
         if (plane_count)
             frame_on_present(planes[0].token, done);
     }

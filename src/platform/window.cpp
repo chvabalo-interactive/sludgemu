@@ -165,9 +165,23 @@ static HWND WINAPI hk_CreateWindowExA(DWORD ex_style, LPCSTR class_name, LPCSTR 
 
 static BOOL WINAPI hk_ShowWindow(HWND hwnd, int cmd) {
     // Titles ask for SW_SHOWMAXIMIZED / fullscreen-ish states meant for the console shell.
-    if (hwnd == g_window.hwnd && (cmd == SW_SHOWMAXIMIZED || cmd == SW_MAXIMIZE))
+    if (hwnd == g_window.hwnd &&
+        (cmd == SW_SHOWMAXIMIZED || cmd == SW_MAXIMIZE || cmd == SW_SHOWDEFAULT))
         cmd = SW_SHOWNORMAL;
-    return ShowWindow(hwnd, cmd);
+    BOOL prev = ShowWindow(hwnd, cmd);
+    // The first ShowWindow call in a process ignores cmd when the parent passed
+    // STARTF_USESHOWWINDOW=SW_HIDE; call once more so the title window actually appears.
+    if (hwnd == g_window.hwnd && cmd != SW_HIDE && !IsWindowVisible(hwnd)) {
+        ShowWindow(hwnd, SW_SHOWNORMAL);
+        SetForegroundWindow(hwnd);
+    }
+    return prev;
+}
+
+void window_ensure_visible() {
+    HWND hwnd = g_window.hwnd;
+    if (hwnd && !IsWindowVisible(hwnd))
+        ShowWindowAsync(hwnd, SW_SHOWNORMAL);
 }
 
 const HleExport g_window_overrides[] = {

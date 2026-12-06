@@ -1157,13 +1157,34 @@ static bool write_attribute_declarations(Translator& t, Text& h) {
             return false;
         }
     }
-    u8 interpolated_modes = 0; // modes mixed attributes need barycentrics for
+    u8 param_modes[32] = {};
+    u32 param_halves = 0;
     for (u32 i = 0; i < 32; i++) {
         u8 modes = t.attribute_modes[i];
-        if ((modes & (modes - 1)) || (t.attribute_halves & (1u << i))) {
-            t.out->ps_mixed_mask |= 1u << i;
+        if (!modes)
+            continue;
+        u32 param = t.info->ps_input_param[i] ? t.info->ps_input_param[i] - 1u : i;
+        if (param < 32) {
+            param_modes[param] |= modes;
+            if (t.attribute_halves & (1u << i))
+                param_halves |= 1u << param;
+        }
+    }
+    u8 interpolated_modes = 0; // modes mixed attributes need barycentrics for
+    u32 param_mixed = 0;
+    for (u32 param = 0; param < 32; param++) {
+        u8 modes = param_modes[param];
+        if ((modes & (modes - 1)) || (param_halves & (1u << param))) {
+            param_mixed |= 1u << param;
             interpolated_modes |= (u8)(modes & ~(1u << INTERP_FLAT));
         }
+    }
+    for (u32 i = 0; i < 32; i++) {
+        if (!t.attribute_modes[i])
+            continue;
+        u32 param = t.info->ps_input_param[i] ? t.info->ps_input_param[i] - 1u : i;
+        if (param < 32 && (param_mixed & (1u << param)))
+            t.out->ps_mixed_mask |= 1u << i;
     }
     if (interpolated_modes & (interpolated_modes - 1)) {
         translator_fail(t, "flat and several interpolated reads of the same attributes");
@@ -1176,26 +1197,24 @@ static bool write_attribute_declarations(Translator& t, Text& h) {
     h.put("struct Input {\n    float4 position : SV_Position;\n");
     // Linked attributes (see ShaderInfo::ps_input_param) go in export order, after placeholders for the
     // exports before them no attribute reads: desktop stages link by register as well as by semantic.
+    // Multiple PS slots mapped to the same VS export share one P<param> field.
     u32 linked_end = 0;
     for (u32 i = 0; i < 32; i++)
         if (t.attribute_modes[i] && t.info->ps_input_param[i] > linked_end)
             linked_end = t.info->ps_input_param[i];
     for (u32 param = 0; param < 32; param++) {
-        bool declared = false;
-        for (u32 i = 0; i < 32; i++) {
-            u8 modes = t.attribute_modes[i];
-            if (!modes || (t.info->ps_input_param[i] ? t.info->ps_input_param[i] - 1u : i) != param)
-                continue;
-            bool mixed = (t.out->ps_mixed_mask & (1u << i)) != 0;
+        u8 modes = param_modes[param];
+        if (modes) {
+            bool mixed = (param_mixed & (1u << param)) != 0;
             Interpolation single = INTERP_NONE;
             for (u32 m = 0; m < 8; m++)
                 if (modes & (1u << m))
                     single = (Interpolation)m;
-            h.put("    %sfloat4 p%u : P%u;\n", interpolation_keyword(mixed ? INTERP_FLAT : single), i, param);
-            declared = true;
-        }
-        if (!declared && param + 1 < linked_end)
+            h.put("    %sfloat4 p%u : P%u;\n", interpolation_keyword(mixed ? INTERP_FLAT : single), param,
+                  param);
+        } else if (param + 1 < linked_end) {
             h.put("    float4 unlinked%u : P%u;\n", param, param);
+        }
     }
     if (bary_mode != INTERP_NONE)
         h.put("    %sfloat3 barycentrics : SV_Barycentrics;\n", interpolation_keyword(bary_mode));
@@ -1205,6 +1224,7 @@ static bool write_attribute_declarations(Translator& t, Text& h) {
     for (u32 i = 0; i < 32; i++) {
         u8 modes = t.attribute_modes[i];
         bool mixed = (t.out->ps_mixed_mask & (1u << i)) != 0;
+        u32 param = t.info->ps_input_param[i] ? t.info->ps_input_param[i] - 1u : i;
         for (u32 m = 1; m < 8; m++) {
             if (!(modes & (1u << m)))
                 continue;
@@ -1214,17 +1234,17 @@ static bool write_attribute_declarations(Translator& t, Text& h) {
                       "f16tof32(asuint(GetAttributeAtVertex(input.p%u, 0).c) >> s) * input.barycentrics.x + "
                       "f16tof32(asuint(GetAttributeAtVertex(input.p%u, 1).c) >> s) * input.barycentrics.y + "
                       "f16tof32(asuint(GetAttributeAtVertex(input.p%u, 2).c) >> s) * input.barycentrics.z)\n",
-                      i, k_mode_names[m], i, i, i);
+                      i, k_mode_names[m], param, param, param);
             if (!mixed)
-                h.put("#define attr%u_%s input.p%u\n", i, k_mode_names[m], i);
+                h.put("#define attr%u_%s input.p%u\n", i, k_mode_names[m], param);
             else if (m == INTERP_FLAT)
-                h.put("#define attr%u_flat input.p%u\n", i, i);
+                h.put("#define attr%u_flat input.p%u\n", i, param);
             else
                 h.put("#define attr%u_%s (GetAttributeAtVertex(input.p%u, 0) * input.barycentrics.x + "
                       "GetAttributeAtVertex(input.p%u, 1) * input.barycentrics.y + "
                       "GetAttributeAtVertex(input.p%u, 2) "
                       "* input.barycentrics.z)\n",
-                      i, k_mode_names[m], i, i, i);
+                      i, k_mode_names[m], param, param, param);
         }
     }
     return true;
@@ -1488,15 +1508,15 @@ static void write_declarations(Translator& t, Text& h) {
             h.put("    uint vertex_id : SV_VertexID;\n    uint instance_id : SV_InstanceID;\n};\n");
         }
         h.put("struct Output {\n    float4 position : SV_Position;\n");
+        for (u32 i = 0; i < 32; i++)
+            if (t.out->vs_param_mask & (1u << i))
+                h.put("    float4 p%u : P%u;\n", i, i);
         if (t.clip_written)
             declare_distances(h, "clip", "SV_ClipDistance",
                               distance_array(clip_distance_mask(info.vs_out_cntl)).count);
         if (t.cull_written)
             declare_distances(h, "cull", "SV_CullDistance",
                               distance_array(cull_distance_mask(info.vs_out_cntl)).count);
-        for (u32 i = 0; i < 32; i++)
-            if (t.out->vs_param_mask & (1u << i))
-                h.put("    float4 p%u : P%u;\n", i, i);
         h.put("};\n");
         if (info.stage == SHADER_MESH)
             write_mesh_head(t, h);
@@ -1732,8 +1752,42 @@ void emit_program(Translator& t) {
         translator_fail(t, "vertex shader without a position export");
         return;
     }
-    if (t.info->stage == SHADER_MESH && !check_mesh_program(t))
-        return;
+    if (t.info->stage == SHADER_MESH) {
+        if (!check_mesh_program(t))
+            return;
+        // Desktop mesh shader output limits (matches ti_mesh_check in translate_ir_mesh.cpp): fail before
+        // invoking DXC instead of spending seconds compiling a shader guaranteed to fail DXIL validation.
+        u32 rows = 1, scalars = 4; // SV_Position
+        for (u32 i = 0; i < 32; i++)
+            if (t.out->vs_param_mask & (1u << i)) {
+                rows++;
+                scalars += 4;
+            }
+        u32 clip_n = t.clip_written ? distance_array(clip_distance_mask(t.info->vs_out_cntl)).count : 0;
+        u32 cull_n = t.cull_written ? distance_array(cull_distance_mask(t.info->vs_out_cntl)).count : 0;
+        scalars += clip_n + cull_n;
+        u8 dist_used[4] = {};
+        u32 dist_rows = 0;
+        for (u32 kind = 0; kind < 2; kind++) {
+            u32 n = kind == 0 ? clip_n : cull_n;
+            for (u32 a = 0; a < 2 && a * 4 < n; a++) {
+                u32 cols = n - a * 4 > 4 ? 4 : n - a * 4;
+                u32 r = 0;
+                while (r < dist_rows && dist_used[r] + cols > 4)
+                    r++;
+                if (r == dist_rows)
+                    dist_used[dist_rows++] = 0;
+                dist_used[r] = (u8)(dist_used[r] + cols);
+            }
+        }
+        rows += dist_rows;
+        u32 bytes = scalars * 4 * t.info->mesh_max_vertices;
+        if (rows > 32 || bytes > 32768) {
+            translator_fail(t, "mesh outputs of %u rows, %u bytes per group: more than a desktop mesh shader has",
+                            rows, bytes);
+            return;
+        }
+    }
     if (program_lds_bytes(t) > DESKTOP_MAX_LDS_BYTES) {
         translator_fail(t, "%u bytes of LDS, more than a desktop group has", program_lds_bytes(t));
         return;

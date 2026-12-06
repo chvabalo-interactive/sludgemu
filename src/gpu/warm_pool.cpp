@@ -251,11 +251,16 @@ struct Helper {
     bool ready;       // said hello
     bool stopped;     // terminated by us (silent too long or exceeded compile_commit_limit)
     bool mem_stopped; // terminated because compile_commit_limit was exceeded
+    bool terminated;  // TerminateProcess was called on this helper
     bool closing;     // given its batch: the pipe is closed, waiting for it to end
-    u32 current;  // the entry being made, or NO_ENTRY
-    u32 given;    // entries handed to it
-    u64 since;    // GetTickCount64 at its start or when it was handed `current`
+    u32 current;      // the entry being made, or NO_ENTRY
+    u32 given;        // entries handed to it
+    u64 since;        // GetTickCount64 at its start or when it was handed `current`
+    u64 started_at;   // GetTickCount64 when it said hello
     u64 commit_at_hello; // its commit when it said hello, before its first pipeline
+    u32* made_entries;   // entries this helper reported WARM_MADE since starting
+    u32 made_count;
+    u32 made_cap;
 };
 
 struct Pool {
@@ -309,11 +314,14 @@ static bool commit_room(u64 headroom) {
     return !GlobalMemoryStatusEx(&m) || m.ullAvailPageFile >= headroom;
 }
 
+static volatile long g_warm_pipe_seq = 0;
+
 static bool start_helper(Pool* pool, Helper* h) {
     const WarmPool& d = *pool->desc;
     wchar_t name[96];
-    _snwprintf(name, ARRAY_COUNT(name), L"\\\\.\\pipe\\sludgemu-warm-%lu-%u", GetCurrentProcessId(),
-               pool->started++);
+    long seq = InterlockedIncrement(&g_warm_pipe_seq);
+    _snwprintf(name, ARRAY_COUNT(name), L"\\\\.\\pipe\\sludgemu-warm-%lu-%ld", GetCurrentProcessId(), seq);
+    pool->started++;
     memset(h, 0, sizeof(*h));
     h->current = NO_ENTRY;
     h->pipe =
@@ -398,15 +406,43 @@ static void measure_helper(Pool* pool, Helper* h) {
     pool->measured++;
 }
 
+static void note_made(Helper* h, u32 entry) {
+    if (h->made_count == h->made_cap) {
+        u32 next = h->made_cap ? h->made_cap * 2 : 64;
+        u32* grown = (u32*)realloc(h->made_entries, (usize)next * sizeof(u32));
+        if (!grown)
+            return;
+        h->made_entries = grown;
+        h->made_cap = next;
+    }
+    h->made_entries[h->made_count++] = entry;
+}
+
 static void end_helper(Pool* pool, Helper* h) {
-    if (WaitForSingleObject(h->process, 2000) != WAIT_OBJECT_0)
+    bool clean = false;
+    DWORD wait_ms = (h->closing && !h->terminated) ? 5000 : 2000;
+    if (WaitForSingleObject(h->process, wait_ms) != WAIT_OBJECT_0) {
+        h->terminated = true;
         TerminateProcess(h->process, 1);
+        WaitForSingleObject(h->process, 1000);
+    } else if (h->closing && !h->terminated) {
+        DWORD code = 1;
+        clean = GetExitCodeProcess(h->process, &code) && code == 0;
+    }
+    if (!clean && h->made_count && pool->desc->unflushed) {
+        for (u32 i = 0; i < h->made_count; i++)
+            pool->desc->unflushed(pool->desc->context, h->made_entries[i]);
+    }
     measure_helper(pool, h);
     if (h->pipe)
         CancelIoEx(h->pipe, &h->read);
     close_handle(&h->pipe);
     close_handle(&h->read_event);
     close_handle(&h->process);
+    free(h->made_entries);
+    h->made_entries = nullptr;
+    h->made_count = 0;
+    h->made_cap = 0;
 }
 
 // The helper's pipe broke: it ended, crashed or was stopped.
@@ -431,10 +467,11 @@ static void helper_gone(Pool* pool, Helper* h) {
     end_helper(pool, h);
 }
 
-// Hands the helper its next entry, or closes its pipe once its batch is done or nothing is left.
+// Hands the helper its next entry, or closes its pipe once its batch or time slice is done or nothing is left.
 static void hand_next(Pool* pool, Helper* h) {
     const WarmPool& d = *pool->desc;
-    if (h->given < d.batch && pool->next < d.count) {
+    bool time_up = h->given > 0 && d.recycle_ms && (GetTickCount64() - h->started_at >= d.recycle_ms);
+    if (!time_up && h->given < d.batch && pool->next < d.count) {
         if (give(pool, h, pool->next)) {
             pool->next++;
             return;
@@ -442,7 +479,7 @@ static void hand_next(Pool* pool, Helper* h) {
         helper_gone(pool, h);
         return;
     }
-    // Its end of the pipe sees the end of input and the helper ends.
+    // Its end of the pipe sees the end of input, releases its device (flushing driver caches), and ends.
     CancelIoEx(h->pipe, &h->read);
     close_handle(&h->pipe);
     h->closing = true;
@@ -460,11 +497,13 @@ static void on_reply(Pool* pool, Helper* h) {
                 LOG_W("gpu", "pipeline warm-up: a helper process cannot make pipelines: %s",
                       r.entry == HELLO_ENTRY ? hello_reason(r.status) : "it doesn't follow the protocol");
             pool->broken = true;
+            h->terminated = true;
             TerminateProcess(h->process, 1);
             end_helper(pool, h);
             return;
         }
         h->ready = true;
+        h->started_at = GetTickCount64();
         pool->any_ready = true;
         PROCESS_MEMORY_COUNTERS m = {};
         m.cb = sizeof(m);
@@ -472,12 +511,14 @@ static void on_reply(Pool* pool, Helper* h) {
     } else {
         if (r.entry != h->current || r.status > WARM_LATER) {
             LOG_W_ONCE("gpu", "pipeline warm-up: a helper process replied out of turn; stopped");
+            h->terminated = true;
             TerminateProcess(h->process, 1);
             helper_gone(pool, h);
             return;
         }
         h->current = NO_ENTRY;
-        WarmStatus status = (WarmStatus)r.status;
+        WarmStatus raw_status = (WarmStatus)r.status;
+        WarmStatus status = raw_status;
         if (status == WARM_LATER && d.compile_commit_limit) {
             PROCESS_MEMORY_COUNTERS m = {};
             m.cb = sizeof(m);
@@ -485,7 +526,14 @@ static void on_reply(Pool* pool, Helper* h) {
                 m.PeakPagefileUsage > h->commit_at_hello + d.compile_commit_limit)
                 status = WARM_TOO_MUCH_MEMORY;
         }
+        if (status == WARM_MADE)
+            note_made(h, r.entry);
         d.done(d.context, r.entry, status, r.ms);
+        if (raw_status == WARM_LATER) {
+            // The helper already exited (code 6) and will not read another entry.
+            end_helper(pool, h);
+            return;
+        }
     }
     hand_next(pool, h);
 }
@@ -494,7 +542,9 @@ static void on_reply(Pool* pool, Helper* h) {
 static void look_at(Pool* pool, Helper* h) {
     const WarmPool& d = *pool->desc;
     if (h->closing) {
-        if (WaitForSingleObject(h->process, 0) == WAIT_OBJECT_0 || GetTickCount64() - h->since > d.silence_ms)
+        u32 close_timeout = pool->stopping ? 5000 : d.silence_ms;
+        if (WaitForSingleObject(h->process, 0) == WAIT_OBJECT_0 ||
+            GetTickCount64() - h->since > close_timeout)
             end_helper(pool, h);
         return;
     }
@@ -519,6 +569,7 @@ static void look_at(Pool* pool, Helper* h) {
             if (above > d.compile_commit_limit) {
                 h->stopped = true;
                 h->mem_stopped = true;
+                h->terminated = true;
                 TerminateProcess(h->process, 1);
                 return;
             }
@@ -527,6 +578,7 @@ static void look_at(Pool* pool, Helper* h) {
     if (GetTickCount64() - h->since > d.silence_ms && !h->stopped) {
         // Hung in the driver (or starting): stopped, which breaks the pipe; the next look reports it.
         h->stopped = true;
+        h->terminated = true;
         TerminateProcess(h->process, 1);
     }
 }
@@ -593,9 +645,13 @@ bool warm_pool_run(const WarmPool& desc) {
                 look_at(pool, &pool->helpers[i]);
         if (!pool->stopping && desc.tick && !desc.tick(desc.context)) {
             pool->stopping = true;
-            for (u32 i = 0; i < processes; i++)
-                if (pool->helpers[i].process)
-                    TerminateProcess(pool->helpers[i].process, 1);
+            for (u32 i = 0; i < processes; i++) {
+                Helper* h = &pool->helpers[i];
+                if (h->process && !h->closing) {
+                    h->terminated = true;
+                    TerminateProcess(h->process, 1);
+                }
+            }
         }
     }
     if (pool->measured)
@@ -736,18 +792,32 @@ int warm_helper_main(const wchar_t* list_path, const wchar_t* pipe, ID3D12Device
             graphics_pipeline_init(
                 device); // what graphics descriptions ask the device, as the title's process
     }
-    if (!send(out, HELLO_ENTRY, hello, 0) || hello != HELLO_READY)
+    if (!send(out, HELLO_ENTRY, hello, 0) || hello != HELLO_READY) {
+        graphics_pipeline_init(nullptr);
+        static_samplers_rebind(nullptr);
+        warm_list_free(&list);
         return 3;
+    }
+    int exit_code = 0;
     u32 entry;
     while (read_exact(in, &entry, sizeof(entry))) {
-        if (entry >= list.count)
-            return 4;
+        if (entry >= list.count) {
+            exit_code = 4;
+            break;
+        }
         u32 ms = 0;
         WarmStatus status = make(device, list, entry, &ms);
-        if (!send(out, entry, status, ms))
-            return 5;
-        if (status == WARM_LATER)
-            return 6; // a lost device stays lost: a new helper makes the rest
+        if (!send(out, entry, status, ms)) {
+            exit_code = 5;
+            break;
+        }
+        if (status == WARM_LATER) {
+            exit_code = 6; // a lost device stays lost: a new helper makes the rest
+            break;
+        }
     }
-    return 0; // the parent closed the pipe: the batch is done
+    graphics_pipeline_init(nullptr);
+    static_samplers_rebind(nullptr);
+    warm_list_free(&list);
+    return exit_code; // 0 when the parent closed the pipe: the batch or time slice is done
 }

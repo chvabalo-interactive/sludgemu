@@ -9,10 +9,13 @@
 #include <windows.h>
 
 #include "common/log.h"
+#include "common/profile.h"
 #include "core/console_profile.h"
 #include "common/thread_slot.h"
 #include "core/memory.h"
+#include "gpu/shader_programs.h"
 #include "hle/kernel/overrides.h"
+#include "loader/crash.h"
 
 #define CONSOLE_CORES            7
 #define CONSOLE_THREADS_PER_CORE 2
@@ -172,10 +175,206 @@ static BOOL WINAPI hk_GlobalMemoryStatusEx(LPMEMORYSTATUSEX status) {
     return TRUE;
 }
 
+// --- hang-detect forensics & scoped watchdog-stall mitigation ----------------------------------------
+
+static void log_caller_context(const char* api, u64 code) {
+    char info[192] = "";
+    prof_thread_activity(GetCurrentThreadId(), info, sizeof(info));
+    LOG_E("crash", "title called %s(0x%llx) on thread %lu (%s)", api, (unsigned long long)code,
+          GetCurrentThreadId(), info[0] ? info : "unnamed");
+    void* frames[20];
+    USHORT n = RtlCaptureStackBackTrace(1, ARRAY_COUNT(frames), frames, nullptr);
+    for (USHORT i = 0; i < n; i++) {
+        char sym[200];
+        describe_address(frames[i], sym, sizeof(sym));
+        LOG_E("crash", "  #%02u %s", (unsigned)i, sym);
+    }
+}
+
+static HRESULT WINAPI hk_SetThreadDescription(HANDLE thread, PCWSTR desc) {
+    if (desc && desc[0]) {
+        DWORD tid = thread == GetCurrentThread() ? GetCurrentThreadId() : GetThreadId(thread);
+        if (tid)
+            prof_set_thread_name_w(tid, desc);
+    }
+    return SetThreadDescription(thread, desc);
+}
+
+static BOOL WINAPI hk_TerminateProcess(HANDLE process, UINT code) {
+    bool self = process == GetCurrentProcess() || GetProcessId(process) == GetCurrentProcessId();
+    if (self) {
+        log_caller_context("TerminateProcess", code);
+        crash_dump_all_threads("TerminateProcess");
+        prof_dump_summary("TerminateProcess");
+        log_flush();
+    }
+    return TerminateProcess(process, code);
+}
+
+static void WINAPI hk_ExitProcess(UINT code) {
+    if (code != 0) {
+        log_caller_context("ExitProcess", code);
+        crash_dump_all_threads("ExitProcess");
+    }
+    prof_dump_summary("ExitProcess");
+    log_flush();
+    ExitProcess(code);
+}
+
+static void WINAPI hk_RaiseFailFastException(PEXCEPTION_RECORD er, PCONTEXT ctx, DWORD flags) {
+    log_caller_context("RaiseFailFastException", er ? er->ExceptionCode : 0);
+    crash_dump_all_threads("RaiseFailFastException");
+    prof_dump_summary("RaiseFailFastException");
+    log_flush();
+    RaiseFailFastException(er, ctx, flags);
+}
+
+// Monotonic virtual QPC and GetTickCount64 clocks for the title: frozen strictly while a title thread
+// or GPU queue is stalled on active shader/PSO compilation (bounded by shader_translation_stall_active's
+// failsafe ceiling), so cold-cache shader compiles never trip title hang-detect watchdogs while genuine
+// deadlocks still surface and dump.
+static SRWLOCK g_qpc_lock = SRWLOCK_INIT;
+static s64 g_qpc_offset = 0;
+static s64 g_qpc_freeze_start = 0;
+static volatile LONG64 g_qpc_last_returned = 0;
+static volatile long g_qpc_frozen = 0;
+
+static s64 bump_monotonic_qpc(s64 candidate) {
+    for (;;) {
+        LONG64 prev = g_qpc_last_returned;
+        if (candidate <= prev)
+            return prev;
+        if (InterlockedCompareExchange64(&g_qpc_last_returned, candidate, prev) == prev)
+            return candidate;
+    }
+}
+
+static BOOL WINAPI hk_QueryPerformanceCounter(LARGE_INTEGER* out) {
+    if (!out)
+        return FALSE;
+    LARGE_INTEGER raw;
+    if (!QueryPerformanceCounter(&raw))
+        return FALSE;
+    bool stalled = shader_translation_stall_active();
+    // Steady-state shared-lock fast path for both normal (1x) and dilated (1/16x) modes so
+    // hot QPC spin loops never contend on an exclusive lock and always make forward progress.
+    if ((!stalled && !g_qpc_frozen) || (stalled && g_qpc_frozen)) {
+        AcquireSRWLockShared(&g_qpc_lock);
+        if (!stalled && !g_qpc_frozen) {
+            s64 val = raw.QuadPart - g_qpc_offset;
+            ReleaseSRWLockShared(&g_qpc_lock);
+            out->QuadPart = bump_monotonic_qpc(val);
+            return TRUE;
+        }
+        if (stalled && g_qpc_frozen) {
+            s64 elapsed = raw.QuadPart > g_qpc_freeze_start ? (raw.QuadPart - g_qpc_freeze_start) : 0;
+            s64 val = (g_qpc_freeze_start - g_qpc_offset) + (elapsed >> 4);
+            ReleaseSRWLockShared(&g_qpc_lock);
+            out->QuadPart = bump_monotonic_qpc(val);
+            return TRUE;
+        }
+        ReleaseSRWLockShared(&g_qpc_lock);
+    }
+    AcquireSRWLockExclusive(&g_qpc_lock);
+    if (stalled && !g_qpc_frozen) {
+        g_qpc_freeze_start = raw.QuadPart;
+        g_qpc_frozen = 1;
+    } else if (!stalled && g_qpc_frozen) {
+        s64 elapsed = raw.QuadPart > g_qpc_freeze_start ? (raw.QuadPart - g_qpc_freeze_start) : 0;
+        s64 discounted = elapsed - (elapsed >> 4);
+        if (discounted > 0)
+            g_qpc_offset += discounted;
+        g_qpc_frozen = 0;
+        LARGE_INTEGER freq;
+        if (QueryPerformanceFrequency(&freq) && freq.QuadPart) {
+            s64 disc_ms = discounted * 1000 / freq.QuadPart;
+            s64 tot_ms = elapsed * 1000 / freq.QuadPart;
+            if (disc_ms >= 1000)
+                LOG_I("kernel",
+                      "watchdog mitigation: dilated title QPC clock (discounted %lld ms of %lld ms) during "
+                      "active shader/PSO compile stall",
+                      (long long)disc_ms, (long long)tot_ms);
+        }
+    }
+    s64 val;
+    if (g_qpc_frozen) {
+        s64 elapsed = raw.QuadPart > g_qpc_freeze_start ? (raw.QuadPart - g_qpc_freeze_start) : 0;
+        val = (g_qpc_freeze_start - g_qpc_offset) + (elapsed >> 4);
+    } else {
+        val = raw.QuadPart - g_qpc_offset;
+    }
+    ReleaseSRWLockExclusive(&g_qpc_lock);
+    out->QuadPart = bump_monotonic_qpc(val);
+    return TRUE;
+}
+
+static SRWLOCK g_tick_lock = SRWLOCK_INIT;
+static u64 g_tick_offset = 0;
+static u64 g_tick_freeze_start = 0;
+static volatile LONG64 g_tick_last_returned = 0;
+static volatile long g_tick_frozen = 0;
+
+static u64 bump_monotonic_tick(u64 candidate) {
+    for (;;) {
+        LONG64 prev = g_tick_last_returned;
+        if ((s64)candidate <= prev)
+            return (u64)prev;
+        if (InterlockedCompareExchange64(&g_tick_last_returned, (LONG64)candidate, prev) == prev)
+            return candidate;
+    }
+}
+
+static ULONGLONG WINAPI hk_GetTickCount64() {
+    u64 raw = GetTickCount64();
+    bool stalled = shader_translation_stall_active();
+    if ((!stalled && !g_tick_frozen) || (stalled && g_tick_frozen)) {
+        AcquireSRWLockShared(&g_tick_lock);
+        if (!stalled && !g_tick_frozen) {
+            u64 val = raw > g_tick_offset ? raw - g_tick_offset : 0;
+            ReleaseSRWLockShared(&g_tick_lock);
+            return bump_monotonic_tick(val);
+        }
+        if (stalled && g_tick_frozen) {
+            u64 elapsed = raw > g_tick_freeze_start ? raw - g_tick_freeze_start : 0;
+            u64 base = g_tick_freeze_start > g_tick_offset ? g_tick_freeze_start - g_tick_offset : 0;
+            u64 val = base + (elapsed >> 4);
+            ReleaseSRWLockShared(&g_tick_lock);
+            return bump_monotonic_tick(val);
+        }
+        ReleaseSRWLockShared(&g_tick_lock);
+    }
+    AcquireSRWLockExclusive(&g_tick_lock);
+    if (stalled && !g_tick_frozen) {
+        g_tick_freeze_start = raw;
+        g_tick_frozen = 1;
+    } else if (!stalled && g_tick_frozen) {
+        u64 elapsed = raw > g_tick_freeze_start ? raw - g_tick_freeze_start : 0;
+        u64 discounted = elapsed - (elapsed >> 4);
+        g_tick_offset += discounted;
+        g_tick_frozen = 0;
+    }
+    u64 val;
+    if (g_tick_frozen) {
+        u64 elapsed = raw > g_tick_freeze_start ? raw - g_tick_freeze_start : 0;
+        u64 base = g_tick_freeze_start > g_tick_offset ? g_tick_freeze_start - g_tick_offset : 0;
+        val = base + (elapsed >> 4);
+    } else {
+        val = raw > g_tick_offset ? raw - g_tick_offset : 0;
+    }
+    ReleaseSRWLockExclusive(&g_tick_lock);
+    return bump_monotonic_tick(val);
+}
+
 const HleExport g_cpu_overrides[] = {
     HLE_EXPORT_AS(hk_GetLogicalProcessorInformation, "GetLogicalProcessorInformation"),
     HLE_EXPORT_AS(hk_SetThreadGroupAffinity, "SetThreadGroupAffinity"),
     HLE_EXPORT_AS(hk_GetThreadGroupAffinity, "GetThreadGroupAffinity"),
     HLE_EXPORT_AS(hk_GlobalMemoryStatusEx, "GlobalMemoryStatusEx"),
+    HLE_EXPORT_AS(hk_SetThreadDescription, "SetThreadDescription"),
+    HLE_EXPORT_AS(hk_TerminateProcess, "TerminateProcess"),
+    HLE_EXPORT_AS(hk_ExitProcess, "ExitProcess"),
+    HLE_EXPORT_AS(hk_RaiseFailFastException, "RaiseFailFastException"),
+    HLE_EXPORT_AS(hk_QueryPerformanceCounter, "QueryPerformanceCounter"),
+    HLE_EXPORT_AS(hk_GetTickCount64, "GetTickCount64"),
 };
 const u32 g_cpu_override_count = ARRAY_COUNT(g_cpu_overrides);

@@ -7,6 +7,7 @@
 #include <stdlib.h>
 
 #include "common/log.h"
+#include "common/profile.h"
 #include "gpu/gpu.h"
 #include "core/memory.h"
 #include "hle/d3d12/d3d12_objects.h"
@@ -176,6 +177,13 @@ static UINT64 WINAPI fence_get_completed_value(ConsoleFence* self) {
 }
 
 static HRESULT WINAPI fence_set_event_on_completion(ConsoleFence* self, UINT64 value, HANDLE event) {
+    if (!event && prof_enabled()) {
+        ProfActivityGuard act("fence_wait", value);
+        u64 t0 = prof_now_qpc();
+        HRESULT hr = self->desktop->SetEventOnCompletion(value, event);
+        prof_record(PROF_FENCE_WAIT, prof_qpc_to_us(prof_now_qpc() - t0), value, "sync", "FenceWait");
+        return hr;
+    }
     return self->desktop->SetEventOnCompletion(value, event);
 }
 

@@ -1100,3 +1100,61 @@ bool warm_log_is_bad(u64 id) {
     ReleaseSRWLockShared(&g_book.lock);
     return bad;
 }
+
+bool warm_log_mark_bad(const wchar_t* folder, u64 fingerprint, u64 id) {
+    if (!id)
+        return false;
+    AcquireSRWLockExclusive(&g_book.file_lock);
+    AcquireSRWLockShared(&g_book.lock);
+    bool need_open = g_book.warm == INVALID_HANDLE_VALUE;
+    ReleaseSRWLockShared(&g_book.lock);
+
+    if (need_open && folder && folder[0]) {
+        wchar_t path[MAX_PATH];
+        _snwprintf(path, MAX_PATH, L"%s%s", folder, WARM_FILE);
+        path[MAX_PATH - 1] = 0;
+        HANDLE f = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_ALWAYS,
+                               FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (f != INVALID_HANDLE_VALUE) {
+            usize size = 0;
+            u8* data = read_all(f, &size);
+            WarmSet loaded = {};
+            usize valid = data ? warm_log_decode(data, size, fingerprint, &loaded) : 0;
+            free(data);
+            u8 header[WARM_LOG_HEADER_BYTES];
+            warm_log_encode_header(fingerprint, header);
+            if (!cut_back(f, valid, header, sizeof(header))) {
+                CloseHandle(f);
+                f = INVALID_HANDLE_VALUE;
+            }
+            if (f != INVALID_HANDLE_VALUE) {
+                AcquireSRWLockExclusive(&g_book.lock);
+                g_book.warm = f;
+                g_book.warm_fingerprint = fingerprint;
+                for (u32 i = 0; i < loaded.ids.count; i++) {
+                    if (!warm_known(loaded.ids[i]))
+                        g_book.warm_added.push(loaded.ids[i]);
+                }
+                ReleaseSRWLockExclusive(&g_book.lock);
+            }
+            loaded.ids.release();
+        }
+    }
+
+    AcquireSRWLockExclusive(&g_book.lock);
+    bool already = warm_known(id);
+    if (!already)
+        g_book.warm_added.push(id);
+    bool has_file = g_book.warm != INVALID_HANDLE_VALUE;
+    u64 fp = has_file ? g_book.warm_fingerprint : fingerprint;
+    u8 record[WARM_LOG_RECORD_BYTES];
+    warm_log_encode(id, WARM_OUTCOME_BAD, fp, record);
+    bool can_write = has_file && !already;
+    ReleaseSRWLockExclusive(&g_book.lock);
+
+    bool ok = has_file && already;
+    if (can_write)
+        ok = append(g_book.warm, record, sizeof(record));
+    ReleaseSRWLockExclusive(&g_book.file_lock);
+    return ok;
+}

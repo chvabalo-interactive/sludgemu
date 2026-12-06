@@ -40,7 +40,10 @@ add_executable(sludgemu_tests
     command_fixups_test.cpp
     root_deserializer_test.cpp
     game_save_test.cpp
+    profile_test.cpp
     ${PROJECT_SOURCE_DIR}/src/common/log.cpp
+    ${PROJECT_SOURCE_DIR}/src/common/profile.cpp
+    ${PROJECT_SOURCE_DIR}/src/common/str.cpp
     ${PROJECT_SOURCE_DIR}/src/core/memory.cpp
     ${PROJECT_SOURCE_DIR}/src/core/memory_tracking.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/console_layout.cpp

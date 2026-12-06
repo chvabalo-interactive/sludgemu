@@ -326,24 +326,50 @@ s32 register_pc_pool(Translator& t, u32 rsrc_reg) {
     return (s32)idx;
 }
 
-// The lowest code address the program makes from s_getpc_b64: the address after one, plus the constant
-// the next instruction adds to it where it does (as compilers address constant data). Data tables follow
-// the code, so the pool starts at the first table rather than at the program's start.
+// Whether the s_getpc_b64 at `i` starts a long branch (s_getpc_b64; s_add/sub_u32; s_addc/subb_u32;
+// s_setpc_b64), matching long_branch_target() in translate.cpp: its target is code, not a data table.
+static bool is_long_branch_getpc(const Program& p, u32 i) {
+    if (i + 3 >= p.count || p.insts[i + 3].op != OP_S_SETPC_B64 || p.insts[i + 3].src[0].kind != OPND_SGPR)
+        return false;
+    const RdnaInst& pc = p.insts[i];
+    const RdnaInst& lo = p.insts[i + 1];
+    const RdnaInst& hi = p.insts[i + 2];
+    u32 r = p.insts[i + 3].src[0].reg;
+    bool add = lo.op == OP_S_ADD_U32;
+    if (pc.op != OP_S_GETPC_B64 || pc.dst[0].kind != OPND_SGPR || pc.dst[0].reg != r)
+        return false;
+    if ((!add && lo.op != OP_S_SUB_U32) || lo.dst[0].kind != OPND_SGPR || lo.dst[0].reg != r ||
+        lo.src[0].kind != OPND_SGPR || lo.src[0].reg != r || lo.src[1].kind != OPND_LITERAL)
+        return false;
+    if (hi.op != (add ? OP_S_ADDC_U32 : OP_S_SUBB_U32) || hi.dst[0].kind != OPND_SGPR ||
+        hi.dst[0].reg != r + 1 || hi.src[0].kind != OPND_SGPR || hi.src[0].reg != r + 1 ||
+        hi.src[1].kind != OPND_INLINE || hi.src[1].reg != SRC_ZERO)
+        return false;
+    return true;
+}
+
+// The lowest code address the program makes from s_getpc_b64 (excluding long branches): the address after
+// one, plus the constant the next instruction adds to it where it does (as compilers address constant data).
+// Data tables follow the code, so the pool starts at the first table rather than at the program's start.
 static u32 code_data_base(const Translator& t) {
     const Program& p = t.program;
     u32 base = t.code_size;
     for (u32 i = 0; i < p.count; i++) {
         const RdnaInst& in = p.insts[i];
-        if (in.op != OP_S_GETPC_B64)
+        if (in.op != OP_S_GETPC_B64 || is_long_branch_getpc(p, i))
             continue;
         u32 at = in.offset + 4;
         const RdnaInst* next = i + 1 < p.count ? &p.insts[i + 1] : nullptr;
         u32 add = 0;
         if (next && next->op == OP_S_ADD_U32 && next->dst[0].kind == OPND_SGPR &&
-            next->dst[0].reg == in.dst[0].reg && next->src[0].kind == OPND_SGPR &&
-            next->src[0].reg == in.dst[0].reg && next->src[1].kind == OPND_LITERAL &&
-            (s32)next->src[1].value >= 0)
-            add = next->src[1].value;
+            next->dst[0].reg == in.dst[0].reg) {
+            if (next->src[0].kind == OPND_SGPR && next->src[0].reg == in.dst[0].reg &&
+                next->src[1].kind == OPND_LITERAL && (s32)next->src[1].value >= 0)
+                add = next->src[1].value;
+            else if (next->src[1].kind == OPND_SGPR && next->src[1].reg == in.dst[0].reg &&
+                     next->src[0].kind == OPND_LITERAL && (s32)next->src[0].value >= 0)
+                add = next->src[0].value;
+        }
         at += add;
         if (at < base)
             base = at;

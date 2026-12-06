@@ -90,14 +90,20 @@ void ti_mesh_outputs(IrTranslator& x) {
             }
         }
     }
-    // SV_Position fills row 0; clip and cull distances pack into the rows after it (they may share
-    // rows), the parameters take a row each after those.
+    // SV_Position fills row 0; exported parameters take a row each after it; clip and cull distances pack
+    // into rows after the parameters (they may share rows with each other) so P0..Pn align with PS inputs.
     x.desc->desc.outputs = {x.desc->outputs, 0};
     u8 row_used[IR_SHADER_MAX_ELEMENTS] = {};
     u32 rows = 0;
     DxilSigElement* e = add_output(x, &x.mesh_out_position, "SV_Position", 0, DXIL_SEM_POSITION,
                                    DXIL_INTERP_LINEAR_NOPERSPECTIVE, 4);
     place(row_used, &rows, 0, 4, e);
+    for (u32 i = 0; i < 32; i++)
+        if (params & (1u << i)) {
+            e = add_output(x, &x.mesh_out_param[i], "P", i, DXIL_SEM_ARBITRARY, DXIL_INTERP_LINEAR, 4);
+            place(row_used, &rows, 1, 4, e);
+        }
+    u32 dist_from = rows;
     for (u32 kind = 0; kind < 2; kind++) {
         bool declared = kind == 0 ? clip : cull;
         if (!declared)
@@ -111,15 +117,9 @@ void ti_mesh_outputs(IrTranslator& x) {
         for (u32 a = 0; a < 2 && a * 4 < n; a++) {
             u32 cols = n - a * 4 > 4 ? 4 : n - a * 4;
             e = add_output(x, &ids[a], name, a, sem, DXIL_INTERP_LINEAR, cols);
-            place(row_used, &rows, 1, cols, e);
+            place(row_used, &rows, dist_from, cols, e);
         }
     }
-    u32 params_from = rows;
-    for (u32 i = 0; i < 32; i++)
-        if (params & (1u << i)) {
-            e = add_output(x, &x.mesh_out_param[i], "P", i, DXIL_SEM_ARBITRARY, DXIL_INTERP_LINEAR, 4);
-            place(row_used, &rows, params_from, 4, e);
-        }
 }
 
 // --- the prologue ------------------------------------------------------------------------------------

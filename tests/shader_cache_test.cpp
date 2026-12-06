@@ -47,11 +47,11 @@ static bool load_matches(u64 key, u32 code_size, const ShaderBinary& expected) {
     return ok;
 }
 
-// Damages a stored program file: `cut` bytes off its end, or else the byte at `flip` flipped (counted
-// from the end when negative).
-static bool damage(u64 key, u32 cut, s64 flip) {
+// Damages the pack file: `cut` bytes off its end, or else the byte at `flip` flipped (counted
+// from the end when negative). Must be called while the cache is closed (Windows locks mapped views).
+static bool damage_pack(const wchar_t* folder, u32 cut, s64 flip) {
     wchar_t path[MAX_PATH];
-    _snwprintf(path, MAX_PATH, L"%s%016llx.prog", shader_cache_folder(), (unsigned long long)key);
+    _snwprintf(path, MAX_PATH, L"%sprograms.pack", folder);
     HANDLE f = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
     if (f == INVALID_HANDLE_VALUE)
         return false;
@@ -151,17 +151,35 @@ void test_shader_cache() {
     CHECK(load_matches(0xA, 64, b));
     CHECK(shader_cache_store(0xA, 64, a));
 
-    // Damage: a flipped DXIL byte, a flipped header byte, truncation.
-    CHECK(damage(0xB, 0, -1));
-    CHECK(!load_matches(0xB, 96, b));
-    CHECK(shader_cache_store(0xB, 96, b));
-    CHECK(damage(0xB, 0, 17)); // in the key
+    // Damage in programs.pack: flipped DXIL byte, truncated tail record, and append-after-map recovery.
+    wchar_t gen1_folder[MAX_PATH];
+    wcscpy(gen1_folder, shader_cache_folder());
+    shader_cache_close();
+    // Flip last DXIL byte of the last appended record (0xA, written on line 152).
+    CHECK(damage_pack(gen1_folder, 0, -1));
+    CHECK(shader_cache_open(root, gen1));
+    CHECK(!load_matches(0xA, 64, a));
+    CHECK(load_matches(0xB, 96, b)); // earlier record via mapped view still valid
+    // Storing again appends past the mapped view and restores 0xA immediately.
+    CHECK(shader_cache_store(0xA, 64, a));
+    CHECK(load_matches(0xA, 64, a));
+    shader_cache_close();
+    // Truncated tail record is cut cleanly on reopen, leaving earlier records intact.
+    CHECK(damage_pack(gen1_folder, 5, 0));
+    CHECK(shader_cache_open(root, gen1));
+    CHECK(load_matches(0xB, 96, b));
+    CHECK(shader_cache_store(0xA, 64, a));
+    CHECK(load_matches(0xA, 64, a));
+    // Reopen read-only (as warm_pool helpers do) and verify mapped loads work + legacy .prog fallback.
+    shader_cache_close();
+    CHECK(shader_cache_open(root, gen1, false));
+    CHECK(load_matches(0xA, 64, a));
+    CHECK(load_matches(0xB, 96, b));
+    CHECK(shader_cache_store(0xC, 48, b)); // read-only pack writes legacy 0xC.prog
+    shader_cache_close();
+    CHECK(shader_cache_open(root, gen1));
+    CHECK(load_matches(0xC, 48, b)); // migrates legacy 0xC.prog into programs.pack
     ShaderBinary got;
-    CHECK(!shader_cache_load(0xB, 96, &got));
-    CHECK(shader_cache_store(0xB, 96, b));
-    CHECK(damage(0xB, 5, 0));
-    CHECK(!shader_cache_load(0xB, 96, &got));
-    CHECK(load_matches(0xA, 64, a)); // others unaffected
 
     // Records: round trip, and a damaged tail ends the log there.
     CacheRecord records[8];
@@ -169,17 +187,25 @@ void test_shader_cache() {
     CacheRecord r1 = {0x1234, {1, 2, 3}}, r2 = {0x5678, {4, 5, 6, 7}};
     CHECK(shader_cache_append_record(r1));
     CHECK(shader_cache_append_record(r2));
+
+    // Negative cache: persists across reopen in same generation, misses in another generation.
+    CHECK(!shader_cache_is_failed(0xDEAD, 128));
+    shader_cache_mark_failed(0xDEAD, 128);
+    CHECK(shader_cache_is_failed(0xDEAD, 128));
+    CHECK(!shader_cache_is_failed(0xDEAD, 129));
     shader_cache_close();
 
-    // Another generation sees none of it: not the programs, not the records.
+    // Another generation sees none of it: not the programs, not the records, not the failed entries.
     CHECK(shader_cache_open(root, gen2));
     CHECK(!load_matches(0xA, 64, a));
     CHECK(!shader_cache_has(0xA, 64));
+    CHECK(!shader_cache_is_failed(0xDEAD, 128));
     CHECK(shader_cache_read_records(records, 8) == 0);
     shader_cache_close();
 
     CHECK(shader_cache_open(root, gen1));
     CHECK(load_matches(0xA, 64, a));
+    CHECK(shader_cache_is_failed(0xDEAD, 128));
     CHECK(shader_cache_read_records(records, 8) == 2);
     CHECK(records[0].id == r1.id && memcmp(records[0].data, r1.data, sizeof(r1.data)) == 0);
     CHECK(records[1].id == r2.id && memcmp(records[1].data, r2.data, sizeof(r2.data)) == 0);

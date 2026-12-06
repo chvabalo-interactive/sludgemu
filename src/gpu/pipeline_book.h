@@ -240,3 +240,7 @@ void warm_log_close();
 void warm_log_load_bad(const wchar_t* folder, u64 fingerprint);
 // Whether `id` was marked WARM_OUTCOME_BAD for the current driver/generation.
 bool warm_log_is_bad(u64 id);
+// Marks `id` as WARM_OUTCOME_BAD in memory immediately and appends it to `folder`\warmed.log
+// for `fingerprint` (opening the log for append if not already open, without discarding loaded entries).
+// Returns true if the record was written to disk.
+bool warm_log_mark_bad(const wchar_t* folder, u64 fingerprint, u64 id);

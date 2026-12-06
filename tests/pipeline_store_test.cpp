@@ -205,6 +205,17 @@ void test_pipeline_store() {
     pipeline_store_usage(&again_count, &again_bytes);
     CHECK(again_count == after_count && again_bytes == after_bytes);
     CHECK(make(g.device, da, key_c, &origin) && origin == PIPELINE_FROM_STORE);
+    // Size-gated drop: keeps files larger than the limit and removes those at or below it.
+    CHECK(!pipeline_store_drop_if_small(key_c, size - 1));
+    CHECK(pipeline_store_has(key_c));
+    CHECK(GetFileAttributesW(path_c) != INVALID_FILE_ATTRIBUTES);
+    CHECK(pipeline_store_drop_if_small(key_c, size));
+    CHECK(!pipeline_store_has(key_c));
+    CHECK(GetFileAttributesW(path_c) == INVALID_FILE_ATTRIBUTES);
+    u32 dropped_count = 0;
+    u64 dropped_bytes = 0;
+    pipeline_store_usage(&dropped_count, &dropped_bytes);
+    CHECK(dropped_count == before_count && dropped_bytes == before_bytes);
     free(file);
 
     // Mesh pipeline round-trip through the pipeline store (when the GPU supports mesh shaders).

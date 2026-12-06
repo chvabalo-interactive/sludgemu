@@ -8,6 +8,7 @@
 #include <stdlib.h>
 
 #include "common/log.h"
+#include "common/profile.h"
 #include "common/str.h"
 #include "loader/loader.h"
 
@@ -17,6 +18,7 @@ static __declspec(noinline) u32 capture_frames(CONTEXT* ctx, u64* frames, u32 ma
 
 static wchar_t g_dump_path[MAX_PATH];
 static volatile long g_first_chance_logged = 0;
+static volatile long g_fatal_threads_dumped = 0;
 static volatile long g_dumped = 0;
 
 void describe_address(const void* addr, char* out, usize cap) {
@@ -475,19 +477,51 @@ static LONG CALLBACK vectored_handler(EXCEPTION_POINTERS* ep) {
         ep->ContextRecord->Dr6 = 0;
         return EXCEPTION_CONTINUE_EXECUTION;
     }
+    if (code == 0x406D1388u) {
+        // MSVC SetThreadName exception: { DWORD dwType(0x1000), LPCSTR szName, DWORD dwThreadID, DWORD dwFlags }.
+        const EXCEPTION_RECORD* er = ep->ExceptionRecord;
+        if (er->NumberParameters >= 3 && er->ExceptionInformation[0] == 0x1000) {
+            const char* name = (const char*)er->ExceptionInformation[1];
+            DWORD tid = (DWORD)er->ExceptionInformation[2];
+            if (name && readable(name, 1))
+                prof_set_thread_name(tid == (DWORD)-1 ? GetCurrentThreadId() : tid, name);
+        }
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
     // Breakpoints are title asserts; the title usually installs its own unhandled-exception
     // filter, so this is the only place they get reported.
     bool interesting = code == EXCEPTION_ACCESS_VIOLATION || code == EXCEPTION_ILLEGAL_INSTRUCTION ||
                        code == EXCEPTION_PRIV_INSTRUCTION || code == EXCEPTION_INT_DIVIDE_BY_ZERO ||
                        code == EXCEPTION_STACK_OVERFLOW || code == EXCEPTION_IN_PAGE_ERROR ||
-                       code == EXCEPTION_BREAKPOINT;
-    if (interesting && InterlockedIncrement(&g_first_chance_logged) <= FIRST_CHANCE_LOG_LIMIT)
+                       code == EXCEPTION_BREAKPOINT || code == 0xC0000409u;
+    if (interesting && InterlockedIncrement(&g_first_chance_logged) <= FIRST_CHANCE_LOG_LIMIT) {
+        char self_act[160];
+        if (prof_thread_activity(GetCurrentThreadId(), self_act, sizeof(self_act)))
+            LOG_E("crash", "triggering thread %lu: %s", GetCurrentThreadId(), self_act);
         log_exception("first-chance", ep);
+        // Intentional NULL-write (e.g. engine hang-detect watchdog) or fastfail: capture every
+        // stalled thread's name, active profiler scope, and stack before the title kills itself.
+        bool likely_fatal =
+            code == 0xC0000409u ||
+            (code == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->NumberParameters >= 2 &&
+             ep->ExceptionRecord->ExceptionInformation[1] < 0x10000ull);
+        if (likely_fatal && !InterlockedExchange(&g_fatal_threads_dumped, 1)) {
+            crash_dump_all_threads("fatal/watchdog exception");
+            prof_dump_summary("fatal/watchdog exception");
+        }
+    }
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
 static LONG WINAPI unhandled_filter(EXCEPTION_POINTERS* ep) {
+    char self_act[160];
+    if (prof_thread_activity(GetCurrentThreadId(), self_act, sizeof(self_act)))
+        LOG_E("crash", "triggering thread %lu: %s", GetCurrentThreadId(), self_act);
     log_exception("UNHANDLED", ep);
+    if (!InterlockedExchange(&g_fatal_threads_dumped, 1)) {
+        crash_dump_all_threads("UNHANDLED exception");
+        prof_dump_summary("UNHANDLED exception");
+    }
     write_minidump(ep);
     log_flush();
     return EXCEPTION_EXECUTE_HANDLER;
@@ -526,6 +560,7 @@ struct ThreadDump {
     DWORD tid;
     u32 frame_count;
     u64 frames[DUMP_MAX_FRAMES];
+    char info[192];
 };
 
 void crash_dump_all_threads(const char* reason) {
@@ -558,6 +593,18 @@ void crash_dump_all_threads(const char* reason) {
                 ThreadDump& d = s_dumps[count];
                 d.tid = te.th32ThreadID;
                 d.frame_count = 0;
+                d.info[0] = 0;
+                if (!prof_thread_activity(d.tid, d.info, sizeof(d.info))) {
+                    PWSTR wdesc = nullptr;
+                    if (SUCCEEDED(GetThreadDescription(th, &wdesc)) && wdesc) {
+                        if (wdesc[0]) {
+                            char narrow[96];
+                            str_to_narrow(narrow, sizeof(narrow), wdesc);
+                            snprintf(d.info, sizeof(d.info), "name='%s'", narrow);
+                        }
+                        LocalFree(wdesc);
+                    }
+                }
                 if (have_context) {
                     __try {
                         d.frame_count = capture_frames(&ctx, d.frames, DUMP_MAX_FRAMES);
@@ -574,7 +621,10 @@ void crash_dump_all_threads(const char* reason) {
     LOG_I("threads", "---- thread dump (%s): %u threads ----", reason, count);
     for (u32 i = 0; i < count; i++) {
         const ThreadDump& d = s_dumps[i];
-        LOG_I("threads", "thread %lu:", d.tid);
+        if (d.info[0])
+            LOG_I("threads", "thread %lu (%s):", d.tid, d.info);
+        else
+            LOG_I("threads", "thread %lu:", d.tid);
         for (u32 f = 0; f < d.frame_count; f++) {
             char sym[200];
             describe_address((void*)d.frames[f], sym, sizeof(sym));
