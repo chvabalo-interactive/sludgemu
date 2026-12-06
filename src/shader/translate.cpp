@@ -387,6 +387,8 @@ static void set_tag(TagState& s, const RdnaOperand& o, u32 part, Tag t) {
         u32 reg = (o.reg + part) & 127;
         s.sgpr[reg] = t;
         s.constant_known[reg / 64] &= ~(1ull << (reg % 64));
+        s.sampler_known[reg / 64] &= ~(1ull << (reg % 64));
+        s.sampler_conflict[reg / 64] &= ~(1ull << (reg % 64));
         s.unwritten[reg / 64] &= ~(1ull << (reg % 64));
         s.neutral[reg / 64] &= ~(1ull << (reg % 64));
     } else if (o.kind == OPND_VGPR) {
@@ -439,6 +441,15 @@ static void set_constant(TagState& s, const RdnaOperand& o, u32 part, u32 value)
     u32 reg = (o.reg + part) & 127;
     s.constant[reg] = value;
     s.constant_known[reg / 64] |= 1ull << (reg % 64);
+    s.sampler_known[reg / 64] |= 1ull << (reg % 64);
+    s.sampler_conflict[reg / 64] &= ~(1ull << (reg % 64));
+}
+
+// Swaps bits `a` and `b` of a 128-bit register set.
+static void swap_bits(u64 bits[2], u32 a, u32 b) {
+    u64 ba = (bits[a / 64] >> (a % 64)) & 1ull, bb = (bits[b / 64] >> (b % 64)) & 1ull;
+    bits[a / 64] = (bits[a / 64] & ~(1ull << (a % 64))) | (bb << (a % 64));
+    bits[b / 64] = (bits[b / 64] & ~(1ull << (b % 64))) | (ba << (b % 64));
 }
 
 static u32 descriptor_of(const TagState& s, const RdnaOperand& o, u32 part = 0) {
@@ -1124,8 +1135,10 @@ void tags_transfer(const Translator& t, TagState& s, const RdnaInst& in, u32 ins
                 u32 reg = (o.reg + k) & 127;
                 if (reg == SRC_EXEC_LO || reg == SRC_EXEC_HI)
                     s.sgpr[reg] = make_tag(TAG_MASK, 0);
-                if (tag_kind(s.sgpr[reg]) == TAG_MASK)
+                if (tag_kind(s.sgpr[reg]) == TAG_MASK) {
                     s.constant_known[reg / 64] &= ~(1ull << (reg % 64));
+                    s.sampler_known[reg / 64] &= ~(1ull << (reg % 64));
+                }
                 else if (d == 0 && k < 2 && neutral[k])
                     s.neutral[reg / 64] |= 1ull << (reg % 64);
             }
@@ -1166,6 +1179,8 @@ static void transfer(const Translator& t, TagState& s, const RdnaInst& in, u32 i
                     (s.constant_known[a / 64] & ~(1ull << (a % 64))) | (kb << (a % 64));
                 s.constant_known[b / 64] =
                     (s.constant_known[b / 64] & ~(1ull << (b % 64))) | (ka << (b % 64));
+                swap_bits(s.sampler_known, a, b);
+                swap_bits(s.sampler_conflict, a, b);
                 u64 na = (s.neutral[a / 64] >> (a % 64)) & 1ull;
                 u64 nb = (s.neutral[b / 64] >> (b % 64)) & 1ull;
                 s.neutral[a / 64] = (s.neutral[a / 64] & ~(1ull << (a % 64))) | (nb << (a % 64));
@@ -1580,6 +1595,45 @@ struct JoinValues {
     u64 vgpr[4];
 };
 
+// What SGPR `reg` brings to a join where it is read as a sampler (see TagState::sampler_known).
+enum SamplerClass : u8 { SAMPLER_PLAIN, SAMPLER_KNOWN, SAMPLER_CONFLICT };
+static SamplerClass sampler_class(const TagState& s, u32 reg) {
+    u64 bit = 1ull << (reg % 64);
+    if (s.sampler_known[reg / 64] & bit)
+        return SAMPLER_KNOWN;
+    Tag tag = s.sgpr[reg];
+    if ((s.sampler_conflict[reg / 64] & bit) || (tag_kind(tag) != TAG_NONE && tag_kind(tag) != TAG_MASK))
+        return SAMPLER_CONFLICT;
+    return SAMPLER_PLAIN;
+}
+
+// Joins the sampler constants of `from` into `into` (before their tags join): a constant with a plain value
+// stays the constant, two constants stay one where they agree. Whether that changed `into`.
+static bool samplers_merge(TagState& into, const TagState& from) {
+    bool changed = false;
+    for (u32 i = 0; i < 128; i++) {
+        SamplerClass a = sampler_class(into, i), b = sampler_class(from, i);
+        SamplerClass joined = SAMPLER_CONFLICT;
+        if (a == SAMPLER_PLAIN && b == SAMPLER_PLAIN)
+            joined = SAMPLER_PLAIN;
+        else if ((a == SAMPLER_KNOWN && b == SAMPLER_PLAIN) || (a == SAMPLER_PLAIN && b == SAMPLER_KNOWN) ||
+                 (a == SAMPLER_KNOWN && b == SAMPLER_KNOWN && into.constant[i] == from.constant[i]))
+            joined = SAMPLER_KNOWN;
+        u64 bit = 1ull << (i % 64);
+        u64 known = joined == SAMPLER_KNOWN ? bit : 0, conflict = joined == SAMPLER_CONFLICT ? bit : 0;
+        if (joined == SAMPLER_KNOWN && a == SAMPLER_PLAIN && into.constant[i] != from.constant[i]) {
+            into.constant[i] = from.constant[i]; // (not a constant of into's: its bit is clear)
+            changed = true;
+        }
+        if ((into.sampler_known[i / 64] & bit) != known || (into.sampler_conflict[i / 64] & bit) != conflict) {
+            into.sampler_known[i / 64] = (into.sampler_known[i / 64] & ~bit) | known;
+            into.sampler_conflict[i / 64] = (into.sampler_conflict[i / 64] & ~bit) | conflict;
+            changed = true;
+        }
+    }
+    return changed;
+}
+
 // Merges the state `from` (where a predecessor ends) into block `block`'s entry `into`; whether that changed
 // it. Adds to `late` the registers that held a loaded dword on entry until this join made them a value.
 static bool tags_merge(const Translator& t, TagState& into, const TagState& from, u32 block, JoinValues& late) {
@@ -1594,7 +1648,8 @@ static bool tags_merge(const Translator& t, TagState& into, const TagState& from
         into.exec_version = joined;
         changed = true;
     }
-    // Slot indices first, while the tags still tell which table each is in.
+    // Sampler constants and slot indices first, while the tags still tell what each register holds.
+    changed |= samplers_merge(into, from);
     for (u32 i = 0; i < 128; i++)
         if ((into.descriptor[i] != from.descriptor[i] || !same_table(into.sgpr[i], from.sgpr[i])) &&
             into.descriptor[i] != NO_DESCRIPTOR) {
