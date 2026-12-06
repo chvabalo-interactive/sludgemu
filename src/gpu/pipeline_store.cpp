@@ -317,6 +317,11 @@ static void drop(u64 key) {
     ReleaseSRWLockExclusive(&g_store.lock);
 }
 
+void pipeline_store_drop(u64 key) {
+    if (key && g_store.open)
+        drop(key);
+}
+
 static void keep(u64 key, const PipelineDigest& digest, ID3D12PipelineState* pso) {
     ID3DBlob* blob = nullptr;
     if (FAILED(pso->GetCachedBlob(&blob)) || !blob)

@@ -8,6 +8,7 @@ static ID3D12Device* g_device = nullptr;
 static ID3D12Device2* g_device2 = nullptr; // pipeline state streams (mesh pipelines)
 static bool g_logic_ops = false;           // the device has output merger logic operations
 static bool g_alpha_blend_factor = false;  // the blend constant's alpha can be a color factor
+static volatile long g_mesh_cache_refused = 0;
 
 void graphics_pipeline_init(ID3D12Device* device) {
     g_device = device;
@@ -16,6 +17,7 @@ void graphics_pipeline_init(ID3D12Device* device) {
     g_device2 = nullptr;
     g_logic_ops = false;
     g_alpha_blend_factor = false;
+    InterlockedExchange(&g_mesh_cache_refused, 0);
     if (!device)
         return;
     if (FAILED(device->QueryInterface(IID_PPV_ARGS(&g_device2))))
@@ -427,7 +429,14 @@ static HRESULT create_described(void* context, const D3D12_CACHED_PIPELINE_STATE
         s.cached.value = cached;
         D3D12_PIPELINE_STATE_STREAM_DESC stream = {
             cached.CachedBlobSizeInBytes ? sizeof(s) : sizeof(s.stream), &s};
-        return call_create_stream(g_device2, &stream, out);
+        HRESULT hr = call_create_stream(g_device2, &stream, out);
+        if (cached.CachedBlobSizeInBytes && hr == E_INVALIDARG &&
+            InterlockedExchange(&g_mesh_cache_refused, 1) == 0)
+            LOG_I("gpu",
+                  "pipeline store: the driver refuses cached blobs for mesh pipelines (0x%08lx); "
+                  "mesh pipelines will be compiled without cached blobs",
+                  (unsigned long)hr);
+        return hr;
     }
     D3D12_GRAPHICS_PIPELINE_STATE_DESC d = desc.vertex;
     d.CachedPSO = cached;
@@ -497,5 +506,13 @@ HRESULT graphics_pipeline_create(const GraphicsPipelineDesc& desc, u64 key, ID3D
         return E_NOINTERFACE;
     PipelineDigest digest;
     digest_described(desc, &digest);
-    return pipeline_store_make(key, digest, create_described, (void*)&desc, out, origin);
+    u64 use_key = (desc.mesh && g_mesh_cache_refused) ? 0 : key;
+    HRESULT hr = pipeline_store_make(use_key, digest, create_described, (void*)&desc, out, origin);
+    if (desc.mesh && use_key && g_mesh_cache_refused)
+        pipeline_store_drop(use_key);
+    return hr;
+}
+
+bool graphics_pipeline_mesh_cached() {
+    return g_mesh_cache_refused == 0;
 }

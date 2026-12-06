@@ -97,3 +97,6 @@ bool graphics_pipeline_describe(const PipelineFixedState& fixed, const PipelineO
 // (gpu/pipeline_store.h) under `key` (book_recipe_id; 0: compiled, not kept). `origin` says how.
 HRESULT graphics_pipeline_create(const GraphicsPipelineDesc& desc, u64 key, ID3D12PipelineState** out,
                                  PipelineOrigin* origin);
+
+// False once the current device's driver refuses a mesh pipeline's cached blob with E_INVALIDARG.
+bool graphics_pipeline_mesh_cached();

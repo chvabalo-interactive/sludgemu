@@ -1150,7 +1150,9 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
         // compute compiles on low free RAM; if the driver still refuses with E_OUTOFMEMORY, retries go
         // through normal admission.
         bool small_urgent_graphics = attempt == 0 && is_small_urgent_graphics(pso, urgent);
-        bool admitted = attempt > 0 || (!pipeline_store_has(key) && !small_urgent_graphics);
+        bool admitted =
+            attempt > 0 || ((!pipeline_store_has(key) || (pso->mesh && !graphics_pipeline_mesh_cached())) &&
+                            !small_urgent_graphics);
         if (admitted)
             pipeline_compile_begin(compile_priority, &want);
         HRESULT hr = S_OK;
@@ -1394,7 +1396,8 @@ static void build_variant(ConsolePipelineState* pso, PipelineVariant* v, bool ur
         return;
     }
     u64 key = store_key(pso, v->outputs, serialized);
-    bool fast = (key && pipeline_store_has(key)) || is_small_urgent_graphics(pso, urgent);
+    bool fast = (key && (!pso->mesh || graphics_pipeline_mesh_cached()) && pipeline_store_has(key)) ||
+                is_small_urgent_graphics(pso, urgent);
     if (allow_defer && !fast && g_cold.started) {
         ColdCompileJob* cjob = (ColdCompileJob*)malloc(sizeof(ColdCompileJob));
         if (cjob && console_try_add_ref(pso)) {

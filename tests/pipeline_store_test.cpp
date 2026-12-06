@@ -247,16 +247,25 @@ void test_pipeline_store() {
                                                           nullptr, mesh_desc));
             if (mesh_desc) {
                 const u64 key_m = 0xC33C;
-                ID3D12PipelineState *pso1 = nullptr, *pso2 = nullptr;
-                PipelineOrigin o1 = PIPELINE_COMPILED, o2 = PIPELINE_COMPILED;
+                ID3D12PipelineState *pso1 = nullptr, *pso2 = nullptr, *pso3 = nullptr;
+                PipelineOrigin o1 = PIPELINE_COMPILED, o2 = PIPELINE_COMPILED, o3 = PIPELINE_COMPILED;
                 HRESULT hr1 = graphics_pipeline_create(*mesh_desc, key_m, &pso1, &o1);
                 HRESULT hr2 = graphics_pipeline_create(*mesh_desc, key_m, &pso2, &o2);
                 CHECK(SUCCEEDED(hr1) && pso1 && o1 == PIPELINE_COMPILED);
                 CHECK(SUCCEEDED(hr2) && pso2);
+                HRESULT hr3 = graphics_pipeline_create(*mesh_desc, key_m, &pso3, &o3);
+                CHECK(SUCCEEDED(hr3) && pso3);
+                if (graphics_pipeline_mesh_cached()) {
+                    CHECK(o2 == PIPELINE_FROM_STORE && o3 == PIPELINE_FROM_STORE);
+                } else {
+                    CHECK(!pipeline_store_has(key_m) && o3 == PIPELINE_COMPILED);
+                }
                 if (pso1)
                     pso1->Release();
                 if (pso2)
                     pso2->Release();
+                if (pso3)
+                    pso3->Release();
                 free(mesh_desc);
             }
             graphics_pipeline_init(nullptr);
