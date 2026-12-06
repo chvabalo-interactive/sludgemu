@@ -150,8 +150,10 @@ struct IrTranslator {
     bool scc_live; // for the instruction being emitted
 
     // The instruction being emitted.
-    u8 hoisted_reg[TI_MAX_HOISTED];     // masks read as data by a per-lane instruction: their bits, computed
-    IrVal hoisted_bits[TI_MAX_HOISTED]; // before the halves (see ti_sgpr_data)
+    // Masks read as data by a per-lane instruction (their bits) and scalars its lane mask result overwrites
+    // (their values), read before the halves (see ti_sgpr_data).
+    u8 hoisted_reg[TI_MAX_HOISTED];
+    IrVal hoisted_bits[TI_MAX_HOISTED];
     u32 hoisted_count;
     IrVal dpp_value;  // DPP: source operand 0 as read across lanes (t.dpp_active)
     IrVal dpp_enable; // DPP: the i1 lane enable (t.dpp_has_mask)

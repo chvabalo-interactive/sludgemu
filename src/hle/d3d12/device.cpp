@@ -226,16 +226,15 @@ static HRESULT WINAPI device_create_derived_pipeline_state_x(ConsoleDevice* self
     return console_derive_pipeline_state(self, source, count, descs, iid, out);
 }
 
-static HRESULT WINAPI device_deserialize_graphics_pipeline_state_x(ConsoleDevice* self,
-                                                                   const ConsoleSerializedPipeline* state,
-                                                                   REFIID iid, void** out) {
-    return console_deserialize_pipeline_state(self, false, state, iid, out);
-}
-
-static HRESULT WINAPI device_deserialize_compute_pipeline_state_x(ConsoleDevice* self,
-                                                                  const ConsoleSerializedPipeline* state,
-                                                                  REFIID iid, void** out) {
-    return console_deserialize_pipeline_state(self, true, state, iid, out);
+// Pipelines the console runtime made ahead (hardware register packets with code compiled for them) are
+// refused: a title then creates each pipeline from its description, a state stream with shader containers,
+// whose fixed state is D3D12's and whose shaders carry everything their translation needs. Packets hold
+// that state only as register values, some set later by the console runtime.
+static HRESULT WINAPI device_deserialize_pipeline_state_x(ConsoleDevice*, const ConsoleSerializedPipeline*, REFIID,
+                                                          void** out) {
+    if (out)
+        *out = nullptr;
+    return E_NOTIMPL;
 }
 
 static HRESULT WINAPI device_create_query_heap(ConsoleDevice* self, const D3D12_QUERY_HEAP_DESC* desc,
@@ -290,10 +289,10 @@ static const ConsoleEntry k_device_impl[] = {
     CONSOLE_ENTRY(36, device_create_fence),
     CONSOLE_ENTRY(39, device_create_query_heap),
     CONSOLE_ENTRY(55, device_create_derived_pipeline_state_x),
-    CONSOLE_ENTRY(57, device_deserialize_graphics_pipeline_state_x),
+    CONSOLE_ENTRY(57, device_deserialize_pipeline_state_x),
     CONSOLE_ENTRY(62, device_create_compute_pipeline_state_x),
     CONSOLE_ENTRY(63, device_create_derived_pipeline_state_x),
-    CONSOLE_ENTRY(67, device_deserialize_compute_pipeline_state_x),
+    CONSOLE_ENTRY(67, device_deserialize_pipeline_state_x),
     CONSOLE_ENTRY(86, device_create_pipeline_state),
     CONSOLE_ENTRY(41, device_create_command_signature),
     CONSOLE_ENTRY(44, device_create_placed_resource_x),

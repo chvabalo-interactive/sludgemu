@@ -222,14 +222,16 @@ IrVal ti_register_data(IrTranslator& x, Tag tag, IrVal raw, bool vector) {
 IrVal ti_sgpr_data(IrTranslator& x, u32 reg) {
     Translator& t = x.t;
     reg &= 127;
+    // Values a per-lane instruction read before its halves (hoist_mask_reads).
+    if (t.in_lane_op)
+        for (u32 k = 0; k < x.hoisted_count; k++)
+            if (x.hoisted_reg[k] == reg)
+                return x.hoisted_bits[k];
     // Without exact lanes (graphics) masks are read as they are held (see sgpr_data).
     if (!t.exact || !ti_sgpr_is_mask(x, reg))
         return ti_register_data(x, t.tags.sgpr[reg], ti_sgpr(x, reg), false);
     if (!t.in_lane_op)
         return ti_mask_bits(x, ti_sgpr(x, reg));
-    for (u32 k = 0; k < x.hoisted_count; k++)
-        if (x.hoisted_reg[k] == reg)
-            return x.hoisted_bits[k];
     translator_fail(t, "lane mask s%u read as data by a vector instruction at 0x%x", reg, t.inst_offset);
     return x.k(0);
 }
@@ -856,7 +858,8 @@ bool ti_emit_instruction(IrTranslator& x, const RdnaInst& in) {
 }
 
 // Masks a vector instruction reads as data, as bits: ballots before the halves (hoist_mask_reads), so that
-// the second half reads what the first one did.
+// the second half reads what the first one did. Scalars it reads that its own lane mask result overwrites
+// are read before the halves too: the first half's result must not reach the second half's operand.
 static void hoist_mask_reads(IrTranslator& x, const RdnaInst& in) {
     Translator& t = x.t;
     x.hoisted_count = 0;
@@ -870,22 +873,20 @@ static void hoist_mask_reads(IrTranslator& x, const RdnaInst& in) {
             u32 reg = (o.reg + k) & 127;
             bool mask = ti_sgpr_is_mask(x, reg);
             // Two lanes per thread: the first half's mask result would be read by the second half.
-            if (t.lanes == 2 && !mask && writes_sgpr(in, reg)) {
-                translator_fail(t, "%s at 0x%x reads s%u, which its lane mask result writes",
-                                rdna_op_name(in.op), in.offset, reg);
-                return;
-            }
+            bool overwritten = t.lanes == 2 && !mask && writes_sgpr(in, reg);
             bool known = false;
             for (u32 h = 0; h < x.hoisted_count; h++)
                 known = known || x.hoisted_reg[h] == reg;
-            if (!mask || known)
+            if ((!mask && !overwritten) || known)
                 continue;
             if (x.hoisted_count == TI_MAX_HOISTED) {
                 translator_fail(t, "too many lane masks read as data at 0x%x", in.offset);
                 return;
             }
             x.hoisted_reg[x.hoisted_count] = (u8)reg;
-            x.hoisted_bits[x.hoisted_count++] = ti_mask_bits(x, ti_sgpr(x, reg));
+            x.hoisted_bits[x.hoisted_count++] = overwritten
+                                                    ? ti_register_data(x, t.tags.sgpr[reg], ti_sgpr(x, reg), false)
+                                                    : ti_mask_bits(x, ti_sgpr(x, reg));
         }
     }
 }
@@ -1313,14 +1314,15 @@ static void emit_jump(IrTranslator& x, u32 b) {
 // --- the prologue ------------------------------------------------------------------------------------
 
 // Whether the program touches LDS (emit_lds sets t.uses_lds the same way): any DS instruction but
-// ds_bpermute_b32, which uses the LDS hardware but not the group's memory.
+// ds_bpermute_b32 and ds_swizzle_b32, which use the LDS hardware but not the group's memory.
 static bool program_uses_lds(const Translator& t) {
     const Program& p = t.program;
     for (u32 b = 0; b < p.block_count; b++) {
         if (!t.block_reached[b])
             continue;
         for (u32 i = p.blocks[b].first; i < p.blocks[b].end; i++)
-            if (p.insts[i].enc == ENC_DS && p.insts[i].op != OP_DS_BPERMUTE_B32 && !p.insts[i].mem.gds)
+            if (p.insts[i].enc == ENC_DS && p.insts[i].op != OP_DS_BPERMUTE_B32 &&
+                p.insts[i].op != OP_DS_SWIZZLE_B32 && !p.insts[i].mem.gds)
                 return true;
     }
     return false;

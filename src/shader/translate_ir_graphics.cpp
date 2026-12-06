@@ -460,7 +460,7 @@ bool ti_graphics_prepare(IrTranslator& x) {
             continue;
         for (u32 i = p.blocks[b].first; i < p.blocks[b].end; i++) {
             const RdnaInst& in = p.insts[i];
-            if (in.enc == ENC_DS && in.op != OP_DS_BPERMUTE_B32 && !in.mem.gds) {
+            if (in.enc == ENC_DS && in.op != OP_DS_BPERMUTE_B32 && in.op != OP_DS_SWIZZLE_B32 && !in.mem.gds) {
                 translator_fail(t, "IR: %s at 0x%x: LDS in a %s shader", rdna_op_name(in.op), in.offset,
                                 t.info->stage == SHADER_PIXEL ? "pixel" : "vertex");
                 return false;

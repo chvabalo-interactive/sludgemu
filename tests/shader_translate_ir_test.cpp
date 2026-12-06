@@ -714,8 +714,10 @@ static void test_cross_lane(IrModule* ir, IrShaderDesc* desc, TranslatedShader* 
     CHECK(translate_with(ir, k_append, sizeof(k_append), lds, false, desc, out, dump));
     CHECK(count(*dump, "atomicrmw add") == 1 && count(*dump, "rawBufferStore") == 2);
 
-    CHECK(!translate_with(ir, k_swizzle, sizeof(k_swizzle), lds, true, desc, out, dump));
-    CHECK(strstr(out->error, "unsupported ds_swizzle_b32") != nullptr);
+    // A lane read like ds_bpermute_b32's, its lane from the pattern: one per half (the EXEC reads fold under
+    // the known EXEC).
+    CHECK(translate_with(ir, k_swizzle, sizeof(k_swizzle), lds, true, desc, out, dump));
+    CHECK(count(*dump, "waveReadLaneAt") == 2);
     CHECK(!translate_with(ir, k_gds_append, sizeof(k_gds_append), lds, true, desc, out, dump));
     CHECK(strstr(out->error, "GDS access") != nullptr);
 

@@ -1,5 +1,5 @@
 // Console shader translation to the IR: the DS instructions that work across the lanes of a wave rather
-// than on the group's memory: ds_bpermute_b32 (a lane read through the LDS crossbar) and ds_append /
+// than on the group's memory: ds_bpermute_b32 and ds_swizzle_b32 (lane reads through the LDS crossbar) and ds_append /
 // ds_consume (one counter update for the whole wave). Mirrors their cases in translate_memory.cpp
 // (emit_lds, emit_bpermute): same decisions, same failures, same results. The other lane instructions
 // (readlane, writelane, readfirstlane, permlane, DPP, mbcnt, masks as data) are ALU instructions and live
@@ -56,6 +56,51 @@ static bool emit_bpermute(IrTranslator& x, const RdnaInst& in, u32 offset) {
     IrVal results[2];
     for (u32 h = 0; h < 2; h++) {
         IrVal lane = x.band(x.lshri(x.add(ti_vgpr_half(x, addr, h), x.k(offset)), 2u), x.k(31));
+        IrVal r = ti_read_lane(x, ti_vgpr_half(x, data, h), lane);
+        IrVal exec = ti_read_lane(x, ti_sgpr(x, SRC_EXEC_LO + h), lane);
+        results[h] = x.sel(x.nonzero(exec), r, x.k(0));
+    }
+    write_half(x, dst, 0, results[0]);
+    write_half(x, dst, 1, results[1]);
+    return true;
+}
+
+// ds_swizzle_b32: the lane each lane reads, from its lane within its group of 32 (`l`), as the offset
+// says. Bit 15 set: within each quad, lane k reads lane bits 2k-2k+1 of the offset. Otherwise within the
+// 32 lanes: ((l & and) | or) ^ xor, the masks in offset bits 0-4, 5-9 and 10-14.
+static IrVal swizzle_lane(IrTranslator& x, u32 offset, IrVal l) {
+    if (offset & 0x8000u) {
+        IrVal pick = x.band(x.lshr(x.k(offset & 0xFFu), x.shli(x.band(l, x.k(3)), 1u)), x.k(3));
+        return x.bor(x.band(l, x.k(~3u)), pick);
+    }
+    u32 and_mask = offset & 31u, or_mask = (offset >> 5) & 31u, xor_mask = (offset >> 10) & 31u;
+    return x.bxor(x.bor(x.band(l, x.k(and_mask)), x.k(or_mask)), x.k(xor_mask));
+}
+
+// ds_swizzle_b32: every lane reads data0 of the lane the offset's pattern names, 0 if that lane is
+// outside EXEC: ds_bpermute_b32 with the lane from the pattern rather than an address. A wave64 swizzles
+// within each half.
+static bool emit_swizzle(IrTranslator& x, const RdnaInst& in, u32 offset) {
+    Translator& t = x.t;
+    u32 data = in.src[0].reg, dst = in.dst[0].reg;
+    if (!t.exact) {
+        // Without exact lanes: within the reading lane's own group of 32, whatever the named lane's EXEC
+        // (as ds_bpermute_b32 there).
+        IrVal lane = x.bor(x.band(x.lane, x.k(~31u)), swizzle_lane(x, offset, x.band(x.lane, x.k(31))));
+        ti_write_vgpr(x, in, dst, ti_read_lane(x, ti_vgpr(x, data), lane));
+        return true;
+    }
+    IrVal lane = swizzle_lane(x, offset, x.band(x.lane, x.k(31)));
+    if (t.lanes == 1) {
+        IrVal r = ti_read_lane(x, ti_vgpr(x, data), lane);
+        IrVal e = x.nonzero(ti_read_lane(x, x.bool32(ti_exec_cond(x)), lane));
+        ti_write_vgpr(x, in, dst, x.sel(e, r, x.k(0)));
+        return true;
+    }
+    // Two console lanes per thread: each half reads its own register and EXEC dword at the named desktop
+    // lane; both halves are read before either is written.
+    IrVal results[2];
+    for (u32 h = 0; h < 2; h++) {
         IrVal r = ti_read_lane(x, ti_vgpr_half(x, data, h), lane);
         IrVal exec = ti_read_lane(x, ti_sgpr(x, SRC_EXEC_LO + h), lane);
         results[h] = x.sel(x.nonzero(exec), r, x.k(0));
@@ -137,6 +182,8 @@ bool ti_emit_wave_ds(IrTranslator& x, const RdnaInst& in) {
             ti_write_vgpr(x, in, in.dst[0].reg, ti_read_lane(x, ti_vgpr(x, in.src[1].reg), lane));
         }
         return true;
+    case OP_DS_SWIZZLE_B32:
+        return emit_swizzle(x, in, offset);
     case OP_DS_APPEND:
     case OP_DS_CONSUME:
         if (x.lds == ~0u) { // program_uses_lds counts every DS instruction but ds_bpermute_b32
@@ -145,7 +192,7 @@ bool ti_emit_wave_ds(IrTranslator& x, const RdnaInst& in) {
         }
         return emit_append(x, in, offset);
     default:
-        // ds_permute_b32 and ds_swizzle_b32: the HLSL front end doesn't translate them either.
+        // ds_permute_b32: the HLSL front end doesn't translate it either.
         translator_fail(t, "unsupported %s", rdna_op_name(in.op));
         return false;
     }

@@ -1032,6 +1032,9 @@ static bool emit_scalar_memory(IrTranslator& x, const RdnaInst& in) {
 
 // --- buffers -----------------------------------------------------------------------------------------
 
+static void write_mtbuf_load(IrTranslator& x, const RdnaInst& in, const MtbufFmt& f, u32 comps, bool d16,
+                             const IrVal* words);
+
 // A formatted access in a unified buffer format (emit_mtbuf_access) through the raw view `handle` at byte
 // `address`. A store goes under a guard of its own with `guard_store` (else the caller's guard covers it).
 static bool emit_mtbuf_access(IrTranslator& x, const RdnaInst& in, IrVal handle, IrVal address, bool store,
@@ -1123,6 +1126,18 @@ static bool emit_mtbuf_access(IrTranslator& x, const RdnaInst& in, IrVal handle,
         return true;
     }
     IrVal ret = ti_raw_load(x, handle, address, dword_mask(dwords));
+    IrVal words[4];
+    for (u32 i = 0; i < dwords; i++)
+        words[i] = ir_extract(x.m, ret, i);
+    write_mtbuf_load(x, in, f, comps, d16, words);
+    return true;
+}
+
+// The components of a formatted load in format `f`, decoded from the element's dwords `words`, into the
+// destination registers (`comps` of them, d16: two halves per register).
+static void write_mtbuf_load(IrTranslator& x, const RdnaInst& in, const MtbufFmt& f, u32 comps, bool d16,
+                             const IrVal* words) {
+    bool int_fmt = f.num == MTBUF_UINT || f.num == MTBUF_SINT;
     IrVal out_c[4];
     u32 bit_at = 0;
     for (u32 i = 0; i < comps; i++) {
@@ -1132,7 +1147,7 @@ static bool emit_mtbuf_access(IrTranslator& x, const RdnaInst& in, IrVal handle,
         }
         u32 bits = f.bits[i], dw = bit_at / 32, sh = bit_at % 32;
         bit_at += bits;
-        IrVal word = ir_extract(x.m, ret, dw);
+        IrVal word = words[dw];
         u32 mask = bits == 32 ? 0xFFFFFFFFu : ((1u << bits) - 1u);
         IrVal raw = bits == 32 ? word : x.band(x.lshri(word, sh), x.k(mask));
         IrVal sraw = bits == 32 ? word : x.ashri(x.shli(word, 32u - sh - bits), 32u - bits);
@@ -1182,7 +1197,6 @@ static bool emit_mtbuf_access(IrTranslator& x, const RdnaInst& in, IrVal handle,
         for (u32 i = 0; i < comps; i++)
             ti_write_vgpr(x, in, in.dst[0].reg + i, out_c[i]);
     }
-    return true;
 }
 
 // A formatted access through the desktop typed view of a heap buffer descriptor in `rsrc`, at index
@@ -1295,6 +1309,27 @@ static bool emit_heap_buffer_access(IrTranslator& x, const RdnaInst& in, bool re
 // translate_memory.cpp).
 static bool emit_directory_buffer(IrTranslator& x, const RdnaInst& in) {
     u32 rsrc = in.src[1].reg, vaddr = in.src[0].reg, dwords = buffer_dwords(in);
+    // A formatted load (its format in the instruction) reads its element's dwords, then decodes them.
+    MtbufFmt f = {};
+    u32 comps = 0;
+    bool d16 = false, formatted = in.enc == ENC_MTBUF;
+    if (formatted) {
+        if (!mtbuf_format_info(in.mem.format, &f)) {
+            translator_fail(x.t, "%s with unsupported format %u at 0x%x", rdna_op_name(in.op), in.mem.format,
+                            in.offset);
+            return false;
+        }
+        d16 = is_d16_format(in.op);
+        comps = (u32)(d16 ? in.op - OP_TBUFFER_LOAD_FORMAT_D16_X : in.op - OP_TBUFFER_LOAD_FORMAT_X) + 1;
+        u32 bits = 0;
+        for (u32 i = 0; i < f.channels; i++)
+            bits += f.bits[i];
+        dwords = (bits + 31) / 32;
+        if (comps == 0 || comps > 4 || dwords == 0 || dwords > 4) {
+            translator_fail(x.t, "%s at 0x%x: bad component count", rdna_op_name(in.op), in.offset);
+            return false;
+        }
+    }
     u32 voffset_reg = vaddr + (in.mem.idxen ? 1 : 0);
     RuntimeDescriptor d = runtime_descriptor(x, rsrc);
     IrVal index = in.mem.idxen ? ti_vgpr_data(x, vaddr) : x.k(0);
@@ -1313,6 +1348,10 @@ static bool emit_directory_buffer(IrTranslator& x, const RdnaInst& in) {
                             x.sel(unchecked, x.ne(d.records, x.k(0)), structured));
     }
     directory_read_dwords(x, lo, hi, dwords, in_range, ti_exec_cond(x), values);
+    if (formatted) {
+        write_mtbuf_load(x, in, f, comps, d16, values);
+        return true;
+    }
     for (u32 i = 0; i < dwords; i++)
         ti_write_vgpr(x, in, in.dst[0].reg + i, values[i]);
     return true;
@@ -1434,7 +1473,9 @@ static bool emit_buffer(IrTranslator& x, const RdnaInst& in) {
         end_exec_guard(x, guarded);
         return ok;
     }
-    bool directory = !store && !atomic && !format && descriptor_readable(t, rsrc);
+    // Loads through a descriptor the program put together read its memory through the address directory;
+    // formatted ones only with their format in the instruction (tbuffer), not the descriptor's.
+    bool directory = !store && !atomic && (!format || in.enc == ENC_MTBUF) && descriptor_readable(t, rsrc);
     if (tag_kind(lo) == TAG_HEAP && (tag_payload(lo) & 1) == HEAP_RESOURCES) {
         bool typed = format && in.enc != ENC_MTBUF; // through a typed desktop view
         DescriptorOrigin origin =
