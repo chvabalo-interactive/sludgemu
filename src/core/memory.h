@@ -261,6 +261,18 @@ void mem_set_taken_listener(MemTakenListener listener);
 bool mem_take_pages(const void* base, u64 size);
 void mem_give_pages(const void* base, u64 size);
 
+// Batched watch + take over `count` ranges under one lock acquisition and at most two merged
+// protection passes (LEVEL_NONE for takes, LEVEL_READ for non-taken watches). When `taken_out` is
+// non-null, `taken_out[i]` is set to true iff `ops[i].take` is true and every page of that op was
+// newly taken (matching mem_take_pages); otherwise false.
+struct MemWatchTakeOp {
+    const void* base;
+    u64 size;
+    bool watch;
+    bool take;
+};
+void mem_watch_and_take_batch(const MemWatchTakeOp* ops, u32 count, u32 watch_client, bool* taken_out);
+
 // GPU protection of graphics memory, per page: titles give pieces of a range a graphics protection of their
 // own, and GPU work can't write pages the title made GPU read-only (on the console such a write faults), so
 // the GPU's copy of them never needs to go back to the CPU. Pages are writable until recorded otherwise.

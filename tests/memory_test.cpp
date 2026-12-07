@@ -786,6 +786,100 @@ static void test_taken_pages() {
     mem_set_taken_listener(nullptr);
 }
 
+static bool page_readonly(const void* p) {
+    MEMORY_BASIC_INFORMATION mbi;
+    return VirtualQuery(p, &mbi, sizeof(mbi)) && mbi.State == MEM_COMMIT &&
+           (mbi.Protect & 0xFF) == PAGE_READONLY;
+}
+
+// Batched watch + take: merges protection passes across contiguous pages, skips redundant RO transitions on
+// taken pages, reports already-taken pages as false, and handles mixed placeholder + section + out-of-range ops.
+static void test_watch_and_take_batch() {
+    mem_set_taken_listener(on_taken);
+    mem_add_write_listener(on_write);
+    MemAddressLimits limits = {};
+    const u32 n = 8;
+    u8* a = (u8*)mem_reserve_placeholder(n * PAGE, limits, 0, PAGE_READWRITE, 0);
+    u64 frames[n];
+    CHECK(a && mem_physical_alloc(n, frames));
+    if (!a) {
+        mem_remove_write_listener(on_write);
+        mem_set_taken_listener(nullptr);
+        return;
+    }
+    CHECK(mem_map_physical(a, n, frames));
+    mem_prepare(a, n * PAGE);
+    volatile u8* pa = a;
+
+    // Pages 0..2: watch-only, 3..5: watch+take, 6..7: take-only.
+    MemWatchTakeOp ops[n];
+    bool taken[n];
+    for (u32 i = 0; i < n; i++)
+        ops[i] = {a + i * PAGE, PAGE, i < 6, i >= 3};
+    g_write_reports = 0;
+    g_taken_calls = 0;
+    mem_watch_and_take_batch(ops, n, 1, taken);
+    for (u32 i = 0; i < 3; i++)
+        CHECK(!taken[i] && page_readonly(a + i * PAGE));
+    for (u32 i = 3; i < n; i++)
+        CHECK(taken[i] && page_inaccessible(a + i * PAGE));
+
+    // Re-running the same batch is idempotent for watches and returns false for already-taken pages.
+    mem_watch_and_take_batch(ops, n, 1, taken);
+    for (u32 i = 0; i < 3; i++)
+        CHECK(!taken[i] && page_readonly(a + i * PAGE));
+    for (u32 i = 3; i < n; i++)
+        CHECK(!taken[i] && page_inaccessible(a + i * PAGE));
+
+    // Write fault on watch-only page 1 ends only page 1's watch; neighbors 0 and 2 stay read-only.
+    pa[1 * PAGE + 7] = 0x11;
+    CHECK(g_write_reports == 1 && g_write_base == (u64)(a + PAGE) && g_write_size == PAGE);
+    CHECK(pa[1 * PAGE + 7] == 0x11 && page_writable(a + PAGE));
+    CHECK(page_readonly(a) && page_readonly(a + 2 * PAGE));
+
+    // Write fault on watched+taken page 4 triggers on_taken (given back RO) then on_write (unlocked RW).
+    g_taken_value = 0x33;
+    pa[4 * PAGE + 12] = 0x77;
+    CHECK(g_taken_calls == 1 && g_write_reports == 2 && g_write_base == (u64)(a + 4 * PAGE) &&
+          g_write_size == PAGE);
+    CHECK(pa[4 * PAGE + 12] == 0x77 && pa[4 * PAGE] == 0x33 && page_writable(a + 4 * PAGE));
+    CHECK(page_inaccessible(a + 3 * PAGE) && page_inaccessible(a + 5 * PAGE));
+
+    // Mixed batch: placeholder page + section pages (watch-only and watch+take) + out-of-range op.
+    u8* sec = (u8*)mem_alloc_virtual(nullptr, MiB(32), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, limits,
+                                     MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS, 0);
+    CHECK(sec != nullptr);
+    if (sec) {
+        sec[MiB(1)] = 1;
+        sec[MiB(2)] = 2;
+        MemWatchTakeOp mixed[4] = {
+            {a + 1 * PAGE, PAGE, true, true},
+            {sec + MiB(1), PAGE, true, false},
+            {sec + MiB(2), PAGE, true, true},
+            {(const void*)0x12340000ull, PAGE, true, true},
+        };
+        bool mixed_taken[4] = {true, true, false, true};
+        mem_watch_and_take_batch(mixed, 4, 1, mixed_taken);
+        CHECK(mixed_taken[0] && page_inaccessible(a + PAGE));
+        CHECK(!mixed_taken[1] && page_readonly(sec + MiB(1)));
+        CHECK(mixed_taken[2] && page_inaccessible(sec + MiB(2)));
+        CHECK(!mixed_taken[3]); // out-of-range
+
+        g_taken_value = 0x55;
+        ((volatile u8*)sec)[MiB(2) + 9] = 0x88;
+        CHECK(g_taken_calls == 2 && g_write_reports == 3 && g_write_base == (u64)(sec + MiB(2)) &&
+              g_write_size == PAGE);
+        CHECK(sec[MiB(2) + 9] == 0x88 && sec[MiB(2)] == 0x55 && page_writable(sec + MiB(2)));
+        CHECK(page_readonly(sec + MiB(1)));
+        CHECK(mem_release(sec));
+    }
+
+    CHECK(mem_release(a));
+    mem_physical_free(n, frames);
+    mem_remove_write_listener(on_write);
+    mem_set_taken_listener(nullptr);
+}
+
 static void test_store_traps() {
     mem_set_store_listener(on_store);
     mem_add_write_listener(on_write);
@@ -958,7 +1052,12 @@ void test_profile();
 void test_root_deserializer();
 void test_pixel_link();
 
-int main() {
+int main(int argc, char** argv) {
+    bool cpu_only = false;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--cpu-only") == 0)
+            cpu_only = true;
+    }
     log_init(nullptr, LOG_LEVEL_WARN);
     if (!mem_init(GiB(1))) {
         printf("FAIL: mem_init\n");
@@ -979,6 +1078,7 @@ int main() {
     test_watch_counts();
     test_store_traps();
     test_taken_pages();
+    test_watch_and_take_batch();
     test_device_writes();
     test_shared_tiles();
     test_tile_classes();
@@ -993,27 +1093,34 @@ int main() {
     test_shader_translate_ir();
     test_shader_translate();
     test_console_pipeline();
-    test_shader_lanes();
+    if (!cpu_only)
+        test_shader_lanes();
     test_shader_cache();
     test_shader_schedule();
     test_pipeline_book();
     test_code_store();
-    test_warm_pool();
-    test_pipeline_store();
-    test_graphics_pipeline();
+    if (!cpu_only) {
+        test_warm_pool();
+        test_pipeline_store();
+        test_graphics_pipeline();
+    }
     test_submission();
-    test_command_args();
-    test_dxil_writer();
-    test_dxil_from_ir();
-    test_shader_mesh();
-    test_shader_graphics();
-    test_indirect_check();
+    if (!cpu_only) {
+        test_command_args();
+        test_dxil_writer();
+        test_dxil_from_ir();
+        test_shader_mesh();
+        test_shader_graphics();
+        test_indirect_check();
+    }
     test_view_records();
     test_game_save();
     test_profile();
     test_placed_targets();
-    test_depth_twins();
-    test_srgb_uav();
+    if (!cpu_only) {
+        test_depth_twins();
+        test_srgb_uav();
+    }
     test_pipeline_admission();
     test_static_samplers();
     test_command_fixups();

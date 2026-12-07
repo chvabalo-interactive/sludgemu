@@ -1018,9 +1018,21 @@ struct Upload {
     u32 run_count;
 };
 
+struct WorkCandidate {
+    Unit* u;
+    u64 key;
+    u32 op_index;
+    bool fresh;
+    bool need_watch;
+    bool need_take;
+};
+
 static Array<Upload> s_uploads; // under the page tables lock
 static Array<u64> s_deferred;   // units listed again for the next flush
 static Array<PageRun> s_runs;   // of changed-dword uploads
+static Array<WorkCandidate> s_candidates;
+static Array<MemWatchTakeOp> s_mem_ops;
+static Array<bool> s_taken_out;
 static PageRun s_page_runs[PT_PAGE_MAX_RUNS];
 
 // A take point for units taken by this flush: the work handed to the queues so far (see take points).
@@ -1037,6 +1049,9 @@ static bool record_units(ID3D12GraphicsCommandList* list) {
     u64 pt0 = prof ? prof_now_qpc() : 0;
     s_uploads.count = 0;
     s_deferred.count = 0;
+    s_candidates.count = 0;
+    s_mem_ops.count = 0;
+    s_taken_out.count = 0;
     u32 take = 0; // this flush's take point, once a unit is taken
     for (u32 i = 0; i < g_pt.work.count; i++) {
         u64 key = g_pt.work.items[i];
@@ -1063,29 +1078,43 @@ static bool record_units(ID3D12GraphicsCommandList* list) {
             s_deferred.push(key);
             continue;
         }
-        if (cpu && !(u->flags & UNIT_WATCHED)) {
+        bool need_watch = cpu && !(u->flags & UNIT_WATCHED);
+        bool need_take = cpu && (u->flags & (UNIT_WRITABLE | UNIT_HOST)) == (UNIT_WRITABLE | UNIT_HOST) &&
+                         !(u->flags & UNIT_TAKEN);
+        u32 op_index = 0xFFFFFFFFu;
+        if (need_watch || need_take) {
+            op_index = s_mem_ops.count;
+            s_mem_ops.push({(const void*)u->va, MEM_PAGE_SIZE, need_watch, need_take});
+            s_taken_out.push(false);
+        }
+        s_candidates.push({u, key, op_index, fresh, need_watch, need_take});
+    }
+    if (s_mem_ops.count)
+        mem_watch_and_take_batch(s_mem_ops.items, s_mem_ops.count, WATCH_CLIENT, s_taken_out.items);
+    for (u32 i = 0; i < s_candidates.count; i++) {
+        const WorkCandidate& c = s_candidates.items[i];
+        Unit* u = c.u;
+        if (c.need_watch) {
             // Armed before title memory is read: what the CPU wrote while nothing watched goes up with it.
-            mem_watch_writes((const void*)u->va, MEM_PAGE_SIZE, WATCH_CLIENT);
-            watched_put(u->va, key);
+            watched_put(u->va, c.key);
             u->flags |= UNIT_WATCHED | UNIT_DIRTY;
         }
         // A taken unit's GPU copy is newer: a CPU write to it downloads it first.
         if ((u->flags & UNIT_DIRTY) && !(u->flags & UNIT_TAKEN)) {
-            const u8* host = host_page(u, key, false);
+            const u8* host = host_page(u, c.key, false);
             if (!host)
                 drop_snapshot(u); // the tile gets zeros, which a snapshot wouldn't know
             // With a snapshot, GPU work may have written the tile since it was copied back.
-            bool changed = host && u->snapshot && !fresh;
-            s_uploads.push({u->tile, host, key, fresh, changed, 0, 0});
+            bool changed = host && u->snapshot && !c.fresh;
+            s_uploads.push({u->tile, host, c.key, c.fresh, changed, 0, 0});
         }
         u->flags &= ~(UNIT_DIRTY | UNIT_FRESH);
         // Taken where our own address of its CPU copy lets a download land without touching the title's.
-        if (cpu && (u->flags & (UNIT_WRITABLE | UNIT_HOST)) == (UNIT_WRITABLE | UNIT_HOST) &&
-            !(u->flags & UNIT_TAKEN)) {
+        if (c.need_take) {
             // Only the page tables take pages, and give them back, under their lock: a page taken already
             // means the two disagree, and marking the unit taken would leave nothing to give the page
             // back with (every CPU write after that would stay off the tile).
-            if (mem_take_pages((const void*)u->va, MEM_PAGE_SIZE)) {
+            if (s_taken_out.items[c.op_index]) {
                 u->flags |= UNIT_TAKEN;
                 // Work handed from now on may write it (this flush's own title submission comes after).
                 if (!take)

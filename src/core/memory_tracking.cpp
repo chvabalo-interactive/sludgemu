@@ -538,9 +538,9 @@ static u32 find_watch(u64 base, u64 size, bool trap, u32 client) {
     return NO_NODE;
 }
 
-// Makes a watch over `spans` (taken over) and protects what it covers. Range lock held, tracking lock
-// held exclusively.
-static void add_watch(u64 base, u64 size, Span* spans, u32 span_count, bool trap, u32 client) {
+// Makes a watch over `spans` (taken over) and collects its protection runs (applying them when `apply`
+// is true). Range lock held, tracking lock held exclusively.
+static void add_watch_locked(u64 base, u64 size, Span* spans, u32 span_count, bool trap, u32 client, bool apply) {
     u32 id = g_track.free_watch;
     if (id != NO_NODE) {
         g_track.free_watch = g_track.watches[id].next_free;
@@ -569,7 +569,12 @@ static void add_watch(u64 base, u64 size, Span* spans, u32 span_count, bool trap
     index_watch(id, true);
     for (u32 i = 0; i < span_count; i++)
         count_span(spans[i], +1);
-    apply_runs(LEVEL_READ);
+    if (apply)
+        apply_runs(LEVEL_READ);
+}
+
+static void add_watch(u64 base, u64 size, Span* spans, u32 span_count, bool trap, u32 client) {
+    add_watch_locked(base, size, spans, span_count, trap, client, true);
 }
 
 // Ends watch `id`, releasing what only it protected, and adds it to `reports` unless it is null.
@@ -772,6 +777,168 @@ bool mem_take_pages(const void* base, u64 size) {
 
 void mem_give_pages(const void* base, u64 size) {
     take_or_give(base, size, false);
+}
+
+static void append_batch_span(Span** spans, u32* total, u32* cap, const Span* stack_buf, Span sp) {
+    if (*total == *cap) {
+        u32 next_cap = *cap * 2;
+        Span* grown;
+        if (*spans == stack_buf) {
+            grown = (Span*)malloc((usize)next_cap * sizeof(Span));
+            if (grown)
+                memcpy(grown, stack_buf, (usize)(*total) * sizeof(Span));
+        } else {
+            grown = (Span*)realloc(*spans, (usize)next_cap * sizeof(Span));
+        }
+        if (!grown)
+            FATAL("out of memory for write tracking");
+        *spans = grown;
+        *cap = next_cap;
+    }
+    (*spans)[(*total)++] = sp;
+}
+
+void mem_watch_and_take_batch(const MemWatchTakeOp* ops, u32 count, u32 watch_client, bool* taken_out) {
+    if (!ops || !count)
+        return;
+    if (taken_out)
+        memset(taken_out, 0, (usize)count * sizeof(bool));
+
+    struct PreparedOp {
+        u64 start;
+        u64 size;
+        u32 span_first;
+        u32 span_count;
+        bool valid;
+        bool watch;
+        bool take;
+    };
+
+    PreparedOp stack_prep[128];
+    PreparedOp* prep = stack_prep;
+    if (count > ARRAY_COUNT(stack_prep)) {
+        prep = (PreparedOp*)malloc((usize)count * sizeof(PreparedOp));
+        if (!prep)
+            FATAL("out of memory for write tracking");
+    }
+
+    Span stack_spans[256];
+    Span* spans = stack_spans;
+    u32 span_total = 0;
+    u32 span_cap = ARRAY_COUNT(stack_spans);
+
+    // Lock order: range_lock shared -> phys_lock shared (released before Phase B) -> track.lock exclusive.
+    AcquireSRWLockShared(&g_mem.range_lock);
+    const RangeSlot* last_range = nullptr;
+    bool phys_held = false;
+    bool any_take = false;
+    bool any_watch = false;
+
+    for (u32 i = 0; i < count; i++) {
+        const MemWatchTakeOp& op = ops[i];
+        u64 start = (u64)op.base;
+        prep[i] = {start, op.size, span_total, 0, false, op.watch, op.take};
+        if (!op.watch && !op.take)
+            continue;
+        if (!op.size) {
+            if (op.take && taken_out)
+                taken_out[i] = true;
+            continue;
+        }
+        u64 end = start + op.size;
+        const RangeSlot* s = last_range;
+        if (!s || (const u8*)start < s->info.base || (const u8*)start >= s->info.base + s->info.size) {
+            s = find_range_locked(op.base);
+            last_range = s;
+        }
+        if (!s || end < start || (const u8*)end > s->info.base + s->info.size) {
+            if (op.take)
+                LOG_W("memory", "pages at %p (+0x%llx) to take are outside title memory", op.base, op.size);
+            continue;
+        }
+        prep[i].valid = true;
+        any_take = any_take || op.take;
+        any_watch = any_watch || op.watch;
+
+        if (!(s->info.flags & MEM_RANGE_PLACEHOLDER)) {
+            u64 aligned_start = start & ~(u64)(HOST_PAGE - 1);
+            u64 aligned_end = ALIGN_UP(end, (u64)HOST_PAGE);
+            append_batch_span(&spans, &span_total, &span_cap, stack_spans, {aligned_start, aligned_end});
+            prep[i].span_count = 1;
+            continue;
+        }
+        if (op.size == MEM_PAGE_SIZE && (start & (MEM_PAGE_SIZE - 1)) == 0) {
+            if (!phys_held) {
+                AcquireSRWLockShared(&g_mem.phys_lock);
+                phys_held = true;
+            }
+            u32 page = (u32)((start - (u64)s->info.base) >> MEM_PAGE_SHIFT);
+            u32 id = frame_at_locked(s, page);
+            if (id != MEM_INVALID_PFN) {
+                u64 key = CANON_FRAME | ((u64)id << MEM_PAGE_SHIFT);
+                append_batch_span(&spans, &span_total, &span_cap, stack_spans, {key, key + MEM_PAGE_SIZE});
+                prep[i].span_count = 1;
+            }
+            continue;
+        }
+        // Multi-page or unaligned placeholder op: drop phys_lock before calling canonical_spans().
+        if (phys_held) {
+            ReleaseSRWLockShared(&g_mem.phys_lock);
+            phys_held = false;
+        }
+        Span* tmp = nullptr;
+        u32 tmp_count = 0, tmp_cap = 0;
+        canonical_spans(s, start, end, &tmp, &tmp_count, &tmp_cap);
+        for (u32 k = 0; k < tmp_count; k++)
+            append_batch_span(&spans, &span_total, &span_cap, stack_spans, tmp[k]);
+        prep[i].span_count = tmp_count;
+        free(tmp);
+    }
+    if (phys_held) {
+        ReleaseSRWLockShared(&g_mem.phys_lock);
+        phys_held = false;
+    }
+
+    if (any_take || any_watch) {
+        AcquireSRWLockExclusive(&g_track.lock);
+        if (any_take) {
+            // Sub-pass B1: take first so watched+taken pages transition straight to PAGE_NOACCESS once.
+            for (u32 i = 0; i < count; i++) {
+                const PreparedOp& p = prep[i];
+                if (!p.valid || !p.take)
+                    continue;
+                u64 unchanged = 0;
+                for (u32 k = 0; k < p.span_count; k++)
+                    take_span(spans[p.span_first + k], true, LEVEL_NONE, &unchanged);
+                if (taken_out)
+                    taken_out[i] = (unchanged == 0);
+            }
+            apply_runs(LEVEL_NONE);
+        }
+        if (any_watch) {
+            // Sub-pass B2: arm watches; pages already TAKEN emit no redundant LEVEL_READ runs.
+            for (u32 i = 0; i < count; i++) {
+                const PreparedOp& p = prep[i];
+                if (!p.valid || !p.watch || !p.span_count)
+                    continue;
+                if (find_watch(p.start, p.size, false, watch_client) != NO_NODE)
+                    continue;
+                Span* owned = (Span*)malloc((usize)p.span_count * sizeof(Span));
+                if (!owned)
+                    FATAL("out of memory for write tracking");
+                memcpy(owned, &spans[p.span_first], (usize)p.span_count * sizeof(Span));
+                add_watch_locked(p.start, p.size, owned, p.span_count, false, watch_client, false);
+            }
+            apply_runs(LEVEL_READ);
+        }
+        ReleaseSRWLockExclusive(&g_track.lock);
+    }
+    ReleaseSRWLockShared(&g_mem.range_lock);
+
+    if (spans != stack_spans)
+        free(spans);
+    if (prep != stack_prep)
+        free(prep);
 }
 
 static bool page_taken(u64 key);
@@ -1216,6 +1383,8 @@ bool mem_device_writes_outstanding() {
 }
 
 bool mem_device_writes_pending(u64 base, u64 size) {
+    if (!mem_device_writes_outstanding())
+        return false;
     u64 end = base + size;
     bool pending = false;
     AcquireSRWLockShared(&g_device.lock);
@@ -1231,6 +1400,8 @@ bool mem_device_writes_pending(u64 base, u64 size) {
 }
 
 bool mem_device_writes_pending_frame(u64 pfn) {
+    if (!mem_device_writes_outstanding())
+        return false;
     bool pending = false;
     AcquireSRWLockShared(&g_device.lock);
     for (u32 i = 0; i < g_device.count && !pending; i++) {
