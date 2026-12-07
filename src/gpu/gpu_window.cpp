@@ -348,8 +348,171 @@ void gpu_window_usage(u64* chunks, u64* blocks, u64* replaced) {
     ReleaseSRWLockShared(&g_windows.lock);
 }
 
+// --- capture fallback ---------------------------------------------------------------------------------
+//
+// Capture tools (PIX, RenderDoc, Nsight) don't implement OpenExistingHeapFromAddress, so the GPU can't
+// write title memory in place. Values the CPU polls then go to a CPU-visible mirror of the memory around
+// them (MIRROR_BLOCK bytes aligned blocks, in one buffer), and a pump thread carries what the GPU wrote
+// there into title memory (and what the title wrote there into the mirror). Best effort for offline
+// debugging: a few milliseconds late, and a value written twice between two passes arrives once.
+#define MIRROR_BLOCK  1024u
+#define MIRROR_BLOCKS 512u
+
+struct MirrorBlock {
+    u64 base; // title address, MIRROR_BLOCK aligned
+    bool used;
+    u32 shadow[MIRROR_BLOCK / 4]; // what mirror and title agreed on last
+};
+
+static struct {
+    SRWLOCK lock;
+    ID3D12Resource* buffer;
+    u64 gpu_address;
+    volatile u32* memory;
+    MirrorBlock* blocks;
+    u32 high; // blocks in use or freed below this index
+    bool failed;
+} g_mirror = {SRWLOCK_INIT};
+
+// Carries changes between the mirror and title memory in both directions. Lock held shared.
+static void mirror_sync(const MirrorBlock& b, volatile u32* mirror) {
+    volatile u32* title = (volatile u32*)b.base;
+    u32* shadow = const_cast<u32*>(b.shadow);
+    __try {
+        for (u32 i = 0; i < MIRROR_BLOCK / 4; i++) {
+            u32 m = mirror[i], s = shadow[i];
+            if (m != s) { // the GPU wrote it
+                title[i] = m;
+                shadow[i] = m;
+            } else if (u32 t = title[i]; t != s) { // the title did
+                mirror[i] = t;
+                shadow[i] = t;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { // memory unmapped under us; the mapping listener drops the block
+    }
+}
+
+static DWORD WINAPI mirror_pump(void*) {
+    for (;;) {
+        Sleep(1);
+        AcquireSRWLockShared(&g_mirror.lock);
+        for (u32 i = 0; i < g_mirror.high; i++)
+            if (g_mirror.blocks[i].used)
+                mirror_sync(g_mirror.blocks[i], g_mirror.memory + i * (MIRROR_BLOCK / 4));
+        ReleaseSRWLockShared(&g_mirror.lock);
+    }
+}
+
+// Creates the mirror buffer and the pump. Lock held exclusively.
+static bool mirror_create() {
+    D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_CUSTOM, D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                                  D3D12_MEMORY_POOL_L0};
+    D3D12_RESOURCE_DESC1 desc = {};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = (u64)MIRROR_BLOCK * MIRROR_BLOCKS;
+    desc.Height = 1;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS; // as every window (see GpuAddress)
+    ID3D12Resource* buffer = nullptr;
+    void* mapped = nullptr;
+    HRESULT hr = gpu_device()->CreateCommittedResource3(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                        D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, nullptr, 0,
+                                                        nullptr, IID_PPV_ARGS(&buffer));
+    if (SUCCEEDED(hr)) {
+        D3D12_RANGE none = {0, 0};
+        hr = buffer->Map(0, &none, &mapped);
+    }
+    g_mirror.blocks = SUCCEEDED(hr) ? (MirrorBlock*)calloc(MIRROR_BLOCKS, sizeof(MirrorBlock)) : nullptr;
+    HANDLE thread = g_mirror.blocks ? CreateThread(nullptr, 0, mirror_pump, nullptr, 0, nullptr) : nullptr;
+    if (!thread) {
+        if (buffer)
+            buffer->Release();
+        free(g_mirror.blocks);
+        g_mirror.blocks = nullptr;
+        g_mirror.failed = true;
+        gpu_device_lost(hr);
+        LOG_E("gpu", "cannot create the coherent mirror for capture (0x%08lx); GPU writes the title polls are lost",
+              (unsigned long)hr);
+        return false;
+    }
+    CloseHandle(thread);
+    gpu_set_name(buffer, "coherent mirror for capture");
+    g_mirror.buffer = buffer;
+    g_mirror.gpu_address = buffer->GetGPUVirtualAddress();
+    g_mirror.memory = (volatile u32*)mapped;
+    return true;
+}
+
+static bool mirror_translate(u64 address, u64 size, GpuAddress* out) {
+    u64 base = address & ~(u64)(MIRROR_BLOCK - 1);
+    if (!size)
+        size = 1;
+    if (address + size - base > MIRROR_BLOCK) {
+        LOG_W_ONCE("gpu", "coherent GPU access 0x%llx+0x%llx crosses a mirror block; the title doesn't see it",
+                   address, size);
+        return false;
+    }
+    u32 slot = MIRROR_BLOCKS;
+    AcquireSRWLockShared(&g_mirror.lock);
+    for (u32 i = 0; i < g_mirror.high; i++)
+        if (g_mirror.blocks[i].used && g_mirror.blocks[i].base == base) {
+            slot = i;
+            break;
+        }
+    ReleaseSRWLockShared(&g_mirror.lock);
+    if (slot == MIRROR_BLOCKS) {
+        MemBlock block;
+        mem_prepare((const void*)base, MIRROR_BLOCK);
+        if (!mem_backing_block((const void*)base, &block) || base + MIRROR_BLOCK > (u64)block.base + block.size) {
+            LOG_W_ONCE("gpu", "coherent GPU access to unmapped title memory 0x%llx+0x%llx", address, size);
+            return false;
+        }
+        AcquireSRWLockExclusive(&g_mirror.lock);
+        bool ok = !g_mirror.failed && (g_mirror.buffer || mirror_create());
+        for (u32 i = 0; ok && i < g_mirror.high; i++)
+            if (g_mirror.blocks[i].used && g_mirror.blocks[i].base == base)
+                slot = i; // another thread was first
+        for (u32 i = 0; ok && slot == MIRROR_BLOCKS && i < MIRROR_BLOCKS; i++)
+            if (!g_mirror.blocks[i].used)
+                slot = i;
+        if (ok && slot == MIRROR_BLOCKS)
+            LOG_W_ONCE("gpu", "more than %u coherent mirror blocks; further GPU writes the title polls are lost",
+                       MIRROR_BLOCKS);
+        MirrorBlock* b = ok && slot < MIRROR_BLOCKS ? &g_mirror.blocks[slot] : nullptr;
+        if (b && !(b->used && b->base == base)) {
+            volatile u32* mirror = g_mirror.memory + slot * (MIRROR_BLOCK / 4);
+            const volatile u32* title = (const volatile u32*)base;
+            __try {
+                for (u32 i = 0; i < MIRROR_BLOCK / 4; i++)
+                    mirror[i] = b->shadow[i] = title[i];
+                b->base = base;
+                b->used = true;
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                b = nullptr;
+            }
+            if (b && slot >= g_mirror.high)
+                g_mirror.high = slot + 1;
+        }
+        ReleaseSRWLockExclusive(&g_mirror.lock);
+        if (!b)
+            return false;
+    }
+    u64 offset = (u64)slot * MIRROR_BLOCK + (address - base);
+    out->buffer = g_mirror.buffer;
+    out->offset = offset;
+    out->desktop_address = g_mirror.gpu_address + offset;
+    out->available = MIRROR_BLOCK - (address - base);
+    return true;
+}
+
 bool gpu_window_translate(u64 address, u64 size, GpuAddress* out) {
-    return translate(address, size, false, true, true, out);
+    if (translate(address, size, false, true, true, out))
+        return true;
+    return InterlockedCompareExchange(&g_open_heap_unsupported, 0, 0) && mirror_translate(address, size, out);
 }
 
 bool gpu_translate_contiguous(u64 address, u64 size, bool bind, GpuAddress* out) {
@@ -360,10 +523,20 @@ bool gpu_translate_open(u64 address, u64 size, GpuAddress* out) {
     return translate(address, size, true, false, false, out);
 }
 
+static void mirror_remove(u64 start, u64 end) {
+    AcquireSRWLockExclusive(&g_mirror.lock);
+    for (u32 i = 0; i < g_mirror.high; i++)
+        if (g_mirror.blocks[i].used && g_mirror.blocks[i].base < end &&
+            g_mirror.blocks[i].base + MIRROR_BLOCK > start)
+            g_mirror.blocks[i].used = false;
+    ReleaseSRWLockExclusive(&g_mirror.lock);
+}
+
 // Title mappings changed: translations over those pages may lead to the wrong frames, or memory
 // that is gone. Drop them (the next access translates again) and close the private windows there.
 static void on_mapping_changed(const u8* base, u64 size) {
     u64 start = (u64)base, end = (u64)base + size;
+    mirror_remove(start, end);
     AcquireSRWLockExclusive(&g_windows.lock);
     u32 count = g_windows.list.count;
     remove_windows_locked(start, end, true);
