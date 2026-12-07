@@ -353,6 +353,7 @@ static bool reads_by_shadow(const Translator& t, const RdnaInst& in, u32* reg, u
 static bool emits_nothing(const RdnaInst& in) {
     switch (in.op) {
     case OP_S_NOP:
+    case OP_DS_NOP:
     case OP_S_WAITCNT:
     case OP_S_WAITCNT_DEPCTR:
     case OP_S_INST_PREFETCH:
@@ -583,6 +584,10 @@ enum CasUpdate : u8 {
     CAS_INC,   // c >= a ? 0 : c + 1
     CAS_DEC,   // (c == 0 || c > a) ? a : c - 1
     CAS_MERGE, // (c & ~a) | b
+    CAS_SMIN,
+    CAS_UMIN,
+    CAS_SMAX,
+    CAS_UMAX,
 };
 
 // An update no atomic does, as a compare-exchange loop from the guess `start`: every round one of the lanes
@@ -601,8 +606,12 @@ static IrVal cas_loop(IrTranslator& x, const CasTarget& at, IrVal start, CasUpda
         next = x.sel(x.icmp(IR_ICMP_UGE, c, a), x.k(0), x.add(c, x.k(1)));
     else if (update == CAS_DEC)
         next = x.sel(x.lor(x.eq(c, x.k(0)), x.icmp(IR_ICMP_UGT, c, a)), a, x.sub(c, x.k(1)));
-    else
+    else if (update == CAS_MERGE)
         next = x.bor(x.band(c, x.bnot(a)), b);
+    else {
+        static const DxilOpcode k_minmax[] = {DXOP_IMin, DXOP_UMin, DXOP_IMax, DXOP_UMax};
+        next = x.dx(k_minmax[update - CAS_SMIN], IR_I32, c, a);
+    }
     IrVal previous = compare_exchange(x, at, c, next);
     ir_var_write(m, guess, previous);
     ir_cbr(m, x.eq(previous, c), done, loop);
@@ -617,12 +626,21 @@ static IrVal atomic_op(IrTranslator& x, IrVal handle, u32 op, const IrVal c[3], 
     return ir_dxop(x.m, DXOP_AtomicBinOp, ir_type(x.m, value), args, 6);
 }
 
-// A buffer atomic through the read-write raw view `handle` at byte `address` (emit_buffer_atomic), under the
-// caller's guard.
-static bool emit_buffer_atomic(IrTranslator& x, const RdnaInst& in, IrVal handle, IrVal address) {
-    bool rtn = in.mem.glc;
+// A buffer atomic at byte (raw) or element (typed) coordinate `address`, under the caller's guard.
+static IrVal buffer_atomic(IrTranslator& x, const RdnaInst& in, IrVal handle, IrVal address,
+                           DxilComponentType type) {
     IrVal d0 = ti_vgpr(x, in.dst[0].reg);
     IrVal c[3] = {address, undef_i(x), undef_i(x)};
+    bool typed = type != DXIL_COMP_INVALID;
+    if (typed && in.op >= OP_BUFFER_ATOMIC_SMIN && in.op <= OP_BUFFER_ATOMIC_UMAX) {
+        u32 mode = in.op - OP_BUFFER_ATOMIC_SMIN; // signed min, unsigned min, signed max, unsigned max
+        // The atomic opcode must agree with the typed UAV format. CAS compares/exchanges bits, so
+        // use it with a min/max of the instruction's signedness where they differ.
+        if ((type == DXIL_COMP_I32) != ((mode & 1) == 0)) {
+            CasTarget at = {handle, {c[0], c[1], c[2]}, IR_NONE};
+            return cas_loop(x, at, x.k(0), (CasUpdate)(CAS_SMIN + mode), d0, IR_NONE);
+        }
+    }
     IrVal old;
     switch (in.op) {
     case OP_BUFFER_ATOMIC_CMPSWAP: {
@@ -633,7 +651,8 @@ static bool emit_buffer_atomic(IrTranslator& x, const RdnaInst& in, IrVal handle
     case OP_BUFFER_ATOMIC_INC:
     case OP_BUFFER_ATOMIC_DEC: {
         CasTarget at = {handle, {c[0], c[1], c[2]}, IR_NONE};
-        IrVal start = ir_extract(x.m, ti_raw_load(x, handle, address, 1), 0);
+        // The first CAS yields a usable guess even without a load. Use the existing raw load for raw/root.
+        IrVal start = typed ? x.k(0) : ir_extract(x.m, ti_raw_load(x, handle, address, 1), 0);
         old = cas_loop(x, at, start, in.op == OP_BUFFER_ATOMIC_INC ? CAS_INC : CAS_DEC, d0, IR_NONE);
         break;
     }
@@ -669,11 +688,9 @@ static bool emit_buffer_atomic(IrTranslator& x, const RdnaInst& in, IrVal handle
         break;
     default:
         translator_fail(x.t, "unsupported %s", rdna_op_name(in.op));
-        return false;
+        return IR_NONE;
     }
-    if (rtn)
-        ti_write_vgpr(x, in, in.dst[0].reg, old);
-    return true;
+    return old;
 }
 
 // --- constant data in the code -----------------------------------------------------------------------
@@ -1298,6 +1315,62 @@ static void emit_typed_heap_access(IrTranslator& x, const RdnaInst& in, bool rea
     }
 }
 
+// Match the descriptor's actual host format (see Kal0s-design's LARP PR #1006, GPL-3.0-or-later,
+// for the raw/typed validation mismatch). A typed R32 view takes element, not byte, coordinates.
+static bool emit_heap_buffer_atomic(IrTranslator& x, const RdnaInst& in, u32 rsrc, IrVal address) {
+    IrModule* m = x.m;
+    IrVal kind = shadow_kind_dword(x, rsrc);
+    IrVal key = x.band(kind, x.k(SHADER_SHADOW_BUFFER_R32 |
+                                (SHADER_SHADOW_ELEMENT_MASK << SHADER_SHADOW_ELEMENT_SHIFT)));
+    IrVal slot = ti_heap_slot(x, ti_sgpr(x, rsrc));
+    x.dx(DXOP_CreateHandleFromHeap, IR_VOID, slot, x.kbool(false), x.kbool(false));
+    bool guarded = begin_exec_guard(x);
+    IrBlock typed[2] = {ir_block(m), ir_block(m)}, raw = ir_block(m), join = ir_block(m);
+    u32 cases[2] = {SHADER_SHADOW_BUFFER_R32 | (SHADOW_ELEMENT_UINT << SHADER_SHADOW_ELEMENT_SHIFT),
+                    SHADER_SHADOW_BUFFER_R32 | (SHADOW_ELEMENT_SINT << SHADER_SHADOW_ELEMENT_SHIFT)};
+    ir_switch(m, key, raw, cases, typed, 2);
+
+    IrVar result = in.mem.glc ? ir_var(m, IR_I32) : 0;
+    for (u32 i = 0; i < 2; i++) {
+        ir_seal(m, typed[i]);
+        ir_set_block(m, typed[i]);
+        DxilComponentType type = i ? DXIL_COMP_I32 : DXIL_COMP_U32;
+        IrVal handle = heap_view(x, rsrc, view_shape(true, DXIL_KIND_TYPED_BUFFER, type, 1));
+        IrVal index = x.lshri(address, 2); // the view bias is zero for this arm
+        IrVal elements = ir_extract(m, x.dx(DXOP_GetDimensions, IR_VOID, handle, undef_i(x)), 0);
+        IrVal aligned = x.eq(x.band(address, x.k(3)), x.k(0));
+        // Out-of-bounds atomic results are undefined in DXIL. Return zero without touching memory, and
+        // never enter a CAS retry loop at a location that can't be updated.
+        if (in.mem.glc)
+            ir_var_write(m, result, x.k(0));
+        IrBlock body = ir_block(m);
+        ir_cbr(m, x.land(aligned, x.icmp(IR_ICMP_ULT, index, elements)), body, join);
+        ir_seal(m, body);
+        ir_set_block(m, body);
+        IrVal previous = buffer_atomic(x, in, handle, index, type);
+        if (previous == IR_NONE)
+            return false;
+        if (in.mem.glc)
+            ir_var_write(m, result, previous);
+        ir_br(m, join);
+    }
+
+    ir_seal(m, raw);
+    ir_set_block(m, raw);
+    IrVal previous = buffer_atomic(x, in, heap_view(x, rsrc, raw_shape(true)), address, DXIL_COMP_INVALID);
+    if (previous == IR_NONE)
+        return false;
+    if (in.mem.glc)
+        ir_var_write(m, result, previous);
+    ir_br(m, join);
+    ir_seal(m, join);
+    ir_set_block(m, join);
+    if (in.mem.glc)
+        ti_write_vgpr(x, in, in.dst[0].reg, ir_var_read(m, result));
+    end_exec_guard(x, guarded);
+    return true;
+}
+
 // One access through the desktop view of a heap buffer descriptor in `rsrc` (emit_heap_buffer_access):
 // formatted through a typed view (`comps` components at index `element_index`), or raw at byte `address`.
 static bool emit_heap_buffer_access(IrTranslator& x, const RdnaInst& in, bool read_write, u32 rsrc,
@@ -1330,13 +1403,9 @@ static bool emit_heap_buffer_access(IrTranslator& x, const RdnaInst& in, bool re
         ir_set_block(x.m, join);
         return true;
     }
+    if (is_buffer_atomic(in.op))
+        return emit_heap_buffer_atomic(x, in, rsrc, address);
     IrVal handle = heap_view(x, rsrc, raw_shape(read_write));
-    if (is_buffer_atomic(in.op)) {
-        bool guarded = begin_exec_guard(x);
-        bool ok = emit_buffer_atomic(x, in, handle, address);
-        end_exec_guard(x, guarded);
-        return ok;
-    }
     if (in.enc == ENC_MTBUF)
         return emit_mtbuf_access(x, in, handle, address, store, true);
     if (store) {
@@ -1509,9 +1578,12 @@ static bool emit_buffer(IrTranslator& x, const RdnaInst& in) {
                 values[i] = ti_vgpr(x, in.dst[0].reg + i);
         bool guarded = begin_exec_guard(x);
         bool ok = true;
-        if (atomic)
-            ok = emit_buffer_atomic(x, in, handle, a);
-        else if (in.enc == ENC_MTBUF)
+        if (atomic) {
+            IrVal old = buffer_atomic(x, in, handle, a, DXIL_COMP_INVALID);
+            ok = old != IR_NONE;
+            if (ok && in.mem.glc)
+                ti_write_vgpr(x, in, in.dst[0].reg, old);
+        } else if (in.enc == ENC_MTBUF)
             ok = emit_mtbuf_access(x, in, handle, a, store, false);
         else if (store)
             ti_raw_store(x, handle, a, values, dword_mask(dwords));
@@ -2489,7 +2561,7 @@ static LdsAccess lds_access(RdnaOp op) {
 
 void ti_lds_effect(const RdnaInst& in, bool* reads, bool* writes) {
     *reads = *writes = false;
-    if (in.enc != ENC_DS || in.mem.gds || ti_is_wave_ds(in.op))
+    if (in.enc != ENC_DS || in.op == OP_DS_NOP || in.mem.gds || ti_is_wave_ds(in.op))
         return;
     LdsAccess access = lds_access(in.op);
     *reads = access != LDS_WRITES;

@@ -770,49 +770,69 @@ bool mtbuf_format_info(u32 fmt_id, MtbufFmt* out) {
     return false;
 }
 
-static bool emit_buffer_atomic(Translator& t, const RdnaInst& in, const char* buf, const char* addr) {
+static bool emit_buffer_atomic(Translator& t, const RdnaInst& in, const char* buf, const char* addr,
+                               ShadowElement element = SHADOW_ELEMENT_FLOAT) {
     bool rtn = in.mem.glc;
     const char* d0 = vgpr(t, in.dst[0].reg);
-    bool is_signed = in.op == OP_BUFFER_ATOMIC_SMIN || in.op == OP_BUFFER_ATOMIC_SMAX;
+    bool typed = element != SHADOW_ELEMENT_FLOAT;
+    bool op_signed = in.op == OP_BUFFER_ATOMIC_SMIN || in.op == OP_BUFFER_ATOMIC_SMAX;
+    bool value_signed = typed ? element == SHADOW_ELEMENT_SINT : op_signed;
+    const char* type = value_signed ? "int" : "uint";
+    const char* prefix = typed ? "" : fmt(t, "%s.", buf);
+    const char* dest = typed ? fmt(t, "%s[%s]", buf, addr) : addr;
+    const char* cond = exec_cond(t);
+    if (typed) {
+        emit(t, "uint count_; %s.GetDimensions(count_);", buf);
+        cond = fmt(t, "%s && (a_ & 3u) == 0u && %s < count_", cond, addr);
+    }
+    const char* val = value_signed ? fmt(t, "(int)%s", d0) : d0;
+    bool minmax = in.op >= OP_BUFFER_ATOMIC_SMIN && in.op <= OP_BUFFER_ATOMIC_UMAX;
+    bool cas_minmax = typed && minmax && value_signed != op_signed;
     if (in.op == OP_BUFFER_ATOMIC_CMPSWAP) {
         const char* d1 = vgpr(t, in.dst[0].reg + 1);
+        const char* cmp = value_signed ? fmt(t, "(int)%s", d1) : d1;
         if (rtn)
-            emit(t, "uint o_ = 0u; if (%s) %s.InterlockedCompareExchange(%s, %s, %s, o_);", exec_cond(t), buf,
-                 addr, d1, d0);
+            emit(t, "%s o_ = 0; if (%s) %sInterlockedCompareExchange(%s, %s, %s, o_);", type, cond,
+                 prefix, dest, cmp, val);
         else
-            emit(t, "if (%s) %s.InterlockedCompareStore(%s, %s, %s);", exec_cond(t), buf, addr, d1, d0);
-    } else if (in.op == OP_BUFFER_ATOMIC_INC || in.op == OP_BUFFER_ATOMIC_DEC) {
-        const char* next = in.op == OP_BUFFER_ATOMIC_INC
-                               ? fmt(t, "(cur_ >= %s ? 0u : cur_ + 1u)", d0)
-                               : fmt(t, "((cur_ == 0u || cur_ > %s) ? %s : cur_ - 1u)", d0, d0);
+            emit(t, "if (%s) %sInterlockedCompareStore(%s, %s, %s);", cond, prefix, dest, cmp, val);
+    } else if (cas_minmax || in.op == OP_BUFFER_ATOMIC_INC || in.op == OP_BUFFER_ATOMIC_DEC) {
+        const char* next;
+        if (cas_minmax)
+            next = fmt(t, "(uint)%s(%scur_, %s%s)", in.op <= OP_BUFFER_ATOMIC_UMIN ? "min" : "max",
+                       op_signed ? "(int)" : "", op_signed ? "(int)" : "", d0);
+        else if (in.op == OP_BUFFER_ATOMIC_INC)
+            next = fmt(t, "(cur_ >= %s ? 0u : cur_ + 1u)", d0);
+        else
+            next = fmt(t, "((cur_ == 0u || cur_ > %s) ? %s : cur_ - 1u)", d0, d0);
+        // A zero guess needs no typed UAV load. Test the returned bits and retry on collision.
+        const char* start = typed ? "0u" : fmt(t, "%s.Load(%s)", buf, addr);
+        const char* cast = value_signed ? "(int)" : "";
         emit(t,
-             "uint o_ = 0u; if (%s) { uint cur_ = %s.Load(%s), prev_ = 0u; [allow_uav_condition] do { "
-             "uint nxt_ = %s; %s.InterlockedCompareExchange(%s, cur_, nxt_, prev_); if (prev_ == cur_) { o_ "
-             "= cur_; break; } cur_ = prev_; } while (true); }",
-             exec_cond(t), buf, addr, next, buf, addr);
+             "%s o_ = 0; if (%s) { uint cur_ = %s; [allow_uav_condition] do { "
+             "uint nxt_ = %s; %s prev_; %sInterlockedCompareExchange(%s, %scur_, %snxt_, prev_); "
+             "if ((uint)prev_ == cur_) { o_ = prev_; break; } cur_ = (uint)prev_; } while (true); }",
+             type, cond, start, next, type, prefix, dest, cast, cast);
     } else if (in.op == OP_BUFFER_ATOMIC_SWAP) {
-        emit(t, "uint o_ = 0u; if (%s) %s.InterlockedExchange(%s, %s, o_);", exec_cond(t), buf, addr, d0);
+        emit(t, "%s o_ = 0; if (%s) %sInterlockedExchange(%s, %s, o_);", type, cond, prefix, dest, val);
     } else {
         const char* fn = nullptr;
-        const char* val = d0;
         switch (in.op) {
         case OP_BUFFER_ATOMIC_ADD:
             fn = "InterlockedAdd";
             break;
         case OP_BUFFER_ATOMIC_SUB:
             fn = "InterlockedAdd";
-            val = fmt(t, "(uint)(-(int)%s)", d0);
+            val = fmt(t, "%s(0u - %s)", value_signed ? "(int)" : "", d0);
             break;
         case OP_BUFFER_ATOMIC_SMIN:
             fn = "InterlockedMin";
-            val = fmt(t, "(int)%s", d0);
             break;
         case OP_BUFFER_ATOMIC_UMIN:
             fn = "InterlockedMin";
             break;
         case OP_BUFFER_ATOMIC_SMAX:
             fn = "InterlockedMax";
-            val = fmt(t, "(int)%s", d0);
             break;
         case OP_BUFFER_ATOMIC_UMAX:
             fn = "InterlockedMax";
@@ -831,13 +851,12 @@ static bool emit_buffer_atomic(Translator& t, const RdnaInst& in, const char* bu
             return false;
         }
         if (rtn)
-            emit(t, "%s o_ = %s; if (%s) %s.%s(%s, %s, o_);", is_signed ? "int" : "uint",
-                 is_signed ? "0" : "0u", exec_cond(t), buf, fn, addr, val);
+            emit(t, "%s o_ = 0; if (%s) %s%s(%s, %s, o_);", type, cond, prefix, fn, dest, val);
         else
-            emit(t, "if (%s) %s.%s(%s, %s);", exec_cond(t), buf, fn, addr, val);
+            emit(t, "if (%s) %s%s(%s, %s);", cond, prefix, fn, dest, val);
     }
     if (rtn)
-        write_vgpr(t, in, in.dst[0].reg, is_signed ? "(uint)o_" : "o_");
+        write_vgpr(t, in, in.dst[0].reg, value_signed ? "(uint)o_" : "o_");
     return true;
 }
 
@@ -1249,7 +1268,7 @@ bool emit_fetch_subroutine(Translator& t, const RdnaInst& in) {
 // `address` computes into a_.
 static bool emit_heap_buffer_access(Translator& t, const RdnaInst& in, bool read_write,
                                     const char* heap_index, const char* element, const char* address,
-                                    u32 dwords, u32 comps) {
+                                    u32 dwords, u32 comps, u32 rsrc) {
     bool store = is_store(in.op);
     bool d16 = is_d16_format(in.op);
     if (comps) {
@@ -1288,11 +1307,30 @@ static bool emit_heap_buffer_access(Translator& t, const RdnaInst& in, bool read
         }
         return true;
     }
+    if (is_buffer_atomic(in.op)) {
+        emit(t, "%s", address);
+        emit(t, "switch (%s & 0x%xu) {", shadow_kind_dword(t, rsrc),
+             SHADER_SHADOW_BUFFER_R32 | (SHADER_SHADOW_ELEMENT_MASK << SHADER_SHADOW_ELEMENT_SHIFT));
+        for (u32 i = 0; i < 2; i++) {
+            ShadowElement type = i ? SHADOW_ELEMENT_SINT : SHADOW_ELEMENT_UINT;
+            emit(t, "case 0x%xu: {", SHADER_SHADOW_BUFFER_R32 | ((u32)type << SHADER_SHADOW_ELEMENT_SHIFT));
+            emit(t, "%sRWBuffer<%s> b_ = ResourceDescriptorHeap[%s];", coherence(t), i ? "int" : "uint",
+                 heap_index);
+            emit(t, "uint at_ = a_ >> 2u;");
+            if (!emit_buffer_atomic(t, in, "b_", "at_", type))
+                return false;
+            emit(t, "break; }");
+        }
+        emit(t, "default: {");
+        emit(t, "%sRWByteAddressBuffer b_ = ResourceDescriptorHeap[%s];", coherence(t), heap_index);
+        if (!emit_buffer_atomic(t, in, "b_", "a_"))
+            return false;
+        emit(t, "break; } }");
+        return true;
+    }
     emit(t, "%s%s b_ = ResourceDescriptorHeap[%s];", read_write ? coherence(t) : "",
          read_write ? "RWByteAddressBuffer" : "ByteAddressBuffer", heap_index);
     emit(t, "%s", address);
-    if (is_buffer_atomic(in.op))
-        return emit_buffer_atomic(t, in, "b_", "a_");
     if (in.enc == ENC_MTBUF)
         return emit_mtbuf_access(t, in, "b_", "a_", store);
     if (store) {
@@ -1508,7 +1546,7 @@ static bool emit_buffer(Translator& t, const RdnaInst& in) {
         emit(t, "{");
         t.depth++;
         for (ViewPass v = view_begin(access, rsrc); view_next(t, v);)
-            if (!emit_heap_buffer_access(t, in, v.read_write, heap_index, element, address, dwords, comps))
+            if (!emit_heap_buffer_access(t, in, v.read_write, heap_index, element, address, dwords, comps, rsrc))
                 return false;
         t.depth--;
         emit(t, "}");
@@ -3163,6 +3201,8 @@ bool follows_fence(const Translator& t, u32 i, bool group_barrier) {
 }
 
 bool emit_memory(Translator& t, const RdnaInst& in) {
+    if (in.op == OP_DS_NOP)
+        return true;
     if (stores_data(in) && !check_stored_registers(t, in, in.dst[0]))
         return false;
     if (in.enc == ENC_DS &&

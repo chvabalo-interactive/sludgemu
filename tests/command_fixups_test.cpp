@@ -154,8 +154,34 @@ static void test_timestamps() {
     CHECK(timestamp_to_system(c, 123456789) == 123456789 + 100);
 }
 
+static void test_barrier_scopes() {
+    const auto none = D3D12_BARRIER_SYNC_NONE;
+    const auto all = D3D12_BARRIER_SYNC_ALL;
+    const auto copy = D3D12_BARRIER_SYNC_COPY;
+    const auto no_access = D3D12_BARRIER_ACCESS_NO_ACCESS;
+    const auto common = D3D12_BARRIER_ACCESS_COMMON;
+    const auto srv = D3D12_BARRIER_ACCESS_SHADER_RESOURCE;
+    CHECK(console_barrier_sync(none, no_access) == none);
+    CHECK(console_barrier_sync(none, common) == all);
+    CHECK(console_barrier_sync(none, srv) == all);
+    CHECK(console_barrier_sync(all | copy, srv) == all);
+    CHECK(console_barrier_sync(copy, common) == copy);
+
+    D3D12_TEXTURE_BARRIER b = {copy, none, D3D12_BARRIER_ACCESS_COPY_DEST, no_access,
+                               D3D12_BARRIER_LAYOUT_COPY_DEST, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE};
+    console_barrier_before_injected_read(&b);
+    CHECK(b.SyncAfter == all && b.AccessAfter == common);
+    CHECK(b.SyncBefore == copy && b.AccessBefore == D3D12_BARRIER_ACCESS_COPY_DEST);
+    CHECK(b.LayoutAfter == D3D12_BARRIER_LAYOUT_SHADER_RESOURCE);
+    b.SyncAfter = D3D12_BARRIER_SYNC_PIXEL_SHADING;
+    b.AccessAfter = srv;
+    console_barrier_before_injected_read(&b);
+    CHECK(b.SyncAfter == D3D12_BARRIER_SYNC_PIXEL_SHADING && b.AccessAfter == srv);
+}
+
 void test_command_fixups() {
     test_syncs();
+    test_barrier_scopes();
     test_clear_flags();
     test_samplers();
     test_query_runs();

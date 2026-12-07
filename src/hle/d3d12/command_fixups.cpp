@@ -19,6 +19,21 @@ bool console_flush_needs_barrier(u32 flush_flags) {
     return (flush_flags & ~FLUSH_NO_DESKTOP_EFFECT) != 0;
 }
 
+// Same scope invariants as LARP's enhanced-barrier normalization (vanya890, fb2674c, GPL-3.0-or-later).
+D3D12_BARRIER_SYNC console_barrier_sync(D3D12_BARRIER_SYNC sync, D3D12_BARRIER_ACCESS access) {
+    if ((sync & D3D12_BARRIER_SYNC_ALL) ||
+        (sync == D3D12_BARRIER_SYNC_NONE && access != D3D12_BARRIER_ACCESS_NO_ACCESS))
+        return D3D12_BARRIER_SYNC_ALL;
+    return sync;
+}
+
+void console_barrier_before_injected_read(D3D12_TEXTURE_BARRIER* barrier) {
+    if (barrier->SyncAfter == D3D12_BARRIER_SYNC_NONE) {
+        barrier->SyncAfter = D3D12_BARRIER_SYNC_ALL;
+        barrier->AccessAfter = D3D12_BARRIER_ACCESS_COMMON;
+    }
+}
+
 D3D12_CLEAR_FLAGS console_clear_flags(u32 flags) {
     return (D3D12_CLEAR_FLAGS)(flags & (D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL));
 }

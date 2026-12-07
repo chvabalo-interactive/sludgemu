@@ -1408,8 +1408,14 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
             attempt > 0 || ((!pipeline_store_has(key) || !store_loads_fast() ||
                              (pso->mesh && !graphics_pipeline_mesh_cached())) &&
                             !small_urgent_graphics);
-        if (admitted)
+        if (admitted) {
+            u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
+            ProfActivityGuard act("PipelineAdmission", key);
             pipeline_compile_begin(compile_priority, &want);
+            if (t0)
+                prof_record(PROF_PSO_ADMISSION, prof_qpc_to_us(prof_now_qpc() - t0), key, "wait",
+                            "PipelineAdmission");
+        }
         if (admitted && (v->held || v->front))
             variant_arm_stall(v);
 
@@ -1421,8 +1427,16 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
             u32 iso_ms = 0;
             bool ran = false;
             {
+                u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
                 ProfActivityGuard act("IsolatedComputePipelineState", key);
                 ran = compile_compute_isolated(pso, key, serialized, &iso_status, &iso_ms);
+                if (t0) {
+                    // This includes waiting for a helper slot, process startup, and result handoff.
+                    prof_record(PROF_PSO_ISOLATED_WALL, prof_qpc_to_us(prof_now_qpc() - t0), key, "pso",
+                                "IsolatedComputeWall");
+                    if (ran && (iso_status == WARM_MADE || iso_ms))
+                        prof_record(PROF_PSO_ISOLATED_DRIVER, (u64)iso_ms * 1000, key);
+                }
             }
             if (ran && iso_status == WARM_MADE) {
                 pipeline_store_note(key);
@@ -1446,7 +1460,6 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
                                      pso->programs[0]->binary.dxil_size);
                 u64 what[2] = {shader_cache_generation(), gpu_driver_fingerprint()};
                 warm_log_mark_bad(shader_cache_folder(), book_hash(what, sizeof(what)), key);
-                prof_record(PROF_PSO_COMPUTE_COLD, (u64)iso_ms * 1000ull, key, "pso", "IsolatedComputeFailed");
                 return nullptr;
             } else if (ran && iso_status == WARM_LATER) {
                 if (admitted)

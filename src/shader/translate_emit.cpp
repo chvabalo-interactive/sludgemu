@@ -1136,6 +1136,14 @@ static const char k_preamble[] =
     "float mul_legacy(float a, float b) { return (a == 0.0f || b == 0.0f) ? 0.0f : a * b; }\n"
     "uint f32_to_u32(float f) { return f != f ? 0u : f >= 4294967296.0f ? 0xffffffffu : f <= 0.0f ? 0u : "
     "(uint)f; }\n"
+    // Match the IR conversion: clamp before rounding, and test subnormals without host float math.
+    "uint f32_to_u8(uint bits, uint mode) {\n"
+    "    bits = bits <= 0x7f800000u ? bits : 0u;\n"
+    "    float v = asfloat(min(bits, 0x437f0000u));\n"
+    "    uint rnd = mode & 3u;\n"
+    "    float up = bits < 0x00800000u ? (bits != 0u && (mode & 16u) != 0u ? 1.0f : 0.0f) : ceil(v);\n"
+    "    return (uint)(rnd == 0u ? round(v) : rnd == 1u ? up : v);\n"
+    "}\n"
     "int f32_to_i32(float f) { return f != f ? 0 : f >= 2147483648.0f ? 2147483647 : f <= -2147483648.0f ? "
     "(-2147483647 - 1) : (int)f; }\n"
     "uint bfe_u32(uint v, uint o, uint w) { o &= 31u; w &= 31u; return w == 0u ? 0u : (v >> o) & ((1u << w) "
@@ -1885,8 +1893,9 @@ void emit_program(Translator& t) {
     if (t.info->stage == SHADER_MESH) {
         if (!check_mesh_program(t))
             return;
-        // Desktop mesh shader output limits (matches ti_mesh_check in translate_ir_mesh.cpp): fail before
-        // invoking DXC instead of spending seconds compiling a shader guaranteed to fail DXIL validation.
+        // Desktop mesh shader output limits (mesh_output_bytes; ti_mesh_check measures the IR front end's
+        // the same way): fail before invoking DXC instead of spending seconds compiling a shader its
+        // validation refuses.
         u32 rows = 1, scalars = 4; // SV_Position
         for (u32 i = 0; i < 32; i++)
             if (t.out->vs_param_mask & (1u << i)) {
@@ -1911,10 +1920,12 @@ void emit_program(Translator& t) {
             }
         }
         rows += dist_rows;
-        u32 bytes = scalars * 4 * t.info->mesh_max_vertices;
-        if (rows > 32 || bytes > 32768) {
-            translator_fail(t, "mesh outputs of %u rows, %u bytes per group: more than a desktop mesh shader has",
-                            rows, bytes);
+        u32 bytes = mesh_output_bytes(scalars, t.info->mesh_max_vertices);
+        if (rows > DESKTOP_MAX_MESH_OUTPUT_ROWS || bytes > DESKTOP_MAX_MESH_OUTPUT_BYTES) {
+            translator_fail(t,
+                            "mesh outputs of %u rows, %u components x %u vertices (%u bytes per group): more "
+                            "than a desktop mesh shader has",
+                            rows, scalars, t.info->mesh_max_vertices, bytes);
             return;
         }
     }

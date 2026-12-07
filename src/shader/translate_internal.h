@@ -587,6 +587,12 @@ bool sgpr_is_mask(Translator& t, u32 reg);
 u32 lane_mask_part(const Translator& t);
 
 bool is_scalar_register(const RdnaOperand& o); // SGPRs and special registers below 128 but null
+// Some graphics operands represent one predicate per host lane rather than a numeric dword.
+inline bool graphics_mask_operand(Translator& t, const RdnaOperand& o) {
+    if (o.kind == OPND_VGPR)
+        return tag_kind(t.tags.vgpr[o.reg & 255]) == TAG_MASK;
+    return is_scalar_register(o) && sgpr_is_mask(t, o.reg);
+}
 // Exact lanes: instructions emitted once for the console wave. Scalar ones, and vector ones reaching
 // across lanes in ways one half at a time can't (they name both halves themselves).
 bool whole_wave(const Translator& t, const RdnaInst& in);
@@ -639,6 +645,16 @@ DistanceArray distance_array(u32 mask);
 
 // Desktop mesh groups have 28 KiB of group shared memory.
 #define DESKTOP_MAX_MESH_LDS_BYTES 28672
+
+// Desktop mesh shader output limits (DirectX-Specs MeshShader.md, checked by DXIL validation as
+// SmMeshVSigRowCount / SmMeshShaderOutputSize): 32 vertex signature rows, and 4 bytes per declared
+// vertex component times the vertex count rounded up to a multiple of 32, plus the same for per-primitive
+// components (translated programs declare none), within 32 KiB.
+#define DESKTOP_MAX_MESH_OUTPUT_ROWS  32
+#define DESKTOP_MAX_MESH_OUTPUT_BYTES 32768
+inline u32 mesh_output_bytes(u32 vertex_components, u32 vertices) {
+    return 4u * vertex_components * ((vertices + 31u) & ~31u);
+}
 
 // What a translated mesh program needs that only emission finds out (exports, the input registers it
 // reads, its group shared memory), from t.position_exported, t.mesh_primitive_exported, t.vgpr_used and

@@ -426,6 +426,8 @@ usize rdna_disassemble(const RdnaInst& in, char* out, usize size) {
         break;
     }
     case ENC_DS: {
+        if (in.op == OP_DS_NOP)
+            break;
         bool read = in.dst[0].kind == OPND_VGPR &&
                     (strstr(rdna_op_name(in.op), "read") || strstr(rdna_op_name(in.op), "rtn") ||
                      strstr(rdna_op_name(in.op), "permute") || in.op == OP_DS_SWIZZLE_B32 ||
@@ -440,7 +442,7 @@ usize rdna_disassemble(const RdnaInst& in, char* out, usize size) {
         }
         if (in.op != OP_DS_APPEND && in.op != OP_DS_CONSUME)
             put_operand(t, in.src[0]);
-        if (data && in.op != OP_DS_NOP) {
+        if (data) {
             t.put(", ");
             put_operand(t, in.src[1]);
             if (data2 && !strstr(rdna_op_name(in.op), "read")) {
