@@ -707,7 +707,7 @@ static s32 pc_pool_of(Translator& t, const RdnaInst& in, bool* dynamic) {
         u32 reg = vector ? in.src[0].reg : in.src[2].reg;
         Tag lo = vector ? s.vgpr[reg & 255] : s.sgpr[reg & 127];
         Tag hi = vector ? s.vgpr[(reg + 1) & 255] : s.sgpr[(reg + 1) & 127];
-        if (in.op < OP_GLOBAL_LOAD_DWORD || in.op > OP_GLOBAL_LOAD_DWORDX3 || tag_kind(lo) != TAG_PC ||
+        if (in.op < OP_GLOBAL_LOAD_UBYTE || in.op > OP_GLOBAL_LOAD_DWORDX3 || tag_kind(lo) != TAG_PC ||
             tag_kind(hi) == TAG_ROOT_HI)
             return -1;
         *dynamic = true;
@@ -2336,14 +2336,16 @@ static bool emit_image(IrTranslator& x, const RdnaInst& in) {
         translator_fail(t, "%s at 0x%x: address layout mismatch", rdna_op_name(in.op), in.offset);
         return false;
     }
-    // Cube arrays sampled through the 2D array dimension (layer = cube index * 8 + face): only a v_cubeid
-    // face with an index folded in says so for certain.
+    // Cube arrays sampled through the 2D array dimension (layer = cube index * 8 + face): the hardware
+    // samples by the descriptor's type, a cube here, as only a v_cubeid face with an index folded in says
+    // for certain. The address is laid out as a cube's (the same coordinates and gradients), so the
+    // instruction is the cube one.
     if (m.dim == DIM_2D_ARRAY && !m.a16 && (form.sample || form.gather || in.op == OP_IMAGE_GET_LOD)) {
         Tag layer = t.tags.vgpr[addr.regs[a.coord_at + 2] & 255];
         if (tag_kind(layer) == TAG_CUBE_FACE && tag_payload(layer) == 1) {
-            translator_fail(t, "%s at 0x%x: cube array sampling through the 2D array dimension",
-                            rdna_op_name(in.op), in.offset);
-            return false;
+            RdnaInst cube = in;
+            cube.mem.dim = DIM_CUBE;
+            return emit_image(x, cube);
         }
     }
     // Texel offsets: 6-bit signed fields at bits 0, 8 and 16 of a register whose value is known.
@@ -2796,7 +2798,7 @@ static bool emit_directory_global(IrTranslator& x, const RdnaInst& in) {
 // (see emit_code_global in translate_memory.cpp).
 static bool emit_code_global(IrTranslator& x, const RdnaInst& in) {
     Translator& t = x.t;
-    s32 pool = in.op >= OP_GLOBAL_LOAD_DWORD && in.op <= OP_GLOBAL_LOAD_DWORDX3 ? register_code_pool(t) : -1;
+    s32 pool = in.op >= OP_GLOBAL_LOAD_UBYTE && in.op <= OP_GLOBAL_LOAD_DWORDX3 ? register_code_pool(t) : -1;
     if (pool < 0) {
         translator_fail(t, "%s at 0x%x from a code address", rdna_op_name(in.op), in.offset);
         return false;
@@ -2805,8 +2807,21 @@ static bool emit_code_global(IrTranslator& x, const RdnaInst& in) {
     IrVal address = ti_vgpr_data(x, in.src[0].reg);
     if (saddr.kind == OPND_SGPR)
         address = x.add(ti_sgpr(x, saddr.reg), address);
-    IrVal index = x.lshri(x.sub(x.add(address, x.k((u32)in.mem.offset)), x.k(t.pc_pools[pool].base_off)), 2);
+    IrVal byte = x.sub(x.add(address, x.k((u32)in.mem.offset)), x.k(t.pc_pools[pool].base_off));
+    IrVal index = x.lshri(byte, 2);
     IrVal values[4];
+    if (in.op < OP_GLOBAL_LOAD_DWORD) {
+        // Bytes and halves (aligned ones never cross a dword): from the dword holding them.
+        if (!pc_values(x, in, pool, index, 1, values))
+            return false;
+        bool half = in.op == OP_GLOBAL_LOAD_USHORT || in.op == OP_GLOBAL_LOAD_SSHORT;
+        bool sign = in.op == OP_GLOBAL_LOAD_SBYTE || in.op == OP_GLOBAL_LOAD_SSHORT;
+        u32 bits = half ? 16 : 8;
+        IrVal v = x.shl(values[0], x.sub(x.k(32 - bits), x.shli(x.band(byte, x.k(3)), 3)));
+        v = sign ? x.ashr(v, x.k(32 - bits)) : x.lshr(v, x.k(32 - bits));
+        ti_write_vgpr(x, in, in.dst[0].reg, v);
+        return true;
+    }
     if (!pc_values(x, in, pool, index, in.dst[0].count, values))
         return false;
     for (u32 i = 0; i < in.dst[0].count; i++)

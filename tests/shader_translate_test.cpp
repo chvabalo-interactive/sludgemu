@@ -585,6 +585,19 @@ static void test_changed_descriptors() {
         CHECK(error_has("sampler changed after loading"));
     }
     {
+        // Loaded on one path, other data in all of its dwords on the other (as waterfall loops leave it on
+        // paths skipping the access): the loaded sampler.
+        Asm a = {};
+        load_descriptors(a, true);
+        a.sopc(SOPC_CMP_EQ_U32, 0, ZERO);
+        a.sopp(SOPP_CBRANCH_SCC0, 4);
+        for (u32 i = 0; i < 4; i++)
+            a.sop2(SOP2_LSHL_B32, 16 + i, 0, ZERO + 1);
+        sample(a, 16);
+        a.end();
+        CHECK(translate(a, info));
+    }
+    {
         Asm a = {};
         load_descriptors(a, true);
         a.sop2(SOP2_OR_B32, 13, 13, LIT, 0x1000u); // read from the shadow, then a value

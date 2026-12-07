@@ -1023,6 +1023,19 @@ static IrVal norm_f16(IrTranslator& x, IrVal h, bool is_signed) {
 
 // AMD RDNA 2 ISA §6.2.1, §6.4 and VOP1 opcode 15. Use integer bits so the host's
 // FP64 support and FP32 denormal mode cannot affect the conversion.
+// A 64-bit float operand as a double, with its modifiers (a literal is the high dword, as for any 64-bit
+// float operand).
+static IrVal f64_source(IrTranslator& x, const RdnaInst& in, u32 j) {
+    const RdnaOperand& src = in.src[j];
+    IrVal lo = src.kind == OPND_LITERAL ? x.k(0) : ti_src_u32(x, in, j, TYPE_64, 0);
+    IrVal hi = src.kind == OPND_LITERAL ? x.k(src.value) : ti_src_u32(x, in, j, TYPE_64, 1);
+    if (src.abs)
+        hi = x.band(hi, x.k(0x7FFFFFFFu));
+    if (src.neg)
+        hi = x.bxor(hi, x.k(0x80000000u));
+    return ir_cast(x.m, IR_BITCAST, IR_F64, x.wide(lo, hi));
+}
+
 static IrVal narrow_f64(IrTranslator& x, const RdnaInst& in) {
     const RdnaOperand& src = in.src[0];
     IrVal lo = src.kind == OPND_LITERAL ? x.k(0) : ti_src_u32(x, in, 0, TYPE_64, 0);
@@ -1407,6 +1420,13 @@ static bool emit_readlane_wave64(IrTranslator& x, const RdnaInst& in) {
     u32 lane;
     RdnaOp combine = OP_INVALID;
     if (!constant_lane(t, in.src[1], &lane)) {
+        // A lane found in a mask is one of the desktop wave (its masks hold its lanes alone); wrapped as
+        // the hardware wraps lane numbers, for the -1 of an empty mask.
+        if (in.src[1].kind == OPND_SGPR && sgpr_lane_index(t.tags, in.src[1].reg)) {
+            IrVal last = x.sub(ir_dxop(x.m, DXOP_WaveGetLaneCount, IR_VOID, nullptr, 0), x.k(1));
+            ti_write_sgpr(x, in.dst[0], 0, ti_read_lane(x, u(x, in, 0), x.band(u(x, in, 1), last)));
+            return true;
+        }
         translator_fail(t, "%s of a lane chosen at run time in a wave64 program at 0x%x", rdna_op_name(in.op),
                         in.offset);
         return false;
@@ -1420,9 +1440,20 @@ static bool emit_readlane_wave64(IrTranslator& x, const RdnaInst& in) {
         return true;
     }
     if (!wave64_reduction_read(t, t.inst_index, &combine)) {
-        translator_fail(t, "%s of lane %u in a wave64 program at 0x%x: not a reduction's result",
-                        rdna_op_name(in.op), lane, in.offset);
-        return false;
+        // Other whole-wave steps: the lane itself on a desktop wave of 64, on one of 32 what it combined
+        // from the low lanes (wave64_upper_read).
+        UpperLaneRead upper;
+        if (!wave64_upper_read(t, t.inst_index, &upper)) {
+            translator_fail(t, "%s of lane %u in a wave64 program at 0x%x: not a reduction's result",
+                            rdna_op_name(in.op), lane, in.offset);
+            return false;
+        }
+        IrVal v = u(x, in, 0);
+        IrVal count = ir_dxop(x.m, DXOP_WaveGetLaneCount, IR_VOID, nullptr, 0);
+        IrVal own = ti_read_lane(x, v, x.band(x.k(lane), x.sub(count, x.k(1))));
+        IrVal low = upper.identity ? x.k(upper.value) : ti_read_lane(x, v, x.k(upper.lane));
+        ti_write_sgpr(x, in.dst[0], 0, x.sel(x.icmp(IR_ICMP_UGT, count, x.k(lane)), own, low));
+        return true;
     }
     IrVal v = u(x, in, 0), value = IR_NONE;
     switch (combine) {
@@ -1775,6 +1806,17 @@ static bool emit_vector(IrTranslator& x, const RdnaInst& in) {
         }
         vwrite(x, in, narrow_f64(x, in));
         return true;
+    case OP_V_ADD_F64: {
+        // The desktop's double add rounds to nearest even (MODE's double rounding isn't followed).
+        if (in.has_dpp || in.has_sdwa || in.omod || in.clamp || in.op_sel) {
+            translator_fail(t, "%s with unsupported modifiers", rdna_op_name(in.op));
+            return false;
+        }
+        IrVal r = ir_cast(x.m, IR_BITCAST, IR_I64, x.fadd(f64_source(x, in, 0), f64_source(x, in, 1)));
+        ti_write_vgpr(x, in, in.dst[0].reg, x.trunc(r));
+        ti_write_vgpr(x, in, in.dst[0].reg + 1, x.hi32(r));
+        return true;
+    }
     case OP_V_CVT_PKRTZ_F16_F32:
         // Always toward zero, whatever MODE says.
         vwrite(x, in, x.bor(ti_f16_bits(x, f(x, in, 0), true), x.shli(ti_f16_bits(x, f(x, in, 1), true), 16u)));
