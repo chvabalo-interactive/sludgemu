@@ -30,6 +30,18 @@ bool gpu_translate_contiguous(u64 address, u64 size, bool bind, GpuAddress* out)
 // can read title memory themselves rather than pin a whole chunk for the GPU.
 bool gpu_translate_open(u64 address, u64 size, GpuAddress* out);
 
+// Maximum number of 256 MiB physical chunk windows that fl=0x3 alias routing may open (guards WDDM
+// shared GPU memory on 16 GiB hosts; chunks already open always have 0 MiB incremental cost).
+#define GPU_ALIAS_CHUNK_WINDOW_CAP 8u
+
+bool gpu_window_chunk_open(u32 chunk);
+u32 gpu_window_chunk_count();
+
+// Translates a placeholder range whose frames are already bound and contiguous in one physical chunk
+// directly through that chunk's linear window, WITHOUT calling mem_prepare() or binding unbound frames.
+// Opens the chunk window only if `allow_open_chunk` is true and gpu_window_chunk_count() < cap.
+bool gpu_translate_bound_physical(u64 address, u64 size, bool allow_open_chunk, GpuAddress* out);
+
 // The window translation already made for `address`, without making one: false if there is none.
 bool gpu_window_find(u64 address, GpuAddress* out);
 

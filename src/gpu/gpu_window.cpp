@@ -194,6 +194,7 @@ struct ChunkWindow {
 };
 
 static ChunkWindow* g_chunk_windows = nullptr;
+static volatile long g_chunk_window_count = 0;
 static SRWLOCK g_chunk_lock = SRWLOCK_INIT;
 
 // Opens the chunk's window if it isn't open yet and `open` is set.
@@ -213,6 +214,7 @@ static const ChunkWindow* chunk_window(u32 chunk, void* chunk_view, bool open) {
             if (w->buffer) {
                 w->desktop_address = w->buffer->GetGPUVirtualAddress();
                 gpu_set_name(w->buffer, "window over physical memory chunk %u", chunk);
+                InterlockedIncrement(&g_chunk_window_count);
             }
         } else {
             gpu_device_lost(hr);
@@ -380,6 +382,72 @@ bool gpu_translate_contiguous(u64 address, u64 size, bool bind, GpuAddress* out)
 
 bool gpu_translate_open(u64 address, u64 size, GpuAddress* out) {
     return translate(address, size, true, false, false, out);
+}
+
+bool gpu_window_chunk_open(u32 chunk) {
+    AcquireSRWLockShared(&g_chunk_lock);
+    bool is_open =
+        g_chunk_windows && chunk < mem_physical_chunk_count() && g_chunk_windows[chunk].buffer != nullptr;
+    ReleaseSRWLockShared(&g_chunk_lock);
+    return is_open;
+}
+
+u32 gpu_window_chunk_count() {
+    return (u32)g_chunk_window_count;
+}
+
+bool gpu_translate_bound_physical(u64 address, u64 size, bool allow_open_chunk, GpuAddress* out) {
+    if (size == 0)
+        size = 1;
+    AcquireSRWLockShared(&g_windows.lock);
+    const Window* w = find_window(address);
+    bool ok = w && size <= w->end - address;
+    if (ok)
+        fill(w, address, out);
+    ReleaseSRWLockShared(&g_windows.lock);
+    if (ok)
+        return true;
+
+    MemBlock block;
+    if (!mem_bound_physical_block((const void*)address, size, &block))
+        return false;
+    block = window_extent(block, address, size);
+
+    u32 chunk;
+    u64 chunk_offset;
+    if (!mem_linear_location(block.host, &chunk, &chunk_offset))
+        return false;
+    bool open_chunk =
+        allow_open_chunk && (gpu_window_chunk_open(chunk) || gpu_window_chunk_count() < GPU_ALIAS_CHUNK_WINDOW_CAP);
+    const ChunkWindow* cw = chunk_window(chunk, block.host - chunk_offset, open_chunk);
+    if (!cw)
+        return false;
+
+    Window entry = {(u64)block.base, (u64)block.base + block.size, cw->desktop_address + chunk_offset,
+                    cw->buffer,      chunk_offset,                 false};
+
+    AcquireSRWLockExclusive(&g_windows.lock);
+    w = find_window(address);
+    if (!(w && size <= w->end - address)) {
+        if (g_windows.list.count == g_windows.list.capacity) {
+            u32 capacity = g_windows.list.capacity ? g_windows.list.capacity * 2 : 64;
+            Window* grown = (Window*)realloc(g_windows.list.entries, capacity * sizeof(Window));
+            if (!grown)
+                FATAL("out of memory tracking GPU windows");
+            g_windows.list.entries = grown;
+            g_windows.list.capacity = capacity;
+        }
+        remove_windows_locked(entry.base, entry.end, false);
+        u32 at = windows_at_or_below(entry.base);
+        memmove(&g_windows.list.entries[at + 1], &g_windows.list.entries[at],
+                (g_windows.list.count - at) * sizeof(Window));
+        g_windows.list.entries[at] = entry;
+        g_windows.list.count++;
+        w = &g_windows.list.entries[at];
+    }
+    fill(w, address, out);
+    ReleaseSRWLockExclusive(&g_windows.lock);
+    return true;
 }
 
 // Title mappings changed: translations over those pages may lead to the wrong frames, or memory

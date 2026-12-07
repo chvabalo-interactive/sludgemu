@@ -167,6 +167,11 @@ struct MemBlock {
 // The block holding `addr`. False if `addr` isn't tracked or isn't mapped.
 bool mem_backing_block(const void* addr, MemBlock* out);
 
+// Like mem_backing_block for placeholder ranges, without requiring CPU virtual backing (mem_prepare):
+// returns true if every page of [addr, addr + size) maps to an already-bound physical frame and those
+// frames are contiguous within a single physical memory chunk. Never binds unbound frames or maps views.
+bool mem_bound_physical_block(const void* addr, u64 size, MemBlock* out);
+
 // Host pointer to [va, va + size) inside a non-placeholder range (the section's host view, or `va`
 // itself for an ordinary virtual range): with `bind`, backs/commits lazy pages first; without `bind`,
 // returns nullptr if any host page in [va, va + size) isn't committed yet (never commits).

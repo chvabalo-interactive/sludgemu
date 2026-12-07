@@ -1683,6 +1683,69 @@ static void test_write_listener_client_and_many_reports() {
     mem_remove_write_listener(on_write_client1);
 }
 
+static void test_bound_physical_block() {
+    u64 f[4] = {};
+    CHECK(mem_physical_alloc(4, f));
+    u8* gpu_only = (u8*)mem_reserve_placeholder(6 * PAGE, {0, 0, 0}, MEM_RANGE_GPU, PAGE_READWRITE, 0);
+    u8* coherent = (u8*)mem_reserve_placeholder(4 * PAGE, {0, 0, 0}, MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS,
+                                                PAGE_READWRITE, 0);
+    CHECK(gpu_only != nullptr && coherent != nullptr);
+    if (gpu_only && coherent) {
+        // 1. Unmapped pages fail.
+        MemBlock blk = {};
+        CHECK(!mem_bound_physical_block(gpu_only, PAGE, &blk));
+
+        // 2. Map f[0..3] pending in fl=0x3 gpu_only and f[0..1] in fl=0x7 coherent.
+        CHECK(mem_map_physical(gpu_only, 4, f));
+        CHECK(mem_map_physical(coherent, 2, f));
+
+        // Unbound frames must fail and stay unbound.
+        CHECK(!mem_bound_physical_block(gpu_only, PAGE, &blk));
+        CHECK(!mem_physical_bound(f[0]) && !mem_physical_bound(f[1]));
+
+        // 3. Bind ONLY f[0..1] via coherent alias; f[2..3] stay unbound.
+        mem_prepare(coherent, 2 * PAGE);
+        coherent[0] = 0xAA;
+        coherent[PAGE] = 0xBB;
+        CHECK(mem_physical_bound(f[0]) && mem_physical_bound(f[1]));
+        CHECK(!mem_physical_bound(f[2]) && !mem_physical_bound(f[3]));
+
+        // 4. Query pending fl=0x3 range covering bound f[0..1]: succeeds without binding f[2..3].
+        u8* p0 = mem_physical_bound_ptr(f[0]);
+        u8* p1 = mem_physical_bound_ptr(f[1]);
+        CHECK(p0 != nullptr && p1 != nullptr);
+        if (p0 && p1 && p1 == p0 + PAGE) {
+            CHECK(mem_bound_physical_block(gpu_only, 2 * PAGE, &blk));
+            CHECK(blk.base == gpu_only && blk.size == 2 * PAGE && blk.host == p0);
+            CHECK(blk.host[0] == 0xAA && blk.host[PAGE] == 0xBB);
+        } else {
+            CHECK(mem_bound_physical_block(gpu_only, PAGE, &blk));
+            CHECK(blk.base == gpu_only && blk.size == PAGE && blk.host == p0 && blk.host[0] == 0xAA);
+        }
+        CHECK(!mem_physical_bound(f[2]) && !mem_physical_bound(f[3]));
+
+        // 5. Range reaching unbound f[2] must fail and keep f[2] unbound.
+        CHECK(!mem_bound_physical_block(gpu_only, 3 * PAGE, &blk));
+        CHECK(!mem_physical_bound(f[2]) && !mem_physical_bound(f[3]));
+
+        // 6. Non-contiguous order [f[1], f[0]] fails for 2 pages, succeeds for single page.
+        u64 rev[2] = {f[1], f[0]};
+        CHECK(mem_map_physical(gpu_only + 4 * PAGE, 2, rev));
+        CHECK(!mem_bound_physical_block(gpu_only + 4 * PAGE, 2 * PAGE, &blk));
+        CHECK(mem_bound_physical_block(gpu_only + 4 * PAGE, PAGE, &blk));
+        CHECK(blk.base == gpu_only + 4 * PAGE && blk.size == PAGE && blk.host == p1 && blk.host[0] == 0xBB);
+
+        CHECK(mem_release(coherent));
+        CHECK(mem_release(gpu_only));
+    } else {
+        if (coherent)
+            mem_release(coherent);
+        if (gpu_only)
+            mem_release(gpu_only);
+    }
+    mem_physical_free(4, f);
+}
+
 void test_xapu_decode();
 void test_xapu_convert();
 void test_xdsp();
@@ -1758,6 +1821,7 @@ int main(int argc, char** argv) {
     test_watch_hash_and_va_index();
     test_mapped_pages_and_direct_copy();
     test_write_listener_client_and_many_reports();
+    test_bound_physical_block();
     test_device_writes();
     test_shared_tiles();
     test_tile_classes();

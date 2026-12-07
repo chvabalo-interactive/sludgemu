@@ -530,6 +530,73 @@ bool mem_backing_block(const void* addr, MemBlock* out) {
     return ok;
 }
 
+bool mem_bound_physical_block(const void* addr, u64 size, MemBlock* out) {
+    if (!size)
+        size = 1;
+    u64 start = (u64)addr;
+    if (start + size < start)
+        return false;
+    bool ok = false;
+    AcquireSRWLockShared(&g_mem.range_lock);
+    RangeSlot* s = find_range_locked(addr);
+    if (s && (s->info.flags & MEM_RANGE_PLACEHOLDER) &&
+        (const u8*)addr + size <= s->info.base + s->info.size) {
+        u64 off = (u64)((const u8*)addr - s->info.base);
+        u32 first = (u32)(off >> MEM_PAGE_SHIFT);
+        u64 last_u64 = (off + size + MEM_PAGE_SIZE - 1) >> MEM_PAGE_SHIFT;
+        u32 total_pages = range_pages(s);
+        if (last_u64 > first && last_u64 <= total_pages) {
+            u32 last = (u32)last_u64;
+            AcquireSRWLockShared(&g_mem.phys_lock);
+            u32 real0 = MEM_INVALID_PFN;
+            u32 chunk = 0;
+            bool contig = true;
+            for (u32 p = first; p < last; p++) {
+                u32 id = frame_at_locked(s, p);
+                u32 real = id != MEM_INVALID_PFN ? g_mem.id_to_real[id] : MEM_INVALID_PFN;
+                if (real == MEM_INVALID_PFN) {
+                    contig = false;
+                    break;
+                }
+                if (p == first) {
+                    real0 = real;
+                    chunk = real / (u32)MEM_CHUNK_PAGES;
+                } else if (real != real0 + (p - first) || real / (u32)MEM_CHUNK_PAGES != chunk) {
+                    contig = false;
+                    break;
+                }
+            }
+            if (contig) {
+                u32 lo = first, hi = last;
+                const u32 max_span = 64; // coalesce up to 4 MiB of contiguous bound frames in O(1)
+                while (lo > 0 && hi - lo < max_span && real0 - (first - lo) > 0) {
+                    u32 id = frame_at_locked(s, lo - 1);
+                    u32 real = id != MEM_INVALID_PFN ? g_mem.id_to_real[id] : MEM_INVALID_PFN;
+                    u32 want = real0 - (first - lo) - 1;
+                    if (real != want || real / (u32)MEM_CHUNK_PAGES != chunk)
+                        break;
+                    lo--;
+                }
+                while (hi < total_pages && hi - lo < max_span) {
+                    u32 id = frame_at_locked(s, hi);
+                    u32 real = id != MEM_INVALID_PFN ? g_mem.id_to_real[id] : MEM_INVALID_PFN;
+                    u32 want = real0 + (hi - first);
+                    if (real != want || real / (u32)MEM_CHUNK_PAGES != chunk)
+                        break;
+                    hi++;
+                }
+                out->base = page_va(s, lo);
+                out->size = (u64)(hi - lo) << MEM_PAGE_SHIFT;
+                out->host = real_ptr(real0 - (first - lo));
+                ok = true;
+            }
+            ReleaseSRWLockShared(&g_mem.phys_lock);
+        }
+    }
+    ReleaseSRWLockShared(&g_mem.range_lock);
+    return ok;
+}
+
 u8* mem_backing_host_ptr(const void* va, u64 size, bool bind) {
     if (!size)
         return nullptr;

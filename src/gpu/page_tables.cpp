@@ -671,11 +671,71 @@ static bool page_ready(u32 entry, GpuAccess access) {
 // memory, buffers the GPU fills). One page of the first kind is enough: the CPU uses that buffer, and
 // tiles under the rest of it would have every CPU access after a GPU write copy the page back (the
 // window binds the other frames too, see gpu_translate). Page tables lock held.
-static bool prefers_window_ex(u64 address, u64 size, u32* miss_reason) {
+// Checks whether a GPU-only placeholder access (`fl=0x3`, without MEM_RANGE_CPU_ACCESS) covers
+// contiguous already-bound physical frames in one chunk that have a coherent CPU+GPU (`fl=0x7`) alias,
+// and whose chunk window is either already open or within GPU_ALIAS_CHUNK_WINDOW_CAP. Routing such
+// accesses directly through the chunk window keeps CPU and GPU coherent in host RAM without triggering
+// page-table on_taken GPU-drain stalls or binding any unbound frames.
+static bool fl0x3_bound_coherent_alias(u64 address, u64 size) {
+    MemBlock blk;
+    if (!mem_bound_physical_block((const void*)address, size, &blk))
+        return false;
+    u32 chunk;
+    u64 chunk_off;
+    if (!mem_linear_location(blk.host, &chunk, &chunk_off))
+        return false;
+    if (!gpu_window_chunk_open(chunk) && gpu_window_chunk_count() >= GPU_ALIAS_CHUNK_WINDOW_CAP)
+        return false;
+    u64 end = address + size;
+    bool has_coherent_alias = false;
+    for (u64 va = ALIGN_DOWN(address, MEM_PAGE_SIZE); va < end; va += MEM_PAGE_SIZE) {
+        MemRange mr;
+        if (!mem_query_range((const void*)va, &mr) || !(mr.flags & MEM_RANGE_PLACEHOLDER) ||
+            (mr.flags & MEM_RANGE_GPU_LOCAL))
+            return false;
+        if (!has_coherent_alias) {
+            u64 pfn = MEM_INVALID_PFN;
+            if (!mem_frames_at((const void*)va, 1, &pfn) || pfn == MEM_INVALID_PFN)
+                return false;
+            u64 vas[8];
+            u32 n = mem_frame_addresses(pfn, vas, ARRAY_COUNT(vas));
+            for (u32 k = 0; k < n && k < ARRAY_COUNT(vas); k++) {
+                if (vas[k] == va)
+                    continue;
+                MemRange ar;
+                if (mem_query_range((const void*)vas[k], &ar) &&
+                    (ar.flags & (MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS)) ==
+                        (MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS) &&
+                    !(ar.flags & MEM_RANGE_GPU_LOCAL)) {
+                    has_coherent_alias = true;
+                    break;
+                }
+            }
+        }
+        if (has_coherent_alias && end <= (u64)mr.base + mr.size)
+            return true;
+    }
+    return has_coherent_alias;
+}
+
+static bool prefers_window_ex(u64 address, u64 size, u32* miss_reason, bool* out_bound_only = nullptr) {
+    if (out_bound_only)
+        *out_bound_only = false;
     u32 reason = ROUTE_UNBOUND;
     for (u64 va = ALIGN_DOWN(address, MEM_PAGE_SIZE); va < address + size; va += MEM_PAGE_SIZE) {
         MemRange range;
-        if (!mem_query_range((const void*)va, &range) || !(range.flags & MEM_RANGE_CPU_ACCESS)) {
+        if (!mem_query_range((const void*)va, &range)) {
+            if (miss_reason)
+                *miss_reason = ROUTE_NO_CPU;
+            return false;
+        }
+        if (!(range.flags & MEM_RANGE_CPU_ACCESS)) {
+            if ((range.flags & MEM_RANGE_PLACEHOLDER) && !(range.flags & MEM_RANGE_GPU_LOCAL) &&
+                fl0x3_bound_coherent_alias(address, size)) {
+                if (out_bound_only)
+                    *out_bound_only = true;
+                return true;
+            }
             if (miss_reason)
                 *miss_reason = ROUTE_NO_CPU;
             return false;
@@ -734,7 +794,8 @@ bool gpu_translate(u64 address, u64 size, GpuAccess access, GpuAddress* out) {
     ReleaseSRWLockShared(&g_pt.lock);
     if (ready)
         return true;
-    if (windowed && gpu_translate_contiguous(address, size, false, out))
+    if (windowed && (gpu_translate_contiguous(address, size, false, out) ||
+                     gpu_translate_bound_physical(address, size, false, out)))
         return true;
 
     // Routed once per page, and for good: views made of either kind of address stay valid.
@@ -748,12 +809,17 @@ bool gpu_translate(u64 address, u64 size, GpuAccess access, GpuAddress* out) {
     }
     any_tiled = ok && (any_tiled || range_tiled(address, size));
     u32 miss_reason = ROUTE_OTHER;
-    bool prefer = ok && !any_tiled && prefers_window_ex(address, size, &miss_reason);
+    bool bound_only = false;
+    bool prefer = ok && !any_tiled && prefers_window_ex(address, size, &miss_reason, &bound_only);
     if (ok && !any_tiled && (any_window || prefer)) {
         GpuAddress w;
         // Pages windowed already bind the rest of the access too: one window keeps every view of them
         // coherent, where page tables would leave earlier views writing title memory behind the tiles.
-        if (gpu_translate_contiguous(address, size, prefer || any_window, &w)) {
+        // For fl=0x3 bound coherent-alias accesses (`bound_only`), translate strictly via already-bound
+        // physical frames so we never call mem_prepare() or bind unbound neighboring frames.
+        bool win_ok = bound_only ? gpu_translate_bound_physical(address, size, true, &w)
+                                 : gpu_translate_contiguous(address, size, prefer || any_window, &w);
+        if (win_ok) {
             for (u32 p = first; p <= last; p++) {
                 page_entries_set(&g_pt.entries, (u32)index, p, PT_ENTRY_WINDOW); // was 0 or a window
                 directory_mark(page_address((u32)index, p));
