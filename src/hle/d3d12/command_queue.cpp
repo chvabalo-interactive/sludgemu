@@ -393,6 +393,29 @@ static void describe_front(ConsoleCommandQueue* self, char* out, usize size) {
     }
 }
 
+void console_queues_dump() {
+    bool slot_locked = TryAcquireSRWLockShared(&g_slot_queues_lock) != 0;
+    LOG_I("d3d12", "---- console queues state%s ----", slot_locked ? "" : " (g_slot_queues_lock held)");
+    for (u32 s = 0; s < GPU_MAX_QUEUES; s++) {
+        ConsoleCommandQueue* q = g_slot_queues[s];
+        if (!q)
+            continue;
+        bool q_locked = TryAcquireSRWLockShared(&q->lock) != 0;
+        if (q_locked) {
+            char front[200];
+            describe_front(q, front, sizeof(front));
+            LOG_I("d3d12", "  console queue slot=%u type=%d backlog=%u front=(%s)", s, (int)q->type,
+                  q->backlog.count, front);
+            ReleaseSRWLockShared(&q->lock);
+        } else {
+            LOG_I("d3d12", "  console queue slot=%u type=%d (queue->lock held, backlog=%u)", s, (int)q->type,
+                  *(volatile u32*)&q->backlog.count);
+        }
+    }
+    if (slot_locked)
+        ReleaseSRWLockShared(&g_slot_queues_lock);
+}
+
 // A new held-back op at the end of the backlog, or nullptr if the work has to go straight to the queue
 // (after draining the backlog: logged, out of memory). Queue lock held.
 static BacklogOp* hold_back(ConsoleCommandQueue* self) {

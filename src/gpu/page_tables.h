@@ -72,3 +72,6 @@ struct PageTableUsage {
     u64 returned;    // tiles copied back so far because nothing mapped them any more
 };
 void gpu_page_tables_usage(PageTableUsage* out);
+
+// Non-blocking diagnostic dump of GPU page-table submission and fence state (for fatal crash logs).
+void gpu_page_tables_dump();

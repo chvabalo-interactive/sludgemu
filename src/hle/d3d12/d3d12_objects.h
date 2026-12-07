@@ -974,6 +974,8 @@ void console_pipeline_report_hold(const ConsolePipelineState* pso, u64 since_us,
 // Queues holding work back look again at what it waits for (command_queue.cpp): a pipeline it waits for
 // is made.
 void console_queues_wake();
+// Non-blocking diagnostic dump of console command queue backlogs (for fatal crash logs).
+void console_queues_dump();
 
 // Page pools (page_pool.cpp): title memory registered as a source of GPU page mapping copies.
 HRESULT console_register_page_pool(u64 address, u32 page_count, u32 flags, HANDLE* handle);

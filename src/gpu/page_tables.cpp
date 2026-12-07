@@ -1717,3 +1717,15 @@ void gpu_page_tables_usage(PageTableUsage* out) {
             out->unmapped += GPU_TILE_SIZE;
     ReleaseSRWLockShared(&g_pt.lock);
 }
+
+void gpu_page_tables_dump() {
+    bool locked = TryAcquireSRWLockShared(&g_pt.lock) != 0;
+    u64 comp = g_pt.fence ? g_pt.fence->GetCompletedValue() : 0;
+    LOG_I("gpu",
+          "page tables state%s: live=%d last_sub=%llu completed=%llu work=%u maps=%u stale=%u returns=%u",
+          locked ? "" : " (g_pt.lock held)", (int)g_pt.live, (unsigned long long)g_pt.last_submission,
+          (unsigned long long)comp, g_pt.work.count, g_pt.maps.count, g_pt.stale.count,
+          g_pt.returns.count);
+    if (locked)
+        ReleaseSRWLockShared(&g_pt.lock);
+}

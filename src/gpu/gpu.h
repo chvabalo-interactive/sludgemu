@@ -161,3 +161,6 @@ bool gpu_retire_point_wait(const GpuRetirePoint& point, u32 timeout_ms);
 
 // Waits until every queue finished all submitted work.
 void gpu_wait_idle();
+
+// Non-blocking diagnostic dump of all registered GPU queues and fence progress (for fatal crash logs).
+void gpu_dump_queues();

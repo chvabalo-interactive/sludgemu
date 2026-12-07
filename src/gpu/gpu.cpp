@@ -1231,3 +1231,22 @@ void gpu_wait_idle() {
             break;
     }
 }
+
+void gpu_dump_queues() {
+    bool locked = TryAcquireSRWLockShared(&g_submit_lock) != 0;
+    LOG_I("gpu", "---- GPU queue state%s: tile_slot=%u tile_last=%llu retired=%u ----",
+          locked ? "" : " (g_submit_lock held)", g_tile_slot, (unsigned long long)g_tile_last,
+          g_retired_count);
+    for (u32 q = 0; q < GPU_MAX_QUEUES; q++) {
+        const GpuQueueSlot& s = g_queues[q];
+        if (!s.queue)
+            continue;
+        u64 comp = s.fence ? s.fence->GetCompletedValue() : 0;
+        LOG_I("gpu",
+              "  slot=%u submitted=%llu executed=%llu completed=%llu follows_tiles=%d tiles_waited=%llu", q,
+              (unsigned long long)s.submitted, (unsigned long long)s.executed, (unsigned long long)comp,
+              (int)s.follows_tiles, (unsigned long long)s.tiles_waited);
+    }
+    if (locked)
+        ReleaseSRWLockShared(&g_submit_lock);
+}
