@@ -15,6 +15,7 @@
 #include <string.h>
 
 #include "common/log.h"
+#include "common/profile.h"
 #include "common/thread_slot.h"
 #include "core/memory_internal.h"
 
@@ -79,6 +80,16 @@ static struct {
     GranuleNode* nodes;
     u32 node_slots, node_capacity, free_node, node_count;
 } g_track = {SRWLOCK_INIT};
+
+static void record_track_prof(u32 client, u32 span_count, u32 by_base_count, u64 rlock_ticks,
+                              u64 spans_ticks, u64 tlock_ticks, u64 idx_ticks, u64 apply_ticks) {
+    prof_record(PROF_TRACK_LOCK_WAIT, prof_qpc_to_us(rlock_ticks + tlock_ticks), client);
+    if (spans_ticks)
+        prof_record(PROF_TRACK_SPANS, prof_qpc_to_us(spans_ticks), span_count);
+    prof_record(PROF_TRACK_INDEX, prof_qpc_to_us(idx_ticks), by_base_count);
+    if (apply_ticks)
+        prof_record(PROF_TRACK_PROTECT, prof_qpc_to_us(apply_ticks), span_count);
+}
 
 // The trapped pages the current thread's store runs on with write access (a store can straddle two),
 // their canonical addresses, and the store's address: a repeated string store steps until done.
@@ -158,16 +169,30 @@ static u64 canonical(const RangeSlot* s, u64 va, bool backed) {
     return CANON_FRAME | ((u64)id << MEM_PAGE_SHIFT) | (va & (MEM_PAGE_SIZE - 1));
 }
 
-// The canonical spans of [start, end) in range `s`, host page aligned, appended to `out` (growable;
-// `*capacity` entries). Range lock held, phys lock not held.
+static int compare_spans(const void* a, const void* b) {
+    u64 x = ((const Span*)a)->start, y = ((const Span*)b)->start;
+    return x < y ? -1 : x > y ? 1 : 0;
+}
+
+// The canonical spans of [start, end) in range `s`, host page aligned, sorted and disjoint, appended
+// to `out` (growable; `*capacity` entries). Range lock held, phys lock not held.
 static void canonical_spans(const RangeSlot* s, u64 start, u64 end, Span** out, u32* count, u32* capacity) {
     start &= ~(u64)(HOST_PAGE - 1);
     end = ALIGN_UP(end, (u64)HOST_PAGE);
+    bool placeholder = (s->info.flags & MEM_RANGE_PLACEHOLDER) != 0;
+    if (placeholder)
+        AcquireSRWLockShared(&g_mem.phys_lock);
     for (u64 va = start; va < end;) {
-        u64 stop =
-            (s->info.flags & MEM_RANGE_PLACEHOLDER) ? ALIGN_DOWN(va, MEM_PAGE_SIZE) + MEM_PAGE_SIZE : end;
+        u64 stop = placeholder ? ALIGN_DOWN(va, MEM_PAGE_SIZE) + MEM_PAGE_SIZE : end;
         stop = stop < end ? stop : end;
-        u64 key = canonical(s, va, false);
+        u64 key;
+        if (!placeholder) {
+            key = va;
+        } else {
+            u32 page = (u32)((va - (u64)s->info.base) >> MEM_PAGE_SHIFT);
+            u32 id = frame_at_locked(s, page);
+            key = id == MEM_INVALID_PFN ? 0 : (CANON_FRAME | ((u64)id << MEM_PAGE_SHIFT) | (va & (MEM_PAGE_SIZE - 1)));
+        }
         if (key) {
             if (*count && (*out)[*count - 1].end == key) {
                 (*out)[*count - 1].end = key + (stop - va);
@@ -183,6 +208,37 @@ static void canonical_spans(const RangeSlot* s, u64 start, u64 end, Span** out, 
             }
         }
         va = stop;
+    }
+    if (placeholder)
+        ReleaseSRWLockShared(&g_mem.phys_lock);
+    if (*count > 1) {
+        Span* arr = *out;
+        u32 n = *count;
+        if (n <= 32) {
+            for (u32 i = 1; i < n; i++) {
+                Span key = arr[i];
+                u32 j = i;
+                while (j > 0 && arr[j - 1].start > key.start) {
+                    arr[j] = arr[j - 1];
+                    j--;
+                }
+                arr[j] = key;
+            }
+        } else {
+            qsort(arr, n, sizeof(Span), compare_spans);
+        }
+        // Coalesce overlapping or adjacent spans so Watch::spans is strictly sorted and disjoint.
+        u32 w = 0;
+        for (u32 i = 0; i < n; i++) {
+            Span sp = arr[i];
+            if (w && sp.start <= arr[w - 1].end) {
+                if (sp.end > arr[w - 1].end)
+                    arr[w - 1].end = sp.end;
+            } else {
+                arr[w++] = sp;
+            }
+        }
+        *count = w;
     }
 }
 
@@ -236,8 +292,29 @@ static u32 read_only(const RangeSlot* s) {
 // VirtualProtect, so placeholder ranges go view by view; other ranges may have pages not committed yet
 // (lazy commits), so they go by what is committed. Ranges the CPU can't write keep their own protection
 // at LEVEL_READ (a page given back there). Range lock held.
-static void protect_va(const RangeSlot* s, u64 start, u64 end, u32 level) {
+static void protect_va_query(const RangeSlot* s, u64 start, u64 end, u32 to) {
     const u32 modifiers = PAGE_WRITECOMBINE | PAGE_NOCACHE;
+    u32 writable = mapping_protect(s) & 0xFF;
+    DWORD old;
+    for (u64 va = start; va < end;) {
+        MEMORY_BASIC_INFORMATION mbi;
+        if (!VirtualQuery((const void*)va, &mbi, sizeof(mbi)))
+            break;
+        u64 stop = (u64)mbi.BaseAddress + mbi.RegionSize;
+        stop = stop < end ? stop : end;
+        // Only protections tracking gives: what the title set itself stays.
+        u32 now = mbi.Protect & ~modifiers;
+        bool ours = now == writable || now == read_only(s) || now == PAGE_NOACCESS;
+        if (mbi.State == MEM_COMMIT && ours && now != to) {
+            if (!VirtualProtect((void*)va, stop - va, to, &old))
+                LOG_W_ONCE("memory", "cannot change the protection of %p (+0x%llx) for write tracking (%lu)",
+                           (void*)va, stop - va, GetLastError());
+        }
+        va = stop;
+    }
+}
+
+static void protect_va(const RangeSlot* s, u64 start, u64 end, u32 level) {
     u32 writable = mapping_protect(s) & 0xFF;
     u32 to = level == LEVEL_NONE                       ? PAGE_NOACCESS
              : level == LEVEL_READ && protectable(s) ? read_only(s)
@@ -249,26 +326,29 @@ static void protect_va(const RangeSlot* s, u64 start, u64 end, u32 level) {
             u32 r = region_find(s, page);
             u64 stop = (u64)page_va(s, region_end(s, r));
             stop = stop < end ? stop : end;
-            if (s->regions[r].pfn != REGION_PLACEHOLDER && !VirtualProtect((void*)va, stop - va, to, &old))
-                LOG_W_ONCE("memory", "cannot change the protection of %p (+0x%llx) for write tracking (%lu)",
-                           (void*)va, stop - va, GetLastError());
+            if (s->regions[r].pfn != REGION_PLACEHOLDER) {
+                if (!VirtualProtect((void*)va, stop - va, to, &old))
+                    LOG_W_ONCE("memory", "cannot change the protection of %p (+0x%llx) for write tracking (%lu)",
+                               (void*)va, stop - va, GetLastError());
+            }
             va = stop;
         }
         return;
     }
-    for (u64 va = start; va < end;) {
-        MEMORY_BASIC_INFORMATION mbi;
-        if (!VirtualQuery((const void*)va, &mbi, sizeof(mbi)))
-            break;
-        u64 stop = (u64)mbi.BaseAddress + mbi.RegionSize;
-        stop = stop < end ? stop : end;
-        // Only protections tracking gives: what the title set itself stays.
-        u32 now = mbi.Protect & ~modifiers;
-        bool ours = now == writable || now == read_only(s) || now == PAGE_NOACCESS;
-        if (mbi.State == MEM_COMMIT && ours && now != to && !VirtualProtect((void*)va, stop - va, to, &old))
-            LOG_W_ONCE("memory", "cannot change the protection of %p (+0x%llx) for write tracking (%lu)",
-                       (void*)va, stop - va, GetLastError());
-        va = stop;
+    if (s->custom_protect) {
+        protect_va_query(s, start, end, to);
+        return;
+    }
+    u64 range_base = (u64)s->info.base;
+    u64 hp = (start - range_base) / HOST_PAGE;
+    u64 end_hp = (end - range_base) / HOST_PAGE;
+    u64 run_lo = 0, run_hi = 0;
+    while (range_next_committed_run(s, hp, end_hp, &run_lo, &run_hi)) {
+        u64 rva = range_base + run_lo * HOST_PAGE;
+        u64 rlen = (run_hi - run_lo) * HOST_PAGE;
+        if (!VirtualProtect((void*)rva, rlen, to, &old))
+            protect_va_query(s, rva, rva + rlen, to);
+        hp = run_hi;
     }
 }
 
@@ -540,7 +620,8 @@ static u32 find_watch(u64 base, u64 size, bool trap, u32 client) {
 
 // Makes a watch over `spans` (taken over) and collects its protection runs (applying them when `apply`
 // is true). Range lock held, tracking lock held exclusively.
-static void add_watch_locked(u64 base, u64 size, Span* spans, u32 span_count, bool trap, u32 client, bool apply) {
+static void add_watch_locked(u64 base, u64 size, Span* spans, u32 span_count, bool trap, u32 client, bool apply,
+                             u64* apply_ticks = nullptr) {
     u32 id = g_track.free_watch;
     if (id != NO_NODE) {
         g_track.free_watch = g_track.watches[id].next_free;
@@ -569,22 +650,30 @@ static void add_watch_locked(u64 base, u64 size, Span* spans, u32 span_count, bo
     index_watch(id, true);
     for (u32 i = 0; i < span_count; i++)
         count_span(spans[i], +1);
-    if (apply)
+    if (apply) {
+        u64 a0 = apply_ticks ? prof_now_qpc() : 0;
         apply_runs(LEVEL_READ);
+        if (apply_ticks)
+            *apply_ticks += prof_now_qpc() - a0;
+    }
 }
 
-static void add_watch(u64 base, u64 size, Span* spans, u32 span_count, bool trap, u32 client) {
-    add_watch_locked(base, size, spans, span_count, trap, client, true);
+static void add_watch(u64 base, u64 size, Span* spans, u32 span_count, bool trap, u32 client,
+                      u64* apply_ticks = nullptr) {
+    add_watch_locked(base, size, spans, span_count, trap, client, true, apply_ticks);
 }
 
 // Ends watch `id`, releasing what only it protected, and adds it to `reports` unless it is null.
 // Range lock held, tracking lock held exclusively.
-static void end_watch(u32 id, Report* reports, u32* report_count) {
+static void end_watch(u32 id, Report* reports, u32* report_count, u64* apply_ticks = nullptr) {
     Watch& w = g_track.watches[id];
     index_watch(id, false);
     for (u32 i = 0; i < w.span_count; i++)
         count_span(w.spans[i], -1);
+    u64 a0 = apply_ticks ? prof_now_qpc() : 0;
     apply_runs(LEVEL_WRITE);
+    if (apply_ticks)
+        *apply_ticks += prof_now_qpc() - a0;
     u32 at = by_base_lower_bound(w.base);
     while (g_track.by_base[at] != id)
         at++;
@@ -685,7 +774,10 @@ static void watch_or_trap(const void* base, u64 size, bool trap, u32 client) {
     u64 start = (u64)base, end = start + size;
     if (!size)
         return;
+    bool prof = prof_enabled();
+    u64 t0 = prof ? prof_now_qpc() : 0;
     AcquireSRWLockShared(&g_mem.range_lock);
+    u64 t1 = prof ? prof_now_qpc() : 0;
     const RangeSlot* s = find_range_locked(base);
     if (!s || (const u8*)end > s->info.base + s->info.size) {
         ReleaseSRWLockShared(&g_mem.range_lock);
@@ -697,13 +789,23 @@ static void watch_or_trap(const void* base, u64 size, bool trap, u32 client) {
     Span* spans = nullptr;
     u32 count = 0, capacity = 0;
     canonical_spans(s, start, end, &spans, &count, &capacity);
+    u64 t2 = prof ? prof_now_qpc() : 0;
     AcquireSRWLockExclusive(&g_track.lock);
+    u64 t3 = prof ? prof_now_qpc() : 0;
+    u64 apply_ticks = 0;
     if (find_watch(start, size, trap, client) == NO_NODE && count)
-        add_watch(start, size, spans, count, trap, client);
+        add_watch(start, size, spans, count, trap, client, prof ? &apply_ticks : nullptr);
     else
         free(spans);
+    u32 by_base_count = g_track.by_base_count;
+    u64 t4 = prof ? prof_now_qpc() : 0;
     ReleaseSRWLockExclusive(&g_track.lock);
     ReleaseSRWLockShared(&g_mem.range_lock);
+    if (prof) {
+        u64 inside = t4 - t3;
+        u64 idx_ticks = inside > apply_ticks ? inside - apply_ticks : 0;
+        record_track_prof(client, count, by_base_count, t1 - t0, t2 - t1, t3 - t2, idx_ticks, apply_ticks);
+    }
 }
 
 void mem_watch_writes(const void* base, u64 size, u32 client) {
@@ -717,13 +819,28 @@ void mem_trap_stores(const void* base, u64 size) {
 static void end_armed(const void* base, u64 size, bool trap, u32 client) {
     if (!g_track.live)
         return;
+    bool prof = prof_enabled();
+    u64 t0 = prof ? prof_now_qpc() : 0;
     AcquireSRWLockShared(&g_mem.range_lock);
+    u64 t1 = prof ? prof_now_qpc() : 0;
     AcquireSRWLockExclusive(&g_track.lock);
+    u64 t2 = prof ? prof_now_qpc() : 0;
+    u64 apply_ticks = 0;
+    u32 span_count = 0;
     u32 id = find_watch((u64)base, size, trap, client);
-    if (id != NO_NODE)
-        end_watch(id, nullptr, nullptr);
+    if (id != NO_NODE) {
+        span_count = g_track.watches[id].span_count;
+        end_watch(id, nullptr, nullptr, prof ? &apply_ticks : nullptr);
+    }
+    u32 by_base_count = g_track.by_base_count;
+    u64 t3 = prof ? prof_now_qpc() : 0;
     ReleaseSRWLockExclusive(&g_track.lock);
     ReleaseSRWLockShared(&g_mem.range_lock);
+    if (prof) {
+        u64 inside = t3 - t2;
+        u64 idx_ticks = inside > apply_ticks ? inside - apply_ticks : 0;
+        record_track_prof(client, span_count, by_base_count, t1 - t0, 0, t2 - t1, idx_ticks, apply_ticks);
+    }
 }
 
 void mem_unwatch_writes(const void* base, u64 size, u32 client) {
@@ -739,7 +856,10 @@ static bool take_or_give(const void* base, u64 size, bool take) {
     u64 start = (u64)base, end = start + size;
     if (!size)
         return true;
+    bool prof = prof_enabled();
+    u64 t0 = prof ? prof_now_qpc() : 0;
     AcquireSRWLockShared(&g_mem.range_lock);
+    u64 t1 = prof ? prof_now_qpc() : 0;
     const RangeSlot* s = find_range_locked(base);
     if (!s || (const u8*)end > s->info.base + s->info.size) {
         ReleaseSRWLockShared(&g_mem.range_lock);
@@ -751,23 +871,39 @@ static bool take_or_give(const void* base, u64 size, bool take) {
     Span* spans = nullptr;
     u32 count = 0, capacity = 0;
     canonical_spans(s, start, end, &spans, &count, &capacity);
+    u64 t2 = prof ? prof_now_qpc() : 0;
     AcquireSRWLockExclusive(&g_track.lock);
+    u64 t3 = prof ? prof_now_qpc() : 0;
+    u64 apply_ticks = 0;
     if (take) {
         for (u32 i = 0; i < count; i++)
             take_span(spans[i], true, LEVEL_NONE, &unchanged);
+        u64 a0 = prof ? prof_now_qpc() : 0;
         apply_runs(LEVEL_NONE);
+        if (prof)
+            apply_ticks += prof_now_qpc() - a0;
     } else {
         // Each pass skips the pages of the other level, so what giving finds unchanged isn't counted.
         for (u32 level = LEVEL_WRITE; level <= LEVEL_READ; level++) {
             u64 skipped = 0;
             for (u32 i = 0; i < count; i++)
                 take_span(spans[i], false, level, &skipped);
+            u64 a0 = prof ? prof_now_qpc() : 0;
             apply_runs(level);
+            if (prof)
+                apply_ticks += prof_now_qpc() - a0;
         }
     }
+    u32 by_base_count = g_track.by_base_count;
+    u64 t4 = prof ? prof_now_qpc() : 0;
     ReleaseSRWLockExclusive(&g_track.lock);
     ReleaseSRWLockShared(&g_mem.range_lock);
     free(spans);
+    if (prof) {
+        u64 inside = t4 - t3;
+        u64 idx_ticks = inside > apply_ticks ? inside - apply_ticks : 0;
+        record_track_prof(0, count, by_base_count, t1 - t0, t2 - t1, t3 - t2, idx_ticks, apply_ticks);
+    }
     return unchanged == 0;
 }
 
@@ -804,6 +940,9 @@ void mem_watch_and_take_batch(const MemWatchTakeOp* ops, u32 count, u32 watch_cl
     if (taken_out)
         memset(taken_out, 0, (usize)count * sizeof(bool));
 
+    bool prof = prof_enabled();
+    u64 t0 = prof ? prof_now_qpc() : 0;
+
     struct PreparedOp {
         u64 start;
         u64 size;
@@ -829,6 +968,7 @@ void mem_watch_and_take_batch(const MemWatchTakeOp* ops, u32 count, u32 watch_cl
 
     // Lock order: range_lock shared -> phys_lock shared (released before Phase B) -> track.lock exclusive.
     AcquireSRWLockShared(&g_mem.range_lock);
+    u64 t1 = prof ? prof_now_qpc() : 0;
     const RangeSlot* last_range = nullptr;
     bool phys_held = false;
     bool any_take = false;
@@ -899,8 +1039,14 @@ void mem_watch_and_take_batch(const MemWatchTakeOp* ops, u32 count, u32 watch_cl
         phys_held = false;
     }
 
+    u64 t2 = prof ? prof_now_qpc() : 0;
+    u64 t3 = t2, t4 = t2;
+    u64 apply_ticks = 0;
+    u32 by_base_count = 0;
+
     if (any_take || any_watch) {
         AcquireSRWLockExclusive(&g_track.lock);
+        t3 = prof ? prof_now_qpc() : 0;
         if (any_take) {
             // Sub-pass B1: take first so watched+taken pages transition straight to PAGE_NOACCESS once.
             for (u32 i = 0; i < count; i++) {
@@ -913,7 +1059,10 @@ void mem_watch_and_take_batch(const MemWatchTakeOp* ops, u32 count, u32 watch_cl
                 if (taken_out)
                     taken_out[i] = (unchanged == 0);
             }
+            u64 a0 = prof ? prof_now_qpc() : 0;
             apply_runs(LEVEL_NONE);
+            if (prof)
+                apply_ticks += prof_now_qpc() - a0;
         }
         if (any_watch) {
             // Sub-pass B2: arm watches; pages already TAKEN emit no redundant LEVEL_READ runs.
@@ -929,8 +1078,13 @@ void mem_watch_and_take_batch(const MemWatchTakeOp* ops, u32 count, u32 watch_cl
                 memcpy(owned, &spans[p.span_first], (usize)p.span_count * sizeof(Span));
                 add_watch_locked(p.start, p.size, owned, p.span_count, false, watch_client, false);
             }
+            u64 a0 = prof ? prof_now_qpc() : 0;
             apply_runs(LEVEL_READ);
+            if (prof)
+                apply_ticks += prof_now_qpc() - a0;
         }
+        by_base_count = g_track.by_base_count;
+        t4 = prof ? prof_now_qpc() : 0;
         ReleaseSRWLockExclusive(&g_track.lock);
     }
     ReleaseSRWLockShared(&g_mem.range_lock);
@@ -939,6 +1093,13 @@ void mem_watch_and_take_batch(const MemWatchTakeOp* ops, u32 count, u32 watch_cl
         free(spans);
     if (prep != stack_prep)
         free(prep);
+
+    if (prof && (any_take || any_watch)) {
+        u64 inside = t4 - t3;
+        u64 idx_ticks = inside > apply_ticks ? inside - apply_ticks : 0;
+        record_track_prof(watch_client, span_total, by_base_count, t1 - t0, t2 - t1, t3 - t2, idx_ticks,
+                          apply_ticks);
+    }
 }
 
 static bool page_taken(u64 key);

@@ -162,11 +162,20 @@ static bool run_uploads_on_tile_queue() {
     u64 ul1 = tu0 ? prof_now_qpc() : 0;
     if (tu0)
         prof_record(PROF_UPLOADS_LOCK_WAIT, prof_qpc_to_us(ul1 - ul0), 0, "d3d12", "UploadsLockWait");
+    // A preceding thread may have drained all pending uploads while we waited for g_uploads.lock.
+    if (!texture_sync_pending()) {
+        ReleaseSRWLockExclusive(&g_uploads.lock);
+        if (tu0)
+            prof_record(PROF_TEXTURE_UPLOAD, prof_qpc_to_us(prof_now_qpc() - tu0), 0, "d3d12",
+                        "TextureUpload");
+        return true;
+    }
     g_uploads.lists.type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     g_uploads.lists.name = "texture uploads";
     g_uploads.scratch.slot = g_uploads.staging.slot = slot;
     g_uploads.staging.upload = true;
-    gpu_page_tables_submit(queue);
+    if (texture_sync_has_dirty())
+        gpu_page_tables_submit(queue);
     u64 ul2 = tu0 ? prof_now_qpc() : 0;
     if (tu0)
         prof_record(PROF_UPLOADS_PT_SUBMIT, prof_qpc_to_us(ul2 - ul1), 0, "d3d12", "UploadsPTSubmit");

@@ -238,6 +238,10 @@ static const char* const k_stat_names[PROF_STAT_COUNT] = {
     "ts_rec_scan",
     "ts_rec_stage",
     "ts_exec_close",
+    "track_lock_wait",
+    "track_spans",
+    "track_index",
+    "track_protect",
 };
 
 #define PROF_TRACE_CAP 65536 // power of two

@@ -27,6 +27,9 @@ struct RangeSlot {
     u8* host;
     u16* watch_counts;  // other than placeholder ranges, once tracked: per host page, what protects it
     u64* gpu_read_only; // per page, a bit: GPU read-only (see mem_set_gpu_protection); nullptr while none is
+    u64* committed;     // non-placeholder ranges: 1 bit per HOST_PAGE committed; nullptr if all_committed or none
+    bool all_committed; // non-placeholder ranges: every page committed (no bitmap needed)
+    bool custom_protect; // title called VirtualProtect on this non-placeholder range: fall back to VirtualQuery
 };
 
 #define MAX_RANGES 8192
@@ -140,12 +143,96 @@ inline u32 mapping_protect(const RangeSlot* s) {
 }
 
 inline RangeSlot* find_range_locked(const void* addr) {
-    for (u32 i = 0; i < g_mem.range_count; i++) {
-        RangeSlot& s = g_mem.ranges[i];
-        if ((const u8*)addr >= s.info.base && (const u8*)addr < s.info.base + s.info.size)
-            return &s;
+    const u8* p = (const u8*)addr;
+    u32 lo = 0, hi = g_mem.range_count;
+    while (lo < hi) {
+        u32 mid = lo + (hi - lo) / 2;
+        if (g_mem.ranges[mid].info.base <= p)
+            lo = mid + 1;
+        else
+            hi = mid;
     }
-    return nullptr;
+    if (lo == 0)
+        return nullptr;
+    RangeSlot& s = g_mem.ranges[lo - 1];
+    return p < s.info.base + s.info.size ? &s : nullptr;
+}
+
+inline u64 range_host_pages(const RangeSlot* s) {
+    return s->info.size / HOST_PAGE;
+}
+
+inline bool range_page_committed(const RangeSlot* s, u64 hp) {
+    if (s->all_committed)
+        return true;
+    if (!s->committed)
+        return false;
+    return (s->committed[hp >> 6] & (1ull << (hp & 63))) != 0;
+}
+
+inline bool range_all_pages_committed(const RangeSlot* s, u64 first_hp, u64 last_hp) {
+    if (first_hp >= last_hp || s->all_committed)
+        return true;
+    if (!s->committed)
+        return false;
+    u64 p = first_hp;
+    while (p < last_hp) {
+        u64 word = p >> 6;
+        u32 bit = (u32)(p & 63);
+        u64 rem = last_hp - p;
+        u32 run = (u32)(rem < (64u - bit) ? rem : (64u - bit));
+        u64 mask = run == 64 ? ~0ull : (((1ull << run) - 1ull) << bit);
+        if ((s->committed[word] & mask) != mask)
+            return false;
+        p += run;
+    }
+    return true;
+}
+
+inline bool range_next_committed_run(const RangeSlot* s, u64 from_hp, u64 end_hp, u64* run_lo, u64* run_hi) {
+    if (from_hp >= end_hp)
+        return false;
+    if (s->all_committed) {
+        *run_lo = from_hp;
+        *run_hi = end_hp;
+        return true;
+    }
+    if (!s->committed)
+        return false;
+    // Find first set bit in [from_hp, end_hp).
+    u64 p = from_hp;
+    while (p < end_hp) {
+        u64 word = p >> 6;
+        u32 bit = (u32)(p & 63);
+        u64 rem = end_hp - p;
+        u32 width = (u32)(rem < (64u - bit) ? rem : (64u - bit));
+        u64 mask = width == 64 ? ~0ull : (((1ull << width) - 1ull) << bit);
+        u64 bits = s->committed[word] & mask;
+        if (bits) {
+            p = (word << 6) + (u64)__builtin_ctzll(bits);
+            break;
+        }
+        p += width;
+    }
+    if (p >= end_hp)
+        return false;
+    *run_lo = p;
+    // Extend while bits remain 1 in [p, end_hp).
+    while (p < end_hp) {
+        u64 word = p >> 6;
+        u32 bit = (u32)(p & 63);
+        u64 rem = end_hp - p;
+        u32 width = (u32)(rem < (64u - bit) ? rem : (64u - bit));
+        u64 mask = width == 64 ? ~0ull : (((1ull << width) - 1ull) << bit);
+        u64 zeros = (~s->committed[word]) & mask;
+        if (zeros) {
+            p = (word << 6) + (u64)__builtin_ctzll(zeros);
+            break;
+        }
+        p += width;
+    }
+    *run_hi = p < end_hp ? p : end_hp;
+    return true;
 }
 
 // The frame ID mapped at `page` (pending or backed), or MEM_INVALID_PFN. Range lock held, phys_lock

@@ -77,6 +77,9 @@ u8* mem_physical_ptr(u64 pfn);
 // zero until then (see mem_physical_alloc).
 bool mem_physical_bound(u64 pfn);
 
+// Host pointer to `pfn` if it is already bound to system memory, else nullptr (never binds).
+u8* mem_physical_bound_ptr(u64 pfn);
+
 // Called after frames are freed (no locks held), with their page numbers.
 typedef void (*MemFramesFreedListener)(u64 count, const u64* pfns);
 void mem_set_frames_freed_listener(MemFramesFreedListener listener);
@@ -142,6 +145,12 @@ void mem_prepare(const void* addr, u64 size);
 // Releases a range created by the functions above. Returns false if `base` isn't one of ours.
 bool mem_release(void* base);
 
+// Decommits pages inside a tracked non-placeholder, non-section virtual range and updates commit tracking.
+bool mem_decommit_virtual(void* base, u64 size);
+
+// Notes that the title changed host page protection on a tracked non-placeholder range directly.
+void mem_note_custom_protect(const void* addr);
+
 // Copies the description of the range containing `addr`; false if it isn't tracked.
 bool mem_query_range(const void* addr, MemRange* out);
 
@@ -164,6 +173,14 @@ bool mem_frames_at(const void* va, u64 count, u64* pfns);
 
 // Whether every page of [addr, addr + size) is tracked and has memory: committed, or mapped frames.
 bool mem_is_mapped(const void* addr, u64 size);
+
+// Whether any page of [addr, addr + size) is tracked and has memory: committed, or mapped frames.
+bool mem_any_mapped(const void* addr, u64 size);
+
+// Copies [src, src + size) of title memory into `dst` in coalesced contiguous runs: pending unbound
+// frames read as zero without backing them, unmapped bytes are zeroed when `zero_unmapped` is true
+// (left untouched otherwise), and memory locks are never held during reads/copies.
+void mem_copy_mapped(u8* dst, const void* src, u64 size, bool zero_unmapped);
 
 // Whether any page of [addr, addr + size) shows a frame that isn't bound to memory yet (see
 // mem_map_physical): nothing has written it through any address, so it reads as zero. Readers that only need its contents (texture uploads)

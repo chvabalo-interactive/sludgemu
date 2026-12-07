@@ -284,6 +284,14 @@ bool mem_physical_bound(u64 pfn) {
     return bound;
 }
 
+u8* mem_physical_bound_ptr(u64 pfn) {
+    AcquireSRWLockShared(&g_mem.phys_lock);
+    u32 id = frame_of_locked(pfn);
+    u32 real = id != MEM_INVALID_PFN ? g_mem.id_to_real[id] : MEM_INVALID_PFN;
+    ReleaseSRWLockShared(&g_mem.phys_lock);
+    return real != MEM_INVALID_PFN ? real_ptr(real) : nullptr;
+}
+
 static MemFramesFreedListener g_frames_freed_listener;
 
 void mem_set_frames_freed_listener(MemFramesFreedListener listener) {
@@ -578,6 +586,20 @@ bool mem_frames_at(const void* va, u64 count, u64* pfns) {
     return ok;
 }
 
+static const u8* next_range_base_locked(const u8* p, const u8* end) {
+    u32 lo = 0, hi = g_mem.range_count;
+    while (lo < hi) {
+        u32 mid = lo + (hi - lo) / 2;
+        if (g_mem.ranges[mid].info.base <= p)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    if (lo < g_mem.range_count && g_mem.ranges[lo].info.base < end)
+        return g_mem.ranges[lo].info.base;
+    return end;
+}
+
 bool mem_is_mapped(const void* addr, u64 size) {
     const u8* p = (const u8*)addr;
     const u8* end = p + size;
@@ -595,14 +617,213 @@ bool mem_is_mapped(const void* addr, u64 size) {
         if (s->info.flags & MEM_RANGE_PLACEHOLDER) {
             u32 first = (u32)((u64)(p - s->info.base) >> MEM_PAGE_SHIFT);
             u32 last = (u32)(((u64)(stop - s->info.base) + MEM_PAGE_SIZE - 1) >> MEM_PAGE_SHIFT);
-            for (u32 page = first; ok && page < last; page++)
-                ok = frame_at_locked(s, page) != MEM_INVALID_PFN;
+            u32 page = first;
+            for (u32 r = region_find(s, first); ok && page < last; r++) {
+                u32 reg_end = region_end(s, r);
+                u32 seg_end = reg_end < last ? reg_end : last;
+                if (s->regions[r].pfn == REGION_PLACEHOLDER) {
+                    if (!s->pending) {
+                        ok = false;
+                        break;
+                    }
+                    for (u32 pg = page; pg < seg_end; pg++) {
+                        if (s->pending[pg] == MEM_INVALID_PFN) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                page = seg_end;
+            }
         }
         p = stop;
     }
     ReleaseSRWLockShared(&g_mem.phys_lock);
     ReleaseSRWLockShared(&g_mem.range_lock);
     return ok;
+}
+
+bool mem_any_mapped(const void* addr, u64 size) {
+    if (!size)
+        return false;
+    const u8* p = (const u8*)addr;
+    const u8* end = p + size;
+    bool any = false;
+    AcquireSRWLockShared(&g_mem.range_lock);
+    AcquireSRWLockShared(&g_mem.phys_lock);
+    while (!any && p < end) {
+        RangeSlot* s = find_range_locked(p);
+        if (!s) {
+            p = next_range_base_locked(p, end);
+            continue;
+        }
+        const u8* range_end = s->info.base + s->info.size;
+        const u8* stop = end < range_end ? end : range_end;
+        if (!(s->info.flags & MEM_RANGE_PLACEHOLDER)) {
+            any = true;
+            break;
+        }
+        u32 first = (u32)((u64)(p - s->info.base) >> MEM_PAGE_SHIFT);
+        u32 last = (u32)(((u64)(stop - s->info.base) + MEM_PAGE_SIZE - 1) >> MEM_PAGE_SHIFT);
+        u32 page = first;
+        for (u32 r = region_find(s, first); !any && page < last; r++) {
+            u32 reg_end = region_end(s, r);
+            u32 seg_end = reg_end < last ? reg_end : last;
+            if (s->regions[r].pfn != REGION_PLACEHOLDER) {
+                any = true;
+                break;
+            }
+            if (s->pending) {
+                for (u32 pg = page; pg < seg_end; pg++) {
+                    if (s->pending[pg] != MEM_INVALID_PFN) {
+                        any = true;
+                        break;
+                    }
+                }
+            }
+            page = seg_end;
+        }
+        p = stop;
+    }
+    ReleaseSRWLockShared(&g_mem.phys_lock);
+    ReleaseSRWLockShared(&g_mem.range_lock);
+    return any;
+}
+
+enum CopyRunKind : u8 {
+    COPY_RUN_SKIP = 0,
+    COPY_RUN_ZERO = 1,
+    COPY_RUN_COPY = 2,
+};
+
+struct CopyRun {
+    u64 offset;
+    u64 len;
+    CopyRunKind kind;
+    bool need_prepare;
+};
+
+static bool push_copy_run(CopyRun* runs, u32* count, u32 cap, u64 offset, u64 len, CopyRunKind kind,
+                          bool need_prepare) {
+    if (!len)
+        return true;
+    if (*count) {
+        CopyRun& prev = runs[*count - 1];
+        if (prev.kind == kind && prev.need_prepare == need_prepare && prev.offset + prev.len == offset) {
+            prev.len += len;
+            return true;
+        }
+    }
+    if (*count == cap)
+        return false;
+    runs[(*count)++] = {offset, len, kind, need_prepare};
+    return true;
+}
+
+void mem_copy_mapped(u8* dst, const void* src, u64 size, bool zero_unmapped) {
+    if (!size)
+        return;
+    const u8* start_ptr = (const u8*)src;
+    const u8* at = start_ptr;
+    const u8* end = start_ptr + size;
+    CopyRunKind unmapped_kind = zero_unmapped ? COPY_RUN_ZERO : COPY_RUN_SKIP;
+    CopyRun runs[64];
+
+    while (at < end) {
+        u32 run_count = 0;
+        AcquireSRWLockShared(&g_mem.range_lock);
+        AcquireSRWLockShared(&g_mem.phys_lock);
+        while (at < end) {
+            RangeSlot* s = find_range_locked(at);
+            if (!s) {
+                const u8* stop = next_range_base_locked(at, end);
+                if (!push_copy_run(runs, &run_count, ARRAY_COUNT(runs), (u64)(at - start_ptr),
+                                   (u64)(stop - at), unmapped_kind, false))
+                    break;
+                at = stop;
+                continue;
+            }
+            const u8* range_end = s->info.base + s->info.size;
+            const u8* stop = end < range_end ? end : range_end;
+            if (!(s->info.flags & MEM_RANGE_PLACEHOLDER)) {
+                bool lazy = (s->info.flags & MEM_RANGE_LAZY) != 0;
+                if (!push_copy_run(runs, &run_count, ARRAY_COUNT(runs), (u64)(at - start_ptr),
+                                   (u64)(stop - at), COPY_RUN_COPY, lazy))
+                    break;
+                at = stop;
+                continue;
+            }
+            u32 first = (u32)((u64)(at - s->info.base) >> MEM_PAGE_SHIFT);
+            u32 last = (u32)(((u64)(stop - s->info.base) + MEM_PAGE_SIZE - 1) >> MEM_PAGE_SHIFT);
+            bool full = false;
+            u32 page = first;
+            for (u32 r = region_find(s, first); at < stop && page < last && !full; r++) {
+                u32 reg_end = region_end(s, r);
+                u32 seg_end = reg_end < last ? reg_end : last;
+                const u8* seg_stop = s->info.base + ((u64)seg_end << MEM_PAGE_SHIFT);
+                if (seg_stop > stop)
+                    seg_stop = stop;
+                if (s->regions[r].pfn != REGION_PLACEHOLDER) {
+                    if (!push_copy_run(runs, &run_count, ARRAY_COUNT(runs), (u64)(at - start_ptr),
+                                       (u64)(seg_stop - at), COPY_RUN_COPY, false)) {
+                        full = true;
+                        break;
+                    }
+                    at = seg_stop;
+                    page = seg_end;
+                    continue;
+                }
+                if (!s->pending) {
+                    if (!push_copy_run(runs, &run_count, ARRAY_COUNT(runs), (u64)(at - start_ptr),
+                                       (u64)(seg_stop - at), unmapped_kind, false)) {
+                        full = true;
+                        break;
+                    }
+                    at = seg_stop;
+                    page = seg_end;
+                    continue;
+                }
+                for (u32 pg = page; pg < seg_end && at < stop; pg++) {
+                    const u8* p_stop = s->info.base + ((u64)(pg + 1) << MEM_PAGE_SHIFT);
+                    if (p_stop > stop)
+                        p_stop = stop;
+                    u32 id = s->pending[pg];
+                    CopyRunKind kind;
+                    bool need_prep = false;
+                    if (id == MEM_INVALID_PFN) {
+                        kind = unmapped_kind;
+                    } else if (g_mem.id_to_real[id] == MEM_INVALID_PFN) {
+                        kind = COPY_RUN_ZERO;
+                    } else {
+                        kind = COPY_RUN_COPY;
+                        need_prep = true;
+                    }
+                    if (!push_copy_run(runs, &run_count, ARRAY_COUNT(runs), (u64)(at - start_ptr),
+                                       (u64)(p_stop - at), kind, need_prep)) {
+                        full = true;
+                        break;
+                    }
+                    at = p_stop;
+                }
+                page = seg_end;
+            }
+            if (full)
+                break;
+        }
+        ReleaseSRWLockShared(&g_mem.phys_lock);
+        ReleaseSRWLockShared(&g_mem.range_lock);
+
+        for (u32 i = 0; i < run_count; i++) {
+            const CopyRun& r = runs[i];
+            if (r.kind == COPY_RUN_COPY) {
+                if (r.need_prepare)
+                    mem_prepare(start_ptr + r.offset, r.len);
+                memcpy(dst + r.offset, start_ptr + r.offset, r.len);
+            } else if (r.kind == COPY_RUN_ZERO) {
+                memset(dst + r.offset, 0, r.len);
+            }
+        }
+    }
 }
 
 bool mem_any_pending(const void* addr, u64 size) {
@@ -665,16 +886,101 @@ void mem_set_range_protect(const void* addr, u32 protect) {
     ReleaseSRWLockExclusive(&g_mem.range_lock);
 }
 
-// Publishes a fully initialized range. `regions` and `anchors` (placeholder ranges only) are owned
-// by the range from here on.
+// Marks host pages in [lo_va, hi_va) committed in `s->committed`. Range lock held exclusively.
+static void range_mark_committed(RangeSlot* s, u64 lo_va, u64 hi_va) {
+    if (s->all_committed || (s->info.flags & MEM_RANGE_PLACEHOLDER))
+        return;
+    u64 base = (u64)s->info.base;
+    u64 end = base + s->info.size;
+    u64 lo = lo_va > base ? ALIGN_DOWN(lo_va, (u64)HOST_PAGE) : base;
+    u64 hi = hi_va < end ? ALIGN_UP(hi_va, (u64)HOST_PAGE) : end;
+    if (lo >= hi)
+        return;
+    u64 total_hp = range_host_pages(s);
+    u64 first_hp = (lo - base) / HOST_PAGE;
+    u64 last_hp = (hi - base) / HOST_PAGE;
+    if (first_hp == 0 && last_hp >= total_hp) {
+        free(s->committed);
+        s->committed = nullptr;
+        s->all_committed = true;
+        return;
+    }
+    if (!s->committed) {
+        s->committed = (u64*)calloc((usize)((total_hp + 63) / 64), sizeof(u64));
+        if (!s->committed)
+            FATAL("out of memory tracking committed pages");
+    }
+    u64 p = first_hp;
+    while (p < last_hp) {
+        u64 word = p >> 6;
+        u32 bit = (u32)(p & 63);
+        u64 rem = last_hp - p;
+        u32 run = (u32)(rem < (64u - bit) ? rem : (64u - bit));
+        u64 mask = run == 64 ? ~0ull : (((1ull << run) - 1ull) << bit);
+        s->committed[word] |= mask;
+        p += run;
+    }
+}
+
+// Marks host pages in [lo_va, hi_va) decommitted in `s->committed`. Range lock held exclusively.
+static void range_mark_decommitted(RangeSlot* s, u64 lo_va, u64 hi_va) {
+    if (s->info.flags & MEM_RANGE_PLACEHOLDER)
+        return;
+    u64 base = (u64)s->info.base;
+    u64 end = base + s->info.size;
+    u64 lo = lo_va > base ? ALIGN_DOWN(lo_va, (u64)HOST_PAGE) : base;
+    u64 hi = hi_va < end ? ALIGN_UP(hi_va, (u64)HOST_PAGE) : end;
+    if (lo >= hi)
+        return;
+    u64 total_hp = range_host_pages(s);
+    u64 first_hp = (lo - base) / HOST_PAGE;
+    u64 last_hp = (hi - base) / HOST_PAGE;
+    if (s->all_committed) {
+        u64 words = (total_hp + 63) / 64;
+        s->committed = (u64*)malloc((usize)words * sizeof(u64));
+        if (!s->committed)
+            FATAL("out of memory tracking committed pages");
+        memset(s->committed, 0xFF, (usize)words * sizeof(u64));
+        if (total_hp & 63)
+            s->committed[words - 1] = (1ull << (total_hp & 63)) - 1ull;
+        s->all_committed = false;
+    }
+    if (!s->committed)
+        return;
+    u64 p = first_hp;
+    while (p < last_hp) {
+        u64 word = p >> 6;
+        u32 bit = (u32)(p & 63);
+        u64 rem = last_hp - p;
+        u32 run = (u32)(rem < (64u - bit) ? rem : (64u - bit));
+        u64 mask = run == 64 ? ~0ull : (((1ull << run) - 1ull) << bit);
+        s->committed[word] &= ~mask;
+        p += run;
+    }
+}
+
+// Publishes a fully initialized range in sorted base-address order. `regions` and `anchors`
+// (placeholder ranges only) are owned by the range from here on.
 static void add_range(u8* base, u64 size, u32 flags, u32 protect, u64 xflags, MemRegion* regions,
-                      u32* anchors, HANDLE section = nullptr, u8* host = nullptr) {
+                      u32* anchors, HANDLE section = nullptr, u8* host = nullptr, bool all_committed = false,
+                      u64 initial_committed_bytes = 0) {
     AcquireSRWLockExclusive(&g_mem.range_lock);
     if (g_mem.range_count >= MAX_RANGES) {
         ReleaseSRWLockExclusive(&g_mem.range_lock);
         FATAL("too many memory ranges");
     }
-    RangeSlot& s = g_mem.ranges[g_mem.range_count++];
+    u32 lo = 0, hi = g_mem.range_count;
+    while (lo < hi) {
+        u32 mid = lo + (hi - lo) / 2;
+        if (g_mem.ranges[mid].info.base < base)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    if (lo < g_mem.range_count)
+        memmove(&g_mem.ranges[lo + 1], &g_mem.ranges[lo], (g_mem.range_count - lo) * sizeof(RangeSlot));
+    g_mem.range_count++;
+    RangeSlot& s = g_mem.ranges[lo];
     s.info.base = base;
     s.info.size = size;
     s.info.flags = flags;
@@ -690,6 +996,11 @@ static void add_range(u8* base, u64 size, u32 flags, u32 protect, u64 xflags, Me
     // The slot may have held a range moved elsewhere on release, which owns these now.
     s.watch_counts = nullptr;
     s.gpu_read_only = nullptr;
+    s.committed = nullptr;
+    s.all_committed = all_committed;
+    s.custom_protect = false;
+    if (!all_committed && initial_committed_bytes)
+        range_mark_committed(&s, (u64)base, (u64)base + initial_committed_bytes);
     ReleaseSRWLockExclusive(&g_mem.range_lock);
 }
 
@@ -853,7 +1164,7 @@ static void* alloc_section_range(u64 size, bool commit, bool lazy, u32 protect,
         return nullptr;
     }
     add_range(title, size, range_flags | MEM_RANGE_SECTION | (lazy ? MEM_RANGE_LAZY : 0), page_protect,
-              xflags, nullptr, nullptr, section, host);
+              xflags, nullptr, nullptr, section, host, commit && !lazy);
     return title;
 }
 
@@ -885,7 +1196,9 @@ void* mem_alloc_virtual(void* base, u64 size, u32 alloc_type, u32 protect, const
         if (s && !(s->info.flags & MEM_RANGE_PLACEHOLDER)) {
             u64 lo = ALIGN_DOWN((u64)base, (u64)HOST_PAGE), hi = ALIGN_UP((u64)base + size, (u64)HOST_PAGE);
             u64 end = (u64)s->info.base + s->info.size;
-            tracking_committed(s, lo, hi < end ? hi : end);
+            u64 clamped_hi = hi < end ? hi : end;
+            range_mark_committed(s, lo, clamped_hi);
+            tracking_committed(s, lo, clamped_hi);
         }
         ReleaseSRWLockExclusive(&g_mem.range_lock);
     } else {
@@ -900,8 +1213,14 @@ void* mem_alloc_virtual(void* base, u64 size, u32 alloc_type, u32 protect, const
         return nullptr;
     // Fresh reservations are tracked; commits into an existing tracked range are not new ranges.
     if (!base || !mem_is_tracked(base)) {
-        if (range_flags & (MEM_RANGE_GPU | MEM_RANGE_LAZY))
-            add_range((u8*)p, ALIGN_UP(size, MEM_PAGE_SIZE), range_flags, protect, xflags, nullptr, nullptr);
+        if (range_flags & (MEM_RANGE_GPU | MEM_RANGE_LAZY)) {
+            u64 aligned_size = ALIGN_UP(size, MEM_PAGE_SIZE);
+            bool committed_now = (alloc_type & MEM_COMMIT) != 0 && !lazy;
+            bool all_comm = committed_now && aligned_size == ALIGN_UP(size, (u64)HOST_PAGE);
+            u64 init_comm = committed_now && !all_comm ? ALIGN_UP(size, (u64)HOST_PAGE) : 0;
+            add_range((u8*)p, aligned_size, range_flags, protect, xflags, nullptr, nullptr, nullptr, nullptr,
+                      all_comm, init_comm);
+        }
     }
     return p;
 }
@@ -1027,27 +1346,19 @@ static bool back_range_locked(RangeSlot* s, const u8* addr, u64 size) {
 }
 
 // Commits the granules of a lazily committed range under [addr, addr + size). Commits already
-// there stay. Range lock held.
-static bool commit_lazy_locked(const RangeSlot* s, const u8* addr, u64 size) {
+// there stay. Range lock held exclusively.
+static bool commit_lazy_locked(RangeSlot* s, const u8* addr, u64 size) {
     const u8* range_end = s->info.base + s->info.size;
     u8* lo = (u8*)ALIGN_DOWN((uptr)addr, LAZY_COMMIT_GRANULE);
     u8* hi = (u8*)ALIGN_UP((uptr)(addr + size), LAZY_COMMIT_GRANULE);
     lo = lo > s->info.base ? lo : s->info.base;
     hi = hi < range_end ? hi : (u8*)range_end;
-    u64 reserved = 0; // what committing charges: the pages not committed yet
-    for (const u8* p = lo; p < hi;) {
-        MEMORY_BASIC_INFORMATION mbi;
-        if (!VirtualQuery(p, &mbi, sizeof(mbi)))
-            break;
-        const u8* stop = (const u8*)mbi.BaseAddress + mbi.RegionSize;
-        stop = stop < hi ? stop : hi;
-        if (mbi.State == MEM_RESERVE)
-            reserved += (u64)(stop - p);
-        p = stop;
-    }
-    if (!reserved)
+    u64 first_hp = (u64)(lo - s->info.base) / HOST_PAGE;
+    u64 last_hp = (u64)(hi - s->info.base) / HOST_PAGE;
+    if (range_all_pages_committed(s, first_hp, last_hp))
         return true;
     if (VirtualAlloc(lo, (u64)(hi - lo), MEM_COMMIT, mapping_protect(s))) {
+        range_mark_committed(s, (u64)lo, (u64)hi);
         tracking_committed(s, (u64)lo, (u64)hi); // committing pages already there resets their protection
         return true;
     }
@@ -1058,6 +1369,39 @@ static bool commit_lazy_locked(const RangeSlot* s, const u8* addr, u64 size) {
 void mem_prepare(const void* addr, u64 size) {
     const u8* p = (const u8*)addr;
     const u8* end = p + size;
+    // Fast path: check under shared lock whether any pending or uncommitted lazy pages exist in [addr, addr + size).
+    bool need_work = false;
+    AcquireSRWLockShared(&g_mem.range_lock);
+    for (const u8* scan = p; scan < end && !need_work;) {
+        const RangeSlot* s = find_range_locked(scan);
+        if (!s)
+            break;
+        const u8* range_end = s->info.base + s->info.size;
+        const u8* stop = end < range_end ? end : range_end;
+        if (s->info.flags & MEM_RANGE_PLACEHOLDER) {
+            if (s->pending) {
+                u32 first = (u32)((u64)(scan - s->info.base) >> MEM_PAGE_SHIFT);
+                u64 last_u64 = ((u64)(stop - s->info.base) + MEM_PAGE_SIZE - 1) >> MEM_PAGE_SHIFT;
+                u32 last = (u32)(last_u64 < range_pages(s) ? last_u64 : range_pages(s));
+                for (u32 pg = first; pg < last; pg++) {
+                    if (s->pending[pg] != MEM_INVALID_PFN) {
+                        need_work = true;
+                        break;
+                    }
+                }
+            }
+        } else if (s->info.flags & MEM_RANGE_LAZY) {
+            u64 first_hp = (u64)(scan - s->info.base) / HOST_PAGE;
+            u64 last_hp = ((u64)(stop - s->info.base) + HOST_PAGE - 1) / HOST_PAGE;
+            if (!range_all_pages_committed(s, first_hp, last_hp))
+                need_work = true;
+        }
+        scan = stop;
+    }
+    ReleaseSRWLockShared(&g_mem.range_lock);
+    if (!need_work)
+        return;
+
     AcquireSRWLockExclusive(&g_mem.range_lock);
     while (p < end) {
         RangeSlot* s = find_range_locked(p);
@@ -1120,15 +1464,21 @@ static LONG access_fault(EXCEPTION_POINTERS* ep) {
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     ULONG_PTR access = e->ExceptionInformation[0];
+    // Fast reject untracked faults under shared lock so they never contend on range_lock exclusive.
+    AcquireSRWLockShared(&g_mem.range_lock);
+    bool in_range = find_range_locked(addr) != nullptr;
+    ReleaseSRWLockShared(&g_mem.range_lock);
+    if (!in_range)
+        return EXCEPTION_CONTINUE_SEARCH;
     AcquireSRWLockExclusive(&g_mem.range_lock);
     RangeSlot* s = find_range_locked(addr);
     bool backed = false;
     if (s && (s->info.flags & MEM_RANGE_PLACEHOLDER)) {
         backed = back_range_locked(s, addr, 1);
     } else if (s && (s->info.flags & MEM_RANGE_LAZY)) {
-        // Only reserved pages are ours to commit.
-        MEMORY_BASIC_INFORMATION mbi;
-        backed = VirtualQuery(addr, &mbi, sizeof(mbi)) && mbi.State == MEM_RESERVE && commit_lazy_locked(s, addr, 1);
+        // Only uncommitted lazy pages are ours to commit.
+        u64 hp = (u64)(addr - s->info.base) / HOST_PAGE;
+        backed = !range_page_committed(s, hp) && commit_lazy_locked(s, addr, 1);
     }
     // Other threads may have changed the page since this one faulted (backed or committed it, protected
     // it for tracking, released it). With the range lock held exclusively its protection is settled: an
@@ -1369,8 +1719,12 @@ bool mem_release(void* base) {
         VirtualFree(s->info.base, 0, MEM_RELEASE);
     }
     free(s->gpu_read_only);
+    free(s->committed);
     u64 size = s->info.size;
-    *s = g_mem.ranges[--g_mem.range_count];
+    u32 idx = (u32)(s - g_mem.ranges);
+    if (idx + 1 < g_mem.range_count)
+        memmove(&g_mem.ranges[idx], &g_mem.ranges[idx + 1], (g_mem.range_count - idx - 1) * sizeof(RangeSlot));
+    g_mem.range_count--;
     ReleaseSRWLockExclusive(&g_mem.range_lock);
     notify_mapping_changed((const u8*)base, size);
     // Nothing shows the owned frames any more; they're free for others once the listener let go of them.
@@ -1390,4 +1744,27 @@ void mem_set_gpu_window(u64 lowest, u64 highest) {
 void mem_gpu_window(u64* lowest, u64* highest) {
     *lowest = g_mem.gpu_lowest;
     *highest = g_mem.gpu_highest;
+}
+
+bool mem_decommit_virtual(void* base, u64 size) {
+    AcquireSRWLockExclusive(&g_mem.range_lock);
+    BOOL ok = VirtualFree(base, size, MEM_DECOMMIT);
+    if (ok) {
+        RangeSlot* s = find_range_locked(base);
+        if (s && !(s->info.flags & (MEM_RANGE_PLACEHOLDER | MEM_RANGE_SECTION))) {
+            u64 lo = ALIGN_DOWN((u64)base, (u64)HOST_PAGE);
+            u64 hi = size ? ALIGN_UP((u64)base + size, (u64)HOST_PAGE) : (u64)s->info.base + s->info.size;
+            range_mark_decommitted(s, lo, hi);
+        }
+    }
+    ReleaseSRWLockExclusive(&g_mem.range_lock);
+    return ok != FALSE;
+}
+
+void mem_note_custom_protect(const void* addr) {
+    AcquireSRWLockExclusive(&g_mem.range_lock);
+    RangeSlot* s = find_range_locked(addr);
+    if (s && !(s->info.flags & MEM_RANGE_PLACEHOLDER))
+        s->custom_protect = true;
+    ReleaseSRWLockExclusive(&g_mem.range_lock);
 }

@@ -237,11 +237,13 @@ void console_counter_wait(u64 address, u64 value) {
     ID3D12Fence* fence = c && c->address == address ? c->fence : nullptr;
     if (fence) {
         c->waited = value > c->waited ? value : c->waited;
-        if (!c->trapped) {
+        u64 now = *(volatile u64*)address;
+        if (now < c->waited && !c->trapped) {
             mem_trap_stores((const void*)address, sizeof(u64));
             c->trapped = true;
+            // Re-read after arming the trap so a store racing with mem_trap_stores isn't missed.
+            now = *(volatile u64*)address;
         }
-        u64 now = *(volatile u64*)address;
         if (now > fence->GetCompletedValue()) {
             gpu_page_tables_release();
             fence->Signal(now);

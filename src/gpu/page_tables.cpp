@@ -984,7 +984,7 @@ static int compare_maps(const void* a, const void* b) {
 static u8* host_page(Unit* u, u64 key, bool bind) {
     if (key & FRAME_KEY) {
         u64 pfn = (key & ~FRAME_KEY) << MEM_PAGE_NUMBER_SHIFT;
-        return bind || mem_physical_bound(pfn) ? mem_physical_ptr(pfn) : nullptr;
+        return bind ? mem_physical_ptr(pfn) : mem_physical_bound_ptr(pfn);
     }
     MemBlock block;
     if (!mem_backing_block((const void*)u->va, &block))

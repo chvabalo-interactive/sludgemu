@@ -43,12 +43,21 @@ static BOOL WINAPI hk_VirtualFree(LPVOID base, SIZE_T size, DWORD type) {
                        base, (u64)size);
             return TRUE;
         }
+        if ((type & MEM_DECOMMIT) && !placeholder)
+            return mem_decommit_virtual(base, size) ? TRUE : FALSE;
     }
     return VirtualFree(base, size, type);
+}
+
+static BOOL WINAPI hk_VirtualProtect(LPVOID addr, SIZE_T size, DWORD new_protect, PDWORD old_protect) {
+    if (addr && mem_is_tracked(addr))
+        mem_note_custom_protect(addr);
+    return VirtualProtect(addr, size, new_protect, old_protect);
 }
 
 const HleExport g_memory_overrides[] = {
     HLE_EXPORT_AS(hk_VirtualAlloc, "VirtualAlloc"),
     HLE_EXPORT_AS(hk_VirtualFree, "VirtualFree"),
+    HLE_EXPORT_AS(hk_VirtualProtect, "VirtualProtect"),
 };
 const u32 g_memory_override_count = ARRAY_COUNT(g_memory_overrides);
