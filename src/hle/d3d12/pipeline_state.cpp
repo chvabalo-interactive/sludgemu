@@ -54,6 +54,7 @@
 #include "gpu/warm_pool.h"
 #include "hle/d3d12/d3d12_objects.h"
 #include "hle/d3d12/d3d12_tables.h"
+#include "hle/d3d12/pixel_link.h"
 #include "shader/console_container.h"
 
 static_assert(offsetof(ConsolePipelineState, packet) == 0x10, "pipeline state layout");
@@ -693,54 +694,6 @@ static void fetch_layout(const D3D12_INPUT_LAYOUT_DESC& layout, const ConsoleCon
     }
 }
 
-// Parameter exports and pixel shader attributes are numbered by register, system values left out; pixel
-// shader inputs the code never reads (`input_sig`) and output signature elements never written
-// (`!input_sig`: in DXBC OSG1, `used` is the never-written mask) get no attribute/export slot.
-static u32 register_rank(const ContainerInput* list, u32 count, u8 reg, bool input_sig) {
-    bool below[256] = {};
-    u32 rank = 0;
-    for (u32 i = 0; i < count; i++) {
-        bool live = input_sig ? (list[i].used != 0) : ((list[i].mask & ~list[i].used) != 0);
-        if (list[i].reg < reg && !below[list[i].reg] && live) {
-            below[list[i].reg] = true;
-            rank++;
-        }
-    }
-    return rank;
-}
-
-// The console runtime links container pipelines by semantic: a pixel shader input reads the export of the
-// vertex shader output with its semantic. Links translation can't express (a semantic the vertex shader
-// doesn't output, values at other components, two attributes from one export) leave attribute i reading
-// export i.
-static void link_pixel_inputs(const ConsoleContainerShader& vs, const ConsoleContainerShader& ps,
-                              ShaderInfo* info) {
-    u8 link[32] = {};
-    u32 used = 0;
-    bool moved = false;
-    for (u32 k = 0; k < ps.input_count; k++) {
-        const ContainerInput& in = ps.inputs[k];
-        if (!in.used)
-            continue;
-        const ContainerInput* out = nullptr;
-        for (u32 j = 0; j < vs.output_count && !out; j++)
-            if (vs.outputs[j].semantic_index == in.semantic_index &&
-                _stricmp(vs.outputs[j].semantic, in.semantic) == 0)
-                out = &vs.outputs[j];
-        if (!out || !(out->mask & ~out->used) || (in.mask & (0u - in.mask)) != (out->mask & (0u - out->mask)))
-            return;
-        u32 attr = register_rank(ps.inputs, ps.input_count, in.reg, true);
-        u32 param = register_rank(vs.outputs, vs.output_count, out->reg, false);
-        if (attr >= 32 || param >= 32 || (link[attr] ? link[attr] != param + 1 : (used >> param) & 1))
-            return;
-        used |= 1u << param;
-        link[attr] = (u8)(param + 1);
-        moved |= attr != param;
-    }
-    if (moved)
-        memcpy(info->ps_input_param, link, sizeof(link));
-}
-
 // The pixel program of a stream pipeline, its inputs linked to the outputs of `exporter` (the vertex or mesh
 // shader's container).
 static bool request_stream_pixel(ConsolePipelineState* pso, const StreamPipeline& sp,
@@ -765,7 +718,7 @@ static bool request_stream_pixel(ConsolePipelineState* pso, const StreamPipeline
     info.ps_input_addr = ps.ps_input_addr;
     info.ps_color_format = ps.ps_color_format;
     info.ps_db_shader_control = ps.db_shader_control;
-    link_pixel_inputs(exporter, ps, &info);
+    console_link_pixel_inputs(exporter, ps, &info);
     pso->programs[1] = shader_program_get(ps.code, ps.code_size, info);
     console_container_close(&ps);
     return true;

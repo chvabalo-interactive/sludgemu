@@ -39,6 +39,7 @@ add_executable(sludgemu_tests
     static_samplers_test.cpp
     command_fixups_test.cpp
     root_deserializer_test.cpp
+    pixel_link_test.cpp
     game_save_test.cpp
     profile_test.cpp
     ${PROJECT_SOURCE_DIR}/src/common/log.cpp
@@ -74,6 +75,7 @@ add_executable(sludgemu_tests
     ${PROJECT_SOURCE_DIR}/src/hle/d3d12/command_fixups.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/d3d12/console_object.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/d3d12/root_deserializer.cpp
+    ${PROJECT_SOURCE_DIR}/src/hle/d3d12/pixel_link.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/audio/xapu.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/audio/xdsp.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/audio/xma.cpp

@@ -956,6 +956,7 @@ void test_static_samplers();
 void test_command_fixups();
 void test_profile();
 void test_root_deserializer();
+void test_pixel_link();
 
 int main() {
     log_init(nullptr, LOG_LEVEL_WARN);
@@ -1017,6 +1018,7 @@ int main() {
     test_static_samplers();
     test_command_fixups();
     test_root_deserializer();
+    test_pixel_link();
     printf("%s (%d failures)\n", g_failures ? "FAILED" : "passed", g_failures);
     return g_failures;
 }
