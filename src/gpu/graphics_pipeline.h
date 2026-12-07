@@ -52,7 +52,9 @@ template <D3D12_PIPELINE_STATE_SUBOBJECT_TYPE Type, typename T> struct alignas(v
     T value;
 };
 
-// Mesh pipelines take no input layout or topology type: the mesh shader says what it outputs.
+// Mesh pipelines take no input layout. The mesh shader says what it outputs, but the topology type is
+// stated anyway: the runtime fills it in from the shader at creation and compares cached blobs (pipeline
+// store) with the description as given, so without it every mesh pipeline's blob "doesn't match".
 struct MeshPipelineStream {
     StreamPart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, ID3D12RootSignature*> signature;
     StreamPart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, D3D12_SHADER_BYTECODE> ms;
@@ -64,6 +66,7 @@ struct MeshPipelineStream {
     StreamPart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, D3D12_RT_FORMAT_ARRAY> targets;
     StreamPart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, DXGI_FORMAT> depth_format;
     StreamPart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, DXGI_SAMPLE_DESC> samples;
+    StreamPart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE> topology;
 };
 
 // A desktop graphics pipeline's description: a vertex pipeline's, or a mesh pipeline's stream. Holds
