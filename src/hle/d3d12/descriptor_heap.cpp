@@ -66,7 +66,10 @@ static struct {
     HeapSnapshot* retired;
 } g_heaps = {nullptr, nullptr, 0, 0, SRWLOCK_INIT, nullptr};
 
+// Lookups read the published snapshot without the lock, counted in while they do; replaced snapshots are
+// freed once no lookup is in (one counting in afterwards loads the newer snapshot).
 static const HeapSnapshot* volatile g_heaps_snap = nullptr;
+static volatile long g_heaps_snap_readers;
 
 static void publish_heap_snapshot_locked() {
     usize bytes = offsetof(HeapSnapshot, entries) + (usize)g_heaps.count * sizeof(HeapEntry);
@@ -81,6 +84,12 @@ static void publish_heap_snapshot_locked() {
     if (prev) {
         prev->retired_next = g_heaps.retired;
         g_heaps.retired = prev;
+    }
+    if (InterlockedCompareExchange(&g_heaps_snap_readers, 0, 0) == 0) {
+        while (HeapSnapshot* r = g_heaps.retired) {
+            g_heaps.retired = r->retired_next;
+            free(r);
+        }
     }
 }
 
@@ -274,6 +283,7 @@ static void on_heap_mapping_changed(const u8* base, u64 size) {
         u32 last_pg = (u32)((chi - hlo + MEM_PAGE_SIZE - 1) >> MEM_PAGE_SHIFT);
         if (last_pg > heap->writable_page_count)
             last_pg = heap->writable_page_count;
+        InterlockedIncrement(&heap->writable_generation); // before the pages go: resolves meanwhile see it
         for (u32 pg = first_pg; pg < last_pg; pg++)
             InterlockedExchangePointer((void* volatile*)&heap->writable_pages[pg], nullptr);
     }
@@ -287,6 +297,7 @@ static u8* resolve_writable_page(ConsoleDescriptorHeap* heap, u32 pg) {
     u64 lo = page_va > heap_start ? page_va : heap_start;
     u64 hi = page_va + MEM_PAGE_SIZE < heap_end ? page_va + MEM_PAGE_SIZE : heap_end;
     u8* host_page = (u8*)page_va;
+    long generation = InterlockedCompareExchange(&heap->writable_generation, 0, 0);
     if (lo < hi) {
         mem_prepare((const void*)lo, hi - lo);
         MemBlock blk;
@@ -295,7 +306,13 @@ static u8* resolve_writable_page(ConsoleDescriptorHeap* heap, u32 pg) {
             host_page = blk.host + (page_va - (u64)blk.base);
         }
     }
+    // Kept only if no mapping change came meanwhile (it may have cleared the page before this resolve
+    // finished); otherwise this write goes through the heap's own address, which is always right.
     InterlockedExchangePointer((void* volatile*)&heap->writable_pages[pg], host_page);
+    if (InterlockedCompareExchange(&heap->writable_generation, 0, 0) != generation) {
+        InterlockedExchangePointer((void* volatile*)&heap->writable_pages[pg], nullptr);
+        return (u8*)page_va;
+    }
     return host_page;
 }
 
@@ -461,8 +478,10 @@ static void unregister_heap(ConsoleDescriptorHeap* heap) {
 
 bool console_descriptor_slots(u64 handle, u32 count, DescriptorSlot* out) {
     bool ok = false;
+    InterlockedIncrement(&g_heaps_snap_readers); // a full barrier: the load below comes after
     const HeapSnapshot* snap = g_heaps_snap;
     ConsoleDescriptorHeap* heap = snap ? snapshot_heap_holding(snap, handle) : nullptr;
+    InterlockedDecrement(&g_heaps_snap_readers);
     if (heap) {
         u64 offset = handle - (u64)heap->memory;
         u64 index = offset / heap->stride;
@@ -734,12 +753,10 @@ void console_descriptor_copy_records(const DescriptorSlot& dest, const Descripto
     }
 }
 
+// Dead view records are released by a thread of their own (started with the heaps, running for the
+// process), off the submitting threads; without it, submissions release a few rounds each.
 static SRWLOCK g_desc_tick_lock = SRWLOCK_INIT;
-static INIT_ONCE g_desc_tick_once = INIT_ONCE_STATIC_INIT;
-static HANDLE g_desc_tick_thread = nullptr;
-static HANDLE g_desc_tick_stop_event = nullptr;
-static volatile long g_desc_tick_started = 0;
-static volatile long g_desc_tick_stop = 0;
+static bool g_desc_tick_thread;
 
 static void tick_record_table(ViewRecords* records, u64 now, u32 max_rounds, u32 budget_us, u64* budget_t0) {
     view_records_tick(records, now);
@@ -771,8 +788,6 @@ static void tick_record_table(ViewRecords* records, u64 now, u32 max_rounds, u32
             break;
         if (budget_us && prof_qpc_to_us(prof_now_qpc() - *budget_t0) >= budget_us)
             break;
-        if (!max_rounds && g_desc_tick_stop)
-            break;
     }
 }
 
@@ -783,42 +798,31 @@ static void run_descriptor_tick_pass(u32 max_rounds, u32 budget_us) {
         tick_record_table(&g_resource_records[s].records, now, max_rounds, budget_us, &budget_t0);
         if (budget_us && budget_t0 && prof_qpc_to_us(prof_now_qpc() - budget_t0) >= budget_us)
             return;
-        if (!max_rounds && g_desc_tick_stop)
-            return;
     }
     tick_record_table(&g_sampler_records.records, now, max_rounds, budget_us, &budget_t0);
 }
 
 static DWORD WINAPI desc_tick_worker(LPVOID) {
     prof_set_thread_name(GetCurrentThreadId(), "desc_tick");
-    while (!g_desc_tick_stop) {
-        WaitForSingleObject(g_desc_tick_stop_event, 100);
-        if (g_desc_tick_stop)
-            break;
+    for (;;) {
+        Sleep(100);
         run_descriptor_tick_pass(0, 0);
     }
-    return 0;
 }
 
-static BOOL CALLBACK init_desc_tick_thread(PINIT_ONCE, PVOID, PVOID*) {
-    g_desc_tick_stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!g_desc_tick_stop_event)
-        return TRUE;
-    g_desc_tick_thread = CreateThread(nullptr, 0, desc_tick_worker, nullptr, 0, nullptr);
-    if (g_desc_tick_thread) {
-        InterlockedExchange(&g_desc_tick_started, 1);
-    } else {
-        CloseHandle(g_desc_tick_stop_event);
-        g_desc_tick_stop_event = nullptr;
+static void start_descriptor_tick() {
+    HANDLE thread = CreateThread(nullptr, 0, desc_tick_worker, nullptr, 0, nullptr);
+    if (!thread) {
+        LOG_W("d3d12", "no thread for releasing dead view records (%lu); submissions release them",
+              GetLastError());
+        return;
     }
-    return TRUE;
+    CloseHandle(thread);
+    g_desc_tick_thread = true;
 }
 
 void console_descriptor_tick() {
-    if (g_desc_tick_started)
-        return;
-    InitOnceExecuteOnce(&g_desc_tick_once, init_desc_tick_thread, nullptr, nullptr);
-    if (g_desc_tick_started)
+    if (g_desc_tick_thread)
         return;
     if (!TryAcquireSRWLockExclusive(&g_desc_tick_lock))
         return;
@@ -1753,6 +1757,7 @@ void console_descriptor_heap_init() {
     LOG_I("d3d12", "shader-visible descriptor heaps: up to %u views, %u samplers", g_max_visible_resources,
           g_max_visible_samplers);
     init_view_records();
+    start_descriptor_tick();
 }
 
 u32 console_descriptor_size(u32 type) {

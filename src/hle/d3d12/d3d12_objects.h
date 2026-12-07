@@ -671,6 +671,8 @@ struct ConsoleDescriptorHeap {
     u64 writable_page_base;
     u8* volatile* writable_pages;
     u32 writable_page_count;
+    volatile long writable_generation; // counts mapping changes over the heap: a page resolved across
+                                       // one isn't kept
 };
 
 // Where a console descriptor handle points.

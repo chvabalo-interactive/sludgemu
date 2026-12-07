@@ -1122,6 +1122,21 @@ static struct {
 static PtWatchEvent* s_pt_watch_drain; // owned exclusively by g_pt.lock
 static u32 s_pt_watch_drain_cap;
 
+// The inbox is filled by the exception handler and grown outside it: the drain makes the buffer the next
+// swap hands to the inbox at least twice as large as the batch it took (and PT_WATCH_INBOX_MIN), so the
+// handler grows it only when a burst outruns the drains.
+#define PT_WATCH_INBOX_MIN 4096
+
+static void grow_watch_drain_locked(u32 wanted) {
+    if (s_pt_watch_drain_cap >= wanted)
+        return;
+    PtWatchEvent* grown = (PtWatchEvent*)realloc(s_pt_watch_drain, (usize)wanted * sizeof(PtWatchEvent));
+    if (!grown)
+        return; // the handler grows the inbox itself then
+    s_pt_watch_drain = grown;
+    s_pt_watch_drain_cap = wanted;
+}
+
 static Unit* tiled_unit_at(u64 va, u64* key);
 static u64 watched_take(u64 va);
 static void list_unit(Unit* u, u64 key);
@@ -1159,6 +1174,7 @@ static void drain_pt_watch_inbox_locked() {
             }
         }
     }
+    grow_watch_drain_locked(n * 2 > PT_WATCH_INBOX_MIN ? n * 2 : PT_WATCH_INBOX_MIN);
 }
 
 static void on_mapping_changed(const u8* base, u64 size) {
@@ -2343,6 +2359,11 @@ void gpu_page_tables_init() {
     mem_set_taken_listener(on_taken);
     mem_set_frames_freed_listener(on_frames_freed);
     mem_set_gpu_protection_listener(on_gpu_protection_changed);
+    AcquireSRWLockExclusive(&g_pt_watch_inbox.lock);
+    g_pt_watch_inbox.items = (PtWatchEvent*)malloc(PT_WATCH_INBOX_MIN * sizeof(PtWatchEvent));
+    g_pt_watch_inbox.capacity = g_pt_watch_inbox.items ? PT_WATCH_INBOX_MIN : 0;
+    ReleaseSRWLockExclusive(&g_pt_watch_inbox.lock);
+    grow_watch_drain_locked(PT_WATCH_INBOX_MIN); // nothing drains yet
     g_pt.live = true;
 }
 
