@@ -1622,15 +1622,33 @@ static void test_raw_view_bias() {
     shadow_record(slot, bits, record);
     CHECK(record[0] == 0x8B1EF384u);
     CHECK(record[KIND_DWORD] == (SHADOW_VIEW_UAV | 4u << SHADER_SHADOW_BIAS_SHIFT));
-    // A typed view (R32_UINT, 4-byte elements) at the same base: it starts there.
+    // Identical 4-byte strides and a non-16-byte-aligned base. Only the exact R32 integer UAVs take the
+    // typed atomic path, and neither typed format has the raw view's 4-byte bias.
     shadow_buffer_descriptor(0x8B1EF384ull, 4, 16, bits);
-    u64 typed_marker[2] = {DESCRIPTOR_MARKER_MAGIC | (u64)(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV |
-                                                           SHADOW_VIEW_UAV << 8 | DESCRIPTOR_MARKER_RECORD)
-                                                         << 32,
-                           0x1000};
-    memcpy(slot, typed_marker, 16);
-    shadow_record(slot, bits, record);
-    CHECK(record[0] == 0x8B1EF384u && record[KIND_DWORD] == SHADOW_VIEW_UAV);
+    const struct {
+        DXGI_FORMAT format;
+        ShadowViewKind kind;
+        ShadowElement element;
+        bool r32;
+    } cases[] = {{DXGI_FORMAT_R32_UINT, SHADOW_VIEW_UAV, SHADOW_ELEMENT_UINT, true},
+                 {DXGI_FORMAT_R32_SINT, SHADOW_VIEW_UAV, SHADOW_ELEMENT_SINT, true},
+                 {DXGI_FORMAT_R16G16_UINT, SHADOW_VIEW_UAV, SHADOW_ELEMENT_UINT, false},
+                 {DXGI_FORMAT_R16G16_SINT, SHADOW_VIEW_UAV, SHADOW_ELEMENT_SINT, false},
+                 {DXGI_FORMAT_R32_FLOAT, SHADOW_VIEW_UAV, SHADOW_ELEMENT_FLOAT, false},
+                 {DXGI_FORMAT_R32_UINT, SHADOW_VIEW_SRV, SHADOW_ELEMENT_UINT, false}};
+    for (const auto& c : cases) {
+        u32 format = typed_buffer_marker_format(c.kind, c.format);
+        CHECK(((format & DESCRIPTOR_MARKER_BUFFER_R32) != 0) == c.r32);
+        u32 type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV | c.kind << 8 | DESCRIPTOR_MARKER_RECORD | format;
+        u64 typed_marker[2] = {DESCRIPTOR_MARKER_MAGIC | (u64)type << 32, 0x1000};
+        memcpy(slot, typed_marker, 16);
+        shadow_record(slot, bits, record);
+        CHECK(record[0] == 0x8B1EF384u);
+        CHECK(record[KIND_DWORD] == (c.kind | (u32)c.element << SHADER_SHADOW_ELEMENT_SHIFT |
+                                     (c.r32 ? SHADER_SHADOW_BUFFER_R32 : 0u)));
+        shadow_record(slot, nullptr, record);
+        CHECK(record[KIND_DWORD] == (u32)c.kind); // copied marker whose record is gone
+    }
     u64 native[2] = {0x80B3FF28ull | NATIVE_CBV_STRIDE_BITS << 48, 4 | NATIVE_CBV_FORMAT_BITS << 32};
     memcpy(slot, native, 16);
     memset(slot + 16, 0, 16);

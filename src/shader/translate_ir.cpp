@@ -830,6 +830,7 @@ static bool always_writes_scc(const RdnaInst& in) {
     case OP_S_LSHR_B64:
     case OP_S_ASHR_I64:
     case OP_S_BFE_U64:
+    case OP_S_BFE_I64:
         return true;
     default:
         return false;
@@ -958,15 +959,15 @@ bool ti_emit_instruction(IrTranslator& x, const RdnaInst& in) {
         case OP_S_ICACHE_INV:
         case OP_S_TTRACEDATA:
         case OP_S_TTRACEDATA_IMM:
+        case OP_S_INCPERFLEVEL:
+        case OP_S_DECPERFLEVEL:
+            return true; // scheduling and waits don't write MODE
         case OP_S_ROUND_MODE:
             ti_set_mode(x, 1, 0, 4, x.k((u32)in.simm16 & 0xFu)); // MODE bits 3:0 are the round modes
             return true;
         case OP_S_DENORM_MODE:
             ti_set_mode(x, 1, 4, 4, x.k((u32)in.simm16 & 0xFu));
             return true;
-        case OP_S_INCPERFLEVEL:
-        case OP_S_DECPERFLEVEL:
-            return true; // scheduling, waits and modes: nothing to do on the desktop
         case OP_S_BARRIER:
             if (x.no_barrier && x.no_barrier[x.block])
                 return true; // see plan_mesh_barriers
@@ -1007,6 +1008,8 @@ bool ti_emit_instruction(IrTranslator& x, const RdnaInst& in) {
     case ENC_EXP:
         return ti_emit_export(x, in);
     case ENC_DS:
+        if (in.op == OP_DS_NOP)
+            return true;
         if (ti_is_wave_ds(in.op))
             return ti_emit_wave_ds(x, in);
         return ti_emit_memory(x, in);
@@ -1592,16 +1595,16 @@ static void emit_jump(IrTranslator& x, u32 b) {
 
 // --- the prologue ------------------------------------------------------------------------------------
 
-// Whether the program touches LDS (emit_lds sets t.uses_lds the same way): any DS instruction but
-// ds_bpermute_b32 and ds_swizzle_b32, which use the LDS hardware but not the group's memory.
+// Wave permutations use LDS hardware but not its memory. DS_NOP uses neither.
 static bool program_uses_lds(const Translator& t) {
     const Program& p = t.program;
     for (u32 b = 0; b < p.block_count; b++) {
         if (!t.block_reached[b])
             continue;
         for (u32 i = p.blocks[b].first; i < p.blocks[b].end; i++)
-            if (p.insts[i].enc == ENC_DS && p.insts[i].op != OP_DS_BPERMUTE_B32 &&
-                p.insts[i].op != OP_DS_SWIZZLE_B32 && !p.insts[i].mem.gds)
+            if (p.insts[i].enc == ENC_DS && p.insts[i].op != OP_DS_NOP &&
+                p.insts[i].op != OP_DS_BPERMUTE_B32 && p.insts[i].op != OP_DS_SWIZZLE_B32 &&
+                !p.insts[i].mem.gds)
                 return true;
     }
     return false;

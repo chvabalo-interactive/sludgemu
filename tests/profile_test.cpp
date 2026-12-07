@@ -39,6 +39,9 @@ void test_profile() {
 
     prof_record(PROF_SHADER_IR_LIFT, 1250, 0xABCDull, "shader", "ir_lift");
     prof_record(PROF_PSO_COMPUTE_STORE, 450, 0xBEEFull, "pso", "CreateComputePipelineState");
+    prof_record(PROF_PSO_ADMISSION, 800, 0xBEEFull, "wait", "PipelineAdmission");
+    prof_record(PROF_PSO_ISOLATED_WALL, 4000, 0xBEEFull, "pso", "IsolatedComputeWall");
+    prof_record(PROF_PSO_ISOLATED_DRIVER, 3000, 0xBEEFull);
     prof_frame_presented();
     Sleep(2);
     prof_frame_presented();
@@ -55,6 +58,9 @@ void test_profile() {
             CHECK(strstr(buf, "\"prof-test-worker\"") != nullptr);
             CHECK(strstr(buf, "\"ir_lift\"") != nullptr);
             CHECK(strstr(buf, "0x000000000000abcd") != nullptr);
+            CHECK(strstr(buf, "\"PipelineAdmission\"") != nullptr);
+            CHECK(strstr(buf, "\"IsolatedComputeWall\"") != nullptr);
+            CHECK(strstr(buf, "\"pso_isolated_driver\"") != nullptr);
             free(buf);
         }
         CloseHandle(f);

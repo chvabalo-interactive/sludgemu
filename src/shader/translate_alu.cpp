@@ -746,6 +746,16 @@ static bool emit_scalar_op(Translator& t, const RdnaInst& in) {
                         src64(t, in, 0), c, c, c));
         return true;
     }
+    case OP_S_BFE_I64: {
+        const char* c = src(t, in, 1);
+        emit(t, "{ uint width_ = (%s >> 16) & 127u; uint shift_ = (64u - min(width_, 64u)) & 63u;", c);
+        t.depth++;
+        emit(t, "uint64_t shifted_ = (uint64_t)((int64_t)%s >> (%s & 63u));", src64(t, in, 0), c);
+        write64_scc(t, d, "width_ ? (uint64_t)((int64_t)(shifted_ << shift_) >> shift_) : (uint64_t)0");
+        t.depth--;
+        emit(t, "}");
+        return true;
+    }
     case OP_S_BFM_B64: {
         // Constant masks written to EXEC (lanes 0-31 and the like) are folded, mask form and all.
         u32 width, shift;
@@ -863,6 +873,19 @@ static bool emit_scalar_op(Translator& t, const RdnaInst& in) {
     case OP_S_BITCMP1_B32:
         set_scc(t, fmt(t, "((%s >> (%s & 31u)) & 1u) != 0u", src(t, in, 0), src(t, in, 1)));
         return true;
+    case OP_S_BITCMP0_B64:
+    case OP_S_BITCMP1_B64: {
+        const RdnaOperand& source = in.src[0];
+        if (!t.exact && (source.kind == OPND_SGPR || source.kind == OPND_SPECIAL) &&
+            (sgpr_is_mask(t, source.reg) || sgpr_is_mask(t, source.reg + 1))) {
+            translator_fail(t, "%s on a mask without exact lanes at 0x%x", rdna_op_name(in.op), in.offset);
+            return false;
+        }
+        const char* index = src(t, in, 1);
+        set_scc(t, fmt(t, "(((((%s & 32u) != 0u) ? %s : %s) >> (%s & 31u)) & 1u) %s 0u", index,
+                       src(t, in, 0, 1), src(t, in, 0), index, in.op == OP_S_BITCMP0_B64 ? "==" : "!="));
+        return true;
+    }
     case OP_S_CMP_EQ_U64:
     case OP_S_CMP_LG_U64: {
         bool mask =
@@ -1372,16 +1395,20 @@ static bool emit_vector(Translator& t, const RdnaInst& in) {
             vwrite(t, in, count ? fmt(t, "(%s + %s)", count, u(t, in, 1)) : u(t, in, 1));
             return true;
         }
-        // Lanes below this one in the mask. With an all-ones mask, the lane index; otherwise the
-        // whole count happens in the LO step (it sees every lane of the desktop wave).
+        // Graphics use host lane numbering. Only a represented ballot counts active predicates.
         if (all)
             vwrite(t, in,
                    lo ? fmt(t, "(min(WaveGetLaneIndex(), 32u) + %s)", u(t, in, 1))
                       : fmt(t, "(max((int)WaveGetLaneIndex() - 32, 0) + %s)", u(t, in, 1)));
-        else
+        else if (graphics_mask_operand(t, in.src[0]))
             vwrite(t, in,
                    lo ? fmt(t, "(WavePrefixCountBits(%s != 0u) + %s)", u(t, in, 0), u(t, in, 1))
                       : u(t, in, 1));
+        else {
+            const char* below = lo ? "WaveGetLaneIndex()" : "uint(max(int(WaveGetLaneIndex()) - 32, 0))";
+            vwrite(t, in, fmt(t, "(countbits(%s & (%s >= 32u ? ~0u : (1u << (%s & 31u)) - 1u)) + %s)",
+                              u(t, in, 0), below, below, u(t, in, 1)));
+        }
         return true;
     }
     // Float arithmetic.
@@ -1574,10 +1601,15 @@ static bool emit_vector(Translator& t, const RdnaInst& in) {
                    u(t, in, 0), u(t, in, 1)));
         return true;
     case OP_V_CVT_PK_U8_F32: {
-        const char* byte = fmt(t, "(%s & 3u) * 8u", u(t, in, 1));
+        const char* bits = u(t, in, 0);
+        if (in.src[0].abs)
+            bits = fmt(t, "(%s & 0x7fffffffu)", bits);
+        if (in.src[0].neg)
+            bits = fmt(t, "(%s ^ 0x80000000u)", bits);
+        const char* shift = fmt(t, "((%s & 3u) * 8u)", u(t, in, 1));
         vwrite(t, in,
-               fmt(t, "((%s & ~(0xffu << %s)) | ((f32_to_u32(round(%s)) & 0xffu) << %s))", u(t, in, 2), byte,
-                   f(t, in, 0), byte));
+               fmt(t, "((%s & ~(0xffu << %s)) | (f32_to_u8(%s, float_mode) << %s))", u(t, in, 2), shift,
+                   bits, shift));
         return true;
     }
     // Integer arithmetic.

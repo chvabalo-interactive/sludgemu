@@ -412,6 +412,7 @@ static const u32 k_lane_writes_program[] = {
     0x7e140280,             // 0x8c: v_mov_b32 v10, 0
     0x7e1602ff, 0x0000004d, // 0x90: v_mov_b32 v11, 0x4d
     0xd8340000, 0x00000b0a, // 0x98: ds_write_b32 v10, v11
+    0xd8500000, 0x04030201, // ds_nop between an LDS write and a later read
     0x7d88028a,             // 0xa0: v_cmp_gt_u32 vcc, 10, v1
     0xbe8c246a,             // 0xa4: s_and_saveexec_b64 s[12:13], vcc
     0xd8d80000, 0x0900000a, // 0xa8: ds_read_b32 v9, v10 (the other lanes are read below)
@@ -678,6 +679,70 @@ static const u32 k_norm_f16_program[] = {
     0xe0701600, 0x80000402,
     0x7e08c8ff, 0x00007d00, // NaN gives zero
     0xe0701700, 0x80000402,
+    0xbfa4000c,             // half round toward zero
+    0xbf800000,             // s_nop 0: must not reset rounding to nearest
+    0x7e08c8ff, 0x00003800, // 0.5 * 65535 = 32767.5
+    0xe0701800, 0x80000402,
+    0xbf8cc070,             // s_waitcnt vmcnt(0) lgkmcnt(0): MODE is still unchanged
+    0x7e08c8ff, 0x00003800,
+    0xe0701900, 0x80000402,
+    0xbfa40000,             // only an explicit rounding instruction restores nearest-even
+    0x7e08c8ff, 0x00003800,
+    0xe0701a00, 0x80000402,
+    0xbf810000,
+};
+
+static const u32 k_bitcmp64_program[] = {
+    0xbe8203c1, 0xbe830380, // s2 = -1, s3 = 0
+    0x34040082,             // v2 = 4 * v0
+    0xd8500000, 0x04030201, // ds_nop: unused register fields must not affect translation or output
+    0xbe860380,             // s6 = 0
+    0xbe8703ff, 0x80000001, // s7 = 0x80000001
+    0xd7600004, 0x02017f00, // v_readlane_b32 s4, v0, 63
+    0xbf0f0406,             // s_bitcmp1_b64 s[6:7], s4 (bit 63, set)
+    0x85058180,             // s_cselect_b32 s5, 0, 1 (the first source when SCC is set)
+    0x7e080205,             // v_mov_b32 v4, s5
+    0xe0701000, 0x80000402,
+    0xbf0e0406,             // s_bitcmp0_b64 s[6:7], s4 (bit 63, not clear)
+    0x85058180,
+    0x7e080205,
+    0xe0701100, 0x80000402,
+    0xbf0fa006,             // s_bitcmp1_b64 s[6:7], 32 (first bit of high dword)
+    0x85058180,
+    0x7e080205,
+    0xe0701200, 0x80000402,
+    0xbf0fc006,             // s_bitcmp1_b64 s[6:7], 64 (wraps to bit 0, clear)
+    0x85058180,
+    0x7e080205,
+    0xe0701300, 0x80000402,
+    0xbf810000,
+};
+
+static const u32 k_bfe_i64_program[] = {
+    0xbe8203c1, 0xbe830380, // s2 = -1, s3 = 0
+    0x34040082,             // v2 = 4 * v0
+    0xbe8603ff, 0x80000000, // s6 = bit 31
+    0xbe870381,             // s7 = 1
+    0x9508ff06, 0x0002001f, // s_bfe_i64 s[8:9], s[6:7], width 2 offset 31 => -1
+    0x850a8081,             // s_cselect_b32 s10, 1, 0
+    0x7e080208, 0xe0701000, 0x80000402,
+    0x7e080209, 0xe0701100, 0x80000402,
+    0x7e08020a, 0xe0701200, 0x80000402,
+    0x9508ff06, 0x0000001f, // width 0 => 0
+    0x850a8081,
+    0x7e080208, 0xe0701300, 0x80000402,
+    0x7e080209, 0xe0701400, 0x80000402,
+    0x7e08020a, 0xe0701500, 0x80000402,
+    0xbe860380,             // 0x00000001_00000000: only the high dword sets SCC
+    0x9508ff06, 0x00400000, // width 64 offset 0
+    0x850a8081,
+    0x7e080208, 0xe0701600, 0x80000402,
+    0x7e080209, 0xe0701700, 0x80000402,
+    0x7e08020a, 0xe0701800, 0x80000402,
+    0xbe8703ff, 0x80000000,
+    0x9508ff06, 0x0040003f, // width 64 at offset 63 uses the sign bit => -1
+    0x7e080208, 0xe0701900, 0x80000402,
+    0x7e080209, 0xe0701a00, 0x80000402,
     0xbf810000,
 };
 
@@ -1346,6 +1411,11 @@ static const u32 k_capped_barrier_program[] = {
 static const DXGI_FORMAT k_image_formats[IMAGE_VIEWS] = {DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_FLOAT,
                                                          DXGI_FORMAT_R16_SINT};
 
+#define ATOMIC_VIEW_SLOT   (IMAGE_VIEW_SLOT + IMAGE_VIEWS)
+#define ATOMIC_VIEW_REGION 14u
+static const DXGI_FORMAT k_atomic_formats[] = {DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_SINT,
+                                               DXGI_FORMAT_R32_TYPELESS};
+
 static u32 directory_memory(u64 m) {
     return 0x40000000u + (u32)(m / 4);
 }
@@ -1805,7 +1875,8 @@ static bool make_directory(GpuBench& b) {
                            D3D12_RESOURCE_STATE_GENERIC_READ, DIRECTORY_MEMORY_BYTES);
     b.misses = make_buffer(b.device, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                            D3D12_RESOURCE_STATE_COMMON, SHADER_MISS_RECORD_BYTES);
-    D3D12_DESCRIPTOR_HEAP_DESC hd = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, IMAGE_VIEW_SLOT + IMAGE_VIEWS,
+    D3D12_DESCRIPTOR_HEAP_DESC hd = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                                     ATOMIC_VIEW_SLOT + ARRAY_COUNT(k_atomic_formats),
                                      D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     u32* d = nullptr;
     u32* m = nullptr;
@@ -1872,6 +1943,17 @@ static bool make_directory(GpuBench& b) {
         at.ptr += stride;
         b.device->CreateUnorderedAccessView(b.images[i], nullptr, &iv, at);
     }
+    for (DXGI_FORMAT format : k_atomic_formats) {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC view = {};
+        view.Format = format;
+        view.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        view.Buffer.FirstElement = ATOMIC_VIEW_REGION * 64;
+        view.Buffer.NumElements = 4;
+        if (format == DXGI_FORMAT_R32_TYPELESS)
+            view.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+        at.ptr += stride;
+        b.device->CreateUnorderedAccessView(b.output, nullptr, &view, at);
+    }
     return true;
 }
 
@@ -1908,6 +1990,19 @@ static bool make_shadow(GpuBench& b) {
         u32 image_bits[8] = {};
         shadow_record(slot, image_bits, record);
         memcpy(p + (IMAGE_VIEW_SLOT + i) * SHADER_SHADOW_RECORD_BYTES / 4, record, sizeof(record));
+    }
+    for (u32 i = 0; i < ARRAY_COUNT(k_atomic_formats); i++) {
+        DXGI_FORMAT format = k_atomic_formats[i];
+        u32 flags = format == DXGI_FORMAT_R32_TYPELESS
+                        ? DESCRIPTOR_MARKER_RAW_VIEW
+                        : DESCRIPTOR_MARKER_BUFFER_R32 |
+                              (u32)desktop_view_element(format) << DESCRIPTOR_MARKER_ELEMENT_SHIFT;
+        u64 header = DESCRIPTOR_MARKER_MAGIC |
+                     (u64)(SHADOW_VIEW_UAV << 8 | DESCRIPTOR_MARKER_RECORD | flags) << 32;
+        memcpy(slot, &header, sizeof(header));
+        shadow_buffer_descriptor(ATOMIC_VIEW_REGION * 256, 4, 4, bits);
+        shadow_record(slot, bits, record);
+        memcpy(p + (ATOMIC_VIEW_SLOT + i) * SHADER_SHADOW_RECORD_BYTES / 4, record, sizeof(record));
     }
     b.shadow->Unmap(0, nullptr);
     return true;
@@ -2464,9 +2559,21 @@ static u32 norm_f16_at(const void*, u32 n) {
         return 0x8001u;
     case 7:
         return 0;
+    case 8:
+    case 9:
+        return 32767;
+    case 10:
+        return 32768;
     default:
         return UNWRITTEN;
     }
+}
+static u32 bitcmp64_at(const void*, u32 n) {
+    return n / 64 < 4 ? (n / 64 & 1u) : UNWRITTEN;
+}
+static u32 bfe_i64_at(const void*, u32 n) {
+    static const u32 expected[] = {~0u, ~0u, 1, 0, 0, 0, 0, 1, 1, ~0u, ~0u};
+    return n / 64 < ARRAY_COUNT(expected) ? expected[n / 64] : UNWRITTEN;
 }
 static u32 pack_f16_at(const void*, u32 n) {
     u32 lane = n % 64;
@@ -3541,6 +3648,82 @@ static ShaderInfo compute_info(u16 threads, u32 lds_bytes) {
     return info;
 }
 
+// Each four-lane group converts the same value into all four bytes of a distinct packed source.
+static const struct {
+    u32 bits;
+    u8 rounded[4]; // nearest even, +inf, -inf, zero (input denormals kept)
+} k_cvt_pk_u8_cases[] = {
+    {0x3f000000, {0, 1, 0, 0}},             // 0.5
+    {0x3fc00000, {2, 2, 1, 1}},             // 1.5
+    {0x40200000, {2, 3, 2, 2}},             // 2.5
+    {0x40700000, {4, 4, 3, 3}},             // 3.75
+    {0x437e8000, {254, 255, 254, 254}},     // 254.5
+    {0x43800000, {255, 255, 255, 255}},     // 256
+    {0x501502f9, {255, 255, 255, 255}},     // 1e10
+    {0xc2100000, {0, 0, 0, 0}},             // -36
+    {0x7f800000, {255, 255, 255, 255}},     // +inf
+    {0xff800000, {0, 0, 0, 0}},             // -inf
+    {0x7fc00000, {0, 0, 0, 0}},             // quiet NaN
+    {0x7f800001, {0, 0, 0, 0}},             // signaling NaN
+    {0x00000001, {0, 1, 0, 0}},             // smallest positive subnormal
+    {0x007fffff, {0, 1, 0, 0}},             // largest positive subnormal
+    {0x80000001, {0, 0, 0, 0}},             // negative subnormal
+    {0x00800000, {0, 1, 0, 0}},             // smallest positive normal
+};
+static const u32 k_cvt_pk_u8_rounds[] = {0, 1, 2, 3, 1, 1, 1};
+static const u32 k_cvt_pk_u8_base = 0xaabbccdd;
+
+static u32 cvt_pk_u8_at(const void*, u32 n) {
+    u32 region = n / 64, lane = n % 64;
+    if (region >= ARRAY_COUNT(k_cvt_pk_u8_rounds))
+        return UNWRITTEN;
+    const auto& input = k_cvt_pk_u8_cases[lane / 4];
+    u32 value = input.rounded[k_cvt_pk_u8_rounds[region]];
+    if ((region == 4 || region == 6) && input.bits < 0x00800000u)
+        value = 0; // FP32 input flush, irrespective of the output denormal bit
+    u32 shift = (lane & 3u) * 8u;
+    return (k_cvt_pk_u8_base & ~(0xffu << shift)) | (value << shift);
+}
+
+static bool test_cvt_pk_u8_gpu(GpuBench& b) {
+    u32 code[4 * ARRAY_COUNT(k_cvt_pk_u8_cases) + 64] = {
+        0x80048102,             // s4 = group_id.x + 1 (runtime round-up mode below)
+        0xbe8203c1, 0xbe830380, // s2 = -1, s3 = 0
+        0x2c020082,             // v1 = v0 >> 2 (case index)
+        0x34040082,             // v2 = 4 * v0 (UAV byte offset)
+        0x7e0802ff, k_cvt_pk_u8_base, // v4 = packed source, distinct from v5
+        0x7e0602ff, k_cvt_pk_u8_cases[0].bits,
+    };
+    u32 n = 9;
+    for (u32 i = 1; i < ARRAY_COUNT(k_cvt_pk_u8_cases); ++i) {
+        code[n++] = 0x7d8a0280u | i; // v_cmp_ne_u32 vcc, i, v1
+        code[n++] = 0x020606ff;      // v_cndmask_b32 v3, literal, v3, vcc
+        code[n++] = k_cvt_pk_u8_cases[i].bits;
+    }
+    for (u32 region = 0; region < ARRAY_COUNT(k_cvt_pk_u8_rounds); ++region) {
+        if (region == 4)
+            code[n++] = 0xbfa5000e; // FP32 mode 2: flush input, keep output
+        else if (region == 5) {
+            code[n++] = 0xbfa5000f; // FP32 mode 3: keep both
+            code[n++] = 0xbfa40000; // nearest even before the dynamic write
+            code[n++] = 0xb9840801; // s_setreg_b32 hwreg(MODE, 0, 2), s4
+        } else if (region == 6)
+            code[n++] = 0xbfa5000c; // FP32 mode 0: flush both
+        if (region != 0 && region <= 4)
+            code[n++] = 0xbfa40000u | k_cvt_pk_u8_rounds[region];
+        code[n++] = 0xd55e0005; // v_cvt_pk_u8_f32 v5, v3, v0, v4
+        code[n++] = 0x04120103;
+        code[n++] = 0xe0701000u | region << 8; // buffer_store_dword v5, v2, s[0:3], 0 offen
+        code[n++] = 0x80000502;
+    }
+    code[n++] = 0xbf810000;
+    ShaderInfo info = compute_info(64, 0);
+    info.group_id_mask = 1;
+    info.has_initial_float_mode = true;
+    info.initial_float_mode = 0xd0; // FP32 mode 1: keep input, flush output; nearest even
+    return run_program(b, "v_cvt_pk_u8_f32", code, n * sizeof(u32), info, cvt_pk_u8_at, nullptr);
+}
+
 // What a random graph stores: its path hash in region 0, the sequence in region 1 (every lane).
 struct GraphResult {
     u32 hash, sequence;
@@ -3556,6 +3739,53 @@ static u32 masking_at(const void* context, u32 n) {
     const MaskingProgram& m = *(const MaskingProgram*)context;
     u32 r = n / 64, l = n % 64;
     return r < MASKING_REGIONS && l < m.lanes ? m.v[4 + r][l] : UNWRITTEN;
+}
+
+// Lanes 4..7 run on the typed views but are outside the view; inactive lanes keep their VGPRs.
+struct AtomicResult {
+    u32 active, updated;
+};
+
+static u32 heap_atomic_at(const void* context, u32 n) {
+    const AtomicResult& r = *(const AtomicResult*)context;
+    if (n < 32)
+        return n < 4 ? UNWRITTEN : n < r.active ? 0u : 7u;
+    if (n >= ATOMIC_VIEW_REGION * 64 && n < ATOMIC_VIEW_REGION * 64 + 4)
+        return r.updated;
+    return UNWRITTEN;
+}
+
+static bool test_heap_atomics_gpu(GpuBench& b, ShaderInfo info) {
+    info.wave_size = info.threads[0] = 32;
+    u32 code[] = {
+        0xbe830380,             // s_mov_b32 s3, 0 (high dword of the heap base)
+        0xf4080401, 0xfa000000, // s_load_dwordx4 s[16:19], s[2:3], slot * 32
+        0x34040082,             // v2 = 4 * v0 (readback offset)
+        0x7e060287,             // v3 = 7
+        0xbefe03ff, 0xff,       // s_mov_b32 exec_lo, 0xff
+        0xbf8cc07f,             // wait for descriptor
+        0xe0006000, 0x80040300, // buffer_atomic_* v3, v0, s[16:19], 0 idxen glc
+        0xbf8c3f70,             // wait for return
+        0xbefe03c1,             // restore EXEC
+        0xe0701000, 0x80000302, // store v3 at v2 through root UAV
+        0xbf810000,
+    };
+    const struct { const char* name; u32 view, op, active, updated; } cases[] = {
+        {"heap atomic add R32_UINT", 0, 50, 8, UNWRITTEN + 7},
+        {"heap atomic smin R32_UINT", 0, 53, 8, UNWRITTEN},
+        {"heap atomic umin R32_SINT", 1, 54, 8, 7},
+        {"heap atomic inc R32_SINT", 1, 60, 8, 0},
+        {"heap atomic add raw", 2, 50, 4, UNWRITTEN + 7},
+    };
+    bool ok = true;
+    for (const auto& c : cases) {
+        code[2] = 0xfa000000 | (ATOMIC_VIEW_SLOT + c.view) * 32;
+        code[6] = (1u << c.active) - 1;
+        code[8] = 0xe0006000 | c.op << 18;
+        AtomicResult r = {c.active, c.updated};
+        ok &= run_program(b, c.name, code, sizeof(code), info, heap_atomic_at, &r);
+    }
+    return ok;
 }
 
 void test_shader_lanes() {
@@ -3665,6 +3895,10 @@ void test_shader_lanes() {
         {"v_cvt_f32_f64", k_narrow_f64_program, sizeof(k_narrow_f64_program), narrow, narrow_f64_at, nullptr},
         {"v_cvt_norm_i16_f16 / u16", k_norm_f16_program, sizeof(k_norm_f16_program), compute_info(64, 0),
          norm_f16_at, nullptr},
+        {"s_bitcmp0_b64 / s_bitcmp1_b64", k_bitcmp64_program, sizeof(k_bitcmp64_program),
+         compute_info(64, 0), bitcmp64_at, nullptr},
+        {"s_bfe_i64", k_bfe_i64_program, sizeof(k_bfe_i64_program), compute_info(64, 0), bfe_i64_at,
+         nullptr},
         {"v_pack_b32_f16", k_pack_f16_program, sizeof(k_pack_f16_program), compute_info(64, 0), pack_f16_at,
          nullptr},
         {"ds_swizzle_b32", k_swizzle_program, sizeof(k_swizzle_program), compute_info(64, 0), swizzle_at,
@@ -3692,6 +3926,7 @@ void test_shader_lanes() {
         if (!run_program(b, f.name, f.code, f.size, f.info, f.expected, nullptr, f.expect, options))
             g_failures++;
     }
+    CHECK(test_cvt_pk_u8_gpu(b));
     if (!check_directory_misses(b))
         g_failures++;
     // Program V reads region 15 as it starts: a pattern there for it alone.
@@ -3704,6 +3939,7 @@ void test_shader_lanes() {
     if (!run_program(b, "program W", k_image_elements_program, sizeof(k_image_elements_program), traced,
                      image_elements_at, nullptr))
         g_failures++;
+    CHECK(test_heap_atomics_gpu(b, traced));
     if (!run_program(b, "program X", k_divergent_lds_program, sizeof(k_divergent_lds_program),
                      compute_info(128, 256), divergent_lds_at, nullptr))
         g_failures++;

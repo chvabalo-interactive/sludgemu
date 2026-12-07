@@ -44,6 +44,8 @@
 // An image or typed buffer view: the type of the values its desktop view's format holds (ShadowElement, from
 // this bit on), which its shadow record gives translated programs (see SHADER_SHADOW_ELEMENT_SHIFT).
 #define DESCRIPTOR_MARKER_ELEMENT_SHIFT 20
+// A live typed buffer UAV with exactly R32_UINT or R32_SINT as its desktop format.
+#define DESCRIPTOR_MARKER_BUFFER_R32 0x400000u
 
 // Desktop views of title buffer views. A console buffer descriptor is the same whatever kind of view the
 // title made (shader resource, constant buffer or unordered access): programs may read through any of them.
@@ -98,6 +100,8 @@ void shadow_texture_uav(const D3D12_RESOURCE_DESC1& texture, u64 address,
 // The type of the values a shader reads and writes through a desktop view in `format` (a desktop format):
 // unsigned for UINT formats (stencil planes too), signed for SINT ones, float for every other.
 ShadowElement desktop_view_element(DXGI_FORMAT format);
+// Format bits for the marker of a live typed buffer view (not an image, raw view or null view).
+u32 typed_buffer_marker_format(ShadowViewKind kind, DXGI_FORMAT format);
 
 // The shadow record (SHADER_SHADOW_RECORD_BYTES) of a console resource slot: its 32 bytes as the console
 // GPU would read them, then the kind of the desktop view the slot gets. `slot` is the console slot itself;

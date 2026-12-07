@@ -1122,6 +1122,100 @@ static void test_native_wave64(IrModule* ir, IrShaderDesc* desc, TranslatedShade
     dxil_lowering_destroy(lowering);
 }
 
+static void test_heap_buffer_atomics(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out, Text& dump) {
+    // A partial EXEC, a heap slot, indexed addressing plus immediate and SGPR offsets. Export the old
+    // value through a separate root UAV after restoring EXEC, so the inactive VGPR values matter too.
+    u32 code[] = {
+        0xbe8c0302,             // s_mov_b32 s12, s2
+        0xbe8d0380,             // s_mov_b32 s13, 0
+        0xf4080406, 0xfa000000, // s_load_dwordx4 s[16:19], s[12:13], 0x0
+        0x34040082,             // v_lshlrev_b32_e32 v2, 2, v0
+        0x7e060287,             // v_mov_b32_e32 v3, 7 (new value)
+        0x7e080283,             // v_mov_b32_e32 v4, 3 (compare value)
+        0xbefe0391,             // s_mov_b32 exec_lo, 17
+        0xbf8cc07f,             // s_waitcnt lgkmcnt(0)
+        0xe0006004, 0x03040300, // buffer_atomic_* v3, v0, s[16:19], s3 idxen glc offset:4
+        0xbf8c3f70,             // s_waitcnt vmcnt(0)
+        0xbefe03c1,             // s_mov_b32 exec_lo, -1
+        0xe0701000, 0x80000302, // buffer_store_dword v3, v2, s[0:3], 0 offen
+        END,
+    };
+    ShaderInfo info = memory_info(32);
+    info.parameter_count = 2;
+    DxilLowering* lowering = dxil_lowering_create();
+    IDxcValidator* validator = nullptr;
+    if (DxcCreateInstanceProc create = dxc_entry(L"dxil.dll"))
+        create(CLSID_DxcValidator, IID_PPV_ARGS(&validator));
+    IDxcCompiler3* compiler = nullptr;
+    if (DxcCreateInstanceProc create = dxc_entry(L"dxcompiler.dll"))
+        create(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler));
+    const struct {
+        u32 op, binops, exchanges; // excludes the write-miss record's 1 ADD and 3 CAS
+        const char* update;       // comparison/update used by a CAS loop (if any)
+    } cases[] = {{50, 3, 0, nullptr}, // add
+                 {49, 0, 3, nullptr}, // cmpswap
+                 {53, 2, 1, "@dx.op.binary.i32(i32 38,"}, // smin on R32_UINT
+                 {56, 2, 1, "@dx.op.binary.i32(i32 39,"}, // umax on R32_SINT
+                 {60, 0, 3, "icmp uge"},                 // inc
+                 {61, 0, 3, "icmp ugt"}};                // dec
+    CHECK(lowering != nullptr);
+    for (const auto& c : cases) {
+        code[9] = 0xe0006004 | c.op << 18;
+        if (!translate_with(ir, code, sizeof(code), info, false, &desc, &out, &dump)) {
+            printf("FAIL heap buffer atomic %u: %s\n", c.op, out.error);
+            g_failures++;
+            continue;
+        }
+        CHECK(count(dump, "ResourceProperties { i32 4106, i32 261 }") == 1); // RWBuffer<uint>
+        CHECK(count(dump, "ResourceProperties { i32 4106, i32 260 }") == 1); // RWBuffer<int>
+        CHECK(count(dump, "ResourceProperties { i32 4107, i32 0 }") >= 2);  // heap raw and root UAVs
+        CHECK(count(dump, "createHandleFromHeap") == 1 && count(dump, "switch i32") == 1);
+        CHECK(count(dump, "getDimensions") == 2 && count(dump, "lshr i32") >= 1);
+        CHECK(count(dump, "atomicBinOp") == c.binops + 1);
+        CHECK(count(dump, "atomicCompareExchange") == c.exchanges + 3);
+        CHECK(!c.update || count(dump, c.update) >= 1);
+        CHECK(count(dump, "phi i32") >= 1 && count(dump, "rawBufferStore") == 1 && out.uses_miss_record);
+
+        DxilBytes bytes = {};
+        char err[256] = {};
+        if (lowering && !dxil_from_ir(lowering, ir, desc.desc, DXIL_HASH_BYPASS, &bytes, err, sizeof(err))) {
+            printf("FAIL heap buffer atomic %u: %s\n", c.op, err);
+            g_failures++;
+        } else if (validator && bytes.size) {
+            CHECK(dxil_validate(validator, "heap buffer atomic", bytes));
+        }
+        bytes.release();
+
+        TranslatedShader hlsl = {};
+        CHECK(shader_translate(code, sizeof(code), info, {32, 32}, &hlsl));
+        if (compiler && hlsl.hlsl.data) {
+            const wchar_t* args[] = {L"-E", L"main", L"-T", L"cs_6_6", L"-O3", L"-HV", L"2021"};
+            DxcBuffer source = {hlsl.hlsl.data, hlsl.hlsl.length, DXC_CP_UTF8};
+            IDxcResult* result = nullptr;
+            HRESULT status = E_FAIL;
+            if (SUCCEEDED(compiler->Compile(&source, args, ARRAY_COUNT(args), nullptr, IID_PPV_ARGS(&result))))
+                result->GetStatus(&status);
+            if (FAILED(status)) {
+                IDxcBlobUtf8* errors = nullptr;
+                if (result)
+                    result->GetOutput(DXC_OUT_ERRORS, IID_PPV_ARGS(&errors), nullptr);
+                printf("FAIL heap buffer atomic %u HLSL: %s\n", c.op, errors ? errors->GetStringPointer() : "DXC failed");
+                if (errors)
+                    errors->Release();
+                g_failures++;
+            }
+            if (result)
+                result->Release();
+        }
+        hlsl.hlsl.release();
+    }
+    if (compiler)
+        compiler->Release();
+    if (validator)
+        validator->Release();
+    dxil_lowering_destroy(lowering);
+}
+
 void test_shader_translate_ir() {
     test_exact_unorm();
     rdna_init();
@@ -1151,7 +1245,14 @@ void test_shader_translate_ir() {
     CHECK(translate(ir, k_full_exec, sizeof(k_full_exec), false, &desc, &out, &dump));
     CHECK(strstr(dump.data, "rawBufferStore") != nullptr && strstr(dump.data, "br i1") == nullptr);
     CHECK(declares(desc, DXIL_CLASS_UAV, 100));
+    const u32 with_ds_nop[] = {0xd8500000, 0x04030201, ADD_V4_V0, STORE_V4, END};
+    RdnaInst nop = {};
+    CHECK(rdna_decode(with_ds_nop, ARRAY_COUNT(with_ds_nop), 0, &nop));
+    CHECK(nop.op == OP_DS_NOP && nop.dwords == 2 && nop.num_src == 0 && nop.dst[0].kind == OPND_NONE);
+    CHECK(translate(ir, with_ds_nop, sizeof(with_ds_nop), false, &desc, &out, &dump));
+    CHECK(count(dump, "rawBufferStore") == 2 && count(dump, "@lds") == 0);
     test_memory(ir, desc, out, dump);
+    test_heap_buffer_atomics(ir, desc, out, dump);
     test_cross_lane(ir, &desc, &out, &dump);
     test_endless_paths(ir, &desc, &out, &dump);
     test_loop_caps(ir, &desc, &out, &dump);
