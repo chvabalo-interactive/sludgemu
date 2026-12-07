@@ -1058,9 +1058,16 @@ static bool mirror_native_constant_buffer(ConsoleDescriptorHeap* heap, u32 deskt
 // and no copy was mirrored for a while) leaves a null view of the same kind, and a null view's shadow record.
 // Records never change while they live, so a shader-visible slot that holds one's view keeps it until the
 // slot is written otherwise: noted per slot of resource heaps like constant buffer views.
+// Copies into shader-visible slots, made together. Slots are noted as mirrored (NativeView) when queued,
+// before the copy lands: another thread mirroring the slot meanwhile (the title rewrote it) may copy its
+// newer view first and be overwritten by this older one. Such slots are found when the batch lands (their
+// note no longer names what this batch copied) and invalidated, so the next mirror copies them again, as
+// unbatched copies noted after landing would heal.
 struct DescriptorCopyBatch {
     D3D12_CPU_DESCRIPTOR_HANDLE dst[64];
     D3D12_CPU_DESCRIPTOR_HANDLE src[64];
+    ConsoleDescriptorHeap::NativeView* seen[64]; // the slot's note, nullptr for none
+    u64 noted[64];                               // what the note names for this copy
     u32 count;
 };
 
@@ -1071,17 +1078,27 @@ static void flush_copy_batch(DescriptorCopyBatch* b, D3D12_DESCRIPTOR_HEAP_TYPE 
         gpu_device()->CopyDescriptorsSimple(1, b->dst[0], b->src[0], type);
     else
         gpu_device()->CopyDescriptors(b->count, b->dst, nullptr, b->count, b->src, nullptr, type);
+    MemoryBarrier();
+    for (u32 i = 0; i < b->count; i++) {
+        ConsoleDescriptorHeap::NativeView* seen = b->seen[i];
+        if (seen && *(volatile u64*)&seen->address != b->noted[i])
+            *(volatile u32*)&seen->generation = 0;
+    }
     b->count = 0;
 }
 
+// Queues a copy into the slot whose note is `seen`, which the caller sets to name `noted` right after.
 static void push_copy_batch(DescriptorCopyBatch* b, D3D12_DESCRIPTOR_HEAP_TYPE type,
-                            D3D12_CPU_DESCRIPTOR_HANDLE dst, D3D12_CPU_DESCRIPTOR_HANDLE src) {
+                            D3D12_CPU_DESCRIPTOR_HANDLE dst, D3D12_CPU_DESCRIPTOR_HANDLE src,
+                            ConsoleDescriptorHeap::NativeView* seen = nullptr, u64 noted = 0) {
     if (!b) {
         gpu_device()->CopyDescriptorsSimple(1, dst, src, type);
         return;
     }
     b->dst[b->count] = dst;
     b->src[b->count] = src;
+    b->seen[b->count] = seen;
+    b->noted[b->count] = noted;
     b->count++;
     if (b->count == ARRAY_COUNT(b->dst))
         flush_copy_batch(b, type);
@@ -1127,14 +1144,14 @@ static bool mirror_record_view(ConsoleDescriptorHeap* heap, u32 slot, u32 deskto
     }
     D3D12_CPU_DESCRIPTOR_HANDLE dst = {heap->visible_cpu_start + (u64)desktop_index * heap->desktop_stride};
     if (r) {
-        push_copy_batch(batch, heap->desktop_type, dst, record_descriptor(t, view_record_index(raw_id)));
+        push_copy_batch(batch, heap->desktop_type, dst, record_descriptor(t, view_record_index(raw_id)), seen, id);
         write_shadow(heap, desktop_index, console, r->key.bits);
     } else {
         LOG_W_ONCE(
             "d3d12",
             "descriptor slot %u of a table copies a view (type word 0x%x) gone since (0x%llx): null view",
             slot, type_word, id);
-        push_copy_batch(batch, heap->desktop_type, dst, null_descriptor(heap->desktop_type, type_word));
+        push_copy_batch(batch, heap->desktop_type, dst, null_descriptor(heap->desktop_type, type_word), seen, id);
         write_shadow(heap, desktop_index, console, nullptr);
     }
     if (seen) {
@@ -1195,7 +1212,8 @@ static bool mirror_data_slot(ConsoleDescriptorHeap* heap, u32 slot, u32 desktop_
                        slot, q0, q1);
         D3D12_CPU_DESCRIPTOR_HANDLE dst = {heap->visible_cpu_start +
                                            (u64)desktop_index * heap->desktop_stride};
-        push_copy_batch(batch, heap->desktop_type, dst, null_data_descriptor(heap->desktop_type));
+        push_copy_batch(batch, heap->desktop_type, dst, null_data_descriptor(heap->desktop_type), seen,
+                        fingerprint);
     }
     write_shadow(heap, desktop_index, console, nullptr);
     if (seen) {

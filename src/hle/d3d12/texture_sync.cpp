@@ -417,6 +417,8 @@ static const char* mark_reason_name(u8 r) {
 }
 
 static void note_hot_up_locked(const SyncEntry& e) {
+    if (!prof_enabled())
+        return;
     u32 empty = HOT_TEX_BUCKETS;
     for (u32 i = 0; i < HOT_TEX_BUCKETS; i++) {
         if (g_sync.hot_up[i].count) {
@@ -447,6 +449,8 @@ static void note_hot_up_locked(const SyncEntry& e) {
 }
 
 static void note_hot_mark_locked(u64 address, u64 size, u8 reason, u32 newly_marked) {
+    if (!prof_enabled())
+        return;
     u64 reg = address & ~0xFFFFFull;
     u32 empty = HOT_MARK_BUCKETS;
     for (u32 i = 0; i < HOT_MARK_BUCKETS; i++) {
@@ -475,6 +479,8 @@ struct SyncReportSnapshot {
 };
 
 static bool snapshot_sync_stats_locked(SyncReportSnapshot* out) {
+    if (!prof_enabled()) // a profiling report
+        return false;
     u64 now_ms = GetTickCount64();
     if (!g_sync.stats_report_ms) {
         g_sync.stats_report_ms = now_ms;
@@ -849,9 +855,15 @@ void texture_sync_remove(ConsoleResource* r) {
         g_sync.count--;
         break;
     }
+    // The watch armed for this range belongs to every texture over exactly that memory: it ends with the
+    // last of them.
+    bool shared = false;
+    for (u32 i = lower_bound(start); size && i < g_sync.count && g_sync.entries[i].start == start; i++)
+        shared |= g_sync.entries[i].end - start == size;
     ReleaseSRWLockExclusive(&g_sync.lock);
     report_refused_cpu(refused_cpu, ref_base, ref_size);
-    mem_unwatch_writes((const void*)start, size); // its memory needn't stay protected
+    if (size && !shared)
+        mem_unwatch_writes((const void*)start, size); // its memory needn't stay protected
 }
 
 // Refills refused for textures GPU copies wrote, logged at most every 10 s, when they moved: how often title
@@ -2317,7 +2329,12 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
         }
         // Staged direct-linear path: scattered linear textures (e.g. software-decoded YUV planes) copy
         // straight into staging with desktop row pitch and CopyTextureRegion, bypassing scratch & untile.
-        if (e.linear && !e.resource->reserved) {
+        // Not where the page tables hold the memory: GPU work may have written their copy, and title memory
+        // there may be taken (reading it would fault into a copy-back under g_sync.lock).
+        bool lin_pt = false;
+        GpuAddress lin_window = {};
+        if (e.linear && !e.resource->reserved &&
+            !(any_mapped && gpu_translate_current(e.start, e.end - e.start, &lin_window, &lin_pt) && lin_pt)) {
             u32 lin_count = 0;
             u64 lin_start = ALIGN_UP(staged_total, (u64)D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
             u64 lin_end = lin_start;
@@ -2475,13 +2492,10 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
                     const SubresourceCopy& c = s_copies[ld.first + k];
                     u8* dst = staging->mapped + staged_base + c.offset;
                     const u8* src = (const u8*)(ld.entry->start + c.src_offset);
+                    // Through mem_copy_mapped only: memory may be unmapped meanwhile, and pages never
+                    // written read as zeros without being backed.
                     if (c.src_pitch == c.row_pitch) {
-                        mem_copy_mapped(dst, src, c.slice_pitch, true);
-                    } else if (ld.all_mapped) {
-                        u64 src_span = (u64)(c.block_rows - 1) * c.src_pitch + c.row_bytes;
-                        mem_prepare(src, src_span);
-                        for (u32 y = 0; y < c.block_rows; y++)
-                            memcpy(dst + (u64)y * c.row_pitch, src + (u64)y * c.src_pitch, c.row_bytes);
+                        mem_copy_mapped(dst, src, (u64)(c.block_rows - 1) * c.src_pitch + c.row_bytes, true);
                     } else {
                         for (u32 y = 0; y < c.block_rows; y++)
                             mem_copy_mapped(dst + (u64)y * c.row_pitch, src + (u64)y * c.src_pitch,

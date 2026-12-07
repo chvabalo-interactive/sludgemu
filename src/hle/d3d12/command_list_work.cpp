@@ -973,14 +973,6 @@ static void write_values(ConsoleCommandList* self, u64 address, const u32* value
         LOG_W_ONCE("d3d12", "immediate write of %u values at 0x%llx is too large; dropped", count, address);
         return;
     }
-    if (console_fence_at(address) && console_translate_coherent(address, bytes, &coherent)) {
-        for (u32 i = 0; i < count; i++) {
-            params[i] = {coherent + i * 4, values[i]};
-            modes[i] = mode;
-        }
-        self->desktop->WriteBufferImmediate(count, params, modes);
-        return;
-    }
     if (!translate(address, bytes, GPU_WRITE, &a)) {
         LOG_W_ONCE("d3d12", "immediate write of %u values at 0x%llx isn't GPU-visible; dropped", count,
                    address);

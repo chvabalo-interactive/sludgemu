@@ -243,7 +243,10 @@ static struct {
 
 static u32 s_download_before[GPU_TILE_SIZE / 4]; // under g_pt.download_lock
 
+// Busiest regions, a profiling report (scans and queries per note: only while profiling).
 static void hot_note(HotRegion* tbl, u64 va, u64 key, u32 route, u32 wait_ms) {
+    if (!prof_enabled())
+        return;
     u64 reg = va & ~0xFFFFFull;
     u32 empty = HOT_BUCKETS;
     for (u32 i = 0; i < HOT_BUCKETS; i++) {
@@ -1932,6 +1935,8 @@ static bool work_pending() {
 }
 
 static void report_hot(const char* label, const HotRegion* tbl, bool show_wait) {
+    if (!prof_enabled())
+        return;
     u32 top[4] = {};
     u32 n = 0;
     for (u32 i = 0; i < HOT_BUCKETS; i++) {
@@ -2177,8 +2182,7 @@ static void on_taken(const void* addr) {
     }
     ReleaseSRWLockExclusive(&g_pt.lock);
 
-    // Serialize readback buffer use under download_lock (strict lock order: download_lock -> g_pt.lock)
-    // so g_pt.lock is NOT held during gpu_queue_wait().
+    // Readback buffer use is serialized under download_lock (lock order: download_lock -> g_pt.lock).
     AcquireSRWLockExclusive(&g_pt.download_lock);
     AcquireSRWLockExclusive(&g_pt.lock);
     u = tiled_unit_at(va, &key);
@@ -2208,11 +2212,9 @@ static void on_taken(const void* addr) {
     ID3D12CommandList* lists[] = {g_pt.download.list};
     u64 sub = gpu_queue_execute(g_pt.queue, g_pt.slot, 1, lists);
     g_pt.download.submission = sub;
-    ReleaseSRWLockExclusive(&g_pt.lock);
-
+    // Waited for under the lock: a submission meanwhile would find the unit still taken and leave it alone
+    // (no take point), then the page would go back to the CPU without that work's writes.
     gpu_queue_wait(g_pt.slot, sub);
-
-    AcquireSRWLockExclusive(&g_pt.lock);
     u = unit_of(key);
     if (u && u->tile == tile && (u->flags & UNIT_TAKEN)) {
         u8* cur_host = host ? host_page(u, key, false) : nullptr;
