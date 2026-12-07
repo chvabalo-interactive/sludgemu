@@ -70,6 +70,7 @@ bool gpu_device_lost(HRESULT hr);
 // text == nullptr only advances the index for a title-emitted SetMarker).
 void gpu_dred_reset_list(ID3D12GraphicsCommandList* list);
 void gpu_dred_record_marker(ID3D12GraphicsCommandList* list, const char* text);
+void gpu_dred_close_list(ID3D12GraphicsCommandList* list);
 
 // Command queues running translated work. Registering gives a queue a slot whose fence counts its
 // submissions; call gpu_queue_submitted after every ExecuteCommandLists. Unregistering waits for

@@ -246,12 +246,60 @@ struct DredListMarkers {
     char (*entries)[96];
     u32 count;
     u32 capacity;
+    u32 bc_slot;
+    u32 bc_gen;
+    bool bc_active;
 };
+
+#define DRED_BC_SLOTS 16384u // power of two; 128 KiB readback ring (2 x u32 per compute list recording)
 
 static SRWLOCK g_dred_markers_lock = SRWLOCK_INIT;
 static DredListMarkers* g_dred_markers = nullptr;
 static u32 g_dred_markers_count = 0;
 static u32 g_dred_markers_cap = 0;
+static ID3D12Resource* g_dred_bc_buf = nullptr;
+static volatile u32* g_dred_bc_mapped = nullptr;
+static u64 g_dred_bc_va = 0;
+static volatile long g_dred_bc_seq = 0;
+
+// Creates the readback breadcrumb ring once under g_dred_markers_lock (exclusive).
+static void ensure_dred_bc_locked() {
+    if (g_dred_bc_buf || !g_device)
+        return;
+    D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_READBACK};
+    D3D12_RESOURCE_DESC desc = {};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = (u64)DRED_BC_SLOTS * 8;
+    desc.Height = 1;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ID3D12Resource* buf = nullptr;
+    if (FAILED(g_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                 D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                 IID_PPV_ARGS(&buf))))
+        return;
+    void* mapped = nullptr;
+    if (FAILED(buf->Map(0, nullptr, &mapped))) {
+        buf->Release();
+        return;
+    }
+    memset(mapped, 0, (usize)DRED_BC_SLOTS * 8);
+    g_dred_bc_buf = buf;
+    g_dred_bc_mapped = (volatile u32*)mapped;
+    g_dred_bc_va = buf->GetGPUVirtualAddress();
+}
+
+static void write_dred_bc(ID3D12GraphicsCommandList* list, u64 va, u32 value,
+                          D3D12_WRITEBUFFERIMMEDIATE_MODE mode) {
+    ID3D12GraphicsCommandList2* l2 = nullptr;
+    if (SUCCEEDED(list->QueryInterface(IID_PPV_ARGS(&l2)))) {
+        D3D12_WRITEBUFFERIMMEDIATE_PARAMETER param = {va, value};
+        l2->WriteBufferImmediate(1, &param, &mode);
+        l2->Release();
+    }
+}
 
 static DredListMarkers* find_dred_list(ID3D12GraphicsCommandList* list, bool create) {
     for (u32 i = 0; i < g_dred_markers_count; i++)
@@ -276,16 +324,42 @@ static DredListMarkers* find_dred_list(ID3D12GraphicsCommandList* list, bool cre
 void gpu_dred_reset_list(ID3D12GraphicsCommandList* list) {
     if (!(g_options.dred || g_options.debug_layer) || !list)
         return;
+    bool is_compute = list->GetType() == D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    u64 start_va = 0;
+    u32 start_val = 0;
     AcquireSRWLockExclusive(&g_dred_markers_lock);
-    DredListMarkers* dm = find_dred_list(list, false);
-    if (dm)
+    DredListMarkers* dm = find_dred_list(list, is_compute);
+    if (dm) {
         dm->count = 0;
+        dm->bc_active = false;
+        if (is_compute) {
+            ensure_dred_bc_locked();
+            if (g_dred_bc_va) {
+                u32 seq = (u32)InterlockedIncrement(&g_dred_bc_seq);
+                u32 slot = (seq - 1u) & (DRED_BC_SLOTS - 1u);
+                u32 gen = seq & 0xFFFFu;
+                if (!gen)
+                    gen = 1;
+                dm->bc_slot = slot;
+                dm->bc_gen = gen;
+                dm->bc_active = true;
+                g_dred_bc_mapped[slot * 2] = 0;
+                g_dred_bc_mapped[slot * 2 + 1] = 0;
+                start_va = g_dred_bc_va + (u64)slot * 8;
+                start_val = gen << 16;
+            }
+        }
+    }
     ReleaseSRWLockExclusive(&g_dred_markers_lock);
+    if (start_va)
+        write_dred_bc(list, start_va, start_val, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN);
 }
 
 void gpu_dred_record_marker(ID3D12GraphicsCommandList* list, const char* text) {
     if (!(g_options.dred || g_options.debug_layer) || !list)
         return;
+    u64 bc_va = 0;
+    u32 bc_val = 0;
     AcquireSRWLockExclusive(&g_dred_markers_lock);
     DredListMarkers* dm = find_dred_list(list, true);
     if (dm) {
@@ -302,12 +376,37 @@ void gpu_dred_record_marker(ID3D12GraphicsCommandList* list, const char* text) {
             snprintf(dm->entries[dm->count], sizeof(dm->entries[0]), "%s", src);
             dm->count++;
         }
+        if (text && dm->bc_active && g_dred_bc_va) {
+            u32 idx = dm->count < 0xFFFEu ? dm->count : 0xFFFEu;
+            bc_va = g_dred_bc_va + (u64)dm->bc_slot * 8;
+            bc_val = (dm->bc_gen << 16) | idx;
+        }
     }
     ReleaseSRWLockExclusive(&g_dred_markers_lock);
+    if (bc_va)
+        write_dred_bc(list, bc_va, bc_val, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN);
     if (text) {
         static const wchar_t k_mark[] = L"M";
         list->SetMarker(0, k_mark, sizeof(k_mark));
     }
+}
+
+void gpu_dred_close_list(ID3D12GraphicsCommandList* list) {
+    if (!(g_options.dred || g_options.debug_layer) || !list)
+        return;
+    if (list->GetType() != D3D12_COMMAND_LIST_TYPE_COMPUTE)
+        return;
+    u64 bc_va = 0;
+    u32 bc_val = 0;
+    AcquireSRWLockShared(&g_dred_markers_lock);
+    const DredListMarkers* dm = find_dred_list(list, false);
+    if (dm && dm->bc_active && g_dred_bc_va) {
+        bc_va = g_dred_bc_va + (u64)dm->bc_slot * 8 + 4;
+        bc_val = (dm->bc_gen << 16) | 0xFFFFu;
+    }
+    ReleaseSRWLockShared(&g_dred_markers_lock);
+    if (bc_va)
+        write_dred_bc(list, bc_va, bc_val, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT);
 }
 
 static const wchar_t* breadcrumb_context(const D3D12_AUTO_BREADCRUMB_NODE1* n, u32 index) {
@@ -578,6 +677,14 @@ bool gpu_reopen_device() {
         g_debug_cookie = 0;
     }
     static_samplers_rebind(nullptr);
+    AcquireSRWLockExclusive(&g_dred_markers_lock);
+    if (g_dred_bc_buf) {
+        g_dred_bc_buf->Release();
+        g_dred_bc_buf = nullptr;
+        g_dred_bc_mapped = nullptr;
+        g_dred_bc_va = 0;
+    }
+    ReleaseSRWLockExclusive(&g_dred_markers_lock);
     ULONG rem = g_device->Release();
     g_device = nullptr;
     if (rem != 0)
@@ -648,6 +755,9 @@ struct QueueExecOp {
     u64 tile_wait;
     u64 first_list; // raw pointer for g_dred_markers lookup ONLY; never dereference
     u64 last_list;
+    u32 bc_slot;
+    u32 bc_gen;
+    bool bc_active;
 };
 
 struct GpuQueueSlot {
@@ -837,7 +947,19 @@ static void record_exec_op_locked(GpuQueueSlot& q, u64 number, u32 count, ID3D12
     u32 idx = q.exec_hist_next % QUEUE_EXEC_HISTORY;
     u64 first = (count && lists) ? (u64)(uintptr_t)lists[0] : 0;
     u64 last = (count && lists) ? (u64)(uintptr_t)lists[count - 1] : 0;
-    q.exec_hist[idx] = {number, count, q.tiles_waited, first, last};
+    u32 bc_slot = 0, bc_gen = 0;
+    bool bc_active = false;
+    if ((g_options.dred || g_options.debug_layer) && first) {
+        AcquireSRWLockShared(&g_dred_markers_lock);
+        const DredListMarkers* dm = find_dred_list((ID3D12GraphicsCommandList*)(uintptr_t)first, false);
+        if (dm && dm->bc_active) {
+            bc_slot = dm->bc_slot;
+            bc_gen = dm->bc_gen;
+            bc_active = true;
+        }
+        ReleaseSRWLockShared(&g_dred_markers_lock);
+    }
+    q.exec_hist[idx] = {number, count, q.tiles_waited, first, last, bc_slot, bc_gen, bc_active};
     q.exec_hist_next++;
 }
 
@@ -1287,9 +1409,10 @@ void gpu_wait_idle() {
 
 void gpu_dump_queues() {
     bool locked = TryAcquireSRWLockShared(&g_submit_lock) != 0;
-    LOG_I("gpu", "---- GPU queue state%s: tile_slot=%u tile_last=%llu retired=%u ----",
+    HRESULT dev_rem = g_device ? g_device->GetDeviceRemovedReason() : S_OK;
+    LOG_I("gpu", "---- GPU queue state%s: tile_slot=%u tile_last=%llu retired=%u dev_removed=0x%08lx ----",
           locked ? "" : " (g_submit_lock held)", g_tile_slot, (unsigned long long)g_tile_last,
-          g_retired_count);
+          g_retired_count, (unsigned long)dev_rem);
     for (u32 q = 0; q < GPU_MAX_QUEUES; q++) {
         const GpuQueueSlot& s = g_queues[q];
         if (!s.queue)
@@ -1310,58 +1433,79 @@ void gpu_dump_queues() {
                     LOG_I("gpu", "    [E] exec=%llu lists=%u tile_wait=%llu first=0x%llx last=0x%llx",
                           (unsigned long long)op.number, op.list_count, (unsigned long long)op.tile_wait,
                           (unsigned long long)op.first_list, (unsigned long long)op.last_list);
-                    if (op.number == comp + 1 && op.first_list &&
-                        TryAcquireSRWLockShared(&g_dred_markers_lock)) {
-                        const DredListMarkers* dm =
-                            find_dred_list((ID3D12GraphicsCommandList*)(uintptr_t)op.first_list, false);
-                        if (dm) {
-                            u32 show = dm->count < 8 ? dm->count : 8;
-                            LOG_I("gpu", "      first_list markers (total=%u, showing first %u):", dm->count,
-                                  show);
-                            for (u32 m = 0; m < show; m++)
-                                LOG_I("gpu", "        #%u: %s", m, dm->entries[m]);
-                            if (dm->count > show) {
-                                char seen[16][48];
-                                u32 seen_count = 0;
-                                for (u32 m = 0; m < dm->count && seen_count < ARRAY_COUNT(seen); m++) {
-                                    const char* e = dm->entries[m];
-                                    const char* paren = strstr(e, " (");
-                                    usize len = paren ? (usize)(paren - e) : strlen(e);
-                                    if (len >= sizeof(seen[0]))
-                                        len = sizeof(seen[0]) - 1;
-                                    bool dup = false;
-                                    for (u32 j = 0; j < seen_count; j++) {
-                                        if (strlen(seen[j]) == len && memcmp(seen[j], e, len) == 0) {
-                                            dup = true;
-                                            break;
+                    if (op.number == comp + 1) {
+                        u32 bc_in = 0, bc_out = 0;
+                        bool has_bc = op.bc_active && g_dred_bc_mapped;
+                        if (has_bc) {
+                            bc_in = g_dred_bc_mapped[op.bc_slot * 2];
+                            bc_out = g_dred_bc_mapped[op.bc_slot * 2 + 1];
+                            LOG_I("gpu",
+                                  "      GPU breadcrumb: slot=%u expected_gen=%u in=0x%08x (gen=%u idx=%u) "
+                                  "out=0x%08x (gen=%u idx=%u)",
+                                  op.bc_slot, op.bc_gen, bc_in, bc_in >> 16, bc_in & 0xFFFFu, bc_out,
+                                  bc_out >> 16, bc_out & 0xFFFFu);
+                        }
+                        if (op.first_list && TryAcquireSRWLockShared(&g_dred_markers_lock)) {
+                            const DredListMarkers* dm =
+                                find_dred_list((ID3D12GraphicsCommandList*)(uintptr_t)op.first_list, false);
+                            if (dm) {
+                                u32 show = dm->count < 8 ? dm->count : 8;
+                                LOG_I("gpu", "      first_list markers (total=%u, showing first %u):", dm->count,
+                                      show);
+                                for (u32 m = 0; m < show; m++)
+                                    LOG_I("gpu", "        #%u: %s", m, dm->entries[m]);
+                                if (has_bc && (bc_in >> 16) == op.bc_gen && (bc_in & 0xFFFFu) > 0) {
+                                    u32 at = (bc_in & 0xFFFFu) - 1;
+                                    u32 lo = at > 4 ? at - 4 : 0;
+                                    u32 hi = at + 5 < dm->count ? at + 5 : dm->count;
+                                    LOG_I("gpu", "      breadcrumb window around #%u:", at);
+                                    for (u32 m = lo; m < hi; m++)
+                                        LOG_I("gpu", "        #%u: %s%s", m, dm->entries[m],
+                                              m == at ? " <<<" : "");
+                                }
+                                if (dm->count > show) {
+                                    char seen[16][48];
+                                    u32 seen_count = 0;
+                                    for (u32 m = 0; m < dm->count && seen_count < ARRAY_COUNT(seen); m++) {
+                                        const char* e = dm->entries[m];
+                                        const char* paren = strstr(e, " (");
+                                        usize len = paren ? (usize)(paren - e) : strlen(e);
+                                        if (len >= sizeof(seen[0]))
+                                            len = sizeof(seen[0]) - 1;
+                                        bool dup = false;
+                                        for (u32 j = 0; j < seen_count; j++) {
+                                            if (strlen(seen[j]) == len && memcmp(seen[j], e, len) == 0) {
+                                                dup = true;
+                                                break;
+                                            }
+                                        }
+                                        if (!dup) {
+                                            memcpy(seen[seen_count], e, len);
+                                            seen[seen_count][len] = 0;
+                                            LOG_I("gpu", "        unique[%u] first@#%u: %s", seen_count, m, e);
+                                            seen_count++;
                                         }
                                     }
-                                    if (!dup) {
-                                        memcpy(seen[seen_count], e, len);
-                                        seen[seen_count][len] = 0;
-                                        LOG_I("gpu", "        unique[%u] first@#%u: %s", seen_count, m, e);
-                                        seen_count++;
-                                    }
+                                    u32 tail_start = dm->count > 4 ? dm->count - 4 : show;
+                                    if (tail_start < show)
+                                        tail_start = show;
+                                    for (u32 m = tail_start; m < dm->count; m++)
+                                        LOG_I("gpu", "        tail #%u: %s", m, dm->entries[m]);
                                 }
-                                u32 tail_start = dm->count > 4 ? dm->count - 4 : show;
-                                if (tail_start < show)
-                                    tail_start = show;
-                                for (u32 m = tail_start; m < dm->count; m++)
-                                    LOG_I("gpu", "        tail #%u: %s", m, dm->entries[m]);
                             }
-                        }
-                        if (op.list_count > 1 && op.last_list && op.last_list != op.first_list) {
-                            const DredListMarkers* dm_last =
-                                find_dred_list((ID3D12GraphicsCommandList*)(uintptr_t)op.last_list, false);
-                            if (dm_last) {
-                                u32 lshow = dm_last->count < 4 ? dm_last->count : 4;
-                                LOG_I("gpu", "      last_list markers (total=%u, showing %u):", dm_last->count,
-                                      lshow);
-                                for (u32 m = 0; m < lshow; m++)
-                                    LOG_I("gpu", "        #%u: %s", m, dm_last->entries[m]);
+                            if (op.list_count > 1 && op.last_list && op.last_list != op.first_list) {
+                                const DredListMarkers* dm_last =
+                                    find_dred_list((ID3D12GraphicsCommandList*)(uintptr_t)op.last_list, false);
+                                if (dm_last) {
+                                    u32 lshow = dm_last->count < 4 ? dm_last->count : 4;
+                                    LOG_I("gpu", "      last_list markers (total=%u, showing %u):", dm_last->count,
+                                          lshow);
+                                    for (u32 m = 0; m < lshow; m++)
+                                        LOG_I("gpu", "        #%u: %s", m, dm_last->entries[m]);
+                                }
                             }
+                            ReleaseSRWLockShared(&g_dred_markers_lock);
                         }
-                        ReleaseSRWLockShared(&g_dred_markers_lock);
                     }
                 }
             }
