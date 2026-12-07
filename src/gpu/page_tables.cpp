@@ -641,15 +641,14 @@ static bool page_ready(u32 entry, GpuAccess access) {
 
 // Memory both CPU and GPU use is served by windows over title memory (gpu/gpu_window.h): the GPU reads
 // and writes the CPU's memory in place, coherent with its caches line by line, as on console. That is
-// the title's coherent graphics allocations (one block of memory each) and physical memory something has
-// written. GPU memory gets tiles of video memory instead and no system memory: memory the CPU can't
-// access, write-combined graphics memory the console GPU doesn't keep coherent and may cache
-// (MEM_RANGE_GPU_LOCAL: the CPU only fills it; fence and command memory marked uncached, coherent memory
-// and CPU-cached memory are excluded; served from system memory, every GPU access would cross the bus)
-// and physical memory nothing has written yet (render target memory, buffers the GPU fills). One page of
-// the first kind is enough: the CPU uses that buffer, and tiles under the rest of it would have every CPU
-// access after a GPU write copy the page back (the window binds the other frames too, see gpu_translate).
-// Page tables lock held.
+// the title's coherent graphics allocations (one block of memory each), committed/lazy virtual sections
+// with MEM_RANGE_GPU_LOCAL (which already have a dedicated host view and otherwise trigger heavy
+// CPU/GPU ping-pong readbacks on tiles), and physical memory something has written. GPU memory gets
+// tiles of video memory instead and no system memory: memory the CPU can't access, placeholder or
+// reserve-only MEM_RANGE_GPU_LOCAL memory, and physical memory nothing has written yet (render target
+// memory, buffers the GPU fills). One page of the first kind is enough: the CPU uses that buffer, and
+// tiles under the rest of it would have every CPU access after a GPU write copy the page back (the
+// window binds the other frames too, see gpu_translate). Page tables lock held.
 static bool prefers_window_ex(u64 address, u64 size, u32* miss_reason) {
     u32 reason = ROUTE_UNBOUND;
     for (u64 va = ALIGN_DOWN(address, MEM_PAGE_SIZE); va < address + size; va += MEM_PAGE_SIZE) {
@@ -660,6 +659,16 @@ static bool prefers_window_ex(u64 address, u64 size, u32* miss_reason) {
             return false;
         }
         if (range.flags & MEM_RANGE_GPU_LOCAL) {
+            // Virtual sections with GPU_LOCAL (write-combined dynamic/shared pools) already have a
+            // separate host section view (`s->host`). Serving them via page-table tiles causes heavy
+            // CPU/GPU ping-pong readbacks (`on_taken`) when the title reads or rewrites them. Route
+            // committed or lazily-committed sections to GPU windows; keep reserve-only sections with
+            // uncommitted holes (and placeholder ranges) on page tables so OpenExistingHeapFromAddress1
+            // never sees uncommitted pages.
+            if ((range.flags & MEM_RANGE_SECTION) &&
+                ((range.flags & MEM_RANGE_LAZY) ||
+                 mem_backing_host_ptr(range.base, range.size, false) != nullptr))
+                return true;
             if (miss_reason)
                 *miss_reason = ROUTE_GPU_LOCAL;
             return false;

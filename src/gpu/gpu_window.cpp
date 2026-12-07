@@ -117,9 +117,18 @@ static void fill(const Window* w, u64 address, GpuAddress* out) {
 static MemBlock window_extent(const MemBlock& block, u64 address, u64 size) {
     // Physical memory is seen through the chunk's window whatever the extent, so translations there
     // cover what is accessed and back nothing more (memory only the GPU uses stays in video memory).
+    // Lazily-committed virtual ranges use an 8 MiB granule so opening a GPU window doesn't over-commit
+    // and pin up to 64 MiB of untouched pages on 16 GiB hosts.
     u32 chunk;
     u64 chunk_offset;
-    u64 granule = mem_linear_location(block.host, &chunk, &chunk_offset) ? MEM_PAGE_SIZE : WINDOW_GRANULE;
+    u64 granule;
+    if (mem_linear_location(block.host, &chunk, &chunk_offset)) {
+        granule = MEM_PAGE_SIZE;
+    } else {
+        MemRange mr;
+        bool lazy = mem_query_range((const void*)address, &mr) && (mr.flags & MEM_RANGE_LAZY);
+        granule = lazy ? MiB(8) : WINDOW_GRANULE;
+    }
     u64 block_end = (u64)block.base + block.size;
     u64 lo = ALIGN_DOWN(address, granule);
     u64 hi = ALIGN_UP(address + size, granule);
