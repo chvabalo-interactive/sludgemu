@@ -1353,7 +1353,12 @@ static void flush_locked() {
     if (!g_pt.work.count && !g_pt.maps.count && !gpu_directory_pending() && !returning)
         return;
     CopyList& l = g_pt.lists[g_pt.next_list];
+    bool prof = prof_enabled();
+    u64 pt_t0 = prof ? prof_now_qpc() : 0;
     bool recording = begin_list(l);
+    u64 pt_t1 = prof ? prof_now_qpc() : 0;
+    if (prof)
+        prof_record(PROF_PT_BEGIN_LIST, prof_qpc_to_us(pt_t1 - pt_t0), 0, "gpu", "PTBeginList");
     bool copied = recording && record_units(l.list);
     // The directory takes a second region of the staging ring. Growing the ring for it retires the buffer
     // the units' copies read, so the list holds that buffer until it is submitted.
@@ -1365,6 +1370,9 @@ static void flush_locked() {
     copied = copied || returned;
     if (recording)
         l.list->Close();
+    u64 pt_t2 = prof ? prof_now_qpc() : 0;
+    if (prof)
+        prof_record(PROF_PT_RECORD_UNITS, prof_qpc_to_us(pt_t2 - pt_t1), 0, "gpu", "PTRecordUnits");
     if (!copied && !g_pt.maps.count)
         return; // only units waiting for devices
     map_pool_heaps(); // before copies reach new tiles through the view
@@ -1376,8 +1384,13 @@ static void flush_locked() {
     }
     qsort(g_pt.maps.items, g_pt.maps.count, sizeof(PendingMap), compare_maps);
     apply_maps();
+    u64 pt_t3 = prof ? prof_now_qpc() : 0;
+    if (prof)
+        prof_record(PROF_PT_APPLY_MAPS, prof_qpc_to_us(pt_t3 - pt_t2), 0, "gpu", "PTApplyMaps");
     ID3D12CommandList* lists[] = {l.list};
     u64 number = gpu_queue_execute(g_pt.queue, g_pt.slot, copied ? 1 : 0, lists); // after the mappings
+    if (prof)
+        prof_record(PROF_PT_EXECUTE, prof_qpc_to_us(prof_now_qpc() - pt_t3), 0, "gpu", "PTExecute");
     if (units_staging)
         gpu_retire(units_staging); // released once the GPU is done with the list
     if (copied) {
@@ -1540,6 +1553,7 @@ static void on_taken(const void* addr) {
         ReleaseSRWLockExclusive(&g_pt.lock);
         return;
     }
+    u64 taken_t0 = prof_enabled() ? prof_now_qpc() : 0;
     u8* host = host_page(u, key, true);
     if (!begin_list(g_pt.download)) {
         // The CPU gets the page as it is (older than the GPU's copy), and the unit agrees: its next upload
@@ -1577,6 +1591,8 @@ static void on_taken(const void* addr) {
     }
     mem_give_pages((const void*)va, MEM_PAGE_SIZE);
     ReleaseSRWLockExclusive(&g_pt.lock);
+    if (taken_t0)
+        prof_record(PROF_PT_ON_TAKEN, prof_qpc_to_us(prof_now_qpc() - taken_t0), 0, "gpu", "PTOnTaken");
 }
 
 // A page write views reach whose GPU protection changed: resolved again before the GPU next runs title work

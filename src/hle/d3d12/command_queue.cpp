@@ -157,17 +157,27 @@ static bool run_uploads_on_tile_queue() {
     target_tiles_submit();
     TextureUploadSources sources;
     sources.count = 0;
+    u64 ul0 = tu0 ? prof_now_qpc() : 0;
     AcquireSRWLockExclusive(&g_uploads.lock);
+    u64 ul1 = tu0 ? prof_now_qpc() : 0;
+    if (tu0)
+        prof_record(PROF_UPLOADS_LOCK_WAIT, prof_qpc_to_us(ul1 - ul0), 0, "d3d12", "UploadsLockWait");
     g_uploads.lists.type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     g_uploads.lists.name = "texture uploads";
     g_uploads.scratch.slot = g_uploads.staging.slot = slot;
     g_uploads.staging.upload = true;
     gpu_page_tables_submit(queue);
+    u64 ul2 = tu0 ? prof_now_qpc() : 0;
+    if (tu0)
+        prof_record(PROF_UPLOADS_PT_SUBMIT, prof_qpc_to_us(ul2 - ul1), 0, "d3d12", "UploadsPTSubmit");
     u32 entry = 0;
     ID3D12GraphicsCommandList8* list = gpu_list_pool_begin(&g_uploads.lists, gpu_queue_completed(slot), &entry);
     u64 number = 0;
     bool recorded = list && texture_sync_submit(queue, slot, &number, list, &sources, &g_uploads.scratch,
                                                 &g_uploads.staging);
+    if (tu0)
+        prof_record(PROF_UPLOADS_SYNC_SUBMIT, prof_qpc_to_us(prof_now_qpc() - ul2), sources.count, "d3d12",
+                    "UploadsSyncSubmit");
     if (recorded)
         gpu_list_pool_submitted(&g_uploads.lists, entry, number);
     if (number) {

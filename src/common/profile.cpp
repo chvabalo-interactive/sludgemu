@@ -220,6 +220,14 @@ static const char* const k_stat_names[PROF_STAT_COUNT] = {
     "submit_lock",
     "queue_sync",
     "pt_lock_wait",
+    "pt_begin_list",
+    "pt_record_units",
+    "pt_apply_maps",
+    "pt_execute",
+    "pt_on_taken",
+    "uploads_lock_wait",
+    "uploads_pt_submit",
+    "uploads_sync_submit",
 };
 
 #define PROF_TRACE_CAP 65536 // power of two
@@ -486,13 +494,23 @@ void prof_dump_summary(const char* reason) {
     AcquireSRWLockExclusive(&g_dump_lock);
     PROCESS_MEMORY_COUNTERS m = {};
     m.cb = sizeof(m);
-    u64 priv_mib = 0, ws_mib = 0;
+    u64 priv_mib = 0, ws_mib = 0, peak_ws_mib = 0, page_faults = 0;
     if (K32GetProcessMemoryInfo(GetCurrentProcess(), &m, sizeof(m))) {
         priv_mib = m.PagefileUsage >> 20;
         ws_mib = m.WorkingSetSize >> 20;
+        peak_ws_mib = m.PeakWorkingSetSize >> 20;
+        page_faults = m.PageFaultCount;
     }
-    LOG_I("prof", "==== profiler summary (%s) | private %llu MiB, working set %llu MiB ====",
-          reason ? reason : "manual", (unsigned long long)priv_mib, (unsigned long long)ws_mib);
+    MEMORYSTATUSEX ms = {};
+    ms.dwLength = sizeof(ms);
+    u64 avail_phys_mib = 0;
+    if (GlobalMemoryStatusEx(&ms))
+        avail_phys_mib = ms.ullAvailPhys >> 20;
+    LOG_I("prof",
+          "==== profiler summary (%s) | private %llu MiB, working set %llu MiB (peak %llu MiB), avail_phys %llu MiB, page_faults %llu ====",
+          reason ? reason : "manual", (unsigned long long)priv_mib, (unsigned long long)ws_mib,
+          (unsigned long long)peak_ws_mib, (unsigned long long)avail_phys_mib,
+          (unsigned long long)page_faults);
 
     f64 p50 = 0, p95 = 0, p99 = 0, max_ms = 0, fps = 0;
     u32 fn = 0;
