@@ -704,21 +704,26 @@ static bool is_generation_name(const wchar_t* name) {
     return name[16] == 0;
 }
 
-static void remove_folder(const wchar_t* folder) {
+// Deletes `folder` with everything in it (generations hold the pipeline store's pipelines\<driver>
+// folders); `depth` bounds the recursion. Whether the folder is gone.
+static bool remove_folder(const wchar_t* folder, u32 depth = 4) {
     wchar_t pattern[MAX_PATH], path[MAX_PATH];
     _snwprintf(pattern, MAX_PATH, L"%s\\*", folder);
     WIN32_FIND_DATAW fd;
     HANDLE find = FindFirstFileW(pattern, &fd);
     if (find != INVALID_HANDLE_VALUE) {
         do {
-            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
-                _snwprintf(path, MAX_PATH, L"%s\\%s", folder, fd.cFileName);
+            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0)
+                continue;
+            _snwprintf(path, MAX_PATH, L"%s\\%s", folder, fd.cFileName);
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
                 DeleteFileW(path);
-            }
+            else if (depth && !(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+                remove_folder(path, depth - 1);
         } while (FindNextFileW(find, &fd));
         FindClose(find);
     }
-    RemoveDirectoryW(folder);
+    return RemoveDirectoryW(folder) != 0;
 }
 
 #define PRUNE_MAX_KEEP 8
@@ -769,8 +774,8 @@ static void prune_generation(const wchar_t* name, u64 written, void* context) {
         return;
     wchar_t path[MAX_PATH];
     _snwprintf(path, MAX_PATH, L"%s%s", g_cache.root, name);
-    remove_folder(path);
-    p->removed++;
+    if (remove_folder(path))
+        p->removed++;
 }
 
 u32 shader_cache_prune(u32 max_age_days, u32 keep) {
