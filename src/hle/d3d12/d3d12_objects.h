@@ -296,6 +296,16 @@ struct ListSegment {
     bool closed;
 };
 
+enum ClProfBucket : u32 {
+    CL_PROF_DRED_MARKER,
+    CL_PROF_USER_DATA,
+    CL_PROF_PIPELINE,
+    CL_PROF_BARRIER,
+    CL_PROF_INDIRECT,
+    CL_PROF_DRAW_CALL,
+    CL_PROF_COUNT,
+};
+
 struct ConsoleCommandList {
     ConsoleObjectHeader header;
     D3D12_COMMAND_LIST_TYPE type;
@@ -381,6 +391,8 @@ struct ConsoleCommandList {
     u32 target_seen_capacity;
     TargetLayout* target_layouts;
     u32 target_layout_count;
+    u64 prof_ticks[CL_PROF_COUNT];
+    u32 prof_counts[CL_PROF_COUNT];
     u32 target_layout_capacity;
 };
 

@@ -250,6 +250,18 @@ static const char* const k_stat_names[PROF_STAT_COUNT] = {
     "track_spans",
     "track_index",
     "track_protect",
+    "wait_frame_event",
+    "cl_close",
+    "wait_gpu_fence",
+    "wait_os_event",
+    "sleep_present",
+    "cl_reset",
+    "cl_dred_marker",
+    "cl_user_data",
+    "cl_pipeline",
+    "cl_barrier",
+    "cl_indirect",
+    "cl_draw_call",
 };
 
 #define PROF_TRACE_CAP 65536 // power of two
@@ -322,6 +334,21 @@ void prof_record(ProfStat stat, u64 dur_us, u64 key, const char* trace_cat, cons
     ev.tid = GetCurrentThreadId();
 }
 
+void prof_add_batch(ProfStat stat, u64 count, u64 total_us) {
+    if (stat >= PROF_STAT_COUNT || !count)
+        return;
+    StatBucket& b = g_stats[stat];
+    InterlockedAdd64(&b.count, (LONG64)count);
+    InterlockedAdd64(&b.total_us, (LONG64)total_us);
+    for (;;) {
+        LONG64 prev = b.max_us;
+        if ((LONG64)total_us <= prev)
+            break;
+        if (InterlockedCompareExchange64(&b.max_us, (LONG64)total_us, prev) == prev)
+            break;
+    }
+}
+
 // --- frame time percentiles --------------------------------------------------------------------------
 
 #define PROF_FRAME_RING 2048
@@ -367,8 +394,96 @@ static bool compute_frame_percentiles(f64* p50_ms, f64* p95_ms, f64* p99_ms, f64
     return true;
 }
 
+static volatile long g_present_tid = 0;
+
+struct FenceEventEntry {
+    void* volatile handle;
+    volatile u64 value;
+};
+static FenceEventEntry g_fence_events[64];
+static volatile long g_fence_event_rr = 0;
+
+struct EventSignalEntry {
+    void* volatile handle;
+    volatile long tid;
+};
+static EventSignalEntry g_event_signals[64];
+static volatile long g_event_signal_rr = 0;
+
+DWORD prof_present_tid() {
+    return (DWORD)g_present_tid;
+}
+
+void prof_note_event_signal(HANDLE handle, DWORD tid) {
+    if (!g_prof_enabled || !handle)
+        return;
+    for (u32 i = 0; i < ARRAY_COUNT(g_event_signals); i++) {
+        if (g_event_signals[i].handle == handle) {
+            InterlockedExchange(&g_event_signals[i].tid, (long)tid);
+            return;
+        }
+    }
+    for (u32 i = 0; i < ARRAY_COUNT(g_event_signals); i++) {
+        if (g_event_signals[i].handle == nullptr &&
+            InterlockedCompareExchangePointer(&g_event_signals[i].handle, handle, nullptr) == nullptr) {
+            InterlockedExchange(&g_event_signals[i].tid, (long)tid);
+            return;
+        }
+    }
+    u32 idx = (u32)(InterlockedIncrement(&g_event_signal_rr) - 1) & (ARRAY_COUNT(g_event_signals) - 1);
+    InterlockedExchange(&g_event_signals[idx].tid, (long)tid);
+    InterlockedExchangePointer(&g_event_signals[idx].handle, handle);
+}
+
+DWORD prof_last_event_signaler(HANDLE handle) {
+    if (!handle)
+        return 0;
+    for (u32 i = 0; i < ARRAY_COUNT(g_event_signals); i++) {
+        if (g_event_signals[i].handle == handle)
+            return (DWORD)g_event_signals[i].tid;
+    }
+    return 0;
+}
+
+void prof_note_fence_event(HANDLE event, u64 value) {
+    if (!g_prof_enabled || !event)
+        return;
+    for (u32 i = 0; i < ARRAY_COUNT(g_fence_events); i++) {
+        if (g_fence_events[i].handle == event) {
+            g_fence_events[i].value = value;
+            return;
+        }
+    }
+    for (u32 i = 0; i < ARRAY_COUNT(g_fence_events); i++) {
+        if (g_fence_events[i].handle == nullptr &&
+            InterlockedCompareExchangePointer(&g_fence_events[i].handle, event, nullptr) == nullptr) {
+            g_fence_events[i].value = value;
+            return;
+        }
+    }
+    u32 idx = (u32)(InterlockedIncrement(&g_fence_event_rr) - 1) & (ARRAY_COUNT(g_fence_events) - 1);
+    g_fence_events[idx].value = value;
+    InterlockedExchangePointer(&g_fence_events[idx].handle, event);
+}
+
+bool prof_match_fence_event(HANDLE event, bool consume, u64* value_out) {
+    if (!event)
+        return false;
+    for (u32 i = 0; i < ARRAY_COUNT(g_fence_events); i++) {
+        if (g_fence_events[i].handle == event) {
+            if (value_out)
+                *value_out = g_fence_events[i].value;
+            if (consume)
+                InterlockedCompareExchangePointer(&g_fence_events[i].handle, nullptr, event);
+            return true;
+        }
+    }
+    return false;
+}
+
 void prof_frame_presented() {
     ensure_bootstrapped();
+    InterlockedExchange(&g_present_tid, (long)GetCurrentThreadId());
     u64 now = prof_now_qpc();
     bool do_frame_log = false;
     bool do_periodic_summary = false;

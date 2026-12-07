@@ -73,6 +73,18 @@ enum ProfStat : u32 {
     PROF_TRACK_SPANS,
     PROF_TRACK_INDEX,
     PROF_TRACK_PROTECT,
+    PROF_WAIT_FRAME_EVENT,
+    PROF_CL_CLOSE,
+    PROF_WAIT_GPU_FENCE,
+    PROF_WAIT_OS_EVENT,
+    PROF_SLEEP_PRESENT,
+    PROF_CL_RESET,
+    PROF_CL_DRED_MARKER,
+    PROF_CL_USER_DATA,
+    PROF_CL_PIPELINE,
+    PROF_CL_BARRIER,
+    PROF_CL_INDIRECT,
+    PROF_CL_DRAW_CALL,
     PROF_STAT_COUNT,
 };
 
@@ -142,8 +154,22 @@ struct ProfActivityGuard {
 void prof_record(ProfStat stat, u64 dur_us, u64 key = 0, const char* trace_cat = nullptr,
                  const char* trace_name = nullptr);
 
+// Adds a batch of pre-aggregated counts and total microseconds to a stat without emitting trace events.
+void prof_add_batch(ProfStat stat, u64 count, u64 total_us);
+
 // Records a completed frame presentation for p50/p95/p99 frame-time telemetry.
 void prof_frame_presented();
+
+// Thread ID that most recently called prof_frame_presented() (0 before first present).
+DWORD prof_present_tid();
+
+// Lock-free registry of Win32 HANDLEs armed via ID3D12Fence::SetEventOnCompletion.
+void prof_note_fence_event(HANDLE event, u64 value);
+bool prof_match_fence_event(HANDLE event, bool consume, u64* value_out);
+
+// Lock-free registry of the most recent thread ID that signaled a Win32 event/semaphore.
+void prof_note_event_signal(HANDLE handle, DWORD tid);
+DWORD prof_last_event_signaler(HANDLE handle);
 
 // Logs a structured profiling summary and flushes the Chrome Trace JSON file (if enabled).
 void prof_dump_summary(const char* reason);

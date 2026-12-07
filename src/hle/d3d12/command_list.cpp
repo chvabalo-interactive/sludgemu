@@ -20,6 +20,7 @@
 #include <string.h>
 
 #include "common/log.h"
+#include "common/profile.h"
 #include "core/memory.h"
 #include "gpu/address_directory.h"
 #include "gpu/frame_dump.h"
@@ -406,9 +407,14 @@ void list_flush_user_data(ConsoleCommandList* self, bool graphics) {
     if (!rs || !rs->desktop || !self->state.user_data_dirty[graphics ? 0 : 1])
         return;
     self->state.user_data_dirty[graphics ? 0 : 1] = false;
+    u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
     UserData u;
     list_build_user_data(self, graphics, &u);
     list_emit_user_data(self->desktop, graphics, u);
+    if (t0) {
+        self->prof_ticks[CL_PROF_USER_DATA] += prof_now_qpc() - t0;
+        self->prof_counts[CL_PROF_USER_DATA]++;
+    }
 }
 
 // Sets everything the list had set on a fresh desktop list.
@@ -611,9 +617,26 @@ static D3D12_COMMAND_LIST_TYPE WINAPI list_get_type(ConsoleCommandList* self) {
 static HRESULT WINAPI list_close(ConsoleCommandList* self) {
     if (!self->recording)
         return E_FAIL;
+    u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
     self->recording = false;
     list_end_indirect_batch(self);
     close_segment(self);
+    if (t0) {
+        static const ProfStat k_cl_stats[CL_PROF_COUNT] = {
+            PROF_CL_DRED_MARKER, PROF_CL_USER_DATA, PROF_CL_PIPELINE,
+            PROF_CL_BARRIER,     PROF_CL_INDIRECT,  PROF_CL_DRAW_CALL,
+        };
+        for (u32 b = 0; b < CL_PROF_COUNT; b++) {
+            if (self->prof_counts[b]) {
+                prof_add_batch(k_cl_stats[b], self->prof_counts[b], prof_qpc_to_us(self->prof_ticks[b]));
+                self->prof_ticks[b] = 0;
+                self->prof_counts[b] = 0;
+            }
+        }
+        u64 dur_us = prof_qpc_to_us(prof_now_qpc() - t0);
+        prof_record(PROF_CL_CLOSE, dur_us, 0, dur_us >= 200 ? "d3d12" : nullptr,
+                    dur_us >= 200 ? "CLClose" : nullptr);
+    }
     return S_OK; // a part that didn't close is left out of submissions; the title's list stays usable
 }
 
@@ -621,6 +644,9 @@ static HRESULT WINAPI list_reset_x(ConsoleCommandList* self, ConsoleCommandAlloc
                                    void* initial_state, UINT flags) {
     if (!allocator)
         return E_INVALIDARG;
+    u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
+    memset(self->prof_ticks, 0, sizeof(self->prof_ticks));
+    memset(self->prof_counts, 0, sizeof(self->prof_counts));
     // Lists are created recording. Titles may reset one straight away, which desktop D3D12 only
     // allows once it's closed.
     if (self->recording)
@@ -653,6 +679,8 @@ static HRESULT WINAPI list_reset_x(ConsoleCommandList* self, ConsoleCommandAlloc
     self->recording = SUCCEEDED(hr);
     desktop_pso(initial_state);
     (void)flags; // sync and state-minimizing hints for the console command processor
+    if (t0)
+        prof_add_batch(PROF_CL_RESET, 1, prof_qpc_to_us(prof_now_qpc() - t0));
     return hr;
 }
 
@@ -671,9 +699,14 @@ static void WINAPI list_clear_state(ConsoleCommandList* self, void* pso) {
 
 static void WINAPI list_resource_barrier(ConsoleCommandList* self, UINT count,
                                          const D3D12_RESOURCE_BARRIER* barriers) {
+    u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
     list_end_indirect_batch(self);
     console_record_resource_barriers(self, count, barriers);
     list_targets_resource_barriers(self, count, barriers);
+    if (t0) {
+        self->prof_ticks[CL_PROF_BARRIER] += prof_now_qpc() - t0;
+        self->prof_counts[CL_PROF_BARRIER]++;
+    }
 }
 
 // The flags only control how the console splits the barrier into cache and pipeline operations.
@@ -681,15 +714,25 @@ static void WINAPI list_resource_barrier_x(ConsoleCommandList* self, UINT count,
                                            const D3D12_RESOURCE_BARRIER* barriers, UINT, void* actions) {
     if (actions)
         LOG_W_ONCE("d3d12", "ResourceBarrierX: summary actions are not reported");
+    u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
     list_end_indirect_batch(self);
     console_record_resource_barriers(self, count, barriers);
     list_targets_resource_barriers(self, count, barriers);
+    if (t0) {
+        self->prof_ticks[CL_PROF_BARRIER] += prof_now_qpc() - t0;
+        self->prof_counts[CL_PROF_BARRIER]++;
+    }
 }
 
 static void WINAPI list_barrier(ConsoleCommandList* self, UINT count, const D3D12_BARRIER_GROUP* groups) {
+    u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
     list_end_indirect_batch(self);
     console_record_barrier_groups(self, count, groups);
     list_targets_barrier_groups(self, count, groups);
+    if (t0) {
+        self->prof_ticks[CL_PROF_BARRIER] += prof_now_qpc() - t0;
+        self->prof_counts[CL_PROF_BARRIER]++;
+    }
 }
 
 // Console cache flushes and pipeline waits; on desktop, a barrier covering everything.

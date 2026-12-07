@@ -5,6 +5,7 @@
 #include <wchar.h>
 
 #include "common/log.h"
+#include "common/profile.h"
 #include "gpu/formats.h"
 #include "gpu/gpu.h"
 #include "gpu/gpu_window.h"
@@ -113,8 +114,13 @@ static bool prepare(ConsoleCommandList* self, bool graphics, bool mesh = false) 
         outputs.sample_mask = mask;
     }
     bool building = false;
+    u64 pt0 = prof_enabled() ? prof_now_qpc() : 0;
     ID3D12PipelineState* desktop =
         console_pipeline_desktop(s.pipeline, graphics ? &outputs : nullptr, &signature, &building);
+    if (pt0) {
+        self->prof_ticks[CL_PROF_PIPELINE] += prof_now_qpc() - pt0;
+        self->prof_counts[CL_PROF_PIPELINE]++;
+    }
     if (!desktop) {
         if (!building)
             console_pipeline_report_skip(s.pipeline, graphics);
@@ -155,7 +161,12 @@ static DispatchPrepared prepare_dispatch(ConsoleCommandList* self, DeferredDispa
     if (!can_defer(self))
         return prepare(self, false) ? DISPATCH_NOW : DISPATCH_SKIPPED;
     PipelineRequest r;
+    u64 pt0 = prof_enabled() ? prof_now_qpc() : 0;
     PipelineAvailability a = console_pipeline_request(self->state.pipeline, &r);
+    if (pt0) {
+        self->prof_ticks[CL_PROF_PIPELINE] += prof_now_qpc() - pt0;
+        self->prof_counts[CL_PROF_PIPELINE]++;
+    }
     if (a == PIPELINE_MADE) {
         bind_pipeline(self, false, r.desktop, r.signature);
         return DISPATCH_NOW;
@@ -177,10 +188,11 @@ static bool dred_markers_on() {
     return o.dred || o.debug_layer;
 }
 
-static void emit_pipeline_marker(ID3D12GraphicsCommandList* l, const char* kind,
+static void emit_pipeline_marker(ConsoleCommandList* self, ID3D12GraphicsCommandList* l, const char* kind,
                                  const ConsolePipelineState* pso, u32 a, u32 b, u32 c, bool dims) {
     if (!dred_markers_on() || !l)
         return;
+    u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
     u64 k0 = pso && pso->programs[0] ? pso->programs[0]->key : 0ull;
     u64 k1 = pso && pso->programs[1] ? pso->programs[1]->key : 0ull;
     char buf[96];
@@ -192,14 +204,23 @@ static void emit_pipeline_marker(ID3D12GraphicsCommandList* l, const char* kind,
     else
         snprintf(buf, sizeof(buf), "%s %016llx (%u)", kind, (unsigned long long)k0, a);
     gpu_dred_record_marker(l, buf);
+    if (t0) {
+        self->prof_ticks[CL_PROF_DRED_MARKER] += prof_now_qpc() - t0;
+        self->prof_counts[CL_PROF_DRED_MARKER]++;
+    }
 }
 
 static void WINAPI list_draw_instanced(ConsoleCommandList* self, UINT vertices, UINT instances,
                                        UINT first_vertex, UINT first_instance) {
     note_draw_targets(self);
     if (prepare(self, true)) {
-        emit_pipeline_marker(self->desktop, "GFX", self->state.pipeline, vertices, instances, 0, false);
+        emit_pipeline_marker(self, self->desktop, "GFX", self->state.pipeline, vertices, instances, 0, false);
+        u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
         self->desktop->DrawInstanced(vertices, instances, first_vertex, first_instance);
+        if (t0) {
+            self->prof_ticks[CL_PROF_DRAW_CALL] += prof_now_qpc() - t0;
+            self->prof_counts[CL_PROF_DRAW_CALL]++;
+        }
     }
 }
 
@@ -207,8 +228,13 @@ static void WINAPI list_draw_indexed_instanced(ConsoleCommandList* self, UINT in
                                                UINT first_index, INT base_vertex, UINT first_instance) {
     note_draw_targets(self);
     if (prepare(self, true)) {
-        emit_pipeline_marker(self->desktop, "GFXI", self->state.pipeline, indices, instances, 0, false);
+        emit_pipeline_marker(self, self->desktop, "GFXI", self->state.pipeline, indices, instances, 0, false);
+        u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
         self->desktop->DrawIndexedInstanced(indices, instances, first_index, base_vertex, first_instance);
+        if (t0) {
+            self->prof_ticks[CL_PROF_DRAW_CALL] += prof_now_qpc() - t0;
+            self->prof_counts[CL_PROF_DRAW_CALL]++;
+        }
     }
 }
 
@@ -225,8 +251,13 @@ static void WINAPI list_draw_indexed_x(ConsoleCommandList* self, UINT64 index_bu
     view.BufferLocation = translate(index_buffer, view.SizeInBytes, GPU_READ, &a);
     view.Format = format;
     self->desktop->IASetIndexBuffer(&view);
-    emit_pipeline_marker(self->desktop, "GFXX", self->state.pipeline, indices, 1, 0, false);
+    emit_pipeline_marker(self, self->desktop, "GFXX", self->state.pipeline, indices, 1, 0, false);
+    u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
     self->desktop->DrawIndexedInstanced(indices, 1, first_index, 0, 0);
+    if (t0) {
+        self->prof_ticks[CL_PROF_DRAW_CALL] += prof_now_qpc() - t0;
+        self->prof_counts[CL_PROF_DRAW_CALL]++;
+    }
     // DrawIndexedX leaves the bound index buffer undefined (titles set one again before other indexed
     // draws): the draw's stays bound, and the list state names it, so that a split list binds the same
     // one and the indexed indirect record check limits records to the buffer desktop reads.
@@ -237,10 +268,16 @@ static void WINAPI list_draw_indexed_x(ConsoleCommandList* self, UINT64 index_bu
 static void WINAPI list_dispatch(ConsoleCommandList* self, UINT x, UINT y, UINT z) {
     DeferredDispatch* deferred;
     switch (prepare_dispatch(self, &deferred)) {
-    case DISPATCH_NOW:
-        emit_pipeline_marker(self->desktop, "CS", self->state.pipeline, x, y, z, true);
+    case DISPATCH_NOW: {
+        emit_pipeline_marker(self, self->desktop, "CS", self->state.pipeline, x, y, z, true);
+        u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
         self->desktop->Dispatch(x, y, z);
+        if (t0) {
+            self->prof_ticks[CL_PROF_DRAW_CALL] += prof_now_qpc() - t0;
+            self->prof_counts[CL_PROF_DRAW_CALL]++;
+        }
         break;
+    }
     case DISPATCH_DEFERRED:
         deferred_dispatch_groups(deferred, x, y, z);
         list_split_deferred(self, deferred);
@@ -277,9 +314,14 @@ static void WINAPI list_dispatch_mesh(ConsoleCommandList* self, UINT x, UINT y, 
     if (!prepare(self, true, true))
         return;
     ID3D12GraphicsCommandList8* l = self->desktop;
-    emit_pipeline_marker(l, "MS", self->state.pipeline, x, 1, 1, false);
+    emit_pipeline_marker(self, l, "MS", self->state.pipeline, x, 1, 1, false);
+    u64 dt0 = prof_enabled() ? prof_now_qpc() : 0;
     if (x <= SHADER_MESH_GROUP_ROW) {
         l->DispatchMesh(x, 1, 1);
+        if (dt0) {
+            self->prof_ticks[CL_PROF_DRAW_CALL] += prof_now_qpc() - dt0;
+            self->prof_counts[CL_PROF_DRAW_CALL]++;
+        }
         return;
     }
     u32 rows = x / SHADER_MESH_GROUP_ROW;
@@ -297,6 +339,10 @@ static void WINAPI list_dispatch_mesh(ConsoleCommandList* self, UINT x, UINT y, 
         l->DispatchMesh(rest, 1, 1);
     }
     l->SetGraphicsRoot32BitConstant(0, 0, 0);
+    if (dt0) {
+        self->prof_ticks[CL_PROF_DRAW_CALL] += prof_now_qpc() - dt0;
+        self->prof_counts[CL_PROF_DRAW_CALL]++;
+    }
 }
 
 // Indices the bound index buffer holds: indexed indirect records reaching past them are zeroed.
@@ -358,8 +404,14 @@ static CheckRecorded check_indirect_records(ConsoleCommandList* self, const Indi
         // The first entry (and the entry count) goes in before the pass is recorded: the table is
         // reused allocator memory, never read with a stale count.
         if (gpu_indirect_check_batch_put(cpu, 0, c)) {
-            if (dred_markers_on())
+            if (dred_markers_on()) {
+                u64 mt0 = prof_enabled() ? prof_now_qpc() : 0;
                 gpu_dred_record_marker(self->desktop, "INDIRECT_CHECK_BATCH");
+                if (mt0) {
+                    self->prof_ticks[CL_PROF_DRED_MARKER] += prof_now_qpc() - mt0;
+                    self->prof_counts[CL_PROF_DRED_MARKER]++;
+                }
+            }
             if (gpu_indirect_check_batch_begin(self->desktop, table, offset, capacity)) {
                 b.table = cpu;
                 b.count = 1;
@@ -368,8 +420,14 @@ static CheckRecorded check_indirect_records(ConsoleCommandList* self, const Indi
             }
         }
     }
-    if (dred_markers_on())
+    if (dred_markers_on()) {
+        u64 mt0 = prof_enabled() ? prof_now_qpc() : 0;
         gpu_dred_record_marker(self->desktop, "INDIRECT_CHECK");
+        if (mt0) {
+            self->prof_ticks[CL_PROF_DRED_MARKER] += prof_now_qpc() - mt0;
+            self->prof_counts[CL_PROF_DRED_MARKER]++;
+        }
+    }
     return gpu_indirect_check(self->desktop, c) ? CHECK_PASS : CHECK_FAILED;
 }
 
@@ -404,9 +462,14 @@ static void WINAPI list_execute_indirect(ConsoleCommandList* self, void* signatu
     if (sig->work == INDIRECT_DRAW && self->type == D3D12_COMMAND_LIST_TYPE_BUNDLE &&
         sig->byte_stride == gpu_indirect_check_record_bytes(INDIRECT_CHECK_DRAW)) {
         if (prepare(self, graphics)) {
-            emit_pipeline_marker(self->desktop, "EI GFX", self->state.pipeline, max_count, 0, 0, false);
+            emit_pipeline_marker(self, self->desktop, "EI GFX", self->state.pipeline, max_count, 0, 0, false);
+            u64 dt0 = prof_enabled() ? prof_now_qpc() : 0;
             self->desktop->ExecuteIndirect(sig->desktop, max_count, args, base + arguments_offset, count,
                                            count ? count_base + count_offset : 0);
+            if (dt0) {
+                self->prof_ticks[CL_PROF_DRAW_CALL] += prof_now_qpc() - dt0;
+                self->prof_counts[CL_PROF_DRAW_CALL]++;
+            }
         }
         return;
     }
@@ -432,10 +495,18 @@ static void WINAPI list_execute_indirect(ConsoleCommandList* self, void* signatu
     c.count = count ? count->GetGPUVirtualAddress() + count_base + count_offset : 0;
     c.index_limit = index_limit(self->state);
     CheckRecorded recorded = CHECK_FAILED;
+    u64 it0 = prof_enabled() ? prof_now_qpc() : 0;
+    u64 dm_before = it0 ? self->prof_ticks[CL_PROF_DRED_MARKER] : 0;
     if (self->allocator &&
         console_allocator_scratch(self->allocator, gpu_indirect_check_bytes(c.kind, max_count),
                                   &c.destination, &c.offset))
         recorded = check_indirect_records(self, c);
+    if (it0) {
+        u64 elapsed = prof_now_qpc() - it0;
+        u64 dm_delta = self->prof_ticks[CL_PROF_DRED_MARKER] - dm_before;
+        self->prof_ticks[CL_PROF_INDIRECT] += elapsed > dm_delta ? elapsed - dm_delta : 0;
+        self->prof_counts[CL_PROF_INDIRECT]++;
+    }
     if (recorded == CHECK_FAILED) {
         LOG_W_ONCE("d3d12", "ExecuteIndirect whose records can't be checked skipped");
         return;
@@ -470,10 +541,15 @@ static void WINAPI list_execute_indirect(ConsoleCommandList* self, void* signatu
             return;
         }
     }
-    emit_pipeline_marker(self->desktop, !graphics ? "EI CS" : mesh ? "EI MS" : "EI GFX",
+    emit_pipeline_marker(self, self->desktop, !graphics ? "EI CS" : mesh ? "EI MS" : "EI GFX",
                          self->state.pipeline, max_count, 0, 0, false);
+    u64 dt0 = prof_enabled() ? prof_now_qpc() : 0;
     self->desktop->ExecuteIndirect(sig->desktop, max_count, c.destination, c.offset, checked_count,
                                    count ? count_at : 0);
+    if (dt0) {
+        self->prof_ticks[CL_PROF_DRAW_CALL] += prof_now_qpc() - dt0;
+        self->prof_counts[CL_PROF_DRAW_CALL]++;
+    }
     gpu_indirect_check_report(self->desktop, false);
 }
 

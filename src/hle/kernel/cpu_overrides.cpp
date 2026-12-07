@@ -366,24 +366,93 @@ static ULONGLONG WINAPI hk_GetTickCount64() {
 }
 
 static DWORD WINAPI hk_SleepEx(DWORD ms, BOOL alertable) {
+    u64 t0 = (prof_enabled() && ms > 0 && GetCurrentThreadId() == prof_present_tid()) ? prof_now_qpc() : 0;
     DWORD rc = SleepEx(ms, alertable);
     if (rc == 0 && !alertable && ms >= 500 && shader_translation_stall_active()) {
-        u64 t0 = GetTickCount64();
+        u64 w0 = GetTickCount64();
         while (shader_translation_stall_active()) {
             SleepEx(100, FALSE);
         }
-        u64 extra = GetTickCount64() - t0;
+        u64 extra = GetTickCount64() - w0;
         if (extra >= 1000)
             LOG_I("kernel",
                   "watchdog mitigation: extended title Sleep(%lu ms) by %llu ms on thread %lu during "
                   "held shader/PSO compile stall",
                   ms, (unsigned long long)extra, GetCurrentThreadId());
     }
+    if (t0)
+        prof_record(PROF_SLEEP_PRESENT, prof_qpc_to_us(prof_now_qpc() - t0), ms, "sync", "SleepPresent");
     return rc;
 }
 
 static void WINAPI hk_Sleep(DWORD ms) {
     hk_SleepEx(ms, FALSE);
+}
+
+static BOOL WINAPI hk_SetEvent(HANDLE handle) {
+    if (prof_enabled())
+        prof_note_event_signal(handle, GetCurrentThreadId());
+    return SetEvent(handle);
+}
+
+static BOOL WINAPI hk_ReleaseSemaphore(HANDLE handle, LONG release_count, LPLONG prev_count) {
+    if (prof_enabled())
+        prof_note_event_signal(handle, GetCurrentThreadId());
+    return ReleaseSemaphore(handle, release_count, prev_count);
+}
+
+static DWORD WINAPI hk_WaitForSingleObjectEx(HANDLE handle, DWORD ms, BOOL alertable) {
+    if (!prof_enabled() || ms == 0)
+        return WaitForSingleObjectEx(handle, ms, alertable);
+    u64 t0 = prof_now_qpc();
+    DWORD rc = WaitForSingleObjectEx(handle, ms, alertable);
+    if (rc != WAIT_FAILED) {
+        u64 dur_us = prof_qpc_to_us(prof_now_qpc() - t0);
+        u64 fval = 0;
+        if (prof_match_fence_event(handle, rc == WAIT_OBJECT_0, &fval))
+            prof_record(PROF_WAIT_GPU_FENCE, dur_us, fval, "sync", "WaitGpuFence");
+        else if (GetCurrentThreadId() == prof_present_tid()) {
+            u64 key = ((u64)prof_last_event_signaler(handle) << 32) |
+                      ((u64)(uintptr_t)handle & 0xFFFFFFFFull);
+            prof_record(PROF_WAIT_OS_EVENT, dur_us, key, "sync", "WaitOsEvent");
+        }
+    }
+    return rc;
+}
+
+static DWORD WINAPI hk_WaitForSingleObject(HANDLE handle, DWORD ms) {
+    return hk_WaitForSingleObjectEx(handle, ms, FALSE);
+}
+
+static DWORD WINAPI hk_WaitForMultipleObjects(DWORD count, const HANDLE* handles, BOOL wait_all, DWORD ms) {
+    if (!prof_enabled() || ms == 0)
+        return WaitForMultipleObjects(count, handles, wait_all, ms);
+    u64 t0 = prof_now_qpc();
+    DWORD rc = WaitForMultipleObjects(count, handles, wait_all, ms);
+    if (rc != WAIT_FAILED && handles) {
+        u64 dur_us = prof_qpc_to_us(prof_now_qpc() - t0);
+        u32 n = count <= MAXIMUM_WAIT_OBJECTS ? count : MAXIMUM_WAIT_OBJECTS;
+        bool signaled = rc >= WAIT_OBJECT_0 && rc < WAIT_OBJECT_0 + n;
+        bool is_fence = false;
+        u64 fval = 0;
+        for (u32 i = 0; i < n; i++) {
+            bool consume = signaled && (wait_all || rc == WAIT_OBJECT_0 + i);
+            u64 v = 0;
+            if (prof_match_fence_event(handles[i], consume, &v)) {
+                is_fence = true;
+                fval = v;
+            }
+        }
+        if (is_fence)
+            prof_record(PROF_WAIT_GPU_FENCE, dur_us, fval, "sync", "WaitGpuFence");
+        else if (GetCurrentThreadId() == prof_present_tid()) {
+            HANDLE woken = (signaled && !wait_all) ? handles[rc - WAIT_OBJECT_0] : (n ? handles[0] : nullptr);
+            u64 key = ((u64)prof_last_event_signaler(woken) << 32) |
+                      ((u64)(uintptr_t)woken & 0xFFFFFFFFull);
+            prof_record(PROF_WAIT_OS_EVENT, dur_us, key, "sync", "WaitOsEvent");
+        }
+    }
+    return rc;
 }
 
 const HleExport g_cpu_overrides[] = {
@@ -399,5 +468,10 @@ const HleExport g_cpu_overrides[] = {
     HLE_EXPORT_AS(hk_GetTickCount64, "GetTickCount64"),
     HLE_EXPORT_AS(hk_Sleep, "Sleep"),
     HLE_EXPORT_AS(hk_SleepEx, "SleepEx"),
+    HLE_EXPORT_AS(hk_SetEvent, "SetEvent"),
+    HLE_EXPORT_AS(hk_ReleaseSemaphore, "ReleaseSemaphore"),
+    HLE_EXPORT_AS(hk_WaitForSingleObject, "WaitForSingleObject"),
+    HLE_EXPORT_AS(hk_WaitForSingleObjectEx, "WaitForSingleObjectEx"),
+    HLE_EXPORT_AS(hk_WaitForMultipleObjects, "WaitForMultipleObjects"),
 };
 const u32 g_cpu_override_count = ARRAY_COUNT(g_cpu_overrides);
