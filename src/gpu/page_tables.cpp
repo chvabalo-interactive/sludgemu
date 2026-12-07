@@ -1134,8 +1134,10 @@ static bool record_units(ID3D12GraphicsCommandList* list) {
             u32* snapshot = unit_of(up.key)->snapshot;
             for (u32 r = up.first_run; r < up.first_run + up.run_count; r++) {
                 u64 offset = (u64)s_runs.items[r].first * 4, size = (u64)s_runs.items[r].count * 4;
-                memcpy(g_pt.staging.mapped + at, up.host + offset, size);
-                memcpy((u8*)snapshot + offset, g_pt.staging.mapped + at, size);
+                // Copy title memory into the cached snapshot first, then stage from the snapshot so we
+                // still read `up.host` once while avoiding CPU reads from write-combined upload memory.
+                memcpy((u8*)snapshot + offset, up.host + offset, size);
+                memcpy(g_pt.staging.mapped + at, (const u8*)snapshot + offset, size);
                 list->CopyBufferRegion(g_pt.pool_view, dst + offset, g_pt.staging.buffer, at, size);
                 at += size;
                 g_pt.counters.changed_dwords += size / 4;
