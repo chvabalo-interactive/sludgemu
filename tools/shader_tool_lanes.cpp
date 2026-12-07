@@ -187,6 +187,7 @@ static u32 synth_float(u64 seed) {
 #define SPACE_TYPED (1ull << 56)
 #define SPACE_TEXEL (2ull << 56)
 #define SPACE_CB    (3ull << 56)
+#define SPACE_IO    (4ull << 56) // graphics outputs by element and thread (handle = element key)
 
 struct MemEntry {
     u64 handle;
@@ -1166,6 +1167,34 @@ static u64 lane_dxop(Run& r, u32 t, u32 lane, const IrInstView& in, u32* agg) {
         return 1;
     case DXOP_IsHelperLane:
         return 0;
+    case DXOP_LoadInput:
+    case DXOP_AttributeAtVertex: {
+        // Per thread (pixel or vertex) and element: the same in both runs, whatever wave it is in.
+        u64 element = (u64)op << 48 | (arg(r, t, in, 1) & 0xFFFF) << 32 | (arg(r, t, in, 2) & 0xFFFF) << 8 |
+                      (arg(r, t, in, 3) & 0xFF) | (op == DXOP_AttributeAtVertex ? (arg(r, t, in, 4) & 3) << 4 : 0);
+        u64 seed = mix64(element) ^ t;
+        if (is_float(ol)) {
+            u32 f = synth_float(seed);
+            return ol == IR_F16 ? f32_to_f16(f32_of(f)) : f;
+        }
+        return mix64(seed) & 255;
+    }
+    case DXOP_StoreOutput: {
+        u64 element = (arg(r, t, in, 1) & 0xFFFF) << 32 | (arg(r, t, in, 2) & 0xFFFF) << 8 | (arg(r, t, in, 3) & 0xFF);
+        mem_store(&r.mem, SPACE_IO | element, t, (u32)arg(r, t, in, 4));
+        return 0;
+    }
+    case DXOP_Discard:
+        if (arg(r, t, in, 1) & 1)
+            mem_store(&r.mem, SPACE_IO | (0xFFFFull << 32), t, 1);
+        return 0;
+    case DXOP_Coverage:
+    case DXOP_InnerCoverage:
+        return 1;
+    case DXOP_ViewID:
+    case DXOP_StartVertexLocation:
+    case DXOP_StartInstanceLocation:
+        return 0;
     default:
         fail(r, "dx.op %u", op);
         return 0;
@@ -1192,6 +1221,10 @@ static bool is_wave_op(u32 op) {
     case 114: // WaveAllTrue
     case 115: // WaveActiveAllEqual
     case 121: // WavePrefixOp
+    case DXOP_DerivCoarseX:
+    case DXOP_DerivCoarseY:
+    case DXOP_DerivFineX:
+    case DXOP_DerivFineY:
         return true;
     default:
         return false;
@@ -1400,6 +1433,23 @@ static void wave_dxop(Run& r, Wave& w, u64 mask, const IrInstView& in) {
         case DXOP_QuadReadLaneAt:
             result = a[(l & ~3u) | (u32)(b[l] & 3)];
             break;
+        case DXOP_DerivCoarseX:
+        case DXOP_DerivCoarseY:
+        case DXOP_DerivFineX:
+        case DXOP_DerivFineY: { // quad lanes: 0 top left, 1 top right, 2 bottom left, 3 bottom right
+            u32 q = l & ~3u, i = l & 3u, from, to;
+            if (op == DXOP_DerivCoarseX)
+                from = q, to = q + 1;
+            else if (op == DXOP_DerivCoarseY)
+                from = q, to = q + 2;
+            else if (op == DXOP_DerivFineX)
+                from = q + (i & 2), to = q + (i & 2) + 1;
+            else
+                from = q + (i & 1), to = q + (i & 1) + 2;
+            result = ol == IR_F32 ? bits_of(f32_of(a[to]) - f32_of(a[from]))
+                                  : fbits(fval(a[to], ol) - fval(a[from], ol), ol);
+            break;
+        }
         case DXOP_QuadVote: {
             bool any = false, all = true;
             for (u32 j = l & ~3u; j < (l & ~3u) + 4; j++) {
@@ -1755,6 +1805,7 @@ int lane_diff_command(int argc, char** argv) {
     const char* dir = argv[2];
     const char* only = nullptr;
     bool verbose = false;
+    bool graphics = false; // pixel and vertex shaders: the same translation run in waves of 32 and of 64
     u32 group[3] = {1, 0, 0};
     u64 work_limit = 40000000;
     for (int i = 3; i < argc; i++) {
@@ -1762,6 +1813,8 @@ int lane_diff_command(int argc, char** argv) {
             verbose = true;
         else if (strcmp(argv[i], "--key") == 0 && i + 1 < argc)
             only = argv[++i];
+        else if (strcmp(argv[i], "--graphics") == 0)
+            graphics = true;
         else if (strcmp(argv[i], "--group") == 0 && i + 3 < argc) {
             for (u32 k = 0; k < 3; k++)
                 group[k] = (u32)atoi(argv[++i]);
@@ -1789,7 +1842,9 @@ int lane_diff_command(int argc, char** argv) {
         u32 size = 0;
         if (!shader_tool_load_dump(dir, key, &info, &code, &size))
             continue;
-        if (info.stage != SHADER_COMPUTE || info.wave_size != 64) {
+        bool wanted = graphics ? info.stage == SHADER_PIXEL || info.stage == SHADER_VERTEX
+                               : info.stage == SHADER_COMPUTE && info.wave_size == 64;
+        if (!wanted) {
             free(code);
             continue;
         }
@@ -1798,6 +1853,12 @@ int lane_diff_command(int argc, char** argv) {
         if (ok)
             ok = shader_translate_ir(code, size, info, target_wide, wide, &desc_wide, &out);
         free(code);
+        if (graphics && ok) { // graphics translations don't depend on the wave size: 256 threads (64 quads)
+            desc_two.desc.numthreads[0] = desc_wide.desc.numthreads[0] = 256;
+            desc_two.desc.numthreads[1] = desc_wide.desc.numthreads[1] = 1;
+            desc_two.desc.numthreads[2] = desc_wide.desc.numthreads[2] = 1;
+            desc_wide.desc.wave_size = 64;
+        }
         if (!ok || desc_wide.desc.wave_size != 64) {
             n.untranslated++;
             if (verbose)
@@ -1820,6 +1881,22 @@ int lane_diff_command(int argc, char** argv) {
                 printf("%s: not run (two-lane: %s, wave64: %s)\n", key, a_ok ? "ok" : ra.why, b_ok ? "ok" : rb.why);
         } else {
             u32 diffs = compare_memory(ra.mem, rb.mem, true, key);
+            if (diffs && graphics && verbose) { // same module: the first values the runs disagree on
+                u32 shown = 0;
+                for (u32 v = 1; v < pa.values && shown < 12; v++) {
+                    if (pa.kind[v] || pa.agg[v])
+                        continue;
+                    for (u32 t = 0; t < ra.threads; t++) {
+                        u64 x = ra.vals[(u64)t * pa.values + v], y = rb.vals[(u64)t * pa.values + v];
+                        if (x != y) {
+                            printf("    value %%%u thread %u: waves of 32 %llx, of 64 %llx\n", v, t,
+                                   (unsigned long long)x, (unsigned long long)y);
+                            shown++;
+                            break;
+                        }
+                    }
+                }
+            }
             if (diffs) {
                 n.different++;
                 printf("%s: %u stored dwords differ (two-lane %u stores, wave64 %u; %llu / %llu lane instructions)\n",
@@ -1842,8 +1919,8 @@ int lane_diff_command(int argc, char** argv) {
     FindClose(find);
     ir_destroy(two);
     ir_destroy(wide);
-    printf("lane-diff: %u wave64 compute programs: %u the same (%u stored nothing), %u differ, %u not translated "
+    printf("lane-diff: %u %s programs: %u the same (%u stored nothing), %u differ, %u not translated "
            "both ways, %u not run, %u ran away\n",
-           n.programs, n.same, n.nothing_stored, n.different, n.untranslated, n.unrun, n.ran_away);
+           n.programs, graphics ? "pixel and vertex" : "wave64 compute", n.same, n.nothing_stored, n.different, n.untranslated, n.unrun, n.ran_away);
     return n.different ? 1 : 0;
 }
