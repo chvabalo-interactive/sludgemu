@@ -23,6 +23,11 @@
 //                                                    mesh): dxil.dll validation, timing and sizes,
 //                                                    signatures and pipelines against HLSL + DXC and in
 //                                                    the driver (see shader_tool_dxil.cpp)
+//   shader_tool lane-diff <dir> [-v] [--key <k>] [--group x y z]   wave64 compute programs of a runtime dump
+//                                                    translated with two console lanes per desktop thread
+//                                                    and with 64-lane waves, both run by an IR interpreter
+//                                                    over the same synthetic memory: what they store must
+//                                                    agree (see shader_tool_lanes.cpp)
 //   shader_tool ir-gpu <dir> [-v]                    the compute programs of a runtime dump through the
 //                                                    IR front end, the DXIL lowering, dxil.dll validation
 //                                                    and D3D12 pipeline creation: counts, failures
@@ -58,6 +63,7 @@
 static ShaderTarget g_target = {32, 32, true};
 
 int dxil_all_command(int argc, char** argv, const ShaderTarget& target); // shader_tool_dxil.cpp
+int lane_diff_command(int argc, char** argv);                            // shader_tool_lanes.cpp
 
 static u8* read_file(const char* path, u32* size) {
     FILE* f = fopen(path, "rb");
@@ -543,6 +549,10 @@ static bool load_dump(const char* dir, const char* key, ShaderInfo* info, u8** c
     }
     free(info_bytes);
     return ok;
+}
+
+bool shader_tool_load_dump(const char* dir, const char* key, ShaderInfo* info, u8** code, u32* size) {
+    return load_dump(dir, key, info, code, size);
 }
 
 static void count_failure(FailureCount* table, u32* kinds, const char* error, const char* example) {
@@ -1400,6 +1410,8 @@ int main(int argc, char** argv) {
         return ir_gpu(argv[2], argc >= 4 && strcmp(argv[3], "-v") == 0);
     if (argc >= 4 && strcmp(argv[1], "ir-dump") == 0)
         return ir_dump_one(argv[2], argv[3], argc >= 5 && strcmp(argv[4], "--stub-memory") == 0);
+    if (argc >= 3 && strcmp(argv[1], "lane-diff") == 0)
+        return lane_diff_command(argc, argv);
     if (argc >= 3 && strcmp(argv[1], "dxil-all") == 0)
         return dxil_all_command(argc, argv, g_target);
     fprintf(stderr,
