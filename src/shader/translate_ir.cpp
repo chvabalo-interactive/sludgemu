@@ -108,20 +108,28 @@ static bool outside_guard(IrTranslator& x, const char* what) {
     return false;
 }
 
-IrVal ti_mask_bits(IrTranslator& x, IrVal mask) {
+IrVal ti_mask_bits(IrTranslator& x, IrVal mask, u32 part) {
     u64 c;
     // All set and all clear masks are known whichever lanes run.
     if (ir_const_value(x.m, mask, &c))
         return x.k(c ? 0xFFFFFFFFu : 0u);
     if (!outside_guard(x, "lane mask read as bits"))
         return x.k(0);
-    IrVal cached = wave_cached(x, TI_WAVE_BALLOT, mask);
+    IrVal key2 = part ? x.k(part & 1u) : IR_NONE;
+    IrVal cached = wave_cached(x, TI_WAVE_BALLOT, mask, key2);
     if (cached)
         return cached;
-    IrVal ballot = x.dx(DXOP_WaveActiveBallot, IR_VOID, x.ne(mask, x.k(0)));
-    IrVal lo = ir_extract(x.m, ballot, 0);
-    IrVal bits = x.subwave_base ? x.sel(x.nonzero(x.subwave_base), ir_extract(x.m, ballot, 1), lo) : lo;
-    wave_remember(x, TI_WAVE_BALLOT, mask, bits);
+    IrVal ballot = wave_cached(x, TI_WAVE_BALLOT_RAW, mask);
+    if (!ballot) {
+        ballot = x.dx(DXOP_WaveActiveBallot, IR_VOID, x.ne(mask, x.k(0)));
+        wave_remember(x, TI_WAVE_BALLOT_RAW, mask, ballot);
+    }
+    IrVal bits;
+    if (x.subwave_base)
+        bits = x.sel(x.nonzero(x.subwave_base), ir_extract(x.m, ballot, 1), ir_extract(x.m, ballot, 0));
+    else
+        bits = ir_extract(x.m, ballot, part & 1u);
+    wave_remember(x, TI_WAVE_BALLOT, mask, bits, key2);
     return bits;
 }
 
@@ -205,8 +213,10 @@ IrVal ti_lane_mask(IrTranslator& x, IrVal bits) {
     u64 c;
     if (ir_const_value(x.m, bits, &c) && ((u32)c == 0 || (u32)c == 0xFFFFFFFFu))
         return bits; // all clear and all set read the same either way
-    // The lane index is below 32 (waves of 32 lanes): no mask on the shift amount.
-    return x.mask_of(x.ne(x.band(ir_binop(x.m, IR_LSHR, bits, x.lane), x.k(1)), x.k(0)));
+    // In Wave32, lane < 32 so no mask is needed; in Native Wave64, shift by lane & 31 so a 32-bit
+    // dword maps onto lanes 0..31 (lo) or 32..63 (hi) without DXIL shift-amount UB.
+    IrVal shift = x.t.wave_lanes > 32 ? x.band(x.lane, x.k(31)) : x.lane;
+    return x.mask_of(x.ne(x.band(ir_binop(x.m, IR_LSHR, bits, shift), x.k(1)), x.k(0)));
 }
 
 IrVal ti_mask_nonzero(IrTranslator& x, u32 reg) {
@@ -216,6 +226,22 @@ IrVal ti_mask_nonzero(IrTranslator& x, u32 reg) {
     if (t.in_lane_op) {
         translator_fail(t, "whole-mask test of s%u by a vector instruction at 0x%x", reg, t.inst_offset);
         return x.kbool(false);
+    }
+    if (native_wave64(t)) {
+        if (reg == SRC_EXEC_LO)
+            return ti_wave_any(x, x.ne(ti_sgpr(x, SRC_EXEC_LO), x.k(0)));
+        bool m0 = ti_sgpr_is_mask(x, reg), m1 = ti_sgpr_is_mask(x, reg + 1);
+        if (m0 && m1) {
+            u32 p0 = mask_tag_part(t, t.tags.sgpr[reg & 127]);
+            u32 p1 = mask_tag_part(t, t.tags.sgpr[(reg + 1) & 127]);
+            IrVal lo = p0 == 0 ? ti_sgpr(x, reg) : ti_lane_mask(x, ti_mask_bits(x, ti_sgpr(x, reg), p0));
+            IrVal hi = p1 == 1 ? ti_sgpr(x, reg + 1) : ti_lane_mask(x, ti_mask_bits(x, ti_sgpr(x, reg + 1), p1));
+            IrVal combined = lo == hi ? lo : x.sel(x.icmp(IR_ICMP_ULT, x.lane, x.k(32)), lo, hi);
+            return ti_wave_any(x, x.ne(combined, x.k(0)));
+        }
+        if (!m0 && !m1)
+            return x.ne(x.bor(ti_sgpr(x, reg), ti_sgpr(x, reg + 1)), x.k(0));
+        return x.ne(x.bor(ti_sgpr_data(x, reg), ti_sgpr_data(x, reg + 1)), x.k(0));
     }
     bool mask = ti_sgpr_is_mask(x, reg);
     if (!t.wave32 && ti_sgpr_is_mask(x, reg + 1) != mask) {
@@ -263,7 +289,7 @@ IrVal ti_sgpr_data(IrTranslator& x, u32 reg) {
     if (!t.exact || !ti_sgpr_is_mask(x, reg))
         return ti_register_data(x, t.tags.sgpr[reg], ti_sgpr(x, reg), false);
     if (!t.in_lane_op)
-        return ti_mask_bits(x, ti_sgpr(x, reg));
+        return ti_mask_bits(x, ti_sgpr(x, reg), mask_tag_part(t, t.tags.sgpr[reg]));
     translator_fail(t, "lane mask s%u read as data by a vector instruction at 0x%x", reg, t.inst_offset);
     return x.k(0);
 }
@@ -383,6 +409,39 @@ IrVal ti_mask_operand(IrTranslator& x, const RdnaInst& in, u32 i, u32 part) {
     return ti_lane_mask(x, ti_src_u32(x, in, i, TYPE_32, part));
 }
 
+IrVal ti_mask_half(IrTranslator& x, const RdnaInst& in, u32 i, u32 src_part, u32 dst_part) {
+    Translator& t = x.t;
+    const RdnaOperand& o = in.src[i];
+    if (is_scalar_register(o)) {
+        u32 reg = (o.reg + src_part) & 127;
+        u32 value;
+        if (sgpr_constant(t.tags, reg, &value) && !ti_sgpr_is_mask(x, reg))
+            return ti_lane_mask(x, x.k(value));
+        if (ti_sgpr_is_mask(x, reg)) {
+            u32 have_part = mask_tag_part(t, t.tags.sgpr[reg]);
+            if (have_part == (dst_part & 1u))
+                return ti_sgpr(x, reg);
+            return ti_lane_mask(x, ti_mask_bits(x, ti_sgpr(x, reg), have_part));
+        }
+        if (sgpr_neutral(t.tags, reg))
+            return ti_sgpr(x, reg);
+        return ti_lane_mask(x, ti_sgpr(x, reg));
+    }
+    if (o.kind == OPND_VGPR) {
+        translator_fail(t, "lane mask from a vector register in %s at 0x%x", rdna_op_name(in.op), in.offset);
+        return x.k(0);
+    }
+    return ti_lane_mask(x, ti_src_u32(x, in, i, TYPE_32, src_part));
+}
+
+IrVal ti_mask_operand64(IrTranslator& x, const RdnaInst& in, u32 i) {
+    IrVal lo = ti_mask_half(x, in, i, 0, 0);
+    IrVal hi = ti_mask_half(x, in, i, 1, 1);
+    if (lo == hi)
+        return lo;
+    return x.sel(x.icmp(IR_ICMP_ULT, x.lane, x.k(32)), lo, hi);
+}
+
 IrVal ti_float_result(IrTranslator& x, const RdnaInst& in, IrVal value) {
     static const f32 k_omod[4] = {1.0f, 2.0f, 4.0f, 0.5f};
     IrVal v = value;
@@ -482,6 +541,21 @@ void ti_write_vgpr(IrTranslator& x, const RdnaInst& in, u32 reg, IrVal value) {
     write_var(x, var, x.sel(cond, value, old));
 }
 
+void ti_write_mask64(IrTranslator& x, const RdnaOperand& dst, IrVal value) {
+    Translator& t = x.t;
+    if (dst.kind == OPND_SPECIAL && dst.reg == SRC_NULL)
+        return;
+    if (dst.kind != OPND_SGPR && dst.kind != OPND_SPECIAL) {
+        translator_fail(t, "bad scalar destination");
+        return;
+    }
+    u32 r0 = dst.reg & 127, r1 = (dst.reg + 1) & 127;
+    if (r0 == SRC_EXEC_LO || r0 == SRC_EXEC_HI || r1 == SRC_EXEC_LO || r1 == SRC_EXEC_HI)
+        ti_flush_lazy_vgprs(x);
+    write_var(x, x.sgpr_var[r0], value);
+    write_var(x, x.sgpr_var[r1], value);
+}
+
 void ti_write_sgpr(IrTranslator& x, const RdnaOperand& dst, u32 part, IrVal value) {
     Translator& t = x.t;
     if (dst.kind == OPND_SPECIAL && dst.reg == SRC_NULL)
@@ -495,6 +569,14 @@ void ti_write_sgpr(IrTranslator& x, const RdnaOperand& dst, u32 part, IrVal valu
         ti_flush_lazy_vgprs(x);
     if (t.exec_bits && (reg == SRC_EXEC_LO || reg == SRC_EXEC_HI))
         value = ti_lane_mask(x, value);
+    if (native_wave64(t) && (reg == SRC_EXEC_LO || reg == SRC_EXEC_HI)) {
+        IrVal cur = ti_sgpr(x, SRC_EXEC_LO);
+        IrVal merged = reg == SRC_EXEC_LO ? x.sel(x.icmp(IR_ICMP_ULT, x.lane, x.k(32)), value, cur)
+                                          : x.sel(x.icmp(IR_ICMP_ULT, x.lane, x.k(32)), cur, value);
+        write_var(x, x.sgpr_var[SRC_EXEC_LO], merged);
+        write_var(x, x.sgpr_var[SRC_EXEC_HI], merged);
+        return;
+    }
     write_var(x, x.sgpr_var[reg], value);
 }
 
@@ -967,9 +1049,9 @@ static void hoist_mask_reads(IrTranslator& x, const RdnaInst& in) {
                 return;
             }
             x.hoisted_reg[x.hoisted_count] = (u8)reg;
-            x.hoisted_bits[x.hoisted_count++] = overwritten
-                                                    ? ti_register_data(x, t.tags.sgpr[reg], ti_sgpr(x, reg), false)
-                                                    : ti_mask_bits(x, ti_sgpr(x, reg));
+            x.hoisted_bits[x.hoisted_count++] =
+                overwritten ? ti_register_data(x, t.tags.sgpr[reg], ti_sgpr(x, reg), false)
+                            : ti_mask_bits(x, ti_sgpr(x, reg), mask_tag_part(t, t.tags.sgpr[reg]));
         }
     }
 }
@@ -1200,7 +1282,7 @@ static bool join_conversions(IrTranslator& x, s32 next, bool emitting) {
         } else if (r != SRC_EXEC_LO && r != SRC_EXEC_HI && edge_converts(t, t.tags.sgpr[r], entry.sgpr[r])) {
             any = true;
             if (emitting)
-                write_var(x, x.sgpr_var[r], ti_mask_bits(x, ti_sgpr(x, r)));
+                write_var(x, x.sgpr_var[r], ti_mask_bits(x, ti_sgpr(x, r), mask_tag_part(t, t.tags.sgpr[r])));
         }
     }
     // Vector registers: every lane (see tags_merge).
@@ -1224,7 +1306,8 @@ static bool join_conversions(IrTranslator& x, s32 next, bool emitting) {
             } else if (edge_converts(t, out, in)) {
                 any = true;
                 if (emitting)
-                    write_var(x, x.spill_var[slot][lane], ti_mask_bits(x, ti_spill(x, slot, lane)));
+                    write_var(x, x.spill_var[slot][lane],
+                              ti_mask_bits(x, ti_spill(x, slot, lane), mask_tag_part(t, out)));
             }
         }
     return any;
@@ -1528,7 +1611,7 @@ static bool program_uses_lds(const Translator& t) {
 // wave is partial. Where nothing does, the waves need no numbering (the HLSL numbers them all the same; the
 // result is the same).
 static bool thread_ids_read(const Translator& t) {
-    if (t.wave_threads % (t.lanes * 32u) != 0)
+    if (t.wave_threads % (t.lanes * (u32)t.wave_lanes) != 0)
         return true;
     const Program& p = t.program;
     for (u32 b = 0; b < p.block_count; b++) {
@@ -1637,14 +1720,14 @@ static void emit_prologue(IrTranslator& x) {
     }
     if (tg_size_sgpr != ~0u)
         write_var(x, x.sgpr_var[tg_size_sgpr], x.bor(x.shli(wave_index, 6u), x.k(t.group_waves & 0x3Fu)));
-    x.thread[0] = x.add(x.mul(wave_index, x.k(t.lanes * 32u)), x.lane);
+    x.thread[0] = x.add(x.mul(wave_index, x.k(t.lanes * (u32)t.wave_lanes)), x.lane);
     x.thread[1] = x.add(x.thread[0], x.k(32));
     if (mesh)
         ti_mesh_registers(x, wave_index);
 
     // EXEC starts with the lanes that run: a group that doesn't fill its last console wave has its last
     // lanes off.
-    bool partial = t.wave_threads % (t.lanes * 32u) != 0;
+    bool partial = t.wave_threads % (t.lanes * (u32)t.wave_lanes) != 0;
     for (u32 h = 0; h < 2; h++) {
         IrVal exec = x.k(0xFFFFFFFFu);
         if (partial)
@@ -1833,9 +1916,9 @@ static bool describe(IrTranslator& x) {
     if (!t.exact)
         return ti_graphics_describe(x, s);
     s.kind = DXIL_SHADER_COMPUTE;
-    s.numthreads[0] = t.group_waves * 32;
+    s.numthreads[0] = t.group_waves * t.wave_lanes;
     s.numthreads[1] = s.numthreads[2] = 1;
-    s.wave_size = 32;
+    s.wave_size = t.wave_lanes;
     return true;
 }
 
@@ -1979,7 +2062,6 @@ static bool translate_ir_once(const void* code, u32 size, const ShaderInfo& info
     // vertex and pixel shader waves have the size the device picks.
     bool any_wave_size = info.stage == SHADER_VERTEX || info.stage == SHADER_PIXEL ||
                          (info.stage == SHADER_MESH && (target.wave_min != 32 || target.wave_max != 32));
-    ir_set_wave_lanes(ir, any_wave_size ? 0 : 32);
     *recheck = false;
     IrTranslator* x = (IrTranslator*)calloc(1, sizeof(IrTranslator));
     if (!x) {
@@ -1996,6 +2078,8 @@ static bool translate_ir_once(const void* code, u32 size, const ShaderInfo& info
     x->stub_memory = options.stub_memory;
     x->stub_sink = ~0u;
     bool ok = translate_prepare(x->t, code, size, info, target, out, keep_exec_guards);
+    if (ok)
+        ir_set_wave_lanes(ir, any_wave_size ? 0 : x->t.wave_lanes);
     if (ok && !x->t.exact)
         ok = ti_graphics_prepare(*x);
     if (ok)

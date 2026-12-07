@@ -667,7 +667,7 @@ bool emit_join_conversions(Translator& t, s32 next, bool emitting) {
         } else if (r != SRC_EXEC_LO && r != SRC_EXEC_HI && edge_converts(t, t.tags.sgpr[r], entry.sgpr[r])) {
             any = true;
             if (emitting)
-                emit(t, "%s = mask_bits(%s);", sgpr(t, r), sgpr(t, r));
+                emit(t, "%s = %s;", sgpr(t, r), mask_bits_of(t, sgpr(t, r), t.tags.sgpr[r]));
         }
     }
     // Vector registers: every lane (see tags_merge).
@@ -696,8 +696,10 @@ bool emit_join_conversions(Translator& t, s32 next, bool emitting) {
                 }
             } else if (edge_converts(t, out, in)) {
                 any = true;
-                if (emitting)
-                    emit(t, "spill%u_%u = mask_bits(spill%u_%u);", slot, lane, slot, lane);
+                if (emitting) {
+                    const char* sp = fmt(t, "spill%u_%u", slot, lane);
+                    emit(t, "%s = %s;", sp, mask_bits_of(t, sp, out));
+                }
             }
         }
     return any;

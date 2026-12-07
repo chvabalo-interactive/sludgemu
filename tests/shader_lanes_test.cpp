@@ -3545,7 +3545,7 @@ void test_shader_lanes() {
     static const char* const k_go[] = {"go_ = ", nullptr};
     static const char* const k_dispatched[] = {"blocks dispatched", nullptr};
     // Program G: which writes keep the lanes outside EXEC (a select) and which write every lane (both
-    // halves are emitted alike; the first is checked).
+    // halves are emitted alike; the first is checked). Native Wave64 GPUs emit single-lane names.
     static const char* const k_guards[] = {
         "v4_0 = select(EXEC0, 0x00000007u, v4_0);", // the else lanes read the old value
         "v5_0 = 0x00000003u;",                      // temporaries of the then side
@@ -3561,6 +3561,23 @@ void test_shader_lanes() {
         "!if (EXEC0) v16_0",
         nullptr,
     };
+    static const char* const k_guards_w64[] = {
+        "[WaveSize(64)]",
+        "v4 = select(EXEC, 0x00000007u, v4);",
+        "v5 = 0x00000003u;",
+        "!v5 = select(",
+        "!if (EXEC) v5",
+        "!v6 = select(",
+        "!if (EXEC) v6",
+        "v7 = select(EXEC, 0x00000037u, v7);",
+        "v9 = select(EXEC, g_lds[",
+        "v12 = select(EXEC, 0x00000002u, v12);",
+        "v15 = select(EXEC, ",
+        "!v16 = select(",
+        "!if (EXEC) v16",
+        nullptr,
+    };
+    const char* const* guards = (b.target.wave_min <= 64 && b.target.wave_max >= 64) ? k_guards_w64 : k_guards;
     static const char* const k_atomics[] = {"InterlockedCompareExchange(", "InterlockedCompareStore(",
                                             nullptr};
     // The spill lanes keep variables of their own: v10 stays an ordinary register.
@@ -3594,7 +3611,7 @@ void test_shader_lanes() {
         {"program E", k_irreducible_program, sizeof(k_irreducible_program), compute_info(64, 0),
          irreducible_at, k_dispatched},
         {"program G", k_lane_writes_program, sizeof(k_lane_writes_program), compute_info(64, 64),
-         lane_writes_at, k_guards},
+         lane_writes_at, guards},
         {"program I", k_alu16_lds_program, sizeof(k_alu16_lds_program), compute_info(64, 1024), alu16_lds_at,
          k_atomics},
         {"program J", k_spill_reuse_program, sizeof(k_spill_reuse_program), compute_info(64, 0),

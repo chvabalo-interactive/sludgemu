@@ -9,6 +9,8 @@
 
 #include <string.h>
 
+#include "dxil_test_gpu.h"
+#include "shader/dxil/dxil_from_ir.h"
 #include "shader/rdna.h"
 #include "shader/text.h"
 #include "shader/translate_ir.h"
@@ -1016,6 +1018,111 @@ static void test_pack_f16(IrModule* ir, IrShaderDesc* desc, TranslatedShader* ou
     hlsl.hlsl.release();
 }
 
+static void test_native_wave64(IrModule* ir, IrShaderDesc* desc, TranslatedShader* out, Text* dump) {
+    static const ShaderTarget k_rdna = {32, 64};
+    DxilLowering* lowering = dxil_lowering_create();
+    CHECK(lowering != nullptr);
+    IDxcValidator* validator = nullptr;
+    if (DxcCreateInstanceProc create = dxc_entry(L"dxil.dll"))
+        create(CLSID_DxcValidator, IID_PPV_ARGS(&validator));
+
+    auto check_case = [&](const char* name, const u32* code, u32 size, const ShaderInfo& info,
+                          u32 expect_threads) {
+        IrTranslateOptions opts = {};
+        if (!shader_translate_ir(code, size, info, k_rdna, ir, desc, out, &opts)) {
+            printf("FAIL native wave64 %s: %s\n", name, out->error);
+            g_failures++;
+            return;
+        }
+        char err[256] = {};
+        if (!ir_verify(ir, err, sizeof(err))) {
+            printf("FAIL native wave64 %s: ir_verify: %s\n", name, err);
+            g_failures++;
+        }
+        CHECK(desc->desc.kind == DXIL_SHADER_COMPUTE && desc->desc.wave_size == 64);
+        CHECK(desc->desc.numthreads[0] == expect_threads && desc->desc.numthreads[1] == 1 &&
+              desc->desc.numthreads[2] == 1);
+        DxilBytes bytes = {};
+        if (!dxil_from_ir(lowering, ir, desc->desc, DXIL_HASH_BYPASS, &bytes, err, sizeof(err))) {
+            printf("FAIL native wave64 %s: dxil_from_ir: %s\n", name, err);
+            g_failures++;
+        } else if (validator && !dxil_validate(validator, name, bytes)) {
+            g_failures++;
+        }
+        bytes.release();
+
+        TranslatedShader hlsl = {};
+        CHECK(shader_translate(code, size, info, k_rdna, &hlsl));
+        CHECK(hlsl.hlsl.data && strstr(hlsl.hlsl.data, "[WaveSize(64)]") != nullptr);
+        hlsl.hlsl.release();
+
+        dump->clear();
+        ir_dump(ir, dump);
+    };
+
+    // 1. Simple Wave64 compute: [WaveSize(64)], numthreads=64, single store (not doubled), no select.
+    check_case("w64_full_exec", k_full_exec, sizeof(k_full_exec), wave64_info(), 64);
+    CHECK(count(*dump, "rawBufferStore") == 1 && strstr(dump->data, "select") == nullptr);
+
+    // 2. Partial threadgroup (80 threads = 2 waves of 64 -> numthreads=128).
+    ShaderInfo partial = wave64_info();
+    partial.threads[0] = 80;
+    check_case("w64_partial_group", k_full_exec, sizeof(k_full_exec), partial, 128);
+    CHECK(strstr(dump->data, "icmp ult") != nullptr);
+
+    // 3. Partial EXEC writes (exec_lo & exec_hi), s_mov_b32 reading exec_hi, s_and_b32 on exec_lo,
+    //    s_and_saveexec_b64, s_andn2_b64, v_cmp, v_cndmask, v_mbcnt_lo/hi, v_readfirstlane/readlane/writelane.
+    static const u32 k_w64_masks_and_lanes[] = {
+        0x7d880094,             // v_cmp_gt_u32_e32 vcc, 20, v0
+        0xbe8a246a,             // s_and_saveexec_b64 s[10:11], vcc
+        0xbe8c037f,             // s_mov_b32 s12, exec_hi (read high half as 32-bit data)
+        0x870d0c7e,             // s_and_b32 s13, exec_lo, s12
+        0xbefe03ff, 0x0000ffff, // s_mov_b32 exec_lo, 0xffff
+        0xbeff03ff, 0x0000ff00, // s_mov_b32 exec_hi, 0xff00
+        0x878e817e,             // s_and_b64 s[14:15], exec, 1 (asymmetric inline constant 1)
+        0xd7650004, 0x0201007e, // v_mbcnt_lo_u32_b32 v4, exec_lo, 0
+        0xd7660004, 0x0202087f, // v_mbcnt_hi_u32_b32 v4, exec_hi, v4
+        0xd7610004, 0x0201500d, // v_writelane_b32 v4, s13, 40
+        0xd7600008, 0x02015104, // v_readlane_b32 s8, v4, 40
+        0xd7600009, 0x02001104, // v_readlane_b32 s9, v4, s8
+        0x7e1c0504,             // v_readfirstlane_b32 s14, v4
+        0xd5010004, 0x00290280, // v_cndmask_b32_e64 v4, 0, 1, s[10:11]
+        0x4a08080e,             // v_add_nc_u32_e32 v4, s14, v4
+        0x8afe7e0a,             // s_andn2_b64 exec, s[10:11], exec
+        0xbefe04c1,             // s_mov_b64 exec, -1
+        STORE_V4,   END,
+    };
+    check_case("w64_masks_and_lanes", k_w64_masks_and_lanes, sizeof(k_w64_masks_and_lanes), wave64_info(), 64);
+
+    // 4. Live SCC branch, ds_bpermute, ds_swizzle, ds_append, DPP: each runs ONCE (not doubled!).
+    check_case("w64_live_scc", k_live_scc, sizeof(k_live_scc), wave64_info(), 64);
+    CHECK(strstr(dump->data, "waveAnyTrue") != nullptr);
+
+    check_case("w64_bpermute", k_bpermute, sizeof(k_bpermute), wave64_info(), 64);
+    CHECK(count(*dump, "waveReadLaneAt") == 1);
+
+    check_case("w64_swizzle", k_swizzle, sizeof(k_swizzle), wave64_info(), 64);
+    CHECK(count(*dump, "waveReadLaneAt") == 1);
+
+    ShaderInfo lds = wave64_info();
+    lds.lds_bytes = 64;
+    check_case("w64_append", k_append, sizeof(k_append), lds, 64);
+    CHECK(count(*dump, "atomicrmw add") == 1 && count(*dump, "rawBufferStore") == 1);
+
+    check_case("w64_dpp_twice", k_dpp_twice, sizeof(k_dpp_twice), wave64_info(), 64);
+    CHECK(count(*dump, "waveReadLaneAt") == 1);
+
+    check_case("w64_count_exec", k_count_exec, sizeof(k_count_exec), wave64_info(), 64);
+
+    // 5. Verify {32, 32} target still emits wave_size == 32, numthreads == 32.
+    CHECK(translate(ir, k_full_exec, sizeof(k_full_exec), true, desc, out, dump));
+    CHECK(desc->desc.wave_size == 32 && desc->desc.numthreads[0] == 32);
+
+    if (validator)
+        validator->Release();
+    dxil_lowering_destroy(lowering);
+}
+
 void test_shader_translate_ir() {
     test_exact_unorm();
     rdna_init();
@@ -1050,6 +1157,7 @@ void test_shader_translate_ir() {
     test_endless_paths(ir, &desc, &out, &dump);
     test_loop_caps(ir, &desc, &out, &dump);
     test_pack_f16(ir, &desc, &out, &dump);
+    test_native_wave64(ir, &desc, &out, &dump);
     const u32 relative[] = {0x7e088705, STORE_V4, END}; // v_movrels_b32 v4, v5
     CHECK(!translate(ir, relative, sizeof(relative), true, &desc, &out, &dump));
     CHECK(strstr(out.error, "VGPR allocation is unknown or unsupported") != nullptr);

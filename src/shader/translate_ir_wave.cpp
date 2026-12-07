@@ -47,6 +47,8 @@ static bool emit_bpermute(IrTranslator& x, const RdnaInst& in, u32 offset) {
     u32 addr = in.src[0].reg, data = in.src[1].reg, dst = in.dst[0].reg;
     if (t.lanes == 1) {
         IrVal i = x.band(x.lshri(x.add(ti_vgpr(x, addr), x.k(offset)), 2u), x.k(31));
+        if (t.wave_lanes > 32)
+            i = x.bor(x.band(x.lane, x.k(32)), i);
         IrVal r = ti_read_lane(x, ti_vgpr(x, data), i);
         IrVal e = x.nonzero(ti_read_lane(x, x.bool32(ti_exec_cond(x)), i));
         ti_write_vgpr(x, in, dst, x.sel(e, r, x.k(0)));
@@ -97,7 +99,7 @@ static bool emit_swizzle(IrTranslator& x, const RdnaInst& in, u32 offset) {
         return false;
     }
     IrVal lane = swizzle_lane(x, offset, x.band(x.lane, x.k(31)));
-    if (!x.t.exact)
+    if (!x.t.exact || x.t.wave_lanes > 32)
         lane = x.bor(x.band(x.lane, x.k(~31u)), lane);
     IrVal value = ti_read_lane(x, ti_vgpr_data(x, in.src[0].reg), lane);
     if (x.t.exact) {
@@ -120,6 +122,12 @@ static bool emit_append(IrTranslator& x, const RdnaInst& in, u32 offset) {
         IrVal b0 = ti_mask_bits(x, ti_sgpr(x, SRC_EXEC_LO)), b1 = ti_mask_bits(x, ti_sgpr(x, SRC_EXEC_HI));
         count = x.add(countbits(x, b0), countbits(x, b1));
         first = x.band(x.sel(x.nonzero(b0), firstbitlow(x, b0), firstbitlow(x, b1)), x.k(31));
+    } else if (native_wave64(t)) {
+        IrVal exec = ti_sgpr(x, SRC_EXEC_LO);
+        IrVal b0 = ti_mask_bits(x, exec, 0), b1 = ti_mask_bits(x, exec, 1);
+        count = x.add(countbits(x, b0), countbits(x, b1));
+        first = x.sel(x.nonzero(b0), firstbitlow(x, b0),
+                      x.sel(x.nonzero(b1), x.add(x.k(32), firstbitlow(x, b1)), x.k(0xFFFFFFFFu)));
     } else {
         IrVal b = ti_mask_bits(x, ti_sgpr(x, SRC_EXEC_LO));
         count = countbits(x, b);
@@ -134,7 +142,7 @@ static bool emit_append(IrTranslator& x, const RdnaInst& in, u32 offset) {
     ti_begin_guard(x, x.land(x.land(x.nonzero(count), x.eq(x.lane, first)), fits));
     ir_var_write(x.m, old, ir_atomic(x.m, IR_ATOMIC_ADD, x.lds, index, delta));
     ti_end_guard(x);
-    IrVal value = ti_read_uniform_lane(x, ir_var_read(x.m, old), x.band(first, x.k(31)));
+    IrVal value = ti_read_uniform_lane(x, ir_var_read(x.m, old), x.band(first, x.k(t.wave_lanes - 1u)));
     if (t.lanes == 2) {
         write_half(x, dst, 0, value);
         write_half(x, dst, 1, value);

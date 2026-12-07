@@ -68,9 +68,10 @@ enum DxilResourceAtomic : u32 {
 
 // What the wave operation cache remembers (see ti_mask_bits).
 enum TiWaveOp : u8 {
-    TI_WAVE_BALLOT, // the first dword of WaveActiveBallot(key != 0)
-    TI_WAVE_ANY,    // WaveAnyTrue(key), key an i1
-    TI_WAVE_LANE,   // WaveReadLaneAt(key, key2)
+    TI_WAVE_BALLOT,     // extracted dword (part 0 or 1) of WaveActiveBallot(key != 0)
+    TI_WAVE_BALLOT_RAW, // raw uint4 WaveActiveBallot(key != 0) shared across part 0 and part 1
+    TI_WAVE_ANY,        // WaveAnyTrue(key), key an i1
+    TI_WAVE_LANE,       // WaveReadLaneAt(key, key2)
 };
 
 struct TiWaveEntry {
@@ -374,6 +375,8 @@ IrVal ti_src_u32(IrTranslator& x, const RdnaInst& in, u32 i, OperandType type = 
 IrVal ti_src_f32(IrTranslator& x, const RdnaInst& in, u32 i); // f32, with abs/neg
 IrVal ti_raw_operand(IrTranslator& x, const RdnaInst& in, u32 i, u32 part);
 IrVal ti_mask_operand(IrTranslator& x, const RdnaInst& in, u32 i, u32 part);
+IrVal ti_mask_half(IrTranslator& x, const RdnaInst& in, u32 i, u32 src_part, u32 dst_part);
+IrVal ti_mask_operand64(IrTranslator& x, const RdnaInst& in, u32 i);
 // A float result (f32) with the instruction's output modifier and clamp, as i32 bits.
 IrVal ti_float_result(IrTranslator& x, const RdnaInst& in, IrVal value);
 // The EXEC test (i1) of the half being emitted.
@@ -381,8 +384,8 @@ IrVal ti_exec_cond(IrTranslator& x);
 
 // --- masks (translate_ir.cpp) ------------------------------------------------------------------------
 
-IrVal ti_mask_bits(IrTranslator& x, IrVal mask); // a broadcast mask as its 32 bits (a ballot)
-IrVal ti_wave_any(IrTranslator& x, IrVal cond);  // WaveAnyTrue of an i1
+IrVal ti_mask_bits(IrTranslator& x, IrVal mask, u32 part = 0); // a broadcast mask as 32 bits (.x or .y)
+IrVal ti_wave_any(IrTranslator& x, IrVal cond);                // WaveAnyTrue of an i1
 // WaveReadLaneAt(value, lane) (i32): reused for the same value and lane in a block, and a constant read
 // from any lane is itself. Lane reads run in every lane of the desktop wave: a lane may only be read while
 // it takes part (keep them out of guards).
@@ -404,6 +407,8 @@ void ti_flush_lazy_vgprs(IrTranslator& x);
 // A scalar destination dword (write_sgpr); writes to null are dropped, data written to EXEC under
 // t.exec_bits becomes the mask form.
 void ti_write_sgpr(IrTranslator& x, const RdnaOperand& dst, u32 part, IrVal value);
+// Writes a full 64-lane mask value to both halves of a scalar register pair (native wave64).
+void ti_write_mask64(IrTranslator& x, const RdnaOperand& dst, IrVal value);
 // Whether SCC is read before it is written again after the instruction being emitted. Wave operations
 // for an SCC result must only be built when it is (they are never removed).
 bool ti_scc_needed(const IrTranslator& x);

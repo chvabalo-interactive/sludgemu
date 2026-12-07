@@ -140,6 +140,47 @@ const char* mask_operand(Translator& t, const RdnaInst& in, u32 i, u32 part) {
     return lane_mask_of(t, src_u32(t, in, i, TYPE_32, part));
 }
 
+const char* mask_bits_of(Translator& t, const char* expr, Tag tag) {
+    if (native_wave64(t))
+        return fmt(t, "%s(%s)", mask_tag_part(t, tag) ? "mask_bits_hi" : "mask_bits_lo", expr);
+    return fmt(t, "mask_bits(%s)", expr);
+}
+
+const char* mask_half_operand(Translator& t, const RdnaInst& in, u32 i, u32 src_part, u32 dst_part) {
+    const RdnaOperand& o = in.src[i];
+    if (is_scalar_register(o)) {
+        u32 reg = (o.reg + src_part) & 127;
+        u32 value;
+        if (sgpr_constant(t.tags, reg, &value) && !sgpr_is_mask(t, reg))
+            return lane_mask_constant(t, value);
+        if (sgpr_is_mask(t, reg)) {
+            u32 have_part = mask_tag_part(t, t.tags.sgpr[reg]);
+            if (have_part == (dst_part & 1u))
+                return sgpr(t, reg);
+            return fmt(t, "lane_mask(%s)", mask_bits_of(t, sgpr(t, reg), t.tags.sgpr[reg]));
+        }
+        if (sgpr_neutral(t.tags, reg))
+            return sgpr(t, reg);
+        return fmt(t, "lane_mask(%s)", sgpr(t, reg));
+    }
+    if (o.kind == OPND_VGPR) {
+        translator_fail(t, "lane mask from a vector register in %s at 0x%x", rdna_op_name(in.op), in.offset);
+        return "0u";
+    }
+    return lane_mask_of(t, src_u32(t, in, i, TYPE_32, src_part));
+}
+
+const char* mask_operand64(Translator& t, const RdnaInst& in, u32 i) {
+    const RdnaOperand& o = in.src[i];
+    if (o.kind == OPND_SPECIAL && o.reg == SRC_EXEC_LO)
+        return sgpr(t, SRC_EXEC_LO);
+    const char* lo = mask_half_operand(t, in, i, 0, 0);
+    const char* hi = mask_half_operand(t, in, i, 1, 1);
+    if (strcmp(lo, hi) == 0)
+        return lo;
+    return fmt(t, "(WaveGetLaneIndex() < 32u ? %s : %s)", lo, hi);
+}
+
 // Whether any lane of a mask register pair (or of a 32-bit mask in wave32 programs) is set, in scalar
 // code. Data in VCC counts its bits.
 static const char* mask_nonzero(Translator& t, u32 reg) {
@@ -148,6 +189,21 @@ static const char* mask_nonzero(Translator& t, u32 reg) {
     if (t.in_lane_op) {
         translator_fail(t, "whole-mask test of s%u by a vector instruction at 0x%x", reg, t.inst_offset);
         return "false";
+    }
+    if (native_wave64(t)) {
+        if (reg == SRC_EXEC_LO)
+            return fmt(t, "wave_any(%s)", sgpr(t, SRC_EXEC_LO));
+        bool m0 = sgpr_is_mask(t, reg), m1 = sgpr_is_mask(t, reg + 1);
+        if (m0 && m1) {
+            u32 p0 = mask_tag_part(t, t.tags.sgpr[reg & 127]);
+            u32 p1 = mask_tag_part(t, t.tags.sgpr[(reg + 1) & 127]);
+            const char* lo = p0 == 0 ? sgpr(t, reg) : fmt(t, "lane_mask(%s)", mask_bits_of(t, sgpr(t, reg), t.tags.sgpr[reg & 127]));
+            const char* hi = p1 == 1 ? sgpr(t, reg + 1) : fmt(t, "lane_mask(%s)", mask_bits_of(t, sgpr(t, reg + 1), t.tags.sgpr[(reg + 1) & 127]));
+            return fmt(t, "wave_any(WaveGetLaneIndex() < 32u ? %s : %s)", lo, hi);
+        }
+        if (!m0 && !m1)
+            return fmt(t, "((%s | %s) != 0u)", sgpr(t, reg), sgpr(t, reg + 1));
+        return fmt(t, "((%s | %s) != 0u)", sgpr_data(t, reg), sgpr_data(t, reg + 1));
     }
     bool mask = sgpr_is_mask(t, reg);
     if (!t.wave32 && sgpr_is_mask(t, reg + 1) != mask) {
@@ -250,7 +306,7 @@ const char* sgpr_data(Translator& t, u32 reg) {
     if (!t.exact || !sgpr_is_mask(t, reg))
         return register_data(t, t.tags.sgpr[reg], sgpr(t, reg), false);
     if (!t.in_lane_op)
-        return fmt(t, "mask_bits(%s)", sgpr(t, reg));
+        return mask_bits_of(t, sgpr(t, reg), t.tags.sgpr[reg]);
     translator_fail(t, "lane mask s%u read as data by a vector instruction at 0x%x", reg, t.inst_offset);
     return "0u";
 }
@@ -363,6 +419,18 @@ void write_vgpr(Translator& t, const RdnaInst& in, u32 reg, const char* value) {
         emit(t, "if (%s) %s = %s;", exec_cond(t), dst, value);
 }
 
+void write_mask64(Translator& t, const RdnaOperand& dst, const char* value) {
+    if (dst.kind == OPND_SPECIAL && dst.reg == SRC_NULL)
+        return;
+    if (dst.kind != OPND_SGPR && dst.kind != OPND_SPECIAL) {
+        translator_fail(t, "bad scalar destination");
+        return;
+    }
+    const char* n0 = sgpr(t, dst.reg);
+    const char* n1 = sgpr(t, dst.reg + 1);
+    emit(t, "{ uint m64_ = %s; %s = m64_; %s = m64_; }", value, n0, n1);
+}
+
 void write_sgpr(Translator& t, const RdnaOperand& dst, u32 part, const char* value) {
     if (dst.kind == OPND_SPECIAL && dst.reg == SRC_NULL)
         return;
@@ -373,6 +441,15 @@ void write_sgpr(Translator& t, const RdnaOperand& dst, u32 part, const char* val
     u32 reg = (dst.reg + part) & 127;
     if (t.exec_bits && (reg == SRC_EXEC_LO || reg == SRC_EXEC_HI))
         value = lane_mask_of(t, value);
+    if (native_wave64(t) && (reg == SRC_EXEC_LO || reg == SRC_EXEC_HI)) {
+        use_sgpr(t, SRC_EXEC_LO);
+        use_sgpr(t, SRC_EXEC_HI);
+        if (reg == SRC_EXEC_LO)
+            emit(t, "s126 = WaveGetLaneIndex() < 32u ? (%s) : s126; s127 = s126;", value);
+        else
+            emit(t, "s126 = WaveGetLaneIndex() >= 32u ? (%s) : s126; s127 = s126;", value);
+        return;
+    }
     const char* name = sgpr(t, reg);
     if (strcmp(value, name) == 0)
         return; // a move onto itself
@@ -919,7 +996,7 @@ static bool hoist_mask_reads(Translator& t, const RdnaInst& in) {
             if (overwritten)
                 emit(t, "uint mb%u_ = %s;", reg, register_data(t, t.tags.sgpr[reg], sgpr(t, reg), false));
             else
-                emit(t, "uint mb%u_ = mask_bits(%s);", reg, sgpr(t, reg));
+                emit(t, "uint mb%u_ = %s;", reg, mask_bits_of(t, sgpr(t, reg), t.tags.sgpr[reg]));
             t.hoisted[t.hoisted_count++] = (u8)reg;
         }
     }
@@ -1005,6 +1082,17 @@ static const char k_exact_helpers[] =
     "bool mask_any(uint lo, uint hi) { return WaveActiveAnyTrue(lo != 0u || hi != 0u); }\n"
     "bool sub_wave_any(uint m) { return WaveActiveAnyTrue(m != 0u); }\n"
     "uint lane_mask(uint bits) { return mask_of(((bits >> WaveGetLaneIndex()) & 1u) != 0u); }\n"
+    "uint read_lane(uint v, uint lane) { return WaveReadLaneAt(v, lane); }\n"
+    "uint read_uniform_lane(uint v, uint lane) { return WaveActiveBitOr(WaveGetLaneIndex() == lane ? v : 0u); }\n";
+
+// Native Wave64 compute ([WaveSize(64)], 1 console lane per desktop lane).
+static const char k_exact_helpers_wave64[] =
+    "uint sub_lane() { return WaveGetLaneIndex(); }\n"
+    "uint mask_bits_lo(uint m) { return WaveActiveBallot(m != 0u).x; }\n"
+    "uint mask_bits_hi(uint m) { return WaveActiveBallot(m != 0u).y; }\n"
+    "uint mask_bits(uint m) { return WaveActiveBallot(m != 0u).x; }\n"
+    "bool sub_wave_any(uint m) { return WaveActiveAnyTrue(m != 0u); }\n"
+    "uint lane_mask(uint bits) { return mask_of(((bits >> (WaveGetLaneIndex() & 31u)) & 1u) != 0u); }\n"
     "uint read_lane(uint v, uint lane) { return WaveReadLaneAt(v, lane); }\n"
     "uint read_uniform_lane(uint v, uint lane) { return WaveActiveBitOr(WaveGetLaneIndex() == lane ? v : 0u); }\n";
 
@@ -1333,7 +1421,7 @@ static void write_compute_head(Translator& t, Text& h) {
     bool counted = t.group_waves > 1;
     if (counted && !borrow)
         h.put("groupshared uint g_wave_counter;\n");
-    h.put("[WaveSize(32)]\n[numthreads(%u, 1, 1)]\n", t.group_waves * 32);
+    h.put("[WaveSize(%u)]\n[numthreads(%u, 1, 1)]\n", t.wave_lanes, t.group_waves * t.wave_lanes);
     h.put("void main(%suint3 group_id : SV_GroupID) {\n", counted ? "uint gi : SV_GroupIndex, " : "");
     if (counted) {
         const char* counter = borrow ? "g_lds[0]" : "g_wave_counter";
@@ -1343,7 +1431,7 @@ static void write_compute_head(Translator& t, Text& h) {
         h.put("    wave_index = WaveReadLaneFirst(wave_index);\n");
         if (borrow)
             h.put("    GroupMemoryBarrierWithGroupSync();\n");
-        h.put("    uint thread0 = wave_index * %uu + WaveGetLaneIndex();\n", t.lanes * 32u);
+        h.put("    uint thread0 = wave_index * %uu + WaveGetLaneIndex();\n", t.lanes * (u32)t.wave_lanes);
     } else {
         h.put("    uint thread0 = WaveGetLaneIndex();\n");
     }
@@ -1408,7 +1496,9 @@ static void write_declarations(Translator& t, Text& h) {
     h.put("%s%s", k_preamble_head, t.lanes == 2 ? k_exec_two : k_exec_one);
     h.put("%s", k_preamble);
     if (t.exact)
-        h.put("%s", mesh_subwave(t) ? k_exact_helpers_subwave : k_exact_helpers);
+        h.put("%s", mesh_subwave(t)    ? k_exact_helpers_subwave
+                    : native_wave64(t) ? k_exact_helpers_wave64
+                                       : k_exact_helpers);
     if (info.stage == SHADER_MESH)
         h.put("#define MESH_LAST_VERTEX %uu\n%s", info.mesh_max_vertices ? info.mesh_max_vertices - 1u : 0u,
               k_mesh_helpers);
@@ -1617,8 +1707,8 @@ static void write_declarations(Translator& t, Text& h) {
     }
     // EXEC starts with the lanes that run; in pixel shaders, helper lanes are off until WQM. Compute
     // groups that don't fill their last console wave have its last lanes off.
-    bool partial =
-        (info.stage == SHADER_COMPUTE || info.stage == SHADER_MESH) && t.wave_threads % (t.lanes * 32u) != 0;
+    bool partial = (info.stage == SHADER_COMPUTE || info.stage == SHADER_MESH) &&
+                   t.wave_threads % (t.lanes * (u32)t.wave_lanes) != 0;
     if (info.stage == SHADER_PIXEL)
         h.put("    s126 = mask_of(!IsHelperLane());\n    s127 = s126;\n");
     else if (!partial)

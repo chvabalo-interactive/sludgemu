@@ -333,8 +333,9 @@ struct Translator {
     // masks or data and converted between, cross-lane operations reach the whole console wave. Without
     // it (graphics) each desktop thread runs a console lane of whatever desktop wave it lands in.
     bool exact;
-    u8 lanes; // console lanes per desktop thread: 2 for wave64 programs in exact mode, else 1
-    u8 half;  // the half (console lanes 32 * half + desktop lane) a per-lane instruction is emitted for
+    u8 lanes;      // console lanes per desktop thread: 2 for emulated wave64 in exact mode, else 1
+    u8 wave_lanes; // desktop wave size in exact mode: 64 for native wave64 compute, else 32
+    u8 half;       // the half (console lanes 32 * half + desktop lane) a per-lane instruction is emitted for
     bool in_lane_op;  // emitting a per-lane instruction (inside its EXEC guards)
     bool exec_bits;   // the scalar result being written is data: written to EXEC, it is converted
     u32 wave_threads; // exact mode: threads per group, console waves per group
@@ -458,6 +459,14 @@ inline bool in_xor_swap(const Translator& t) {
 inline bool mesh_subwave(const Translator& t) {
     return t.info->stage == SHADER_MESH && (t.target->wave_min != 32 || t.target->wave_max != 32);
 }
+// True when a Wave64 compute shader runs directly on 64-lane desktop waves ([WaveSize(64)], 1 console
+// lane per desktop thread) instead of emulating two lanes per thread in Wave32.
+inline bool native_wave64(const Translator& t) {
+    return t.exact && !t.wave32 && t.wave_lanes == 64;
+}
+inline u32 mask_tag_part(const Translator& t, Tag tag) {
+    return native_wave64(t) ? (tag_payload(tag) & 1u) : 0u;
+}
 // A v_readlane/v_writelane lane operand known at translation time (a literal or inline integer), in the
 // wave's lane range.
 bool constant_lane(const Translator& t, const RdnaOperand& o, u32* lane);
@@ -548,6 +557,8 @@ const char* vgpr_half(Translator& t, u32 reg, u32 half);
 void write_vgpr(Translator& t, const RdnaInst& in, u32 reg, const char* value);
 // Writes a scalar destination dword; writes to null are dropped.
 void write_sgpr(Translator& t, const RdnaOperand& dst, u32 part, const char* value);
+// Writes a full 64-lane mask value to a scalar register pair (native wave64).
+void write_mask64(Translator& t, const RdnaOperand& dst, const char* value);
 // A float result with the instruction's output modifier and clamp, as uint bits.
 const char* float_result(Translator& t, const RdnaInst& in, const char* value);
 // Lane mask registers in this wave size.
@@ -558,6 +569,12 @@ const char* exec_cond(const Translator& t);
 // Operand `i` (dword `part`) in mask form: masks as they are, data bits converted to this lane's bit
 // broadcast.
 const char* mask_operand(Translator& t, const RdnaInst& in, u32 i, u32 part);
+// Operand `i` as a 64-lane mask value (native wave64).
+const char* mask_operand64(Translator& t, const RdnaInst& in, u32 i);
+// Operand `i` (dword `part`) in mask form for half `dst_part` (0: lanes 0..31, 1: lanes 32..63) in native wave64.
+const char* mask_half_operand(Translator& t, const RdnaInst& in, u32 i, u32 src_part, u32 dst_part);
+// Converts a TAG_MASK expression `expr` (with tag `tag`) to its 32-bit scalar bits (ballot .x or .y).
+const char* mask_bits_of(Translator& t, const char* expr, Tag tag);
 // Operand `i` (dword `part`) as it is held, mask or data (moves keep the form, the tags follow).
 const char* raw_operand(Translator& t, const RdnaInst& in, u32 i, u32 part);
 // The value of a constant expression as operands are written ("0u", "0x%08xu").

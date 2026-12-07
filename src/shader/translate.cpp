@@ -510,10 +510,20 @@ static bool is_exec(const RdnaOperand& o) {
     return o.kind == OPND_SPECIAL && (o.reg == SRC_EXEC_LO || o.reg == SRC_EXEC_HI);
 }
 
+static inline Tag mask_tag(const Translator& t, u32 part) {
+    return make_tag(TAG_MASK, native_wave64(t) ? (part & 1u) : 0u);
+}
+
 // EXEC is always a lane mask; VCC and SGPRs are one when their tag says so (compilers also park other
 // values in VCC, descriptors among them, and with exact lanes programs keep data in it too).
-static bool mask_source(const TagState& s, const RdnaOperand& o) {
-    return is_exec(o) || tag_kind(tag_of(s, o)) == TAG_MASK;
+static bool mask_source(const Translator& t, const TagState& s, const RdnaOperand& o) {
+    if (is_exec(o))
+        return true;
+    u32 cnt = native_wave64(t) && o.count ? o.count : 1u;
+    for (u32 i = 0; i < cnt; i++)
+        if (tag_kind(tag_of(s, o, i)) == TAG_MASK)
+            return true;
+    return false;
 }
 
 // Destinations that make a bitwise result a mask by where it goes: EXEC; without exact lanes VCC too.
@@ -1255,8 +1265,10 @@ void tags_transfer(const Translator& t, TagState& s, const RdnaInst& in, u32 ins
                 continue;
             for (u32 k = 0; k < (o.count ? o.count : 1u); k++) {
                 u32 reg = (o.reg + k) & 127;
-                if (reg == SRC_EXEC_LO || reg == SRC_EXEC_HI)
-                    s.sgpr[reg] = make_tag(TAG_MASK, 0);
+                if (reg == SRC_EXEC_LO)
+                    s.sgpr[reg] = mask_tag(t, 0);
+                else if (reg == SRC_EXEC_HI)
+                    s.sgpr[reg] = mask_tag(t, 1);
                 if (tag_kind(s.sgpr[reg]) == TAG_MASK) {
                     s.constant_known[reg / 64] &= ~(1ull << (reg % 64));
                     s.sampler_known[reg / 64] &= ~(1ull << (reg % 64));
@@ -1337,7 +1349,9 @@ static void transfer(const Translator& t, TagState& s, const RdnaInst& in, u32 i
     case OP_S_MOV_B32:
     case OP_S_CMOV_B32: {
         // (With exact lanes, the emitter refuses conditional moves between masks and data.)
-        Tag tag = is_exec(in.src[0]) ? make_tag(TAG_MASK, 0) : tag_of(s, in.src[0]);
+        Tag tag = is_exec(in.src[0]) ? mask_tag(t, in.src[0].reg == SRC_EXEC_HI ? 1u : 0u) : tag_of(s, in.src[0]);
+        if (native_wave64(t) && tag_kind(tag) == TAG_MASK)
+            tag = TAG_NONE;
         u32 descriptor = descriptor_of(s, in.src[0]);
         bool known = constant_of(s, in.src[0], 0, &value);
         if (in.op == OP_S_CMOV_B32) {
@@ -1483,7 +1497,7 @@ static void transfer(const Translator& t, TagState& s, const RdnaInst& in, u32 i
     case OP_S_CMOV_B64: {
         u32 values[2];
         bool constant = constant_of(s, in.src[0], 0, &values[0]) && constant_of(s, in.src[0], 1, &values[1]);
-        bool mask = mask_source(s, in.src[0]);
+        bool mask = mask_source(t, s, in.src[0]);
         Tag tags[2];
         u32 descriptors[2];
         for (u32 i = 0; i < 2; i++) {
@@ -1535,8 +1549,8 @@ static void transfer(const Translator& t, TagState& s, const RdnaInst& in, u32 i
         clear_spill(t, s, in.dst[0], 0);
         Tag a = tag_of(s, in.src[0]), b = tag_of(s, in.src[1]);
         if (tag_kind(a) == TAG_MASK || tag_kind(b) == TAG_MASK) {
-            set_tag(s, in.dst[0], 0,
-                    in.op == OP_S_AND_B32 || in.op == OP_S_OR_B32 ? make_tag(TAG_MASK, 0) : TAG_NONE);
+            bool keep_mask = !native_wave64(t) && (in.op == OP_S_AND_B32 || in.op == OP_S_OR_B32);
+            set_tag(s, in.dst[0], 0, keep_mask ? make_tag(TAG_MASK, 0) : TAG_NONE);
             return;
         }
         // Cube faces are floats: integer arithmetic on them makes something else.
@@ -1561,7 +1575,7 @@ static void transfer(const Translator& t, TagState& s, const RdnaInst& in, u32 i
         return;
     case OP_S_CSELECT_B32:
     case OP_S_CSELECT_B64:
-        if (!mask_source(s, in.src[0]) && !mask_source(s, in.src[1]) && !is_exec_or_vcc(in.dst[0])) {
+        if (!mask_source(t, s, in.src[0]) && !mask_source(t, s, in.src[1]) && !is_exec_or_vcc(in.dst[0])) {
             // Either value: what both have, as at a join. Two descriptors' dwords stay addresses (the
             // instruction copies them, see selects_descriptors), and so do two table addresses (read
             // as they are); a descriptor dword with anything else is read as its value.
@@ -1611,12 +1625,14 @@ static void transfer(const Translator& t, TagState& s, const RdnaInst& in, u32 i
     case OP_S_WQM_B32: {
         // With exact lanes, bit replication (of wave32 masks into wave64 ones) works on data: a mask
         // source is read as its bits, and the result is bits.
-        bool sources = mask_source(s, in.src[0]) || (in.num_src > 1 && mask_source(s, in.src[1]));
+        bool sources = mask_source(t, s, in.src[0]) || (in.num_src > 1 && mask_source(t, s, in.src[1]));
         bool mask = mask_destination(t, in.dst[0]) || in.op == OP_S_WQM_B64 || in.op == OP_S_WQM_B32 ||
                     (in.op == OP_S_BITREPLICATE_B64_B32 ? !t.exact : sources);
         u32 parts = in.dst[0].count;
+        if (native_wave64(t) && parts == 1)
+            mask = false;
         for (u32 i = 0; i < parts; i++) {
-            set_tag(s, in.dst[0], i, mask ? make_tag(TAG_MASK, 0) : TAG_NONE);
+            set_tag(s, in.dst[0], i, mask ? mask_tag(t, i) : TAG_NONE);
             set_descriptor(s, in.dst[0], i, NO_DESCRIPTOR);
         }
         return;
@@ -1677,7 +1693,7 @@ static void transfer(const Translator& t, TagState& s, const RdnaInst& in, u32 i
         u32 count = (mask && t.wave32) ? 1 : dst.count;
         for (u32 i = 0; i < count; i++) {
             clear_spill(t, s, dst, i);
-            set_tag(s, dst, i, mask ? make_tag(TAG_MASK, 0) : TAG_NONE);
+            set_tag(s, dst, i, mask ? mask_tag(t, i) : TAG_NONE);
             set_descriptor(s, dst, i, NO_DESCRIPTOR);
         }
     }
@@ -1927,7 +1943,8 @@ static void tags_entry(const Translator& t, const ShaderInfo& info, TagState& s)
         s.sgpr[0] = make_tag(TAG_VB_TABLE, 0);
         s.sgpr[1] = make_tag(TAG_VB_TABLE, 1);
     }
-    s.sgpr[SRC_EXEC_LO] = s.sgpr[SRC_EXEC_HI] = make_tag(TAG_MASK, 0);
+    s.sgpr[SRC_EXEC_LO] = mask_tag(t, 0);
+    s.sgpr[SRC_EXEC_HI] = mask_tag(t, 1);
     if (!t.exact)
         s.sgpr[SRC_VCC_LO] = s.sgpr[SRC_VCC_HI] = make_tag(TAG_MASK, 0);
     // Exact lanes: the registers the program starts without a value in are 0 in the translation, the
@@ -3323,21 +3340,16 @@ static u32 mesh_prologue_threads(const Translator& t) {
     return 0;
 }
 
-// Exact lanes for compute and mesh shaders (see translate.h): desktop waves of 32 lanes, one console
-// wave each.
+// Exact lanes for compute and mesh shaders (see translate.h): desktop waves of 32 lanes (or 64 lanes for
+// Wave64 compute on GPUs supporting Wave64), one console wave each.
 static bool choose_lanes(Translator& t) {
     const ShaderInfo& info = *t.info;
     t.lanes = 1;
+    t.wave_lanes = 32;
     t.exact = info.stage == SHADER_COMPUTE || info.stage == SHADER_MESH;
     if (!t.exact)
         return true;
     u32 console_wave = t.wave32 ? 32u : 64u;
-    if (t.target->wave_min > 32 || t.target->wave_max < 32) {
-        translator_fail(t, "desktop waves of %u-%u lanes cannot run a wave%u program lane for lane",
-                        t.target->wave_min, t.target->wave_max, console_wave);
-        return false;
-    }
-    t.lanes = t.wave32 ? 1 : 2;
     u32 threads = 1;
     for (u32 i = 0; i < 3; i++)
         threads *= info.threads[i] ? info.threads[i] : 1u;
@@ -3358,8 +3370,22 @@ static bool choose_lanes(Translator& t) {
     }
     t.wave_threads = threads;
     t.group_waves = (threads + console_wave - 1) / console_wave;
+    bool can_wave64 = info.stage == SHADER_COMPUTE && !t.wave32 && t.target->wave_min <= 64 &&
+                      t.target->wave_max >= 64 && t.group_waves * 64u <= 1024u;
+    if (can_wave64) {
+        t.wave_lanes = 64;
+        t.lanes = 1;
+    } else {
+        if (t.target->wave_min > 32 || t.target->wave_max < 32) {
+            translator_fail(t, "desktop waves of %u-%u lanes cannot run a wave%u program lane for lane",
+                            t.target->wave_min, t.target->wave_max, console_wave);
+            return false;
+        }
+        t.wave_lanes = 32;
+        t.lanes = t.wave32 ? 1 : 2;
+    }
     u32 desktop_max = info.stage == SHADER_MESH ? MESH_MAX_DESKTOP_THREADS : 1024u;
-    if (t.group_waves * 32u > desktop_max) {
+    if (t.group_waves * (u32)t.wave_lanes > desktop_max) {
         translator_fail(t, "%u threads per group", threads);
         return false;
     }
