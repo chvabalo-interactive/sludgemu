@@ -1033,6 +1033,8 @@ static u32 new_take_point() {
 }
 
 static bool record_units(ID3D12GraphicsCommandList* list) {
+    bool prof = prof_enabled();
+    u64 pt0 = prof ? prof_now_qpc() : 0;
     s_uploads.count = 0;
     s_deferred.count = 0;
     u32 take = 0; // this flush's take point, once a unit is taken
@@ -1098,6 +1100,7 @@ static bool record_units(ID3D12GraphicsCommandList* list) {
     g_pt.work.count = 0;
     for (u32 i = 0; i < s_deferred.count; i++)
         list_unit(unit_of(s_deferred.items[i]), s_deferred.items[i]);
+    u64 pt1 = prof ? prof_now_qpc() : 0;
     // Title memory is read from here on, with the pages taken above taken already: a CPU write to them now
     // faults and waits for the lock, so what is read is what goes up. Changed dwords are found first, to
     // stage exactly what goes up; snapshots change only once it is staged.
@@ -1119,12 +1122,14 @@ static bool record_units(ID3D12GraphicsCommandList* list) {
             bytes += (u64)s_page_runs[r].count * 4;
         }
     }
+    u64 pt2 = prof ? prof_now_qpc() : 0;
     // One region of the staging ring for all of it: growing the ring retires its buffer, which a list
     // being recorded can't lose.
     u64 at = 0;
     bool staged = bytes && gpu_ring_alloc(&g_pt.staging, bytes, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, &at);
     if (bytes && !staged)
         LOG_E("gpu", "no staging memory for %llu KiB of title memory; it is uploaded later", bytes >> 10);
+    u64 pt3 = prof ? prof_now_qpc() : 0;
     bool recorded = false;
     for (u32 i = 0; i < s_uploads.count; i++) {
         const Upload& up = s_uploads.items[i];
@@ -1171,6 +1176,13 @@ static bool record_units(ID3D12GraphicsCommandList* list) {
             u->flags |= UNIT_DIRTY;
             list_unit(u, up.key);
         }
+    }
+    if (prof) {
+        u64 pt4 = prof_now_qpc();
+        prof_record(PROF_PT_REC_WORK, prof_qpc_to_us(pt1 - pt0), s_uploads.count);
+        prof_record(PROF_PT_REC_DIFF, prof_qpc_to_us(pt2 - pt1), s_runs.count);
+        prof_record(PROF_PT_REC_ALLOC, prof_qpc_to_us(pt3 - pt2), bytes);
+        prof_record(PROF_PT_REC_COPY, prof_qpc_to_us(pt4 - pt3), bytes);
     }
     return recorded;
 }

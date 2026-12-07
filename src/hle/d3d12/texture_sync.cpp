@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "common/log.h"
+#include "common/profile.h"
 #include "core/memory.h"
 #include "gpu/console_layout.h"
 #include "gpu/formats.h"
@@ -1319,17 +1320,26 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, ID3D1
                          TextureUploadSources* sources, GpuRing* scratch, GpuRing* staging) {
     *number = 0;
     report_refused();
+    bool prof = prof_enabled();
+    u64 ts0 = prof ? prof_now_qpc() : 0;
     mem_poll_device_writes(); // finished ones mark their textures
+    u64 ts1 = prof ? prof_now_qpc() : 0;
+    if (prof)
+        prof_record(PROF_TS_POLL_DEV, prof_qpc_to_us(ts1 - ts0));
     if (!g_sync.removed_count && !g_sync.dirty && !g_sync.pending_count) {
         list->Close(); // taken again by the pool's next begin
         return false;
     }
     AcquireSRWLockExclusive(&g_sync.lock);
+    u64 ts2 = prof ? prof_now_qpc() : 0;
     issue_unmaps(); // before the uploads, whose mappings may map such a group again
     unmap_removed();
+    u64 ts3 = prof ? prof_now_qpc() : 0;
     bool recorded = g_sync.dirty && record_uploads(list, sources, scratch, staging);
+    u64 ts4 = prof ? prof_now_qpc() : 0;
     submit_tile_changes(); // on the same queue: the mappings run before the uploads
     drop_unmaps();
+    u64 ts5 = prof ? prof_now_qpc() : 0;
     HRESULT hr = list->Close();
     recorded = recorded && SUCCEEDED(hr);
     // Submitted before other threads go on: memory of a texture let go of meanwhile (texture_sync_remove
@@ -1341,6 +1351,12 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, ID3D1
     }
     ReleaseSRWLockExclusive(&g_sync.lock);
     console_memory_check(); // textures made meanwhile, tiles mapped now
+    if (prof) {
+        u64 ts6 = prof_now_qpc();
+        prof_record(PROF_TS_LOCK_WAIT, prof_qpc_to_us(ts2 - ts1));
+        prof_record(PROF_TS_UNMAPS, prof_qpc_to_us((ts3 - ts2) + (ts5 - ts4)));
+        prof_record(PROF_TS_EXEC_CLOSE, prof_qpc_to_us(ts6 - ts5), sources->count);
+    }
     return recorded;
 }
 
@@ -1348,6 +1364,8 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, ID3D1
 // Returns whether anything was recorded. Sync lock held.
 static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSources* sources, GpuRing* scratch,
                            GpuRing* staging) {
+    bool prof = prof_enabled();
+    u64 r0 = prof ? prof_now_qpc() : 0;
     Load loads[MAX_UPLOADS];
     u32 load_count = 0, copy_count = 0;
     u64 total = 0, staged_total = 0;
@@ -1464,6 +1482,7 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
         copy_count += count;
         total = offset;
     }
+    u64 r1 = prof ? prof_now_qpc() : 0;
     u64 base = 0, staged_base = 0;
     if (load_count && (!gpu_ring_alloc(scratch, total, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, &base) ||
                        (staged_total && !gpu_ring_alloc(staging, staged_total, 256, &staged_base)))) {
@@ -1473,8 +1492,14 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
         }
         load_count = 0;
     }
-    if (!load_count)
+    if (!load_count) {
+        if (prof) {
+            u64 r2 = prof_now_qpc();
+            prof_record(PROF_TS_REC_SCAN, prof_qpc_to_us(r1 - r0), 0);
+            prof_record(PROF_TS_REC_STAGE, prof_qpc_to_us(r2 - r1), total + staged_total);
+        }
         return copied;
+    }
     for (u32 l = 0; l < load_count; l++)
         loads[l].entry->loaded = true;
     keep_source(sources, scratch->buffer);
@@ -1526,5 +1551,10 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
     }
     scratch_barrier(list, scratch->buffer, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_SOURCE,
                     D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_ACCESS_NO_ACCESS);
+    if (prof) {
+        u64 r2 = prof_now_qpc();
+        prof_record(PROF_TS_REC_SCAN, prof_qpc_to_us(r1 - r0), load_count);
+        prof_record(PROF_TS_REC_STAGE, prof_qpc_to_us(r2 - r1), total + staged_total);
+    }
     return true;
 }
