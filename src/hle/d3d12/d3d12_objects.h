@@ -618,8 +618,9 @@ struct ConsoleDescriptorHeap {
     struct NativeView {
         u64 address;
         u64 records;
-        u32 generation; // gpu_window_generation() when made, 0 if the slot holds something else
-        u32 unused;
+        u64 tail[2];    // cached console slot bytes [16..31]; avoids redundant WC shadow_cpu writes
+        u32 generation; // gpu_window_generation() for native CBV, 1 for record/data, 0 if invalidated
+        u32 epoch;      // ViewRecords::epoch when view_records_use() last touched this record
     }* native;
     // Per slot, the view record (see console_view_record) the slot holds a reference to: the view made
     // in it or copied into it through the API, 0 for none. Allocated with the first one.

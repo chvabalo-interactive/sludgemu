@@ -705,7 +705,10 @@ bool gpu_reopen_device() {
     return true;
 }
 
+static void stop_async_release_thread();
+
 void gpu_shutdown_helper() {
+    stop_async_release_thread();
     if (!g_options.device_only)
         return;
     if (g_device) {
@@ -765,6 +768,7 @@ struct GpuQueueSlot {
     ID3D12Fence* fence;
     u64 submitted;      // numbers handed out
     u64 executed;       // the last number signaled on the queue
+    u64 completed;      // cached monotonic GetCompletedValue() under g_submit_lock
     u32 generation;     // counts the queues that held the slot
     bool follows_tiles; // waits for the tile queue before running lists (gpu_queue_follow_tiles)
     u64 tiles_waited;   // the tile queue submission it last waited for
@@ -780,7 +784,6 @@ struct RetiredObject {
 };
 
 static SRWLOCK g_submit_lock = SRWLOCK_INIT;
-static SRWLOCK g_release_lock = SRWLOCK_INIT;
 static GpuQueueSlot g_queues[GPU_MAX_QUEUES];
 
 // The highest signal still pending on a desktop queue for each fence, for gpu_fence_wait_covered: open
@@ -799,8 +802,130 @@ struct QueuedSignal {
 static QueuedSignal g_queued_signals[QUEUED_SIGNALS];
 static u32 g_queued_signal_count;
 static RetiredObject* g_retired = nullptr;
+static u32 g_retired_head = 0;
 static u32 g_retired_count = 0;
-static u32 g_retired_capacity = 0;
+static u32 g_retired_capacity = 0; // power of two
+
+// Async background thread for releasing retired D3D12 COM objects whose GPU retire point is reached,
+// keeping COM destruction stalls (20-163 ms) off critical submission threads.
+static SRWLOCK g_async_rel_lock = SRWLOCK_INIT;
+static IUnknown** g_async_rel_objs = nullptr;
+static u32 g_async_rel_head = 0;
+static u32 g_async_rel_count = 0;
+static u32 g_async_rel_cap = 0; // power of two
+static bool g_async_rel_busy = false;
+static volatile long g_async_rel_stop = 0;
+static HANDLE g_async_rel_event = nullptr;
+static HANDLE g_async_rel_drained = nullptr;
+static HANDLE g_async_rel_thread = nullptr;
+static INIT_ONCE g_async_rel_once = INIT_ONCE_STATIC_INIT;
+
+static DWORD WINAPI async_release_thread(void*) {
+    for (;;) {
+        IUnknown* batch[256];
+        u32 n = 0;
+        AcquireSRWLockExclusive(&g_async_rel_lock);
+        if (g_async_rel_count) {
+            g_async_rel_busy = true;
+            ResetEvent(g_async_rel_drained);
+            u32 mask = g_async_rel_cap - 1;
+            while (g_async_rel_count && n < ARRAY_COUNT(batch)) {
+                batch[n++] = g_async_rel_objs[g_async_rel_head];
+                g_async_rel_head = (g_async_rel_head + 1) & mask;
+                g_async_rel_count--;
+            }
+        } else {
+            g_async_rel_busy = false;
+            SetEvent(g_async_rel_drained);
+        }
+        bool stop = g_async_rel_stop != 0 && !g_async_rel_count;
+        ReleaseSRWLockExclusive(&g_async_rel_lock);
+        if (n) {
+            for (u32 i = 0; i < n; i++)
+                batch[i]->Release();
+            continue;
+        }
+        if (stop)
+            return 0;
+        WaitForSingleObject(g_async_rel_event, INFINITE);
+    }
+}
+
+static BOOL CALLBACK init_async_release(PINIT_ONCE, void*, void**) {
+    g_async_rel_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    g_async_rel_drained = CreateEventW(nullptr, TRUE, TRUE, nullptr);
+    if (g_async_rel_event && g_async_rel_drained)
+        g_async_rel_thread = CreateThread(nullptr, 0, async_release_thread, nullptr, 0, nullptr);
+    if (!g_async_rel_thread) {
+        if (g_async_rel_event) {
+            CloseHandle(g_async_rel_event);
+            g_async_rel_event = nullptr;
+        }
+        if (g_async_rel_drained) {
+            CloseHandle(g_async_rel_drained);
+            g_async_rel_drained = nullptr;
+        }
+    }
+    return TRUE;
+}
+
+static void stop_async_release_thread() {
+    if (!g_async_rel_thread)
+        return;
+    InterlockedExchange(&g_async_rel_stop, 1);
+    SetEvent(g_async_rel_event);
+    WaitForSingleObject(g_async_rel_thread, 5000);
+    CloseHandle(g_async_rel_thread);
+    CloseHandle(g_async_rel_event);
+    CloseHandle(g_async_rel_drained);
+    g_async_rel_thread = nullptr;
+    g_async_rel_event = nullptr;
+    g_async_rel_drained = nullptr;
+}
+
+static void enqueue_ready_releases(IUnknown* const* objs, u32 count) {
+    if (!count)
+        return;
+    InitOnceExecuteOnce(&g_async_rel_once, init_async_release, nullptr, nullptr);
+    if (!g_async_rel_thread || g_async_rel_stop) {
+        for (u32 i = 0; i < count; i++)
+            objs[i]->Release();
+        return;
+    }
+    AcquireSRWLockExclusive(&g_async_rel_lock);
+    if (g_async_rel_count + count > g_async_rel_cap) {
+        u32 new_cap = g_async_rel_cap ? g_async_rel_cap : 512;
+        while (new_cap < g_async_rel_count + count)
+            new_cap *= 2;
+        IUnknown** grown = (IUnknown**)malloc((usize)new_cap * sizeof(IUnknown*));
+        if (!grown) {
+            ReleaseSRWLockExclusive(&g_async_rel_lock);
+            for (u32 i = 0; i < count; i++)
+                objs[i]->Release();
+            return;
+        }
+        if (g_async_rel_count) {
+            u32 first = g_async_rel_cap - g_async_rel_head;
+            if (first > g_async_rel_count)
+                first = g_async_rel_count;
+            memcpy(grown, g_async_rel_objs + g_async_rel_head, (usize)first * sizeof(IUnknown*));
+            if (g_async_rel_count > first)
+                memcpy(grown + first, g_async_rel_objs, (usize)(g_async_rel_count - first) * sizeof(IUnknown*));
+        }
+        free(g_async_rel_objs);
+        g_async_rel_objs = grown;
+        g_async_rel_head = 0;
+        g_async_rel_cap = new_cap;
+    }
+    u32 mask = g_async_rel_cap - 1;
+    for (u32 i = 0; i < count; i++) {
+        g_async_rel_objs[(g_async_rel_head + g_async_rel_count) & mask] = objs[i];
+        g_async_rel_count++;
+    }
+    ResetEvent(g_async_rel_drained);
+    ReleaseSRWLockExclusive(&g_async_rel_lock);
+    SetEvent(g_async_rel_event);
+}
 
 // The tile queue (see gpu_tile_queue): its slot and its last counted submission. Under g_submit_lock.
 static ID3D12CommandQueue* g_tile_queue = nullptr;
@@ -824,44 +949,62 @@ static void note_tile_submission_locked(u32 slot, u64 number) {
         g_tile_last = number;
 }
 
-// Pops up to `cap` retired objects that no queue can still be using into `out` (caller releases them
-// outside g_submit_lock). Returns the number popped. Caller holds g_submit_lock exclusively.
-static u32 collect_take_locked(IUnknown** out, u32 cap) {
-    if (!g_retired_count)
-        return 0;
-    u64 completed[GPU_MAX_QUEUES];
-    for (u32 q = 0; q < GPU_MAX_QUEUES; q++)
-        completed[q] = g_queues[q].queue ? g_queues[q].fence->GetCompletedValue() : 0;
-    u32 kept = 0, taken = 0;
-    for (u32 i = 0; i < g_retired_count; i++) {
-        RetiredObject& r = g_retired[i];
-        bool done = taken < cap;
-        for (u32 q = 0; q < GPU_MAX_QUEUES && done; q++)
-            done = r.point.after[q] <= completed[q];
-        if (done)
-            out[taken++] = r.object;
-        else
-            g_retired[kept++] = r;
-    }
-    g_retired_count = kept;
-    return taken;
-}
-
-// Pops up to `cap` retired objects if no other thread is currently releasing them.
-// Caller holds g_submit_lock exclusively. If true is returned, caller owns g_release_lock
-// and MUST call release_collected_unlock() after releasing g_submit_lock.
-static bool try_take_for_release_locked(IUnknown** out, u32 cap, u32* out_count) {
-    *out_count = 0;
-    if (!g_retired_count || !TryAcquireSRWLockExclusive(&g_release_lock))
+// Ensures g_retired FIFO ring can hold `extra` more items. Caller holds g_submit_lock exclusively.
+static bool retired_ensure_locked(u32 extra) {
+    if (g_retired_count + extra <= g_retired_capacity)
+        return true;
+    u32 new_cap = g_retired_capacity ? g_retired_capacity : 256;
+    while (new_cap < g_retired_count + extra)
+        new_cap *= 2;
+    RetiredObject* grown = (RetiredObject*)malloc((usize)new_cap * sizeof(RetiredObject));
+    if (!grown)
         return false;
-    *out_count = collect_take_locked(out, cap);
+    if (g_retired_count) {
+        u32 first = g_retired_capacity - g_retired_head;
+        if (first > g_retired_count)
+            first = g_retired_count;
+        memcpy(grown, g_retired + g_retired_head, (usize)first * sizeof(RetiredObject));
+        if (g_retired_count > first)
+            memcpy(grown + first, g_retired, (usize)(g_retired_count - first) * sizeof(RetiredObject));
+    }
+    free(g_retired);
+    g_retired = grown;
+    g_retired_head = 0;
+    g_retired_capacity = new_cap;
     return true;
 }
 
-static void release_collected_unlock(IUnknown* const* objs, u32 count) {
-    for (u32 i = 0; i < count; i++)
-        objs[i]->Release();
-    ReleaseSRWLockExclusive(&g_release_lock);
+// Pops up to `cap` retired objects from the strictly FIFO-monotonic g_retired ring whose GPU retire point
+// is reached. Stops at the first unready entry (O(1) when nothing is ready). Caller holds g_submit_lock exclusively.
+static u32 collect_take_locked(IUnknown** out, u32 cap) {
+    if (!g_retired_count)
+        return 0;
+    u32 mask = g_retired_capacity - 1;
+    u32 taken = 0;
+    while (g_retired_count && taken < cap) {
+        const RetiredObject& r = g_retired[g_retired_head];
+        bool done = true;
+        for (u32 q = 0; q < GPU_MAX_QUEUES; q++) {
+            u64 need = r.point.after[q];
+            if (!need || !g_queues[q].queue)
+                continue;
+            if (need > g_queues[q].completed) {
+                u64 comp = g_queues[q].fence->GetCompletedValue();
+                if (comp > g_queues[q].completed)
+                    g_queues[q].completed = comp;
+                if (need > g_queues[q].completed) {
+                    done = false;
+                    break;
+                }
+            }
+        }
+        if (!done)
+            break;
+        out[taken++] = r.object;
+        g_retired_head = (g_retired_head + 1) & mask;
+        g_retired_count--;
+    }
+    return taken;
 }
 
 u32 gpu_queue_register(ID3D12CommandQueue* queue) {
@@ -874,7 +1017,7 @@ u32 gpu_queue_register(ID3D12CommandQueue* queue) {
     u32 slot = GPU_NO_QUEUE;
     for (u32 q = 0; q < GPU_MAX_QUEUES; q++) {
         if (!g_queues[q].queue) {
-            g_queues[q] = {queue, fence, 0, 0, g_queues[q].generation + 1};
+            g_queues[q] = {queue, fence, 0, 0, 0, g_queues[q].generation + 1};
             slot = q;
             break;
         }
@@ -916,8 +1059,11 @@ void gpu_queue_unregister(u32 slot) {
     g_queues[slot] = {};
     g_queues[slot].generation = q.generation;
     // Whatever waited on this queue now only waits for it to drain, which happens below.
-    for (u32 i = 0; i < g_retired_count; i++)
-        g_retired[i].point.after[slot] = 0;
+    if (g_retired_count) {
+        u32 mask = g_retired_capacity - 1;
+        for (u32 i = 0; i < g_retired_count; i++)
+            g_retired[(g_retired_head + i) & mask].point.after[slot] = 0;
+    }
     ReleaseSRWLockExclusive(&g_submit_lock);
     if (q.fence->GetCompletedValue() < q.submitted)
         q.fence->SetEventOnCompletion(q.submitted, nullptr); // blocks until the queue is idle
@@ -934,11 +1080,10 @@ u64 gpu_queue_submitted(u32 slot) {
     q.executed = number;
     note_tile_submission_locked(slot, number);
     IUnknown* released[256];
-    u32 rel_count = 0;
-    bool got_rel = try_take_for_release_locked(released, ARRAY_COUNT(released), &rel_count);
+    u32 rel_count = collect_take_locked(released, ARRAY_COUNT(released));
     ReleaseSRWLockExclusive(&g_submit_lock);
-    if (got_rel)
-        release_collected_unlock(released, rel_count);
+    if (rel_count)
+        enqueue_ready_releases(released, rel_count);
     return number;
 }
 
@@ -987,11 +1132,10 @@ u64 gpu_queue_execute(ID3D12CommandQueue* queue, u32 slot, u32 count, ID3D12Comm
     u32 retired_before = g_retired_count;
     u64 t_col0 = (prof && retired_before) ? prof_now_qpc() : 0;
     IUnknown* released[256];
-    u32 rel_count = 0;
-    bool got_rel = try_take_for_release_locked(released, ARRAY_COUNT(released), &rel_count);
+    u32 rel_count = collect_take_locked(released, ARRAY_COUNT(released));
     ReleaseSRWLockExclusive(&g_submit_lock);
-    if (got_rel)
-        release_collected_unlock(released, rel_count);
+    if (rel_count)
+        enqueue_ready_releases(released, rel_count);
     u64 t_col1 = t_col0 ? prof_now_qpc() : 0;
     if (prof) {
         prof_record(PROF_SUBMIT_LOCK, prof_qpc_to_us(t_lock1 - t_lock0), 0, "gpu", "SubmitLock");
@@ -1035,11 +1179,10 @@ void gpu_queue_execute_reserved(ID3D12CommandQueue* queue, u32 slot, u64 number,
     u32 retired_before = g_retired_count;
     u64 t_col0 = (prof && retired_before) ? prof_now_qpc() : 0;
     IUnknown* released[256];
-    u32 rel_count = 0;
-    bool got_rel = try_take_for_release_locked(released, ARRAY_COUNT(released), &rel_count);
+    u32 rel_count = collect_take_locked(released, ARRAY_COUNT(released));
     ReleaseSRWLockExclusive(&g_submit_lock);
-    if (got_rel)
-        release_collected_unlock(released, rel_count);
+    if (rel_count)
+        enqueue_ready_releases(released, rel_count);
     u64 t_col1 = t_col0 ? prof_now_qpc() : 0;
     if (prof) {
         prof_record(PROF_SUBMIT_LOCK, prof_qpc_to_us(t_lock1 - t_lock0), 0, "gpu", "SubmitLock");
@@ -1273,36 +1416,50 @@ void gpu_set_name(ID3D12Object* object, const char* format, ...) {
     object->SetName(wide);
 }
 
+void gpu_retire_batch(IUnknown* const* objects, u32 count) {
+    if (!objects || !count)
+        return;
+    u32 non_null = 0;
+    for (u32 i = 0; i < count; i++)
+        non_null += objects[i] != nullptr;
+    if (!non_null)
+        return;
+    AcquireSRWLockExclusive(&g_submit_lock);
+    if (!retired_ensure_locked(non_null)) {
+        // Out of memory: wait for the GPU rather than release something it may be using.
+        ReleaseSRWLockExclusive(&g_submit_lock);
+        LOG_E("gpu", "retire list full; waiting for the GPU to go idle");
+        gpu_wait_idle();
+        for (u32 i = 0; i < count; i++)
+            if (objects[i])
+                objects[i]->Release();
+        return;
+    }
+    GpuRetirePoint point = {};
+    for (u32 q = 0; q < GPU_MAX_QUEUES; q++)
+        point.after[q] = g_queues[q].queue ? g_queues[q].submitted : 0;
+    u32 mask = g_retired_capacity - 1;
+    for (u32 i = 0; i < count; i++) {
+        if (!objects[i])
+            continue;
+        RetiredObject& r = g_retired[(g_retired_head + g_retired_count) & mask];
+        r.object = objects[i];
+        r.point = point;
+        g_retired_count++;
+    }
+    IUnknown* released[64];
+    u32 rel_count = 0;
+    if (g_retired_count >= 1024)
+        rel_count = collect_take_locked(released, ARRAY_COUNT(released));
+    ReleaseSRWLockExclusive(&g_submit_lock);
+    if (rel_count)
+        enqueue_ready_releases(released, rel_count);
+}
+
 void gpu_retire(IUnknown* object) {
     if (!object)
         return;
-    AcquireSRWLockExclusive(&g_submit_lock);
-    if (g_retired_count == g_retired_capacity) {
-        u32 capacity = g_retired_capacity ? g_retired_capacity * 2 : 256;
-        RetiredObject* grown = (RetiredObject*)realloc(g_retired, capacity * sizeof(RetiredObject));
-        if (!grown) {
-            // Out of memory: wait for the GPU rather than release something it may be using.
-            ReleaseSRWLockExclusive(&g_submit_lock);
-            LOG_E("gpu", "retire list full; waiting for the GPU to go idle");
-            gpu_wait_idle();
-            object->Release();
-            return;
-        }
-        g_retired = grown;
-        g_retired_capacity = capacity;
-    }
-    RetiredObject& r = g_retired[g_retired_count++];
-    r.object = object;
-    for (u32 q = 0; q < GPU_MAX_QUEUES; q++)
-        r.point.after[q] = g_queues[q].queue ? g_queues[q].submitted : 0;
-    IUnknown* released[64];
-    u32 rel_count = 0;
-    bool got_rel = false;
-    if (g_retired_count >= 1024 && (g_retired_count & 255) == 0)
-        got_rel = try_take_for_release_locked(released, ARRAY_COUNT(released), &rel_count);
-    ReleaseSRWLockExclusive(&g_submit_lock);
-    if (got_rel)
-        release_collected_unlock(released, rel_count);
+    gpu_retire_batch(&object, 1);
 }
 
 void gpu_retire_point(GpuRetirePoint* out) {
@@ -1398,13 +1555,13 @@ void gpu_wait_idle() {
         AcquireSRWLockExclusive(&g_submit_lock);
         u32 n = collect_take_locked(released, ARRAY_COUNT(released));
         ReleaseSRWLockExclusive(&g_submit_lock);
-        if (n) {
-            AcquireSRWLockExclusive(&g_release_lock);
-            release_collected_unlock(released, n);
-        }
+        for (u32 i = 0; i < n; i++)
+            released[i]->Release();
         if (n < ARRAY_COUNT(released))
             break;
     }
+    if (g_async_rel_drained)
+        WaitForSingleObject(g_async_rel_drained, INFINITE);
 }
 
 void gpu_dump_queues() {

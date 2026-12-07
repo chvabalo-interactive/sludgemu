@@ -122,8 +122,12 @@ static void run_uploads(ConsoleCommandQueue* self, u64 number) {
         gpu_ring_submitted(&self->staging, number);
     }
     // (texture_sync reserved a number whenever it kept anything here)
-    for (u32 i = 0; i < sources.count; i++)
-        gpu_retire(sources.resources[i]);
+    if (sources.count) {
+        IUnknown* objs[TEXTURE_UPLOAD_SOURCES];
+        for (u32 i = 0; i < sources.count; i++)
+            objs[i] = sources.resources[i];
+        gpu_retire_batch(objs, sources.count);
+    }
     if (tu0)
         prof_record(PROF_TEXTURE_UPLOAD, prof_qpc_to_us(prof_now_qpc() - tu0), sources.count, "d3d12",
                     "TextureUploadFallback");
@@ -198,8 +202,12 @@ static bool run_uploads_on_tile_queue() {
     gpu_ring_trim(&g_uploads.scratch);
     gpu_ring_trim(&g_uploads.staging);
     ReleaseSRWLockExclusive(&g_uploads.lock);
-    for (u32 i = 0; i < sources.count; i++)
-        gpu_retire(sources.resources[i]);
+    if (sources.count) {
+        IUnknown* objs[TEXTURE_UPLOAD_SOURCES];
+        for (u32 i = 0; i < sources.count; i++)
+            objs[i] = sources.resources[i];
+        gpu_retire_batch(objs, sources.count);
+    }
     if (tu0)
         prof_record(PROF_TEXTURE_UPLOAD, prof_qpc_to_us(prof_now_qpc() - tu0), sources.count, "d3d12",
                     "TextureUpload");
