@@ -140,6 +140,17 @@ static MemBlock window_extent(const MemBlock& block, u64 address, u64 size) {
 
 // A capture tool (RenderDoc) is loaded: windows are mapped for it (see place_window).
 static bool g_capture_tool;
+// Set after the runtime reports that opening a heap over host memory is unavailable.
+static volatile long g_open_heap_unsupported;
+
+static bool heap_open_failed(HRESULT hr) {
+    if (hr != E_NOTIMPL)
+        return false;
+    if (InterlockedExchange(&g_open_heap_unsupported, 1) == 0)
+        LOG_W("gpu", "opening GPU heaps over title memory is unsupported (a capture tool?): sparse page "
+                     "tables and a coherent mirror are used instead");
+    return true;
+}
 
 // A buffer over [offset, offset + size) of `heap`; takes over the caller's heap reference.
 static ID3D12Resource* place_window(ID3D12Heap* heap, u64 offset, u64 size) {
@@ -205,7 +216,7 @@ static const ChunkWindow* chunk_window(u32 chunk, void* chunk_view, bool open) {
                 w->desktop_address = w->buffer->GetGPUVirtualAddress();
                 gpu_set_name(w->buffer, "window over physical memory chunk %u", chunk);
             }
-        } else {
+        } else if (!heap_open_failed(hr)) {
             gpu_device_lost(hr);
             LOG_E("gpu", "cannot open a GPU heap over physical memory chunk %u (0x%08lx)", chunk,
                   (unsigned long)hr);
@@ -220,6 +231,8 @@ static ID3D12Resource* open_private_window(const MemBlock& block) {
     ID3D12Heap* heap = nullptr;
     HRESULT hr = gpu_device()->OpenExistingHeapFromAddress1(block.host, block.size, IID_PPV_ARGS(&heap));
     if (FAILED(hr)) {
+        if (heap_open_failed(hr))
+            return nullptr;
         gpu_device_lost(hr);
         LOG_E("gpu", "cannot open a GPU heap over title memory %p+0x%llx (0x%08lx)", block.base, block.size,
               (unsigned long)hr);
@@ -243,6 +256,9 @@ static bool translate(u64 address, u64 size, bool quiet, bool open_chunk, bool b
     ReleaseSRWLockShared(&g_windows.lock);
     if (ok)
         return true;
+    // Keep existing translations valid; only new windows are unavailable.
+    if (InterlockedCompareExchange(&g_open_heap_unsupported, 0, 0))
+        return false;
 
     // No translation yet, or one too short: the block may reach further. Mapped frames show up in a block
     // only once their views are backed: a frame already bound just needs its view mapped (no new memory),
