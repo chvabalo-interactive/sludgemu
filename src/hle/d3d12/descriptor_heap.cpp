@@ -119,7 +119,7 @@ static void register_heap(ConsoleDescriptorHeap* heap) {
 // shader-visible resource heap is write-watched in chunks: a write ends a chunk's watch, and the next
 // submission arms it again and mirrors its slots (unchanged ones cost a compare, see mirror_slot). The
 // relocation ring needs none: its tables are mirrored from their slots when used.
-#define HEAP_WATCH_CHUNK  KiB(16)
+#define HEAP_WATCH_CHUNK  KiB(4)
 #define HEAP_WATCH_CLIENT 0x48454150u // "HEAP": the watches' owner (see mem_watch_writes)
 
 static struct {
@@ -853,8 +853,37 @@ static void mirror_native_constant_buffer(ConsoleDescriptorHeap* heap, u32 deskt
 // and no copy was mirrored for a while) leaves a null view of the same kind, and a null view's shadow record.
 // Records never change while they live, so a shader-visible slot that holds one's view keeps it until the
 // slot is written otherwise: noted per slot of resource heaps like constant buffer views.
+struct DescriptorCopyBatch {
+    D3D12_CPU_DESCRIPTOR_HANDLE dst[64];
+    D3D12_CPU_DESCRIPTOR_HANDLE src[64];
+    u32 count;
+};
+
+static void flush_copy_batch(DescriptorCopyBatch* b, D3D12_DESCRIPTOR_HEAP_TYPE type) {
+    if (!b || !b->count)
+        return;
+    if (b->count == 1)
+        gpu_device()->CopyDescriptorsSimple(1, b->dst[0], b->src[0], type);
+    else
+        gpu_device()->CopyDescriptors(b->count, b->dst, nullptr, b->count, b->src, nullptr, type);
+    b->count = 0;
+}
+
+static void push_copy_batch(DescriptorCopyBatch* b, D3D12_DESCRIPTOR_HEAP_TYPE type,
+                            D3D12_CPU_DESCRIPTOR_HANDLE dst, D3D12_CPU_DESCRIPTOR_HANDLE src) {
+    if (!b) {
+        gpu_device()->CopyDescriptorsSimple(1, dst, src, type);
+        return;
+    }
+    b->dst[b->count] = dst;
+    b->src[b->count] = src;
+    b->count++;
+    if (b->count == ARRAY_COUNT(b->dst))
+        flush_copy_batch(b, type);
+}
+
 static void mirror_record_view(ConsoleDescriptorHeap* heap, u32 slot, u32 desktop_index, const u8* console,
-                               u32 type_word, u64 id, u32 rec_epoch) {
+                               u32 type_word, u64 id, u32 rec_epoch, DescriptorCopyBatch* batch) {
     ConsoleDescriptorHeap::NativeView* seen = heap->native ? &heap->native[desktop_index] : nullptr;
     bool same = seen && seen->generation && seen->address == id && seen->records == SEEN_RECORD;
     if (same && rec_epoch != 0 && seen->epoch == rec_epoch) {
@@ -889,16 +918,14 @@ static void mirror_record_view(ConsoleDescriptorHeap* heap, u32 slot, u32 deskto
     }
     D3D12_CPU_DESCRIPTOR_HANDLE dst = {heap->visible_cpu_start + (u64)desktop_index * heap->desktop_stride};
     if (r) {
-        gpu_device()->CopyDescriptorsSimple(1, dst, record_descriptor(t, view_record_index(id)),
-                                            heap->desktop_type);
+        push_copy_batch(batch, heap->desktop_type, dst, record_descriptor(t, view_record_index(id)));
         write_shadow(heap, desktop_index, console, r->key.bits);
     } else {
         LOG_W_ONCE(
             "d3d12",
             "descriptor slot %u of a table copies a view (type word 0x%x) gone since (0x%llx): null view",
             slot, type_word, id);
-        gpu_device()->CopyDescriptorsSimple(1, dst, null_descriptor(heap->desktop_type, type_word),
-                                            heap->desktop_type);
+        push_copy_batch(batch, heap->desktop_type, dst, null_descriptor(heap->desktop_type, type_word));
         write_shadow(heap, desktop_index, console, nullptr);
     }
     if (seen) {
@@ -928,7 +955,8 @@ static u64 slot_fingerprint(const u8* console) {
 // such bytes), and its bytes in the shadow (written when they change). Titles keep data in table slots and
 // leave slots zeroed; a descriptor the title put together itself in a form we don't decode reads as null
 // too, which the warning points out.
-static void mirror_data_slot(ConsoleDescriptorHeap* heap, u32 slot, u32 desktop_index, const u8* console) {
+static void mirror_data_slot(ConsoleDescriptorHeap* heap, u32 slot, u32 desktop_index, const u8* console,
+                             DescriptorCopyBatch* batch = nullptr) {
     ConsoleDescriptorHeap::NativeView* seen = heap->native ? &heap->native[desktop_index] : nullptr;
     u64 fingerprint = heap->shadow_cpu ? slot_fingerprint(console) : 0; // sampler heaps have no shadow
     bool null_view = seen && seen->generation && seen->records == SEEN_DATA;
@@ -945,8 +973,7 @@ static void mirror_data_slot(ConsoleDescriptorHeap* heap, u32 slot, u32 desktop_
                        slot, q0, q1);
         D3D12_CPU_DESCRIPTOR_HANDLE dst = {heap->visible_cpu_start +
                                            (u64)desktop_index * heap->desktop_stride};
-        gpu_device()->CopyDescriptorsSimple(1, dst, null_data_descriptor(heap->desktop_type),
-                                            heap->desktop_type);
+        push_copy_batch(batch, heap->desktop_type, dst, null_data_descriptor(heap->desktop_type));
     }
     write_shadow(heap, desktop_index, console, nullptr);
     if (seen) {
@@ -994,15 +1021,15 @@ void console_descriptor_publish(const DescriptorSlot& slot, u32 count) {
 
 // Mirrors console slot `i` (its bytes copied to `console`) into shader-visible slot `d`.
 static void mirror_slot(ConsoleDescriptorHeap* heap, u32 i, u32 d, const u8* console, u32 window_gen,
-                        u32 rec_epoch) {
+                        u32 rec_epoch, DescriptorCopyBatch* batch) {
     u32 type_word;
     u64 names, address, records;
     if (native_constant_buffer(heap, console, &address, &records))
         mirror_native_constant_buffer(heap, d, console, address, records, window_gen);
     else if (slot_marker(heap, console, &type_word, &names) && (type_word & DESCRIPTOR_MARKER_RECORD))
-        mirror_record_view(heap, i, d, console, type_word, names, rec_epoch);
+        mirror_record_view(heap, i, d, console, type_word, names, rec_epoch, batch);
     else
-        mirror_data_slot(heap, i, d, console);
+        mirror_data_slot(heap, i, d, console, batch);
 }
 
 bool console_descriptor_target(const ConsoleDescriptorHeap* heap, u32 slot, u64* address, char* kind) {
@@ -1053,17 +1080,20 @@ void console_descriptor_mirror(ConsoleDescriptorHeap* heap, u32 first, u32 count
                                                                  : CONSOLE_DESCRIPTOR_SIZE_RESOURCE;
     u32 window_gen = gpu_window_generation();
     u32 rec_epoch = *(const volatile u32*)&record_table(heap->desktop_type)->records.epoch;
+    DescriptorCopyBatch batch = {};
     for (u32 k = 0; k < count; k++) {
         u32 i = first + k, d = desktop_first + k;
         const u8* live = heap->memory + (u64)i * heap->stride;
         for (u32 round = 0; round < 4; round++) {
             u8 console[CONSOLE_DESCRIPTOR_SIZE_RESOURCE] = {};
             memcpy(console, live, bytes);
-            mirror_slot(heap, i, d, console, window_gen, rec_epoch);
+            mirror_slot(heap, i, d, console, window_gen, rec_epoch, &batch);
             if (memcmp(console, live, bytes) == 0)
                 break;
+            flush_copy_batch(&batch, heap->desktop_type);
         }
     }
+    flush_copy_batch(&batch, heap->desktop_type);
 }
 
 // --- relocation ring ---------------------------------------------------------------------------------
