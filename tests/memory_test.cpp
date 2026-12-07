@@ -1483,6 +1483,107 @@ static void test_watch_hash_and_va_index() {
     mem_remove_write_listener(on_write);
 }
 
+static void test_mapped_pages_and_direct_copy() {
+    mem_set_taken_listener(on_taken);
+    MemAddressLimits limits = {};
+
+    // 1. mem_mapped_pages across 70 pages (2 u64 bitmap words) mixing backed, pending, and holes.
+    const u32 total = 70;
+    u8* sparse = (u8*)mem_reserve_placeholder(total * PAGE, limits, 0, PAGE_READWRITE, 0);
+    u8* alias = (u8*)mem_reserve_placeholder(2 * PAGE, limits, 0, PAGE_READWRITE, 0);
+    u64 f[10];
+    CHECK(sparse && alias && mem_physical_alloc(10, f));
+    if (sparse && alias) {
+        CHECK(mem_map_physical(sparse + 0 * PAGE, 3, &f[0]));
+        CHECK(mem_map_physical(sparse + 65 * PAGE, 5, &f[5]));
+        mem_prepare(sparse + 0 * PAGE, 3 * PAGE);
+        mem_prepare(sparse + 65 * PAGE, 5 * PAGE);
+        // Bind f[4] via alias, leave f[3] unbound; map both as pending at pages 63 & 64.
+        CHECK(mem_map_physical(alias, 1, &f[4]));
+        mem_prepare(alias, PAGE);
+        memset(alias, 0x42, PAGE);
+        CHECK(mem_map_physical(sparse + 63 * PAGE, 1, &f[3]));
+        CHECK(mem_map_physical(sparse + 64 * PAGE, 1, &f[4]));
+
+        u64 bm[2] = {~0ull, ~0ull};
+        u64 count = mem_mapped_pages(sparse, total * PAGE, bm);
+        CHECK(count == 10);
+        CHECK(bm[0] == (0x7ull | (1ull << 63)));
+        CHECK(bm[1] == 0x3Full); // bits 0..5 -> pages 64..69
+
+        // Unaligned sub-range spanning pages 63..66 (4 pages: 63, 64, 65, 66 all mapped).
+        u64 sub_bm[1] = {~0ull};
+        u64 sub_count = mem_mapped_pages(sparse + 63 * PAGE + 123, 3 * PAGE + 200, sub_bm);
+        CHECK(sub_count == 4 && sub_bm[0] == 0xFull);
+        CHECK(!mem_physical_bound(f[3])); // querying bitmap must not bind pending frames
+
+        // Ordinary non-placeholder range: every page mapped.
+        u8* ord = (u8*)mem_alloc_virtual(nullptr, 4 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, limits,
+                                         MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS, 0);
+        CHECK(ord != nullptr);
+        if (ord) {
+            u64 ord_bm[1] = {0};
+            CHECK(mem_mapped_pages(ord, 4 * PAGE, ord_bm) == 4 && ord_bm[0] == 0xFull);
+            CHECK(mem_release(ord));
+        }
+
+        // 2. Zero-prepare direct physical copy in mem_copy_mapped():
+        //    pending bound non-taken frames copy directly from linear view without backing MEM_RESERVE,
+        //    while pending bound TAKEN frames still fall back to mem_prepare() + on_taken().
+        u8* p = (u8*)mem_reserve_placeholder(4 * PAGE, limits, 0, PAGE_READWRITE, 0);
+        u64 df[3];
+        CHECK(p && mem_physical_alloc(3, df));
+        if (p) {
+            CHECK(mem_map_physical(alias, 2, &df[0]));
+            mem_prepare(alias, 2 * PAGE);
+            memset(alias + 0 * PAGE, 0xA5, PAGE);
+            memset(alias + 1 * PAGE, 0x5A, PAGE);
+
+            CHECK(mem_map_physical(p + 0 * PAGE, 3, &df[0])); // df[0..1] bound pending, df[2] unbound pending
+            MEMORY_BASIC_INFORMATION mbi = {};
+            CHECK(VirtualQuery(p + 0 * PAGE, &mbi, sizeof(mbi)) && mbi.State == MEM_RESERVE);
+
+            u8* dst = (u8*)malloc(4 * PAGE);
+            CHECK(dst != nullptr);
+            if (dst) {
+                memset(dst, 0xCC, 4 * PAGE);
+                mem_copy_mapped(dst, p, 3 * PAGE, true);
+                CHECK(dst[0 * PAGE + 7] == 0xA5 && dst[1 * PAGE - 1] == 0xA5);
+                CHECK(dst[1 * PAGE + 7] == 0x5A && dst[2 * PAGE - 1] == 0x5A);
+                CHECK(dst[2 * PAGE + 7] == 0x00 && dst[3 * PAGE - 1] == 0x00);
+                CHECK(dst[3 * PAGE] == 0xCC);
+                // Direct copy must NOT back p[0..1] (still MEM_RESERVE) and must NOT bind df[2].
+                CHECK(VirtualQuery(p + 0 * PAGE, &mbi, sizeof(mbi)) && mbi.State == MEM_RESERVE);
+                CHECK(VirtualQuery(p + 1 * PAGE, &mbi, sizeof(mbi)) && mbi.State == MEM_RESERVE);
+                CHECK(!mem_physical_bound(df[2]));
+
+                // Unaligned slice inside pending bound frame copies exact bytes without backing.
+                memset(dst, 0x11, 4 * PAGE);
+                mem_copy_mapped(dst, p + 123, PAGE, false);
+                CHECK(dst[0] == 0xA5 && dst[PAGE - 124] == 0xA5 && dst[PAGE - 123] == 0x5A &&
+                      dst[PAGE - 1] == 0x5A);
+                CHECK(VirtualQuery(p + 0 * PAGE, &mbi, sizeof(mbi)) && mbi.State == MEM_RESERVE);
+
+                // Taken pending bound frame MUST fall back to mem_prepare + on_taken VEH handler.
+                g_taken_calls = 0;
+                g_taken_value = 0x7E;
+                CHECK(mem_take_pages(alias + 1 * PAGE, PAGE));
+                memset(dst, 0x22, PAGE);
+                mem_copy_mapped(dst, p + 1 * PAGE, PAGE, false);
+                CHECK(g_taken_calls == 1 && dst[0] == 0x7E && dst[PAGE - 1] == 0x7E);
+                free(dst);
+            }
+            CHECK(mem_release(p));
+            mem_physical_free(3, df);
+        }
+
+        CHECK(mem_release(alias));
+        CHECK(mem_release(sparse));
+    }
+    mem_physical_free(10, f);
+    mem_set_taken_listener(nullptr);
+}
+
 void test_xapu_decode();
 void test_xapu_convert();
 void test_xdsp();
@@ -1556,6 +1657,7 @@ int main(int argc, char** argv) {
     test_backing_host_ptr();
     test_frame_aliases_many();
     test_watch_hash_and_va_index();
+    test_mapped_pages_and_direct_copy();
     test_device_writes();
     test_shared_tiles();
     test_tile_classes();

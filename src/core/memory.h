@@ -183,9 +183,15 @@ bool mem_is_mapped(const void* addr, u64 size);
 // Whether any page of [addr, addr + size) is tracked and has memory: committed, or mapped frames.
 bool mem_any_mapped(const void* addr, u64 size);
 
+// Fills `bitmap` (at least `((ALIGN_UP((u64)addr + size, MEM_PAGE_SIZE) - ALIGN_DOWN((u64)addr, MEM_PAGE_SIZE)) / MEM_PAGE_SIZE + 63) / 64`
+// words) with 1 bit per MEM_PAGE_SIZE page overlapping [addr, addr + size): bit `i` is set iff page `i`
+// is tracked and has memory (committed, or mapped frame). Returns the number of mapped pages.
+u64 mem_mapped_pages(const void* addr, u64 size, u64* bitmap);
+
 // Copies [src, src + size) of title memory into `dst` in coalesced contiguous runs: pending unbound
-// frames read as zero without backing them, unmapped bytes are zeroed when `zero_unmapped` is true
-// (left untouched otherwise), and memory locks are never held during reads/copies.
+// frames read as zero without backing them, pending bound non-taken frames copy directly from physical
+// memory without backing them, unmapped bytes are zeroed when `zero_unmapped` is true (left untouched
+// otherwise), and memory locks are never held across faults or title-address reads.
 void mem_copy_mapped(u8* dst, const void* src, u64 size, bool zero_unmapped);
 
 // Whether any page of [addr, addr + size) shows a frame that isn't bound to memory yet (see

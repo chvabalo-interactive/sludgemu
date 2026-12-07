@@ -1403,6 +1403,17 @@ void tracking_frame_freed(u32 id) {
     }
 }
 
+bool tracking_frame_taken(u32 id) {
+    if (!g_track.taken || !g_track.frame_counts)
+        return false;
+    const volatile u16* c = &g_track.frame_counts[(u64)id * FRAME_HOST_PAGES];
+    for (u32 p = 0; p < FRAME_HOST_PAGES; p++) {
+        if (c[p] & TAKEN)
+            return true;
+    }
+    return false;
+}
+
 // --- faults ------------------------------------------------------------------------------------------
 
 // Whether watches or traps protect the host page at canonical address `key`. Range lock and tracking

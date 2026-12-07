@@ -38,6 +38,7 @@ enum UnitFlags {
     UNIT_HOST = 1 << 6,      // its CPU copy has an address of ours too (a frame, a section page): takeable
     UNIT_FRESH = 1 << 7,     // its tile holds nothing written yet
     UNIT_RETURNING = 1 << 8, // nothing maps its tile, which is taken: copied back, then freed (see Return)
+    UNIT_GPU_LOCAL = 1 << 9, // MEM_RANGE_GPU_LOCAL (write-combined graphics memory)
 };
 
 // The page tables' write watches, apart from other clients' over the same memory.
@@ -81,6 +82,8 @@ struct Counters {
     u64 wait_us;       // how long they waited
     u64 wait_timeouts; // waits that gave up
     u64 whole_pages;   // pages uploaded whole
+    u64 whole_gpu_local;
+    u64 whole_frame;
     u64 changed_pages; // pages uploaded as their changed dwords
     u64 changed_dwords;
     u64 changed_runs;
@@ -349,12 +352,55 @@ static Unit* unit_at(u64 va, const MemRange& range, bool create, u64* key) {
 static Unit* tiled_unit_at(u64 va, u64* key);
 
 // Whether what backs any page of [address, address + size) has a tile: the GPU's copy of it is in video
-// memory, whichever segment or address it was reached through. Page tables lock held.
+// memory, whichever segment or address it was reached through. Read-only: safe under shared g_pt.lock.
 static bool range_tiled(u64 address, u64 size) {
-    for (u64 va = ALIGN_DOWN(address, MEM_PAGE_SIZE); va < address + size; va += MEM_PAGE_SIZE) {
-        u64 key = 0;
-        if (tiled_unit_at(va, &key))
-            return true;
+    u64 va = ALIGN_DOWN(address, MEM_PAGE_SIZE);
+    u64 end = address + size;
+    u64 pfns[256];
+    while (va < end) {
+        MemRange range;
+        if (!mem_query_range((const void*)va, &range)) {
+            va += MEM_PAGE_SIZE;
+            continue;
+        }
+        u64 range_end = (u64)range.base + range.size;
+        u64 stop = end < range_end ? end : range_end;
+        if (!(range.flags & (MEM_RANGE_GPU | MEM_RANGE_PLACEHOLDER))) {
+            va = ALIGN_UP(stop, MEM_PAGE_SIZE);
+            continue;
+        }
+        if (range.flags & MEM_RANGE_PLACEHOLDER) {
+            while (va < stop) {
+                u64 rem_pages = ((stop - va) + MEM_PAGE_SIZE - 1) >> MEM_PAGE_SHIFT;
+                u64 batch = rem_pages < ARRAY_COUNT(pfns) ? rem_pages : ARRAY_COUNT(pfns);
+                if (!mem_frames_at((const void*)va, batch, pfns)) {
+                    va = ALIGN_UP(stop, MEM_PAGE_SIZE);
+                    break;
+                }
+                for (u64 i = 0; i < batch; i++) {
+                    if (pfns[i] == MEM_INVALID_PFN)
+                        continue;
+                    u64 id = pfns[i] >> MEM_PAGE_NUMBER_SHIFT;
+                    if (id < g_pt.frame_count && g_pt.frames[id].tile != GPU_NO_TILE)
+                        return true;
+                }
+                va += batch << MEM_PAGE_SHIFT;
+            }
+        } else {
+            SectionUnits* s = find_section(va);
+            if (s) {
+                u64 first_p = (va - s->base) >> MEM_PAGE_SHIFT;
+                u64 last_p = ((stop - s->base) + MEM_PAGE_SIZE - 1) >> MEM_PAGE_SHIFT;
+                u64 sec_pages = s->size >> MEM_PAGE_SHIFT;
+                if (last_p > sec_pages)
+                    last_p = sec_pages;
+                for (u64 p = first_p; p < last_p; p++) {
+                    if (s->units[p].tile != GPU_NO_TILE)
+                        return true;
+                }
+            }
+            va = ALIGN_UP(stop, MEM_PAGE_SIZE);
+        }
     }
     return false;
 }
@@ -504,11 +550,16 @@ static bool resolve_page(u32 index, u32 page, bool writable) {
         // the GPU read through another): watching and taking go by the frame, and cover those.
         bool cpu = (range.flags & MEM_RANGE_CPU_ACCESS) || (key & FRAME_KEY);
         bool host = (key & FRAME_KEY) || (range.flags & MEM_RANGE_SECTION);
-        u->flags = (u->flags & ~(UNIT_TAKEN | UNIT_WATCHED | UNIT_CPU | UNIT_HOST | UNIT_RETURNING)) |
-                   UNIT_DIRTY | UNIT_FRESH | (cpu ? UNIT_CPU : 0) | (host ? UNIT_HOST : 0);
+        bool gpu_local = (range.flags & MEM_RANGE_GPU_LOCAL) != 0;
+        u->flags = (u->flags & ~(UNIT_TAKEN | UNIT_WATCHED | UNIT_CPU | UNIT_HOST | UNIT_RETURNING | UNIT_GPU_LOCAL)) |
+                   UNIT_DIRTY | UNIT_FRESH | (cpu ? UNIT_CPU : 0) | (host ? UNIT_HOST : 0) |
+                   (gpu_local ? UNIT_GPU_LOCAL : 0);
         list_unit(u, key);
-    } else if ((u->flags & UNIT_CPU) && !(u->flags & UNIT_WATCHED)) {
-        list_unit(u, key); // its watch ended unseen (other frames were mapped where it was): armed again
+    } else {
+        if (range.flags & MEM_RANGE_GPU_LOCAL)
+            u->flags |= UNIT_GPU_LOCAL;
+        if ((u->flags & UNIT_CPU) && !(u->flags & UNIT_WATCHED))
+            list_unit(u, key); // its watch ended unseen (other frames were mapped where it was): armed again
     }
     if (writable && !read_only)
         mark_writable(u, key);
@@ -674,14 +725,14 @@ bool gpu_translate_current(u64 address, u64 size, GpuAddress* out) {
         u64 segment_base = index << PT_SEGMENT_SHIFT;
         u32 first = (u32)((address - segment_base) >> MEM_PAGE_SHIFT);
         u32 last = (u32)((address + size - 1 - segment_base) >> MEM_PAGE_SHIFT);
-        AcquireSRWLockExclusive(&g_pt.lock); // looking units up may note where frames show
+        AcquireSRWLockShared(&g_pt.lock);
         const Segment& s = g_pt.segments[index];
         for (u32 p = first; s.buffer && !tiled && p <= last; p++) {
             u32 entry = page_entry(&g_pt.entries, (u32)index, p);
             tiled = pt_entry_mapped(entry) || (entry & PT_ENTRY_VALUE) == PT_ENTRY_STALE;
         }
         tiled = tiled || range_tiled(address, size);
-        ReleaseSRWLockExclusive(&g_pt.lock);
+        ReleaseSRWLockShared(&g_pt.lock);
     }
     if (tiled)
         return gpu_translate(address, size, GPU_READ, out);
@@ -1198,6 +1249,10 @@ static bool record_upload_slice(ID3D12GraphicsCommandList* list, u32 start, u32 
             list->CopyBufferRegion(g_pt.pool_view, dst, g_pt.staging.buffer, at, GPU_TILE_SIZE);
             at += GPU_TILE_SIZE;
             g_pt.counters.whole_pages++;
+            if (up.key & FRAME_KEY)
+                g_pt.counters.whole_frame++;
+            if (unit_of(up.key)->flags & UNIT_GPU_LOCAL)
+                g_pt.counters.whole_gpu_local++;
             recorded = true;
             continue;
         }
@@ -1521,12 +1576,13 @@ static void report(const Counters& now, const Counters& then, u64 ms, u32 snapsh
     LOG_I("gpu",
           "page tables, last %.0f s: %llu pages copied back (%.1f/s) after %llu CPU faults on taken pages, "
           "%llu of them waited for GPU work (%llu ms, %llu gave up); %llu CPU writes ended watches; "
-          "uploads: %llu whole pages, %llu pages as changed dwords (%llu dwords in %llu runs); %llu pages "
+          "uploads: %llu whole pages (gpu_local %llu, frames %llu), %llu pages as changed dwords (%llu dwords in %llu runs); %llu pages "
           "GPU write views reach are GPU read-only; snapshots %llu MiB",
           seconds, now.downloads - then.downloads, (double)(now.downloads - then.downloads) / seconds,
           now.taken_faults - then.taken_faults, now.waited - then.waited, (now.wait_us - then.wait_us) / 1000,
           now.wait_timeouts - then.wait_timeouts, now.watch_faults - then.watch_faults,
-          now.whole_pages - then.whole_pages, now.changed_pages - then.changed_pages,
+          now.whole_pages - then.whole_pages, now.whole_gpu_local - then.whole_gpu_local,
+          now.whole_frame - then.whole_frame, now.changed_pages - then.changed_pages,
           now.changed_dwords - then.changed_dwords, now.changed_runs - then.changed_runs,
           now.clipped - then.clipped, ((u64)snapshots * GPU_TILE_SIZE) >> 20);
 }

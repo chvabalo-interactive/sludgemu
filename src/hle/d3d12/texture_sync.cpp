@@ -1190,8 +1190,23 @@ static void count_mapped(TextureTiles* t, const TileGroup& g, s32 change) {
 // whose mappings change is kept in `sources`, so it outlives the change even if it is retired before the
 // change is counted (the list's submission comes after it). Returns whether any group is mapped. Sync
 // lock held.
+static bool bitmap_all_set(const u64* bm, u64 lo, u64 hi) {
+    while (lo < hi) {
+        u64 word = lo >> 6;
+        u32 bit = (u32)(lo & 63);
+        u64 rem = hi - lo;
+        u32 width = (u32)(rem < (64u - bit) ? rem : (64u - bit));
+        u64 mask = width == 64 ? ~0ull : (((1ull << width) - 1ull) << bit);
+        if ((bm[word] & mask) != mask)
+            return false;
+        lo += width;
+    }
+    return true;
+}
+
 static bool update_tiles(TextureUploadSources* sources, SyncEntry& e, ID3D12Resource* texture,
-                         bool all_mapped, bool any_mapped) {
+                         bool all_mapped, bool any_mapped, const u64* mapped_bm = nullptr,
+                         u64 bm_base_page = 0, u64 bm_pages = 0) {
     TextureTiles* t = e.tiles;
     bool any = false, changed = false, point_taken = false;
     GpuRetirePoint point; // for the unmappings, taken at the first
@@ -1202,8 +1217,21 @@ static bool update_tiles(TextureUploadSources* sources, SyncEntry& e, ID3D12Reso
         TileGroup& g = t->groups[i];
         bool packed = g.count > 1 || g.at.Subresource % t->mips >= t->standard_mips;
         bool viewed = packed || e.resource->first_mip + g.at.Subresource % t->mips >= first_mip;
-        bool want =
-            viewed && any_mapped && (all_mapped || mem_is_mapped((const void*)(e.start + g.source), g.source_size));
+        bool group_mapped = all_mapped;
+        if (!group_mapped && viewed && any_mapped) {
+            if (!g.source_size) {
+                group_mapped = true;
+            } else if (mapped_bm) {
+                u64 g_first = ((e.start + g.source) >> MEM_PAGE_SHIFT) - bm_base_page;
+                u64 g_last = ((e.start + g.source + g.source_size - 1) >> MEM_PAGE_SHIFT) - bm_base_page + 1;
+                group_mapped = g_first <= g_last && g_last <= bm_pages
+                                   ? bitmap_all_set(mapped_bm, g_first, g_last)
+                                   : mem_is_mapped((const void*)(e.start + g.source), g.source_size);
+            } else {
+                group_mapped = mem_is_mapped((const void*)(e.start + g.source), g.source_size);
+            }
+        }
+        bool want = viewed && any_mapped && group_mapped;
         if (want != g.mapped) {
             u32* tiles = &t->tiles[g.first];
             if (want) {
@@ -1467,9 +1495,22 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
             continue;
         }
         // Partly mapped textures are loaded too: the GPU reads what is mapped, and mapping more pages
-        // marks the texture again.
-        bool mapped = mem_is_mapped((const void*)e.start, e.end - e.start);
-        bool any_mapped = mapped || mem_any_mapped((const void*)e.start, e.end - e.start);
+        // marks the texture again. One batched bitmap covers up to 256 MiB and feeds update_tiles().
+        u64 e_size = e.end - e.start;
+        u64 bm_base = e.start >> MEM_PAGE_SHIFT;
+        u64 bm_pages = e_size ? (((e.end - 1) >> MEM_PAGE_SHIFT) - bm_base + 1) : 0;
+        u64 mapped_bm[64];
+        const u64* bm_ptr = nullptr;
+        bool mapped, any_mapped;
+        if (bm_pages && bm_pages <= ARRAY_COUNT(mapped_bm) * 64) {
+            u64 mapped_count = mem_mapped_pages((const void*)e.start, e_size, mapped_bm);
+            mapped = mapped_count == bm_pages;
+            any_mapped = mapped_count != 0;
+            bm_ptr = mapped_bm;
+        } else {
+            mapped = mem_is_mapped((const void*)e.start, e_size);
+            any_mapped = mapped || mem_any_mapped((const void*)e.start, e_size);
+        }
         // Never filled, and a GPU copy into it is coming: loaded anyway, with zeros for memory that isn't
         // mapped, so what the copy doesn't write isn't what its place in the tile pool held (reserved
         // textures read zeros from tiles without memory already).
@@ -1519,7 +1560,7 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
         if (e.resource->reserved) {
             if (!e.tiles)
                 e.tiles = make_tiles(e, texture);
-            if (!e.tiles || !update_tiles(sources, e, texture, mapped, any_mapped)) {
+            if (!e.tiles || !update_tiles(sources, e, texture, mapped, any_mapped, bm_ptr, bm_base, bm_pages)) {
                 if (traced)
                     LOG_I("d3d12", "texture trace: %p has no tile with memory", (void*)e.resource);
                 continue;
@@ -1568,11 +1609,12 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
             mark_entry_dirty_locked(*loads[l].entry);
         load_count = 0;
     }
+    u64 r_alloc = prof ? prof_now_qpc() : 0;
     if (!load_count) {
         if (prof) {
-            u64 r2 = prof_now_qpc();
             prof_record(PROF_TS_REC_SCAN, prof_qpc_to_us(r1 - r0), 0);
-            prof_record(PROF_TS_REC_STAGE, prof_qpc_to_us(r2 - r1), total + staged_total);
+            prof_record(PROF_TS_REC_STAGE, prof_qpc_to_us(r_alloc - r1), total + staged_total);
+            prof_record(PROF_TS_REC_ALLOC, prof_qpc_to_us(r_alloc - r1), total + staged_total);
         }
         return copied;
     }
@@ -1591,6 +1633,7 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
             ld.source = staging->address + staged_base + ld.staged;
         }
     }
+    u64 r_copy = prof ? prof_now_qpc() : 0;
 
     // Detile everything into the ring, then copy it into the textures.
     scratch_barrier(list, scratch->buffer, D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_ACCESS_NO_ACCESS,
@@ -1632,6 +1675,9 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
         u64 r2 = prof_now_qpc();
         prof_record(PROF_TS_REC_SCAN, prof_qpc_to_us(r1 - r0), load_count);
         prof_record(PROF_TS_REC_STAGE, prof_qpc_to_us(r2 - r1), total + staged_total);
+        prof_record(PROF_TS_REC_ALLOC, prof_qpc_to_us(r_alloc - r1), total + staged_total);
+        prof_record(PROF_TS_REC_COPY, prof_qpc_to_us(r_copy - r_alloc), staged_total);
+        prof_record(PROF_TS_REC_CMD, prof_qpc_to_us(r2 - r_copy), copy_count);
     }
     return true;
 }

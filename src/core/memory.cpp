@@ -738,6 +738,81 @@ bool mem_any_mapped(const void* addr, u64 size) {
     return any;
 }
 
+static void bitmap_set_range(u64* bm, u64 lo, u64 hi) {
+    while (lo < hi) {
+        u64 word = lo >> 6;
+        u32 bit = (u32)(lo & 63);
+        u64 rem = hi - lo;
+        u32 width = (u32)(rem < (64u - bit) ? rem : (64u - bit));
+        u64 mask = width == 64 ? ~0ull : (((1ull << width) - 1ull) << bit);
+        bm[word] |= mask;
+        lo += width;
+    }
+}
+
+u64 mem_mapped_pages(const void* addr, u64 size, u64* bitmap) {
+    if (!size)
+        return 0;
+    const u8* base = (const u8*)ALIGN_DOWN((u64)addr, MEM_PAGE_SIZE);
+    const u8* p = (const u8*)addr;
+    const u8* end = p + size;
+    u64 page_count = ((u64)(end - base) + MEM_PAGE_SIZE - 1) >> MEM_PAGE_SHIFT;
+    u64 words = (page_count + 63) >> 6;
+    memset(bitmap, 0, (usize)(words * sizeof(u64)));
+    u64 mapped = 0;
+    AcquireSRWLockShared(&g_mem.range_lock);
+    AcquireSRWLockShared(&g_mem.phys_lock);
+    while (p < end) {
+        RangeSlot* s = find_range_locked(p);
+        if (!s) {
+            p = next_range_base_locked(p, end);
+            continue;
+        }
+        const u8* range_end = s->info.base + s->info.size;
+        const u8* stop = end < range_end ? end : range_end;
+        u64 bm_offset = (u64)(p - base) >> MEM_PAGE_SHIFT;
+        if (!(s->info.flags & MEM_RANGE_PLACEHOLDER)) {
+            u64 hi;
+            if (stop == end || (((u64)stop) & (MEM_PAGE_SIZE - 1)) == 0)
+                hi = ((u64)(stop - base) + MEM_PAGE_SIZE - 1) >> MEM_PAGE_SHIFT;
+            else
+                hi = (u64)(stop - base) >> MEM_PAGE_SHIFT;
+            if (hi > bm_offset) {
+                bitmap_set_range(bitmap, bm_offset, hi);
+                mapped += hi - bm_offset;
+            }
+            p = stop < end ? (const u8*)ALIGN_UP((u64)stop, MEM_PAGE_SIZE) : stop;
+            continue;
+        }
+        u32 first = (u32)((u64)(p - s->info.base) >> MEM_PAGE_SHIFT);
+        u32 last = (u32)(((u64)(stop - s->info.base) + MEM_PAGE_SIZE - 1) >> MEM_PAGE_SHIFT);
+        u32 page = first;
+        for (u32 r = region_find(s, first); page < last; r++) {
+            u32 reg_end = region_end(s, r);
+            u32 seg_end = reg_end < last ? reg_end : last;
+            if (s->regions[r].pfn != REGION_PLACEHOLDER) {
+                u64 lo = bm_offset + (u64)(page - first);
+                u64 hi = bm_offset + (u64)(seg_end - first);
+                bitmap_set_range(bitmap, lo, hi);
+                mapped += hi - lo;
+            } else if (s->pending) {
+                for (u32 pg = page; pg < seg_end; pg++) {
+                    if (s->pending[pg] != MEM_INVALID_PFN) {
+                        u64 bit = bm_offset + (u64)(pg - first);
+                        bitmap[bit >> 6] |= 1ull << (bit & 63);
+                        mapped++;
+                    }
+                }
+            }
+            page = seg_end;
+        }
+        p = stop;
+    }
+    ReleaseSRWLockShared(&g_mem.phys_lock);
+    ReleaseSRWLockShared(&g_mem.range_lock);
+    return mapped;
+}
+
 enum CopyRunKind : u8 {
     COPY_RUN_SKIP = 0,
     COPY_RUN_ZERO = 1,
@@ -779,6 +854,7 @@ void mem_copy_mapped(u8* dst, const void* src, u64 size, bool zero_unmapped) {
 
     while (at < end) {
         u32 run_count = 0;
+        u64 direct_bytes = 0;
         AcquireSRWLockShared(&g_mem.range_lock);
         AcquireSRWLockShared(&g_mem.phys_lock);
         while (at < end) {
@@ -843,6 +919,19 @@ void mem_copy_mapped(u8* dst, const void* src, u64 size, bool zero_unmapped) {
                     } else if (g_mem.id_to_real[id] == MEM_INVALID_PFN) {
                         kind = COPY_RUN_ZERO;
                     } else {
+                        u32 real = g_mem.id_to_real[id];
+                        if (!tracking_frame_taken(id)) {
+                            u64 page_off = (u64)(at - s->info.base) & (MEM_PAGE_SIZE - 1);
+                            u64 chunk = (u64)(p_stop - at);
+                            memcpy(dst + (at - start_ptr), real_ptr(real) + page_off, (usize)chunk);
+                            at = p_stop;
+                            direct_bytes += chunk;
+                            if (direct_bytes >= MiB(1)) {
+                                full = true;
+                                break;
+                            }
+                            continue;
+                        }
                         kind = COPY_RUN_COPY;
                         need_prep = true;
                     }
