@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "gpu/formats.h"
+#include "hle/fidelityfx/texture_handoff.h"
 #include "test.h"
 
 // The device factory and debug class ids are defined by depth_twins_test.cpp (initguid.h there).
@@ -150,7 +151,7 @@ static void srgb_barrier(ID3D12GraphicsCommandList7* list, ID3D12Resource* textu
 
 // Clears the texture through `clear_uav` (else through the sRGB render target view) to 0.5 and reads texel
 // (0, 0) back; false if the GPU didn't run it.
-static bool srgb_clear_and_read(SrgbGpu& g, bool clear_uav, u32* texel) {
+static bool srgb_clear_and_read(SrgbGpu& g, bool clear_uav, u32* texel, bool legacy = false) {
     const f32 half[4] = {0.5f, 0.5f, 0.5f, 0.5f};
     D3D12_BARRIER_LAYOUT layout =
         clear_uav ? D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS : D3D12_BARRIER_LAYOUT_RENDER_TARGET;
@@ -160,6 +161,15 @@ static bool srgb_clear_and_read(SrgbGpu& g, bool clear_uav, u32* texel) {
         clear_uav ? D3D12_BARRIER_ACCESS_UNORDERED_ACCESS : D3D12_BARRIER_ACCESS_RENDER_TARGET;
     srgb_barrier(g.list, g.texture, D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_ACCESS_NO_ACCESS,
                  D3D12_BARRIER_LAYOUT_UNDEFINED, sync, access, layout);
+    const FfxTextureHandoff handoff = {g.texture, layout, access};
+    D3D12_RESOURCE_BARRIER legacy_transition = {};
+    if (legacy) {
+        ffx_texture_handoff(g.list, &handoff, 1, true);
+        legacy_transition.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        legacy_transition.Transition = {g.texture, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                        D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+        g.list->ResourceBarrier(1, &legacy_transition);
+    }
     if (clear_uav) {
         ID3D12DescriptorHeap* heaps[] = {g.visible};
         g.list->SetDescriptorHeaps(1, heaps);
@@ -168,6 +178,13 @@ static bool srgb_clear_and_read(SrgbGpu& g, bool clear_uav, u32* texel) {
                                               nullptr);
     } else {
         g.list->ClearRenderTargetView(g.rtvs->GetCPUDescriptorHandleForHeapStart(), half, 0, nullptr);
+    }
+    if (legacy) {
+        legacy_transition.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        legacy_transition.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+        g.list->ResourceBarrier(1, &legacy_transition);
+        ffx_texture_handoff(g.list, &handoff, 1, false);
+        sync = D3D12_BARRIER_SYNC_ALL;
     }
     srgb_barrier(g.list, g.texture, sync, access, layout, D3D12_BARRIER_SYNC_COPY,
                  D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_LAYOUT_COPY_SOURCE);
@@ -292,6 +309,13 @@ static void test_gpu() {
     CHECK(errors == 0);
     printf("srgb uav: typeless texture with sRGB views and UNORM UAV views %s, debug layer errors %u\n",
            ran && ran_rtv && plain && srgb ? "work" : "FAILED", errors);
+    u32 legacy_texel = 0;
+    CHECK(srgb_clear_and_read(g, true, &legacy_texel, true));
+    CHECK(legacy_texel == texel);
+    errors = srgb_debug_errors(g);
+    CHECK(errors == 0);
+    printf("texture handoff: legacy UAV clear through enhanced COMMON transitions, debug layer errors %u\n",
+           errors);
     srgb_gpu_release(g);
 }
 

@@ -372,6 +372,28 @@ static void zero_fresh(const TargetTexture* t) {
         D3D12_BARRIER_GROUP group = {D3D12_BARRIER_TYPE_TEXTURE, g_targets.zeroed_count};
         group.pTextureBarriers = g_targets.zeroed;
         list->Barrier(1, &group);
+        // Packed tails are not legal CopyTiles destinations. Their fresh tiles cover the whole
+        // tail, so copy each complete mip using a linear footprint over the same zero buffer.
+        D3D12_RESOURCE_DESC desc = {};
+        bool have_desc = false;
+        for (u32 i = 0; i < g_targets.zeroed_count; i++) {
+            const auto& sub = g_targets.zeroed[i].Subresources;
+            if (sub.IndexOrFirstMipLevel < t->standard_mips)
+                continue;
+            if (!have_desc) {
+                desc = t->texture->GetDesc();
+                have_desc = true;
+            }
+            u32 first = sub.FirstArraySlice * t->mips + sub.IndexOrFirstMipLevel;
+            for (u32 m = 0; m < sub.NumMipLevels; m++) {
+                D3D12_TEXTURE_COPY_LOCATION src = {g_targets.zeros, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+                gpu_device()->GetCopyableFootprints(&desc, first + m, 1, 0, &src.PlacedFootprint, nullptr,
+                                                   nullptr, nullptr);
+                D3D12_TEXTURE_COPY_LOCATION dst = {t->texture, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+                dst.SubresourceIndex = first + m;
+                list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+            }
+        }
         for (u32 i = 0; i < g_targets.fresh_count; i++) {
             const TileRun& run = g_targets.fresh[i];
             const TargetRegion& r = t->regions[run.region];
@@ -463,6 +485,8 @@ static void resolve(TargetTexture* t) {
         const TargetRegion& r = t->regions[ri];
         bool kept = false;
         u32 fresh_before = g_targets.fresh_count;
+        bool packed = r.subresource % t->mips >= t->standard_mips;
+        u32 packed_fresh = 0;
         for (u32 n = r.first; n < r.first + r.count; n++) {
             u64 key = keys[n];
             if (key == t->keys[n] && t->tiles[n] != GPU_NO_TILE)
@@ -472,8 +496,12 @@ static void resolve(TargetTexture* t) {
             bool tile_kept = false;
             u32 tile = acquire_tile(&key, &tile_kept);
             kept = kept || tile_kept;
-            if (!t->resolved && tile != GPU_NO_TILE && !tile_kept)
-                add_fresh(ri, n);
+            if (!t->resolved && tile != GPU_NO_TILE && !tile_kept) {
+                if (packed)
+                    packed_fresh++;
+                else
+                    add_fresh(ri, n);
+            }
             if (t->writer && key != t->keys[n]) {
                 hold_key(t, t->keys[n], false);
                 hold_key(t, key, true);
@@ -491,7 +519,8 @@ static void resolve(TargetTexture* t) {
         // region shares tiles (`kept`) can't discard without clobbering the aliased texture, and D3D12
         // forbids CopyTiles on an uninitialized target subresource without a discard, so skip zeroing it.
         bool discard = !t->initialized && !kept;
-        bool zeroed = g_targets.fresh_count != fresh_before;
+        // A partial tail copy would overwrite shared data (or touch an incompletely mapped tail).
+        bool zeroed = packed ? packed_fresh == r.count : g_targets.fresh_count != fresh_before;
         if (zeroed && ((!t->initialized && !discard) || !(g_targets.zeros && add_zeroed(t, r, discard)))) {
             g_targets.fresh_count = fresh_before; // its tiles keep old contents
             zeroed = false;
@@ -563,6 +592,20 @@ static TargetTexture* make_texture(ConsoleResource* r, ID3D12Resource* texture, 
     D3D12_TILE_SHAPE shape = {};
     gpu_device()->GetResourceTiling(texture, &total, &packed, &shape, &tiling_count, 0, tilings);
     u32 standard = packed.NumStandardMips < mips ? packed.NumStandardMips : mips;
+    // Where a packed mip's linear footprint doesn't fit our shared zero buffer, use the whole
+    // texture path instead of recording an out-of-bounds copy. All slices have identical footprints.
+    if (standard < mips) {
+        D3D12_RESOURCE_DESC desc = texture->GetDesc();
+        for (u32 m = standard; m < mips; m++) {
+            u64 bytes = UINT64_MAX;
+            gpu_device()->GetCopyableFootprints(&desc, m, 1, 0, nullptr, nullptr, nullptr, &bytes);
+            if (bytes <= (u64)ZERO_TILES * GPU_TILE_SIZE)
+                continue;
+            LOG_W_ONCE("d3d12", "a packed render target mip exceeds the zero buffer; such textures are whole");
+            free(tilings);
+            return nullptr;
+        }
+    }
     u32 region_count = slices * (standard + (standard < mips ? 1 : 0));
     usize bytes = sizeof(TargetTexture) + region_count * sizeof(TargetRegion) +
                   (usize)total * (sizeof(u64) + sizeof(u32));

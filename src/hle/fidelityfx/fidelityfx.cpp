@@ -22,10 +22,12 @@
 #include "common/log.h"
 #include "common/types.h"
 #include "gpu/gpu.h"
+#include "hle/d3d12/barriers.h"
 #include "hle/d3d12/command_list.h"
 #include "hle/d3d12/d3d12_objects.h"
 #include "hle/d3d12/texture_sync.h"
 #include "hle/hle.h"
+#include "hle/fidelityfx/texture_handoff.h"
 
 // Legacy Xbox console backend descriptor ID seen in title chains.
 #define FFX_DESC_CONSOLE_BACKEND 0x1000002ull
@@ -176,35 +178,38 @@ static const FfxHost* ffx_host() {
     return g_host.ready ? &g_host : nullptr;
 }
 
-static bool map_host_state(u32 ffx_state, u32* d3d_state) {
+static bool map_host_state(u32 ffx_state, D3D12_BARRIER_LAYOUT* layout, D3D12_BARRIER_ACCESS* access) {
     switch (ffx_state) {
     case FFX_API_RESOURCE_STATE_COMMON:
     case FFX_API_RESOURCE_STATE_PRESENT:
-        *d3d_state = 0; // D3D12_RESOURCE_STATE_COMMON
+        *layout = D3D12_BARRIER_LAYOUT_COMMON;
+        *access = D3D12_BARRIER_ACCESS_COMMON;
         return true;
     case FFX_API_RESOURCE_STATE_UNORDERED_ACCESS:
-        *d3d_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        *layout = D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS;
+        *access = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
         return true;
     case FFX_API_RESOURCE_STATE_COMPUTE_READ:
-        *d3d_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-        return true;
     case FFX_API_RESOURCE_STATE_PIXEL_READ:
-        *d3d_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-        return true;
     case FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ:
-        *d3d_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        *layout = D3D12_BARRIER_LAYOUT_SHADER_RESOURCE;
+        *access = D3D12_BARRIER_ACCESS_SHADER_RESOURCE;
         return true;
     case FFX_API_RESOURCE_STATE_COPY_SRC:
-        *d3d_state = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        *layout = D3D12_BARRIER_LAYOUT_COPY_SOURCE;
+        *access = D3D12_BARRIER_ACCESS_COPY_SOURCE;
         return true;
     case FFX_API_RESOURCE_STATE_COPY_DEST:
-        *d3d_state = D3D12_RESOURCE_STATE_COPY_DEST;
+        *layout = D3D12_BARRIER_LAYOUT_COPY_DEST;
+        *access = D3D12_BARRIER_ACCESS_COPY_DEST;
         return true;
     case FFX_API_RESOURCE_STATE_RENDER_TARGET:
-        *d3d_state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        *layout = D3D12_BARRIER_LAYOUT_RENDER_TARGET;
+        *access = D3D12_BARRIER_ACCESS_RENDER_TARGET;
         return true;
     case FFX_API_RESOURCE_STATE_DEPTH_ATTACHMENT:
-        *d3d_state = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+        *layout = D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE;
+        *access = D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE;
         return true;
     default:
         return false;
@@ -338,6 +343,8 @@ static ffxReturnCode_t ffx_dispatch(ffxContext* context, const ffxDispatchDescHe
 
     FfxApiResource* resources[] = {&d.color,    &d.depth, &d.motionVectors,            &d.exposure,
                                    &d.reactive, &d.transparencyAndComposition, &d.output};
+    FfxTextureHandoff handoff[ARRAY_COUNT(resources)];
+    u32 handoff_count = 0;
     for (u32 i = 0; i < ARRAY_COUNT(resources); i++) {
         FfxApiResource* r = resources[i];
         if (!r->resource) {
@@ -358,21 +365,31 @@ static ffxReturnCode_t ffx_dispatch(ffxContext* context, const ffxDispatchDescHe
             LOG_W_ONCE("ffx", "ffxDispatch texture %u has no desktop backing", i);
             return FFX_API_RETURN_ERROR_PARAMETER;
         }
-        u32 host_state = 0;
-        if (!map_host_state(r->state, &host_state)) {
+        FfxTextureHandoff h = {tex};
+        if (!map_host_state(r->state, &h.layout, &h.access)) {
             LOG_W_ONCE("ffx", "ffxDispatch resource %u has unsupported state 0x%x", i, r->state);
             return FFX_API_RETURN_ERROR_PARAMETER;
         }
-        // Keep read-only texture-sync or no-UAV-on-desktop textures aligned with barriers.cpp's layout.
-        if (texture_sync_tracks(cr->desc) ||
-            (console_texture_loses_uav(cr->desc) && host_state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
-            host_state = 0;
+        h.layout = console_texture_layout(cr, h.layout);
+        if (h.access == D3D12_BARRIER_ACCESS_UNORDERED_ACCESS && console_texture_loses_uav(cr->desc))
+            h.access = D3D12_BARRIER_ACCESS_COMMON;
+        u32 prior = 0;
+        while (prior < handoff_count && handoff[prior].texture != tex)
+            prior++;
+        if (prior == handoff_count)
+            handoff[handoff_count++] = h;
+        else if (handoff[prior].layout != h.layout || handoff[prior].access != h.access) {
+            LOG_W_ONCE("ffx", "ffxDispatch names the same texture in two different states");
+            return FFX_API_RETURN_ERROR_PARAMETER;
+        }
         r->resource = tex;
-        r->state = host_state;
+        r->state = FFX_API_RESOURCE_STATE_COMMON;
     }
 
     d.commandList = list->desktop;
+    ffx_texture_handoff(list->desktop, handoff, handoff_count, true);
     ffxReturnCode_t code = host->fn.Dispatch(context, &d.header);
+    ffx_texture_handoff(list->desktop, handoff, handoff_count, false);
     list_restore_state(list);
     if (code == FFX_API_RETURN_OK) {
         static volatile long s_first_dispatch = 0;

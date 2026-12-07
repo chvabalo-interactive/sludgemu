@@ -70,6 +70,7 @@ static bool emit_bpermute(IrTranslator& x, const RdnaInst& in, u32 offset) {
 }
 
 // AMD RDNA 2 ISA §12.13.1. The offset encodes one of four mappings within a group of 32.
+// @Lyrnc's gfx1036 probe (VIctory PR #606) confirms the rotate pseudocode, not the worked examples.
 static IrVal swizzle_lane(IrTranslator& x, u32 offset, IrVal l) {
     if (offset >= 0xe000u) {
         u32 mask = offset & 31u;
@@ -81,7 +82,9 @@ static IrVal swizzle_lane(IrTranslator& x, u32 offset, IrVal l) {
     if (offset >= 0xc000u) {
         u32 rotate = (offset >> 5) & 31u;
         u32 delta = offset & 0x0400u ? 32u - rotate : rotate;
-        return x.band(x.add(l, x.k(delta)), x.k(31));
+        u32 mask = offset & 31u;
+        IrVal rotated = x.band(x.add(l, x.k(delta)), x.k(31u ^ mask));
+        return mask ? x.bor(x.band(l, x.k(mask)), rotated) : rotated;
     }
     if (offset & 0x8000u) {
         IrVal pick = x.band(x.lshr(x.k(offset & 0xFFu), x.shli(x.band(l, x.k(3)), 1u)), x.k(3));
@@ -93,11 +96,6 @@ static IrVal swizzle_lane(IrTranslator& x, u32 offset, IrVal l) {
 
 // Each half's lane selects its own source; use the same EXEC representation as ds_bpermute_b32.
 static bool emit_swizzle(IrTranslator& x, const RdnaInst& in, u32 offset) {
-    // AMD's masked-rotate examples disagree with its pseudocode. Don't guess that mapping.
-    if (offset >= 0xc000u && offset < 0xe000u && (offset & 31u)) {
-        translator_fail(x.t, "ds_swizzle_b32 with masked rotation at 0x%x", in.offset);
-        return false;
-    }
     IrVal lane = swizzle_lane(x, offset, x.band(x.lane, x.k(31)));
     if (!x.t.exact || x.t.wave_lanes > 32)
         lane = x.bor(x.band(x.lane, x.k(~31u)), lane);
