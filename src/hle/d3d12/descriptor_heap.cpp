@@ -540,10 +540,13 @@ void console_descriptor_copy_records(const DescriptorSlot& dest, const Descripto
 }
 
 static SRWLOCK g_desc_tick_lock = SRWLOCK_INIT;
+static INIT_ONCE g_desc_tick_once = INIT_ONCE_STATIC_INIT;
+static HANDLE g_desc_tick_thread = nullptr;
+static HANDLE g_desc_tick_stop_event = nullptr;
+static volatile long g_desc_tick_started = 0;
+static volatile long g_desc_tick_stop = 0;
 
-void console_descriptor_tick() {
-    if (!TryAcquireSRWLockExclusive(&g_desc_tick_lock))
-        return;
+static void run_descriptor_tick_pass(u32 max_rounds, u32 budget_us) {
     u64 now = GetTickCount64();
     u64 budget_t0 = 0;
     for (u32 i = 0; i < ARRAY_COUNT(g_records); i++) {
@@ -551,14 +554,14 @@ void console_descriptor_tick() {
         view_records_tick(records, now);
         if (!view_records_has_dead(records))
             continue;
-        if (!budget_t0)
+        if (budget_us && !budget_t0)
             budget_t0 = prof_now_qpc();
-        u32 dead[32];
-        for (u32 round = 0; round < 4; round++) {
+        u32 dead[64];
+        for (u32 round = 0; !max_rounds || round < max_rounds; round++) {
             u32 n = view_records_take_dead(records, dead, ARRAY_COUNT(dead));
             if (!n)
                 break;
-            IUnknown* res_batch[32];
+            IUnknown* res_batch[64];
             u32 res_count = 0;
             for (u32 k = 0; k < n; k++) {
                 const ViewKey& key = view_record_at(records, dead[k])->key;
@@ -573,10 +576,50 @@ void console_descriptor_tick() {
                     console_release((void*)key.keeper);
             }
             view_records_recycle(records, dead, n);
-            if (n < ARRAY_COUNT(dead) || prof_qpc_to_us(prof_now_qpc() - budget_t0) >= 500)
+            if (n < ARRAY_COUNT(dead))
+                break;
+            if (budget_us && prof_qpc_to_us(prof_now_qpc() - budget_t0) >= budget_us)
+                break;
+            if (!max_rounds && g_desc_tick_stop)
                 break;
         }
     }
+}
+
+static DWORD WINAPI desc_tick_worker(LPVOID) {
+    prof_set_thread_name(GetCurrentThreadId(), "desc_tick");
+    while (!g_desc_tick_stop) {
+        WaitForSingleObject(g_desc_tick_stop_event, 100);
+        if (g_desc_tick_stop)
+            break;
+        run_descriptor_tick_pass(0, 0);
+    }
+    return 0;
+}
+
+static BOOL CALLBACK init_desc_tick_thread(PINIT_ONCE, PVOID, PVOID*) {
+    g_desc_tick_stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!g_desc_tick_stop_event)
+        return TRUE;
+    g_desc_tick_thread = CreateThread(nullptr, 0, desc_tick_worker, nullptr, 0, nullptr);
+    if (g_desc_tick_thread) {
+        InterlockedExchange(&g_desc_tick_started, 1);
+    } else {
+        CloseHandle(g_desc_tick_stop_event);
+        g_desc_tick_stop_event = nullptr;
+    }
+    return TRUE;
+}
+
+void console_descriptor_tick() {
+    if (g_desc_tick_started)
+        return;
+    InitOnceExecuteOnce(&g_desc_tick_once, init_desc_tick_thread, nullptr, nullptr);
+    if (g_desc_tick_started)
+        return;
+    if (!TryAcquireSRWLockExclusive(&g_desc_tick_lock))
+        return;
+    run_descriptor_tick_pass(4, 500);
     ReleaseSRWLockExclusive(&g_desc_tick_lock);
 }
 
