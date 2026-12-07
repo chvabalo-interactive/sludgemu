@@ -827,7 +827,7 @@ void console_resource_init() {
 static ConsoleResource* new_resource(u64 gpu_address, const D3D12_RESOURCE_DESC1* desc,
                                      const D3D12_HEAP_PROPERTIES& heap, D3D12_HEAP_FLAGS heap_flags,
                                      D3D12_BARRIER_LAYOUT initial_layout, const D3D12_CLEAR_VALUE* clear,
-                                     u32 first_mip = 0) {
+                                     u32 first_mip = 0, bool placed_view = false) {
     ConsoleResource* r = (ConsoleResource*)console_alloc(sizeof(ConsoleResource), &k_resource_class,
                                                          g_resource_table, nullptr);
     r->desc = *desc;
@@ -841,6 +841,9 @@ static ConsoleResource* new_resource(u64 gpu_address, const D3D12_RESOURCE_DESC1
     }
     InitializeSRWLock(&r->lock);
     r->first_mip = first_mip;
+    r->placed_view = placed_view;
+    if (placed_view)
+        r->view_first_mip = 0xFFFFFFFFu;
     if (texture_sync_tracks(r->desc))
         texture_sync_add(r);
     else if (texture_sync_traced(r->desc))
@@ -1282,15 +1285,36 @@ ConsoleResource* console_placed_texture(u64 gpu_address, const D3D12_RESOURCE_DE
     if (target)
         return target;
     u32 first_mip = placed_first_mip(desc, wanted_first_mip);
+    AcquireSRWLockShared(&g_placed.lock);
+    for (u32 i = placed_lower_bound(gpu_address);
+         i < g_placed.count && g_placed.entries[i]->gpu_address == gpu_address; i++) {
+        ConsoleResource* r = g_placed.entries[i];
+        // One being destroyed (its last slot was just rewritten) is left to go.
+        if (same_texture(r->desc, desc) && r->first_mip == first_mip && console_try_add_ref(r)) {
+            ReleaseSRWLockShared(&g_placed.lock);
+            // A new view may follow new contents in the memory, unless GPU copies wrote the texture: its
+            // memory holds what was there before them (texture_sync_host_written).
+            if (!r->host_written)
+                texture_sync_mark_resource(r, TEX_MARK_PLACED, true);
+            return r;
+        }
+    }
+    ReleaseSRWLockShared(&g_placed.lock);
+
+    // Create the resource (and register it in texture_sync) outside g_placed.lock so misses never block
+    // concurrent placed-texture hits behind g_sync.lock during texture_sync_submit.
+    D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                                  D3D12_MEMORY_POOL_UNKNOWN, 1, 1};
+    ConsoleResource* fresh = new_resource(gpu_address, &desc, heap, D3D12_HEAP_FLAG_NONE,
+                                          D3D12_BARRIER_LAYOUT_COMMON, nullptr, first_mip, true);
+
     AcquireSRWLockExclusive(&g_placed.lock);
     u32 at = placed_lower_bound(gpu_address);
     for (u32 i = at; i < g_placed.count && g_placed.entries[i]->gpu_address == gpu_address; i++) {
         ConsoleResource* r = g_placed.entries[i];
-        // One being destroyed (its last slot was just rewritten) is left to go.
         if (same_texture(r->desc, desc) && r->first_mip == first_mip && console_try_add_ref(r)) {
             ReleaseSRWLockExclusive(&g_placed.lock);
-            // A new view may follow new contents in the memory, unless GPU copies wrote the texture: its
-            // memory holds what was there before them (texture_sync_host_written).
+            console_release(fresh);
             if (!r->host_written)
                 texture_sync_mark_resource(r, TEX_MARK_PLACED, true);
             return r;
@@ -1302,24 +1326,19 @@ ConsoleResource* console_placed_texture(u64 gpu_address, const D3D12_RESOURCE_DE
             (ConsoleResource**)realloc(g_placed.entries, capacity * sizeof(ConsoleResource*));
         if (!grown) {
             ReleaseSRWLockExclusive(&g_placed.lock);
+            console_release(fresh);
             LOG_E("d3d12", "out of memory tracking textures of placed memory");
             return nullptr;
         }
         g_placed.entries = grown;
         g_placed.capacity = capacity;
     }
-    D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
-                                  D3D12_MEMORY_POOL_UNKNOWN, 1, 1};
-    ConsoleResource* r = new_resource(gpu_address, &desc, heap, D3D12_HEAP_FLAG_NONE, D3D12_BARRIER_LAYOUT_COMMON,
-                                      nullptr, first_mip);
-    r->placed_view = true;
-    r->view_first_mip = 0xFFFFFFFFu;
     memmove(&g_placed.entries[at + 1], &g_placed.entries[at],
             (g_placed.count - at) * sizeof(ConsoleResource*));
-    g_placed.entries[at] = r;
+    g_placed.entries[at] = fresh;
     g_placed.count++;
     ReleaseSRWLockExclusive(&g_placed.lock);
-    return r;
+    return fresh;
 }
 
 u32 console_placed_copy_targets(const ConsoleResource* written, ConsoleResource** out, u32 capacity) {

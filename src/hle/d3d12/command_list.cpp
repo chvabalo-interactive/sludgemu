@@ -136,14 +136,16 @@ static u64 desktop_address(u64 address, u64 size, GpuAccess access) {
 // epoch it was resolved in and whether for writing; read and written without locks (a torn or lost
 // entry only costs a full resolution). Any list reset starts a new epoch, so ranges released and
 // allocated again meanwhile are resolved again soon.
-#define ROOT_VIEW_CACHE_BITS 8
-#define ROOT_VIEW_EPOCH_BITS 27
+#define ROOT_VIEW_CACHE_BITS 12
+#define ROOT_VIEW_EPOCH_BITS 26
+static_assert(ROOT_VIEW_EPOCH_BITS + 2 + 32 <= 64, "root view cache entry layout");
 static volatile u64 g_root_views[1u << ROOT_VIEW_CACHE_BITS];
 static volatile long g_root_view_epoch;
+static volatile long g_root_view_resets;
+static volatile long g_root_view_listener_added;
 
-static u64 root_view_entry(u64 address, GpuAccess access) {
-    u64 epoch = (u64)g_root_view_epoch & ((1ull << ROOT_VIEW_EPOCH_BITS) - 1);
-    return (address >> MEM_PAGE_SHIFT) << (ROOT_VIEW_EPOCH_BITS + 1) | epoch << 1 | (access == GPU_WRITE);
+static void on_root_view_mapping_changed(const u8*, u64) {
+    InterlockedIncrement(&g_root_view_epoch);
 }
 
 static u64 root_address(u64 address, u64 reach, GpuAccess access) {
@@ -151,14 +153,18 @@ static u64 root_address(u64 address, u64 reach, GpuAccess access) {
     if (!address)
         return 0;
     volatile u64* cached = nullptr;
-    u64 entry = 0;
-    if (reach > ROOT_CBV_REACH) {
-        entry = root_view_entry(address, access);
+    u64 base_key = 0;
+    u64 need_flags = 0;
+    u64 seen = 0;
+    if (reach > 1) {
+        u64 epoch = (u64)g_root_view_epoch & ((1ull << ROOT_VIEW_EPOCH_BITS) - 1);
+        base_key = ((address >> MEM_PAGE_SHIFT) << (ROOT_VIEW_EPOCH_BITS + 2)) | (epoch << 2);
+        need_flags = (reach > ROOT_CBV_REACH ? 2ull : 0ull) | (access == GPU_WRITE ? 1ull : 0ull);
         u64 hash = (address >> MEM_PAGE_SHIFT) * 0x9E3779B97F4A7C15ull;
         cached = &g_root_views[hash >> (64 - ROOT_VIEW_CACHE_BITS)];
-        u64 seen = *cached;
-        // Resolved for writing serves reading too.
-        if (seen == entry || (access == GPU_READ && seen == (entry | 1)))
+        seen = *cached;
+        // Resolved for writing serves reading; full reach (4 MiB) serves CBV reach (64 KiB).
+        if ((seen & ~3ull) == base_key && (seen & need_flags) == need_flags)
             reach = 1;
     }
     if (!gpu_translate_reach(address, reach, access, &a)) {
@@ -166,7 +172,7 @@ static u64 root_address(u64 address, u64 reach, GpuAccess access) {
         return 0;
     }
     if (cached && reach > 1)
-        *cached = entry;
+        *cached = ((seen & ~3ull) == base_key) ? (base_key | (seen & 3ull) | need_flags) : (base_key | need_flags);
     return a.desktop_address;
 }
 
@@ -682,7 +688,8 @@ static HRESULT WINAPI list_reset_x(ConsoleCommandList* self, ConsoleCommandAlloc
     self->dump_read_count = 0;
     self->dump_reads_more = false;
     self->open_occlusion_count = 0;
-    InterlockedIncrement(&g_root_view_epoch); // root views resolved before are resolved again
+    if ((InterlockedIncrement(&g_root_view_resets) & 1023) == 0)
+        InterlockedIncrement(&g_root_view_epoch); // periodic safety refresh (mapping changes also bump epoch)
     memset(&self->state, 0, sizeof(self->state));
     self->table_count = 0;
     if (++self->table_seen_gen == 0) {
@@ -1328,6 +1335,8 @@ void console_command_list_init() {
     for (u32 i = 0; i < k_list_x_entry_count; i++)
         s_entries[n++] = k_list_x_entries[i];
     console_command_list_x_init();
+    if (InterlockedCompareExchange(&g_root_view_listener_added, 1, 0) == 0)
+        mem_add_mapping_listener(on_root_view_mapping_changed);
     g_list_table = console_build_table("ID3D12GraphicsCommandList", k_command_list_entries,
                                        ARRAY_COUNT(k_command_list_entries), s_entries, n);
     D3D12_FEATURE_DATA_D3D12_OPTIONS15 o15 = {};

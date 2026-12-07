@@ -1746,6 +1746,68 @@ static void test_bound_physical_block() {
     mem_physical_free(4, f);
 }
 
+static volatile long g_alias_watch_ended = 0;
+
+static void on_alias_watch(u64, u64, MemWriteKind kind) {
+    if (kind == MEM_WATCH_ENDED)
+        InterlockedIncrement(&g_alias_watch_ended);
+}
+
+static void test_backing_alias_preserves_watch() {
+    const u32 kClient = 0x414C4953u;
+    g_alias_watch_ended = 0;
+    mem_add_write_listener(on_alias_watch, kClient);
+
+    // 1. Placeholder physical-backed range (pending until mem_prepare).
+    u8* ph = (u8*)mem_alloc_physical_backed(2 * PAGE, {0, 0, 0}, MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS,
+                                            PAGE_READWRITE, 0);
+    CHECK(ph != nullptr);
+    if (ph) {
+        mem_watch_writes(ph, KiB(4), kClient);
+        mem_prepare(ph, PAGE);
+        MemBlock blk = {};
+        CHECK(mem_backing_block(ph, &blk));
+        CHECK(blk.host != ph && blk.base <= ph && blk.base + blk.size >= ph + PAGE);
+        u8* alias = blk.host + (ph - blk.base);
+        u64 sentinel = 0x1122334455667788ull;
+        memcpy(alias, &sentinel, sizeof(sentinel));
+        CHECK(g_alias_watch_ended == 0);
+        u64 read_back = 0;
+        memcpy(&read_back, ph, sizeof(read_back));
+        CHECK(read_back == sentinel);
+        // Direct write through title VA must still trip the armed watch.
+        *(volatile u64*)(ph + 64) = 0xAABBCCDDEEFF0011ull;
+        CHECK(g_alias_watch_ended == 1);
+        CHECK(mem_release(ph));
+    }
+
+    // 2. GPU section range (both immediate and lazy commit).
+    g_alias_watch_ended = 0;
+    u8* sec = (u8*)mem_alloc_virtual(nullptr, 2 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, {0, 0, 0},
+                                     MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS, 0);
+    CHECK(sec != nullptr);
+    if (sec) {
+        mem_watch_writes(sec, KiB(4), kClient);
+        mem_prepare(sec, PAGE);
+        MemBlock blk = {};
+        CHECK(mem_backing_block(sec, &blk));
+        CHECK(blk.host != sec && blk.base <= sec && blk.base + blk.size >= sec + PAGE);
+        u8* alias = blk.host + (sec - blk.base);
+        u64 sentinel = 0x9988776655443322ull;
+        memcpy(alias, &sentinel, sizeof(sentinel));
+        CHECK(g_alias_watch_ended == 0);
+        u64 read_back = 0;
+        memcpy(&read_back, sec, sizeof(read_back));
+        CHECK(read_back == sentinel);
+        // Direct write through title VA must still trip the armed watch.
+        *(volatile u64*)(sec + 64) = 0x123456789ABCDEF0ull;
+        CHECK(g_alias_watch_ended == 1);
+        CHECK(mem_release(sec));
+    }
+
+    mem_remove_write_listener(on_alias_watch);
+}
+
 void test_xapu_decode();
 void test_xapu_convert();
 void test_xdsp();
@@ -1822,6 +1884,7 @@ int main(int argc, char** argv) {
     test_mapped_pages_and_direct_copy();
     test_write_listener_client_and_many_reports();
     test_bound_physical_block();
+    test_backing_alias_preserves_watch();
     test_device_writes();
     test_shared_tiles();
     test_tile_classes();

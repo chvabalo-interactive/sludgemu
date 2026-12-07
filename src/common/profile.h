@@ -89,6 +89,10 @@ enum ProfStat : u32 {
     PROF_CL_OTHER_CMD,
     PROF_VIEW_CREATE,
     PROF_VIEW_COPY,
+    PROF_VIEW_PLACED_TEX,
+    PROF_VIEW_BUF_TRANS,
+    PROF_VIEW_REC_ACQ,
+    PROF_VIEW_REC_COPY,
     PROF_VEH_WRITE_FAULT,
     PROF_VEH_ACCESS_FAULT,
     PROF_WORKER_OS_WAIT,
@@ -124,6 +128,8 @@ struct ThreadActivity {
     u64 view_copy_ticks;
     u32 view_create_count;
     u32 view_copy_count;
+    u64 view_sub_ticks[4];
+    u32 view_sub_counts[4];
 };
 
 ThreadActivity* prof_current_activity();
@@ -171,6 +177,8 @@ void prof_add_batch(ProfStat stat, u64 count, u64 total_us);
 
 // Accumulates a view create/copy QPC sample into the calling thread's ThreadActivity slot, flushing every 256 samples.
 void prof_add_view_sample(bool is_copy, u64 ticks);
+// Accumulates a view_create sub-stage QPC sample (0=placed_tex, 1=buf_trans, 2=rec_acq, 3=rec_copy).
+void prof_add_view_sub(u32 sub, u64 ticks);
 
 // Records a completed frame presentation for p50/p95/p99 frame-time telemetry.
 void prof_frame_presented();

@@ -266,6 +266,10 @@ static const char* const k_stat_names[PROF_STAT_COUNT] = {
     "cl_other_cmd",
     "view_create",
     "view_copy",
+    "view_placed_tex",
+    "view_buf_trans",
+    "view_rec_acq",
+    "view_rec_copy",
     "veh_write_fault",
     "veh_access_fault",
     "worker_os_wait",
@@ -377,6 +381,23 @@ void prof_add_view_sample(bool is_copy, u64 ticks) {
             slot->view_create_count = 0;
             slot->view_create_ticks = 0;
         }
+    }
+}
+
+void prof_add_view_sub(u32 sub, u64 ticks) {
+    if (sub >= 4)
+        return;
+    ProfStat stat = (ProfStat)(PROF_VIEW_PLACED_TEX + sub);
+    ThreadActivity* slot = prof_current_activity();
+    if (!slot) {
+        prof_add_batch(stat, 1, prof_qpc_to_us(ticks));
+        return;
+    }
+    slot->view_sub_ticks[sub] += ticks;
+    if (++slot->view_sub_counts[sub] >= 256) {
+        prof_add_batch(stat, slot->view_sub_counts[sub], prof_qpc_to_us(slot->view_sub_ticks[sub]));
+        slot->view_sub_counts[sub] = 0;
+        slot->view_sub_ticks[sub] = 0;
     }
 }
 

@@ -99,6 +99,82 @@ struct PendingUnmap {
     bool issued;    // unmapped on the tile queue: goes once that is counted
 };
 
+#define TEX_SYNC_STATE_DIRTY  1u
+#define TEX_SYNC_STATE_LOADED 2u
+
+struct HostWrittenEntry {
+    u64 start;
+    u64 end;
+    ConsoleResource* resource;
+    bool superseded;
+};
+
+static struct {
+    HostWrittenEntry* entries; // sorted by start; newest first at equal start
+    u32 count;
+    u32 capacity;
+    SRWLOCK lock; // leaf lock; always acquired after g_sync.lock when both are held
+} g_host_written = {nullptr, 0, 0, SRWLOCK_INIT};
+
+static u32 host_written_lower_bound_locked(u64 start) {
+    u32 lo = 0, hi = g_host_written.count;
+    while (lo < hi) {
+        u32 mid = lo + (hi - lo) / 2;
+        if (g_host_written.entries[mid].start < start)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
+static void host_written_add_locked(u64 start, u64 end, ConsoleResource* r) {
+    AcquireSRWLockExclusive(&g_host_written.lock);
+    if (g_host_written.count == g_host_written.capacity) {
+        u32 cap = g_host_written.capacity ? g_host_written.capacity * 2 : 64;
+        HostWrittenEntry* grown =
+            (HostWrittenEntry*)realloc(g_host_written.entries, cap * sizeof(HostWrittenEntry));
+        if (!grown)
+            FATAL("out of memory tracking host-written textures");
+        g_host_written.entries = grown;
+        g_host_written.capacity = cap;
+    }
+    u32 at = host_written_lower_bound_locked(start);
+    memmove(&g_host_written.entries[at + 1], &g_host_written.entries[at],
+            (g_host_written.count - at) * sizeof(HostWrittenEntry));
+    g_host_written.entries[at] = {start, end, r, false};
+    g_host_written.count++;
+    ReleaseSRWLockExclusive(&g_host_written.lock);
+}
+
+static void host_written_remove_locked(ConsoleResource* r) {
+    AcquireSRWLockExclusive(&g_host_written.lock);
+    for (u32 i = host_written_lower_bound_locked(r->gpu_address);
+         i < g_host_written.count && g_host_written.entries[i].start == r->gpu_address; i++) {
+        if (g_host_written.entries[i].resource == r) {
+            memmove(&g_host_written.entries[i], &g_host_written.entries[i + 1],
+                    (g_host_written.count - i - 1) * sizeof(HostWrittenEntry));
+            g_host_written.count--;
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_host_written.lock);
+}
+
+static void host_written_supersede_locked(u64 start, u64 end) {
+    AcquireSRWLockExclusive(&g_host_written.lock);
+    for (u32 i = host_written_lower_bound_locked(end); i > 0; i--) {
+        HostWrittenEntry& e = g_host_written.entries[i - 1];
+        if (e.end <= start) {
+            if (start - e.start > GiB(4))
+                break;
+            continue;
+        }
+        e.superseded = true;
+    }
+    ReleaseSRWLockExclusive(&g_host_written.lock);
+}
+
 static struct {
     SyncEntry* entries; // sorted by start; textures may overlap (aliasing)
     u32 count;
@@ -111,6 +187,7 @@ static struct {
     u64 max_span;     // largest (end - start) ever registered in entries[] (under lock)
     SRWLOCK lock;
     volatile long dirty; // entries marked and not uploaded yet
+    volatile LONG64 placed_skipped_fast; // lock-free placed-texture skips folded into stats.placed_skipped
     // Removed textures whose tiles are still mapped (with a reference to each texture): the next
     // texture_sync_record unmaps them on the tile queue, and they go after that submission.
     RemovedTexture* removed;
@@ -372,6 +449,9 @@ static bool snapshot_sync_stats_locked(SyncReportSnapshot* out) {
     }
     if (now_ms - g_sync.stats_report_ms < SYNC_REPORT_MS)
         return false;
+    LONG64 fast_skip = InterlockedExchange64(&g_sync.placed_skipped_fast, 0);
+    if (fast_skip)
+        g_sync.stats.placed_skipped += (u64)fast_skip;
     out->ms = now_ms - g_sync.stats_report_ms;
     out->now = g_sync.stats;
     out->then = g_sync.stats_reported;
@@ -487,12 +567,18 @@ static void log_sync_stats(const SyncReportSnapshot& s) {
     }
 }
 
+static void update_resource_sync_state_locked(const SyncEntry& e) {
+    e.resource->sync_state =
+        (u8)((e.dirty ? TEX_SYNC_STATE_DIRTY : 0u) | (e.loaded ? TEX_SYNC_STATE_LOADED : 0u));
+}
+
 static bool mark_entry_dirty_locked(SyncEntry& e, TextureMarkReason reason = TEX_MARK_OTHER) {
     u8 r = (u8)reason < TEX_MARK_REASON_COUNT ? (u8)reason : (u8)TEX_MARK_OTHER;
     g_sync.stats.mark_attempts[r]++;
     if (e.dirty)
         return false;
     e.dirty = true;
+    update_resource_sync_state_locked(e);
     e.last_mark_reason = r;
     g_sync.stats.marks_new[r]++;
     if (e.linear)
@@ -508,6 +594,7 @@ static void clear_entry_dirty_locked(SyncEntry& e) {
     if (!e.dirty)
         return;
     e.dirty = false;
+    update_resource_sync_state_locked(e);
     if (e.linear && g_sync.dirty_linear)
         g_sync.dirty_linear--;
     if (e.resource->host_written && g_sync.dirty_urgent)
@@ -566,6 +653,7 @@ void texture_sync_add(ConsoleResource* r) {
     g_sync.entries[at] = {r->gpu_address, entry_end, r, false, linear_layout(r->desc), nullptr, nullptr, nullptr,
                           false, false, (u8)TEX_MARK_ADD};
     g_sync.count++;
+    r->sync_size = span;
     mark_entry_dirty_locked(g_sync.entries[at], TEX_MARK_ADD);
     if (texture_sync_traced(r->desc)) {
         LOG_I(
@@ -607,8 +695,12 @@ void texture_sync_remove(ConsoleResource* r) {
             dirty_list_remove(r);
             clear_entry_dirty_locked(g_sync.entries[i]);
         }
-        if (r->host_written && !r->placed_view)
+        if (r->host_written && !r->placed_view) {
+            host_written_remove_locked(r);
             InterlockedDecrement(&g_sync.host_written_live);
+        }
+        r->sync_state = 0;
+        r->sync_size = 0;
         free(g_sync.entries[i].addressing);
         free(g_sync.entries[i].extents);
         retire_tiles(r->texture, g_sync.entries[i].tiles);
@@ -675,6 +767,14 @@ void texture_sync_mark(u64 address, u64 size, TextureMarkReason reason) {
 void texture_sync_mark_resource(ConsoleResource* r, TextureMarkReason reason, bool only_if_gpu_written) {
     if (!r || r->host_written)
         return;
+    u8 st = r->sync_state;
+    if (st & TEX_SYNC_STATE_DIRTY)
+        return;
+    if (only_if_gpu_written && (st & TEX_SYNC_STATE_LOADED) &&
+        !gpu_page_tables_any_gpu_written(r->gpu_address, r->sync_size)) {
+        InterlockedIncrement64(&g_sync.placed_skipped_fast);
+        return;
+    }
     AcquireSRWLockExclusive(&g_sync.lock);
     SyncEntry* e = find_entry_locked(r);
     if (e && !e->dirty) {
@@ -700,8 +800,10 @@ void texture_sync_host_written(ConsoleResource* r) {
             SyncEntry& e = g_sync.entries[i];
             if (e.resource != r)
                 continue;
-            if (!r->placed_view)
+            if (!r->placed_view) {
+                host_written_add_locked(e.start, e.end, r);
                 InterlockedIncrement(&g_sync.host_written_live);
+            }
             if (e.dirty)
                 g_sync.dirty_urgent++;
             // Never filled: the load zero-fills it (record_uploads), before the copy's submission runs it.
@@ -723,14 +825,14 @@ ConsoleResource* texture_sync_host_written_at(u64 address, const D3D12_RESOURCE_
     ConsoleResource* shown = nullptr;
     u32 view_swizzle = 0;
     bool swizzled = false;
-    AcquireSRWLockShared(&g_sync.lock);
-    // Equal starts: the newest first (texture_sync_add inserts before them).
-    for (u32 i = lower_bound(address); !shown && i < g_sync.count && g_sync.entries[i].start == address;
-         i++) {
-        const SyncEntry& e = g_sync.entries[i];
-        ConsoleResource* r = e.resource;
-        if (!r->host_written || r->placed_view || e.superseded)
+    AcquireSRWLockShared(&g_host_written.lock);
+    // Equal starts: the newest first (host_written_add_locked inserts before them).
+    for (u32 i = host_written_lower_bound_locked(address);
+         !shown && i < g_host_written.count && g_host_written.entries[i].start == address; i++) {
+        const HostWrittenEntry& e = g_host_written.entries[i];
+        if (e.superseded)
             continue;
+        ConsoleResource* r = e.resource;
         if (!swizzled) {
             view_swizzle = placed_target_swizzle(desc);
             swizzled = true;
@@ -743,7 +845,7 @@ ConsoleResource* texture_sync_host_written_at(u64 address, const D3D12_RESOURCE_
         if (m == PLACED_TARGET_SAME && console_try_add_ref(r))
             shown = r;
     }
-    ReleaseSRWLockShared(&g_sync.lock);
+    ReleaseSRWLockShared(&g_host_written.lock);
     return shown;
 }
 
@@ -761,6 +863,7 @@ void texture_sync_supersede(u64 start, u64 end) {
         if (e.resource->host_written && !e.resource->placed_view)
             e.superseded = true;
     }
+    host_written_supersede_locked(start, end);
     ReleaseSRWLockExclusive(&g_sync.lock);
 }
 
@@ -1859,6 +1962,7 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
             push_watch_op(&watch_count, e.start, e.end - e.start);
             clear_entry_dirty_locked(e);
             e.loaded = true;
+            update_resource_sync_state_locked(e);
             copied = true;
             g_sync.stats.linear_copied++;
             g_sync.stats.uploads_by_reason[e.last_mark_reason]++;
@@ -1996,6 +2100,7 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
     for (u32 l = 0; l < load_count; l++) {
         const Load& ld = loads[l];
         ld.entry->loaded = true;
+        update_resource_sync_state_locked(*ld.entry);
         g_sync.stats.detiled_loads++;
         g_sync.stats.subresources += ld.count;
         if (ld.entry->resource->reserved)

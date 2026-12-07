@@ -20,7 +20,7 @@ static_assert(PT_PAGE_SHIFT == MEM_PAGE_SHIFT && PT_NO_TILE == GPU_NO_TILE,
               "page tables and memory disagree");
 
 struct Segment {
-    ID3D12Resource* buffer;
+    ID3D12Resource* volatile buffer;
     u64 desktop_address;
 };
 
@@ -562,7 +562,8 @@ static bool create_segment(u32 index) {
     gpu_set_name(buffer, "page table segment 0x%llx", (u64)index << PT_SEGMENT_SHIFT);
     Segment& s = g_pt.segments[index];
     s.desktop_address = buffer->GetGPUVirtualAddress();
-    s.buffer = buffer; // published last (after the entries): the fast path reads it under the shared lock
+    // Published last (after entries and desktop_address): lock-free fast path reads s.buffer first.
+    InterlockedExchangePointer((void* volatile*)&s.buffer, buffer);
     return true;
 }
 
@@ -782,18 +783,24 @@ bool gpu_translate(u64 address, u64 size, GpuAccess access, GpuAddress* out) {
     u32 first = (u32)((address - segment_base) >> MEM_PAGE_SHIFT);
     u32 last = (u32)((address + size - 1 - segment_base) >> MEM_PAGE_SHIFT);
     Segment& s = g_pt.segments[index];
-    AcquireSRWLockShared(&g_pt.lock);
-    bool ready = s.buffer != nullptr, windowed = ready;
-    for (u32 p = first; (ready || windowed) && p <= last; p++) {
-        u32 entry = page_entry(&g_pt.entries, (u32)index, p);
-        ready = ready && page_ready(entry, access);
-        windowed = windowed && (entry & PT_ENTRY_VALUE) == PT_ENTRY_WINDOW;
+    ID3D12Resource* seg_buf = s.buffer;
+    bool ready = seg_buf != nullptr, windowed = ready;
+    if (ready) {
+        const volatile u32* entries = g_pt.entries.segments[index];
+        for (u32 p = first; (ready || windowed) && p <= last; p++) {
+            u32 entry = entries[p];
+            ready = ready && page_ready(entry, access);
+            windowed = windowed && (entry & PT_ENTRY_VALUE) == PT_ENTRY_WINDOW;
+        }
     }
-    if (ready)
-        fill_address((u32)index, address, out);
-    ReleaseSRWLockShared(&g_pt.lock);
-    if (ready)
+    if (ready) {
+        u64 offset = address - segment_base;
+        out->buffer = seg_buf;
+        out->offset = offset;
+        out->desktop_address = s.desktop_address + offset;
+        out->available = PT_SEGMENT_SIZE - offset;
         return true;
+    }
     if (windowed && (gpu_translate_contiguous(address, size, false, out) ||
                      gpu_translate_bound_physical(address, size, false, out)))
         return true;
@@ -881,17 +888,18 @@ bool gpu_translate_reach(u64 address, u64 reach, GpuAccess access, GpuAddress* o
     // windows would serve (memory the CPU uses), past the first page's worth of bytes the access surely
     // reaches: the rest of the reach is a guess, and routing is for good, so tiles there would leave every
     // CPU access after a GPU write copying the page back.
-    AcquireSRWLockShared(&g_pt.lock);
+    // `out->buffer == g_pt.segments[index].buffer` above guarantees segment `index` exists and its entry
+    // array was published before `s.buffer` (never freed). `prefers_window` touches no `g_pt` state.
+    const volatile u32* entries = g_pt.entries.segments[index];
     for (u64 va = ALIGN_DOWN(address, MEM_PAGE_SIZE) + MEM_PAGE_SIZE; va < end; va += MEM_PAGE_SIZE) {
         u32 page = (u32)((va - (index << PT_SEGMENT_SHIFT)) >> MEM_PAGE_SHIFT);
-        u32 entry = page_entry(&g_pt.entries, (u32)index, page);
+        u32 entry = entries[page];
         if ((entry & PT_ENTRY_VALUE) == PT_ENTRY_WINDOW ||
             (!entry && va >= address + MEM_PAGE_SIZE && prefers_window(va, 1))) {
             end = va;
             break;
         }
     }
-    ReleaseSRWLockShared(&g_pt.lock);
     GpuAddress wide;
     if (end > ALIGN_DOWN(address, MEM_PAGE_SIZE) + MEM_PAGE_SIZE && gpu_translate(address, end - address, access, &wide))
         *out = wide;
@@ -947,20 +955,20 @@ bool gpu_page_tables_any_gpu_written(u64 address, u64 size) {
     u32 first = (u32)((va_start - segment_base) >> MEM_PAGE_SHIFT);
     u32 last = (u32)((va_end - 1 - segment_base) >> MEM_PAGE_SHIFT);
 
-    bool written = false;
-    u64 pfns[256];
-    AcquireSRWLockShared(&g_pt.lock);
     const Segment& seg = g_pt.segments[index];
     if (seg.buffer) {
+        const volatile u32* entries = g_pt.entries.segments[index];
         for (u32 p = first; p <= last; p++) {
-            u32 entry = page_entry(&g_pt.entries, (u32)index, p);
-            if ((entry & PT_ENTRY_WRITABLE) || (entry & PT_ENTRY_VALUE) == PT_ENTRY_WINDOW) {
-                written = true;
-                break;
-            }
+            u32 entry = entries[p];
+            if ((entry & PT_ENTRY_WRITABLE) || (entry & PT_ENTRY_VALUE) == PT_ENTRY_WINDOW)
+                return true;
         }
     }
-    for (u64 va = va_start; !written && va < va_end;) {
+    if (gpu_window_overlaps(va_start, va_end - va_start))
+        return true;
+
+    u64 pfns[256];
+    for (u64 va = va_start; va < va_end;) {
         MemRange range;
         if (!mem_query_range((const void*)va, &range)) {
             va += MEM_PAGE_SIZE;
@@ -973,7 +981,7 @@ bool gpu_page_tables_any_gpu_written(u64 address, u64 size) {
             continue;
         }
         if (range.flags & MEM_RANGE_PLACEHOLDER) {
-            while (!written && va < stop) {
+            while (va < stop) {
                 u64 rem_pages = ((stop - va) + MEM_PAGE_SIZE - 1) >> MEM_PAGE_SHIFT;
                 u64 batch = rem_pages < ARRAY_COUNT(pfns) ? rem_pages : ARRAY_COUNT(pfns);
                 if (!mem_frames_at((const void*)va, batch, pfns)) {
@@ -981,18 +989,32 @@ bool gpu_page_tables_any_gpu_written(u64 address, u64 size) {
                     break;
                 }
                 for (u64 i = 0; i < batch; i++) {
-                    if (pfns[i] == MEM_INVALID_PFN)
+                    u64 pfn = pfns[i];
+                    if (pfn == MEM_INVALID_PFN)
                         continue;
-                    u64 id = pfns[i] >> MEM_PAGE_NUMBER_SHIFT;
-                    if (id < g_pt.frame_count && g_pt.frames[id].tile != GPU_NO_TILE &&
-                        (g_pt.frames[id].flags & UNIT_WRITABLE)) {
-                        written = true;
-                        break;
+                    u64 id = pfn >> MEM_PAGE_NUMBER_SHIFT;
+                    if (id < g_pt.frame_count &&
+                        *(const volatile u32*)&g_pt.frames[id].tile != GPU_NO_TILE &&
+                        (*(const volatile u32*)&g_pt.frames[id].flags & UNIT_WRITABLE))
+                        return true;
+                    // Check whether this bound physical frame has another virtual alias covered by a GPU window.
+                    if (mem_physical_bound(pfn)) {
+                        u64 vas[8];
+                        u32 n = mem_frame_addresses(pfn, vas, ARRAY_COUNT(vas));
+                        if (n > 1) {
+                            u64 page_va = va + (i << MEM_PAGE_SHIFT);
+                            for (u32 k = 0; k < n && k < ARRAY_COUNT(vas); k++) {
+                                if (vas[k] != page_va && gpu_window_overlaps(vas[k], MEM_PAGE_SIZE))
+                                    return true;
+                            }
+                        }
                     }
                 }
                 va += batch << MEM_PAGE_SHIFT;
             }
         } else {
+            bool written = false;
+            AcquireSRWLockShared(&g_pt.lock);
             SectionUnits* s = find_section(va);
             if (s) {
                 u64 first_p = (va - s->base) >> MEM_PAGE_SHIFT;
@@ -1007,52 +1029,10 @@ bool gpu_page_tables_any_gpu_written(u64 address, u64 size) {
                     }
                 }
             }
+            ReleaseSRWLockShared(&g_pt.lock);
+            if (written)
+                return true;
             va = ALIGN_UP(stop, MEM_PAGE_SIZE);
-        }
-    }
-    ReleaseSRWLockShared(&g_pt.lock);
-    if (written)
-        return true;
-
-    if (gpu_window_overlaps(va_start, va_end - va_start))
-        return true;
-
-    // Check whether any bound physical frame in [va_start, va_end) has another virtual alias
-    // currently covered by a GPU window (through which a GPU shader could have written it).
-    for (u64 va = va_start; va < va_end;) {
-        MemRange range;
-        if (!mem_query_range((const void*)va, &range)) {
-            va += MEM_PAGE_SIZE;
-            continue;
-        }
-        u64 range_end = (u64)range.base + range.size;
-        u64 stop = va_end < range_end ? va_end : range_end;
-        if (!(range.flags & MEM_RANGE_PLACEHOLDER)) {
-            va = ALIGN_UP(stop, MEM_PAGE_SIZE);
-            continue;
-        }
-        while (va < stop) {
-            u64 rem_pages = ((stop - va) + MEM_PAGE_SIZE - 1) >> MEM_PAGE_SHIFT;
-            u64 batch = rem_pages < ARRAY_COUNT(pfns) ? rem_pages : ARRAY_COUNT(pfns);
-            if (!mem_frames_at((const void*)va, batch, pfns)) {
-                va = ALIGN_UP(stop, MEM_PAGE_SIZE);
-                break;
-            }
-            for (u64 i = 0; i < batch; i++) {
-                u64 pfn = pfns[i];
-                if (pfn == MEM_INVALID_PFN || !mem_physical_bound(pfn))
-                    continue;
-                u64 vas[8];
-                u32 n = mem_frame_addresses(pfn, vas, ARRAY_COUNT(vas));
-                if (n <= 1)
-                    continue;
-                u64 page_va = va + (i << MEM_PAGE_SHIFT);
-                for (u32 k = 0; k < n && k < ARRAY_COUNT(vas); k++) {
-                    if (vas[k] != page_va && gpu_window_overlaps(vas[k], MEM_PAGE_SIZE))
-                        return true;
-                }
-            }
-            va += batch << MEM_PAGE_SHIFT;
         }
     }
     return false;
