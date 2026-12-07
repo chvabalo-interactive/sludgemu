@@ -54,6 +54,7 @@
 #include "gpu/warm_pool.h"
 #include "hle/d3d12/d3d12_objects.h"
 #include "hle/d3d12/d3d12_tables.h"
+#include "hle/d3d12/pixel_link.h"
 #include "shader/console_container.h"
 
 static_assert(offsetof(ConsolePipelineState, packet) == 0x10, "pipeline state layout");
@@ -693,51 +694,6 @@ static void fetch_layout(const D3D12_INPUT_LAYOUT_DESC& layout, const ConsoleCon
     }
 }
 
-// Parameter exports and pixel shader attributes are numbered by register, system values left out; pixel
-// shader inputs the code never reads (`used_only`) get no attribute.
-static u32 register_rank(const ContainerInput* list, u32 count, u8 reg, bool used_only) {
-    bool below[256] = {};
-    u32 rank = 0;
-    for (u32 i = 0; i < count; i++)
-        if (list[i].reg < reg && !below[list[i].reg] && (!used_only || list[i].used)) {
-            below[list[i].reg] = true;
-            rank++;
-        }
-    return rank;
-}
-
-// The console runtime links container pipelines by semantic: a pixel shader input reads the export of the
-// vertex shader output with its semantic. Links translation can't express (a semantic the vertex shader
-// doesn't output, values at other components, two attributes from one export) leave attribute i reading
-// export i.
-static void link_pixel_inputs(const ConsoleContainerShader& vs, const ConsoleContainerShader& ps,
-                              ShaderInfo* info) {
-    u8 link[32] = {};
-    u32 used = 0;
-    bool moved = false;
-    for (u32 k = 0; k < ps.input_count; k++) {
-        const ContainerInput& in = ps.inputs[k];
-        if (!in.used)
-            continue;
-        const ContainerInput* out = nullptr;
-        for (u32 j = 0; j < vs.output_count && !out; j++)
-            if (vs.outputs[j].semantic_index == in.semantic_index &&
-                _stricmp(vs.outputs[j].semantic, in.semantic) == 0)
-                out = &vs.outputs[j];
-        if (!out || (in.mask & (0u - in.mask)) != (out->mask & (0u - out->mask)))
-            return;
-        u32 attr = register_rank(ps.inputs, ps.input_count, in.reg, true);
-        u32 param = register_rank(vs.outputs, vs.output_count, out->reg, false);
-        if (attr >= 32 || param >= 32 || (link[attr] ? link[attr] != param + 1 : (used >> param) & 1))
-            return;
-        used |= 1u << param;
-        link[attr] = (u8)(param + 1);
-        moved |= attr != param;
-    }
-    if (moved)
-        memcpy(info->ps_input_param, link, sizeof(link));
-}
-
 // The pixel program of a stream pipeline, its inputs linked to the outputs of `exporter` (the vertex or mesh
 // shader's container).
 static bool request_stream_pixel(ConsolePipelineState* pso, const StreamPipeline& sp,
@@ -762,7 +718,7 @@ static bool request_stream_pixel(ConsolePipelineState* pso, const StreamPipeline
     info.ps_input_addr = ps.ps_input_addr;
     info.ps_color_format = ps.ps_color_format;
     info.ps_db_shader_control = ps.db_shader_control;
-    link_pixel_inputs(exporter, ps, &info);
+    console_link_pixel_inputs(exporter, ps, &info);
     pso->programs[1] = shader_program_get(ps.code, ps.code_size, info);
     console_container_close(&ps);
     return true;
@@ -1219,6 +1175,7 @@ static PipelineVariant* add_variant(ConsolePipelineState* pso, const PipelineOut
         v->held = 0;
         v->hold_rank = 0;
         v->front = 0;
+        v->stall_counted = 0;
         v->wanted = false;
         v->done_us = 0;
         v->desktop = nullptr;
@@ -1240,6 +1197,17 @@ static void count_pipeline(bool compute, PipelineOrigin origin, u32 driver_ms);
 static u64 store_key(const ConsolePipelineState* pso, const PipelineOutputs& outputs, ID3DBlob* serialized);
 static void note_graphics_pipeline(const ConsolePipelineState* pso, const PipelineOutputs& outputs,
                                    ID3DBlob* signature, u32 driver_ms);
+static void cold_compile_wake();
+
+static void variant_arm_stall(PipelineVariant* v) {
+    if (v->state == VARIANT_BUILDING && InterlockedCompareExchange(&v->stall_counted, 1, 0) == 0) {
+        shader_urgent_pso_begin();
+        if (v->state != VARIANT_BUILDING && InterlockedExchange(&v->stall_counted, 0) == 1) {
+            shader_urgent_pso_end();
+            cold_compile_wake();
+        }
+    }
+}
 
 static void finish_variant(PipelineVariant* v, ID3D12PipelineState* desktop, ID3D12RootSignature* signature) {
     v->signature = signature;
@@ -1248,11 +1216,19 @@ static void finish_variant(PipelineVariant* v, ID3D12PipelineState* desktop, ID3
     shader_compile_progress();
     InterlockedExchange((volatile LONG*)&v->state, desktop ? VARIANT_READY : VARIANT_FAILED);
     WakeByAddressAll((void*)&v->state);
+    bool stall_cleared = false;
+    if (InterlockedExchange(&v->stall_counted, 0) == 1) {
+        shader_urgent_pso_end();
+        stall_cleared = true;
+    }
     // Queues holding dispatches back for it take them on (after the state, which they look at).
     if (InterlockedExchange(&v->held, 0)) {
         shader_hold_end();
         console_queues_wake();
+        stall_cleared = true;
     }
+    if (stall_cleared)
+        cold_compile_wake();
 }
 
 struct CompileWant {
@@ -1393,6 +1369,7 @@ static bool compile_compute_isolated(ConsolePipelineState* pso, u64 key, ID3DBlo
     pool.done = isolated_done_cb;
     pool.unflushed = isolated_unflushed_cb;
     pool.context = &res;
+    pool.dred = gpu_options().dred;
     bool ran = warm_pool_run(pool);
 
     AcquireSRWLockExclusive(&g_isolated_lock);
@@ -1433,9 +1410,8 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
                             !small_urgent_graphics);
         if (admitted)
             pipeline_compile_begin(compile_priority, &want);
-        bool urgent_stall = admitted && (v->held || v->front);
-        if (urgent_stall)
-            shader_urgent_pso_begin();
+        if (admitted && (v->held || v->front))
+            variant_arm_stall(v);
 
         u32 isolated_made_ms = 0;
         if (attempt == 0 && pso->compute && key && serialized && !pipeline_store_has(key) &&
@@ -1458,8 +1434,6 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
             } else if (ran && (iso_status == WARM_TOO_MUCH_MEMORY || iso_status == WARM_HUNG ||
                                iso_status == WARM_LOST || iso_status == WARM_FAILED ||
                                iso_status == WARM_BAD_SIGNATURE)) {
-                if (urgent_stall)
-                    shader_urgent_pso_end();
                 if (admitted)
                     pipeline_compile_end();
                 LOG_W("d3d12",
@@ -1475,8 +1449,6 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
                 prof_record(PROF_PSO_COMPUTE_COLD, (u64)iso_ms * 1000ull, key, "pso", "IsolatedComputeFailed");
                 return nullptr;
             } else if (ran && iso_status == WARM_LATER) {
-                if (urgent_stall)
-                    shader_urgent_pso_end();
                 if (admitted)
                     pipeline_compile_end();
                 LOG_W("d3d12",
@@ -1486,8 +1458,6 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
                       (unsigned)(pso->programs[0]->binary.dxil_size >> 10), isolated_status_text(iso_status));
                 return nullptr;
             } else if (pso->programs[0]->binary.dxil_size >= ISOLATED_COMPUTE_HARD_MAX) {
-                if (urgent_stall)
-                    shader_urgent_pso_end();
                 if (admitted)
                     pipeline_compile_end();
                 LOG_W("d3d12",
@@ -1519,8 +1489,6 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
         }
         QueryPerformanceCounter(&end);
         QueryPerformanceFrequency(&frequency);
-        if (urgent_stall)
-            shader_urgent_pso_end();
         u64 dur_us = frequency.QuadPart
                          ? ((u64)(end.QuadPart - start.QuadPart) * 1000000ull / (u64)frequency.QuadPart)
                          : 0;
@@ -1672,11 +1640,24 @@ static void run_cold_job_claimed(ColdCompileJob* job) {
     free(job);
 }
 
+static void thread_opt_out_eco_qos() {
+    THREAD_POWER_THROTTLING_STATE throttle = {THREAD_POWER_THROTTLING_CURRENT_VERSION,
+                                              THREAD_POWER_THROTTLING_EXECUTION_SPEED, 0};
+    SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, &throttle, sizeof(throttle));
+}
+
 static void CALLBACK cold_front_cb(PTP_CALLBACK_INSTANCE, void* context) {
+    thread_opt_out_eco_qos();
     run_cold_job_claimed((ColdCompileJob*)context);
 }
 
+static void cold_compile_wake() {
+    if (g_cold.started)
+        WakeAllConditionVariable(&g_cold.ready);
+}
+
 static DWORD WINAPI cold_worker_main(void*) {
+    thread_opt_out_eco_qos();
     for (;;) {
         ColdCompileJob* job = nullptr;
         bool is_ahead = false;
@@ -1692,16 +1673,19 @@ static DWORD WINAPI cold_worker_main(void*) {
                 is_ahead = false;
                 break;
             }
-            if (g_cold.ahead_head && g_cold.ahead_active < g_cold.max_ahead) {
+            if (g_cold.ahead_head && g_cold.ahead_active < g_cold.max_ahead &&
+                !shader_translation_stall_active()) {
                 job = cold_pop(&g_cold.ahead_head, &g_cold.ahead_tail);
                 g_cold.ahead_active++;
                 is_ahead = true;
                 break;
             }
-            SleepConditionVariableSRW(&g_cold.ready, &g_cold.lock, INFINITE, 0);
+            DWORD wait_ms = (g_cold.ahead_head && g_cold.ahead_active < g_cold.max_ahead) ? 250 : INFINITE;
+            SleepConditionVariableSRW(&g_cold.ready, &g_cold.lock, wait_ms, 0);
         }
         bool more = g_cold.held_head != nullptr || g_cold.urgent_head != nullptr ||
-                    (g_cold.ahead_head != nullptr && g_cold.ahead_active < g_cold.max_ahead);
+                    (g_cold.ahead_head != nullptr && g_cold.ahead_active < g_cold.max_ahead &&
+                     !shader_translation_stall_active());
         ReleaseSRWLockExclusive(&g_cold.lock);
         if (more)
             WakeConditionVariable(&g_cold.ready);
@@ -1718,7 +1702,8 @@ static DWORD WINAPI cold_worker_main(void*) {
         if (is_ahead) {
             AcquireSRWLockExclusive(&g_cold.lock);
             g_cold.ahead_active--;
-            bool wake = g_cold.ahead_head != nullptr && g_cold.ahead_active < g_cold.max_ahead;
+            bool wake = g_cold.ahead_head != nullptr && g_cold.ahead_active < g_cold.max_ahead &&
+                        !shader_translation_stall_active();
             ReleaseSRWLockExclusive(&g_cold.lock);
             if (wake)
                 WakeConditionVariable(&g_cold.ready);
@@ -1902,6 +1887,7 @@ static void CALLBACK front_build(PTP_CALLBACK_INSTANCE, void* context) {
 void console_pipeline_front(ConsolePipelineState* pso, PipelineVariant* v) {
     if (v->state != VARIANT_BUILDING || v->front || InterlockedExchange(&v->front, 1))
         return;
+    variant_arm_stall(v);
     if (v->build_claimed)
         return; // a worker builds it: its compile goes first from its next look at admission
     VariantJob* job = (VariantJob*)malloc(sizeof(VariantJob));

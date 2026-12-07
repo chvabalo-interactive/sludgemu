@@ -375,6 +375,11 @@ static void kill(ViewRecords* t, u32 index) {
     t->live--;
 }
 
+static void update_dead_ready_locked(ViewRecords* t) {
+    t->dead_ready_epoch =
+        t->dead_head < t->dead_count ? view_record_at(t, t->dead[t->dead_head])->died : 0;
+}
+
 bool view_records_tick(ViewRecords* t, u64 now_ms) {
     if (now_ms - *(volatile u64*)&t->epoch_ms < VIEW_RECORD_EPOCH_MS)
         return false; // the common case, without the lock
@@ -417,6 +422,7 @@ bool view_records_tick(ViewRecords* t, u64 now_ms) {
         kill(t, index);
     }
     t->orphan_count = kept;
+    update_dead_ready_locked(t);
     ReleaseSRWLockExclusive(&t->lock);
     return true;
 }
@@ -424,12 +430,21 @@ bool view_records_tick(ViewRecords* t, u64 now_ms) {
 u32 view_records_take_dead(ViewRecords* t, u32* out, u32 max) {
     AcquireSRWLockExclusive(&t->lock);
     u32 n = 0;
-    while (n < max && n < t->dead_count && view_record_at(t, t->dead[n])->died < t->epoch) {
-        out[n] = t->dead[n];
+    while (n < max && t->dead_head + n < t->dead_count &&
+           view_record_at(t, t->dead[t->dead_head + n])->died < t->epoch) {
+        out[n] = t->dead[t->dead_head + n];
         n++;
     }
-    memmove(t->dead, t->dead + n, (usize)(t->dead_count - n) * sizeof(u32));
-    t->dead_count -= n;
+    t->dead_head += n;
+    if (t->dead_head == t->dead_count) {
+        t->dead_head = t->dead_count = 0;
+    } else if (t->dead_head >= 1024 && t->dead_head * 2 >= t->dead_count) {
+        u32 rem = t->dead_count - t->dead_head;
+        memmove(t->dead, t->dead + t->dead_head, (usize)rem * sizeof(u32));
+        t->dead_head = 0;
+        t->dead_count = rem;
+    }
+    update_dead_ready_locked(t);
     ReleaseSRWLockExclusive(&t->lock);
     return n;
 }

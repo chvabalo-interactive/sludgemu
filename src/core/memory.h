@@ -77,6 +77,9 @@ u8* mem_physical_ptr(u64 pfn);
 // zero until then (see mem_physical_alloc).
 bool mem_physical_bound(u64 pfn);
 
+// Host pointer to `pfn` if it is already bound to system memory, else nullptr (never binds).
+u8* mem_physical_bound_ptr(u64 pfn);
+
 // Called after frames are freed (no locks held), with their page numbers.
 typedef void (*MemFramesFreedListener)(u64 count, const u64* pfns);
 void mem_set_frames_freed_listener(MemFramesFreedListener listener);
@@ -142,6 +145,12 @@ void mem_prepare(const void* addr, u64 size);
 // Releases a range created by the functions above. Returns false if `base` isn't one of ours.
 bool mem_release(void* base);
 
+// Decommits pages inside a tracked non-placeholder, non-section virtual range and updates commit tracking.
+bool mem_decommit_virtual(void* base, u64 size);
+
+// Notes that the title changed host page protection on a tracked non-placeholder range directly.
+void mem_note_custom_protect(const void* addr);
+
 // Copies the description of the range containing `addr`; false if it isn't tracked.
 bool mem_query_range(const void* addr, MemRange* out);
 
@@ -158,12 +167,26 @@ struct MemBlock {
 // The block holding `addr`. False if `addr` isn't tracked or isn't mapped.
 bool mem_backing_block(const void* addr, MemBlock* out);
 
+// Host pointer to [va, va + size) inside a non-placeholder range (the section's host view, or `va`
+// itself for an ordinary virtual range): with `bind`, backs/commits lazy pages first; without `bind`,
+// returns nullptr if any host page in [va, va + size) isn't committed yet (never commits).
+// Returns nullptr for placeholder ranges or untracked/out-of-bounds addresses.
+u8* mem_backing_host_ptr(const void* va, u64 size, bool bind);
+
 // The frames mapped at `count` pages from `va` in a placeholder range, by page number
 // (MEM_INVALID_PFN where nothing is mapped). False if the pages aren't all in one placeholder range.
 bool mem_frames_at(const void* va, u64 count, u64* pfns);
 
 // Whether every page of [addr, addr + size) is tracked and has memory: committed, or mapped frames.
 bool mem_is_mapped(const void* addr, u64 size);
+
+// Whether any page of [addr, addr + size) is tracked and has memory: committed, or mapped frames.
+bool mem_any_mapped(const void* addr, u64 size);
+
+// Copies [src, src + size) of title memory into `dst` in coalesced contiguous runs: pending unbound
+// frames read as zero without backing them, unmapped bytes are zeroed when `zero_unmapped` is true
+// (left untouched otherwise), and memory locks are never held during reads/copies.
+void mem_copy_mapped(u8* dst, const void* src, u64 size, bool zero_unmapped);
 
 // Whether any page of [addr, addr + size) shows a frame that isn't bound to memory yet (see
 // mem_map_physical): nothing has written it through any address, so it reads as zero. Readers that only need its contents (texture uploads)
@@ -260,6 +283,18 @@ void mem_set_taken_listener(MemTakenListener listener);
 // True if this call took every page of the range (none was taken already).
 bool mem_take_pages(const void* base, u64 size);
 void mem_give_pages(const void* base, u64 size);
+
+// Batched watch + take over `count` ranges under one lock acquisition and at most two merged
+// protection passes (LEVEL_NONE for takes, LEVEL_READ for non-taken watches). When `taken_out` is
+// non-null, `taken_out[i]` is set to true iff `ops[i].take` is true and every page of that op was
+// newly taken (matching mem_take_pages); otherwise false.
+struct MemWatchTakeOp {
+    const void* base;
+    u64 size;
+    bool watch;
+    bool take;
+};
+void mem_watch_and_take_batch(const MemWatchTakeOp* ops, u32 count, u32 watch_client, bool* taken_out);
 
 // GPU protection of graphics memory, per page: titles give pieces of a range a graphics protection of their
 // own, and GPU work can't write pages the title made GPU read-only (on the console such a write faults), so

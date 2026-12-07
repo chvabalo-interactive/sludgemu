@@ -117,12 +117,27 @@ bool gpu_ring_alloc(GpuRing* r, u64 bytes, u64 alignment, u64* offset) {
     ring_space_reclaim(&r->space, gpu_queue_completed(r->slot));
     if (ring_space_take(&r->space, bytes, alignment, offset))
         return true;
+    // Non-blocking internal queues (page tables, tile queue) never wait on title queues, so waiting for
+    // their oldest in-flight submission before growing past soft_cap avoids multi-GiB upload rings and
+    // CreateCommittedResource stalls on 16 GiB hosts without any deadlock risk.
+    if (r->soft_cap && r->space.size >= r->soft_cap) {
+        while (r->space.count && r->space.uses[r->space.first].submission) {
+            u64 oldest = r->space.uses[r->space.first].submission;
+            gpu_queue_wait(r->slot, oldest);
+            ring_space_reclaim(&r->space, gpu_queue_completed(r->slot));
+            if (ring_space_take(&r->space, bytes, alignment, offset))
+                return true;
+        }
+    }
     // Waiting for the GPU to finish older regions could wait for work that waits for the caller's
     // thread to submit more: grow instead, to what is in flight and the request (they stay in the old
     // buffer, so the new one holds them again once the work settles), at least doubling so a ring that
     // keeps growing takes few steps. gpu_ring_trim gives back what a burst left unused.
     u64 need = ALIGN_UP(ring_space_in_use(&r->space) + bytes, MiB(1));
-    u64 size = r->space.size * 2 > need ? r->space.size * 2 : need;
+    u64 doubled = r->space.size * 2;
+    if (r->soft_cap && doubled > r->soft_cap)
+        doubled = r->soft_cap;
+    u64 size = doubled > need ? doubled : need;
     if (size >= RING_LARGE_SIZE)
         LOG_W("gpu", "a GPU ring grows to %llu MiB: its queue is far behind", size >> 20);
     if (!create(r, size))

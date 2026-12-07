@@ -321,3 +321,4 @@ u32 ir_aggregate_fields(IrType type, IrType* fields);
 bool ir_is_optimized(const IrModule* m);
 // After ir_optimize: whether block `a` dominates block `b` (every block dominates itself).
 bool ir_dominates(const IrModule* m, IrBlock a, IrBlock b);
+bool ir_is_reducible(const IrModule* m);

@@ -6,7 +6,7 @@
 // regions are handed out in order and come back once the submission that used them finished. Pure
 // bookkeeping, no GPU objects. Not thread safe.
 
-#define RING_SPACE_MAX_USES 64
+#define RING_SPACE_MAX_USES 512
 
 struct RingSpace {
     u64 size;

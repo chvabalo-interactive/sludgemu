@@ -2515,10 +2515,16 @@ static u8 access_flags(const RdnaInst& in) {
 static bool emit_bpermute(Translator& t, const RdnaInst& in, u32 offset) {
     u32 addr = in.src[0].reg, data = in.src[1].reg, dst = in.dst[0].reg;
     if (t.lanes == 1) {
-        emit(t,
-             "{ uint i_ = ((%s + %uu) >> 2) & 31u; uint r_ = read_lane(%s, i_); bool e_ = "
-             "read_lane(EXEC ? 1u : 0u, i_) != 0u;",
-             vgpr(t, addr), offset, vgpr(t, data));
+        if (t.wave_lanes > 32)
+            emit(t,
+                 "{ uint i_ = (WaveGetLaneIndex() & 32u) | (((%s + %uu) >> 2) & 31u); uint r_ = read_lane(%s, i_); "
+                 "bool e_ = read_lane(EXEC ? 1u : 0u, i_) != 0u;",
+                 vgpr(t, addr), offset, vgpr(t, data));
+        else
+            emit(t,
+                 "{ uint i_ = ((%s + %uu) >> 2) & 31u; uint r_ = read_lane(%s, i_); bool e_ = "
+                 "read_lane(EXEC ? 1u : 0u, i_) != 0u;",
+                 vgpr(t, addr), offset, vgpr(t, data));
         t.depth++;
         write_vgpr(t, in, dst, "(e_ ? r_ : 0u)");
         t.depth--;
@@ -2557,7 +2563,7 @@ static bool emit_swizzle(Translator& t, const RdnaInst& in, u32 offset) {
     } else {
         emit(t, "i_ = ((i_ & %uu) | %uu) ^ %uu;", mask, (offset >> 5) & 31u, (offset >> 10) & 31u);
     }
-    if (!t.exact)
+    if (!t.exact || t.wave_lanes > 32)
         emit(t, "i_ |= l_ & ~31u;");
     emit(t, "uint r_ = WaveReadLaneAt(%s, i_);", source);
     if (t.exact)
@@ -2754,7 +2760,16 @@ static bool emit_lds(Translator& t, const RdnaInst& in) {
             emit(t, "}");
             return true;
         }
-        if (t.exact) {
+        if (native_wave64(t)) {
+            emit(t,
+                 "{ uint b0_ = mask_bits_lo(s126), b1_ = mask_bits_hi(s126); uint n_ = countbits(b0_) + "
+                 "countbits(b1_); uint lane_ = b0_ != 0u ? firstbitlow(b0_) : b1_ != 0u ? 32u + firstbitlow(b1_) "
+                 ": 0xffffffffu; uint o_ = 0u; "
+                 "if (n_ != 0u && sub_lane() == lane_) InterlockedAdd(g_lds[lds_at(((s124 & 0xffffu) + %uu) >> 2)], "
+                 "%s, o_); "
+                 "o_ = read_uniform_lane(o_, lane_ & 63u);",
+                 offset, delta);
+        } else if (t.exact) {
             emit(t,
                  "{ uint b_ = mask_bits(s126); uint n_ = countbits(b_); uint lane_ = firstbitlow(b_); uint o_ = 0u; "
                  "if (n_ != 0u && sub_lane() == lane_) InterlockedAdd(g_lds[lds_at(((s124 & 0xffffu) + %uu) >> 2)], "

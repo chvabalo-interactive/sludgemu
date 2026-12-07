@@ -89,6 +89,8 @@ HRESULT console_fence_signal_cpu(ConsoleFence* fence, u64 value);
 ID3D12Fence* console_sync_fence(u64 address);
 // A queue reaches GPU work waiting for the counter at `address` to reach `value` (see fence.cpp).
 void console_counter_wait(u64 address, u64 value);
+// Non-blocking diagnostic dump of console fences and title counters (for fatal crash logs).
+void console_fences_dump();
 
 // The allocation callback lets titles supply console command buffer memory. Recording goes to
 // desktop command lists instead, so it is kept but never called.
@@ -866,6 +868,8 @@ struct PipelineVariant {
     volatile long build_claimed;
     // A deferred dispatch at the front of a queue waits for it (console_pipeline_front).
     volatile long front;
+    // Counted once in shader_urgent_pso_begin() while compiling for a held/front queue stall.
+    volatile long stall_counted;
     // Something came to wait for it while it was built ahead: its compile goes before those made ahead
     // when memory is short (gpu/pipeline_admission.h).
     volatile bool wanted;
@@ -972,6 +976,8 @@ void console_pipeline_report_hold(const ConsolePipelineState* pso, u64 since_us,
 // Queues holding work back look again at what it waits for (command_queue.cpp): a pipeline it waits for
 // is made.
 void console_queues_wake();
+// Non-blocking diagnostic dump of console command queue backlogs (for fatal crash logs).
+void console_queues_dump();
 
 // Page pools (page_pool.cpp): title memory registered as a source of GPU page mapping copies.
 HRESULT console_register_page_pool(u64 address, u32 page_count, u32 flags, HANDLE* handle);

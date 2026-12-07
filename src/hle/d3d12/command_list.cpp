@@ -523,6 +523,7 @@ static void close_segment(ConsoleCommandList* self) {
     ListSegment& seg = self->segments[self->segment_count - 1];
     if (self->type != D3D12_COMMAND_LIST_TYPE_COPY)
         gpu_directory_report(self->desktop, false);
+    gpu_dred_close_list(self->desktop);
     HRESULT hr = self->desktop->Close();
     seg.closed = SUCCEEDED(hr);
     if (FAILED(hr) && !gpu_device_lost(hr)) {

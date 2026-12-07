@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "common/log.h"
+#include "common/profile.h"
 #include "core/memory.h"
 #include "gpu/address_directory.h"
 #include "gpu/gpu_ring.h"
@@ -983,18 +984,9 @@ static int compare_maps(const void* a, const void* b) {
 static u8* host_page(Unit* u, u64 key, bool bind) {
     if (key & FRAME_KEY) {
         u64 pfn = (key & ~FRAME_KEY) << MEM_PAGE_NUMBER_SHIFT;
-        return bind || mem_physical_bound(pfn) ? mem_physical_ptr(pfn) : nullptr;
+        return bind ? mem_physical_ptr(pfn) : mem_physical_bound_ptr(pfn);
     }
-    MemBlock block;
-    if (!mem_backing_block((const void*)u->va, &block))
-        return nullptr;
-    u8* host = block.host + (u->va - (u64)block.base);
-    MEMORY_BASIC_INFORMATION m;
-    if (!bind && (!VirtualQuery(host, &m, sizeof(m)) || m.State != MEM_COMMIT))
-        return nullptr; // not committed yet: reads zero
-    if (bind)
-        mem_prepare((const void*)u->va, MEM_PAGE_SIZE);
-    return host;
+    return mem_backing_host_ptr((const void*)u->va, MEM_PAGE_SIZE, bind);
 }
 
 // An address showing frame unit `key` now, or 0.
@@ -1017,9 +1009,21 @@ struct Upload {
     u32 run_count;
 };
 
+struct WorkCandidate {
+    Unit* u;
+    u64 key;
+    u32 op_index;
+    bool fresh;
+    bool need_watch;
+    bool need_take;
+};
+
 static Array<Upload> s_uploads; // under the page tables lock
 static Array<u64> s_deferred;   // units listed again for the next flush
 static Array<PageRun> s_runs;   // of changed-dword uploads
+static Array<WorkCandidate> s_candidates;
+static Array<MemWatchTakeOp> s_mem_ops;
+static Array<bool> s_taken_out;
 static PageRun s_page_runs[PT_PAGE_MAX_RUNS];
 
 // A take point for units taken by this flush: the work handed to the queues so far (see take points).
@@ -1032,8 +1036,13 @@ static u32 new_take_point() {
 }
 
 static bool record_units(ID3D12GraphicsCommandList* list) {
+    bool prof = prof_enabled();
+    u64 pt0 = prof ? prof_now_qpc() : 0;
     s_uploads.count = 0;
     s_deferred.count = 0;
+    s_candidates.count = 0;
+    s_mem_ops.count = 0;
+    s_taken_out.count = 0;
     u32 take = 0; // this flush's take point, once a unit is taken
     for (u32 i = 0; i < g_pt.work.count; i++) {
         u64 key = g_pt.work.items[i];
@@ -1060,29 +1069,43 @@ static bool record_units(ID3D12GraphicsCommandList* list) {
             s_deferred.push(key);
             continue;
         }
-        if (cpu && !(u->flags & UNIT_WATCHED)) {
+        bool need_watch = cpu && !(u->flags & UNIT_WATCHED);
+        bool need_take = cpu && (u->flags & (UNIT_WRITABLE | UNIT_HOST)) == (UNIT_WRITABLE | UNIT_HOST) &&
+                         !(u->flags & UNIT_TAKEN);
+        u32 op_index = 0xFFFFFFFFu;
+        if (need_watch || need_take) {
+            op_index = s_mem_ops.count;
+            s_mem_ops.push({(const void*)u->va, MEM_PAGE_SIZE, need_watch, need_take});
+            s_taken_out.push(false);
+        }
+        s_candidates.push({u, key, op_index, fresh, need_watch, need_take});
+    }
+    if (s_mem_ops.count)
+        mem_watch_and_take_batch(s_mem_ops.items, s_mem_ops.count, WATCH_CLIENT, s_taken_out.items);
+    for (u32 i = 0; i < s_candidates.count; i++) {
+        const WorkCandidate& c = s_candidates.items[i];
+        Unit* u = c.u;
+        if (c.need_watch) {
             // Armed before title memory is read: what the CPU wrote while nothing watched goes up with it.
-            mem_watch_writes((const void*)u->va, MEM_PAGE_SIZE, WATCH_CLIENT);
-            watched_put(u->va, key);
+            watched_put(u->va, c.key);
             u->flags |= UNIT_WATCHED | UNIT_DIRTY;
         }
         // A taken unit's GPU copy is newer: a CPU write to it downloads it first.
         if ((u->flags & UNIT_DIRTY) && !(u->flags & UNIT_TAKEN)) {
-            const u8* host = host_page(u, key, false);
+            const u8* host = host_page(u, c.key, false);
             if (!host)
                 drop_snapshot(u); // the tile gets zeros, which a snapshot wouldn't know
             // With a snapshot, GPU work may have written the tile since it was copied back.
-            bool changed = host && u->snapshot && !fresh;
-            s_uploads.push({u->tile, host, key, fresh, changed, 0, 0});
+            bool changed = host && u->snapshot && !c.fresh;
+            s_uploads.push({u->tile, host, c.key, c.fresh, changed, 0, 0});
         }
         u->flags &= ~(UNIT_DIRTY | UNIT_FRESH);
         // Taken where our own address of its CPU copy lets a download land without touching the title's.
-        if (cpu && (u->flags & (UNIT_WRITABLE | UNIT_HOST)) == (UNIT_WRITABLE | UNIT_HOST) &&
-            !(u->flags & UNIT_TAKEN)) {
+        if (c.need_take) {
             // Only the page tables take pages, and give them back, under their lock: a page taken already
             // means the two disagree, and marking the unit taken would leave nothing to give the page
             // back with (every CPU write after that would stay off the tile).
-            if (mem_take_pages((const void*)u->va, MEM_PAGE_SIZE)) {
+            if (s_taken_out.items[c.op_index]) {
                 u->flags |= UNIT_TAKEN;
                 // Work handed from now on may write it (this flush's own title submission comes after).
                 if (!take)
@@ -1097,6 +1120,7 @@ static bool record_units(ID3D12GraphicsCommandList* list) {
     g_pt.work.count = 0;
     for (u32 i = 0; i < s_deferred.count; i++)
         list_unit(unit_of(s_deferred.items[i]), s_deferred.items[i]);
+    u64 pt1 = prof ? prof_now_qpc() : 0;
     // Title memory is read from here on, with the pages taken above taken already: a CPU write to them now
     // faults and waits for the lock, so what is read is what goes up. Changed dwords are found first, to
     // stage exactly what goes up; snapshots change only once it is staged.
@@ -1118,12 +1142,14 @@ static bool record_units(ID3D12GraphicsCommandList* list) {
             bytes += (u64)s_page_runs[r].count * 4;
         }
     }
+    u64 pt2 = prof ? prof_now_qpc() : 0;
     // One region of the staging ring for all of it: growing the ring retires its buffer, which a list
     // being recorded can't lose.
     u64 at = 0;
     bool staged = bytes && gpu_ring_alloc(&g_pt.staging, bytes, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, &at);
     if (bytes && !staged)
         LOG_E("gpu", "no staging memory for %llu KiB of title memory; it is uploaded later", bytes >> 10);
+    u64 pt3 = prof ? prof_now_qpc() : 0;
     bool recorded = false;
     for (u32 i = 0; i < s_uploads.count; i++) {
         const Upload& up = s_uploads.items[i];
@@ -1133,8 +1159,10 @@ static bool record_units(ID3D12GraphicsCommandList* list) {
             u32* snapshot = unit_of(up.key)->snapshot;
             for (u32 r = up.first_run; r < up.first_run + up.run_count; r++) {
                 u64 offset = (u64)s_runs.items[r].first * 4, size = (u64)s_runs.items[r].count * 4;
-                memcpy(g_pt.staging.mapped + at, up.host + offset, size);
-                memcpy((u8*)snapshot + offset, g_pt.staging.mapped + at, size);
+                // Copy title memory into the cached snapshot first, then stage from the snapshot so we
+                // still read `up.host` once while avoiding CPU reads from write-combined upload memory.
+                memcpy((u8*)snapshot + offset, up.host + offset, size);
+                memcpy(g_pt.staging.mapped + at, (const u8*)snapshot + offset, size);
                 list->CopyBufferRegion(g_pt.pool_view, dst + offset, g_pt.staging.buffer, at, size);
                 at += size;
                 g_pt.counters.changed_dwords += size / 4;
@@ -1168,6 +1196,13 @@ static bool record_units(ID3D12GraphicsCommandList* list) {
             u->flags |= UNIT_DIRTY;
             list_unit(u, up.key);
         }
+    }
+    if (prof) {
+        u64 pt4 = prof_now_qpc();
+        prof_record(PROF_PT_REC_WORK, prof_qpc_to_us(pt1 - pt0), s_uploads.count);
+        prof_record(PROF_PT_REC_DIFF, prof_qpc_to_us(pt2 - pt1), s_runs.count);
+        prof_record(PROF_PT_REC_ALLOC, prof_qpc_to_us(pt3 - pt2), bytes);
+        prof_record(PROF_PT_REC_COPY, prof_qpc_to_us(pt4 - pt3), bytes);
     }
     return recorded;
 }
@@ -1350,7 +1385,12 @@ static void flush_locked() {
     if (!g_pt.work.count && !g_pt.maps.count && !gpu_directory_pending() && !returning)
         return;
     CopyList& l = g_pt.lists[g_pt.next_list];
+    bool prof = prof_enabled();
+    u64 pt_t0 = prof ? prof_now_qpc() : 0;
     bool recording = begin_list(l);
+    u64 pt_t1 = prof ? prof_now_qpc() : 0;
+    if (prof)
+        prof_record(PROF_PT_BEGIN_LIST, prof_qpc_to_us(pt_t1 - pt_t0), 0, "gpu", "PTBeginList");
     bool copied = recording && record_units(l.list);
     // The directory takes a second region of the staging ring. Growing the ring for it retires the buffer
     // the units' copies read, so the list holds that buffer until it is submitted.
@@ -1362,6 +1402,9 @@ static void flush_locked() {
     copied = copied || returned;
     if (recording)
         l.list->Close();
+    u64 pt_t2 = prof ? prof_now_qpc() : 0;
+    if (prof)
+        prof_record(PROF_PT_RECORD_UNITS, prof_qpc_to_us(pt_t2 - pt_t1), 0, "gpu", "PTRecordUnits");
     if (!copied && !g_pt.maps.count)
         return; // only units waiting for devices
     map_pool_heaps(); // before copies reach new tiles through the view
@@ -1373,8 +1416,13 @@ static void flush_locked() {
     }
     qsort(g_pt.maps.items, g_pt.maps.count, sizeof(PendingMap), compare_maps);
     apply_maps();
+    u64 pt_t3 = prof ? prof_now_qpc() : 0;
+    if (prof)
+        prof_record(PROF_PT_APPLY_MAPS, prof_qpc_to_us(pt_t3 - pt_t2), 0, "gpu", "PTApplyMaps");
     ID3D12CommandList* lists[] = {l.list};
     u64 number = gpu_queue_execute(g_pt.queue, g_pt.slot, copied ? 1 : 0, lists); // after the mappings
+    if (prof)
+        prof_record(PROF_PT_EXECUTE, prof_qpc_to_us(prof_now_qpc() - pt_t3), 0, "gpu", "PTExecute");
     if (units_staging)
         gpu_retire(units_staging); // released once the GPU is done with the list
     if (copied) {
@@ -1418,7 +1466,9 @@ static u64 flush() {
     Counters now, then;
     u64 ms = 0;
     u32 snapshots = 0;
+    u64 lock_t0 = prof_enabled() ? prof_now_qpc() : 0;
     AcquireSRWLockExclusive(&g_pt.lock);
+    u64 lock_ticks = lock_t0 ? (prof_now_qpc() - lock_t0) : 0;
     if (work_pending())
         flush_locked();
     u64 last = g_pt.last_submission;
@@ -1431,6 +1481,8 @@ static u64 flush() {
         g_pt.report_ms = now_ms;
     }
     ReleaseSRWLockExclusive(&g_pt.lock);
+    if (lock_t0)
+        prof_record(PROF_PT_LOCK_WAIT, prof_qpc_to_us(lock_ticks), 0, "gpu", "PTLockWait");
     if (ms)
         report(now, then, ms, snapshots);
     return last;
@@ -1439,9 +1491,12 @@ static u64 flush() {
 void gpu_page_tables_submit(ID3D12CommandQueue* queue) {
     if (!g_pt.live)
         return;
+    u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
     u64 last = flush();
     if (last)
         gpu_queue_wait_on(queue, g_pt.fence, last);
+    if (t0)
+        prof_record(PROF_PT_SUBMIT, prof_qpc_to_us(prof_now_qpc() - t0), 0, "gpu", "PageTablesSubmit");
 }
 
 void gpu_page_tables_release() {
@@ -1530,6 +1585,7 @@ static void on_taken(const void* addr) {
         ReleaseSRWLockExclusive(&g_pt.lock);
         return;
     }
+    u64 taken_t0 = prof_enabled() ? prof_now_qpc() : 0;
     u8* host = host_page(u, key, true);
     if (!begin_list(g_pt.download)) {
         // The CPU gets the page as it is (older than the GPU's copy), and the unit agrees: its next upload
@@ -1567,6 +1623,8 @@ static void on_taken(const void* addr) {
     }
     mem_give_pages((const void*)va, MEM_PAGE_SIZE);
     ReleaseSRWLockExclusive(&g_pt.lock);
+    if (taken_t0)
+        prof_record(PROF_PT_ON_TAKEN, prof_qpc_to_us(prof_now_qpc() - taken_t0), 0, "gpu", "PTOnTaken");
 }
 
 // A page write views reach whose GPU protection changed: resolved again before the GPU next runs title work
@@ -1627,6 +1685,7 @@ void gpu_page_tables_init() {
     g_pt.fence = gpu_queue_fence(g_pt.slot);
     g_pt.staging.upload = true;
     g_pt.staging.slot = g_pt.slot;
+    g_pt.staging.soft_cap = MiB(128);
 
     D3D12_RESOURCE_DESC desc = {};
     desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
@@ -1690,4 +1749,16 @@ void gpu_page_tables_usage(PageTableUsage* out) {
         if (g_pt.tile_owner[t] && !page_entries_refs(&g_pt.entries, t))
             out->unmapped += GPU_TILE_SIZE;
     ReleaseSRWLockShared(&g_pt.lock);
+}
+
+void gpu_page_tables_dump() {
+    bool locked = TryAcquireSRWLockShared(&g_pt.lock) != 0;
+    u64 comp = g_pt.fence ? g_pt.fence->GetCompletedValue() : 0;
+    LOG_I("gpu",
+          "page tables state%s: live=%d last_sub=%llu completed=%llu work=%u maps=%u stale=%u returns=%u",
+          locked ? "" : " (g_pt.lock held)", (int)g_pt.live, (unsigned long long)g_pt.last_submission,
+          (unsigned long long)comp, g_pt.work.count, g_pt.maps.count, g_pt.stale.count,
+          g_pt.returns.count);
+    if (locked)
+        ReleaseSRWLockShared(&g_pt.lock);
 }

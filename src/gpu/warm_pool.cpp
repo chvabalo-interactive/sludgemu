@@ -355,9 +355,11 @@ static bool start_helper(Pool* pool, Helper* h) {
         // No standard handles at all (not ours either): the pipe goes by its value on the command line.
         si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
         si.lpAttributeList = attributes;
-        wchar_t command[2 * MAX_PATH + 64];
-        _snwprintf(command, ARRAY_COUNT(command), L"\"%s\" --warm-pipelines \"%s\" %llu", d.exe, d.list,
-                   (unsigned long long)(uintptr_t)theirs);
+        wchar_t command[2 * MAX_PATH + 80];
+        _snwprintf(command, ARRAY_COUNT(command),
+                   d.dred ? L"\"%s\" --warm-pipelines \"%s\" %llu --gpu-dred"
+                          : L"\"%s\" --warm-pipelines \"%s\" %llu",
+                   d.exe, d.list, (unsigned long long)(uintptr_t)theirs);
         command[ARRAY_COUNT(command) - 1] = 0;
         // Suspended until it is in the job: a helper must never outlive us.
         ok = CreateProcessW(d.exe, command, nullptr, nullptr, TRUE,

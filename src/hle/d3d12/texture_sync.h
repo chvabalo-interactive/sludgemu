@@ -75,6 +75,8 @@ void texture_sync_supersede(u64 start, u64 end);
 
 // Whether uploads are waiting; cheap.
 bool texture_sync_pending();
+// Whether any dirty texture is ready to upload (not blocked on active device writes).
+bool texture_sync_has_dirty();
 
 // What recorded uploads use: the textures they write, the title memory windows they read and the
 // scratch ring, each with a reference to retire (gpu_retire) once the list is submitted. Textures and

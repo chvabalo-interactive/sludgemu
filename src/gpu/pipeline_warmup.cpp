@@ -601,6 +601,7 @@ static void run_pool(Warmup* w, const wchar_t* exe_path, u32 count, u32 processe
     pool.tick = on_tick;
     pool.unflushed = on_unflushed;
     pool.context = w;
+    pool.dred = gpu_options().dred;
     warm_pool_run(pool);
     DeleteFileW(w->list_path);
 }

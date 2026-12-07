@@ -95,6 +95,7 @@ struct WarmPool {
     // uncleanly (terminated or crashed before a clean device release, so driver disk-cache entries may
     // not have flushed). Optional (nullptr: ignored).
     void (*unflushed)(void* context, u32 entry);
+    bool dred; // pass --gpu-dred so the helper's device matches the parent's DRED setting
 };
 
 // Runs helpers until every entry has an outcome (or `tick` stops it). Returns false, logged, when no

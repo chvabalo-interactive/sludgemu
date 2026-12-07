@@ -455,6 +455,7 @@ static void emit_element_run(IrTranslator& x, u32 reg, u32 first, u32 end) {
             ti_emit_one(x, i);
         return;
     }
+    ti_flush_lazy_vgprs(x);
     IrVal element = shadow_element(x, reg);
     // The arms annotate one handle, made where it dominates them (ir_optimize merges theirs into it).
     x.dx(DXOP_CreateHandleFromHeap, IR_VOID, ti_heap_slot(x, ti_sgpr(x, reg)), x.kbool(false),
@@ -471,6 +472,7 @@ static void emit_element_run(IrTranslator& x, u32 reg, u32 first, u32 end) {
         x.element_integer = integer != 0;
         for (u32 i = first; i < end && !t.failed; i++)
             ti_emit_one(x, i);
+        ti_flush_lazy_vgprs(x);
         ir_br(x.m, join);
     }
     x.element_forced = false;
@@ -495,6 +497,7 @@ bool ti_emit_view_region(IrTranslator& x, u32 first, u32 block_end, u32* next) {
     u32 reg, dwords;
     if (x.stub_memory || !reads_by_shadow(t, t.program.insts[first], &reg, &dwords))
         return false;
+    ti_flush_lazy_vgprs(x);
     x.region_tags = t.tags; // for subsequent arms
     u32 end = run_end(t, first, block_end, reg, continues_view_run, x.region_tags);
     bool elements = false;
@@ -529,6 +532,7 @@ bool ti_emit_view_region(IrTranslator& x, u32 first, u32 block_end, u32* next) {
             x.element_integer = (a & 1) != 0;
             for (u32 i = first; i < end && !t.failed; i++)
                 ti_emit_one(x, i);
+            ti_flush_lazy_vgprs(x);
             ir_br(x.m, join);
         }
         x.element_forced = false;
@@ -549,6 +553,7 @@ bool ti_emit_view_region(IrTranslator& x, u32 first, u32 block_end, u32* next) {
         x.view_read_write = pass == 0;
         for (u32 i = first; i < end && !t.failed; i++)
             ti_emit_one(x, i);
+        ti_flush_lazy_vgprs(x);
         ir_br(x.m, join);
     }
     x.view_forced = false;

@@ -510,10 +510,20 @@ static bool is_exec(const RdnaOperand& o) {
     return o.kind == OPND_SPECIAL && (o.reg == SRC_EXEC_LO || o.reg == SRC_EXEC_HI);
 }
 
+static inline Tag mask_tag(const Translator& t, u32 part) {
+    return make_tag(TAG_MASK, native_wave64(t) ? (part & 1u) : 0u);
+}
+
 // EXEC is always a lane mask; VCC and SGPRs are one when their tag says so (compilers also park other
 // values in VCC, descriptors among them, and with exact lanes programs keep data in it too).
-static bool mask_source(const TagState& s, const RdnaOperand& o) {
-    return is_exec(o) || tag_kind(tag_of(s, o)) == TAG_MASK;
+static bool mask_source(const Translator& t, const TagState& s, const RdnaOperand& o) {
+    if (is_exec(o))
+        return true;
+    u32 cnt = native_wave64(t) && o.count ? o.count : 1u;
+    for (u32 i = 0; i < cnt; i++)
+        if (tag_kind(tag_of(s, o, i)) == TAG_MASK)
+            return true;
+    return false;
 }
 
 // Destinations that make a bitwise result a mask by where it goes: EXEC; without exact lanes VCC too.
@@ -868,10 +878,60 @@ static bool selects_descriptors(const TagState& s, const RdnaInst& in) {
     return true;
 }
 
+// An equality comparison between loaded sampler descriptor dwords (as in a waterfall loop over a
+// non-uniform sampler): the sampler heap has no descriptor shadow, and every loaded sampler dword holds
+// its unique byte offset in the single desktop sampler heap, so comparing raw heap addresses partitions
+// lanes safely and always matches the first active lane read by v_readfirstlane_b32.
+static bool compares_sampler_descriptors(const TagState& s, const RdnaInst& in) {
+    if (in.num_src < 2 || in.has_sdwa || in.has_dpp || in.src[0].abs || in.src[0].neg || in.src[1].abs ||
+        in.src[1].neg)
+        return false;
+    u32 width = 0;
+    switch (in.op) {
+    case OP_V_CMP_EQ_U32:
+    case OP_V_CMP_NE_U32:
+    case OP_V_CMP_EQ_I32:
+    case OP_V_CMP_NE_I32:
+    case OP_V_CMPX_EQ_U32:
+    case OP_V_CMPX_NE_U32:
+    case OP_V_CMPX_EQ_I32:
+    case OP_V_CMPX_NE_I32:
+    case OP_S_CMP_EQ_U32:
+    case OP_S_CMP_LG_U32:
+    case OP_S_CMP_EQ_I32:
+    case OP_S_CMP_LG_I32:
+        width = 1;
+        break;
+    case OP_V_CMP_EQ_U64:
+    case OP_V_CMP_NE_U64:
+    case OP_V_CMP_EQ_I64:
+    case OP_V_CMP_NE_I64:
+    case OP_V_CMPX_EQ_U64:
+    case OP_V_CMPX_NE_U64:
+    case OP_V_CMPX_EQ_I64:
+    case OP_V_CMPX_NE_I64:
+    case OP_S_CMP_EQ_U64:
+    case OP_S_CMP_LG_U64:
+        width = 2;
+        break;
+    default:
+        return false;
+    }
+    for (u32 i = 0; i < width; i++) {
+        Tag a = tag_of(s, in.src[0], i), b = tag_of(s, in.src[1], i);
+        if (!heap_loaded(a) || !heap_loaded(b) || (tag_payload(a) & (1 | HEAP_MODIFIED)) != HEAP_SAMPLERS ||
+            (tag_payload(b) & (1 | HEAP_MODIFIED)) != HEAP_SAMPLERS)
+            return false;
+    }
+    return true;
+}
+
 bool copies_tags(const Translator& t, const TagState& s, const RdnaInst& in, u32 inst_idx) {
     if (inst_idx != ~0u && t.xor_swap_role && t.xor_swap_role[inst_idx])
         return true;
     if (selects_descriptors(s, in))
+        return true;
+    if (compares_sampler_descriptors(s, in))
         return true;
     u32 slot, lane;
     switch (in.op) {
@@ -1205,8 +1265,10 @@ void tags_transfer(const Translator& t, TagState& s, const RdnaInst& in, u32 ins
                 continue;
             for (u32 k = 0; k < (o.count ? o.count : 1u); k++) {
                 u32 reg = (o.reg + k) & 127;
-                if (reg == SRC_EXEC_LO || reg == SRC_EXEC_HI)
-                    s.sgpr[reg] = make_tag(TAG_MASK, 0);
+                if (reg == SRC_EXEC_LO)
+                    s.sgpr[reg] = mask_tag(t, 0);
+                else if (reg == SRC_EXEC_HI)
+                    s.sgpr[reg] = mask_tag(t, 1);
                 if (tag_kind(s.sgpr[reg]) == TAG_MASK) {
                     s.constant_known[reg / 64] &= ~(1ull << (reg % 64));
                     s.sampler_known[reg / 64] &= ~(1ull << (reg % 64));
@@ -1287,7 +1349,9 @@ static void transfer(const Translator& t, TagState& s, const RdnaInst& in, u32 i
     case OP_S_MOV_B32:
     case OP_S_CMOV_B32: {
         // (With exact lanes, the emitter refuses conditional moves between masks and data.)
-        Tag tag = is_exec(in.src[0]) ? make_tag(TAG_MASK, 0) : tag_of(s, in.src[0]);
+        Tag tag = is_exec(in.src[0]) ? mask_tag(t, in.src[0].reg == SRC_EXEC_HI ? 1u : 0u) : tag_of(s, in.src[0]);
+        if (native_wave64(t) && tag_kind(tag) == TAG_MASK)
+            tag = TAG_NONE;
         u32 descriptor = descriptor_of(s, in.src[0]);
         bool known = constant_of(s, in.src[0], 0, &value);
         if (in.op == OP_S_CMOV_B32) {
@@ -1433,7 +1497,7 @@ static void transfer(const Translator& t, TagState& s, const RdnaInst& in, u32 i
     case OP_S_CMOV_B64: {
         u32 values[2];
         bool constant = constant_of(s, in.src[0], 0, &values[0]) && constant_of(s, in.src[0], 1, &values[1]);
-        bool mask = mask_source(s, in.src[0]);
+        bool mask = mask_source(t, s, in.src[0]);
         Tag tags[2];
         u32 descriptors[2];
         for (u32 i = 0; i < 2; i++) {
@@ -1485,8 +1549,8 @@ static void transfer(const Translator& t, TagState& s, const RdnaInst& in, u32 i
         clear_spill(t, s, in.dst[0], 0);
         Tag a = tag_of(s, in.src[0]), b = tag_of(s, in.src[1]);
         if (tag_kind(a) == TAG_MASK || tag_kind(b) == TAG_MASK) {
-            set_tag(s, in.dst[0], 0,
-                    in.op == OP_S_AND_B32 || in.op == OP_S_OR_B32 ? make_tag(TAG_MASK, 0) : TAG_NONE);
+            bool keep_mask = !native_wave64(t) && (in.op == OP_S_AND_B32 || in.op == OP_S_OR_B32);
+            set_tag(s, in.dst[0], 0, keep_mask ? make_tag(TAG_MASK, 0) : TAG_NONE);
             return;
         }
         // Cube faces are floats: integer arithmetic on them makes something else.
@@ -1511,7 +1575,7 @@ static void transfer(const Translator& t, TagState& s, const RdnaInst& in, u32 i
         return;
     case OP_S_CSELECT_B32:
     case OP_S_CSELECT_B64:
-        if (!mask_source(s, in.src[0]) && !mask_source(s, in.src[1]) && !is_exec_or_vcc(in.dst[0])) {
+        if (!mask_source(t, s, in.src[0]) && !mask_source(t, s, in.src[1]) && !is_exec_or_vcc(in.dst[0])) {
             // Either value: what both have, as at a join. Two descriptors' dwords stay addresses (the
             // instruction copies them, see selects_descriptors), and so do two table addresses (read
             // as they are); a descriptor dword with anything else is read as its value.
@@ -1561,12 +1625,14 @@ static void transfer(const Translator& t, TagState& s, const RdnaInst& in, u32 i
     case OP_S_WQM_B32: {
         // With exact lanes, bit replication (of wave32 masks into wave64 ones) works on data: a mask
         // source is read as its bits, and the result is bits.
-        bool sources = mask_source(s, in.src[0]) || (in.num_src > 1 && mask_source(s, in.src[1]));
+        bool sources = mask_source(t, s, in.src[0]) || (in.num_src > 1 && mask_source(t, s, in.src[1]));
         bool mask = mask_destination(t, in.dst[0]) || in.op == OP_S_WQM_B64 || in.op == OP_S_WQM_B32 ||
                     (in.op == OP_S_BITREPLICATE_B64_B32 ? !t.exact : sources);
         u32 parts = in.dst[0].count;
+        if (native_wave64(t) && parts == 1)
+            mask = false;
         for (u32 i = 0; i < parts; i++) {
-            set_tag(s, in.dst[0], i, mask ? make_tag(TAG_MASK, 0) : TAG_NONE);
+            set_tag(s, in.dst[0], i, mask ? mask_tag(t, i) : TAG_NONE);
             set_descriptor(s, in.dst[0], i, NO_DESCRIPTOR);
         }
         return;
@@ -1627,7 +1693,7 @@ static void transfer(const Translator& t, TagState& s, const RdnaInst& in, u32 i
         u32 count = (mask && t.wave32) ? 1 : dst.count;
         for (u32 i = 0; i < count; i++) {
             clear_spill(t, s, dst, i);
-            set_tag(s, dst, i, mask ? make_tag(TAG_MASK, 0) : TAG_NONE);
+            set_tag(s, dst, i, mask ? mask_tag(t, i) : TAG_NONE);
             set_descriptor(s, dst, i, NO_DESCRIPTOR);
         }
     }
@@ -1877,7 +1943,8 @@ static void tags_entry(const Translator& t, const ShaderInfo& info, TagState& s)
         s.sgpr[0] = make_tag(TAG_VB_TABLE, 0);
         s.sgpr[1] = make_tag(TAG_VB_TABLE, 1);
     }
-    s.sgpr[SRC_EXEC_LO] = s.sgpr[SRC_EXEC_HI] = make_tag(TAG_MASK, 0);
+    s.sgpr[SRC_EXEC_LO] = mask_tag(t, 0);
+    s.sgpr[SRC_EXEC_HI] = mask_tag(t, 1);
     if (!t.exact)
         s.sgpr[SRC_VCC_LO] = s.sgpr[SRC_VCC_HI] = make_tag(TAG_MASK, 0);
     // Exact lanes: the registers the program starts without a value in are 0 in the translation, the
@@ -2936,6 +3003,56 @@ static void tags_first_entry(TagState& entry, const TagState& s, const JoinValue
             entry.vgpr[r] = TAG_NONE;
 }
 
+// Standard RDNA if/else EXEC inversion block: `s_andn2_b64 exec, s[saved], exec` (or b32 in wave32)
+// followed by `s_cbranch_execz` without intervening writes to EXEC or `s[saved]`. Returns `saved`, or -1.
+static s32 else_invert_saved_sgpr(const Translator& t, const Program& p, u32 b) {
+    const Block& blk = p.blocks[b];
+    if (blk.end <= blk.first + 1 || p.insts[blk.end - 1].op != OP_S_CBRANCH_EXECZ)
+        return -1;
+    for (u32 i = blk.end - 1; i > blk.first; i--) {
+        const RdnaInst& in = p.insts[i - 1];
+        if ((in.op == OP_S_ANDN2_B64 || in.op == OP_S_ANDN2_B32) && is_exec(in.dst[0]) &&
+            in.src[0].kind == OPND_SGPR && is_exec(in.src[1])) {
+            u32 saved = in.src[0].reg;
+            u32 width = in.op == OP_S_ANDN2_B64 ? 2u : 1u;
+            bool clobbered = false;
+            for (u32 k = i; k < blk.end - 1 && !clobbered; k++)
+                clobbered = writes_exec(p.insts[k]) || writes_any(t, p.insts[k], saved, width);
+            if (!clobbered)
+                return (s32)saved;
+            return -1;
+        }
+        if (writes_exec(in))
+            return -1;
+    }
+    return -1;
+}
+
+// Block ending with `s_and_saveexec_b64 s[saved], ...` (or b32) followed by `s_cbranch_execz` without
+// intervening writes to EXEC or `s[saved]`. Returns `saved`, or -1.
+static s32 saveexec_branch_sgpr(const Translator& t, const Program& p, u32 b) {
+    const Block& blk = p.blocks[b];
+    if (blk.end <= blk.first + 1 || p.insts[blk.end - 1].op != OP_S_CBRANCH_EXECZ)
+        return -1;
+    for (u32 i = blk.end - 1; i > blk.first; i--) {
+        const RdnaInst& in = p.insts[i - 1];
+        if ((in.op == OP_S_AND_SAVEEXEC_B64 || in.op == OP_S_AND_SAVEEXEC_B32) &&
+            in.dst[0].kind == OPND_SGPR) {
+            u32 saved = in.dst[0].reg;
+            u32 width = in.op == OP_S_AND_SAVEEXEC_B64 ? 2u : 1u;
+            bool clobbered = false;
+            for (u32 k = i; k < blk.end - 1 && !clobbered; k++)
+                clobbered = writes_exec(p.insts[k]) || writes_any(t, p.insts[k], saved, width);
+            if (!clobbered)
+                return (s32)saved;
+            return -1;
+        }
+        if (writes_exec(in))
+            return -1;
+    }
+    return -1;
+}
+
 // Iterates the tags to a fixed point from the program's start. `late` (per block): registers to take as
 // values where blocks start (they become values there anyway); adds those that joins made values after the
 // block had passed on a loaded dword to its successors. Whether it added any. `passed`: scratch, a flag per
@@ -2945,6 +3062,22 @@ static bool tags_fixpoint(Translator& t, JoinValues* late, bool* passed) {
     bool* reached = t.block_reached;
     memset(reached, 0, p.block_count);
     memset(passed, 0, p.block_count);
+    s32* else_saved = (s32*)malloc(p.block_count * sizeof(s32));
+    s32* save_branch = (s32*)malloc(p.block_count * sizeof(s32));
+    u32* else_slot = (u32*)malloc(p.block_count * sizeof(u32));
+    u32 else_count = 0;
+    if (else_saved && save_branch && else_slot) {
+        for (u32 b = 0; b < p.block_count; b++) {
+            else_saved[b] = else_invert_saved_sgpr(t, p, b);
+            save_branch[b] = saveexec_branch_sgpr(t, p, b);
+            else_slot[b] = else_saved[b] >= 0 ? else_count++ : ~0u;
+        }
+    }
+    TagState* then_entry = else_count ? (TagState*)calloc(else_count, sizeof(TagState)) : nullptr;
+    bool* then_reached = else_count ? (bool*)calloc(else_count, sizeof(bool)) : nullptr;
+    if (else_count && (!then_entry || !then_reached))
+        else_count = 0;
+
     u64 added = 0;
     tags_entry(t, *t.info, t.block_entry[0]);
     reached[0] = true;
@@ -2963,14 +3096,41 @@ static bool tags_fixpoint(Translator& t, JoinValues* late, bool* passed) {
                 s32 n = p.blocks[b].next[k];
                 if (n < 0)
                     continue;
+                // In an RDNA if/else EXEC diamond (`s_and_saveexec s[saved]; s_cbranch_execz else` ->
+                // `else: s_andn2 exec, s[saved], exec; s_cbranch_execz end`), a wave that skipped the
+                // then-branch with EXEC=0 enters `else` with EXEC=s[saved] != 0 and never takes the
+                // `s_cbranch_execz end` edge with live lanes. Propagate only the then-branch state on k==0.
+                const TagState* out = &s;
+                TagState s_then;
+                if (else_count && else_saved[b] >= 0 && k == 0) {
+                    u32 slot = else_slot[b];
+                    if (!then_reached[slot])
+                        continue;
+                    s_then = then_entry[slot];
+                    for (u32 i = p.blocks[b].first; i < p.blocks[b].end; i++)
+                        tags_transfer(t, s_then, p.insts[i], i);
+                    out = &s_then;
+                }
+                if (else_count && else_saved[n] >= 0 && !(k == 0 && save_branch[b] == else_saved[n])) {
+                    u32 nslot = else_slot[n];
+                    if (!then_reached[nslot]) {
+                        tags_first_entry(then_entry[nslot], *out, late[n]);
+                        then_reached[nslot] = true;
+                        changed = true;
+                    } else {
+                        JoinValues dummy = {};
+                        if (tags_merge(t, then_entry[nslot], *out, (u32)n, dummy))
+                            changed = true;
+                    }
+                }
                 if (!reached[n]) {
-                    tags_first_entry(t.block_entry[n], s, late[n]);
+                    tags_first_entry(t.block_entry[n], *out, late[n]);
                     reached[n] = true;
                     changed = true;
                     continue;
                 }
                 JoinValues made = {};
-                if (tags_merge(t, t.block_entry[n], s, (u32)n, made))
+                if (tags_merge(t, t.block_entry[n], *out, (u32)n, made))
                     changed = true;
                 if (passed[n]) {
                     for (u32 w = 0; w < 2; w++) {
@@ -2985,6 +3145,11 @@ static bool tags_fixpoint(Translator& t, JoinValues* late, bool* passed) {
             }
         }
     }
+    free(then_reached);
+    free(then_entry);
+    free(else_slot);
+    free(save_branch);
+    free(else_saved);
     return added != 0;
 }
 
@@ -3175,21 +3340,16 @@ static u32 mesh_prologue_threads(const Translator& t) {
     return 0;
 }
 
-// Exact lanes for compute and mesh shaders (see translate.h): desktop waves of 32 lanes, one console
-// wave each.
+// Exact lanes for compute and mesh shaders (see translate.h): desktop waves of 32 lanes (or 64 lanes for
+// Wave64 compute on GPUs supporting Wave64), one console wave each.
 static bool choose_lanes(Translator& t) {
     const ShaderInfo& info = *t.info;
     t.lanes = 1;
+    t.wave_lanes = 32;
     t.exact = info.stage == SHADER_COMPUTE || info.stage == SHADER_MESH;
     if (!t.exact)
         return true;
     u32 console_wave = t.wave32 ? 32u : 64u;
-    if (t.target->wave_min > 32 || t.target->wave_max < 32) {
-        translator_fail(t, "desktop waves of %u-%u lanes cannot run a wave%u program lane for lane",
-                        t.target->wave_min, t.target->wave_max, console_wave);
-        return false;
-    }
-    t.lanes = t.wave32 ? 1 : 2;
     u32 threads = 1;
     for (u32 i = 0; i < 3; i++)
         threads *= info.threads[i] ? info.threads[i] : 1u;
@@ -3210,8 +3370,22 @@ static bool choose_lanes(Translator& t) {
     }
     t.wave_threads = threads;
     t.group_waves = (threads + console_wave - 1) / console_wave;
+    bool can_wave64 = info.stage == SHADER_COMPUTE && !t.wave32 && t.target->wave_min <= 64 &&
+                      t.target->wave_max >= 64 && t.group_waves * 64u <= 1024u;
+    if (can_wave64) {
+        t.wave_lanes = 64;
+        t.lanes = 1;
+    } else {
+        if (t.target->wave_min > 32 || t.target->wave_max < 32) {
+            translator_fail(t, "desktop waves of %u-%u lanes cannot run a wave%u program lane for lane",
+                            t.target->wave_min, t.target->wave_max, console_wave);
+            return false;
+        }
+        t.wave_lanes = 32;
+        t.lanes = t.wave32 ? 1 : 2;
+    }
     u32 desktop_max = info.stage == SHADER_MESH ? MESH_MAX_DESKTOP_THREADS : 1024u;
-    if (t.group_waves * 32u > desktop_max) {
+    if (t.group_waves * (u32)t.wave_lanes > desktop_max) {
         translator_fail(t, "%u threads per group", threads);
         return false;
     }

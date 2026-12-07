@@ -1073,6 +1073,9 @@ static void report_drained(const LARGE_INTEGER& start) {
 }
 
 static DWORD WINAPI worker_main(void* param) {
+    THREAD_POWER_THROTTLING_STATE throttle = {THREAD_POWER_THROTTLING_CURRENT_VERSION,
+                                              THREAD_POWER_THROTTLING_EXECUTION_SPEED, 0};
+    SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, &throttle, sizeof(throttle));
     Worker& w = *(Worker*)param;
     for (;;) {
         ShaderJob job;

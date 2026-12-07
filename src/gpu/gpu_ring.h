@@ -15,7 +15,9 @@ struct GpuRing {
     u64 address; // the buffer's GPU address
     u32 slot;    // the queue's submission tracking (gpu_queue_register)
     RingSpace space;
-    u64 look_at; // when gpu_ring_trim looks next (GetTickCount64)
+    u64 look_at;  // when gpu_ring_trim looks next (GetTickCount64)
+    u64 soft_cap; // 0: grow unbounded (title queues). Non-zero (non-blocking internal queues only): wait for
+                  // oldest submissions on slot before growing past soft_cap.
 };
 
 // Hands out `bytes` (aligned to `alignment`). Never waits for the GPU: when the regions still in use

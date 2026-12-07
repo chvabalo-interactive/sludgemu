@@ -188,6 +188,11 @@ static HRESULT WINAPI fence_set_event_on_completion(ConsoleFence* self, UINT64 v
 }
 
 static HRESULT WINAPI fence_signal(ConsoleFence* self, UINT64 value) {
+    u64 prev = self->desktop->GetCompletedValue();
+    if (prev != UINT64_MAX && value < prev)
+        LOG_W("d3d12", "CPU signaled ConsoleFence desktop=0x%llx addr=0x%llx backwards: %llu -> %llu",
+              (unsigned long long)(uintptr_t)self->desktop, (unsigned long long)(uintptr_t)self->value,
+              (unsigned long long)prev, (unsigned long long)value);
     *self->value = value;
     gpu_page_tables_release(); // GPU work waiting for the value reads what the CPU wrote before
     return self->desktop->Signal(value);
@@ -232,11 +237,13 @@ void console_counter_wait(u64 address, u64 value) {
     ID3D12Fence* fence = c && c->address == address ? c->fence : nullptr;
     if (fence) {
         c->waited = value > c->waited ? value : c->waited;
-        if (!c->trapped) {
+        u64 now = *(volatile u64*)address;
+        if (now < c->waited && !c->trapped) {
             mem_trap_stores((const void*)address, sizeof(u64));
             c->trapped = true;
+            // Re-read after arming the trap so a store racing with mem_trap_stores isn't missed.
+            now = *(volatile u64*)address;
         }
-        u64 now = *(volatile u64*)address;
         if (now > fence->GetCompletedValue()) {
             gpu_page_tables_release();
             fence->Signal(now);
@@ -259,6 +266,57 @@ static void on_counter_store(u64 base, u64) {
         release_trap_locked(c, value);
     }
     ReleaseSRWLockExclusive(&g_fence_lock);
+}
+
+void console_fences_dump() {
+    bool locked = TryAcquireSRWLockShared(&g_fence_lock) != 0;
+    LOG_I("d3d12", "---- console fences/counters%s (counters=%u) ----",
+          locked ? "" : " (g_fence_lock held)", g_counter_count);
+    if (locked) {
+        u32 live_fences = 0;
+        u32 mismatched = 0;
+        for (u32 b = 0; b < FENCE_MAX_BLOCKS && g_blocks[b]; b++) {
+            FenceBlock* block = g_blocks[b];
+            for (u32 i = 0; i < FENCE_BLOCK_SLOTS; i++) {
+                ConsoleFence* f = block->owners[i];
+                if (!f || !f->desktop)
+                    continue;
+                live_fences++;
+                u64 comp = f->desktop->GetCompletedValue();
+                u64 mem_val = f->value ? *f->value : 0;
+                if (comp != mem_val)
+                    mismatched++;
+                LOG_I("d3d12", "  fence desktop=0x%llx addr=0x%llx completed=%llu mem=%llu",
+                      (unsigned long long)(uintptr_t)f->desktop, (unsigned long long)(uintptr_t)f->value,
+                      (unsigned long long)comp, (unsigned long long)mem_val);
+            }
+        }
+        u32 stuck_counters = 0;
+        for (u32 i = 0; i < COUNTER_CAPACITY; i++) {
+            const CounterFence& c = g_counters[i];
+            if (!c.address || !c.fence)
+                continue;
+            u64 comp = c.fence->GetCompletedValue();
+            if (comp < c.waited || c.trapped)
+                stuck_counters++;
+            if (mem_is_mapped((const void*)c.address, sizeof(u64))) {
+                u64 mem_val = *(volatile u64*)c.address;
+                LOG_I("d3d12",
+                      "  counter addr=0x%llx desktop=0x%llx completed=%llu waited=%llu mem=%llu trapped=%d",
+                      (unsigned long long)c.address, (unsigned long long)(uintptr_t)c.fence,
+                      (unsigned long long)comp, (unsigned long long)c.waited, (unsigned long long)mem_val,
+                      (int)c.trapped);
+            } else {
+                LOG_I("d3d12",
+                      "  counter addr=0x%llx desktop=0x%llx completed=%llu waited=%llu mem=<unmapped> trapped=%d",
+                      (unsigned long long)c.address, (unsigned long long)(uintptr_t)c.fence,
+                      (unsigned long long)comp, (unsigned long long)c.waited, (int)c.trapped);
+            }
+        }
+        LOG_I("d3d12", "  live_fences=%u mismatched=%u stuck_or_trapped_counters=%u counters=%u", live_fences,
+              mismatched, stuck_counters, g_counter_count);
+        ReleaseSRWLockShared(&g_fence_lock);
+    }
 }
 
 void console_fence_init() {

@@ -10,6 +10,9 @@
 #include "common/log.h"
 #include "common/profile.h"
 #include "common/str.h"
+#include "gpu/gpu.h"
+#include "gpu/page_tables.h"
+#include "hle/d3d12/d3d12_objects.h"
 #include "loader/loader.h"
 
 #define FIRST_CHANCE_LOG_LIMIT 64
@@ -507,6 +510,10 @@ static LONG CALLBACK vectored_handler(EXCEPTION_POINTERS* ep) {
              ep->ExceptionRecord->ExceptionInformation[1] < 0x10000ull);
         if (likely_fatal && !InterlockedExchange(&g_fatal_threads_dumped, 1)) {
             crash_dump_all_threads("fatal/watchdog exception");
+            gpu_dump_queues();
+            gpu_page_tables_dump();
+            console_queues_dump();
+            console_fences_dump();
             prof_dump_summary("fatal/watchdog exception");
         }
     }
@@ -520,6 +527,10 @@ static LONG WINAPI unhandled_filter(EXCEPTION_POINTERS* ep) {
     log_exception("UNHANDLED", ep);
     if (!InterlockedExchange(&g_fatal_threads_dumped, 1)) {
         crash_dump_all_threads("UNHANDLED exception");
+        gpu_dump_queues();
+        gpu_page_tables_dump();
+        console_queues_dump();
+        console_fences_dump();
         prof_dump_summary("UNHANDLED exception");
     }
     write_minidump(ep);

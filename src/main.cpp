@@ -169,6 +169,19 @@ static bool parse_options(int argc, wchar_t** argv, Options* opt) {
     return true;
 }
 
+// Opts the process and this thread out of execution-speed throttling (EcoQoS): on hybrid CPUs, efficiency
+// mode runs shader translation, DXC, and driver PSO compiles several times slower, especially in headless
+// --warm-pipelines helpers. Issued separately from IGNORE_TIMER_RESOLUTION so an unsupported timer flag
+// cannot prevent execution-speed opt-out.
+static void host_full_speed() {
+    PROCESS_POWER_THROTTLING_STATE p = {PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                                        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, 0};
+    SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &p, sizeof(p));
+    THREAD_POWER_THROTTLING_STATE t = {THREAD_POWER_THROTTLING_CURRENT_VERSION,
+                                       THREAD_POWER_THROTTLING_EXECUTION_SPEED, 0};
+    SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, &t, sizeof(t));
+}
+
 // Console titles pace frames and poll with Sleep(N ms) and expect about a millisecond of granularity.
 // Windows rounds sleeps up to its timer interval (15.6 ms unless a process asks for less), which turns a
 // 4 ms sleep into 15.6 and quantizes frame pacing. Ask for 1 ms, and keep it while the window is covered
@@ -185,13 +198,16 @@ static void host_timer_init() {
 }
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
+    host_full_speed();
     int argc = 0;
     wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
 
     // A pipeline warm-up helper (gpu/warm_pool.h): its device as the title's process makes it, nothing else.
-    if (argc == 4 && wcscmp(argv[1], L"--warm-pipelines") == 0) {
+    if ((argc == 4 || (argc == 5 && wcscmp(argv[4], L"--gpu-dred") == 0)) &&
+        wcscmp(argv[1], L"--warm-pipelines") == 0) {
         GpuOptions helper = {};
         helper.device_only = true;
+        helper.dred = argc == 5;
         gpu_set_options(helper);
         ID3D12Device* device = gpu_device();
         int code = warm_helper_main(argv[2], argv[3], device, gpu_driver_fingerprint());

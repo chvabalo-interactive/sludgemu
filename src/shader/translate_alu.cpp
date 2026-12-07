@@ -199,8 +199,14 @@ static bool emit_saveexec_halves(Translator& t, const RdnaInst& in) {
 static bool emit_saveexec(Translator& t, const RdnaInst& in) {
     if (t.lanes == 2)
         return emit_saveexec_halves(t, in);
+    bool nw64 = native_wave64(t);
+    if (nw64 && in.op >= OP_S_AND_SAVEEXEC_B32 && in.op <= OP_S_ANDN2_WREXEC_B32) {
+        translator_fail(t, "%s in a wave64 program at 0x%x", rdna_op_name(in.op), in.offset);
+        return false;
+    }
     bool wrexec = false;
-    const char* value = saveexec_value(t, in.op, mask_operand(t, in, 0, 0), "s126", &wrexec);
+    const char* src_m = nw64 ? mask_operand64(t, in, 0) : mask_operand(t, in, 0, 0);
+    const char* value = saveexec_value(t, in.op, src_m, "s126", &wrexec);
     if (!value) {
         translator_fail(t, "unsupported %s", rdna_op_name(in.op));
         return false;
@@ -209,9 +215,13 @@ static bool emit_saveexec(Translator& t, const RdnaInst& in) {
     t.depth++;
     emit(t, "s126 = new_; s127 = new_;");
     const char* dst_val = wrexec ? "new_" : "old_";
-    write_sgpr(t, in.dst[0], 0, dst_val);
-    if (!t.wave32)
-        write_sgpr(t, in.dst[0], 1, dst_val);
+    if (nw64) {
+        write_mask64(t, in.dst[0], dst_val);
+    } else {
+        write_sgpr(t, in.dst[0], 0, dst_val);
+        if (!t.wave32)
+            write_sgpr(t, in.dst[0], 1, dst_val);
+    }
     t.depth--;
     emit(t, "}");
     set_scc(t, "wave_any(s126)");
@@ -246,11 +256,16 @@ static const char* mask_scc(Translator& t, const char* lo, const char* hi) {
 // Exact lanes: whether a bitwise operation works on masks. It does if a source is one, or it writes
 // EXEC; data sources are then converted to masks (bitwise operations work on either form alike).
 static bool bitwise_on_masks(Translator& t, const RdnaInst& in) {
+    if (native_wave64(t) && in.dst[0].count == 1)
+        return false;
     if (writes_exec_dword(in.dst[0]))
         return true;
-    for (u32 i = 0; i < in.num_src; i++)
-        if (source_is_mask(t, in, i))
-            return true;
+    for (u32 i = 0; i < in.num_src; i++) {
+        u32 cnt = native_wave64(t) && in.src[i].count ? in.src[i].count : 1u;
+        for (u32 p = 0; p < cnt; p++)
+            if (source_is_mask(t, in, i, p))
+                return true;
+    }
     return false;
 }
 
@@ -290,18 +305,52 @@ static bool emit_scalar_op(Translator& t, const RdnaInst& in) {
     const RdnaOperand& d = in.dst[0];
     switch (in.op) {
     case OP_S_MOV_B32:
+        if (native_wave64(t)) {
+            if (d.kind == OPND_SPECIAL && is_exec_dword(d.reg))
+                write_sgpr(t, d, 0, mask_half_operand(t, in, 0, 0, d.reg == SRC_EXEC_HI ? 1u : 0u));
+            else if (source_is_mask(t, in, 0, 0))
+                write_sgpr(t, d, 0, sgpr_data(t, in.src[0].reg));
+            else
+                write_sgpr(t, d, 0, raw_operand(t, in, 0, 0));
+            return true;
+        }
         write_sgpr(t, d, 0, moved(t, in, 0));
         return true;
     case OP_S_MOV_B64:
+        if (native_wave64(t) && d.kind == OPND_SPECIAL && d.reg == SRC_EXEC_LO) {
+            write_mask64(t, d, mask_operand64(t, in, 0));
+            return true;
+        }
         write_sgpr(t, d, 0, moved(t, in, 0));
         write_sgpr(t, d, 1, moved(t, in, 1));
         return true;
     case OP_S_CMOV_B32:
         t.scc_used = true;
+        if (native_wave64(t)) {
+            if (d.kind == OPND_SPECIAL && is_exec_dword(d.reg)) {
+                const char* v = mask_half_operand(t, in, 0, 0, d.reg == SRC_EXEC_HI ? 1u : 0u);
+                if (d.reg == SRC_EXEC_LO)
+                    emit(t, "if (scc) { s126 = WaveGetLaneIndex() < 32u ? (%s) : s126; s127 = s126; }", v);
+                else
+                    emit(t, "if (scc) { s126 = WaveGetLaneIndex() >= 32u ? (%s) : s126; s127 = s126; }", v);
+                return true;
+            }
+            if (sgpr_is_mask(t, d.reg)) {
+                translator_fail(t, "%s at 0x%x moves data over a lane mask", rdna_op_name(in.op), in.offset);
+                return false;
+            }
+            const char* v = source_is_mask(t, in, 0, 0) ? sgpr_data(t, in.src[0].reg) : raw_operand(t, in, 0, 0);
+            emit(t, "if (scc) %s = %s;", sgpr(t, d.reg), v);
+            return true;
+        }
         emit(t, "if (scc) %s = %s;", sgpr(t, d.reg), moved_if(t, in, 0));
         return true;
     case OP_S_CMOV_B64:
         t.scc_used = true;
+        if (native_wave64(t) && d.kind == OPND_SPECIAL && d.reg == SRC_EXEC_LO) {
+            emit(t, "if (scc) { s126 = %s; s127 = s126; }", mask_operand64(t, in, 0));
+            return true;
+        }
         emit(t, "if (scc) { %s = %s; %s = %s; }", sgpr(t, d.reg), moved_if(t, in, 0), sgpr(t, d.reg + 1),
              moved_if(t, in, 1));
         return true;
@@ -317,6 +366,14 @@ static bool emit_scalar_op(Translator& t, const RdnaInst& in) {
             translator_fail(t, "%s at 0x%x moves data over a lane mask", rdna_op_name(in.op), in.offset);
             return false;
         }
+        if (native_wave64(t) && exec) {
+            const char* lm = lane_mask_of(t, k);
+            if (d.reg == SRC_EXEC_LO)
+                emit(t, "if (scc) { s126 = WaveGetLaneIndex() < 32u ? (%s) : s126; s127 = s126; }", lm);
+            else
+                emit(t, "if (scc) { s126 = WaveGetLaneIndex() >= 32u ? (%s) : s126; s127 = s126; }", lm);
+            return true;
+        }
         if (t.exec_bits && exec)
             k = lane_mask_of(t, k);
         emit(t, "if (scc) %s = %s;", sgpr(t, d.reg), k);
@@ -324,6 +381,25 @@ static bool emit_scalar_op(Translator& t, const RdnaInst& in) {
     }
     case OP_S_NOT_B32:
     case OP_S_NOT_B64: {
+        if (native_wave64(t)) {
+            if (d.count == 2 && bitwise_on_masks(t, in)) {
+                write_mask64(t, d, fmt(t, "~%s", mask_operand64(t, in, 0)));
+                set_scc(t, fmt(t, "wave_any(%s)", sgpr(t, d.reg)));
+                return true;
+            }
+            if (d.count == 1) {
+                emit(t, "{ uint r0_ = ~%s;", src(t, in, 0));
+                t.depth++;
+                bool old_eb = t.exec_bits;
+                t.exec_bits = writes_exec_dword(d);
+                write_sgpr(t, d, 0, "r0_");
+                t.exec_bits = old_eb;
+                set_scc(t, "r0_ != 0u");
+                t.depth--;
+                emit(t, "}");
+                return true;
+            }
+        }
         if (t.exact && bitwise_on_masks(t, in)) {
             for (u32 i = 0; i < d.count; i++)
                 write_sgpr(t, d, i, fmt(t, "~%s", mask_operand(t, in, 0, i)));
@@ -338,6 +414,15 @@ static bool emit_scalar_op(Translator& t, const RdnaInst& in) {
     }
     case OP_S_WQM_B32:
     case OP_S_WQM_B64:
+        if (native_wave64(t)) {
+            if (in.op == OP_S_WQM_B32) {
+                translator_fail(t, "s_wqm_b32 in a wave64 program at 0x%x", in.offset);
+                return false;
+            }
+            write_mask64(t, d, fmt(t, "quad_any(%s)", mask_operand64(t, in, 0)));
+            set_scc(t, fmt(t, "wave_any(%s)", sgpr(t, d.reg)));
+            return true;
+        }
         for (u32 i = 0; i < d.count; i++)
             write_sgpr(t, d, i, fmt(t, "quad_any(%s)", mask_operand(t, in, 0, i)));
         if (t.exact)
@@ -363,7 +448,38 @@ static bool emit_scalar_op(Translator& t, const RdnaInst& in) {
     case OP_S_XNOR_B64: {
         bool exact_mask = t.exact && bitwise_on_masks(t, in);
         bool mask = result_is_mask(t, in);
-        bool held = exact_mask && in_xor_swap(t);
+        bool any_mask_src = false;
+        if (native_wave64(t) && in_xor_swap(t)) {
+            for (u32 j = 0; j < in.num_src; j++) {
+                u32 cnt = in.src[j].count ? in.src[j].count : 1u;
+                for (u32 p = 0; p < cnt; p++)
+                    any_mask_src = any_mask_src || source_is_mask(t, in, j, p);
+            }
+        }
+        bool held = (exact_mask || any_mask_src) && in_xor_swap(t);
+        if (native_wave64(t) && !held) {
+            if (exact_mask && d.count == 2) {
+                emit(t, "{ uint r0_ = %s;", logic_expr(t, in.op, mask_operand64(t, in, 0), mask_operand64(t, in, 1)));
+                t.depth++;
+                write_mask64(t, d, "r0_");
+                set_scc(t, "wave_any(r0_)");
+                t.depth--;
+                emit(t, "}");
+                return true;
+            }
+            if (d.count == 1) {
+                emit(t, "{ uint r0_ = %s;", logic_expr(t, in.op, src(t, in, 0), src(t, in, 1)));
+                t.depth++;
+                bool old_eb = t.exec_bits;
+                t.exec_bits = writes_exec_dword(d);
+                write_sgpr(t, d, 0, "r0_");
+                t.exec_bits = old_eb;
+                set_scc(t, "r0_ != 0u");
+                t.depth--;
+                emit(t, "}");
+                return true;
+            }
+        }
         emit(t, "{");
         t.depth++;
         for (u32 i = 0; i < d.count; i++)
@@ -378,8 +494,15 @@ static bool emit_scalar_op(Translator& t, const RdnaInst& in) {
             // XOR (the other two leave a mix of both forms, whatever SCC says).
             const char* any = nullptr;
             for (u32 i = 0; i < d.count; i++) {
-                const char* part =
-                    sgpr_is_mask(t, d.reg + i) ? fmt(t, "wave_any(r%u_)", i) : fmt(t, "r%u_ != 0u", i);
+                const char* part;
+                if (sgpr_is_mask(t, d.reg + i)) {
+                    if (native_wave64(t) && d.count == 1)
+                        part = fmt(t, "%s != 0u", mask_bits_of(t, fmt(t, "r%u_", i), t.tags.sgpr[(d.reg + i) & 127]));
+                    else
+                        part = fmt(t, "wave_any(r%u_)", i);
+                } else {
+                    part = fmt(t, "r%u_ != 0u", i);
+                }
                 any = any ? fmt(t, "%s || %s", any, part) : part;
             }
             set_scc(t, any);
@@ -397,6 +520,19 @@ static bool emit_scalar_op(Translator& t, const RdnaInst& in) {
     case OP_S_CSELECT_B64: {
         bool exact_mask = t.exact && bitwise_on_masks(t, in);
         t.scc_used = true;
+        if (native_wave64(t)) {
+            if (exact_mask && d.count == 2) {
+                write_mask64(t, d, fmt(t, "(scc ? %s : %s)", mask_operand64(t, in, 0), mask_operand64(t, in, 1)));
+                return true;
+            }
+            if (d.count == 1) {
+                bool old_eb = t.exec_bits;
+                t.exec_bits = writes_exec_dword(d);
+                write_sgpr(t, d, 0, fmt(t, "(scc ? %s : %s)", src(t, in, 0), src(t, in, 1)));
+                t.exec_bits = old_eb;
+                return true;
+            }
+        }
         emit(t, "{");
         t.depth++;
         for (u32 i = 0; i < d.count; i++)
@@ -830,6 +966,8 @@ static void vhalf_u16(Translator& t, const RdnaInst& in, const char* value) {
 
 // This lane's bit of a mask operand (with two lanes per thread, of the half's dword).
 static const char* lane_bit(Translator& t, const RdnaInst& in, u32 i) {
+    if (native_wave64(t))
+        return fmt(t, "(%s != 0u)", mask_operand64(t, in, i));
     if (t.exact)
         return fmt(t, "(%s != 0u)", mask_operand(t, in, i, lane_mask_part(t)));
     return fmt(t, "(%s != 0u)", src_u32(t, in, i));
@@ -838,6 +976,10 @@ static const char* lane_bit(Translator& t, const RdnaInst& in, u32 i) {
 // A lane mask result of a per-lane instruction (compare, carry): with exact lanes the lanes being
 // emitted write their own dword, else every dword of the mask.
 static void write_lane_mask(Translator& t, const RdnaOperand& dst, const char* value) {
+    if (native_wave64(t)) {
+        write_mask64(t, dst, value);
+        return;
+    }
     if (t.exact) {
         write_sgpr(t, dst, lane_mask_part(t), value);
         return;
@@ -854,7 +996,9 @@ static void emit_compare_result(Translator& t, const RdnaInst& in, const char* c
          t.dpp_has_mask ? "{ uint m_ = mask_of(%s && dpp_en_ && (%s));" : "{ uint m_ = mask_of(%s && (%s));",
          exec_cond(t), condition);
     t.depth++;
-    if (cmpx && t.exact) {
+    if (cmpx && native_wave64(t)) {
+        emit(t, "s126 = m_; s127 = m_;");
+    } else if (cmpx && t.exact) {
         emit(t, "s%u = m_;", SRC_EXEC_LO + lane_mask_part(t));
     } else if (cmpx) {
         emit(t, "s126 = m_;");
@@ -1118,6 +1262,13 @@ static bool emit_vector(Translator& t, const RdnaInst& in) {
             emit(t, "}");
         } else if (t.exact && in.src[0].kind != OPND_VGPR) {
             write_sgpr(t, in.dst[0], 0, u(t, in, 0)); // the same in every lane
+        } else if (native_wave64(t)) {
+            emit(t, "{ uint b0_ = mask_bits_lo(s126), b1_ = mask_bits_hi(s126); uint f_ = b0_ != 0u ? "
+                    "firstbitlow(b0_) : b1_ != 0u ? 32u + firstbitlow(b1_) : 0u;");
+            t.depth++;
+            write_sgpr(t, in.dst[0], 0, fmt(t, "read_uniform_lane(%s, f_)", u(t, in, 0)));
+            t.depth--;
+            emit(t, "}");
         } else if (t.exact) {
             emit(t, "{ uint b_ = mask_bits(s126); uint f_ = b_ != 0u ? firstbitlow(b_) : 0u;");
             t.depth++;
@@ -1155,9 +1306,12 @@ static bool emit_vector(Translator& t, const RdnaInst& in) {
                                vgpr_half(t, r, 1), vgpr_half(t, r, 0), n));
             }
         } else if (t.exact && (mesh_subwave(t) || !constant_lane(t, in.src[1], &lane))) {
-            write_sgpr(t, in.dst[0], 0, fmt(t, "read_uniform_lane(%s, %s & 31u)", u(t, in, 0), u(t, in, 1)));
+            write_sgpr(t, in.dst[0], 0,
+                       fmt(t, "read_uniform_lane(%s, %s & %uu)", u(t, in, 0), u(t, in, 1), t.wave_lanes - 1u));
         } else {
-            write_sgpr(t, in.dst[0], 0, fmt(t, "WaveReadLaneAt(%s, %s & 31u)", u(t, in, 0), u(t, in, 1)));
+            write_sgpr(t, in.dst[0], 0,
+                       fmt(t, "WaveReadLaneAt(%s, %s & %uu)", u(t, in, 0), u(t, in, 1),
+                           t.exact ? t.wave_lanes - 1u : 31u));
         }
         t.exec_bits = false;
         return true;
@@ -1179,8 +1333,8 @@ static bool emit_vector(Translator& t, const RdnaInst& in) {
         // The value first: reading a mask's bits takes the whole wave.
         u32 r = in.dst[0].reg;
         if (t.lanes == 1)
-            emit(t, "{ uint x_ = %s; if (sub_lane() == (%s & 31u)) %s = x_; }", u(t, in, 0),
-                 u(t, in, 1), vgpr(t, r));
+            emit(t, "{ uint x_ = %s; if (sub_lane() == (%s & %uu)) %s = x_; }", u(t, in, 0), u(t, in, 1),
+                 t.wave_lanes - 1u, vgpr(t, r));
         else if (constant_lane(t, in.src[1], &lane))
             emit(t, "{ uint x_ = %s; if (sub_lane() == %uu) %s = x_; }", u(t, in, 0), lane & 31u,
                  vgpr_half(t, r, lane >> 5));
@@ -1196,6 +1350,16 @@ static bool emit_vector(Translator& t, const RdnaInst& in) {
     case OP_V_MBCNT_HI_U32_B32: {
         bool all = in.src[0].kind == OPND_INLINE && in.src[0].reg == SRC_INT_MAX + 1; // -1
         bool lo = in.op == OP_V_MBCNT_LO_U32_B32;
+        if (native_wave64(t)) {
+            const char* below =
+                all ? "(WaveGetLaneIndex() & 31u)"
+                    : fmt(t, "countbits(%s & ((1u << (WaveGetLaneIndex() & 31u)) - 1u))", u(t, in, 0));
+            const char* whole = all ? "32u" : fmt(t, "countbits(%s)", u(t, in, 0));
+            const char* count = lo ? fmt(t, "(WaveGetLaneIndex() < 32u ? %s : %s)", below, whole)
+                                   : fmt(t, "(WaveGetLaneIndex() < 32u ? 0u : %s)", below);
+            vwrite(t, in, fmt(t, "(%s + %s)", count, u(t, in, 1)));
+            return true;
+        }
         if (t.exact) {
             // Set bits of the mask (data: a mask operand reads as its bits) in the console lanes below
             // this one: LO counts lanes 0-31, HI lanes 32-63. The second half's lanes have all of 0-31
@@ -2121,7 +2285,7 @@ static bool begin_dpp(Translator& t, const RdnaInst& in) {
     const char* src_expr = in.dpp.fetch_inactive ? v : fmt(t, "(%s ? %s : 0u)", exec_cond(t), v);
     // The reads run in every lane (a lane may only be read while it takes part); bounds apply after.
     // Rows never cross a 32-lane half, so with exact lanes the source is in the desktop wave.
-    const char* wrap = t.exact ? "31u" : "(WaveGetLaneCount() - 1u)";
+    const char* wrap = t.exact ? fmt(t, "%uu", t.wave_lanes - 1u) : "(WaveGetLaneCount() - 1u)";
     emit(t, "uint dpp0_ = %s(%s, sl_ & %s);", read_fn, src_expr, wrap);
     if (check_source)
         emit(t, "bool sa_ = %s(%s ? 1u : 0u, sl_ & %s) != 0u;", read_fn, exec_cond(t), wrap);

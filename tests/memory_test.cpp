@@ -786,6 +786,221 @@ static void test_taken_pages() {
     mem_set_taken_listener(nullptr);
 }
 
+static bool page_readonly(const void* p) {
+    MEMORY_BASIC_INFORMATION mbi;
+    return VirtualQuery(p, &mbi, sizeof(mbi)) && mbi.State == MEM_COMMIT &&
+           (mbi.Protect & 0xFF) == PAGE_READONLY;
+}
+
+// Batched watch + take: merges protection passes across contiguous pages, skips redundant RO transitions on
+// taken pages, reports already-taken pages as false, and handles mixed placeholder + section + out-of-range ops.
+static void test_watch_and_take_batch() {
+    mem_set_taken_listener(on_taken);
+    mem_add_write_listener(on_write);
+    MemAddressLimits limits = {};
+    const u32 n = 8;
+    u8* a = (u8*)mem_reserve_placeholder(n * PAGE, limits, 0, PAGE_READWRITE, 0);
+    u64 frames[n];
+    CHECK(a && mem_physical_alloc(n, frames));
+    if (!a) {
+        mem_remove_write_listener(on_write);
+        mem_set_taken_listener(nullptr);
+        return;
+    }
+    CHECK(mem_map_physical(a, n, frames));
+    mem_prepare(a, n * PAGE);
+    volatile u8* pa = a;
+
+    // Pages 0..2: watch-only, 3..5: watch+take, 6..7: take-only.
+    MemWatchTakeOp ops[n];
+    bool taken[n];
+    for (u32 i = 0; i < n; i++)
+        ops[i] = {a + i * PAGE, PAGE, i < 6, i >= 3};
+    g_write_reports = 0;
+    g_taken_calls = 0;
+    mem_watch_and_take_batch(ops, n, 1, taken);
+    for (u32 i = 0; i < 3; i++)
+        CHECK(!taken[i] && page_readonly(a + i * PAGE));
+    for (u32 i = 3; i < n; i++)
+        CHECK(taken[i] && page_inaccessible(a + i * PAGE));
+
+    // Re-running the same batch is idempotent for watches and returns false for already-taken pages.
+    mem_watch_and_take_batch(ops, n, 1, taken);
+    for (u32 i = 0; i < 3; i++)
+        CHECK(!taken[i] && page_readonly(a + i * PAGE));
+    for (u32 i = 3; i < n; i++)
+        CHECK(!taken[i] && page_inaccessible(a + i * PAGE));
+
+    // Write fault on watch-only page 1 ends only page 1's watch; neighbors 0 and 2 stay read-only.
+    pa[1 * PAGE + 7] = 0x11;
+    CHECK(g_write_reports == 1 && g_write_base == (u64)(a + PAGE) && g_write_size == PAGE);
+    CHECK(pa[1 * PAGE + 7] == 0x11 && page_writable(a + PAGE));
+    CHECK(page_readonly(a) && page_readonly(a + 2 * PAGE));
+
+    // Write fault on watched+taken page 4 triggers on_taken (given back RO) then on_write (unlocked RW).
+    g_taken_value = 0x33;
+    pa[4 * PAGE + 12] = 0x77;
+    CHECK(g_taken_calls == 1 && g_write_reports == 2 && g_write_base == (u64)(a + 4 * PAGE) &&
+          g_write_size == PAGE);
+    CHECK(pa[4 * PAGE + 12] == 0x77 && pa[4 * PAGE] == 0x33 && page_writable(a + 4 * PAGE));
+    CHECK(page_inaccessible(a + 3 * PAGE) && page_inaccessible(a + 5 * PAGE));
+
+    // Mixed batch: placeholder page + section pages (watch-only and watch+take) + out-of-range op.
+    u8* sec = (u8*)mem_alloc_virtual(nullptr, MiB(32), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, limits,
+                                     MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS, 0);
+    CHECK(sec != nullptr);
+    if (sec) {
+        sec[MiB(1)] = 1;
+        sec[MiB(2)] = 2;
+        MemWatchTakeOp mixed[4] = {
+            {a + 1 * PAGE, PAGE, true, true},
+            {sec + MiB(1), PAGE, true, false},
+            {sec + MiB(2), PAGE, true, true},
+            {(const void*)0x12340000ull, PAGE, true, true},
+        };
+        bool mixed_taken[4] = {true, true, false, true};
+        mem_watch_and_take_batch(mixed, 4, 1, mixed_taken);
+        CHECK(mixed_taken[0] && page_inaccessible(a + PAGE));
+        CHECK(!mixed_taken[1] && page_readonly(sec + MiB(1)));
+        CHECK(mixed_taken[2] && page_inaccessible(sec + MiB(2)));
+        CHECK(!mixed_taken[3]); // out-of-range
+
+        g_taken_value = 0x55;
+        ((volatile u8*)sec)[MiB(2) + 9] = 0x88;
+        CHECK(g_taken_calls == 2 && g_write_reports == 3 && g_write_base == (u64)(sec + MiB(2)) &&
+              g_write_size == PAGE);
+        CHECK(sec[MiB(2) + 9] == 0x88 && sec[MiB(2)] == 0x55 && page_writable(sec + MiB(2)));
+        CHECK(page_readonly(sec + MiB(1)));
+        CHECK(mem_release(sec));
+    }
+
+    CHECK(mem_release(a));
+    mem_physical_free(n, frames);
+    mem_remove_write_listener(on_write);
+    mem_set_taken_listener(nullptr);
+}
+
+static void test_mapped_copy_and_bound_ptr() {
+    mem_set_taken_listener(on_taken);
+    MemAddressLimits limits = {};
+
+    // 1. mem_physical_bound_ptr: nullptr before binding, exact linear pointer once bound.
+    u64 pfn = 0;
+    CHECK(mem_physical_alloc(1, &pfn));
+    CHECK(!mem_physical_bound(pfn));
+    CHECK(mem_physical_bound_ptr(pfn) == nullptr);
+    u8* bound_ptr = mem_physical_ptr(pfn);
+    CHECK(bound_ptr != nullptr && mem_physical_bound(pfn));
+    CHECK(mem_physical_bound_ptr(pfn) == bound_ptr);
+    mem_physical_free(1, &pfn);
+
+    // 2. mem_is_mapped, mem_any_mapped, mem_copy_mapped, and mem_prepare fast path on placeholder ranges.
+    // Layout of 6-page placeholder range `a`:
+    //   page 0: mapped & backed (data 0x11)
+    //   page 1: unmapped hole
+    //   page 2: mapped & pending UNBOUND (must read zeros without binding!)
+    //   page 3: mapped & pending ALREADY BOUND via alias `b` (data 0x33, must copy accurately!)
+    //   page 4: mapped & backed & TAKEN (data 0x44 via on_taken VEH fault — must copy without deadlock!)
+    //   page 5: mapped & backed & WATCHED (data 0x55)
+    const u32 pages = 6;
+    u8* a = (u8*)mem_reserve_placeholder(pages * PAGE, limits, 0, PAGE_READWRITE, 0);
+    u8* b = (u8*)mem_reserve_placeholder(PAGE, limits, 0, PAGE_READWRITE, 0);
+    u64 f[5];
+    CHECK(a && b && mem_physical_alloc(5, f));
+    if (!a || !b) {
+        mem_set_taken_listener(nullptr);
+        return;
+    }
+
+    CHECK(!mem_is_mapped(a, pages * PAGE) && !mem_any_mapped(a, pages * PAGE));
+
+    // Map and back pages 0, 4, 5 first (back_slice_locked backs every pending page in the 512-page slice),
+    // then map pages 2 (pending unbound) and 3 (pending already-bound via alias `b`).
+    CHECK(mem_map_physical(a + 0 * PAGE, 1, &f[0]));
+    CHECK(mem_map_physical(a + 4 * PAGE, 2, &f[3]));
+    CHECK(mem_map_physical(b, 1, &f[2])); // alias of page 3
+
+    mem_prepare(a + 0 * PAGE, PAGE);
+    memset(a + 0 * PAGE, 0x11, PAGE);
+    mem_prepare(b, PAGE);
+    memset(b, 0x33, PAGE);
+    mem_prepare(a + 4 * PAGE, 2 * PAGE);
+    memset(a + 4 * PAGE, 0x44, PAGE);
+    memset(a + 5 * PAGE, 0x55, PAGE);
+
+    CHECK(mem_map_physical(a + 2 * PAGE, 1, &f[1]));
+    CHECK(mem_map_physical(a + 3 * PAGE, 1, &f[2]));
+
+    CHECK(!mem_is_mapped(a, pages * PAGE));
+    CHECK(mem_any_mapped(a, pages * PAGE));
+    CHECK(!mem_any_mapped(a + 1 * PAGE, PAGE));
+    CHECK(mem_is_mapped(a + 2 * PAGE, 4 * PAGE));
+
+    // mem_prepare fast path on already-backed pages should be a no-op and leave f[1] unbound.
+    mem_prepare(a + 0 * PAGE, PAGE);
+    CHECK(a[0] == 0x11 && !mem_physical_bound(f[1]));
+
+    // Take page 4 and watch page 5.
+    g_taken_calls = 0;
+    g_taken_value = 0x44;
+    CHECK(mem_take_pages(a + 4 * PAGE, PAGE));
+    mem_watch_writes(a + 5 * PAGE, PAGE);
+
+    u8* dst = (u8*)malloc(pages * PAGE);
+    CHECK(dst != nullptr);
+    if (dst) {
+        // First copy pages 0..2 BEFORE touching pending-bound page 3 (which shares slice 0):
+        // verifies pending unbound page 2 is zeroed WITHOUT backing f[1]!
+        memset(dst, 0xEE, pages * PAGE);
+        mem_copy_mapped(dst, a, 3 * PAGE, false);
+        CHECK(dst[0 * PAGE + 17] == 0x11);
+        CHECK(dst[1 * PAGE + 17] == 0xEE); // unmapped hole preserved
+        CHECK(dst[2 * PAGE + 17] == 0x00); // pending unbound zeroed
+        CHECK(!mem_physical_bound(f[1]));  // still unbound!
+
+        // Unaligned copy across pages 0..2 with zero_unmapped = true: still must not bind f[1].
+        memset(dst, 0xDD, pages * PAGE);
+        u64 off0 = 123;
+        u64 span0 = 3 * PAGE - off0;
+        mem_copy_mapped(dst, a + off0, span0, true);
+        CHECK(dst[0] == 0x11 && dst[PAGE - off0 - 1] == 0x11);
+        CHECK(dst[PAGE - off0] == 0x00 && dst[2 * PAGE - off0 - 1] == 0x00);
+        CHECK(dst[2 * PAGE - off0] == 0x00 && dst[span0 - 1] == 0x00);
+        CHECK(dst[span0] == 0xDD && !mem_physical_bound(f[1]));
+
+        // Full 6-page copy (zero_unmapped = false): exercises pending-bound page 3, taken page 4 VEH fault,
+        // and watched page 5.
+        memset(dst, 0xEE, pages * PAGE);
+        mem_copy_mapped(dst, a, pages * PAGE, false);
+        CHECK(dst[0 * PAGE + 17] == 0x11);
+        CHECK(dst[1 * PAGE + 17] == 0xEE); // unmapped hole preserved
+        CHECK(dst[2 * PAGE + 17] == 0x00);
+        CHECK(dst[3 * PAGE + 17] == 0x33); // pending already-bound copied
+        CHECK(dst[4 * PAGE + 17] == 0x44 && g_taken_calls == 1); // taken page faulted safely without deadlock
+        CHECK(dst[5 * PAGE + 17] == 0x55);
+
+        // Unaligned copy crossing pages 0..3+456 with zero_unmapped = true.
+        memset(dst, 0xCC, pages * PAGE);
+        u64 off = 123;
+        u64 span = 3 * PAGE + 456 - off;
+        mem_copy_mapped(dst, a + off, span, true);
+        CHECK(dst[0] == 0x11);                               // a + 123 (page 0)
+        CHECK(dst[PAGE - off - 1] == 0x11);                  // end of page 0
+        CHECK(dst[PAGE - off] == 0x00);                      // start of unmapped page 1 (zeroed)
+        CHECK(dst[2 * PAGE - off - 1] == 0x00);              // end of unmapped page 1
+        CHECK(dst[2 * PAGE - off] == 0x00);                  // page 2 (zeroed)
+        CHECK(dst[3 * PAGE - off] == 0x33);                  // page 3
+        CHECK(dst[span - 1] == 0x33);                        // a + 3*PAGE + 455
+        CHECK(dst[span] == 0xCC);                            // untouched past end
+        free(dst);
+    }
+
+    CHECK(mem_release(b));
+    CHECK(mem_release(a));
+    mem_physical_free(5, f);
+    mem_set_taken_listener(nullptr);
+}
+
 static void test_store_traps() {
     mem_set_store_listener(on_store);
     mem_add_write_listener(on_write);
@@ -918,6 +1133,356 @@ static void test_device_writes() {
     mem_remove_write_listener(on_write);
 }
 
+static void test_committed_bitmap_and_ranges() {
+    mem_add_write_listener(on_write);
+    MemAddressLimits limits = {};
+
+    // 1. Sorted g_mem.ranges: 16 allocations, out-of-order releases, verify lookup + gap walking.
+    u8* many[16] = {};
+    for (u32 i = 0; i < 16; i++)
+        many[i] = (u8*)mem_reserve_placeholder(PAGE, limits, 0, PAGE_READWRITE, 0);
+    for (u32 i = 0; i < 16; i++)
+        CHECK(many[i] != nullptr && mem_is_tracked(many[i]));
+    u32 drop_order[] = {5, 0, 15, 7, 2, 11};
+    for (u32 k = 0; k < ARRAY_COUNT(drop_order); k++) {
+        u32 idx = drop_order[k];
+        CHECK(mem_release(many[idx]));
+        many[idx] = nullptr;
+    }
+    for (u32 i = 0; i < 16; i++) {
+        if (!many[i])
+            continue;
+        MemRange r = {};
+        CHECK(mem_query_range(many[i], &r) && r.base == many[i] && r.size == PAGE);
+        CHECK(!mem_is_mapped(many[i], PAGE) && !mem_any_mapped(many[i], PAGE));
+        CHECK(mem_release(many[i]));
+    }
+
+    // 2. Lazy 32 MiB GPU section range: watch uncommitted page -> touch commits 1 MiB granule & arms watch.
+    u8* sec = (u8*)mem_alloc_virtual(nullptr, MiB(32), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, limits,
+                                     MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS, 0);
+    CHECK(sec != nullptr);
+    if (sec) {
+        g_write_reports = 0;
+        mem_watch_writes(sec + MiB(4), PAGE);
+        // First read triggers lazy commit of [4 MiB, 5 MiB) and tracking_committed protects [4 MiB, 4 MiB + 64K).
+        CHECK(((volatile u8*)sec)[MiB(4) + 7] == 0);
+        CHECK(page_readonly(sec + MiB(4)));
+        // Write ends watch and makes page writable again.
+        ((volatile u8*)sec)[MiB(4) + 7] = 0x55;
+        CHECK(g_write_reports == 1 && ((volatile u8*)sec)[MiB(4) + 7] == 0x55 && page_writable(sec + MiB(4)));
+        // mem_prepare on already-committed granule is a shared-lock no-op; take/give transitions work directly.
+        mem_prepare(sec + MiB(4), PAGE);
+        CHECK(mem_take_pages(sec + MiB(4), PAGE) && page_inaccessible(sec + MiB(4)));
+        mem_give_pages(sec + MiB(4), PAGE);
+        CHECK(page_writable(sec + MiB(4)));
+        CHECK(mem_release(sec));
+    }
+
+    // 3. Non-section lazy range: decommit middle chunk, watch across gap, re-commit gap, and custom_protect.
+    u8* plain = (u8*)mem_alloc_virtual(nullptr, MiB(16), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, limits,
+                                       MEM_RANGE_CPU_ACCESS, 0);
+    CHECK(plain != nullptr);
+    if (plain) {
+        // Commit first 3 MiB by touching one byte per 1 MiB granule.
+        plain[0] = 1;
+        plain[MiB(1)] = 2;
+        plain[MiB(2)] = 3;
+        CHECK(mem_decommit_virtual(plain + MiB(1), MiB(1)));
+        mem_watch_writes(plain, MiB(3));
+        CHECK(page_readonly(plain) && page_readonly(plain + MiB(2)));
+        // Re-commit middle 1 MiB: tracking_committed must protect it as PAGE_READONLY too.
+        CHECK(mem_alloc_virtual(plain + MiB(1), MiB(1), MEM_COMMIT, PAGE_READWRITE, limits, 0, 0) != nullptr);
+        CHECK(page_readonly(plain + MiB(1)));
+        mem_unwatch_writes(plain, MiB(3));
+        CHECK(page_writable(plain) && page_writable(plain + MiB(1)) && page_writable(plain + MiB(2)));
+
+        // Custom protection (e.g. PAGE_EXECUTE_READ) preserved via VirtualQuery fallback after mem_note_custom_protect.
+        DWORD old = 0;
+        CHECK(VirtualProtect(plain + MiB(1), 4096, PAGE_EXECUTE_READ, &old));
+        mem_note_custom_protect(plain + MiB(1));
+        mem_watch_writes(plain + MiB(1), PAGE);
+        MEMORY_BASIC_INFORMATION mbi = {};
+        CHECK(VirtualQuery(plain + MiB(1), &mbi, sizeof(mbi)) && (mbi.Protect & 0xFF) == PAGE_EXECUTE_READ &&
+              page_readonly(plain + MiB(1) + 4096));
+        mem_unwatch_writes(plain + MiB(1), PAGE);
+        CHECK(VirtualQuery(plain + MiB(1), &mbi, sizeof(mbi)) && (mbi.Protect & 0xFF) == PAGE_EXECUTE_READ &&
+              page_writable(plain + MiB(1) + 4096));
+        CHECK(VirtualProtect(plain + MiB(1), 4096, PAGE_READWRITE, &old));
+        CHECK(mem_release(plain));
+    }
+
+    mem_remove_write_listener(on_write);
+}
+
+static void test_nonmonotonic_frame_watch() {
+    mem_add_write_listener(on_write);
+    mem_set_store_listener(on_store);
+    MemAddressLimits limits = {};
+    u64 f[3] = {};
+    CHECK(mem_physical_alloc(3, f));
+    // Sort frame numbers ascending: f[0] < f[1] < f[2].
+    for (u32 i = 0; i < 3; i++) {
+        for (u32 j = i + 1; j < 3; j++) {
+            if (f[j] < f[i]) {
+                u64 t = f[i];
+                f[i] = f[j];
+                f[j] = t;
+            }
+        }
+    }
+    u8* a = (u8*)mem_reserve_placeholder(4 * PAGE, limits, 0, PAGE_READWRITE, 0);
+    CHECK(a != nullptr);
+    if (a) {
+        // Non-monotonic order + duplicate frame within one watch: [hi, lo, mid, lo].
+        u64 map[4] = {f[2], f[0], f[1], f[0]};
+        CHECK(mem_map_physical(a, 4, map));
+        mem_prepare(a, 4 * PAGE);
+
+        // 1. Write to middle VA (lowest frame ID) -> watch must end immediately with 0 store traps.
+        g_write_reports = 0;
+        g_store_reports = 0;
+        mem_watch_writes(a, 4 * PAGE);
+        CHECK(page_readonly(a) && page_readonly(a + PAGE) && page_readonly(a + 2 * PAGE) &&
+              page_readonly(a + 3 * PAGE));
+        ((volatile u8*)a)[PAGE + 7] = 0x42;
+        CHECK(g_write_reports == 1 && g_store_reports == 0);
+        CHECK(page_writable(a) && page_writable(a + PAGE) && page_writable(a + 2 * PAGE) &&
+              page_writable(a + 3 * PAGE));
+
+        // 2. Write to 3rd VA (middle frame ID) -> watch must end immediately with 0 store traps.
+        mem_watch_writes(a, 4 * PAGE);
+        CHECK(page_readonly(a + 2 * PAGE));
+        ((volatile u8*)a)[2 * PAGE + 9] = 0x99;
+        CHECK(g_write_reports == 2 && g_store_reports == 0);
+        CHECK(page_writable(a) && page_writable(a + PAGE) && page_writable(a + 2 * PAGE) &&
+              page_writable(a + 3 * PAGE));
+
+        // 3. Same via mem_watch_and_take_batch multi-page op.
+        MemWatchTakeOp op = {a, 4 * PAGE, true, false};
+        mem_watch_and_take_batch(&op, 1, 0, nullptr);
+        CHECK(page_readonly(a) && page_readonly(a + PAGE) && page_readonly(a + 2 * PAGE));
+        ((volatile u8*)a)[PAGE + 3] = 0x11;
+        CHECK(g_write_reports == 3 && g_store_reports == 0);
+        CHECK(page_writable(a) && page_writable(a + PAGE) && page_writable(a + 2 * PAGE) &&
+              page_writable(a + 3 * PAGE));
+
+        CHECK(mem_release(a));
+    }
+    mem_physical_free(3, f);
+    mem_set_store_listener(nullptr);
+    mem_remove_write_listener(on_write);
+}
+
+static void test_backing_host_ptr() {
+    MemAddressLimits limits = {};
+
+    // 1. Lazy 32 MiB GPU section: uncommitted returns nullptr without committing; CPU touch or bind commits.
+    u8* sec = (u8*)mem_alloc_virtual(nullptr, MiB(32), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, limits,
+                                     MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS, 0);
+    CHECK(sec != nullptr);
+    if (sec) {
+        CHECK(mem_backing_host_ptr(sec, PAGE, false) == nullptr);
+        CHECK(mem_backing_host_ptr(sec, PAGE, false) == nullptr); // still uncommitted
+        sec[0] = 0x5A;
+        u8* h0 = mem_backing_host_ptr(sec, PAGE, false);
+        CHECK(h0 != nullptr && h0 != sec && h0[0] == 0x5A);
+        if (h0) {
+            h0[1] = 0xA5;
+            CHECK(sec[1] == 0xA5);
+        }
+        CHECK(mem_backing_host_ptr(sec + MiB(2), PAGE, false) == nullptr);
+        u8* h2 = mem_backing_host_ptr(sec + MiB(2), PAGE, true);
+        CHECK(h2 != nullptr && h2 != sec + MiB(2));
+        CHECK(mem_backing_host_ptr(sec + MiB(2), PAGE, false) == h2);
+        if (h2) {
+            h2[7] = 0x3C;
+            CHECK(sec[MiB(2) + 7] == 0x3C);
+        }
+        CHECK(mem_release(sec));
+    }
+
+    // 2. Small eagerly committed GPU section: bind=false immediately returns host view sharing backing memory.
+    u8* small_sec = (u8*)mem_alloc_virtual(nullptr, 2 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, limits,
+                                           MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS, 0);
+    CHECK(small_sec != nullptr);
+    if (small_sec) {
+        u8* hs = mem_backing_host_ptr(small_sec, PAGE, false);
+        CHECK(hs != nullptr && hs != small_sec);
+        if (hs) {
+            small_sec[42] = 0x7E;
+            CHECK(hs[42] == 0x7E);
+        }
+        CHECK(mem_release(small_sec));
+    }
+
+    // 3. Reserved-only GPU section: nullptr until explicitly committed.
+    u8* res = (u8*)mem_alloc_virtual(nullptr, 2 * PAGE, MEM_RESERVE, PAGE_READWRITE, limits,
+                                     MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS, 0);
+    CHECK(res != nullptr);
+    if (res) {
+        CHECK(mem_backing_host_ptr(res, PAGE, false) == nullptr);
+        CHECK(mem_alloc_virtual(res, PAGE, MEM_COMMIT, PAGE_READWRITE, limits, 0, 0) != nullptr);
+        u8* hr = mem_backing_host_ptr(res, PAGE, false);
+        CHECK(hr != nullptr && hr != res);
+        CHECK(mem_backing_host_ptr(res + PAGE, PAGE, false) == nullptr);
+        CHECK(mem_release(res));
+    }
+
+    // 4. Placeholder range: mem_backing_host_ptr always returns nullptr (frames use physical ptr APIs).
+    u8* ph = (u8*)mem_reserve_placeholder(PAGE, limits, MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS, PAGE_READWRITE, 0);
+    CHECK(ph != nullptr);
+    if (ph) {
+        CHECK(mem_backing_host_ptr(ph, PAGE, false) == nullptr);
+        CHECK(mem_backing_host_ptr(ph, PAGE, true) == nullptr);
+        CHECK(mem_release(ph));
+    }
+}
+
+static bool has_va(const u64* vas, u32 count, u64 target) {
+    for (u32 i = 0; i < count; i++)
+        if (vas[i] == target)
+            return true;
+    return false;
+}
+
+static void test_frame_aliases_many() {
+    mem_add_write_listener(on_write);
+    g_write_reports = 0;
+    const u32 n = 64;
+    MemAddressLimits limits = {};
+    u64 pfns[n];
+    CHECK(mem_physical_alloc(n, pfns));
+
+    u8* r[4] = {};
+    bool ok = true;
+    for (u32 k = 0; k < 4; k++) {
+        r[k] = (u8*)mem_reserve_placeholder(n * PAGE, limits, 0, PAGE_READWRITE, 0);
+        ok = ok && r[k] != nullptr;
+    }
+    CHECK(ok);
+    if (ok) {
+        for (u32 k = 0; k < 4; k++) {
+            CHECK(mem_map_physical(r[k], n, pfns));
+            mem_prepare(r[k], n * PAGE);
+        }
+
+        // All 4 distinct VAs must be reported for both first and last frames.
+        u64 vas[8] = {};
+        u32 cnt0 = mem_frame_addresses(pfns[0], vas, ARRAY_COUNT(vas));
+        CHECK(cnt0 == 4);
+        for (u32 k = 0; k < 4; k++)
+            CHECK(has_va(vas, cnt0, (u64)r[k]));
+        u32 cnt_last = mem_frame_addresses(pfns[n - 1], vas, ARRAY_COUNT(vas));
+        CHECK(cnt_last == 4);
+        for (u32 k = 0; k < 4; k++)
+            CHECK(has_va(vas, cnt_last, (u64)(r[k] + (n - 1) * PAGE)));
+
+        // Write watch on range 0 must protect all aliases and fire through alias range 2.
+        mem_watch_writes(r[0], n * PAGE);
+        for (u32 k = 0; k < 4; k++)
+            CHECK(page_readonly(r[k] + 17 * PAGE));
+        ((volatile u8*)r[2])[17 * PAGE + 11] = 0x55;
+        CHECK(g_write_reports == 1 && g_write_base == (u64)r[0] && g_write_size == n * PAGE);
+        for (u32 k = 0; k < 4; k++)
+            CHECK(page_writable(r[k] + 17 * PAGE));
+
+        // Unmap primary range 0 -> 3 VAs remain (r[1], r[2], r[3]).
+        u64 unmap[n];
+        for (u32 i = 0; i < n; i++)
+            unmap[i] = MEM_INVALID_PFN;
+        CHECK(mem_map_physical(r[0], n, unmap));
+        u32 cnt = mem_frame_addresses(pfns[0], vas, ARRAY_COUNT(vas));
+        CHECK(cnt == 3 && !has_va(vas, cnt, (u64)r[0]) && has_va(vas, cnt, (u64)r[1]) &&
+              has_va(vas, cnt, (u64)r[2]) && has_va(vas, cnt, (u64)r[3]));
+
+        // Unmap middle alias range 2 -> 2 VAs remain (r[1], r[3]).
+        CHECK(mem_map_physical(r[2], n, unmap));
+        cnt = mem_frame_addresses(pfns[0], vas, ARRAY_COUNT(vas));
+        CHECK(cnt == 2 && has_va(vas, cnt, (u64)r[1]) && has_va(vas, cnt, (u64)r[3]));
+
+        // Re-map range 0 (reusing alias_free nodes) -> 3 VAs again.
+        CHECK(mem_map_physical(r[0], n, pfns));
+        cnt = mem_frame_addresses(pfns[0], vas, ARRAY_COUNT(vas));
+        CHECK(cnt == 3 && has_va(vas, cnt, (u64)r[0]) && has_va(vas, cnt, (u64)r[1]) &&
+              has_va(vas, cnt, (u64)r[3]));
+
+        // Release all 4 ranges -> 0 VAs remain.
+        for (u32 k = 0; k < 4; k++)
+            CHECK(mem_release(r[k]));
+        CHECK(mem_frame_addresses(pfns[0], vas, ARRAY_COUNT(vas)) == 0);
+        CHECK(mem_frame_addresses(pfns[n - 1], vas, ARRAY_COUNT(vas)) == 0);
+    } else {
+        for (u32 k = 0; k < 4; k++)
+            if (r[k])
+                mem_release(r[k]);
+    }
+    mem_physical_free(n, pfns);
+    mem_remove_write_listener(on_write);
+}
+
+static void test_watch_hash_and_va_index() {
+    mem_add_write_listener(on_write);
+    mem_set_store_listener(on_store);
+    g_write_reports = 0;
+    g_dropped_reports = 0;
+    g_store_reports = 0;
+
+    const u32 pages = 256; // 16 MiB
+    MemAddressLimits limits = {};
+    u8* base = (u8*)mem_reserve_placeholder(pages * PAGE, limits, 0, PAGE_READWRITE, 0);
+    u64 pfns[pages];
+    u64 extra = 0;
+    CHECK(base != nullptr && mem_physical_alloc(pages, pfns) && mem_physical_alloc(1, &extra));
+    if (base) {
+        CHECK(mem_map_physical(base, pages, pfns));
+        mem_prepare(base, pages * PAGE);
+
+        // 1. Duplicate-base watches across distinct clients: client-selective unwatch.
+        mem_watch_writes(base, PAGE, 0);
+        mem_watch_writes(base, PAGE, 1);
+        CHECK(page_readonly(base));
+        mem_unwatch_writes(base, PAGE, 1);
+        CHECK(page_readonly(base)); // client 0 still holds watch
+        mem_watch_writes(base, PAGE, 1);
+        mem_unwatch_writes(base, PAGE, 0);
+        CHECK(page_readonly(base)); // client 1 still holds watch
+        mem_unwatch_writes(base, PAGE, 1);
+        CHECK(page_writable(base)); // both gone
+
+        // 2. Multi-MiB watch crossing 1 MiB VA bucket boundaries, non-overlapping watch, and overlapping trap.
+        u8* span_lo = base + MiB(1) - PAGE;
+        u64 span_size = MiB(2) + 2 * PAGE; // [MiB(1)-PAGE, MiB(3)+PAGE)
+        mem_watch_writes(span_lo, span_size, 0);
+        u8* keep_va = base + MiB(5);
+        mem_watch_writes(keep_va, PAGE, 0);
+        u8* trap_va = base + MiB(2);
+        mem_trap_stores(trap_va, 2 * PAGE); // overlaps remapped page + untouched MiB(2)+PAGE
+        CHECK(page_readonly(span_lo) && page_readonly(keep_va) && page_readonly(trap_va + PAGE));
+
+        // 3. Remap a single page at MiB(2): drops the multi-MiB watch across buckets, keeps keep_va & trap.
+        g_dropped_reports = 0;
+        CHECK(mem_map_physical(base + MiB(2), 1, &extra));
+        CHECK(g_dropped_reports == 1);
+        CHECK(page_writable(span_lo));           // multi-MiB watch was dropped
+        CHECK(page_readonly(keep_va));           // non-overlapping watch stayed armed
+        CHECK(page_readonly(trap_va + PAGE));    // store trap stayed armed
+        ((volatile u64*)(trap_va + PAGE))[0] = 0x12345678ull;
+        CHECK(g_store_reports == 1 && g_store_base == (u64)trap_va && page_readonly(trap_va + PAGE));
+
+        // 4. Write to non-overlapping watch -> fires normally.
+        ((volatile u8*)keep_va)[0] = 0x7A;
+        CHECK(g_write_reports == 1 && g_write_base == (u64)keep_va && g_write_size == PAGE);
+        CHECK(page_writable(keep_va));
+
+        CHECK(mem_release(base));
+    }
+    mem_physical_free(1, &extra);
+    mem_physical_free(pages, pfns);
+    mem_set_store_listener(nullptr);
+    mem_remove_write_listener(on_write);
+}
+
 void test_xapu_decode();
 void test_xapu_convert();
 void test_xdsp();
@@ -956,8 +1521,14 @@ void test_static_samplers();
 void test_command_fixups();
 void test_profile();
 void test_root_deserializer();
+void test_pixel_link();
 
-int main() {
+int main(int argc, char** argv) {
+    bool cpu_only = false;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--cpu-only") == 0)
+            cpu_only = true;
+    }
     log_init(nullptr, LOG_LEVEL_WARN);
     if (!mem_init(GiB(1))) {
         printf("FAIL: mem_init\n");
@@ -978,6 +1549,13 @@ int main() {
     test_watch_counts();
     test_store_traps();
     test_taken_pages();
+    test_watch_and_take_batch();
+    test_mapped_copy_and_bound_ptr();
+    test_committed_bitmap_and_ranges();
+    test_nonmonotonic_frame_watch();
+    test_backing_host_ptr();
+    test_frame_aliases_many();
+    test_watch_hash_and_va_index();
     test_device_writes();
     test_shared_tiles();
     test_tile_classes();
@@ -992,31 +1570,39 @@ int main() {
     test_shader_translate_ir();
     test_shader_translate();
     test_console_pipeline();
-    test_shader_lanes();
+    if (!cpu_only)
+        test_shader_lanes();
     test_shader_cache();
     test_shader_schedule();
     test_pipeline_book();
     test_code_store();
-    test_warm_pool();
-    test_pipeline_store();
-    test_graphics_pipeline();
+    if (!cpu_only) {
+        test_warm_pool();
+        test_pipeline_store();
+        test_graphics_pipeline();
+    }
     test_submission();
-    test_command_args();
-    test_dxil_writer();
-    test_dxil_from_ir();
-    test_shader_mesh();
-    test_shader_graphics();
-    test_indirect_check();
+    if (!cpu_only) {
+        test_command_args();
+        test_dxil_writer();
+        test_dxil_from_ir();
+        test_shader_mesh();
+        test_shader_graphics();
+        test_indirect_check();
+    }
     test_view_records();
     test_game_save();
     test_profile();
     test_placed_targets();
-    test_depth_twins();
-    test_srgb_uav();
+    if (!cpu_only) {
+        test_depth_twins();
+        test_srgb_uav();
+    }
     test_pipeline_admission();
     test_static_samplers();
     test_command_fixups();
     test_root_deserializer();
+    test_pixel_link();
     printf("%s (%d failures)\n", g_failures ? "FAILED" : "passed", g_failures);
     return g_failures;
 }

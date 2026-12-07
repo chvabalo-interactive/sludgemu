@@ -3,8 +3,10 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "common/log.h"
+#include "common/profile.h"
 #include "core/title.h"
 #include "gpu/presenter.h"
 #include "gpu/shader_cache.h"
@@ -244,12 +246,60 @@ struct DredListMarkers {
     char (*entries)[96];
     u32 count;
     u32 capacity;
+    u32 bc_slot;
+    u32 bc_gen;
+    bool bc_active;
 };
+
+#define DRED_BC_SLOTS 16384u // power of two; 128 KiB readback ring (2 x u32 per compute list recording)
 
 static SRWLOCK g_dred_markers_lock = SRWLOCK_INIT;
 static DredListMarkers* g_dred_markers = nullptr;
 static u32 g_dred_markers_count = 0;
 static u32 g_dred_markers_cap = 0;
+static ID3D12Resource* g_dred_bc_buf = nullptr;
+static volatile u32* g_dred_bc_mapped = nullptr;
+static u64 g_dred_bc_va = 0;
+static volatile long g_dred_bc_seq = 0;
+
+// Creates the readback breadcrumb ring once under g_dred_markers_lock (exclusive).
+static void ensure_dred_bc_locked() {
+    if (g_dred_bc_buf || !g_device)
+        return;
+    D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_READBACK};
+    D3D12_RESOURCE_DESC desc = {};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = (u64)DRED_BC_SLOTS * 8;
+    desc.Height = 1;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ID3D12Resource* buf = nullptr;
+    if (FAILED(g_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                 D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                 IID_PPV_ARGS(&buf))))
+        return;
+    void* mapped = nullptr;
+    if (FAILED(buf->Map(0, nullptr, &mapped))) {
+        buf->Release();
+        return;
+    }
+    memset(mapped, 0, (usize)DRED_BC_SLOTS * 8);
+    g_dred_bc_buf = buf;
+    g_dred_bc_mapped = (volatile u32*)mapped;
+    g_dred_bc_va = buf->GetGPUVirtualAddress();
+}
+
+static void write_dred_bc(ID3D12GraphicsCommandList* list, u64 va, u32 value,
+                          D3D12_WRITEBUFFERIMMEDIATE_MODE mode) {
+    ID3D12GraphicsCommandList2* l2 = nullptr;
+    if (SUCCEEDED(list->QueryInterface(IID_PPV_ARGS(&l2)))) {
+        D3D12_WRITEBUFFERIMMEDIATE_PARAMETER param = {va, value};
+        l2->WriteBufferImmediate(1, &param, &mode);
+        l2->Release();
+    }
+}
 
 static DredListMarkers* find_dred_list(ID3D12GraphicsCommandList* list, bool create) {
     for (u32 i = 0; i < g_dred_markers_count; i++)
@@ -274,16 +324,42 @@ static DredListMarkers* find_dred_list(ID3D12GraphicsCommandList* list, bool cre
 void gpu_dred_reset_list(ID3D12GraphicsCommandList* list) {
     if (!(g_options.dred || g_options.debug_layer) || !list)
         return;
+    bool is_compute = list->GetType() == D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    u64 start_va = 0;
+    u32 start_val = 0;
     AcquireSRWLockExclusive(&g_dred_markers_lock);
-    DredListMarkers* dm = find_dred_list(list, false);
-    if (dm)
+    DredListMarkers* dm = find_dred_list(list, is_compute);
+    if (dm) {
         dm->count = 0;
+        dm->bc_active = false;
+        if (is_compute) {
+            ensure_dred_bc_locked();
+            if (g_dred_bc_va) {
+                u32 seq = (u32)InterlockedIncrement(&g_dred_bc_seq);
+                u32 slot = (seq - 1u) & (DRED_BC_SLOTS - 1u);
+                u32 gen = seq & 0xFFFFu;
+                if (!gen)
+                    gen = 1;
+                dm->bc_slot = slot;
+                dm->bc_gen = gen;
+                dm->bc_active = true;
+                g_dred_bc_mapped[slot * 2] = 0;
+                g_dred_bc_mapped[slot * 2 + 1] = 0;
+                start_va = g_dred_bc_va + (u64)slot * 8;
+                start_val = gen << 16;
+            }
+        }
+    }
     ReleaseSRWLockExclusive(&g_dred_markers_lock);
+    if (start_va)
+        write_dred_bc(list, start_va, start_val, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN);
 }
 
 void gpu_dred_record_marker(ID3D12GraphicsCommandList* list, const char* text) {
     if (!(g_options.dred || g_options.debug_layer) || !list)
         return;
+    u64 bc_va = 0;
+    u32 bc_val = 0;
     AcquireSRWLockExclusive(&g_dred_markers_lock);
     DredListMarkers* dm = find_dred_list(list, true);
     if (dm) {
@@ -300,12 +376,37 @@ void gpu_dred_record_marker(ID3D12GraphicsCommandList* list, const char* text) {
             snprintf(dm->entries[dm->count], sizeof(dm->entries[0]), "%s", src);
             dm->count++;
         }
+        if (text && dm->bc_active && g_dred_bc_va) {
+            u32 idx = dm->count < 0xFFFEu ? dm->count : 0xFFFEu;
+            bc_va = g_dred_bc_va + (u64)dm->bc_slot * 8;
+            bc_val = (dm->bc_gen << 16) | idx;
+        }
     }
     ReleaseSRWLockExclusive(&g_dred_markers_lock);
+    if (bc_va)
+        write_dred_bc(list, bc_va, bc_val, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN);
     if (text) {
         static const wchar_t k_mark[] = L"M";
         list->SetMarker(0, k_mark, sizeof(k_mark));
     }
+}
+
+void gpu_dred_close_list(ID3D12GraphicsCommandList* list) {
+    if (!(g_options.dred || g_options.debug_layer) || !list)
+        return;
+    if (list->GetType() != D3D12_COMMAND_LIST_TYPE_COMPUTE)
+        return;
+    u64 bc_va = 0;
+    u32 bc_val = 0;
+    AcquireSRWLockShared(&g_dred_markers_lock);
+    const DredListMarkers* dm = find_dred_list(list, false);
+    if (dm && dm->bc_active && g_dred_bc_va) {
+        bc_va = g_dred_bc_va + (u64)dm->bc_slot * 8 + 4;
+        bc_val = (dm->bc_gen << 16) | 0xFFFFu;
+    }
+    ReleaseSRWLockShared(&g_dred_markers_lock);
+    if (bc_va)
+        write_dred_bc(list, bc_va, bc_val, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT);
 }
 
 static const wchar_t* breadcrumb_context(const D3D12_AUTO_BREADCRUMB_NODE1* n, u32 index) {
@@ -576,6 +677,14 @@ bool gpu_reopen_device() {
         g_debug_cookie = 0;
     }
     static_samplers_rebind(nullptr);
+    AcquireSRWLockExclusive(&g_dred_markers_lock);
+    if (g_dred_bc_buf) {
+        g_dred_bc_buf->Release();
+        g_dred_bc_buf = nullptr;
+        g_dred_bc_mapped = nullptr;
+        g_dred_bc_va = 0;
+    }
+    ReleaseSRWLockExclusive(&g_dred_markers_lock);
     ULONG rem = g_device->Release();
     g_device = nullptr;
     if (rem != 0)
@@ -630,6 +739,27 @@ bool gpu_video_memory(GpuVideoMemory* out) {
 // Each queue that runs translated work counts its submissions on a fence. A retired object waits
 // until every queue has finished what it had submitted when the object was retired.
 
+#define QUEUE_FENCE_HISTORY 128
+#define QUEUE_EXEC_HISTORY  64
+
+struct QueueFenceOp {
+    u64 fence_ptr;
+    u64 value;
+    u64 after_exec;
+    bool is_wait;
+};
+
+struct QueueExecOp {
+    u64 number;
+    u32 list_count;
+    u64 tile_wait;
+    u64 first_list; // raw pointer for g_dred_markers lookup ONLY; never dereference
+    u64 last_list;
+    u32 bc_slot;
+    u32 bc_gen;
+    bool bc_active;
+};
+
 struct GpuQueueSlot {
     ID3D12CommandQueue* queue; // nullptr: free slot
     ID3D12Fence* fence;
@@ -638,6 +768,10 @@ struct GpuQueueSlot {
     u32 generation;     // counts the queues that held the slot
     bool follows_tiles; // waits for the tile queue before running lists (gpu_queue_follow_tiles)
     u64 tiles_waited;   // the tile queue submission it last waited for
+    QueueFenceOp fence_hist[QUEUE_FENCE_HISTORY];
+    u32 fence_hist_next;
+    QueueExecOp exec_hist[QUEUE_EXEC_HISTORY];
+    u32 exec_hist_next;
 };
 
 struct RetiredObject {
@@ -646,6 +780,7 @@ struct RetiredObject {
 };
 
 static SRWLOCK g_submit_lock = SRWLOCK_INIT;
+static SRWLOCK g_release_lock = SRWLOCK_INIT;
 static GpuQueueSlot g_queues[GPU_MAX_QUEUES];
 
 // The highest signal still pending on a desktop queue for each fence, for gpu_fence_wait_covered: open
@@ -689,25 +824,44 @@ static void note_tile_submission_locked(u32 slot, u64 number) {
         g_tile_last = number;
 }
 
-// Releases what no queue can still be using. Caller holds g_submit_lock.
-static void collect_locked() {
+// Pops up to `cap` retired objects that no queue can still be using into `out` (caller releases them
+// outside g_submit_lock). Returns the number popped. Caller holds g_submit_lock exclusively.
+static u32 collect_take_locked(IUnknown** out, u32 cap) {
     if (!g_retired_count)
-        return;
+        return 0;
     u64 completed[GPU_MAX_QUEUES];
     for (u32 q = 0; q < GPU_MAX_QUEUES; q++)
         completed[q] = g_queues[q].queue ? g_queues[q].fence->GetCompletedValue() : 0;
-    u32 kept = 0;
+    u32 kept = 0, taken = 0;
     for (u32 i = 0; i < g_retired_count; i++) {
         RetiredObject& r = g_retired[i];
-        bool done = true;
+        bool done = taken < cap;
         for (u32 q = 0; q < GPU_MAX_QUEUES && done; q++)
             done = r.point.after[q] <= completed[q];
         if (done)
-            r.object->Release();
+            out[taken++] = r.object;
         else
             g_retired[kept++] = r;
     }
     g_retired_count = kept;
+    return taken;
+}
+
+// Pops up to `cap` retired objects if no other thread is currently releasing them.
+// Caller holds g_submit_lock exclusively. If true is returned, caller owns g_release_lock
+// and MUST call release_collected_unlock() after releasing g_submit_lock.
+static bool try_take_for_release_locked(IUnknown** out, u32 cap, u32* out_count) {
+    *out_count = 0;
+    if (!g_retired_count || !TryAcquireSRWLockExclusive(&g_release_lock))
+        return false;
+    *out_count = collect_take_locked(out, cap);
+    return true;
+}
+
+static void release_collected_unlock(IUnknown* const* objs, u32 count) {
+    for (u32 i = 0; i < count; i++)
+        objs[i]->Release();
+    ReleaseSRWLockExclusive(&g_release_lock);
 }
 
 u32 gpu_queue_register(ID3D12CommandQueue* queue) {
@@ -779,9 +933,34 @@ u64 gpu_queue_submitted(u32 slot) {
     q.queue->Signal(q.fence, number);
     q.executed = number;
     note_tile_submission_locked(slot, number);
-    collect_locked();
+    IUnknown* released[256];
+    u32 rel_count = 0;
+    bool got_rel = try_take_for_release_locked(released, ARRAY_COUNT(released), &rel_count);
     ReleaseSRWLockExclusive(&g_submit_lock);
+    if (got_rel)
+        release_collected_unlock(released, rel_count);
     return number;
+}
+
+// Caller holds g_submit_lock exclusively.
+static void record_exec_op_locked(GpuQueueSlot& q, u64 number, u32 count, ID3D12CommandList* const* lists) {
+    u32 idx = q.exec_hist_next % QUEUE_EXEC_HISTORY;
+    u64 first = (count && lists) ? (u64)(uintptr_t)lists[0] : 0;
+    u64 last = (count && lists) ? (u64)(uintptr_t)lists[count - 1] : 0;
+    u32 bc_slot = 0, bc_gen = 0;
+    bool bc_active = false;
+    if ((g_options.dred || g_options.debug_layer) && first) {
+        AcquireSRWLockShared(&g_dred_markers_lock);
+        const DredListMarkers* dm = find_dred_list((ID3D12GraphicsCommandList*)(uintptr_t)first, false);
+        if (dm && dm->bc_active) {
+            bc_slot = dm->bc_slot;
+            bc_gen = dm->bc_gen;
+            bc_active = true;
+        }
+        ReleaseSRWLockShared(&g_dred_markers_lock);
+    }
+    q.exec_hist[idx] = {number, count, q.tiles_waited, first, last, bc_slot, bc_gen, bc_active};
+    q.exec_hist_next++;
 }
 
 u64 gpu_queue_execute(ID3D12CommandQueue* queue, u32 slot, u32 count, ID3D12CommandList* const* lists) {
@@ -790,7 +969,10 @@ u64 gpu_queue_execute(ID3D12CommandQueue* queue, u32 slot, u32 count, ID3D12Comm
             queue->ExecuteCommandLists(count, lists);
         return 0;
     }
+    bool prof = prof_enabled();
+    u64 t_lock0 = prof ? prof_now_qpc() : 0;
     AcquireSRWLockExclusive(&g_submit_lock);
+    u64 t_lock1 = prof ? prof_now_qpc() : 0;
     GpuQueueSlot& q = g_queues[slot];
     if (count) {
         follow_tiles_locked(q);
@@ -798,10 +980,25 @@ u64 gpu_queue_execute(ID3D12CommandQueue* queue, u32 slot, u32 count, ID3D12Comm
     }
     u64 number = ++q.submitted;
     q.queue->Signal(q.fence, number);
+    u64 t_exec1 = prof ? prof_now_qpc() : 0;
     q.executed = number;
+    record_exec_op_locked(q, number, count, lists);
     note_tile_submission_locked(slot, number);
-    collect_locked();
+    u32 retired_before = g_retired_count;
+    u64 t_col0 = (prof && retired_before) ? prof_now_qpc() : 0;
+    IUnknown* released[256];
+    u32 rel_count = 0;
+    bool got_rel = try_take_for_release_locked(released, ARRAY_COUNT(released), &rel_count);
     ReleaseSRWLockExclusive(&g_submit_lock);
+    if (got_rel)
+        release_collected_unlock(released, rel_count);
+    u64 t_col1 = t_col0 ? prof_now_qpc() : 0;
+    if (prof) {
+        prof_record(PROF_SUBMIT_LOCK, prof_qpc_to_us(t_lock1 - t_lock0), 0, "gpu", "SubmitLock");
+        prof_record(PROF_D3D_EXEC, prof_qpc_to_us(t_exec1 - t_lock1), count, "gpu", "D3D12Execute");
+        if (t_col0)
+            prof_record(PROF_GPU_COLLECT, prof_qpc_to_us(t_col1 - t_col0), retired_before, "gpu", "GpuCollect");
+    }
     return number;
 }
 
@@ -821,17 +1018,35 @@ void gpu_queue_execute_reserved(ID3D12CommandQueue* queue, u32 slot, u64 number,
             queue->ExecuteCommandLists(count, lists);
         return;
     }
+    bool prof = prof_enabled();
+    u64 t_lock0 = prof ? prof_now_qpc() : 0;
     AcquireSRWLockExclusive(&g_submit_lock);
+    u64 t_lock1 = prof ? prof_now_qpc() : 0;
     GpuQueueSlot& q = g_queues[slot];
     if (count) {
         follow_tiles_locked(q);
         q.queue->ExecuteCommandLists(count, lists);
     }
     q.queue->Signal(q.fence, number);
+    u64 t_exec1 = prof ? prof_now_qpc() : 0;
     q.executed = number;
+    record_exec_op_locked(q, number, count, lists);
     note_tile_submission_locked(slot, number);
-    collect_locked();
+    u32 retired_before = g_retired_count;
+    u64 t_col0 = (prof && retired_before) ? prof_now_qpc() : 0;
+    IUnknown* released[256];
+    u32 rel_count = 0;
+    bool got_rel = try_take_for_release_locked(released, ARRAY_COUNT(released), &rel_count);
     ReleaseSRWLockExclusive(&g_submit_lock);
+    if (got_rel)
+        release_collected_unlock(released, rel_count);
+    u64 t_col1 = t_col0 ? prof_now_qpc() : 0;
+    if (prof) {
+        prof_record(PROF_SUBMIT_LOCK, prof_qpc_to_us(t_lock1 - t_lock0), 0, "gpu", "SubmitLock");
+        prof_record(PROF_D3D_EXEC, prof_qpc_to_us(t_exec1 - t_lock1), count, "gpu", "D3D12Execute");
+        if (t_col0)
+            prof_record(PROF_GPU_COLLECT, prof_qpc_to_us(t_col1 - t_col0), retired_before, "gpu", "GpuCollect");
+    }
 }
 
 u64 gpu_queue_completed(u32 slot) {
@@ -1008,18 +1223,37 @@ bool gpu_fence_wait_covered(ID3D12Fence* fence, u64 value) {
     return queued;
 }
 
+// Caller holds g_submit_lock exclusively.
+static void record_fence_op_locked(u32 slot, ID3D12Fence* fence, u64 value, bool is_wait) {
+    if (slot == GPU_NO_QUEUE)
+        return;
+    GpuQueueSlot& q = g_queues[slot];
+    u32 idx = q.fence_hist_next % QUEUE_FENCE_HISTORY;
+    q.fence_hist[idx] = {(u64)(uintptr_t)fence, value, q.executed, is_wait};
+    q.fence_hist_next++;
+}
+
 void gpu_queue_wait_on(ID3D12CommandQueue* queue, ID3D12Fence* fence, u64 value) {
     queue->Wait(fence, value);
+    AcquireSRWLockExclusive(&g_submit_lock);
+    record_fence_op_locked(slot_of(queue), fence, value, true);
+    ReleaseSRWLockExclusive(&g_submit_lock);
 }
 
 // Under the lock, so the signal's place among the queue's submissions is the one noted. Signals of
 // queues without a slot cover nothing: waits on their fences wait for the fence itself.
 void gpu_queue_signal_on(ID3D12CommandQueue* queue, ID3D12Fence* fence, u64 value) {
     AcquireSRWLockExclusive(&g_submit_lock);
-    queue->Signal(fence, value);
     u32 slot = slot_of(queue);
-    if (slot != GPU_NO_QUEUE)
+    u64 prev = fence->GetCompletedValue();
+    if (prev != UINT64_MAX && value < prev)
+        LOG_W("gpu", "queue slot=%u signaled fence 0x%llx backwards: %llu -> %llu", slot,
+              (unsigned long long)(uintptr_t)fence, (unsigned long long)prev, (unsigned long long)value);
+    queue->Signal(fence, value);
+    if (slot != GPU_NO_QUEUE) {
         note_queued_signal(fence, value, slot, g_queues[slot].executed + 1);
+        record_fence_op_locked(slot, fence, value, false);
+    }
     ReleaseSRWLockExclusive(&g_submit_lock);
 }
 
@@ -1061,8 +1295,14 @@ void gpu_retire(IUnknown* object) {
     r.object = object;
     for (u32 q = 0; q < GPU_MAX_QUEUES; q++)
         r.point.after[q] = g_queues[q].queue ? g_queues[q].submitted : 0;
-    collect_locked();
+    IUnknown* released[64];
+    u32 rel_count = 0;
+    bool got_rel = false;
+    if (g_retired_count >= 1024 && (g_retired_count & 255) == 0)
+        got_rel = try_take_for_release_locked(released, ARRAY_COUNT(released), &rel_count);
     ReleaseSRWLockExclusive(&g_submit_lock);
+    if (got_rel)
+        release_collected_unlock(released, rel_count);
 }
 
 void gpu_retire_point(GpuRetirePoint* out) {
@@ -1153,7 +1393,153 @@ void gpu_wait_idle() {
             fences[q]->SetEventOnCompletion(values[q], nullptr);
         fences[q]->Release();
     }
-    AcquireSRWLockExclusive(&g_submit_lock);
-    collect_locked();
-    ReleaseSRWLockExclusive(&g_submit_lock);
+    IUnknown* released[256];
+    for (;;) {
+        AcquireSRWLockExclusive(&g_submit_lock);
+        u32 n = collect_take_locked(released, ARRAY_COUNT(released));
+        ReleaseSRWLockExclusive(&g_submit_lock);
+        if (n) {
+            AcquireSRWLockExclusive(&g_release_lock);
+            release_collected_unlock(released, n);
+        }
+        if (n < ARRAY_COUNT(released))
+            break;
+    }
+}
+
+void gpu_dump_queues() {
+    bool locked = TryAcquireSRWLockShared(&g_submit_lock) != 0;
+    HRESULT dev_rem = g_device ? g_device->GetDeviceRemovedReason() : S_OK;
+    LOG_I("gpu", "---- GPU queue state%s: tile_slot=%u tile_last=%llu retired=%u dev_removed=0x%08lx ----",
+          locked ? "" : " (g_submit_lock held)", g_tile_slot, (unsigned long long)g_tile_last,
+          g_retired_count, (unsigned long)dev_rem);
+    for (u32 q = 0; q < GPU_MAX_QUEUES; q++) {
+        const GpuQueueSlot& s = g_queues[q];
+        if (!s.queue)
+            continue;
+        u64 comp = s.fence ? s.fence->GetCompletedValue() : 0;
+        LOG_I("gpu",
+              "  slot=%u submitted=%llu executed=%llu completed=%llu follows_tiles=%d tiles_waited=%llu", q,
+              (unsigned long long)s.submitted, (unsigned long long)s.executed, (unsigned long long)comp,
+              (int)s.follows_tiles, (unsigned long long)s.tiles_waited);
+        if (comp < s.executed) {
+            if (s.exec_hist_next > 0) {
+                u32 ecount = s.exec_hist_next < QUEUE_EXEC_HISTORY ? s.exec_hist_next : QUEUE_EXEC_HISTORY;
+                u32 estart = s.exec_hist_next - ecount;
+                for (u32 k = 0; k < ecount; k++) {
+                    const QueueExecOp& op = s.exec_hist[(estart + k) % QUEUE_EXEC_HISTORY];
+                    if (op.number < comp || op.number > comp + 4)
+                        continue;
+                    LOG_I("gpu", "    [E] exec=%llu lists=%u tile_wait=%llu first=0x%llx last=0x%llx",
+                          (unsigned long long)op.number, op.list_count, (unsigned long long)op.tile_wait,
+                          (unsigned long long)op.first_list, (unsigned long long)op.last_list);
+                    if (op.number == comp + 1) {
+                        u32 bc_in = 0, bc_out = 0;
+                        bool has_bc = op.bc_active && g_dred_bc_mapped;
+                        if (has_bc) {
+                            bc_in = g_dred_bc_mapped[op.bc_slot * 2];
+                            bc_out = g_dred_bc_mapped[op.bc_slot * 2 + 1];
+                            LOG_I("gpu",
+                                  "      GPU breadcrumb: slot=%u expected_gen=%u in=0x%08x (gen=%u idx=%u) "
+                                  "out=0x%08x (gen=%u idx=%u)",
+                                  op.bc_slot, op.bc_gen, bc_in, bc_in >> 16, bc_in & 0xFFFFu, bc_out,
+                                  bc_out >> 16, bc_out & 0xFFFFu);
+                        }
+                        if (op.first_list && TryAcquireSRWLockShared(&g_dred_markers_lock)) {
+                            const DredListMarkers* dm =
+                                find_dred_list((ID3D12GraphicsCommandList*)(uintptr_t)op.first_list, false);
+                            if (dm) {
+                                u32 show = dm->count < 8 ? dm->count : 8;
+                                LOG_I("gpu", "      first_list markers (total=%u, showing first %u):", dm->count,
+                                      show);
+                                for (u32 m = 0; m < show; m++)
+                                    LOG_I("gpu", "        #%u: %s", m, dm->entries[m]);
+                                if (has_bc && (bc_in >> 16) == op.bc_gen && (bc_in & 0xFFFFu) > 0) {
+                                    u32 at = (bc_in & 0xFFFFu) - 1;
+                                    u32 lo = at > 4 ? at - 4 : 0;
+                                    u32 hi = at + 5 < dm->count ? at + 5 : dm->count;
+                                    LOG_I("gpu", "      breadcrumb window around #%u:", at);
+                                    for (u32 m = lo; m < hi; m++)
+                                        LOG_I("gpu", "        #%u: %s%s", m, dm->entries[m],
+                                              m == at ? " <<<" : "");
+                                }
+                                if (dm->count > show) {
+                                    char seen[16][48];
+                                    u32 seen_count = 0;
+                                    for (u32 m = 0; m < dm->count && seen_count < ARRAY_COUNT(seen); m++) {
+                                        const char* e = dm->entries[m];
+                                        const char* paren = strstr(e, " (");
+                                        usize len = paren ? (usize)(paren - e) : strlen(e);
+                                        if (len >= sizeof(seen[0]))
+                                            len = sizeof(seen[0]) - 1;
+                                        bool dup = false;
+                                        for (u32 j = 0; j < seen_count; j++) {
+                                            if (strlen(seen[j]) == len && memcmp(seen[j], e, len) == 0) {
+                                                dup = true;
+                                                break;
+                                            }
+                                        }
+                                        if (!dup) {
+                                            memcpy(seen[seen_count], e, len);
+                                            seen[seen_count][len] = 0;
+                                            LOG_I("gpu", "        unique[%u] first@#%u: %s", seen_count, m, e);
+                                            seen_count++;
+                                        }
+                                    }
+                                    u32 tail_start = dm->count > 4 ? dm->count - 4 : show;
+                                    if (tail_start < show)
+                                        tail_start = show;
+                                    for (u32 m = tail_start; m < dm->count; m++)
+                                        LOG_I("gpu", "        tail #%u: %s", m, dm->entries[m]);
+                                }
+                            }
+                            if (op.list_count > 1 && op.last_list && op.last_list != op.first_list) {
+                                const DredListMarkers* dm_last =
+                                    find_dred_list((ID3D12GraphicsCommandList*)(uintptr_t)op.last_list, false);
+                                if (dm_last) {
+                                    u32 lshow = dm_last->count < 4 ? dm_last->count : 4;
+                                    LOG_I("gpu", "      last_list markers (total=%u, showing %u):", dm_last->count,
+                                          lshow);
+                                    for (u32 m = 0; m < lshow; m++)
+                                        LOG_I("gpu", "        #%u: %s", m, dm_last->entries[m]);
+                                }
+                            }
+                            ReleaseSRWLockShared(&g_dred_markers_lock);
+                        }
+                    }
+                }
+            }
+            if (s.fence_hist_next > 0) {
+                u32 count = s.fence_hist_next < QUEUE_FENCE_HISTORY ? s.fence_hist_next : QUEUE_FENCE_HISTORY;
+                u32 start = s.fence_hist_next - count;
+                for (u32 k = 0; k < count; k++) {
+                    const QueueFenceOp& op = s.fence_hist[(start + k) % QUEUE_FENCE_HISTORY];
+                    if (op.after_exec + 1 < comp)
+                        continue;
+                    LOG_I("gpu", "    [%c] fence=0x%llx val=%llu after_exec=%llu", op.is_wait ? 'W' : 'S',
+                          (unsigned long long)op.fence_ptr, (unsigned long long)op.value,
+                          (unsigned long long)op.after_exec);
+                }
+            }
+        }
+    }
+    if (locked) {
+        u32 interesting = 0;
+        for (u32 i = 0; i < QUEUED_SIGNALS; i++) {
+            const QueuedSignal& s = g_queued_signals[i];
+            if (!s.fence)
+                continue;
+            bool pend = signal_pending(s);
+            u64 fcomp = s.fence->GetCompletedValue();
+            if (pend || fcomp < s.value) {
+                LOG_I("gpu",
+                      "  queued_sig fence=0x%llx val=%llu completed=%llu slot=%u before=%llu pending=%d",
+                      (unsigned long long)(uintptr_t)s.fence, (unsigned long long)s.value,
+                      (unsigned long long)fcomp, s.slot, (unsigned long long)s.before, (int)pend);
+                interesting++;
+            }
+        }
+        LOG_I("gpu", "  queued_signals total=%u interesting=%u", g_queued_signal_count, interesting);
+        ReleaseSRWLockShared(&g_submit_lock);
+    }
 }
