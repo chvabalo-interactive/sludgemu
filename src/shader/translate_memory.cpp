@@ -2550,17 +2550,19 @@ static bool emit_swizzle(Translator& t, const RdnaInst& in, u32 offset) {
     } else if (offset >= 0xc000u) {
         u32 rotate = (offset >> 5) & 31u;
         u32 delta = offset & 0x0400u ? 32u - rotate : rotate;
-        emit(t, "i_ = (i_ + %uu) & 31u;", delta);
+        // Preserve the original lane's masked bits, filling the others from the rotated lane.
+        emit(t, "i_ = (i_ & %uu) | ((i_ + %uu) & %uu);", mask, delta, 31u ^ mask);
     } else if (offset & 0x8000u) {
         emit(t, "i_ = (i_ & ~3u) | ((%uu >> ((i_ & 3u) * 2u)) & 3u);", offset & 255u);
     } else {
         emit(t, "i_ = ((i_ & %uu) | %uu) ^ %uu;", mask, (offset >> 5) & 31u, (offset >> 10) & 31u);
     }
-    if (!t.exact)
-        emit(t, "i_ |= l_ & ~31u;");
-    emit(t, "uint r_ = WaveReadLaneAt(%s, i_);", source);
-    if (t.exact)
-        emit(t, "r_ = WaveReadLaneAt(%s ? 1u : 0u, i_) != 0u ? r_ : 0u;", exec_cond(t));
+    if (t.exact) {
+        emit(t, "uint r_ = read_lane(%s, i_);", source);
+        emit(t, "r_ = read_lane(%s ? 1u : 0u, i_) != 0u ? r_ : 0u;", exec_cond(t));
+    } else {
+        emit(t, "uint r_ = WaveReadLaneAt(%s, i_ | (l_ & ~31u));", source);
+    }
     write_vgpr(t, in, in.dst[0].reg, "r_");
     t.depth--;
     emit(t, "}");
@@ -2890,10 +2892,6 @@ static bool emit_lds(Translator& t, const RdnaInst& in) {
                        addr, offset));
         return true;
     case OP_DS_SWIZZLE_B32:
-        if (offset >= 0xc000u && offset < 0xe000u && (offset & 31u)) {
-            translator_fail(t, "ds_swizzle_b32 with masked rotation at 0x%x", in.offset);
-            return false;
-        }
         return emit_swizzle(t, in, offset);
     default:
         translator_fail(t, "unsupported %s", rdna_op_name(in.op));
