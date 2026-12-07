@@ -389,12 +389,50 @@ static void set_tag(TagState& s, const RdnaOperand& o, u32 part, Tag t) {
         s.constant_known[reg / 64] &= ~(1ull << (reg % 64));
         s.sampler_known[reg / 64] &= ~(1ull << (reg % 64));
         s.sampler_conflict[reg / 64] &= ~(1ull << (reg % 64));
+        s.lane_index[reg / 64] &= ~(1ull << (reg % 64));
         s.unwritten[reg / 64] &= ~(1ull << (reg % 64));
         s.neutral[reg / 64] &= ~(1ull << (reg % 64));
+        s.loaded_source_sgpr[reg] = heap_loaded(t) ? t : TAG_NONE;
+        s.source_conflict_sgpr[reg / 64] &= ~(1ull << (reg % 64));
     } else if (o.kind == OPND_VGPR) {
         u32 reg = (o.reg + part) & 255;
         s.vgpr[reg] = t;
         s.vgpr_const[reg] = false;
+        s.loaded_source_vgpr[reg] = heap_loaded(t) ? t : TAG_NONE;
+        s.source_conflict_vgpr[reg / 64] &= ~(1ull << (reg % 64));
+    }
+}
+
+// A register's loaded source (see TagState::loaded_source_sgpr): the tag, and whether paths conflict.
+static Tag source_of(const TagState& s, const RdnaOperand& o, u32 part, bool* conflict) {
+    if (o.kind == OPND_SGPR) {
+        u32 reg = (o.reg + part) & 127;
+        *conflict = (s.source_conflict_sgpr[reg / 64] >> (reg % 64)) & 1;
+        return s.loaded_source_sgpr[reg];
+    }
+    if (o.kind == OPND_VGPR) {
+        u32 reg = (o.reg + part) & 255;
+        *conflict = (s.source_conflict_vgpr[reg / 64] >> (reg % 64)) & 1;
+        return s.loaded_source_vgpr[reg];
+    }
+    *conflict = false;
+    return TAG_NONE;
+}
+
+// A move of `src` into `dst` (after its set_tag): the destination's loaded source is the source's.
+static void move_source(TagState& s, const RdnaOperand& dst, const RdnaOperand& src) {
+    bool conflict = false;
+    Tag tag = source_of(s, src, 0, &conflict);
+    if (dst.kind == OPND_SGPR) {
+        u32 reg = dst.reg & 127;
+        s.loaded_source_sgpr[reg] = tag;
+        s.source_conflict_sgpr[reg / 64] = (s.source_conflict_sgpr[reg / 64] & ~(1ull << (reg % 64))) |
+                                           ((u64)conflict << (reg % 64));
+    } else if (dst.kind == OPND_VGPR) {
+        u32 reg = dst.reg & 255;
+        s.loaded_source_vgpr[reg] = tag;
+        s.source_conflict_vgpr[reg / 64] = (s.source_conflict_vgpr[reg / 64] & ~(1ull << (reg % 64))) |
+                                           ((u64)conflict << (reg % 64));
     }
 }
 
@@ -1146,7 +1184,41 @@ static void bvh_results(TagState& s, const RdnaInst& in, u32 descriptors, const 
     }
 }
 
+// Descriptor operands: registers the instruction reads as a descriptor whose paths bring loaded
+// descriptor dwords of one table, and on others plain data in all of them (see
+// TagState::loaded_source_sgpr), hold those dwords here. A descriptor with only some of its dwords
+// replaced on a path is a changed one, which stays refused.
+static void promote_descriptor(TagState& s, const RdnaOperand& o) {
+    if (o.kind != OPND_SGPR)
+        return;
+    u32 count = o.count ? o.count : 1u;
+    Tag first = loaded_source(s, o.reg);
+    for (u32 i = 0; i < count; i++) {
+        u32 reg = (o.reg + i) & 127;
+        u64 bit = 1ull << (reg % 64);
+        Tag source = loaded_source(s, reg);
+        if (s.sgpr[reg] != TAG_NONE || !heap_loaded(source) || (s.constant_known[reg / 64] & bit) ||
+            (s.sampler_known[reg / 64] & bit) || (tag_payload(source) & 1) != (tag_payload(first) & 1) ||
+            heap_parameter(source) != heap_parameter(first))
+            return;
+    }
+    for (u32 i = 0; i < count; i++)
+        s.sgpr[(o.reg + i) & 127] = loaded_source(s, o.reg + i);
+}
+
+void tags_prepare(TagState& s, const RdnaInst& in) {
+    if (in.enc == ENC_MIMG) {
+        promote_descriptor(s, in.src[1]);
+        promote_descriptor(s, in.src[2]);
+    } else if (in.enc == ENC_MUBUF || in.enc == ENC_MTBUF) {
+        promote_descriptor(s, in.src[1]);
+    } else if (in.enc == ENC_SMEM && in.op >= OP_S_BUFFER_LOAD_DWORD && in.op <= OP_S_BUFFER_LOAD_DWORDX16) {
+        promote_descriptor(s, in.src[0]);
+    }
+}
+
 void tags_transfer(const Translator& t, TagState& s, const RdnaInst& in, u32 inst_idx) {
+    tags_prepare(s, in);
     // A three-XOR swap moves tags and constants as a whole; folding its steps one by one would undo it.
     bool swap = inst_idx != ~0u && t.xor_swap_role && t.xor_swap_role[inst_idx] != 0;
     u32 folded = 0;
@@ -1231,6 +1303,11 @@ static void transfer(const Translator& t, TagState& s, const RdnaInst& in, u32 i
                     (s.constant_known[b / 64] & ~(1ull << (b % 64))) | (ka << (b % 64));
                 swap_bits(s.sampler_known, a, b);
                 swap_bits(s.sampler_conflict, a, b);
+                swap_bits(s.lane_index, a, b);
+                swap_bits(s.source_conflict_sgpr, a, b);
+                Tag ss = s.loaded_source_sgpr[a];
+                s.loaded_source_sgpr[a] = s.loaded_source_sgpr[b];
+                s.loaded_source_sgpr[b] = ss;
                 u64 na = (s.neutral[a / 64] >> (a % 64)) & 1ull;
                 u64 nb = (s.neutral[b / 64] >> (b % 64)) & 1ull;
                 s.neutral[a / 64] = (s.neutral[a / 64] & ~(1ull << (a % 64))) | (nb << (a % 64));
@@ -1269,6 +1346,7 @@ static void transfer(const Translator& t, TagState& s, const RdnaInst& in, u32 i
         }
         set_tag(s, in.dst[0], 0, tag);
         set_descriptor(s, in.dst[0], 0, descriptor);
+        move_source(s, in.dst[0], in.src[0]);
         if (known)
             set_constant(s, in.dst[0], 0, value);
         return;
@@ -1280,6 +1358,8 @@ static void transfer(const Translator& t, TagState& s, const RdnaInst& in, u32 i
         clear_spill(t, s, in.dst[0], 0);
         set_tag(s, in.dst[0], 0, raw ? vector_tag(t, tag_of(s, in.src[0])) : TAG_NONE);
         set_descriptor(s, in.dst[0], 0, raw ? descriptor_of(s, in.src[0]) : NO_DESCRIPTOR);
+        if (raw)
+            move_source(s, in.dst[0], in.src[0]);
         if (!t.exact && is_exec(in.src[0]))
             set_tag(s, in.dst[0], 0, make_tag(TAG_MASK, 0));
         if (raw && eval_const_u32(s, in.src[0], TYPE_32, 0, &cv))
@@ -1380,6 +1460,8 @@ static void transfer(const Translator& t, TagState& s, const RdnaInst& in, u32 i
         }
         set_tag(s, in.dst[0], 0, rt);
         set_descriptor(s, in.dst[0], 0, rd);
+        if (in.src[0].kind == OPND_VGPR && !spill_access(t, in, inst_idx, &slot, &lane))
+            move_source(s, in.dst[0], in.src[0]);
         return;
     }
     case OP_V_WRITELANE_B32: {
@@ -1583,6 +1665,9 @@ static void transfer(const Translator& t, TagState& s, const RdnaInst& in, u32 i
         Tag a = tag_of(s, in.src[0]), b = tag_of(s, in.src[1]);
         code_address = (tag_kind(a) == TAG_PC && b == TAG_NONE) || (tag_kind(b) == TAG_PC && a == TAG_NONE);
     }
+    // The first lane set in a mask (before the write, which may be over the mask).
+    bool lane_of_mask = (in.op == OP_S_FF1_I32_B64 || in.op == OP_S_FF1_I32_B32) &&
+                        (is_exec(in.src[0]) || tag_kind(tag_of(s, in.src[0])) == TAG_MASK);
     // Compares and saveexec write masks; everything else writes plain values.
     for (u32 d = 0; d < 2; d++) {
         const RdnaOperand& dst = in.dst[d];
@@ -1598,6 +1683,8 @@ static void transfer(const Translator& t, TagState& s, const RdnaInst& in, u32 i
     }
     if (code_address)
         set_tag(s, in.dst[0], 0, make_tag(TAG_PC, 0));
+    if (lane_of_mask && in.dst[0].kind == OPND_SGPR)
+        s.lane_index[(in.dst[0].reg & 127) / 64] |= 1ull << ((in.dst[0].reg & 127) % 64);
 }
 
 // A register's tag where paths join: what both paths agree on (merged_tag; `converting` as there). With
@@ -1734,6 +1821,43 @@ static bool tags_merge(const Translator& t, TagState& into, const TagState& from
         u64 unwritten = into.unwritten[w] & from.unwritten[w];
         if (unwritten != into.unwritten[w]) {
             into.unwritten[w] = unwritten;
+            changed = true;
+        }
+    }
+    // Loaded sources: a loaded dword joined with plain data stays the dword; dwords of different tables
+    // conflict.
+    for (u32 i = 0; i < 128 + 256; i++) {
+        bool vector = i >= 128;
+        u32 r = vector ? i - 128 : i;
+        Tag& into_tag = vector ? into.loaded_source_vgpr[r] : into.loaded_source_sgpr[r];
+        Tag from_tag = vector ? from.loaded_source_vgpr[r] : from.loaded_source_sgpr[r];
+        u64* into_conflict = vector ? into.source_conflict_vgpr : into.source_conflict_sgpr;
+        const u64* from_conflict = vector ? from.source_conflict_vgpr : from.source_conflict_sgpr;
+        u64 bit = 1ull << (r % 64);
+        bool conflict = ((into_conflict[r / 64] | from_conflict[r / 64]) & bit) != 0;
+        Tag joined = into_tag;
+        if (!conflict && from_tag != TAG_NONE) {
+            if (into_tag == TAG_NONE)
+                joined = from_tag;
+            else if (same_table(into_tag, from_tag))
+                joined = merged_tag(into_tag, from_tag);
+            else
+                conflict = true;
+        }
+        if (joined != into_tag) {
+            into_tag = joined;
+            changed = true;
+        }
+        if (conflict != ((into_conflict[r / 64] & bit) != 0)) {
+            into_conflict[r / 64] ^= bit;
+            changed = true;
+        }
+    }
+    // Lane indices too.
+    for (u32 w = 0; w < 2; w++) {
+        u64 keep = into.lane_index[w] & from.lane_index[w];
+        if (keep != into.lane_index[w]) {
+            into.lane_index[w] = keep;
             changed = true;
         }
     }
@@ -2157,6 +2281,388 @@ bool wave64_reduction_read(const Translator& t, u32 index, RdnaOp* combine) {
     *combine = op;
     return true;
 }
+// --- whole-wave sections of wave64 programs on 32-wide desktop waves ----------------------------------
+//
+// Between s_or_saveexec_b64 sX, -1 and the restore of EXEC every lane of the console's wave runs, which is
+// how compilers expand wave reductions and prefix sums: the lanes that were off take an identity
+// (v_cndmask), then DPP, v_permlane(x)16 and v_readlane steps combine lanes. Without exact lanes a wave64
+// program's wave may run as a desktop wave of 32, as a console wave whose upper lanes hold no pixel: they
+// hold the identity, so whatever an upper lane holds is what it combined from the low lanes. The section is
+// simulated on the console's 64 lanes with symbolic values (which input lanes each value combines, by which
+// operation) up to a read of an upper lane, which then reads a low lane holding the same combination of
+// low lanes, or the identity where it combines none. No instruction sequence is matched; a step the
+// simulation doesn't model leaves what it writes unknown.
+
+enum LaneSymKind : u8 { SYM_UNKNOWN, SYM_CONST, SYM_SET };
+
+// One lane's value: a constant, or the inputs (the lanes of `mask`) of the section's v_cndmask at
+// instruction `base`, combined by `op` (OP_INVALID while a single input).
+struct LaneSym {
+    u8 kind;
+    RdnaOp op;
+    u32 value; // SYM_CONST
+    u32 base;  // SYM_SET
+    u64 mask;  // SYM_SET
+};
+
+// The associative operations lanes combine with: their identities, and whether counting a lane twice
+// changes the result.
+static bool combine_op(RdnaOp op, bool* counts) {
+    switch (op) {
+    case OP_V_ADD_NC_U32:
+    case OP_V_ADD_F32:
+    case OP_V_XOR_B32:
+        *counts = true;
+        return true;
+    case OP_V_MIN_U32:
+    case OP_V_MAX_U32:
+    case OP_V_MIN_I32:
+    case OP_V_MAX_I32:
+    case OP_V_MIN_F32:
+    case OP_V_MAX_F32:
+    case OP_V_AND_B32:
+    case OP_V_OR_B32:
+        *counts = false;
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool is_identity(RdnaOp op, u32 k) {
+    switch (op) {
+    case OP_V_ADD_NC_U32:
+    case OP_V_XOR_B32:
+    case OP_V_OR_B32:
+    case OP_V_MAX_U32:
+        return k == 0;
+    case OP_V_ADD_F32:
+        return k == 0 || k == 0x80000000u;
+    case OP_V_MIN_U32:
+    case OP_V_AND_B32:
+        return k == 0xFFFFFFFFu;
+    case OP_V_MIN_I32:
+        return k == 0x7FFFFFFFu;
+    case OP_V_MAX_I32:
+        return k == 0x80000000u;
+    case OP_V_MIN_F32:
+        return k == 0x7F800000u;
+    case OP_V_MAX_F32:
+        return k == 0xFF800000u;
+    default:
+        return false;
+    }
+}
+
+static LaneSym sym_unknown() {
+    LaneSym s = {};
+    s.kind = SYM_UNKNOWN;
+    return s;
+}
+
+static LaneSym sym_const(u32 value) {
+    LaneSym s = sym_unknown();
+    s.kind = SYM_CONST;
+    s.value = value;
+    return s;
+}
+
+#define SECTION_INPUTS 8
+
+// The section's inputs: the instructions putting them into the lanes, and the identity each put into the
+// lanes that were off.
+struct SectionInputs {
+    u32 base[SECTION_INPUTS];
+    u32 identity[SECTION_INPUTS];
+    u32 count;
+};
+
+static bool input_identity(const SectionInputs& in, u32 base, u32* identity) {
+    for (u32 i = 0; i < in.count; i++)
+        if (in.base[i] == base) {
+            *identity = in.identity[i];
+            return true;
+        }
+    return false;
+}
+
+static LaneSym combine_syms(RdnaOp op, const LaneSym& a, const LaneSym& b, const SectionInputs& inputs) {
+    bool counts = false;
+    combine_op(op, &counts);
+    if (a.kind == SYM_CONST && is_identity(op, a.value))
+        return b;
+    if (b.kind == SYM_CONST && is_identity(op, b.value))
+        return a;
+    if (a.kind != SYM_SET || b.kind != SYM_SET || a.base != b.base)
+        return sym_unknown();
+    if ((a.op != OP_INVALID && a.op != op) || (b.op != OP_INVALID && b.op != op))
+        return sym_unknown();
+    if (counts && (a.mask & b.mask))
+        return sym_unknown();
+    // The input's stand-in for lanes that were off must be the operation's identity.
+    u32 identity;
+    if (!input_identity(inputs, a.base, &identity) || !is_identity(op, identity))
+        return sym_unknown();
+    LaneSym s = a;
+    s.op = op;
+    s.mask = a.mask | b.mask;
+    return s;
+}
+
+// The lane DPP has lane `i` read (in a row of 16 or a group of 8); false where it reads none.
+static bool dpp_source(const RdnaDpp& d, u32 i, u32* j) {
+    u32 c = d.ctrl;
+    if (d.dpp8) {
+        *j = (i & ~7u) | (d.sel8[i & 7] & 7u);
+        return true;
+    }
+    if (c <= 0xFF) {
+        *j = (i & ~3u) | ((c >> ((i & 3) * 2)) & 3u);
+        return true;
+    }
+    if (c >= 0x101 && c <= 0x10F) {
+        *j = i + (c - 0x100);
+        return (i & 15) < 16 - (c - 0x100);
+    }
+    if (c >= 0x111 && c <= 0x11F) {
+        *j = i - (c - 0x110);
+        return (i & 15) >= c - 0x110;
+    }
+    if (c >= 0x121 && c <= 0x12F) {
+        *j = (i & ~15u) | ((i + 16 - (c - 0x120)) & 15u);
+        return true;
+    }
+    if (c == 0x140 || c == 0x141) {
+        *j = i ^ (c == 0x140 ? 15u : 7u);
+        return true;
+    }
+    if (c >= 0x150 && c <= 0x15F) {
+        *j = (i & ~15u) | (c - 0x150);
+        return true;
+    }
+    if (c >= 0x160 && c <= 0x16F) {
+        *j = i ^ (c - 0x160);
+        return true;
+    }
+    return false;
+}
+
+#define SECTION_REGS 24
+
+// The section's registers and their lanes' values (registers not listed hold unknown values).
+struct WaveSection {
+    u32 vgpr[SECTION_REGS];
+    LaneSym lanes[SECTION_REGS][64];
+    u32 vgpr_count;
+    LaneSym sgpr[128];
+    SectionInputs inputs;
+    bool overflow;
+};
+
+static LaneSym* section_lanes(WaveSection& w, u32 reg, bool create) {
+    for (u32 i = 0; i < w.vgpr_count; i++)
+        if (w.vgpr[i] == reg)
+            return w.lanes[i];
+    if (!create)
+        return nullptr;
+    if (w.vgpr_count == SECTION_REGS) {
+        w.overflow = true;
+        return nullptr;
+    }
+    w.vgpr[w.vgpr_count] = reg;
+    LaneSym* l = w.lanes[w.vgpr_count++];
+    for (u32 i = 0; i < 64; i++)
+        l[i] = sym_unknown();
+    return l;
+}
+
+// What operand `o` holds in lane `i` (a constant in every lane, an SGPR's value, or a VGPR's lane).
+static LaneSym operand_sym(WaveSection& w, const RdnaOperand& o, u32 i) {
+    u32 value;
+    if (immediate_value(o, &value))
+        return sym_const(value);
+    if (o.kind == OPND_SGPR)
+        return w.sgpr[o.reg & 127];
+    if (o.kind == OPND_VGPR) {
+        LaneSym* l = section_lanes(w, o.reg & 255, false);
+        return l ? l[i] : sym_unknown();
+    }
+    return sym_unknown();
+}
+
+// Every register `in` writes now holds unknown values.
+static void section_forget(WaveSection& w, const RdnaInst& in) {
+    for (u32 d = 0; d < 2; d++) {
+        const RdnaOperand& o = in.dst[d];
+        u32 n = o.count ? o.count : 1u;
+        for (u32 k = 0; k < n; k++) {
+            if (o.kind == OPND_VGPR) {
+                LaneSym* l = section_lanes(w, (o.reg + k) & 255, false);
+                if (l)
+                    for (u32 i = 0; i < 64; i++)
+                        l[i] = sym_unknown();
+            } else if (o.kind == OPND_SGPR || (o.kind == OPND_SPECIAL && o.reg < 128)) {
+                w.sgpr[(o.reg + k) & 127] = sym_unknown();
+            }
+        }
+    }
+}
+
+static bool no_modifiers(const RdnaInst& in) {
+    if (in.has_sdwa || in.clamp || in.omod)
+        return false;
+    for (u32 i = 0; i < in.num_src; i++)
+        if (in.src[i].abs || in.src[i].neg)
+            return false;
+    return true;
+}
+
+// Simulates instruction `in` of the section.
+static void section_step(const Translator& t, WaveSection& w, const RdnaInst& in, u32 index) {
+    LaneSym out[64];
+    bool counts;
+    if (in.op == OP_V_CNDMASK_B32 && no_modifiers(in) && !in.has_dpp && in.dst[0].kind == OPND_VGPR &&
+        in.src[1].kind == OPND_VGPR) {
+        // v_cndmask vD, identity, vS, mask: the section's input, the identity where the lane was off.
+        u32 value;
+        if (immediate_value(in.src[0], &value) && w.inputs.count < SECTION_INPUTS) {
+            w.inputs.base[w.inputs.count] = index;
+            w.inputs.identity[w.inputs.count++] = value;
+            LaneSym* d = section_lanes(w, in.dst[0].reg & 255, true);
+            if (!d)
+                return;
+            for (u32 i = 0; i < 64; i++) {
+                d[i] = sym_unknown();
+                d[i].kind = SYM_SET;
+                d[i].op = OP_INVALID;
+                d[i].base = index;
+                d[i].mask = 1ull << i;
+            }
+            return;
+        }
+    } else if (in.op == OP_V_MOV_B32 && no_modifiers(in) && in.dst[0].kind == OPND_VGPR) {
+        LaneSym* d = section_lanes(w, in.dst[0].reg & 255, true);
+        if (!d)
+            return;
+        for (u32 i = 0; i < 64; i++) {
+            u32 j = i;
+            bool from = !in.has_dpp || dpp_source(in.dpp, i, &j);
+            bool enabled = !in.has_dpp || in.dpp.dpp8 ||
+                           (((in.dpp.row_mask >> (i >> 4)) & 1) && ((in.dpp.bank_mask >> ((i >> 2) & 3)) & 1));
+            if (!enabled || (!from && !in.dpp.bound_ctrl))
+                out[i] = d[i];
+            else
+                out[i] = from ? operand_sym(w, in.src[0], j) : sym_const(0);
+        }
+        memcpy(d, out, sizeof(out));
+        return;
+    } else if (combine_op(in.op, &counts) && no_modifiers(in) && in.dst[0].kind == OPND_VGPR &&
+               in.num_src == 2) {
+        LaneSym* d = section_lanes(w, in.dst[0].reg & 255, true);
+        if (!d)
+            return;
+        for (u32 i = 0; i < 64; i++) {
+            u32 j = i;
+            bool from = !in.has_dpp || dpp_source(in.dpp, i, &j);
+            bool enabled = !in.has_dpp || in.dpp.dpp8 ||
+                           (((in.dpp.row_mask >> (i >> 4)) & 1) && ((in.dpp.bank_mask >> ((i >> 2) & 3)) & 1));
+            if (!enabled || (!from && !in.dpp.bound_ctrl)) {
+                out[i] = d[i];
+                continue;
+            }
+            LaneSym a = from ? operand_sym(w, in.src[0], j) : sym_const(0);
+            out[i] = combine_syms(in.op, a, operand_sym(w, in.src[1], i), w.inputs);
+        }
+        memcpy(d, out, sizeof(out));
+        return;
+    } else if ((in.op == OP_V_PERMLANEX16_B32 || in.op == OP_V_PERMLANE16_B32) && !in.has_dpp &&
+               in.dst[0].kind == OPND_VGPR && in.src[0].kind == OPND_VGPR) {
+        u32 lo, hi;
+        if (immediate_value(in.src[1], &lo) && immediate_value(in.src[2], &hi) && !in.op_sel) {
+            LaneSym* d = section_lanes(w, in.dst[0].reg & 255, true);
+            if (!d)
+                return;
+            u64 sel = (u64)hi << 32 | lo;
+            for (u32 i = 0; i < 64; i++) {
+                u32 row = in.op == OP_V_PERMLANEX16_B32 ? (i & 0x30u) ^ 0x10u : i & 0x30u;
+                out[i] = operand_sym(w, in.src[0], row | (u32)((sel >> ((i & 15) * 4)) & 15u));
+            }
+            memcpy(d, out, sizeof(out));
+            return;
+        }
+    } else if (in.op == OP_V_READLANE_B32 && in.dst[0].kind == OPND_SGPR) {
+        u32 lane;
+        LaneSym s = sym_unknown();
+        if (constant_lane(t, in.src[1], &lane))
+            s = operand_sym(w, in.src[0], lane);
+        section_forget(w, in);
+        w.sgpr[in.dst[0].reg & 127] = s;
+        return;
+    } else if (in.op == OP_S_MOV_B32 && in.dst[0].kind == OPND_SGPR) {
+        LaneSym s = operand_sym(w, in.src[0], 0);
+        w.sgpr[in.dst[0].reg & 127] = s;
+        return;
+    }
+    section_forget(w, in);
+}
+
+bool wave64_upper_read(const Translator& t, u32 index, UpperLaneRead* out) {
+    const Program& p = t.program;
+    const RdnaInst& read = p.insts[index];
+    u32 lane = 0;
+    if (read.src[0].kind != OPND_VGPR || !constant_lane(t, read.src[1], &lane) || lane < 32)
+        return false;
+    // The section: from s_or_saveexec_b64 sX, -1 in this block, EXEC left alone since.
+    u32 first = p.blocks[p.block_of[index]].first;
+    s32 start = -1;
+    for (u32 i = index; i > first;) {
+        const RdnaInst& in = p.insts[--i];
+        u32 value;
+        if (in.op == OP_S_OR_SAVEEXEC_B64 && immediate_value(in.src[0], &value) && value == 0xFFFFFFFFu) {
+            start = (s32)i;
+            break;
+        }
+        if (writes_exec(in))
+            return false;
+    }
+    if (start < 0)
+        return false;
+    WaveSection* w = (WaveSection*)calloc(1, sizeof(WaveSection));
+    if (!w)
+        return false;
+    for (u32 r = 0; r < 128; r++)
+        w->sgpr[r] = sym_unknown();
+    for (u32 i = (u32)start + 1; i < index && !w->overflow; i++)
+        section_step(t, *w, p.insts[i], i);
+    bool found = false;
+    LaneSym* v = w->overflow ? nullptr : section_lanes(*w, read.src[0].reg & 255, false);
+    if (v && v[lane].kind == SYM_CONST) {
+        out->identity = true;
+        out->value = v[lane].value;
+        found = true;
+    } else if (v && v[lane].kind == SYM_SET) {
+        const LaneSym& s = v[lane];
+        u64 low = s.mask & 0xFFFFFFFFull;
+        u32 identity;
+        if (!low && input_identity(w->inputs, s.base, &identity)) {
+            out->identity = true;
+            out->value = identity;
+            found = s.op == OP_INVALID || is_identity(s.op, identity);
+        }
+        for (u32 k = 0; k < 32 && !found; k++) {
+            const LaneSym& c = v[k];
+            if (c.kind == SYM_SET && c.base == s.base && (c.mask & 0xFFFFFFFFull) == low &&
+                (c.op == s.op || c.op == OP_INVALID || s.op == OP_INVALID)) {
+                out->identity = false;
+                out->lane = k;
+                found = true;
+            }
+        }
+    }
+    free(w);
+    return found;
+}
+
 
 // A bit per vector register.
 struct VgprSet {

@@ -983,6 +983,12 @@ static bool emit_readlane_wave64(Translator& t, const RdnaInst& in) {
     u32 lane;
     RdnaOp combine = OP_INVALID;
     if (!constant_lane(t, in.src[1], &lane)) {
+        // A lane found in a mask is one of the desktop wave (see the IR emitter's).
+        if (in.src[1].kind == OPND_SGPR && sgpr_lane_index(t.tags, in.src[1].reg)) {
+            write_sgpr(t, in.dst[0], 0,
+                       fmt(t, "WaveReadLaneAt(%s, %s & (WaveGetLaneCount() - 1u))", u(t, in, 0), u(t, in, 1)));
+            return true;
+        }
         translator_fail(t, "%s of a lane chosen at run time in a wave64 program at 0x%x", rdna_op_name(in.op),
                         in.offset);
         return false;
@@ -996,9 +1002,19 @@ static bool emit_readlane_wave64(Translator& t, const RdnaInst& in) {
         return true;
     }
     if (!wave64_reduction_read(t, t.inst_index, &combine)) {
-        translator_fail(t, "%s of lane %u in a wave64 program at 0x%x: not a reduction's result",
-                        rdna_op_name(in.op), lane, in.offset);
-        return false;
+        // Other whole-wave steps (see the IR emitter's).
+        UpperLaneRead upper;
+        if (!wave64_upper_read(t, t.inst_index, &upper)) {
+            translator_fail(t, "%s of lane %u in a wave64 program at 0x%x: not a reduction's result",
+                            rdna_op_name(in.op), lane, in.offset);
+            return false;
+        }
+        const char* v = u(t, in, 0);
+        const char* low = upper.identity ? fmt(t, "%uu", upper.value) : fmt(t, "WaveReadLaneAt(%s, %uu)", v, upper.lane);
+        write_sgpr(t, in.dst[0], 0,
+                   fmt(t, "(WaveGetLaneCount() > %uu ? WaveReadLaneAt(%s, %uu & (WaveGetLaneCount() - 1u)) : %s)",
+                       lane, v, lane, low));
+        return true;
     }
     const char* v = u(t, in, 0);
     const char* value = nullptr;

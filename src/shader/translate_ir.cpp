@@ -1041,6 +1041,7 @@ void ti_emit_one(IrTranslator& x, u32 i) {
     const RdnaInst& in = t.program.insts[i];
     t.inst_offset = in.offset;
     t.inst_index = i;
+    tags_prepare(t.tags, in);
     t.copying = copies_tags(t, t.tags, in, i);
     t.write_all_lanes = t.lane_write[i] != 0;
     t.lane_written = 0;

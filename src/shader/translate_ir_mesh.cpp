@@ -380,18 +380,17 @@ bool ti_mesh_check(IrTranslator& x) {
             return false;
         }
     }
-    // DXC's limits for the outputs, which fail the HLSL front end's program the same way: 32 rows, and
-    // 32 KiB of vertex outputs for the group (the components declared times the vertices).
-    u32 rows = 0, scalars = 0;
+    // A desktop mesh shader has 32 output rows. DXC also caps the vertex outputs of a group at 32 KiB (the
+    // components declared times the vertices), which console programs exceed with 17 or more rows of 128
+    // vertices: those are emitted as they are (the runtime doesn't validate containers, and drivers take
+    // them), the outputs declared whole so that pixel shaders link with them.
+    u32 rows = 0;
     for (u32 i = 0; i < d.desc.outputs.count; i++) {
         const DxilSigElement& e = d.outputs[i];
         rows = e.start_row + 1u > rows ? e.start_row + 1u : rows;
-        scalars += e.cols;
     }
-    u32 bytes = scalars * 4 * t.info->mesh_max_vertices;
-    if (rows > 32 || bytes > 32768) {
-        translator_fail(t, "mesh outputs of %u rows, %u bytes per group: more than a desktop mesh shader has",
-                        rows, bytes);
+    if (rows > 32) {
+        translator_fail(t, "mesh outputs of %u rows: more than a desktop mesh shader has", rows);
         return false;
     }
     return true;

@@ -789,6 +789,8 @@ static void decode_buffer(Reader& r, u32 w, u32 w1, RdnaInst* in, bool typed) {
         data++;
     in->dst[0] = vgpr(bits(w1, 8, 8), data);
     in->src[0] = vgpr(bits(w1, 0, 8), (m.offen && m.idxen) ? 2 : 1);
+    if (!m.offen && !m.idxen)
+        in->src[0].kind = OPND_NONE; // no address VGPR ("off"): the field is not read
     in->src[1] = sgpr(bits(w1, 16, 5) * 4, 4);
     in->src[2] = source(r, bits(w1, 24, 8), 1); // soffset
     in->num_src = 3;
@@ -870,6 +872,8 @@ static void decode_flat(u32 w, u32 w1, RdnaInst* in) {
     in->dst[0] = vgpr(bits(w1, 24, 8), data);
     in->src[0] = vgpr(bits(w1, 0, 8), has_saddr ? 1 : 2); // 32-bit offset with saddr, else 64-bit address
     in->src[1] = vgpr(bits(w1, 8, 8), data);
+    if (in->op >= OP_GLOBAL_LOAD_UBYTE && in->op <= OP_GLOBAL_LOAD_DWORDX3)
+        in->src[1].kind = OPND_NONE; // loads have no data operand (the field is not read)
     in->src[2] = has_saddr ? sgpr(saddr, 2) : special(SRC_NULL, 1);
     in->num_src = 3;
 }

@@ -242,6 +242,7 @@ const char* register_data(Translator& t, Tag tag, const char* raw, bool vector) 
 // mask form, and they read their sources with raw_operand.
 const char* sgpr_data(Translator& t, u32 reg) {
     reg &= 127;
+    // Values a per-lane instruction read before its halves (hoist_mask_reads).
     if (t.in_lane_op)
         for (u32 k = 0; k < t.hoisted_count; k++)
             if (t.hoisted[k] == reg)
@@ -399,12 +400,13 @@ static bool covers(const RdnaOperand& o, u32 reg) {
 }
 
 // Whether the program reads `reg` before writing it, taken in program order: input VGPRs are read
-// where the program starts, before their registers are reused.
-bool vgpr_live_in(const Translator& t, u32 reg) {
+// where the program starts, before their registers are reused. `relative`: counting what relative moves
+// may read (v0 for an index past the allocation).
+bool vgpr_live_in(const Translator& t, u32 reg, bool relative) {
     const Program& p = t.program;
     for (u32 i = 0; i < p.count; i++) {
         const RdnaInst& in = p.insts[i];
-        if (relative_vgpr_read(t, in, reg))
+        if (relative && relative_vgpr_read(t, in, reg))
             return true;
         for (u32 j = 0; j < in.num_src; j++)
             if (covers(in.src[j], reg))
@@ -426,15 +428,50 @@ static bool ps_input_read(const Translator& t, PsInput input) {
     return false;
 }
 
-// The interpolation an I/J VGPR pair stands for.
+static bool writes_vgpr(const Translator& t, const RdnaInst& in, u32 reg) {
+    return covers(in.dst[0], reg) || covers(in.dst[1], reg) ||
+           (relative_vgpr_dst(in.op) && reg < t.vgpr_count); // a relative destination: any of them
+}
+
+// The register `reg` copies where the program writes it once only, with a plain move from a VGPR it hasn't
+// written yet (an input VGPR, as the program started with it); `reg` itself otherwise. Compilers copy
+// barycentrics so before reusing their registers.
+static u32 copied_input(const Translator& t, u32 reg) {
+    const Program& p = t.program;
+    u32 source = reg, writes = 0;
+    for (u32 i = 0; i < p.count; i++) {
+        const RdnaInst& in = p.insts[i];
+        if (!writes_vgpr(t, in, reg))
+            continue;
+        if (++writes > 1)
+            return reg;
+        const RdnaOperand& s = in.src[0];
+        if (in.op != OP_V_MOV_B32 || s.kind != OPND_VGPR || s.abs || s.neg || in.has_dpp || in.has_sdwa ||
+            in.dst[0].reg != reg)
+            return reg;
+        for (u32 k = 0; k < i; k++)
+            if (writes_vgpr(t, p.insts[k], s.reg))
+                return reg;
+        source = s.reg;
+    }
+    return source;
+}
+
+// The interpolation an I/J VGPR pair stands for (also through a copy, see copied_input).
 Interpolation interpolation_of(const Translator& t, u32 reg) {
     static const Interpolation k_modes[7] = {
         INTERP_PERSPECTIVE_SAMPLE, INTERP_PERSPECTIVE, INTERP_PERSPECTIVE_CENTROID, INTERP_NONE,
         INTERP_LINEAR_SAMPLE,      INTERP_LINEAR,      INTERP_LINEAR_CENTROID};
-    for (u32 i = 0; i < 7; i++) {
-        u32 first = t.ps_input_vgpr[i];
-        if (first != ~0u && (reg == first || reg == first + 1))
-            return k_modes[i];
+    for (u32 pass = 0; pass < 2; pass++) {
+        for (u32 i = 0; i < 7; i++) {
+            u32 first = t.ps_input_vgpr[i];
+            if (first != ~0u && (reg == first || reg == first + 1))
+                return k_modes[i];
+        }
+        u32 source = copied_input(t, reg);
+        if (source == reg)
+            break;
+        reg = source;
     }
     return INTERP_NONE;
 }
@@ -862,7 +899,8 @@ static bool hoist_mask_reads(Translator& t, const RdnaInst& in) {
         for (u32 k = 0; k < (o.count ? o.count : 1u); k++) {
             u32 reg = (o.reg + k) & 127;
             bool mask = sgpr_is_mask(t, reg);
-            // Two lanes per thread: the first half's mask result would be read by the second half.
+            // Two lanes per thread: the first half's mask result would be read by the second half, so the
+            // value is read before the halves too.
             bool overwritten = t.lanes == 2 && !mask && writes_sgpr(in, reg);
             bool known = false;
             for (u32 h = 0; h < t.hoisted_count; h++)
@@ -912,6 +950,7 @@ void emit_block(Translator& t, u32 b) {
         const RdnaInst& in = t.program.insts[i];
         t.inst_offset = in.offset;
         t.inst_index = i;
+        tags_prepare(t.tags, in);
         t.copying = copies_tags(t, t.tags, in, i);
         t.write_all_lanes = t.lane_write[i] != 0;
         t.lane_written = 0;
@@ -1713,9 +1752,10 @@ bool check_mesh_program(Translator& t) {
     // Mesh shaders start with the vertex index VGPR only of the stage's input VGPRs (a vertex pipeline run
     // in the geometry stage would read the others), and with no SGPRs below the root parameters but the
     // wave's place in the group. (VGPRs past the inputs read before they are written hold whatever the
-    // wave last left there: 0 does as well.)
+    // wave last left there: 0 does as well, also for v0 read by a relative move whose index runs past the
+    // allocation.)
     for (u32 r = 0; r < MESH_INPUT_VGPRS; r++) {
-        if (r != MESH_VERTEX_VGPR && t.vgpr_used[r] && vgpr_live_in(t, r)) {
+        if (r != MESH_VERTEX_VGPR && t.vgpr_used[r] && vgpr_live_in(t, r, false)) {
             translator_fail(t, "mesh shader reads v%u, which it doesn't start with", r);
             return false;
         }

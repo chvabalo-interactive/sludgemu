@@ -1288,8 +1288,56 @@ static int pipelines(const char* dir) {
     return 0;
 }
 
+// Writes program `key` of the open code store to `out` as shader dumps hold it. False if it isn't kept.
+static bool export_one(const char* out, u64 key, bool quiet) {
+    u8* code = nullptr;
+    u32 size = 0;
+    ShaderInfo info;
+    if (!code_store_get(key, &code, &size, &info))
+        return false;
+    char path[MAX_PATH + 32];
+    snprintf(path, sizeof(path), "%s\\%016llx.bin", out, (unsigned long long)key);
+    FILE* f = fopen(path, "wb");
+    if (f) {
+        fwrite(code, 1, size, f);
+        fclose(f);
+    }
+    snprintf(path, sizeof(path), "%s\\%016llx.info", out, (unsigned long long)key);
+    f = fopen(path, "wb");
+    if (f) {
+        fwrite(&info, 1, sizeof(info), f);
+        fclose(f);
+    }
+    if (!quiet)
+        printf("%016llx: %u bytes, stage %d\n", (unsigned long long)key, size, (int)info.stage);
+    free(code);
+    return true;
+}
+
+// Every program of the open code store under `root` that this build reads.
+static int export_all(const char* root, const char* out) {
+    char pattern[MAX_PATH + 16];
+    snprintf(pattern, sizeof(pattern), "%scode\\*.code", root);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pattern, &fd);
+    if (h == INVALID_HANDLE_VALUE) {
+        fprintf(stderr, "no entries under %s\n", pattern);
+        return 1;
+    }
+    u32 seen = 0, exported = 0;
+    do {
+        u64 key = strtoull(fd.cFileName, nullptr, 16);
+        seen++;
+        exported += export_one(out, key, true) ? 1 : 0;
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    printf("%u entries, %u programs exported\n", seen, exported);
+    return 0;
+}
+
 // Programs of the code store under `root` (a sludgemu data folder's shader_cache\, as the log names it)
-// written to `out` as shader dumps hold them (<key>.bin, <key>.info), for the commands taking dumps.
+// written to `out` as shader dumps hold them (<key>.bin, <key>.info), for the commands taking dumps; keys
+// "all" for every program this build reads.
 static int code_export(const char* root, const char* out, int count, char** keys) {
     wchar_t wroot[MAX_PATH];
     if (!MultiByteToWideChar(CP_UTF8, 0, root, -1, wroot, MAX_PATH) || !code_store_open(wroot, 36500)) {
@@ -1297,32 +1345,15 @@ static int code_export(const char* root, const char* out, int count, char** keys
         return 1;
     }
     CreateDirectoryA(out, nullptr);
+    if (count == 1 && strcmp(keys[0], "all") == 0)
+        return export_all(root, out);
     int missing = 0;
     for (int i = 0; i < count; i++) {
         u64 key = strtoull(keys[i], nullptr, 16);
-        u8* code = nullptr;
-        u32 size = 0;
-        ShaderInfo info;
-        if (!code_store_get(key, &code, &size, &info)) {
+        if (!export_one(out, key, false)) {
             fprintf(stderr, "%016llx: not in the code store\n", (unsigned long long)key);
             missing++;
-            continue;
         }
-        char path[MAX_PATH + 32];
-        snprintf(path, sizeof(path), "%s\\%016llx.bin", out, (unsigned long long)key);
-        FILE* f = fopen(path, "wb");
-        if (f) {
-            fwrite(code, 1, size, f);
-            fclose(f);
-        }
-        snprintf(path, sizeof(path), "%s\\%016llx.info", out, (unsigned long long)key);
-        f = fopen(path, "wb");
-        if (f) {
-            fwrite(&info, 1, sizeof(info), f);
-            fclose(f);
-        }
-        printf("%016llx: %u bytes, stage %d\n", (unsigned long long)key, size, (int)info.stage);
-        free(code);
     }
     return missing ? 1 : 0;
 }

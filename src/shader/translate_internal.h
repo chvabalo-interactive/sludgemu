@@ -118,6 +118,17 @@ struct TagState {
     // Paths with different constants (or a descriptor) conflict.
     u64 sampler_known[2];
     u64 sampler_conflict[2];
+    // SGPRs holding a lane index found in a lane mask (s_ff1 of one): a lane of the desktop wave, whose
+    // masks hold its lanes alone.
+    u64 lane_index[2];
+    // The loaded descriptor dword a register holds where paths join one with plain data: a descriptor
+    // operand is no plain data, so it holds the dword (as its heap address) wherever it is read as one.
+    // Waterfall loops pick a lane's with v_readfirstlane; paths skipping the access leave other values.
+    // TAG_NONE: plain data; registers whose paths bring dwords of different tables are in source_conflict.
+    Tag loaded_source_sgpr[128];
+    Tag loaded_source_vgpr[256];
+    u64 source_conflict_sgpr[2];
+    u64 source_conflict_vgpr[4];
     // Exact lanes: SGPRs nothing has written yet (0 in the translation; see merge_tag), and SGPRs
     // holding data that is all clear or all set (uniform booleans): the same in mask form.
     u64 unwritten[2];
@@ -143,6 +154,19 @@ inline bool vgpr_constant(const TagState& s, u32 reg, u32* value) {
         return false;
     *value = s.vgpr_val[reg];
     return true;
+}
+
+// The loaded descriptor dword SGPR `reg` holds where it is read as a descriptor (see
+// TagState::loaded_source_sgpr), or TAG_NONE.
+inline Tag loaded_source(const TagState& s, u32 reg) {
+    reg &= 127;
+    return (s.source_conflict_sgpr[reg / 64] >> (reg % 64)) & 1 ? TAG_NONE : s.loaded_source_sgpr[reg];
+}
+
+// Whether SGPR `reg` holds a lane index found in a lane mask (see TagState::lane_index).
+inline bool sgpr_lane_index(const TagState& s, u32 reg) {
+    reg &= 127;
+    return (s.lane_index[reg / 64] >> (reg % 64)) & 1;
 }
 
 // The constant SGPR `reg` holds where it is read as a sampler (see TagState::sampler_known).
@@ -315,7 +339,7 @@ struct Translator {
     bool exec_bits;   // the scalar result being written is data: written to EXEC, it is converted
     u32 wave_threads; // exact mode: threads per group, console waves per group
     u32 group_waves;
-    u8 hoisted[SHADER_MAX_HOISTED]; // SGPRs (mask dwords) read as data by the instruction being emitted
+    u8 hoisted[SHADER_MAX_HOISTED]; // SGPRs read before the halves of the instruction being emitted
     u32 hoisted_count;
     bool dpp_active;
     bool dpp_has_mask;
@@ -376,6 +400,9 @@ bool translate_prepare(Translator& t, const void* code, u32 size, const ShaderIn
                        const ShaderTarget& target, TranslatedShader* out, bool keep_exec_guards);
 void translate_release(Translator& t);
 void detect_wave_size(Translator& t);
+// The tags an instruction's operands have where it reads them (descriptor operands, see
+// TagState::loaded_source_sgpr): emitters apply it before emitting an instruction, tags_transfer first.
+void tags_prepare(TagState& s, const RdnaInst& in);
 void tags_transfer(const Translator& t, TagState& s, const RdnaInst& in, u32 inst_idx = ~0u);
 // Whether an instruction copies register values as they are, so that its results keep their sources'
 // tags (moves, spills, recognized swaps). Everything else computes values: its sources are read as
@@ -441,6 +468,15 @@ bool spill_access(const Translator& t, const RdnaInst& in, u32 index, u32* slot,
 // of a whole-wave reduction as compilers emit it; `*combine` is the VALU operation it combines lanes with.
 // translate.cpp
 bool wave64_reduction_read(const Translator& t, u32 index, RdnaOp* combine);
+// A v_readlane_b32 of an upper lane (instruction `index`) in a whole-wave section of a wave64 program
+// without exact lanes: what it reads on a 32-wide desktop wave, the identity (`identity`, `value`) or what a
+// low lane (`lane`) holds (see translate.cpp). False where the simulation can't tell.
+struct UpperLaneRead {
+    bool identity;
+    u32 value;
+    u32 lane;
+};
+bool wave64_upper_read(const Translator& t, u32 index, UpperLaneRead* out);
 // Exact lanes: whether a register holding `out` where a block ends goes into a block starting with
 // `entry` as a mask converted to its bits (see merge_tag in translate.cpp).
 bool edge_converts(const Translator& t, Tag out, Tag entry);
@@ -601,7 +637,7 @@ bool emit_memory(Translator& t, const RdnaInst& in); // translate_memory.cpp
 void layout_ps_inputs(Translator& t);
 // Whether the program reads `reg` before writing it, taken in program order (input VGPRs are read where
 // the program starts, before their registers are reused).
-bool vgpr_live_in(const Translator& t, u32 reg);
+bool vgpr_live_in(const Translator& t, u32 reg, bool relative = true);
 // The interpolation the I/J VGPR pair holding `reg` stands for, INTERP_NONE if none.
 Interpolation interpolation_of(const Translator& t, u32 reg);
 // Raw dword vertex fetches read their element as this many 32-bit unsigned integers (a DXGI_FORMAT).
