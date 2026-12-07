@@ -349,6 +349,10 @@ bool graphics_pipeline_describe(const PipelineFixedState& fixed, const PipelineO
         s.depth_format.value = (DXGI_FORMAT)o.depth_format;
         s.samples.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC;
         s.samples.value.Count = samples;
+        // What the translated mesh shader outputs: lines where the pipeline says so, else triangles.
+        s.topology.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY;
+        s.topology.value = f.topology_type == D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE
+                                                                                : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
         return true;
     }
 
@@ -469,7 +473,8 @@ static void digest_described(const GraphicsPipelineDesc& desc, PipelineDigest* o
         out->parts[4] = digest_value(s.depth_stencil.value, h);
         h = digest_value(s.targets.value, 3);
         h = digest_value(s.depth_format.value, h);
-        out->parts[5] = digest_value(s.samples.value, h);
+        h = digest_value(s.samples.value, h);
+        out->parts[5] = digest_value(s.topology.value, h);
         return;
     }
     const D3D12_GRAPHICS_PIPELINE_STATE_DESC& d = desc.vertex;
