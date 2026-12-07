@@ -167,6 +167,12 @@ struct MemBlock {
 // The block holding `addr`. False if `addr` isn't tracked or isn't mapped.
 bool mem_backing_block(const void* addr, MemBlock* out);
 
+// Host pointer to [va, va + size) inside a non-placeholder range (the section's host view, or `va`
+// itself for an ordinary virtual range): with `bind`, backs/commits lazy pages first; without `bind`,
+// returns nullptr if any host page in [va, va + size) isn't committed yet (never commits).
+// Returns nullptr for placeholder ranges or untracked/out-of-bounds addresses.
+u8* mem_backing_host_ptr(const void* va, u64 size, bool bind);
+
 // The frames mapped at `count` pages from `va` in a placeholder range, by page number
 // (MEM_INVALID_PFN where nothing is mapped). False if the pages aren't all in one placeholder range.
 bool mem_frames_at(const void* va, u64 count, u64* pfns);

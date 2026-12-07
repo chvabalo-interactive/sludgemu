@@ -526,6 +526,35 @@ bool mem_backing_block(const void* addr, MemBlock* out) {
     return ok;
 }
 
+u8* mem_backing_host_ptr(const void* va, u64 size, bool bind) {
+    if (!size)
+        return nullptr;
+    u64 addr = (u64)va;
+    if (addr + size < addr)
+        return nullptr;
+    if (bind)
+        mem_prepare(va, size);
+    u8* host = nullptr;
+    AcquireSRWLockShared(&g_mem.range_lock);
+    RangeSlot* s = find_range_locked(va);
+    if (s && !(s->info.flags & MEM_RANGE_PLACEHOLDER)) {
+        u64 off = (u64)((const u8*)va - s->info.base);
+        if (off <= s->info.size && size <= s->info.size - off) {
+            u8* base_host = (s->info.flags & MEM_RANGE_SECTION) ? s->host : s->info.base;
+            if (bind) {
+                host = base_host + off;
+            } else {
+                u64 first_hp = off / HOST_PAGE;
+                u64 last_hp = (off + size + HOST_PAGE - 1) / HOST_PAGE;
+                if (range_all_pages_committed(s, first_hp, last_hp))
+                    host = base_host + off;
+            }
+        }
+    }
+    ReleaseSRWLockShared(&g_mem.range_lock);
+    return host;
+}
+
 // --- where frames are mapped ---------------------------------------------------------------------
 
 // Frame `id` is now mapped at `va` too. Range lock held exclusively.

@@ -1274,6 +1274,71 @@ static void test_nonmonotonic_frame_watch() {
     mem_remove_write_listener(on_write);
 }
 
+static void test_backing_host_ptr() {
+    MemAddressLimits limits = {};
+
+    // 1. Lazy 32 MiB GPU section: uncommitted returns nullptr without committing; CPU touch or bind commits.
+    u8* sec = (u8*)mem_alloc_virtual(nullptr, MiB(32), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, limits,
+                                     MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS, 0);
+    CHECK(sec != nullptr);
+    if (sec) {
+        CHECK(mem_backing_host_ptr(sec, PAGE, false) == nullptr);
+        CHECK(mem_backing_host_ptr(sec, PAGE, false) == nullptr); // still uncommitted
+        sec[0] = 0x5A;
+        u8* h0 = mem_backing_host_ptr(sec, PAGE, false);
+        CHECK(h0 != nullptr && h0 != sec && h0[0] == 0x5A);
+        if (h0) {
+            h0[1] = 0xA5;
+            CHECK(sec[1] == 0xA5);
+        }
+        CHECK(mem_backing_host_ptr(sec + MiB(2), PAGE, false) == nullptr);
+        u8* h2 = mem_backing_host_ptr(sec + MiB(2), PAGE, true);
+        CHECK(h2 != nullptr && h2 != sec + MiB(2));
+        CHECK(mem_backing_host_ptr(sec + MiB(2), PAGE, false) == h2);
+        if (h2) {
+            h2[7] = 0x3C;
+            CHECK(sec[MiB(2) + 7] == 0x3C);
+        }
+        CHECK(mem_release(sec));
+    }
+
+    // 2. Small eagerly committed GPU section: bind=false immediately returns host view sharing backing memory.
+    u8* small_sec = (u8*)mem_alloc_virtual(nullptr, 2 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, limits,
+                                           MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS, 0);
+    CHECK(small_sec != nullptr);
+    if (small_sec) {
+        u8* hs = mem_backing_host_ptr(small_sec, PAGE, false);
+        CHECK(hs != nullptr && hs != small_sec);
+        if (hs) {
+            small_sec[42] = 0x7E;
+            CHECK(hs[42] == 0x7E);
+        }
+        CHECK(mem_release(small_sec));
+    }
+
+    // 3. Reserved-only GPU section: nullptr until explicitly committed.
+    u8* res = (u8*)mem_alloc_virtual(nullptr, 2 * PAGE, MEM_RESERVE, PAGE_READWRITE, limits,
+                                     MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS, 0);
+    CHECK(res != nullptr);
+    if (res) {
+        CHECK(mem_backing_host_ptr(res, PAGE, false) == nullptr);
+        CHECK(mem_alloc_virtual(res, PAGE, MEM_COMMIT, PAGE_READWRITE, limits, 0, 0) != nullptr);
+        u8* hr = mem_backing_host_ptr(res, PAGE, false);
+        CHECK(hr != nullptr && hr != res);
+        CHECK(mem_backing_host_ptr(res + PAGE, PAGE, false) == nullptr);
+        CHECK(mem_release(res));
+    }
+
+    // 4. Placeholder range: mem_backing_host_ptr always returns nullptr (frames use physical ptr APIs).
+    u8* ph = (u8*)mem_reserve_placeholder(PAGE, limits, MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS, PAGE_READWRITE, 0);
+    CHECK(ph != nullptr);
+    if (ph) {
+        CHECK(mem_backing_host_ptr(ph, PAGE, false) == nullptr);
+        CHECK(mem_backing_host_ptr(ph, PAGE, true) == nullptr);
+        CHECK(mem_release(ph));
+    }
+}
+
 void test_xapu_decode();
 void test_xapu_convert();
 void test_xdsp();
@@ -1344,6 +1409,7 @@ int main(int argc, char** argv) {
     test_mapped_copy_and_bound_ptr();
     test_committed_bitmap_and_ranges();
     test_nonmonotonic_frame_watch();
+    test_backing_host_ptr();
     test_device_writes();
     test_shared_tiles();
     test_tile_classes();

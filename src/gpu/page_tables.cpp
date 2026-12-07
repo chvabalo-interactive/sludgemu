@@ -986,16 +986,7 @@ static u8* host_page(Unit* u, u64 key, bool bind) {
         u64 pfn = (key & ~FRAME_KEY) << MEM_PAGE_NUMBER_SHIFT;
         return bind ? mem_physical_ptr(pfn) : mem_physical_bound_ptr(pfn);
     }
-    MemBlock block;
-    if (!mem_backing_block((const void*)u->va, &block))
-        return nullptr;
-    u8* host = block.host + (u->va - (u64)block.base);
-    MEMORY_BASIC_INFORMATION m;
-    if (!bind && (!VirtualQuery(host, &m, sizeof(m)) || m.State != MEM_COMMIT))
-        return nullptr; // not committed yet: reads zero
-    if (bind)
-        mem_prepare((const void*)u->va, MEM_PAGE_SIZE);
-    return host;
+    return mem_backing_host_ptr((const void*)u->va, MEM_PAGE_SIZE, bind);
 }
 
 // An address showing frame unit `key` now, or 0.
