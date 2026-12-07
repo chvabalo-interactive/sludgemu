@@ -720,9 +720,10 @@ enum ExportFormat : u32 {
 // need (v_cvt_pknorm_u16 and the like), and the colour buffer reads the export that way. Returns false if the
 // target isn't written. Integer exports (UINT16, SINT16) give their integers' bits, as floats' bits: the
 // target's output is declared integer (Translator::target_integer).
-static bool decode_target_export(IrTranslator& x, const RdnaInst& in, u32 format, IrVal c[4]) {
+static bool decode_target_export(IrTranslator& x, const RdnaInst& in, u32 format, bool integer, IrVal c[4]) {
     const RdnaExport& e = in.exp;
-    IrVal zero = x.kf(0.0f), one = x.kf(1.0f);
+    // Components the export leaves out read (0, 0, 0, 1): integers for an integer target.
+    IrVal zero = x.kf(0.0f), one = integer ? x.as_f(x.k(1)) : x.kf(1.0f);
     // A component's register, or 0 where disabled (disabled fields name no register).
     IrVal reg[4];
     for (u32 i = 0; i < 4; i++)
@@ -808,11 +809,18 @@ bool ti_emit_export(IrTranslator& x, const RdnaInst& in) {
         // dumps of older builds) have none, and get their exports as they come.
         u32 formats = t.info->ps_color_format ? t.info->ps_color_format : 0x99999999u;
         u32 format = (formats >> (target * 4)) & 0xFu;
-        if (!decode_target_export(x, in, format, c))
+        // 16-bit integer exports say so; 32-bit ones carry whatever the target holds, which the pipeline's
+        // target formats tell (ShaderInfo::ps_integer_targets).
+        u8 integer = format == EXPORT_UINT16 ? 1 : format == EXPORT_SINT16 ? 2 : 0;
+        bool wide = format == EXPORT_32_R || format == EXPORT_32_GR || format == EXPORT_32_AR ||
+                    format == EXPORT_32_ABGR;
+        if (wide && !e.compressed)
+            integer = (u8)((t.info->ps_integer_targets >> (target * 2)) & 3u);
+        if (!decode_target_export(x, in, format, integer != 0, c))
             return true; // the target takes nothing from this program
         t.out->ps_target_mask |= 1u << target;
         t.target_compressed[target] = e.compressed;
-        t.target_integer[target] = format == EXPORT_UINT16 ? 1 : format == EXPORT_SINT16 ? 2 : 0;
+        t.target_integer[target] = integer;
         for (u32 i = 0; i < 4; i++)
             ir_var_write(x.m, x.out_target[target][i], c[i]);
     } else if (target == EXP_MRTZ) {

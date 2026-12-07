@@ -825,6 +825,21 @@ static bool emit_export(Translator& t, const RdnaInst& in) {
     if (target < 8) {
         t.out->ps_target_mask |= 1u << target;
         t.target_compressed[target] = e.compressed;
+        // A 32-bit export to an integer target (ShaderInfo::ps_integer_targets) carries its bits: the output
+        // is declared integer and takes them as they are (components left out read 0, 0, 0, 1).
+        u32 formats = t.info->ps_color_format ? t.info->ps_color_format : 0x99999999u;
+        u32 format = (formats >> (target * 4)) & 0xFu;
+        bool wide = format == 1 || format == 2 || format == 3 || format == 9; // 32_R, 32_GR, 32_AR, 32_ABGR
+        u8 integer = wide && !e.compressed ? (u8)((t.info->ps_integer_targets >> (target * 2)) & 3u) : 0;
+        t.target_integer[target] = integer;
+        if (integer) {
+            const char* r[4];
+            for (u32 i = 0; i < 4; i++)
+                r[i] = (e.enable & (1u << i)) ? vgpr(t, in.src[i].reg) : i == 3 ? "1u" : "0u";
+            emit(t, "output.t%u = %s(%s, %s, %s, %s);", target, integer == 1 ? "uint4" : "int4", r[0], r[1], r[2],
+                 r[3]);
+            return true;
+        }
         emit(t, "output.t%u = float4(%s, %s, %s, %s);", target, c[0], c[1], c[2], c[3]);
     } else if (target == EXP_MRTZ) {
         if (e.enable & 1) {
@@ -1671,7 +1686,11 @@ static void write_declarations(Translator& t, Text& h) {
             h.put("struct Output {\n");
             for (u32 i = 0; i < 8; i++)
                 if (t.out->ps_target_mask & (1u << i))
-                    h.put("    float4 t%u : SV_Target%u;\n", i, i);
+                    h.put("    %s t%u : SV_Target%u;\n",
+                          t.target_integer[i] == 1   ? "uint4"
+                          : t.target_integer[i] == 2 ? "int4"
+                                                     : "float4",
+                          i, i);
             if (t.out->ps_writes_depth)
                 h.put("    float depth : SV_Depth;\n");
             if (!t.out->ps_target_mask && !t.out->ps_writes_depth)
