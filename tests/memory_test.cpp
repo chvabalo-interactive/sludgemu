@@ -1339,6 +1339,150 @@ static void test_backing_host_ptr() {
     }
 }
 
+static bool has_va(const u64* vas, u32 count, u64 target) {
+    for (u32 i = 0; i < count; i++)
+        if (vas[i] == target)
+            return true;
+    return false;
+}
+
+static void test_frame_aliases_many() {
+    mem_add_write_listener(on_write);
+    g_write_reports = 0;
+    const u32 n = 64;
+    MemAddressLimits limits = {};
+    u64 pfns[n];
+    CHECK(mem_physical_alloc(n, pfns));
+
+    u8* r[4] = {};
+    bool ok = true;
+    for (u32 k = 0; k < 4; k++) {
+        r[k] = (u8*)mem_reserve_placeholder(n * PAGE, limits, 0, PAGE_READWRITE, 0);
+        ok = ok && r[k] != nullptr;
+    }
+    CHECK(ok);
+    if (ok) {
+        for (u32 k = 0; k < 4; k++) {
+            CHECK(mem_map_physical(r[k], n, pfns));
+            mem_prepare(r[k], n * PAGE);
+        }
+
+        // All 4 distinct VAs must be reported for both first and last frames.
+        u64 vas[8] = {};
+        u32 cnt0 = mem_frame_addresses(pfns[0], vas, ARRAY_COUNT(vas));
+        CHECK(cnt0 == 4);
+        for (u32 k = 0; k < 4; k++)
+            CHECK(has_va(vas, cnt0, (u64)r[k]));
+        u32 cnt_last = mem_frame_addresses(pfns[n - 1], vas, ARRAY_COUNT(vas));
+        CHECK(cnt_last == 4);
+        for (u32 k = 0; k < 4; k++)
+            CHECK(has_va(vas, cnt_last, (u64)(r[k] + (n - 1) * PAGE)));
+
+        // Write watch on range 0 must protect all aliases and fire through alias range 2.
+        mem_watch_writes(r[0], n * PAGE);
+        for (u32 k = 0; k < 4; k++)
+            CHECK(page_readonly(r[k] + 17 * PAGE));
+        ((volatile u8*)r[2])[17 * PAGE + 11] = 0x55;
+        CHECK(g_write_reports == 1 && g_write_base == (u64)r[0] && g_write_size == n * PAGE);
+        for (u32 k = 0; k < 4; k++)
+            CHECK(page_writable(r[k] + 17 * PAGE));
+
+        // Unmap primary range 0 -> 3 VAs remain (r[1], r[2], r[3]).
+        u64 unmap[n];
+        for (u32 i = 0; i < n; i++)
+            unmap[i] = MEM_INVALID_PFN;
+        CHECK(mem_map_physical(r[0], n, unmap));
+        u32 cnt = mem_frame_addresses(pfns[0], vas, ARRAY_COUNT(vas));
+        CHECK(cnt == 3 && !has_va(vas, cnt, (u64)r[0]) && has_va(vas, cnt, (u64)r[1]) &&
+              has_va(vas, cnt, (u64)r[2]) && has_va(vas, cnt, (u64)r[3]));
+
+        // Unmap middle alias range 2 -> 2 VAs remain (r[1], r[3]).
+        CHECK(mem_map_physical(r[2], n, unmap));
+        cnt = mem_frame_addresses(pfns[0], vas, ARRAY_COUNT(vas));
+        CHECK(cnt == 2 && has_va(vas, cnt, (u64)r[1]) && has_va(vas, cnt, (u64)r[3]));
+
+        // Re-map range 0 (reusing alias_free nodes) -> 3 VAs again.
+        CHECK(mem_map_physical(r[0], n, pfns));
+        cnt = mem_frame_addresses(pfns[0], vas, ARRAY_COUNT(vas));
+        CHECK(cnt == 3 && has_va(vas, cnt, (u64)r[0]) && has_va(vas, cnt, (u64)r[1]) &&
+              has_va(vas, cnt, (u64)r[3]));
+
+        // Release all 4 ranges -> 0 VAs remain.
+        for (u32 k = 0; k < 4; k++)
+            CHECK(mem_release(r[k]));
+        CHECK(mem_frame_addresses(pfns[0], vas, ARRAY_COUNT(vas)) == 0);
+        CHECK(mem_frame_addresses(pfns[n - 1], vas, ARRAY_COUNT(vas)) == 0);
+    } else {
+        for (u32 k = 0; k < 4; k++)
+            if (r[k])
+                mem_release(r[k]);
+    }
+    mem_physical_free(n, pfns);
+    mem_remove_write_listener(on_write);
+}
+
+static void test_watch_hash_and_va_index() {
+    mem_add_write_listener(on_write);
+    mem_set_store_listener(on_store);
+    g_write_reports = 0;
+    g_dropped_reports = 0;
+    g_store_reports = 0;
+
+    const u32 pages = 256; // 16 MiB
+    MemAddressLimits limits = {};
+    u8* base = (u8*)mem_reserve_placeholder(pages * PAGE, limits, 0, PAGE_READWRITE, 0);
+    u64 pfns[pages];
+    u64 extra = 0;
+    CHECK(base != nullptr && mem_physical_alloc(pages, pfns) && mem_physical_alloc(1, &extra));
+    if (base) {
+        CHECK(mem_map_physical(base, pages, pfns));
+        mem_prepare(base, pages * PAGE);
+
+        // 1. Duplicate-base watches across distinct clients: client-selective unwatch.
+        mem_watch_writes(base, PAGE, 0);
+        mem_watch_writes(base, PAGE, 1);
+        CHECK(page_readonly(base));
+        mem_unwatch_writes(base, PAGE, 1);
+        CHECK(page_readonly(base)); // client 0 still holds watch
+        mem_watch_writes(base, PAGE, 1);
+        mem_unwatch_writes(base, PAGE, 0);
+        CHECK(page_readonly(base)); // client 1 still holds watch
+        mem_unwatch_writes(base, PAGE, 1);
+        CHECK(page_writable(base)); // both gone
+
+        // 2. Multi-MiB watch crossing 1 MiB VA bucket boundaries, non-overlapping watch, and overlapping trap.
+        u8* span_lo = base + MiB(1) - PAGE;
+        u64 span_size = MiB(2) + 2 * PAGE; // [MiB(1)-PAGE, MiB(3)+PAGE)
+        mem_watch_writes(span_lo, span_size, 0);
+        u8* keep_va = base + MiB(5);
+        mem_watch_writes(keep_va, PAGE, 0);
+        u8* trap_va = base + MiB(2);
+        mem_trap_stores(trap_va, 2 * PAGE); // overlaps remapped page + untouched MiB(2)+PAGE
+        CHECK(page_readonly(span_lo) && page_readonly(keep_va) && page_readonly(trap_va + PAGE));
+
+        // 3. Remap a single page at MiB(2): drops the multi-MiB watch across buckets, keeps keep_va & trap.
+        g_dropped_reports = 0;
+        CHECK(mem_map_physical(base + MiB(2), 1, &extra));
+        CHECK(g_dropped_reports == 1);
+        CHECK(page_writable(span_lo));           // multi-MiB watch was dropped
+        CHECK(page_readonly(keep_va));           // non-overlapping watch stayed armed
+        CHECK(page_readonly(trap_va + PAGE));    // store trap stayed armed
+        ((volatile u64*)(trap_va + PAGE))[0] = 0x12345678ull;
+        CHECK(g_store_reports == 1 && g_store_base == (u64)trap_va && page_readonly(trap_va + PAGE));
+
+        // 4. Write to non-overlapping watch -> fires normally.
+        ((volatile u8*)keep_va)[0] = 0x7A;
+        CHECK(g_write_reports == 1 && g_write_base == (u64)keep_va && g_write_size == PAGE);
+        CHECK(page_writable(keep_va));
+
+        CHECK(mem_release(base));
+    }
+    mem_physical_free(1, &extra);
+    mem_physical_free(pages, pfns);
+    mem_set_store_listener(nullptr);
+    mem_remove_write_listener(on_write);
+}
+
 void test_xapu_decode();
 void test_xapu_convert();
 void test_xdsp();
@@ -1410,6 +1554,8 @@ int main(int argc, char** argv) {
     test_committed_bitmap_and_ranges();
     test_nonmonotonic_frame_watch();
     test_backing_host_ptr();
+    test_frame_aliases_many();
+    test_watch_hash_and_va_index();
     test_device_writes();
     test_shared_tiles();
     test_tile_classes();

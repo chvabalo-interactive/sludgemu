@@ -22,6 +22,7 @@
 #define CANON_FRAME      (1ull << 62) // canonical addresses of physical memory: frame ID and offset
 #define FRAME_HOST_PAGES (MEM_PAGE_SIZE / HOST_PAGE)
 #define GRANULE_SHIFT    16 // granules of the watch index: one frame, or 64 KiB of other memory
+#define VA_BUCKET_SHIFT  20 // 1 MiB buckets for reported VA overlap queries
 #define NO_NODE          0xFFFFFFFFu
 #define MAX_REPORTS      16
 
@@ -49,6 +50,7 @@ struct Watch {
     bool trap;  // a store trap: stays, and reports every store
     u32 client; // who armed it
     u32 next_free;
+    u32 next_base;
 };
 
 // Which watches cover a granule: chained hashing, nodes from a pool.
@@ -72,21 +74,25 @@ static struct {
     u16* frame_counts; // per host page of every frame ID: what protects it
     Watch* watches;
     u32 watch_slots, watch_capacity, free_watch;
-    u32* by_base; // live watches by reported base, for exact and overlap lookups
-    u32 by_base_count;
-    u64 max_size; // of a live watch: bounds the overlap search
+    u32 live_count;
+    u32* base_buckets; // live watches hashed by reported base, chained via Watch::next_base
+    u32 base_bucket_mask;
+    u32* va_buckets; // live watches indexed by 1 MiB reported VA buckets
+    u32 va_bucket_mask;
+    GranuleNode* va_nodes;
+    u32 va_node_slots, va_node_capacity, va_free_node, va_node_count;
     u32* buckets;
     u32 bucket_mask;
     GranuleNode* nodes;
     u32 node_slots, node_capacity, free_node, node_count;
 } g_track = {SRWLOCK_INIT};
 
-static void record_track_prof(u32 client, u32 span_count, u32 by_base_count, u64 rlock_ticks,
+static void record_track_prof(u32 client, u32 span_count, u32 live_count, u64 rlock_ticks,
                               u64 spans_ticks, u64 tlock_ticks, u64 idx_ticks, u64 apply_ticks) {
     prof_record(PROF_TRACK_LOCK_WAIT, prof_qpc_to_us(rlock_ticks + tlock_ticks), client);
     if (spans_ticks)
         prof_record(PROF_TRACK_SPANS, prof_qpc_to_us(spans_ticks), span_count);
-    prof_record(PROF_TRACK_INDEX, prof_qpc_to_us(idx_ticks), by_base_count);
+    prof_record(PROF_TRACK_INDEX, prof_qpc_to_us(idx_ticks), live_count);
     if (apply_ticks)
         prof_record(PROF_TRACK_PROTECT, prof_qpc_to_us(apply_ticks), span_count);
 }
@@ -105,10 +111,16 @@ void tracking_init() {
         FATAL("out of memory for write tracking");
     g_track.bucket_mask = 4095;
     g_track.buckets = (u32*)malloc((g_track.bucket_mask + 1) * sizeof(u32));
-    if (!g_track.buckets)
+    g_track.base_bucket_mask = 4095;
+    g_track.base_buckets = (u32*)malloc((g_track.base_bucket_mask + 1) * sizeof(u32));
+    g_track.va_bucket_mask = 4095;
+    g_track.va_buckets = (u32*)malloc((g_track.va_bucket_mask + 1) * sizeof(u32));
+    if (!g_track.buckets || !g_track.base_buckets || !g_track.va_buckets)
         FATAL("out of memory for write tracking");
     memset(g_track.buckets, 0xFF, (g_track.bucket_mask + 1) * sizeof(u32));
-    g_track.free_watch = g_track.free_node = NO_NODE;
+    memset(g_track.base_buckets, 0xFF, (g_track.base_bucket_mask + 1) * sizeof(u32));
+    memset(g_track.va_buckets, 0xFF, (g_track.va_bucket_mask + 1) * sizeof(u32));
+    g_track.free_watch = g_track.free_node = g_track.va_free_node = NO_NODE;
     for (u32 i = 0; i < 2; i++) {
         g_step_page[i].init();
         g_step_key[i].init();
@@ -401,8 +413,8 @@ static void add_addresses(u64 key, u64 size, u32 level, bool give) {
     const RangeSlot* s = range_of(va);
     if (s && (give ? takeable(s) : protects(s, level)))
         add_run(va + offset, va + offset + size, s);
-    for (u32 a = alias_lower_bound((u32)frame); a < g_mem.alias_count && g_mem.aliases[a].id == frame; a++) {
-        va = g_mem.aliases[a].va;
+    for (u32 n = g_mem.frame_alias_head[frame]; n != ALIAS_NONE; n = g_mem.alias_nodes[n].next) {
+        va = g_mem.alias_nodes[n].va;
         s = range_of(va);
         if (s && (give ? takeable(s) : protects(s, level)))
             add_run(va + offset, va + offset + size, s);
@@ -593,27 +605,137 @@ static bool watch_covers(const Watch& w, u64 key) {
 
 // --- watches -----------------------------------------------------------------------------------------
 
-static u32 by_base_lower_bound(u64 base) {
-    u32 lo = 0, hi = g_track.by_base_count;
-    while (lo < hi) {
-        u32 mid = (lo + hi) / 2;
-        if (g_track.watches[g_track.by_base[mid]].base < base)
-            lo = mid + 1;
-        else
-            hi = mid;
+static u32 base_hash(u64 base) {
+    return (u32)(((base ^ (base >> 12)) * 0x9E3779B97F4A7C15ull) >> 40) & g_track.base_bucket_mask;
+}
+
+static void base_index_rehash(u32 exclude_id) {
+    u32 mask = g_track.base_bucket_mask * 2 + 1;
+    u32* buckets = (u32*)malloc((usize)(mask + 1) * sizeof(u32));
+    if (!buckets)
+        FATAL("out of memory for write tracking");
+    memset(buckets, 0xFF, (usize)(mask + 1) * sizeof(u32));
+    free(g_track.base_buckets);
+    g_track.base_buckets = buckets;
+    g_track.base_bucket_mask = mask;
+    for (u32 i = 0; i < g_track.watch_slots; i++) {
+        if (i == exclude_id)
+            continue;
+        Watch& w = g_track.watches[i];
+        if (!w.size)
+            continue;
+        u32 b = base_hash(w.base);
+        w.next_base = g_track.base_buckets[b];
+        g_track.base_buckets[b] = i;
     }
-    return lo;
+}
+
+static void base_index_add(u32 id) {
+    if (g_track.live_count >= (g_track.base_bucket_mask + 1) * 2)
+        base_index_rehash(id);
+    Watch& w = g_track.watches[id];
+    u32 b = base_hash(w.base);
+    w.next_base = g_track.base_buckets[b];
+    g_track.base_buckets[b] = id;
+}
+
+static void base_index_remove(u32 id) {
+    u32* link = &g_track.base_buckets[base_hash(g_track.watches[id].base)];
+    while (*link != NO_NODE) {
+        u32 cur = *link;
+        if (cur == id) {
+            *link = g_track.watches[cur].next_base;
+            g_track.watches[cur].next_base = NO_NODE;
+            return;
+        }
+        link = &g_track.watches[cur].next_base;
+    }
+}
+
+static u32 va_hash(u64 bucket) {
+    return (u32)((bucket * 0x9E3779B97F4A7C15ull) >> 40) & g_track.va_bucket_mask;
+}
+
+static void va_index_rehash() {
+    u32 mask = g_track.va_bucket_mask * 2 + 1;
+    u32* buckets = (u32*)malloc((usize)(mask + 1) * sizeof(u32));
+    if (!buckets)
+        FATAL("out of memory for write tracking");
+    memset(buckets, 0xFF, (usize)(mask + 1) * sizeof(u32));
+    free(g_track.va_buckets);
+    g_track.va_buckets = buckets;
+    g_track.va_bucket_mask = mask;
+    for (u32 i = 0; i < g_track.va_node_slots; i++) {
+        GranuleNode& n = g_track.va_nodes[i];
+        if (n.watch == NO_NODE)
+            continue;
+        u32 b = va_hash(n.granule);
+        n.next = g_track.va_buckets[b];
+        g_track.va_buckets[b] = i;
+    }
+}
+
+static void va_index_add(u64 bucket, u32 watch) {
+    if (g_track.va_node_count >= (g_track.va_bucket_mask + 1) * 2)
+        va_index_rehash();
+    u32 n = g_track.va_free_node;
+    if (n != NO_NODE) {
+        g_track.va_free_node = g_track.va_nodes[n].next;
+    } else {
+        if (g_track.va_node_slots == g_track.va_node_capacity) {
+            g_track.va_node_capacity = g_track.va_node_capacity ? g_track.va_node_capacity * 2 : 4096;
+            GranuleNode* grown =
+                (GranuleNode*)realloc(g_track.va_nodes, (usize)g_track.va_node_capacity * sizeof(GranuleNode));
+            if (!grown)
+                FATAL("out of memory for write tracking");
+            g_track.va_nodes = grown;
+        }
+        n = g_track.va_node_slots++;
+    }
+    u32 b = va_hash(bucket);
+    g_track.va_nodes[n] = {bucket, watch, g_track.va_buckets[b]};
+    g_track.va_buckets[b] = n;
+    g_track.va_node_count++;
+}
+
+static void va_index_remove(u64 bucket, u32 watch) {
+    u32* link = &g_track.va_buckets[va_hash(bucket)];
+    while (*link != NO_NODE) {
+        GranuleNode& n = g_track.va_nodes[*link];
+        if (n.granule == bucket && n.watch == watch) {
+            u32 freed = *link;
+            *link = n.next;
+            n.watch = NO_NODE;
+            n.next = g_track.va_free_node;
+            g_track.va_free_node = freed;
+            g_track.va_node_count--;
+            return;
+        }
+        link = &n.next;
+    }
+}
+
+static void va_index_watch(u32 id, bool add) {
+    const Watch& w = g_track.watches[id];
+    if (!w.size)
+        return;
+    u64 first = w.base >> VA_BUCKET_SHIFT;
+    u64 last = (w.base + w.size - 1) >> VA_BUCKET_SHIFT;
+    for (u64 b = first; b <= last; b++) {
+        if (add)
+            va_index_add(b, id);
+        else
+            va_index_remove(b, id);
+    }
 }
 
 // The client's live watch reporting exactly [base, base + size) (a trap, or not), or NO_NODE. Tracking
 // lock held.
 static u32 find_watch(u64 base, u64 size, bool trap, u32 client) {
-    for (u32 i = by_base_lower_bound(base); i < g_track.by_base_count; i++) {
-        const Watch& w = g_track.watches[g_track.by_base[i]];
-        if (w.base != base)
-            break;
-        if (w.size == size && w.trap == trap && w.client == client)
-            return g_track.by_base[i];
+    for (u32 id = g_track.base_buckets[base_hash(base)]; id != NO_NODE; id = g_track.watches[id].next_base) {
+        const Watch& w = g_track.watches[id];
+        if (w.base == base && w.size == size && w.trap == trap && w.client == client)
+            return id;
     }
     return NO_NODE;
 }
@@ -628,25 +750,19 @@ static void add_watch_locked(u64 base, u64 size, Span* spans, u32 span_count, bo
     } else {
         if (g_track.watch_slots == g_track.watch_capacity) {
             g_track.watch_capacity = g_track.watch_capacity ? g_track.watch_capacity * 2 : 1024;
-            Watch* grown = (Watch*)realloc(g_track.watches, g_track.watch_capacity * sizeof(Watch));
-            u32* order =
-                grown ? (u32*)realloc(g_track.by_base, g_track.watch_capacity * sizeof(u32)) : nullptr;
-            if (grown)
-                g_track.watches = grown;
-            if (!order)
+            Watch* grown = (Watch*)realloc(g_track.watches, (usize)g_track.watch_capacity * sizeof(Watch));
+            if (!grown)
                 FATAL("out of memory for write tracking");
-            g_track.by_base = order;
+            g_track.watches = grown;
         }
         id = g_track.watch_slots++;
     }
     // Counted live before anything is protected: a fault on its pages is tracking's from then on.
     InterlockedIncrement(&g_track.live);
-    g_track.watches[id] = {base, size, spans, span_count, trap, client, NO_NODE};
-    u32 at = by_base_lower_bound(base);
-    memmove(&g_track.by_base[at + 1], &g_track.by_base[at], (g_track.by_base_count - at) * sizeof(u32));
-    g_track.by_base[at] = id;
-    g_track.by_base_count++;
-    g_track.max_size = size > g_track.max_size ? size : g_track.max_size;
+    g_track.watches[id] = {base, size, spans, span_count, trap, client, NO_NODE, NO_NODE};
+    g_track.live_count++;
+    base_index_add(id);
+    va_index_watch(id, true);
     index_watch(id, true);
     for (u32 i = 0; i < span_count; i++)
         count_span(spans[i], +1);
@@ -668,19 +784,15 @@ static void add_watch(u64 base, u64 size, Span* spans, u32 span_count, bool trap
 static void end_watch(u32 id, Report* reports, u32* report_count, u64* apply_ticks = nullptr) {
     Watch& w = g_track.watches[id];
     index_watch(id, false);
+    va_index_watch(id, false);
+    base_index_remove(id);
+    g_track.live_count--;
     for (u32 i = 0; i < w.span_count; i++)
         count_span(w.spans[i], -1);
     u64 a0 = apply_ticks ? prof_now_qpc() : 0;
     apply_runs(LEVEL_WRITE);
     if (apply_ticks)
         *apply_ticks += prof_now_qpc() - a0;
-    u32 at = by_base_lower_bound(w.base);
-    while (g_track.by_base[at] != id)
-        at++;
-    memmove(&g_track.by_base[at], &g_track.by_base[at + 1], (g_track.by_base_count - at - 1) * sizeof(u32));
-    g_track.by_base_count--;
-    if (!g_track.by_base_count)
-        g_track.max_size = 0;
     if (reports && *report_count < MAX_REPORTS) {
         reports[(*report_count)++] = {w.base, w.size};
     } else if (reports) { // too many to list: the last one grows to cover the rest
@@ -692,6 +804,7 @@ static void end_watch(u32 id, Report* reports, u32* report_count, u64* apply_tic
     free(w.spans);
     w = {};
     w.next_free = g_track.free_watch;
+    w.next_base = NO_NODE;
     g_track.free_watch = id;
     InterlockedDecrement(&g_track.live);
 }
@@ -736,18 +849,36 @@ static void note_dropped(const Watch& w) {
 // Ends the watches (traps too, with `traps`) reporting into [start, end), noted as dropped. Range lock
 // held, tracking lock held exclusively.
 static void end_watches_reporting_in(u64 start, u64 end, bool traps) {
-    u64 from = start > g_track.max_size ? start - g_track.max_size : 0;
-    for (u32 i = by_base_lower_bound(from); i < g_track.by_base_count;) {
-        u32 id = g_track.by_base[i];
+    if (start >= end || !g_track.live_count)
+        return;
+    u64 first = start >> VA_BUCKET_SHIFT;
+    u64 last = (end - 1) >> VA_BUCKET_SHIFT;
+    if (last - first < 256) {
+        for (u64 b = first; b <= last; b++) {
+            for (u32 n = g_track.va_buckets[va_hash(b)]; n != NO_NODE;) {
+                const GranuleNode node = g_track.va_nodes[n];
+                n = node.next;
+                if (node.granule != b)
+                    continue;
+                u32 id = node.watch;
+                const Watch& w = g_track.watches[id];
+                if (w.base < end && w.base + w.size > start && (traps || !w.trap)) {
+                    note_dropped(w);
+                    end_watch(id, nullptr, nullptr);
+                    n = g_track.va_buckets[va_hash(b)]; // the chain changed: look again
+                }
+            }
+        }
+        return;
+    }
+    for (u32 id = 0; id < g_track.watch_slots; id++) {
         const Watch& w = g_track.watches[id];
-        if (w.base >= end)
-            break;
-        if (w.base + w.size > start && (traps || !w.trap)) {
+        if (!w.size)
+            continue;
+        if (w.base < end && w.base + w.size > start && (traps || !w.trap)) {
             note_dropped(w);
             end_watch(id, nullptr, nullptr);
-            continue; // the next one moved here
         }
-        i++;
     }
 }
 
@@ -797,14 +928,14 @@ static void watch_or_trap(const void* base, u64 size, bool trap, u32 client) {
         add_watch(start, size, spans, count, trap, client, prof ? &apply_ticks : nullptr);
     else
         free(spans);
-    u32 by_base_count = g_track.by_base_count;
+    u32 live_count = g_track.live_count;
     u64 t4 = prof ? prof_now_qpc() : 0;
     ReleaseSRWLockExclusive(&g_track.lock);
     ReleaseSRWLockShared(&g_mem.range_lock);
     if (prof) {
         u64 inside = t4 - t3;
         u64 idx_ticks = inside > apply_ticks ? inside - apply_ticks : 0;
-        record_track_prof(client, count, by_base_count, t1 - t0, t2 - t1, t3 - t2, idx_ticks, apply_ticks);
+        record_track_prof(client, count, live_count, t1 - t0, t2 - t1, t3 - t2, idx_ticks, apply_ticks);
     }
 }
 
@@ -832,14 +963,14 @@ static void end_armed(const void* base, u64 size, bool trap, u32 client) {
         span_count = g_track.watches[id].span_count;
         end_watch(id, nullptr, nullptr, prof ? &apply_ticks : nullptr);
     }
-    u32 by_base_count = g_track.by_base_count;
+    u32 live_count = g_track.live_count;
     u64 t3 = prof ? prof_now_qpc() : 0;
     ReleaseSRWLockExclusive(&g_track.lock);
     ReleaseSRWLockShared(&g_mem.range_lock);
     if (prof) {
         u64 inside = t3 - t2;
         u64 idx_ticks = inside > apply_ticks ? inside - apply_ticks : 0;
-        record_track_prof(client, span_count, by_base_count, t1 - t0, 0, t2 - t1, idx_ticks, apply_ticks);
+        record_track_prof(client, span_count, live_count, t1 - t0, 0, t2 - t1, idx_ticks, apply_ticks);
     }
 }
 
@@ -894,7 +1025,7 @@ static bool take_or_give(const void* base, u64 size, bool take) {
                 apply_ticks += prof_now_qpc() - a0;
         }
     }
-    u32 by_base_count = g_track.by_base_count;
+    u32 live_count = g_track.live_count;
     u64 t4 = prof ? prof_now_qpc() : 0;
     ReleaseSRWLockExclusive(&g_track.lock);
     ReleaseSRWLockShared(&g_mem.range_lock);
@@ -902,7 +1033,7 @@ static bool take_or_give(const void* base, u64 size, bool take) {
     if (prof) {
         u64 inside = t4 - t3;
         u64 idx_ticks = inside > apply_ticks ? inside - apply_ticks : 0;
-        record_track_prof(0, count, by_base_count, t1 - t0, t2 - t1, t3 - t2, idx_ticks, apply_ticks);
+        record_track_prof(0, count, live_count, t1 - t0, t2 - t1, t3 - t2, idx_ticks, apply_ticks);
     }
     return unchanged == 0;
 }
@@ -1042,7 +1173,7 @@ void mem_watch_and_take_batch(const MemWatchTakeOp* ops, u32 count, u32 watch_cl
     u64 t2 = prof ? prof_now_qpc() : 0;
     u64 t3 = t2, t4 = t2;
     u64 apply_ticks = 0;
-    u32 by_base_count = 0;
+    u32 live_count = 0;
 
     if (any_take || any_watch) {
         AcquireSRWLockExclusive(&g_track.lock);
@@ -1083,7 +1214,7 @@ void mem_watch_and_take_batch(const MemWatchTakeOp* ops, u32 count, u32 watch_cl
             if (prof)
                 apply_ticks += prof_now_qpc() - a0;
         }
-        by_base_count = g_track.by_base_count;
+        live_count = g_track.live_count;
         t4 = prof ? prof_now_qpc() : 0;
         ReleaseSRWLockExclusive(&g_track.lock);
     }
@@ -1097,7 +1228,7 @@ void mem_watch_and_take_batch(const MemWatchTakeOp* ops, u32 count, u32 watch_cl
     if (prof && (any_take || any_watch)) {
         u64 inside = t4 - t3;
         u64 idx_ticks = inside > apply_ticks ? inside - apply_ticks : 0;
-        record_track_prof(watch_client, span_total, by_base_count, t1 - t0, t2 - t1, t3 - t2, idx_ticks,
+        record_track_prof(watch_client, span_total, live_count, t1 - t0, t2 - t1, t3 - t2, idx_ticks,
                           apply_ticks);
     }
 }
@@ -1236,18 +1367,16 @@ void tracking_range_released(RangeSlot* s) {
         end_watches_reporting_in(base, end, true);
         // Memory of other ranges keyed by address here (none should be): gone with the range.
         if (!(s->info.flags & MEM_RANGE_PLACEHOLDER)) {
-            for (u32 i = 0; i < g_track.by_base_count;) {
-                u32 id = g_track.by_base[i];
+            for (u32 id = 0; id < g_track.watch_slots; id++) {
                 const Watch& w = g_track.watches[id];
+                if (!w.size)
+                    continue;
                 bool inside = false;
                 for (u32 k = 0; k < w.span_count && !inside; k++)
                     inside =
                         !(w.spans[k].start & CANON_FRAME) && w.spans[k].start < end && w.spans[k].end > base;
-                if (inside) {
+                if (inside)
                     end_watch(id, nullptr, nullptr);
-                    continue;
-                }
-                i++;
             }
         }
         ReleaseSRWLockExclusive(&g_track.lock);
@@ -1617,11 +1746,12 @@ u32 mem_frame_addresses(u64 pfn, u64* vas, u32 max) {
         if (n < max)
             vas[n] = g_mem.frame_va[id];
         n++;
-        for (u32 a = alias_lower_bound((u32)id); a < g_mem.alias_count && g_mem.aliases[a].id == id; a++) {
-            if (g_mem.aliases[a].va == g_mem.frame_va[id])
+        for (u32 idx = g_mem.frame_alias_head[id]; idx != ALIAS_NONE; idx = g_mem.alias_nodes[idx].next) {
+            u64 ava = g_mem.alias_nodes[idx].va;
+            if (ava == g_mem.frame_va[id])
                 continue;
             if (n < max)
-                vas[n] = g_mem.aliases[a].va;
+                vas[n] = ava;
             n++;
         }
     }

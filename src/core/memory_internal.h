@@ -53,10 +53,12 @@ typedef BOOL(WINAPI* UnmapViewOfFile2Fn)(HANDLE, PVOID, ULONG);
 
 #define MAX_MAPPING_LISTENERS 8
 
-// A frame mapped at more than one address: the addresses after the first (see frame_va).
-struct FrameAlias {
-    u32 id;
+#define ALIAS_NONE 0xFFFFFFFFu
+
+// A frame mapped at more than one address: node in a per-frame intrusive list (see frame_alias_head).
+struct FrameAliasNode {
     u64 va;
+    u32 next;
 };
 
 struct MemoryState {
@@ -99,11 +101,15 @@ struct MemoryState {
     volatile long mapping_listener_count;
 
     // Where frames are mapped, for write watches: per frame ID the first address showing it (0: none),
-    // further addresses in `aliases`, sorted by ID. Range lock held.
+    // further addresses in per-frame intrusive lists in `alias_nodes`, headed by `frame_alias_head[id]`.
+    // Range lock held.
     u64* frame_va;
-    FrameAlias* aliases;
-    u32 alias_count;
+    u32* frame_alias_head;
+    FrameAliasNode* alias_nodes;
+    u32 alias_slots;
     u32 alias_capacity;
+    u32 alias_free;
+    u32 alias_count;
 };
 
 extern MemoryState g_mem;
@@ -244,18 +250,6 @@ inline u32 frame_at_locked(const RangeSlot* s, u32 page) {
     if (r.pfn == REGION_PLACEHOLDER)
         return MEM_INVALID_PFN;
     return g_mem.real_to_id[r.pfn + (page - r.first_page)];
-}
-
-inline u32 alias_lower_bound(u32 id) {
-    u32 lo = 0, hi = g_mem.alias_count;
-    while (lo < hi) {
-        u32 mid = lo + (hi - lo) / 2;
-        if (g_mem.aliases[mid].id < id)
-            lo = mid + 1;
-        else
-            hi = mid;
-    }
-    return lo;
 }
 
 // The rest of the memory system (memory.cpp).

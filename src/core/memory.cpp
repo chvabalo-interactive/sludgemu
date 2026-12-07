@@ -60,7 +60,8 @@ bool mem_init(u64 physical_bytes) {
         }
     }
     u64 words = (g_mem.total_pages + 63) / 64;
-    u64 table_bytes = words * 8 * 3 + g_mem.total_pages * 4 * 2 + g_mem.total_pages * 8;
+    u64 table_bytes = words * 8 * 3 + g_mem.total_pages * 4 * 2 + g_mem.total_pages * 8 +
+                      g_mem.total_pages * sizeof(u32);
     u8* tables = (u8*)VirtualAlloc(nullptr, table_bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!tables) {
         LOG_E("memory", "cannot allocate page frame tables (%lu)", GetLastError());
@@ -72,7 +73,10 @@ bool mem_init(u64 physical_bytes) {
     g_mem.id_to_real = (u32*)(g_mem.dirty_bitmap + words);
     g_mem.real_to_id = g_mem.id_to_real + g_mem.total_pages;
     g_mem.frame_va = (u64*)(g_mem.real_to_id + g_mem.total_pages);
+    g_mem.frame_alias_head = (u32*)(g_mem.frame_va + g_mem.total_pages);
     memset(g_mem.id_to_real, 0xFF, g_mem.total_pages * 4);
+    memset(g_mem.frame_alias_head, 0xFF, g_mem.total_pages * sizeof(u32));
+    g_mem.alias_free = ALIAS_NONE;
     // Frame 0 is never handed out: titles map page number 0 where they want no page (see
     // map_span_locked), so it must not name a frame.
     bit_set(g_mem.id_bitmap, 0);
@@ -563,39 +567,54 @@ static void note_mapped(u32 id, u64 va) {
         g_mem.frame_va[id] = va;
         return;
     }
-    if (g_mem.alias_count == g_mem.alias_capacity) {
-        u32 capacity = g_mem.alias_capacity ? g_mem.alias_capacity * 2 : 1024;
-        FrameAlias* grown = (FrameAlias*)realloc(g_mem.aliases, capacity * sizeof(FrameAlias));
-        if (!grown)
-            FATAL("out of memory tracking where frames are mapped");
-        g_mem.aliases = grown;
-        g_mem.alias_capacity = capacity;
+    u32 node = g_mem.alias_free;
+    if (node != ALIAS_NONE) {
+        g_mem.alias_free = g_mem.alias_nodes[node].next;
+    } else {
+        if (g_mem.alias_slots == g_mem.alias_capacity) {
+            u32 capacity = g_mem.alias_capacity ? g_mem.alias_capacity * 2 : 1024;
+            FrameAliasNode* grown =
+                (FrameAliasNode*)realloc(g_mem.alias_nodes, (usize)capacity * sizeof(FrameAliasNode));
+            if (!grown)
+                FATAL("out of memory tracking where frames are mapped");
+            g_mem.alias_nodes = grown;
+            g_mem.alias_capacity = capacity;
+        }
+        node = g_mem.alias_slots++;
     }
-    u32 at = alias_lower_bound(id);
-    memmove(&g_mem.aliases[at + 1], &g_mem.aliases[at], (g_mem.alias_count - at) * sizeof(FrameAlias));
-    g_mem.aliases[at] = {id, va};
+    g_mem.alias_nodes[node] = {va, g_mem.frame_alias_head[id]};
+    g_mem.frame_alias_head[id] = node;
     g_mem.alias_count++;
 }
 
 // Frame `id` is no longer mapped at `va`. Range lock held exclusively.
 static void note_unmapped(u32 id, u64 va) {
-    u32 at = alias_lower_bound(id);
     if (g_mem.frame_va[id] == va) {
         // The first further address, if any, becomes the first.
-        if (at < g_mem.alias_count && g_mem.aliases[at].id == id) {
-            g_mem.frame_va[id] = g_mem.aliases[at].va;
+        u32 head = g_mem.frame_alias_head[id];
+        if (head != ALIAS_NONE) {
+            g_mem.frame_va[id] = g_mem.alias_nodes[head].va;
+            g_mem.frame_alias_head[id] = g_mem.alias_nodes[head].next;
+            g_mem.alias_nodes[head].next = g_mem.alias_free;
+            g_mem.alias_free = head;
+            g_mem.alias_count--;
         } else {
             g_mem.frame_va[id] = 0;
+        }
+        return;
+    }
+    u32* link = &g_mem.frame_alias_head[id];
+    while (*link != ALIAS_NONE) {
+        u32 cur = *link;
+        if (g_mem.alias_nodes[cur].va == va) {
+            *link = g_mem.alias_nodes[cur].next;
+            g_mem.alias_nodes[cur].next = g_mem.alias_free;
+            g_mem.alias_free = cur;
+            g_mem.alias_count--;
             return;
         }
-    } else {
-        while (at < g_mem.alias_count && g_mem.aliases[at].id == id && g_mem.aliases[at].va != va)
-            at++;
-        if (at == g_mem.alias_count || g_mem.aliases[at].id != id)
-            return;
+        link = &g_mem.alias_nodes[cur].next;
     }
-    memmove(&g_mem.aliases[at], &g_mem.aliases[at + 1], (g_mem.alias_count - at - 1) * sizeof(FrameAlias));
-    g_mem.alias_count--;
 }
 
 bool mem_frames_at(const void* va, u64 count, u64* pfns) {
