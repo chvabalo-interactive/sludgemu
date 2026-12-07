@@ -205,6 +205,10 @@ static const char* const k_stat_names[PROF_STAT_COUNT] = {
     "present",
     "placed_resource",
     "fence_wait",
+    "execute_lists",
+    "desc_mirror",
+    "pt_submit",
+    "target_tiles",
 };
 
 #define PROF_TRACE_CAP 65536 // power of two
