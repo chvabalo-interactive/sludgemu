@@ -390,21 +390,34 @@ static struct {
     bool failed;
 } g_mirror = {SRWLOCK_INIT};
 
-// Carries changes between the mirror and title memory in both directions. Lock held shared.
-static void mirror_sync(const MirrorBlock& b, volatile u32* mirror) {
-    volatile u32* title = (volatile u32*)b.base;
-    u32* shadow = const_cast<u32*>(b.shadow);
-    __try {
-        for (u32 i = 0; i < MIRROR_BLOCK / 4; i++) {
-            u32 m = mirror[i], s = shadow[i];
-            if (m != s) { // the GPU wrote it
-                title[i] = m;
-                shadow[i] = m;
-            } else if (u32 t = title[i]; t != s) { // the title did
-                mirror[i] = t;
-                shadow[i] = t;
-            }
+// The accesses to title memory that may fault go in functions of their own: clang-cl's __try only catches
+// faults inside functions it calls.
+__declspec(noinline) static void mirror_exchange(volatile u32* title, volatile u32* mirror, u32* shadow) {
+    for (u32 i = 0; i < MIRROR_BLOCK / 4; i++) {
+        u32 m = mirror[i];
+        u32 s = shadow[i];
+        if (m != s) { // the GPU wrote it
+            title[i] = m;
+            shadow[i] = m;
+            continue;
         }
+        u32 t = title[i];
+        if (t != s) { // the title did
+            mirror[i] = t;
+            shadow[i] = t;
+        }
+    }
+}
+
+__declspec(noinline) static void mirror_fill(const volatile u32* title, volatile u32* mirror, u32* shadow) {
+    for (u32 i = 0; i < MIRROR_BLOCK / 4; i++)
+        mirror[i] = shadow[i] = title[i];
+}
+
+// Carries changes between the mirror and title memory in both directions. Lock held shared.
+static void mirror_sync(MirrorBlock& b, volatile u32* mirror) {
+    __try {
+        mirror_exchange((volatile u32*)b.base, mirror, b.shadow);
     } __except (EXCEPTION_EXECUTE_HANDLER) { // memory unmapped under us; the mapping listener drops the block
     }
 }
@@ -501,10 +514,8 @@ static bool mirror_translate(u64 address, u64 size, GpuAddress* out) {
         MirrorBlock* b = ok && slot < MIRROR_BLOCKS ? &g_mirror.blocks[slot] : nullptr;
         if (b && !(b->used && b->base == base)) {
             volatile u32* mirror = g_mirror.memory + slot * (MIRROR_BLOCK / 4);
-            const volatile u32* title = (const volatile u32*)base;
             __try {
-                for (u32 i = 0; i < MIRROR_BLOCK / 4; i++)
-                    mirror[i] = b->shadow[i] = title[i];
+                mirror_fill((const volatile u32*)base, mirror, b->shadow);
                 b->base = base;
                 b->used = true;
             } __except (EXCEPTION_EXECUTE_HANDLER) {
