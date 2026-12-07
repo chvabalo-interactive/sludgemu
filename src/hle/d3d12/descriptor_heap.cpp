@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "common/log.h"
+#include "common/profile.h"
 #include "core/memory.h"
 #include "gpu/address_directory.h"
 #include "gpu/gpu.h"
@@ -496,18 +497,25 @@ void console_descriptor_copy_records(const DescriptorSlot& dest, const Descripto
 
 void console_descriptor_tick() {
     u64 now = GetTickCount64();
+    u64 budget_t0 = 0;
     for (u32 i = 0; i < ARRAY_COUNT(g_records); i++) {
         ViewRecords* records = &g_records[i].records;
-        if (!view_records_tick(records, now))
+        view_records_tick(records, now);
+        if (!view_records_has_dead(records))
             continue;
-        u32 dead[256];
-        u32 n;
-        do {
-            n = view_records_take_dead(records, dead, ARRAY_COUNT(dead));
+        if (!budget_t0)
+            budget_t0 = prof_now_qpc();
+        u32 dead[32];
+        for (u32 round = 0; round < 8; round++) {
+            u32 n = view_records_take_dead(records, dead, ARRAY_COUNT(dead));
+            if (!n)
+                break;
             for (u32 k = 0; k < n; k++)
                 drop_payload(view_record_at(records, dead[k])->key, true);
             view_records_recycle(records, dead, n);
-        } while (n == ARRAY_COUNT(dead));
+            if (n < ARRAY_COUNT(dead) || prof_qpc_to_us(prof_now_qpc() - budget_t0) >= 1500)
+                break;
+        }
     }
 }
 

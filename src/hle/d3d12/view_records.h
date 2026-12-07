@@ -97,6 +97,8 @@ struct ViewRecords {
     u32* dead; // dead records, oldest first
     u32 dead_count;
     u32 dead_capacity;
+    u32 dead_head;                 // first unpopped index in `dead`
+    volatile u32 dead_ready_epoch; // `died` epoch of `dead[dead_head]`, or 0 when empty
     volatile u32 epoch;
     u64 epoch_ms; // when the epoch began
 };
@@ -150,6 +152,12 @@ const ViewRecord* view_records_use(ViewRecords* t, u64 id);
 // Advances the epoch if VIEW_RECORD_EPOCH_MS passed since it began (`now_ms`: a millisecond clock), and
 // then frees the unreferenced records unused for VIEW_RECORD_GRACE_EPOCHS. True if the epoch advanced.
 bool view_records_tick(ViewRecords* t, u64 now_ms);
+
+// Lock-free hint: whether at least one dead record is old enough for view_records_take_dead.
+inline bool view_records_has_dead(const ViewRecords* t) {
+    u32 ready = *(const volatile u32*)&t->dead_ready_epoch;
+    return ready != 0 && ready < *(const volatile u32*)&t->epoch;
+}
 
 // Up to `max` records dead for at least an epoch (no reader can still be using them): their indices, whose
 // keys stay readable until view_records_recycle hands them back, after the caller released the payloads.
