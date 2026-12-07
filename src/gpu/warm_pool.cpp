@@ -309,9 +309,11 @@ static bool give(Pool* pool, Helper* h, u32 entry) {
     return ok;
 }
 
+// Room for another helper: commit, and RAM (driver compiles use what they commit, and paging them out
+// stalls the whole system).
 static bool commit_room(u64 headroom) {
     MEMORYSTATUSEX m = {sizeof(m)};
-    return !GlobalMemoryStatusEx(&m) || m.ullAvailPageFile >= headroom;
+    return !GlobalMemoryStatusEx(&m) || (m.ullAvailPageFile >= headroom && m.ullAvailPhys >= headroom);
 }
 
 static volatile long g_warm_pipe_seq = 0;

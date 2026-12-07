@@ -29,9 +29,9 @@
 #define WARM_TITLE_WAIT_MS (180 * 1000)
 #define WARM_COMMIT_HEADROOM GiB(4) // the largest pipelines take the driver about a gigabyte each
 #define WARM_COMPILE_COMMIT_LIMIT GiB(3) // cap runaway driver shader compiles in a helper process
-// RAM per helper: one of the largest pipelines (about a gigabyte), the helper's device, and as much
-// again left to the system and the parent.
-#define WARM_MEMORY_PER_HELPER GiB(2)
+// RAM per helper: as much as its compile may grow to (WARM_COMPILE_COMMIT_LIMIT), as driver compiles of
+// large pipelines take gigabytes each.
+#define WARM_MEMORY_PER_HELPER WARM_COMPILE_COMMIT_LIMIT
 
 // What became of one phase's pipelines.
 struct WarmCounts {
@@ -644,13 +644,18 @@ static bool run_phase(Warmup* w, ID3D12Device* device, const wchar_t* exe_path, 
         return !w->closed;
 
     // As many helpers as shader workers: nothing else runs before the title. At most one per
-    // WARM_MEMORY_PER_HELPER of RAM: the longest go first, so the first helpers all start on the largest
-    // pipelines together, and the commit check only holds back helpers not started yet.
+    // WARM_MEMORY_PER_HELPER of the RAM available now, less a quarter of all RAM kept for the system and
+    // other programs: the longest go first, so the first helpers all start on the largest pipelines together,
+    // and the memory check only holds back helpers not started yet.
     ShaderSchedule schedule = shader_programs_schedule();
     u32 processes = schedule.workers;
     MEMORYSTATUSEX memory = {sizeof(memory)};
-    if (GlobalMemoryStatusEx(&memory) && memory.ullTotalPhys / WARM_MEMORY_PER_HELPER < processes)
-        processes = (u32)(memory.ullTotalPhys / WARM_MEMORY_PER_HELPER);
+    if (GlobalMemoryStatusEx(&memory)) {
+        u64 reserve = memory.ullTotalPhys / 4;
+        u64 spare = memory.ullAvailPhys > reserve ? memory.ullAvailPhys - reserve : 0;
+        if (spare / WARM_MEMORY_PER_HELPER < processes)
+            processes = (u32)(spare / WARM_MEMORY_PER_HELPER);
+    }
     if (processes > count)
         processes = count;
     if (processes == 0)

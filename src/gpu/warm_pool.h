@@ -83,7 +83,7 @@ struct WarmPool {
     u32 processes;       // helpers at once
     u32 batch;           // pipelines per helper
     u32 silence_ms;      // a helper silent this long on one pipeline (or starting) is stopped
-    u64 commit_headroom; // no new helper while the system has less commit to spare (one still runs)
+    u64 commit_headroom; // no new helper while the system has less commit or RAM to spare (one still runs)
     // On the calling thread: an entry's outcome, with the driver's time over it.
     void (*done)(void* context, u32 entry, WarmStatus status, u32 ms);
     // On the calling thread, about every 100 ms and whenever its messages arrive; false stops early.
