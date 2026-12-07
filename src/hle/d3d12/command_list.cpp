@@ -20,6 +20,7 @@
 #include <string.h>
 
 #include "common/log.h"
+#include "common/profile.h"
 #include "core/memory.h"
 #include "gpu/address_directory.h"
 #include "gpu/frame_dump.h"
@@ -135,14 +136,16 @@ static u64 desktop_address(u64 address, u64 size, GpuAccess access) {
 // epoch it was resolved in and whether for writing; read and written without locks (a torn or lost
 // entry only costs a full resolution). Any list reset starts a new epoch, so ranges released and
 // allocated again meanwhile are resolved again soon.
-#define ROOT_VIEW_CACHE_BITS 8
-#define ROOT_VIEW_EPOCH_BITS 27
+#define ROOT_VIEW_CACHE_BITS 12
+#define ROOT_VIEW_EPOCH_BITS 26
+static_assert(ROOT_VIEW_EPOCH_BITS + 2 + 32 <= 64, "root view cache entry layout");
 static volatile u64 g_root_views[1u << ROOT_VIEW_CACHE_BITS];
 static volatile long g_root_view_epoch;
+static volatile long g_root_view_resets;
+static volatile long g_root_view_listener_added;
 
-static u64 root_view_entry(u64 address, GpuAccess access) {
-    u64 epoch = (u64)g_root_view_epoch & ((1ull << ROOT_VIEW_EPOCH_BITS) - 1);
-    return (address >> MEM_PAGE_SHIFT) << (ROOT_VIEW_EPOCH_BITS + 1) | epoch << 1 | (access == GPU_WRITE);
+static void on_root_view_mapping_changed(const u8*, u64) {
+    InterlockedIncrement(&g_root_view_epoch);
 }
 
 static u64 root_address(u64 address, u64 reach, GpuAccess access) {
@@ -150,14 +153,18 @@ static u64 root_address(u64 address, u64 reach, GpuAccess access) {
     if (!address)
         return 0;
     volatile u64* cached = nullptr;
-    u64 entry = 0;
-    if (reach > ROOT_CBV_REACH) {
-        entry = root_view_entry(address, access);
+    u64 base_key = 0;
+    u64 need_flags = 0;
+    u64 seen = 0;
+    if (reach > 1) {
+        u64 epoch = (u64)g_root_view_epoch & ((1ull << ROOT_VIEW_EPOCH_BITS) - 1);
+        base_key = ((address >> MEM_PAGE_SHIFT) << (ROOT_VIEW_EPOCH_BITS + 2)) | (epoch << 2);
+        need_flags = (reach > ROOT_CBV_REACH ? 2ull : 0ull) | (access == GPU_WRITE ? 1ull : 0ull);
         u64 hash = (address >> MEM_PAGE_SHIFT) * 0x9E3779B97F4A7C15ull;
         cached = &g_root_views[hash >> (64 - ROOT_VIEW_CACHE_BITS)];
-        u64 seen = *cached;
-        // Resolved for writing serves reading too.
-        if (seen == entry || (access == GPU_READ && seen == (entry | 1)))
+        seen = *cached;
+        // Resolved for writing serves reading; full reach (4 MiB) serves CBV reach (64 KiB).
+        if ((seen & ~3ull) == base_key && (seen & need_flags) == need_flags)
             reach = 1;
     }
     if (!gpu_translate_reach(address, reach, access, &a)) {
@@ -165,7 +172,7 @@ static u64 root_address(u64 address, u64 reach, GpuAccess access) {
         return 0;
     }
     if (cached && reach > 1)
-        *cached = entry;
+        *cached = ((seen & ~3ull) == base_key) ? (base_key | (seen & 3ull) | need_flags) : (base_key | need_flags);
     return a.desktop_address;
 }
 
@@ -217,24 +224,38 @@ static D3D12_PRIMITIVE_TOPOLOGY desktop_topology(D3D12_PRIMITIVE_TOPOLOGY topolo
     return stand_in;
 }
 
-// Tables used by the recording, mirrored again at submission.
-static void list_note_table(ConsoleCommandList* self, ConsoleDescriptorHeap* heap, u32 first, u32 count,
+// Tables used by the recording, deduplicated per list and mirrored at submission. Returns true if newly
+// added (or on hash-probe overflow), false if this exact table was already noted in the current recording.
+static bool list_note_table(ConsoleCommandList* self, ConsoleDescriptorHeap* heap, u32 first, u32 count,
                             u32 desktop_first) {
-    if (self->table_count) {
-        const ConsoleCommandList::TableUse& last = self->tables[self->table_count - 1];
-        if (last.heap == heap && last.first == first && last.count == count &&
-            last.desktop_first == desktop_first)
-            return;
+    if (!self->table_seen_gen)
+        self->table_seen_gen = 1;
+    u64 h = ((u64)(uintptr_t)heap >> 4) ^ ((u64)first * 0x9E3779B97F4A7C15ull) ^
+            (((u64)desktop_first << 16) | (u64)count);
+    h ^= h >> 33;
+    h *= 0xFF51AFD7ED558CCDull;
+    u32 mask = LIST_TABLE_SEEN_CAP - 1;
+    u32 slot = (u32)(h >> 32) & mask;
+    u32 gen = self->table_seen_gen;
+    for (u32 p = 0; p < 8; p++) {
+        ConsoleCommandList::TableSeen& e = self->table_seen[(slot + p) & mask];
+        if (e.gen != gen) {
+            e = {heap, first, count, desktop_first, gen};
+            break;
+        }
+        if (e.heap == heap && e.first == first && e.count == count && e.desktop_first == desktop_first)
+            return false;
     }
     if (self->table_count == self->table_capacity) {
         u32 capacity = self->table_capacity ? self->table_capacity * 2 : 256;
         void* grown = realloc(self->tables, capacity * sizeof(*self->tables));
         if (!grown)
-            return;
+            return true;
         self->tables = (ConsoleCommandList::TableUse*)grown;
         self->table_capacity = capacity;
     }
     self->tables[self->table_count++] = {heap, first, count, desktop_first};
+    return true;
 }
 
 // Where shaders find a table: its own index, or a relocation in ring space the recording's allocator
@@ -344,8 +365,8 @@ void list_build_user_data(ConsoleCommandList* self, bool graphics, UserData* out
             u32 extent = table_reach(self->state.pipeline, i, table_extent(p));
             u32 desktop_first = heap ? list_place_table(self, heap, (u32)v, extent) : ~0u;
             if (desktop_first != ~0u) {
-                console_descriptor_mirror(heap, (u32)v, extent, desktop_first);
-                list_note_table(self, heap, (u32)v, extent, desktop_first);
+                if (list_note_table(self, heap, (u32)v, extent, desktop_first))
+                    console_descriptor_mirror(heap, (u32)v, extent, desktop_first);
                 if (!p.sampler_table && frame_dump_armed())
                     note_dump_table(self, heap, (u32)v, extent);
             } else {
@@ -406,9 +427,14 @@ void list_flush_user_data(ConsoleCommandList* self, bool graphics) {
     if (!rs || !rs->desktop || !self->state.user_data_dirty[graphics ? 0 : 1])
         return;
     self->state.user_data_dirty[graphics ? 0 : 1] = false;
+    u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
     UserData u;
     list_build_user_data(self, graphics, &u);
     list_emit_user_data(self->desktop, graphics, u);
+    if (t0) {
+        self->prof_ticks[CL_PROF_USER_DATA] += prof_now_qpc() - t0;
+        self->prof_counts[CL_PROF_USER_DATA]++;
+    }
 }
 
 // Sets everything the list had set on a fresh desktop list.
@@ -605,9 +631,26 @@ static D3D12_COMMAND_LIST_TYPE WINAPI list_get_type(ConsoleCommandList* self) {
 static HRESULT WINAPI list_close(ConsoleCommandList* self) {
     if (!self->recording)
         return E_FAIL;
+    u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
     self->recording = false;
     list_end_indirect_batch(self);
     close_segment(self);
+    if (t0) {
+        static const ProfStat k_cl_stats[CL_PROF_COUNT] = {
+            PROF_CL_DRED_MARKER, PROF_CL_USER_DATA, PROF_CL_PIPELINE,  PROF_CL_BARRIER,
+            PROF_CL_INDIRECT,    PROF_CL_DRAW_CALL, PROF_CL_ROOT_ADDR, PROF_CL_OTHER_CMD,
+        };
+        for (u32 b = 0; b < CL_PROF_COUNT; b++) {
+            if (self->prof_counts[b]) {
+                prof_add_batch(k_cl_stats[b], self->prof_counts[b], prof_qpc_to_us(self->prof_ticks[b]));
+                self->prof_ticks[b] = 0;
+                self->prof_counts[b] = 0;
+            }
+        }
+        u64 dur_us = prof_qpc_to_us(prof_now_qpc() - t0);
+        prof_record(PROF_CL_CLOSE, dur_us, 0, dur_us >= 200 ? "d3d12" : nullptr,
+                    dur_us >= 200 ? "CLClose" : nullptr);
+    }
     return S_OK; // a part that didn't close is left out of submissions; the title's list stays usable
 }
 
@@ -615,6 +658,9 @@ static HRESULT WINAPI list_reset_x(ConsoleCommandList* self, ConsoleCommandAlloc
                                    void* initial_state, UINT flags) {
     if (!allocator)
         return E_INVALIDARG;
+    u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
+    memset(self->prof_ticks, 0, sizeof(self->prof_ticks));
+    memset(self->prof_counts, 0, sizeof(self->prof_counts));
     // Lists are created recording. Titles may reset one straight away, which desktop D3D12 only
     // allows once it's closed.
     if (self->recording)
@@ -636,9 +682,14 @@ static HRESULT WINAPI list_reset_x(ConsoleCommandList* self, ConsoleCommandAlloc
     self->dump_read_count = 0;
     self->dump_reads_more = false;
     self->open_occlusion_count = 0;
-    InterlockedIncrement(&g_root_view_epoch); // root views resolved before are resolved again
+    if ((InterlockedIncrement(&g_root_view_resets) & 1023) == 0)
+        InterlockedIncrement(&g_root_view_epoch); // periodic safety refresh (mapping changes also bump epoch)
     memset(&self->state, 0, sizeof(self->state));
     self->table_count = 0;
+    if (++self->table_seen_gen == 0) {
+        memset(self->table_seen, 0, sizeof(self->table_seen));
+        self->table_seen_gen = 1;
+    }
     memset(self->relocations, 0, sizeof(self->relocations));
     list_targets_reset(self);
     list_end_indirect_batch(self); // its table was in the last recording's allocator memory
@@ -648,6 +699,8 @@ static HRESULT WINAPI list_reset_x(ConsoleCommandList* self, ConsoleCommandAlloc
     if (self->recording)
         self->state.pipeline = (ConsolePipelineState*)initial_state;
     (void)flags; // sync and state-minimizing hints for the console command processor
+    if (t0)
+        prof_add_batch(PROF_CL_RESET, 1, prof_qpc_to_us(prof_now_qpc() - t0));
     return hr;
 }
 
@@ -667,9 +720,14 @@ static void WINAPI list_clear_state(ConsoleCommandList* self, void* pso) {
 
 static void WINAPI list_resource_barrier(ConsoleCommandList* self, UINT count,
                                          const D3D12_RESOURCE_BARRIER* barriers) {
+    u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
     list_end_indirect_batch(self);
     console_record_resource_barriers(self, count, barriers);
     list_targets_resource_barriers(self, count, barriers);
+    if (t0) {
+        self->prof_ticks[CL_PROF_BARRIER] += prof_now_qpc() - t0;
+        self->prof_counts[CL_PROF_BARRIER]++;
+    }
 }
 
 // The flags only control how the console splits the barrier into cache and pipeline operations.
@@ -677,15 +735,25 @@ static void WINAPI list_resource_barrier_x(ConsoleCommandList* self, UINT count,
                                            const D3D12_RESOURCE_BARRIER* barriers, UINT, void* actions) {
     if (actions)
         LOG_W_ONCE("d3d12", "ResourceBarrierX: summary actions are not reported");
+    u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
     list_end_indirect_batch(self);
     console_record_resource_barriers(self, count, barriers);
     list_targets_resource_barriers(self, count, barriers);
+    if (t0) {
+        self->prof_ticks[CL_PROF_BARRIER] += prof_now_qpc() - t0;
+        self->prof_counts[CL_PROF_BARRIER]++;
+    }
 }
 
 static void WINAPI list_barrier(ConsoleCommandList* self, UINT count, const D3D12_BARRIER_GROUP* groups) {
+    u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
     list_end_indirect_batch(self);
     console_record_barrier_groups(self, count, groups);
     list_targets_barrier_groups(self, count, groups);
+    if (t0) {
+        self->prof_ticks[CL_PROF_BARRIER] += prof_now_qpc() - t0;
+        self->prof_counts[CL_PROF_BARRIER]++;
+    }
 }
 
 // Console cache flushes and pipeline waits; on desktop, a barrier covering everything.
@@ -741,6 +809,7 @@ static void WINAPI list_set_pipeline_state(ConsoleCommandList* self, void* pso) 
 
 static void WINAPI list_set_descriptor_heaps(ConsoleCommandList* self, UINT count,
                                              ConsoleDescriptorHeap** heaps) {
+    u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
     ID3D12DescriptorHeap* desktop[2];
     u32 n = 0;
     self->state.heaps[0] = nullptr;
@@ -758,6 +827,10 @@ static void WINAPI list_set_descriptor_heaps(ConsoleCommandList* self, UINT coun
     self->state.bound_signature[0] = self->state.bound_signature[1] = nullptr;
     // Tables are placed in the bound heaps and the shadow is the resource heap's: both go again.
     self->state.user_data_dirty[0] = self->state.user_data_dirty[1] = true;
+    if (t0) {
+        self->prof_ticks[CL_PROF_OTHER_CMD] += prof_now_qpc() - t0;
+        self->prof_counts[CL_PROF_OTHER_CMD]++;
+    }
 }
 
 // A new root signature drops the arguments set for the old one.
@@ -842,33 +915,63 @@ static void WINAPI list_set_graphics_root_32bit_constants(ConsoleCommandList* se
 }
 
 static void WINAPI list_set_compute_root_cbv(ConsoleCommandList* self, UINT index, UINT64 address) {
+    u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
     u64 a = root_address(address, ROOT_CBV_REACH, GPU_READ);
     record_root_arg(self, false, index, ROOT_ARG_CBV, a);
+    if (t0) {
+        self->prof_ticks[CL_PROF_ROOT_ADDR] += prof_now_qpc() - t0;
+        self->prof_counts[CL_PROF_ROOT_ADDR]++;
+    }
 }
 
 static void WINAPI list_set_graphics_root_cbv(ConsoleCommandList* self, UINT index, UINT64 address) {
+    u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
     u64 a = root_address(address, ROOT_CBV_REACH, GPU_READ);
     record_root_arg(self, true, index, ROOT_ARG_CBV, a);
+    if (t0) {
+        self->prof_ticks[CL_PROF_ROOT_ADDR] += prof_now_qpc() - t0;
+        self->prof_counts[CL_PROF_ROOT_ADDR]++;
+    }
 }
 
 static void WINAPI list_set_compute_root_srv(ConsoleCommandList* self, UINT index, UINT64 address) {
+    u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
     u64 a = root_address(address, ROOT_VIEW_REACH, GPU_READ);
     record_root_arg(self, false, index, ROOT_ARG_SRV, a);
+    if (t0) {
+        self->prof_ticks[CL_PROF_ROOT_ADDR] += prof_now_qpc() - t0;
+        self->prof_counts[CL_PROF_ROOT_ADDR]++;
+    }
 }
 
 static void WINAPI list_set_graphics_root_srv(ConsoleCommandList* self, UINT index, UINT64 address) {
+    u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
     u64 a = root_address(address, ROOT_VIEW_REACH, GPU_READ);
     record_root_arg(self, true, index, ROOT_ARG_SRV, a);
+    if (t0) {
+        self->prof_ticks[CL_PROF_ROOT_ADDR] += prof_now_qpc() - t0;
+        self->prof_counts[CL_PROF_ROOT_ADDR]++;
+    }
 }
 
 static void WINAPI list_set_compute_root_uav(ConsoleCommandList* self, UINT index, UINT64 address) {
+    u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
     u64 a = root_address(address, ROOT_VIEW_REACH, GPU_WRITE);
     record_root_arg(self, false, index, ROOT_ARG_UAV, a);
+    if (t0) {
+        self->prof_ticks[CL_PROF_ROOT_ADDR] += prof_now_qpc() - t0;
+        self->prof_counts[CL_PROF_ROOT_ADDR]++;
+    }
 }
 
 static void WINAPI list_set_graphics_root_uav(ConsoleCommandList* self, UINT index, UINT64 address) {
+    u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
     u64 a = root_address(address, ROOT_VIEW_REACH, GPU_WRITE);
     record_root_arg(self, true, index, ROOT_ARG_UAV, a);
+    if (t0) {
+        self->prof_ticks[CL_PROF_ROOT_ADDR] += prof_now_qpc() - t0;
+        self->prof_counts[CL_PROF_ROOT_ADDR]++;
+    }
 }
 
 // --- input assembly, rasterizer and output merger ----------------------------------------------------
@@ -880,15 +983,20 @@ static void WINAPI list_ia_set_primitive_topology(ConsoleCommandList* self,
 }
 
 static void WINAPI list_ia_set_index_buffer(ConsoleCommandList* self, const D3D12_INDEX_BUFFER_VIEW* view) {
+    u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
     ListState& s = self->state;
     s.has_index_buffer = view != nullptr;
     if (!view) {
         self->desktop->IASetIndexBuffer(nullptr);
-        return;
+    } else {
+        s.index_buffer = *view;
+        s.index_buffer.BufferLocation = desktop_address(view->BufferLocation, view->SizeInBytes, GPU_READ);
+        self->desktop->IASetIndexBuffer(&s.index_buffer);
     }
-    s.index_buffer = *view;
-    s.index_buffer.BufferLocation = desktop_address(view->BufferLocation, view->SizeInBytes, GPU_READ);
-    self->desktop->IASetIndexBuffer(&s.index_buffer);
+    if (t0) {
+        self->prof_ticks[CL_PROF_ROOT_ADDR] += prof_now_qpc() - t0;
+        self->prof_counts[CL_PROF_ROOT_ADDR]++;
+    }
 }
 
 static void WINAPI list_ia_set_vertex_buffers(ConsoleCommandList* self, UINT start, UINT count,
@@ -896,6 +1004,7 @@ static void WINAPI list_ia_set_vertex_buffers(ConsoleCommandList* self, UINT sta
     ListState& s = self->state;
     if (start >= ARRAY_COUNT(s.vertex_buffers))
         return;
+    u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
     if (count > ARRAY_COUNT(s.vertex_buffers) - start)
         count = ARRAY_COUNT(s.vertex_buffers) - start;
     for (UINT i = 0; i < count; i++) {
@@ -910,6 +1019,10 @@ static void WINAPI list_ia_set_vertex_buffers(ConsoleCommandList* self, UINT sta
         }
     }
     self->desktop->IASetVertexBuffers(start, count, views ? &s.vertex_buffers[start] : nullptr);
+    if (t0) {
+        self->prof_ticks[CL_PROF_ROOT_ADDR] += prof_now_qpc() - t0;
+        self->prof_counts[CL_PROF_ROOT_ADDR]++;
+    }
 }
 
 static void WINAPI list_rs_set_viewports(ConsoleCommandList* self, UINT count,
@@ -971,6 +1084,7 @@ static void note_integer_target(u32 format) {
 static void WINAPI list_om_set_render_targets(ConsoleCommandList* self, UINT count,
                                               const D3D12_CPU_DESCRIPTOR_HANDLE* targets, BOOL single_range,
                                               const D3D12_CPU_DESCRIPTOR_HANDLE* depth) {
+    u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
     ListState& s = self->state;
     if (count > ARRAY_COUNT(s.render_targets))
         count = ARRAY_COUNT(s.render_targets);
@@ -979,15 +1093,25 @@ static void WINAPI list_om_set_render_targets(ConsoleCommandList* self, UINT cou
     D3D12_CPU_DESCRIPTOR_HANDLE first;
     if (count && single_range) {
         DescriptorSlot slot;
-        if (!console_descriptor_slots(targets[0].ptr, count, &slot))
+        if (!console_descriptor_slots(targets[0].ptr, count, &slot)) {
+            if (t0) {
+                self->prof_ticks[CL_PROF_OTHER_CMD] += prof_now_qpc() - t0;
+                self->prof_counts[CL_PROF_OTHER_CMD]++;
+            }
             return;
+        }
         first = slot.cpu;
         for (UINT i = 0; i < count; i++)
             s.render_targets[i].ptr = first.ptr + i * slot.desktop_stride;
     } else {
         for (UINT i = 0; i < count; i++)
-            if (!list_cpu_descriptor(targets[i].ptr, 1, &s.render_targets[i]))
+            if (!list_cpu_descriptor(targets[i].ptr, 1, &s.render_targets[i])) {
+                if (t0) {
+                    self->prof_ticks[CL_PROF_OTHER_CMD] += prof_now_qpc() - t0;
+                    self->prof_counts[CL_PROF_OTHER_CMD]++;
+                }
                 return;
+            }
     }
     s.has_depth = depth && list_cpu_descriptor(depth->ptr, 1, &s.depth);
     s.render_target_count = count;
@@ -1025,6 +1149,10 @@ static void WINAPI list_om_set_render_targets(ConsoleCommandList* self, UINT cou
     }
     self->desktop->OMSetRenderTargets(count, count ? s.render_targets : nullptr, FALSE,
                                       s.has_depth ? &s.depth : nullptr);
+    if (t0) {
+        self->prof_ticks[CL_PROF_OTHER_CMD] += prof_now_qpc() - t0;
+        self->prof_counts[CL_PROF_OTHER_CMD]++;
+    }
 }
 
 // --- render passes -----------------------------------------------------------------------------------
@@ -1203,6 +1331,8 @@ void console_command_list_init() {
     for (u32 i = 0; i < k_list_x_entry_count; i++)
         s_entries[n++] = k_list_x_entries[i];
     console_command_list_x_init();
+    if (InterlockedCompareExchange(&g_root_view_listener_added, 1, 0) == 0)
+        mem_add_mapping_listener(on_root_view_mapping_changed);
     g_list_table = console_build_table("ID3D12GraphicsCommandList", k_command_list_entries,
                                        ARRAY_COUNT(k_command_list_entries), s_entries, n);
     D3D12_FEATURE_DATA_D3D12_OPTIONS15 o15 = {};

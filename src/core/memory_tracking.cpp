@@ -62,13 +62,46 @@ struct GranuleNode {
 
 struct Report {
     u64 base, size;
+    u32 client;
+};
+
+struct ReportList {
+    Report inline_items[64];
+    Report* items;
+    u32 count;
+    u32 capacity;
+
+    ReportList() : items(inline_items), count(0), capacity(ARRAY_COUNT(inline_items)) {}
+    ~ReportList() {
+        if (items != inline_items)
+            free(items);
+    }
+    void push(u64 base, u64 size, u32 client) {
+        if (count == capacity) {
+            u32 next = capacity * 2;
+            Report* grown = (Report*)malloc((usize)next * sizeof(Report));
+            if (!grown)
+                FATAL("out of memory for write tracking reports");
+            memcpy(grown, items, (usize)count * sizeof(Report));
+            if (items != inline_items)
+                free(items);
+            items = grown;
+            capacity = next;
+        }
+        items[count++] = {base, size, client};
+    }
+};
+
+struct WriteListenerEntry {
+    MemWriteListener fn;
+    u32 client; // MEM_WRITE_ALL_CLIENTS: receives all clients' watch reports
 };
 
 static struct {
     SRWLOCK lock;
     volatile long live;  // watches and traps there are: none means no fault can be ours
     volatile long taken; // host pages taken
-    MemWriteListener write_listeners[4];
+    WriteListenerEntry write_listeners[8];
     MemStoreListener store_listener;
     MemTakenListener taken_listener;
     u16* frame_counts; // per host page of every frame ID: what protects it
@@ -128,10 +161,10 @@ void tracking_init() {
     g_step_ip.init();
 }
 
-void mem_add_write_listener(MemWriteListener listener) {
+void mem_add_write_listener(MemWriteListener listener, u32 client) {
     for (u32 i = 0; i < ARRAY_COUNT(g_track.write_listeners); i++) {
-        if (!g_track.write_listeners[i]) {
-            g_track.write_listeners[i] = listener;
+        if (!g_track.write_listeners[i].fn) {
+            g_track.write_listeners[i] = {listener, client};
             return;
         }
     }
@@ -140,14 +173,20 @@ void mem_add_write_listener(MemWriteListener listener) {
 
 void mem_remove_write_listener(MemWriteListener listener) {
     for (u32 i = 0; i < ARRAY_COUNT(g_track.write_listeners); i++)
-        if (g_track.write_listeners[i] == listener)
-            g_track.write_listeners[i] = nullptr;
+        if (g_track.write_listeners[i].fn == listener)
+            g_track.write_listeners[i] = {};
 }
 
-static void notify_write(u64 base, u64 size, MemWriteKind kind) {
-    for (u32 i = 0; i < ARRAY_COUNT(g_track.write_listeners); i++)
-        if (MemWriteListener listener = g_track.write_listeners[i])
-            listener(base, size, kind);
+static void notify_write(u64 base, u64 size, MemWriteKind kind, u32 client = MEM_WRITE_ALL_CLIENTS) {
+    for (u32 i = 0; i < ARRAY_COUNT(g_track.write_listeners); i++) {
+        MemWriteListener listener = g_track.write_listeners[i].fn;
+        u32 filter = g_track.write_listeners[i].client;
+        if (!listener)
+            continue;
+        if (client != MEM_WRITE_ALL_CLIENTS && filter != MEM_WRITE_ALL_CLIENTS && filter != client)
+            continue;
+        listener(base, size, kind);
+    }
 }
 
 void mem_set_store_listener(MemStoreListener listener) {
@@ -780,8 +819,9 @@ static void add_watch(u64 base, u64 size, Span* spans, u32 span_count, bool trap
 }
 
 // Ends watch `id`, releasing what only it protected, and adds it to `reports` unless it is null.
+// When `apply` is false, the caller applies the collected protection runs once via apply_runs(LEVEL_WRITE).
 // Range lock held, tracking lock held exclusively.
-static void end_watch(u32 id, Report* reports, u32* report_count, u64* apply_ticks = nullptr) {
+static void end_watch(u32 id, ReportList* reports, bool apply = true, u64* apply_ticks = nullptr) {
     Watch& w = g_track.watches[id];
     index_watch(id, false);
     va_index_watch(id, false);
@@ -789,18 +829,14 @@ static void end_watch(u32 id, Report* reports, u32* report_count, u64* apply_tic
     g_track.live_count--;
     for (u32 i = 0; i < w.span_count; i++)
         count_span(w.spans[i], -1);
-    u64 a0 = apply_ticks ? prof_now_qpc() : 0;
-    apply_runs(LEVEL_WRITE);
-    if (apply_ticks)
-        *apply_ticks += prof_now_qpc() - a0;
-    if (reports && *report_count < MAX_REPORTS) {
-        reports[(*report_count)++] = {w.base, w.size};
-    } else if (reports) { // too many to list: the last one grows to cover the rest
-        Report& last = reports[MAX_REPORTS - 1];
-        u64 end = last.base + last.size > w.base + w.size ? last.base + last.size : w.base + w.size;
-        last.base = w.base < last.base ? w.base : last.base;
-        last.size = end - last.base;
+    if (apply) {
+        u64 a0 = apply_ticks ? prof_now_qpc() : 0;
+        apply_runs(LEVEL_WRITE);
+        if (apply_ticks)
+            *apply_ticks += prof_now_qpc() - a0;
     }
+    if (reports)
+        reports->push(w.base, w.size, w.client);
     free(w.spans);
     w = {};
     w.next_free = g_track.free_watch;
@@ -811,7 +847,7 @@ static void end_watch(u32 id, Report* reports, u32* report_count, u64* apply_tic
 
 // Ends the watches (not traps) covering canonical address `key`. Range lock held, tracking lock held
 // exclusively.
-static void end_watches_at(u64 key, Report* reports, u32* report_count) {
+static void end_watches_at(u64 key, ReportList* reports, bool apply = true) {
     u64 granule = key >> GRANULE_SHIFT;
     for (u32 n = g_track.buckets[granule_hash(granule)]; n != NO_NODE;) {
         const GranuleNode node = g_track.nodes[n];
@@ -820,7 +856,7 @@ static void end_watches_at(u64 key, Report* reports, u32* report_count) {
             continue;
         const Watch& w = g_track.watches[node.watch];
         if (!w.trap && watch_covers(w, key)) {
-            end_watch(node.watch, reports, report_count);
+            end_watch(node.watch, reports, apply);
             n = g_track.buckets[granule_hash(granule)]; // the chain changed: look again
         }
     }
@@ -843,7 +879,7 @@ static void note_dropped(const Watch& w) {
         g_dropped.items = grown;
         g_dropped.capacity = capacity;
     }
-    g_dropped.items[g_dropped.count++] = {w.base, w.size};
+    g_dropped.items[g_dropped.count++] = {w.base, w.size, w.client};
 }
 
 // Ends the watches (traps too, with `traps`) reporting into [start, end), noted as dropped. Range lock
@@ -864,11 +900,12 @@ static void end_watches_reporting_in(u64 start, u64 end, bool traps) {
                 const Watch& w = g_track.watches[id];
                 if (w.base < end && w.base + w.size > start && (traps || !w.trap)) {
                     note_dropped(w);
-                    end_watch(id, nullptr, nullptr);
+                    end_watch(id, nullptr, false);
                     n = g_track.va_buckets[va_hash(b)]; // the chain changed: look again
                 }
             }
         }
+        apply_runs(LEVEL_WRITE);
         return;
     }
     for (u32 id = 0; id < g_track.watch_slots; id++) {
@@ -877,9 +914,10 @@ static void end_watches_reporting_in(u64 start, u64 end, bool traps) {
             continue;
         if (w.base < end && w.base + w.size > start && (traps || !w.trap)) {
             note_dropped(w);
-            end_watch(id, nullptr, nullptr);
+            end_watch(id, nullptr, false);
         }
     }
+    apply_runs(LEVEL_WRITE);
 }
 
 // Reports the dropped watches noted so far. No locks held.
@@ -892,13 +930,13 @@ static void report_dropped() {
     g_dropped = {};
     ReleaseSRWLockExclusive(&g_track.lock);
     for (u32 i = 0; i < count; i++)
-        notify_write(items[i].base, items[i].size, MEM_WATCH_DROPPED);
+        notify_write(items[i].base, items[i].size, MEM_WATCH_DROPPED, items[i].client);
     free(items);
 }
 
-static void report_writes(const Report* reports, u32 count) {
-    for (u32 i = 0; i < count; i++)
-        notify_write(reports[i].base, reports[i].size, MEM_WATCH_ENDED);
+static void report_writes(const ReportList& reports) {
+    for (u32 i = 0; i < reports.count; i++)
+        notify_write(reports.items[i].base, reports.items[i].size, MEM_WATCH_ENDED, reports.items[i].client);
 }
 
 static void watch_or_trap(const void* base, u64 size, bool trap, u32 client) {
@@ -961,7 +999,7 @@ static void end_armed(const void* base, u64 size, bool trap, u32 client) {
     u32 id = find_watch((u64)base, size, trap, client);
     if (id != NO_NODE) {
         span_count = g_track.watches[id].span_count;
-        end_watch(id, nullptr, nullptr, prof ? &apply_ticks : nullptr);
+        end_watch(id, nullptr, true, prof ? &apply_ticks : nullptr);
     }
     u32 live_count = g_track.live_count;
     u64 t3 = prof ? prof_now_qpc() : 0;
@@ -1238,8 +1276,7 @@ static bool page_taken(u64 key);
 void mem_end_write_watches(const void* base, u64 size) {
     if (!tracking_active() || !size)
         return;
-    Report reports[MAX_REPORTS];
-    u32 report_count = 0;
+    ReportList reports;
     u64 start = (u64)base & ~(u64)(HOST_PAGE - 1), end = (u64)base + size;
     // Taken pages there (by title address, a host page each) are given back before the kernel writes.
     u64* taken = nullptr;
@@ -1252,9 +1289,16 @@ void mem_end_write_watches(const void* base, u64 size) {
         u32 count = 0, capacity = 0;
         canonical_spans(s, start, end, &spans, &count, &capacity);
         AcquireSRWLockExclusive(&g_track.lock);
-        for (u32 i = 0; i < count; i++)
-            for (u64 key = spans[i].start; key < spans[i].end; key += HOST_PAGE)
-                end_watches_at(key, reports, &report_count);
+        if (g_track.live) {
+            for (u32 i = 0; i < count; i++) {
+                for (u64 key = spans[i].start; key < spans[i].end; key += HOST_PAGE) {
+                    const u16* c = page_count(key, false);
+                    if (c && (*c & COUNT_MASK))
+                        end_watches_at(key, &reports, false);
+                }
+            }
+            apply_runs(LEVEL_WRITE);
+        }
         if (g_track.taken) {
             for (u64 va = start; va < end; va += HOST_PAGE) {
                 u64 key = canonical(s, va, true);
@@ -1269,7 +1313,7 @@ void mem_end_write_watches(const void* base, u64 size) {
         free(spans);
     }
     ReleaseSRWLockShared(&g_mem.range_lock);
-    report_writes(reports, report_count);
+    report_writes(reports);
     for (u32 i = 0; i < taken_count && g_track.taken_listener; i++)
         g_track.taken_listener((const void*)taken[i]);
     free(taken);
@@ -1376,8 +1420,9 @@ void tracking_range_released(RangeSlot* s) {
                     inside =
                         !(w.spans[k].start & CANON_FRAME) && w.spans[k].start < end && w.spans[k].end > base;
                 if (inside)
-                    end_watch(id, nullptr, nullptr);
+                    end_watch(id, nullptr, false);
             }
+            apply_runs(LEVEL_WRITE);
         }
         ReleaseSRWLockExclusive(&g_track.lock);
     }
@@ -1401,6 +1446,17 @@ void tracking_frame_freed(u32 id) {
             InterlockedDecrement(&g_track.taken);
         }
     }
+}
+
+bool tracking_frame_taken(u32 id) {
+    if (!g_track.taken || !g_track.frame_counts)
+        return false;
+    const volatile u16* c = &g_track.frame_counts[(u64)id * FRAME_HOST_PAGES];
+    for (u32 p = 0; p < FRAME_HOST_PAGES; p++) {
+        if (c[p] & TAKEN)
+            return true;
+    }
+    return false;
 }
 
 // --- faults ------------------------------------------------------------------------------------------
@@ -1457,8 +1513,7 @@ bool tracking_write_fault(EXCEPTION_POINTERS* ep, u64 addr) {
     if (!tracking_active())
         return false;
     u64 page = addr & ~(u64)(HOST_PAGE - 1);
-    Report reports[MAX_REPORTS];
-    u32 report_count = 0;
+    ReportList reports;
     bool handled = false, trapped = false;
     Report stores[MAX_REPORTS];
     u32 store_count = 0;
@@ -1472,7 +1527,8 @@ bool tracking_write_fault(EXCEPTION_POINTERS* ep, u64 addr) {
     if (key)
         AcquireSRWLockExclusive(&g_track.lock);
     if (key && page_protected(key)) {
-        end_watches_at(key, reports, &report_count);
+        end_watches_at(key, &reports, false);
+        apply_runs(LEVEL_WRITE);
         handled = true;
         // Only traps left: the store runs alone with the page writable. A taken page is given back first:
         // the retried store asks for it.
@@ -1522,7 +1578,7 @@ bool tracking_write_fault(EXCEPTION_POINTERS* ep, u64 addr) {
     if (key)
         ReleaseSRWLockExclusive(&g_track.lock);
     ReleaseSRWLockShared(&g_mem.range_lock);
-    report_writes(reports, report_count);
+    report_writes(reports);
     for (u32 i = 0; i < store_count && g_track.store_listener; i++)
         g_track.store_listener(stores[i].base, stores[i].size);
     return handled;
@@ -1591,7 +1647,7 @@ static void finish_trapped_pages(const u64* pages, const u64* keys, const u64* n
             if (node.granule != granule || !w.trap || *report_count == MAX_REPORTS)
                 continue;
             if (watch_covers(w, keys[k])) // spans are host page aligned
-                reports[(*report_count)++] = {w.base, w.size};
+                reports[(*report_count)++] = {w.base, w.size, w.client};
         }
     }
 }

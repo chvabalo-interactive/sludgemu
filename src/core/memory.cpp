@@ -4,6 +4,7 @@
 #include <stdlib.h>
 
 #include "common/log.h"
+#include "common/profile.h"
 #include "common/thread_slot.h"
 #include "core/memory_internal.h"
 
@@ -530,6 +531,73 @@ bool mem_backing_block(const void* addr, MemBlock* out) {
     return ok;
 }
 
+bool mem_bound_physical_block(const void* addr, u64 size, MemBlock* out) {
+    if (!size)
+        size = 1;
+    u64 start = (u64)addr;
+    if (start + size < start)
+        return false;
+    bool ok = false;
+    AcquireSRWLockShared(&g_mem.range_lock);
+    RangeSlot* s = find_range_locked(addr);
+    if (s && (s->info.flags & MEM_RANGE_PLACEHOLDER) &&
+        (const u8*)addr + size <= s->info.base + s->info.size) {
+        u64 off = (u64)((const u8*)addr - s->info.base);
+        u32 first = (u32)(off >> MEM_PAGE_SHIFT);
+        u64 last_u64 = (off + size + MEM_PAGE_SIZE - 1) >> MEM_PAGE_SHIFT;
+        u32 total_pages = range_pages(s);
+        if (last_u64 > first && last_u64 <= total_pages) {
+            u32 last = (u32)last_u64;
+            AcquireSRWLockShared(&g_mem.phys_lock);
+            u32 real0 = MEM_INVALID_PFN;
+            u32 chunk = 0;
+            bool contig = true;
+            for (u32 p = first; p < last; p++) {
+                u32 id = frame_at_locked(s, p);
+                u32 real = id != MEM_INVALID_PFN ? g_mem.id_to_real[id] : MEM_INVALID_PFN;
+                if (real == MEM_INVALID_PFN) {
+                    contig = false;
+                    break;
+                }
+                if (p == first) {
+                    real0 = real;
+                    chunk = real / (u32)MEM_CHUNK_PAGES;
+                } else if (real != real0 + (p - first) || real / (u32)MEM_CHUNK_PAGES != chunk) {
+                    contig = false;
+                    break;
+                }
+            }
+            if (contig) {
+                u32 lo = first, hi = last;
+                const u32 max_span = 64; // coalesce up to 4 MiB of contiguous bound frames in O(1)
+                while (lo > 0 && hi - lo < max_span && real0 - (first - lo) > 0) {
+                    u32 id = frame_at_locked(s, lo - 1);
+                    u32 real = id != MEM_INVALID_PFN ? g_mem.id_to_real[id] : MEM_INVALID_PFN;
+                    u32 want = real0 - (first - lo) - 1;
+                    if (real != want || real / (u32)MEM_CHUNK_PAGES != chunk)
+                        break;
+                    lo--;
+                }
+                while (hi < total_pages && hi - lo < max_span) {
+                    u32 id = frame_at_locked(s, hi);
+                    u32 real = id != MEM_INVALID_PFN ? g_mem.id_to_real[id] : MEM_INVALID_PFN;
+                    u32 want = real0 + (hi - first);
+                    if (real != want || real / (u32)MEM_CHUNK_PAGES != chunk)
+                        break;
+                    hi++;
+                }
+                out->base = page_va(s, lo);
+                out->size = (u64)(hi - lo) << MEM_PAGE_SHIFT;
+                out->host = real_ptr(real0 - (first - lo));
+                ok = true;
+            }
+            ReleaseSRWLockShared(&g_mem.phys_lock);
+        }
+    }
+    ReleaseSRWLockShared(&g_mem.range_lock);
+    return ok;
+}
+
 u8* mem_backing_host_ptr(const void* va, u64 size, bool bind) {
     if (!size)
         return nullptr;
@@ -738,6 +806,81 @@ bool mem_any_mapped(const void* addr, u64 size) {
     return any;
 }
 
+static void bitmap_set_range(u64* bm, u64 lo, u64 hi) {
+    while (lo < hi) {
+        u64 word = lo >> 6;
+        u32 bit = (u32)(lo & 63);
+        u64 rem = hi - lo;
+        u32 width = (u32)(rem < (64u - bit) ? rem : (64u - bit));
+        u64 mask = width == 64 ? ~0ull : (((1ull << width) - 1ull) << bit);
+        bm[word] |= mask;
+        lo += width;
+    }
+}
+
+u64 mem_mapped_pages(const void* addr, u64 size, u64* bitmap) {
+    if (!size)
+        return 0;
+    const u8* base = (const u8*)ALIGN_DOWN((u64)addr, MEM_PAGE_SIZE);
+    const u8* p = (const u8*)addr;
+    const u8* end = p + size;
+    u64 page_count = ((u64)(end - base) + MEM_PAGE_SIZE - 1) >> MEM_PAGE_SHIFT;
+    u64 words = (page_count + 63) >> 6;
+    memset(bitmap, 0, (usize)(words * sizeof(u64)));
+    u64 mapped = 0;
+    AcquireSRWLockShared(&g_mem.range_lock);
+    AcquireSRWLockShared(&g_mem.phys_lock);
+    while (p < end) {
+        RangeSlot* s = find_range_locked(p);
+        if (!s) {
+            p = next_range_base_locked(p, end);
+            continue;
+        }
+        const u8* range_end = s->info.base + s->info.size;
+        const u8* stop = end < range_end ? end : range_end;
+        u64 bm_offset = (u64)(p - base) >> MEM_PAGE_SHIFT;
+        if (!(s->info.flags & MEM_RANGE_PLACEHOLDER)) {
+            u64 hi;
+            if (stop == end || (((u64)stop) & (MEM_PAGE_SIZE - 1)) == 0)
+                hi = ((u64)(stop - base) + MEM_PAGE_SIZE - 1) >> MEM_PAGE_SHIFT;
+            else
+                hi = (u64)(stop - base) >> MEM_PAGE_SHIFT;
+            if (hi > bm_offset) {
+                bitmap_set_range(bitmap, bm_offset, hi);
+                mapped += hi - bm_offset;
+            }
+            p = stop < end ? (const u8*)ALIGN_UP((u64)stop, MEM_PAGE_SIZE) : stop;
+            continue;
+        }
+        u32 first = (u32)((u64)(p - s->info.base) >> MEM_PAGE_SHIFT);
+        u32 last = (u32)(((u64)(stop - s->info.base) + MEM_PAGE_SIZE - 1) >> MEM_PAGE_SHIFT);
+        u32 page = first;
+        for (u32 r = region_find(s, first); page < last; r++) {
+            u32 reg_end = region_end(s, r);
+            u32 seg_end = reg_end < last ? reg_end : last;
+            if (s->regions[r].pfn != REGION_PLACEHOLDER) {
+                u64 lo = bm_offset + (u64)(page - first);
+                u64 hi = bm_offset + (u64)(seg_end - first);
+                bitmap_set_range(bitmap, lo, hi);
+                mapped += hi - lo;
+            } else if (s->pending) {
+                for (u32 pg = page; pg < seg_end; pg++) {
+                    if (s->pending[pg] != MEM_INVALID_PFN) {
+                        u64 bit = bm_offset + (u64)(pg - first);
+                        bitmap[bit >> 6] |= 1ull << (bit & 63);
+                        mapped++;
+                    }
+                }
+            }
+            page = seg_end;
+        }
+        p = stop;
+    }
+    ReleaseSRWLockShared(&g_mem.phys_lock);
+    ReleaseSRWLockShared(&g_mem.range_lock);
+    return mapped;
+}
+
 enum CopyRunKind : u8 {
     COPY_RUN_SKIP = 0,
     COPY_RUN_ZERO = 1,
@@ -779,6 +922,7 @@ void mem_copy_mapped(u8* dst, const void* src, u64 size, bool zero_unmapped) {
 
     while (at < end) {
         u32 run_count = 0;
+        u64 direct_bytes = 0;
         AcquireSRWLockShared(&g_mem.range_lock);
         AcquireSRWLockShared(&g_mem.phys_lock);
         while (at < end) {
@@ -843,6 +987,19 @@ void mem_copy_mapped(u8* dst, const void* src, u64 size, bool zero_unmapped) {
                     } else if (g_mem.id_to_real[id] == MEM_INVALID_PFN) {
                         kind = COPY_RUN_ZERO;
                     } else {
+                        u32 real = g_mem.id_to_real[id];
+                        if (!tracking_frame_taken(id)) {
+                            u64 page_off = (u64)(at - s->info.base) & (MEM_PAGE_SIZE - 1);
+                            u64 chunk = (u64)(p_stop - at);
+                            memcpy(dst + (at - start_ptr), real_ptr(real) + page_off, (usize)chunk);
+                            at = p_stop;
+                            direct_bytes += chunk;
+                            if (direct_bytes >= MiB(1)) {
+                                full = true;
+                                break;
+                            }
+                            continue;
+                        }
                         kind = COPY_RUN_COPY;
                         need_prep = true;
                     }
@@ -1506,9 +1663,17 @@ static LONG access_fault(EXCEPTION_POINTERS* ep) {
     if (e->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || e->NumberParameters < 2)
         return EXCEPTION_CONTINUE_SEARCH;
     const u8* addr = (const u8*)e->ExceptionInformation[1];
-    if (tracking_access_fault((u64)addr) ||
-        (e->ExceptionInformation[0] == 1 && tracking_write_fault(ep, (u64)addr))) {
+    u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
+    if (tracking_access_fault((u64)addr)) {
         g_retry_address.set(0); // claimed: retries start over
+        if (t0)
+            prof_add_batch(PROF_VEH_ACCESS_FAULT, 1, prof_qpc_to_us(prof_now_qpc() - t0));
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (e->ExceptionInformation[0] == 1 && tracking_write_fault(ep, (u64)addr)) {
+        g_retry_address.set(0); // claimed: retries start over
+        if (t0)
+            prof_add_batch(PROF_VEH_WRITE_FAULT, 1, prof_qpc_to_us(prof_now_qpc() - t0));
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     ULONG_PTR access = e->ExceptionInformation[0];
@@ -1542,6 +1707,8 @@ static LONG access_fault(EXCEPTION_POINTERS* ep) {
         g_retry_address.set(0);
     if (!retry && s && access == 1)
         tracking_describe_write_fault((u64)addr);
+    if (t0 && retry)
+        prof_add_batch(PROF_VEH_ACCESS_FAULT, 1, prof_qpc_to_us(prof_now_qpc() - t0));
     return retry ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
 }
 

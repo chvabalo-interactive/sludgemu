@@ -296,6 +296,20 @@ struct ListSegment {
     bool closed;
 };
 
+enum ClProfBucket : u32 {
+    CL_PROF_DRED_MARKER,
+    CL_PROF_USER_DATA,
+    CL_PROF_PIPELINE,
+    CL_PROF_BARRIER,
+    CL_PROF_INDIRECT,
+    CL_PROF_DRAW_CALL,
+    CL_PROF_ROOT_ADDR,
+    CL_PROF_OTHER_CMD,
+    CL_PROF_COUNT,
+};
+
+#define LIST_TABLE_SEEN_CAP 256 // power of two; per-list O(1) dedup of noted descriptor tables
+
 struct ConsoleCommandList {
     ConsoleObjectHeader header;
     D3D12_COMMAND_LIST_TYPE type;
@@ -381,6 +395,16 @@ struct ConsoleCommandList {
     u32 target_seen_capacity;
     TargetLayout* target_layouts;
     u32 target_layout_count;
+    u64 prof_ticks[CL_PROF_COUNT];
+    u32 prof_counts[CL_PROF_COUNT];
+    struct TableSeen {
+        ConsoleDescriptorHeap* heap;
+        u32 first;
+        u32 count;
+        u32 desktop_first;
+        u32 gen;
+    } table_seen[LIST_TABLE_SEEN_CAP];
+    u32 table_seen_gen;
     u32 target_layout_capacity;
 };
 
@@ -473,6 +497,9 @@ struct ConsoleResource {
     u32 validation_flags;        // what the console debug layer checks for it: kept, nothing checks
     // A texture the GPU writes and the CPU reads: its write-backs (hle/d3d12/target_readback.h), or nullptr.
     struct TargetReadback* volatile readback;
+    // Mirrored texture_sync state for lock-free placed-texture fast path (texture_sync.cpp).
+    u64 sync_size;
+    volatile u8 sync_state;
 };
 
 void console_resource_init();
@@ -618,8 +645,9 @@ struct ConsoleDescriptorHeap {
     struct NativeView {
         u64 address;
         u64 records;
-        u32 generation; // gpu_window_generation() when made, 0 if the slot holds something else
-        u32 unused;
+        u64 tail[2];    // cached console slot bytes [16..31]; avoids redundant WC shadow_cpu writes
+        u32 generation; // gpu_window_generation() for native CBV, 1 for record/data, 0 if invalidated
+        u32 epoch;      // ViewRecords::epoch when view_records_use() last touched this record
     }* native;
     // Per slot, the view record (see console_view_record) the slot holds a reference to: the view made
     // in it or copied into it through the API, 0 for none. Allocated with the first one.
@@ -637,6 +665,12 @@ struct ConsoleDescriptorHeap {
     volatile s64* written;
     u32 watch_chunks;
     volatile long written_pending;
+    // Writable host-alias page cache for watched identity slots (see console_descriptor_write_bytes):
+    // avoids triggering HEAP_WATCH_CLIENT write-watch VEH faults when views.cpp writes console slots
+    // that it immediately publishes, while keeping title-direct writes to `memory` watched.
+    u64 writable_page_base;
+    u8* volatile* writable_pages;
+    u32 writable_page_count;
 };
 
 // Where a console descriptor handle points.
@@ -682,22 +716,26 @@ bool console_descriptor_target(const ConsoleDescriptorHeap* heap, u32 slot, u64*
 // they are not all inside one live heap and within what its desktop mirror holds.
 bool console_descriptor_slots(u64 handle, u32 count, DescriptorSlot* out);
 
-// After writing `count` descriptors at slot.cpu (and their view records, see console_descriptor_set_record),
-// updates the shader-visible copy and the descriptor shadow.
+// After writing `count` descriptors at slot.cpu (and their view records), updates the shader-visible copy
+// and the descriptor shadow.
 void console_descriptor_publish(const DescriptorSlot& slot, u32 count);
 
-// The view record (see hle/d3d12/view_records.h) of the view `key` describes, in a heap of `type`
-// (resources or samplers): made if new, with its view, and the record keeps key.keeper (a ConsoleResource)
-// and key.resource (an ID3D12Resource) alive. Returns its id with a reference for the slot the view is
-// made in (console_descriptor_set_record), and writes the view at `dest`. 0 if no record can be made: a
-// null view of the kind is written instead (logged).
-u64 console_view_record(D3D12_DESCRIPTOR_HEAP_TYPE type, const ViewKey& key,
-                        D3D12_CPU_DESCRIPTOR_HANDLE dest);
+// Writes `bytes` from `src` to `console_dest` inside `heap`, routing watched identity slots through
+// their unwatched writable host alias so API descriptor writes do not trip HEAP write watches.
+void console_descriptor_write_bytes(ConsoleDescriptorHeap* heap, u8* console_dest, const void* src,
+                                    usize bytes);
 
-// Before publishing a write to `slot`: the view record its marker names (0: none), whose reference the slot
-// takes over, dropping the one it held. Every write through the API sets it (views of resources: the
-// texture and its desktop view live while records do; titles stop using a texture by reusing its slots).
-void console_descriptor_set_record(const DescriptorSlot& slot, u64 id);
+// Overlap-safe copy of `count` console descriptors from `src` to `dest` without tripping HEAP write watches.
+void console_descriptor_copy_bytes(const DescriptorSlot& dest, const DescriptorSlot& src, u32 count);
+
+// Unified record-backed view write (SRV/UAV/Sampler): acquires/creates the view record once, writes the
+// console marker via writable alias, updates slot.cpu/records, and updates slot.visible_cpu/shadow/native.
+void console_descriptor_write_record(const DescriptorSlot& slot, const ViewKey& key);
+
+// Unified CBV write: writes the native console CBV via writable alias, drops any prior record, writes
+// slot.cpu, and updates slot.visible_cpu/shadow/native without double-translating or redundant copies.
+void console_descriptor_write_cbv(const DescriptorSlot& slot, u64 cbv_addr, u64 cbv_size,
+                                  u64 native_addr, u64 native_records);
 
 // Before publishing `count` descriptors copied from `src` to `dest` (console slots already copied): the
 // copies take references to the records their markers name, and get those records' desktop views where the

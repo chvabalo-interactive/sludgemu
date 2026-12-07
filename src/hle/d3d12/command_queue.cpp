@@ -122,8 +122,12 @@ static void run_uploads(ConsoleCommandQueue* self, u64 number) {
         gpu_ring_submitted(&self->staging, number);
     }
     // (texture_sync reserved a number whenever it kept anything here)
-    for (u32 i = 0; i < sources.count; i++)
-        gpu_retire(sources.resources[i]);
+    if (sources.count) {
+        IUnknown* objs[TEXTURE_UPLOAD_SOURCES];
+        for (u32 i = 0; i < sources.count; i++)
+            objs[i] = sources.resources[i];
+        gpu_retire_batch(objs, sources.count);
+    }
     if (tu0)
         prof_record(PROF_TEXTURE_UPLOAD, prof_qpc_to_us(prof_now_qpc() - tu0), sources.count, "d3d12",
                     "TextureUploadFallback");
@@ -176,18 +180,13 @@ static bool run_uploads_on_tile_queue() {
     g_uploads.staging.upload = true;
     g_uploads.scratch.soft_cap = MiB(256);
     g_uploads.staging.soft_cap = MiB(256);
-    if (texture_sync_has_dirty())
-        gpu_page_tables_submit(queue);
-    u64 ul2 = tu0 ? prof_now_qpc() : 0;
-    if (tu0)
-        prof_record(PROF_UPLOADS_PT_SUBMIT, prof_qpc_to_us(ul2 - ul1), 0, "d3d12", "UploadsPTSubmit");
     u32 entry = 0;
     ID3D12GraphicsCommandList8* list = gpu_list_pool_begin(&g_uploads.lists, gpu_queue_completed(slot), &entry);
     u64 number = 0;
     bool recorded = list && texture_sync_submit(queue, slot, &number, list, &sources, &g_uploads.scratch,
                                                 &g_uploads.staging);
     if (tu0)
-        prof_record(PROF_UPLOADS_SYNC_SUBMIT, prof_qpc_to_us(prof_now_qpc() - ul2), sources.count, "d3d12",
+        prof_record(PROF_UPLOADS_SYNC_SUBMIT, prof_qpc_to_us(prof_now_qpc() - ul1), sources.count, "d3d12",
                     "UploadsSyncSubmit");
     if (recorded)
         gpu_list_pool_submitted(&g_uploads.lists, entry, number);
@@ -198,8 +197,12 @@ static bool run_uploads_on_tile_queue() {
     gpu_ring_trim(&g_uploads.scratch);
     gpu_ring_trim(&g_uploads.staging);
     ReleaseSRWLockExclusive(&g_uploads.lock);
-    for (u32 i = 0; i < sources.count; i++)
-        gpu_retire(sources.resources[i]);
+    if (sources.count) {
+        IUnknown* objs[TEXTURE_UPLOAD_SOURCES];
+        for (u32 i = 0; i < sources.count; i++)
+            objs[i] = sources.resources[i];
+        gpu_retire_batch(objs, sources.count);
+    }
     if (tu0)
         prof_record(PROF_TEXTURE_UPLOAD, prof_qpc_to_us(prof_now_qpc() - tu0), sources.count, "d3d12",
                     "TextureUpload");

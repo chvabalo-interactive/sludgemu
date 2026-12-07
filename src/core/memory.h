@@ -167,6 +167,11 @@ struct MemBlock {
 // The block holding `addr`. False if `addr` isn't tracked or isn't mapped.
 bool mem_backing_block(const void* addr, MemBlock* out);
 
+// Like mem_backing_block for placeholder ranges, without requiring CPU virtual backing (mem_prepare):
+// returns true if every page of [addr, addr + size) maps to an already-bound physical frame and those
+// frames are contiguous within a single physical memory chunk. Never binds unbound frames or maps views.
+bool mem_bound_physical_block(const void* addr, u64 size, MemBlock* out);
+
 // Host pointer to [va, va + size) inside a non-placeholder range (the section's host view, or `va`
 // itself for an ordinary virtual range): with `bind`, backs/commits lazy pages first; without `bind`,
 // returns nullptr if any host page in [va, va + size) isn't committed yet (never commits).
@@ -183,9 +188,15 @@ bool mem_is_mapped(const void* addr, u64 size);
 // Whether any page of [addr, addr + size) is tracked and has memory: committed, or mapped frames.
 bool mem_any_mapped(const void* addr, u64 size);
 
+// Fills `bitmap` (at least `((ALIGN_UP((u64)addr + size, MEM_PAGE_SIZE) - ALIGN_DOWN((u64)addr, MEM_PAGE_SIZE)) / MEM_PAGE_SIZE + 63) / 64`
+// words) with 1 bit per MEM_PAGE_SIZE page overlapping [addr, addr + size): bit `i` is set iff page `i`
+// is tracked and has memory (committed, or mapped frame). Returns the number of mapped pages.
+u64 mem_mapped_pages(const void* addr, u64 size, u64* bitmap);
+
 // Copies [src, src + size) of title memory into `dst` in coalesced contiguous runs: pending unbound
-// frames read as zero without backing them, unmapped bytes are zeroed when `zero_unmapped` is true
-// (left untouched otherwise), and memory locks are never held during reads/copies.
+// frames read as zero without backing them, pending bound non-taken frames copy directly from physical
+// memory without backing them, unmapped bytes are zeroed when `zero_unmapped` is true (left untouched
+// otherwise), and memory locks are never held across faults or title-address reads.
 void mem_copy_mapped(u8* dst, const void* src, u64 size, bool zero_unmapped);
 
 // Whether any page of [addr, addr + size) shows a frame that isn't bound to memory yet (see
@@ -220,8 +231,11 @@ enum MemWriteKind {
     MEM_DEVICE_WROTE_FRAMES, // a device finished writing page frames: `size` bytes from the frame with page
                              // number `base` (a frame span, see MemSpan), wherever they show
 };
+#define MEM_WRITE_ALL_CLIENTS 0xFFFFFFFFu
 typedef void (*MemWriteListener)(u64 base, u64 size, MemWriteKind kind); // called without memory locks held
-void mem_add_write_listener(MemWriteListener listener);
+// When `client != MEM_WRITE_ALL_CLIENTS`, MEM_WATCH_ENDED and MEM_WATCH_DROPPED are delivered only for
+// watches armed by that `client`; MEM_DEVICE_WROTE / MEM_DEVICE_WROTE_FRAMES are always delivered.
+void mem_add_write_listener(MemWriteListener listener, u32 client = MEM_WRITE_ALL_CLIENTS);
 void mem_remove_write_listener(MemWriteListener listener);
 void mem_watch_writes(const void* base, u64 size, u32 client = 0);
 

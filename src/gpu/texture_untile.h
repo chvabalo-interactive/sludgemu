@@ -12,6 +12,9 @@
 // `row_pitch` bytes, depth slices `slice_pitch` apart (4-byte aligned). The list must allow compute
 // work; the root signature and pipeline are set here, so callers set theirs again afterwards.
 // Destination writes are unordered accesses: a barrier must follow before the data is read.
+bool gpu_untile_begin(ID3D12GraphicsCommandList* list);
+bool gpu_untile_dispatch(ID3D12GraphicsCommandList* list, u64 source, const ConsoleSubresourceAddressing& a,
+                         u64 destination, u32 row_pitch, u32 slice_pitch, u64* bound_source = nullptr);
 bool gpu_untile(ID3D12GraphicsCommandList* list, u64 source, const ConsoleSubresourceAddressing& a,
                 u64 destination, u32 row_pitch, u32 slice_pitch);
 

@@ -1,6 +1,7 @@
 #include "hle/d3d12/frame_pacing.h"
 
 #include "common/log.h"
+#include "common/profile.h"
 #include "gpu/presenter.h"
 
 #define MAX_SIGNALS      7
@@ -299,8 +300,8 @@ static HRESULT wait_flip(u32 timeout_ms, const FrameWaitList* extra, u32 flags, 
     return r == WAIT_TIMEOUT ? S_FALSE : S_OK;
 }
 
-HRESULT frame_wait_event(FrameEventType type, u32 timeout_ms, const FrameWaitList* extra, u32 flags,
-                         FrameToken* token) {
+static HRESULT frame_wait_event_inner(FrameEventType type, u32 timeout_ms, const FrameWaitList* extra,
+                                      u32 flags, FrameToken* token) {
     ensure_init();
     if (type >= FRAME_EVENT_COUNT || (extra && extra->count > MAX_WAIT_HANDLES))
         return E_INVALIDARG;
@@ -347,6 +348,18 @@ HRESULT frame_wait_event(FrameEventType type, u32 timeout_ms, const FrameWaitLis
             *extra->signaled_index = signaled;
         return timed_out ? S_FALSE : S_OK;
     }
+}
+
+HRESULT frame_wait_event(FrameEventType type, u32 timeout_ms, const FrameWaitList* extra, u32 flags,
+                         FrameToken* token) {
+    u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
+    HRESULT hr = frame_wait_event_inner(type, timeout_ms, extra, flags, token);
+    if (t0) {
+        u64 dur_us = prof_qpc_to_us(prof_now_qpc() - t0);
+        prof_record(PROF_WAIT_FRAME_EVENT, dur_us, (u64)type, dur_us >= 200 ? "sync" : nullptr,
+                    dur_us >= 200 ? "FrameWait" : nullptr);
+    }
+    return hr;
 }
 
 void frame_on_present(FrameToken token, u64 present_done) {

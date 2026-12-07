@@ -272,6 +272,8 @@ void tracking_mapping_changed(const u8* base, u64 size);
 void tracking_range_released(RangeSlot* s);
 // Frame ID `id` was freed: it is nobody's to take any more. Phys lock held.
 void tracking_frame_freed(u32 id);
+// Whether any host page of frame ID `id` is currently taken from the CPU. Lock-free read.
+bool tracking_frame_taken(u32 id);
 // A write fault on memory tracking protects (watches end; a trapped store gets single-stepped), and
 // the single step after a trapped store. Whether the exception was handled.
 bool tracking_write_fault(EXCEPTION_POINTERS* ep, u64 addr);

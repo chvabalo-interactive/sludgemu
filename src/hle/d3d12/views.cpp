@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "common/log.h"
+#include "common/profile.h"
 #include "gpu/formats.h"
 #include "gpu/gpu_window.h"
 #include "hle/d3d12/command_fixups.h"
@@ -14,6 +15,16 @@
 #include "hle/d3d12/texture_sync.h"
 #include "hle/d3d12/view_records.h"
 #include "hle/d3d12/views.h"
+
+struct ViewProfScope {
+    bool is_copy;
+    u64 t0;
+    explicit ViewProfScope(bool copy) : is_copy(copy), t0(prof_enabled() ? prof_now_qpc() : 0) {}
+    ~ViewProfScope() {
+        if (t0)
+            prof_add_view_sample(is_copy, prof_now_qpc() - t0);
+    }
+};
 
 // Console slots get a marker naming the view they hold (their desktop descriptor, or a view record, see
 // DESCRIPTOR_MARKER_MAGIC), which makes a title's own raw copies of descriptor memory recognizable.
@@ -49,11 +60,7 @@ static_assert(sizeof(TargetMarker) <= CONSOLE_DESCRIPTOR_SIZE_RTV, "target marke
 // is the marker's type word). The marker is all the slot holds of it: the record keeps the console
 // descriptor for the descriptor shadow, and the rest of the slot is the title's (see DESCRIPTOR_MARKER_BYTES).
 static void finish_record_write(const DescriptorSlot& slot, const ViewKey& key) {
-    u64 id = console_view_record(slot.type, key, slot.cpu);
-    SlotMarker marker = {SLOT_MARKER_MAGIC, key.type_word, id};
-    memcpy(slot.console, &marker, sizeof(marker)); // every console descriptor is at least 16 bytes
-    console_descriptor_set_record(slot, id);
-    console_descriptor_publish(slot, 1);
+    console_descriptor_write_record(slot, key);
 }
 
 // The key of a texture view (a resource heap's) of `texture`, whose desktop texture is `desktop` (nullptr:
@@ -121,7 +128,7 @@ static void finish_target_write(const DescriptorSlot& slot, DXGI_FORMAT format, 
     } else {
         marker.format = DXGI_FORMAT_UNKNOWN;
     }
-    memcpy(slot.console, &marker, sizeof(marker));
+    console_descriptor_write_bytes(slot.heap, slot.console, &marker, sizeof(marker));
     console_descriptor_publish(slot, 1);
 }
 
@@ -266,15 +273,21 @@ struct BufferView {
 
 static BufferView buffer_view(u64 buffer_address, u64 first_element, u32 num_elements, DXGI_FORMAT format,
                               u32 structure_stride, bool raw, GpuAccess access) {
+    u64 sub_t0 = prof_enabled() ? prof_now_qpc() : 0;
     BufferView v = {};
     v.raw = raw || structure_stride != 0;
     // A null view (no memory, address 0) and an empty view reach nothing; desktop D3D12 has no empty views
     // (and the driver removes the device for one).
-    if (!buffer_address || !num_elements)
+    if (!buffer_address || !num_elements) {
+        if (sub_t0)
+            prof_add_view_sub(1, prof_now_qpc() - sub_t0);
         return v;
+    }
     u32 element_bytes = buffer_element_bytes(format, structure_stride, raw);
     if (element_bytes == 0) {
         LOG_E_ONCE("d3d12", "buffer view of 0x%llx with an unsupported format", buffer_address);
+        if (sub_t0)
+            prof_add_view_sub(1, prof_now_qpc() - sub_t0);
         return v;
     }
     u64 base = buffer_address + first_element * element_bytes;
@@ -283,8 +296,11 @@ static BufferView buffer_view(u64 buffer_address, u64 first_element, u32 num_ele
     // the rest isn't translated, so that a longer range (an unbounded one) still gets the part it can show.
     const u64 raw_reach = 4ull << D3D12_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP;
     GpuAddress a;
-    if (!gpu_translate(base, v.raw && bytes > raw_reach ? raw_reach : bytes, access, &a))
+    if (!gpu_translate(base, v.raw && bytes > raw_reach ? raw_reach : bytes, access, &a)) {
+        if (sub_t0)
+            prof_add_view_sub(1, prof_now_qpc() - sub_t0);
         return v;
+    }
     if (v.raw) {
         // The view starts at the base rounded down to 16 bytes (raw_view_range): programs add the bias they
         // read from the base in the descriptor shadow. Translations keep addresses modulo a page (windows and
@@ -295,6 +311,8 @@ static BufferView buffer_view(u64 buffer_address, u64 first_element, u32 num_ele
         if (fit == RAW_VIEW_UNALIGNED) {
             LOG_E_ONCE("d3d12", "buffer view of 0x%llx: no raw view at byte offset %llu of its window", base,
                        (unsigned long long)a.offset);
+            if (sub_t0)
+                prof_add_view_sub(1, prof_now_qpc() - sub_t0);
             return v;
         }
         if (fit == RAW_VIEW_CUT)
@@ -305,6 +323,8 @@ static BufferView buffer_view(u64 buffer_address, u64 first_element, u32 num_ele
         if (a.offset % element_bytes != 0) {
             LOG_E_ONCE("d3d12", "buffer view of 0x%llx: its window starts mid-element (%u-byte elements)",
                        base, element_bytes);
+            if (sub_t0)
+                prof_add_view_sub(1, prof_now_qpc() - sub_t0);
             return v;
         }
         v.format = format;
@@ -312,6 +332,8 @@ static BufferView buffer_view(u64 buffer_address, u64 first_element, u32 num_ele
         v.element_count = num_elements;
     }
     v.buffer = a.buffer;
+    if (sub_t0)
+        prof_add_view_sub(1, prof_now_qpc() - sub_t0);
     return v;
 }
 
@@ -761,20 +783,15 @@ void write_constant_buffer_view(u64 address, u64 size, D3D12_CPU_DESCRIPTOR_HAND
 void WINAPI device_create_constant_buffer_view(ConsoleDevice* self,
                                                const D3D12_CONSTANT_BUFFER_VIEW_DESC* desc,
                                                D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+    ViewProfScope prof_scope(false);
     DescriptorSlot slot;
     if (!console_descriptor_slots(dest.ptr, 1, &slot))
         return;
-    u64 address = desc ? desc->BufferLocation : 0;
-    u64 size = desc ? desc->SizeInBytes : 0;
-    write_constant_buffer_view(address, size, slot.cpu);
-    u64 records = size ? (size + 15) / 16 : 1;
-    if (!address)
-        address = self->null_constant_buffer_address; // reads as zeros
-    u64 native[2] = {(address & NATIVE_CBV_ADDRESS_MASK) | (NATIVE_CBV_STRIDE_BITS << 48),
-                     (records & 0xFFFFFFFFull) | (NATIVE_CBV_FORMAT_BITS << 32)};
-    memcpy(slot.console, native, sizeof(native));
-    console_descriptor_set_record(slot, 0);
-    console_descriptor_publish(slot, 1);
+    u64 cbv_addr = desc ? desc->BufferLocation : 0;
+    u64 cbv_size = desc ? desc->SizeInBytes : 0;
+    u64 native_records = cbv_size ? (cbv_size + 15) / 16 : 1;
+    u64 native_addr = cbv_addr ? cbv_addr : self->null_constant_buffer_address; // reads as zeros
+    console_descriptor_write_cbv(slot, cbv_addr, cbv_size, native_addr, native_records);
 }
 
 // The console UAV description is the desktop one without its later union members, so it is shorter:
@@ -828,7 +845,7 @@ static void note_view_mips(ConsoleResource* r, const D3D12_SHADER_RESOURCE_VIEW_
         bool viewed_before = r->view_first_mip != 0xFFFFFFFFu;
         r->view_first_mip = mip;
         if (viewed_before) // larger mips are loaded now: they get tiles and their contents
-            texture_sync_mark(r->gpu_address, r->console_bytes ? r->console_bytes : 1);
+            texture_sync_mark_resource(r, TEX_MARK_MIPS, false);
     }
 }
 
@@ -895,6 +912,7 @@ static ID3D12Resource* texture_srv(ConsoleDevice* self, const ConsoleResource* r
 void WINAPI device_create_shader_resource_view(ConsoleDevice* self, void* resource,
                                                const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
                                                D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+    ViewProfScope prof_scope(false);
     DescriptorSlot slot;
     if (!console_descriptor_slots(dest.ptr, 1, &slot))
         return;
@@ -966,6 +984,7 @@ static ID3D12Resource* depth_twin_uav(ConsoleResource* r, D3D12_UNORDERED_ACCESS
 
 void WINAPI device_create_unordered_access_view(ConsoleDevice* self, void* resource, void* counter,
                                                 const void* desc, D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+    ViewProfScope prof_scope(false);
     DescriptorSlot slot;
     if (!console_descriptor_slots(dest.ptr, 1, &slot))
         return;
@@ -1012,6 +1031,7 @@ void WINAPI device_create_unordered_access_view(ConsoleDevice* self, void* resou
 void WINAPI device_create_render_target_view(ConsoleDevice* self, void* resource,
                                              const D3D12_RENDER_TARGET_VIEW_DESC* desc,
                                              D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+    ViewProfScope prof_scope(false);
     DescriptorSlot slot;
     if (!console_descriptor_slots(dest.ptr, 1, &slot))
         return;
@@ -1033,6 +1053,7 @@ void WINAPI device_create_render_target_view(ConsoleDevice* self, void* resource
 void WINAPI device_create_depth_stencil_view(ConsoleDevice* self, void* resource,
                                              const D3D12_DEPTH_STENCIL_VIEW_DESC* desc,
                                              D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+    ViewProfScope prof_scope(false);
     DescriptorSlot slot;
     if (!console_descriptor_slots(dest.ptr, 1, &slot))
         return;
@@ -1051,6 +1072,7 @@ void WINAPI device_create_depth_stencil_view(ConsoleDevice* self, void* resource
 
 void WINAPI device_create_sampler(ConsoleDevice* self, const D3D12_SAMPLER_DESC* desc,
                                   D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+    ViewProfScope prof_scope(false);
     DescriptorSlot slot;
     if (!desc || !console_descriptor_slots(dest.ptr, 1, &slot))
         return;
@@ -1098,13 +1120,14 @@ static void copy_range(ConsoleDevice* self, u64 dest, u64 src, u32 count, D3D12_
     }
     self->desktop->CopyDescriptorsSimple(count, d.cpu, s.cpu, d.type);
     // The console slots and the records they name first: publishing writes the shadow records from them.
-    memmove(d.console, s.console, (usize)count * console_descriptor_size(type));
+    console_descriptor_copy_bytes(d, s, count);
     console_descriptor_copy_records(d, s, count);
     console_descriptor_publish(d, count);
 }
 
 void WINAPI device_copy_descriptors_simple(ConsoleDevice* self, UINT count, D3D12_CPU_DESCRIPTOR_HANDLE dest,
                                            D3D12_CPU_DESCRIPTOR_HANDLE src, D3D12_DESCRIPTOR_HEAP_TYPE type) {
+    ViewProfScope prof_scope(true);
     if (count)
         copy_range(self, dest.ptr, src.ptr, count, type);
 }
@@ -1115,6 +1138,7 @@ void WINAPI device_copy_descriptors(ConsoleDevice* self, UINT dest_range_count,
                                     const D3D12_CPU_DESCRIPTOR_HANDLE* dest_starts, const UINT* dest_sizes,
                                     UINT src_range_count, const D3D12_CPU_DESCRIPTOR_HANDLE* src_starts,
                                     const UINT* src_sizes, D3D12_DESCRIPTOR_HEAP_TYPE type) {
+    ViewProfScope prof_scope(true);
     u32 console_stride = console_descriptor_size(type);
     if (!console_stride)
         return;
@@ -1173,6 +1197,7 @@ u64 console_view_location_x(const void* desc, bool unordered_access) {
 
 void WINAPI device_create_placed_raw_srv_x(ConsoleDevice* self, const D3D12_RESOURCE_DESC* resource_desc,
                                            const ConsoleSrvDescX* desc, D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+    ViewProfScope prof_scope(false);
     DescriptorSlot slot;
     if (!resource_desc || !desc || !console_descriptor_slots(dest.ptr, 1, &slot))
         return;
@@ -1196,6 +1221,7 @@ void WINAPI device_create_placed_raw_srv_x(ConsoleDevice* self, const D3D12_RESO
         D3D12_RESOURCE_DESC1 console = console_desc1_from_desc(*resource_desc);
         shadow_texture_srv(console, desc->location, desc->view, desc->image_format, bits);
         image = true;
+        u64 placed_t0 = prof_enabled() ? prof_now_qpc() : 0;
         // Its desktop texture holds the mips the view reads (titles stream textures in by mip).
         u32 first_mip = d.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D ? d.Texture2D.MostDetailedMip : 0;
         DXGI_FORMAT view_format = d.Format != DXGI_FORMAT_UNKNOWN ? d.Format : console.Format;
@@ -1215,6 +1241,8 @@ void WINAPI device_create_placed_raw_srv_x(ConsoleDevice* self, const D3D12_RESO
         } else {
             d = null_srv(d.ViewDimension);
         }
+        if (placed_t0)
+            prof_add_view_sub(0, prof_now_qpc() - placed_t0);
     } else {
         d = null_srv(d.ViewDimension);
     }
@@ -1228,6 +1256,7 @@ void WINAPI device_create_placed_raw_srv_x(ConsoleDevice* self, const D3D12_RESO
 
 void WINAPI device_create_placed_raw_uav_x(ConsoleDevice* self, const D3D12_RESOURCE_DESC* resource_desc,
                                            const ConsoleUavDescX* desc, D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+    ViewProfScope prof_scope(false);
     DescriptorSlot slot;
     if (!resource_desc || !desc || !console_descriptor_slots(dest.ptr, 1, &slot))
         return;
@@ -1334,6 +1363,7 @@ static D3D12_SAMPLER_DESC2 desktop_sampler_desc(const ConsoleSamplerDescX& c) {
 
 void WINAPI device_create_sampler_x(ConsoleDevice* self, const ConsoleSamplerDescX* desc,
                                     D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+    ViewProfScope prof_scope(false);
     DescriptorSlot slot;
     if (!desc || !console_descriptor_slots(dest.ptr, 1, &slot))
         return;

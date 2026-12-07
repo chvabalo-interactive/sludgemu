@@ -11,6 +11,7 @@
 // stay unimplemented stubs here.
 
 #include "common/log.h"
+#include "common/profile.h"
 #include "gpu/formats.h"
 #include "gpu/gpu.h"
 #include "hle/d3d12/barriers.h"
@@ -604,6 +605,16 @@ static HRESULT WINAPI device_set_event_on_multiple_fence_completion(ConsoleDevic
             return E_INVALIDARG;
         desktop[i] = fences[i]->desktop;
     }
+    if (!event && prof_enabled()) {
+        u64 val = count ? values[0] : 0;
+        ProfActivityGuard act("fence_wait", val);
+        u64 t0 = prof_now_qpc();
+        HRESULT hr = self->desktop->SetEventOnMultipleFenceCompletion(desktop, values, count, flags, event);
+        prof_record(PROF_FENCE_WAIT, prof_qpc_to_us(prof_now_qpc() - t0), val, "sync", "FenceWait");
+        return hr;
+    }
+    if (event && prof_enabled())
+        prof_note_fence_event(event, count ? values[0] : 0);
     return self->desktop->SetEventOnMultipleFenceCompletion(desktop, values, count, flags, event);
 }
 

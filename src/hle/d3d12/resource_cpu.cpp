@@ -109,7 +109,7 @@ HRESULT WINAPI console_resource_write_to_subresource(ConsoleResource* self, UINT
         return E_INVALIDARG;
     }
     copy_box(s, (u8*)self->gpu_address, (u8*)data, row_pitch, depth_pitch, true);
-    texture_sync_mark(self->gpu_address, s.texture_size);
+    texture_sync_mark(self->gpu_address, s.texture_size, TEX_MARK_CPU);
     return S_OK;
 }
 

@@ -143,6 +143,7 @@ void gpu_set_name(ID3D12Object* object, const char* format, ...);
 // Releases a desktop object once no queue can still be using it: after every queue finished what
 // it had been given when the object was retired.
 void gpu_retire(IUnknown* object);
+void gpu_retire_batch(IUnknown* const* objects, u32 count);
 
 // The same point for memory of our own (tiles, see gpu/tile_pool.h): taken when something stops being
 // used, reached once every queue finished what it had been given by then.
