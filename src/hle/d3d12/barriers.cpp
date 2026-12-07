@@ -186,12 +186,9 @@ static D3D12_BARRIER_ACCESS with_buffer_view_reads(D3D12_BARRIER_ACCESS access) 
 //
 // Their title barriers also keep their twins current (see depth_twins.h): a barrier leaving or entering an
 // unordered access layout is recorded as barriers taking both sides to their copy layouts, the copy, and
-// barriers taking both on to where the title's barrier leaves the texture. The copies of a batch of barriers
-// are recorded after it, then the barriers after them, in one call each. A depth-stencil texture's planes go
+// barriers taking both on to where the title's barrier leaves the texture. Keep each copy between its
+// barriers, before translating the next title barrier. A depth-stencil texture's planes go
 // through a buffer, and a depth plane no colour format copies to is drawn from its twin (depth_plane_pass.h).
-
-// Twin copies recorded per batch of barriers; more flush the batch early.
-#define TWIN_COPY_BATCH 16
 
 struct TwinCopy {
     ConsoleResource* r;
@@ -205,10 +202,6 @@ struct TwinCopy {
     u32 after_count;
 };
 
-struct TwinCopies {
-    TwinCopy items[TWIN_COPY_BATCH];
-    u32 count;
-};
 
 // The desktop barriers recorded for a title barrier on texture `r` from console layout `before` to `after`
 // (desktop values, as the title named them), as translated for its desktop texture (`mapped`): written to
@@ -392,37 +385,25 @@ static void record_depth_stencil_copy(ConsoleCommandList* self, TwinCopy* t) {
     }
 }
 
-// Records the copies of `c` and the barriers after them (the barriers before them are recorded), then
-// empties it. A copy into a target texture is a write of it (target_writes.h), which may split the list:
-// each goes to the list recording then.
-static void record_twin_copies(ConsoleCommandList* self, TwinCopies* c) {
-    if (!c->count)
-        return;
-    D3D12_TEXTURE_BARRIER after[3 * TWIN_COPY_BATCH];
-    u32 n = 0;
-    for (u32 i = 0; i < c->count; i++) {
-        const TwinCopy& t = c->items[i];
-        if (t.copy == DEPTH_TWIN_COPY_TO_DEPTH) {
-            TargetRange range = {t.range.first_mip, t.range.mip_count, t.range.first_slice, t.range.slice_count};
-            if (t.range.all)
-                range = {0, ~0u, 0, ~0u};
-            list_targets_layer_copy(self, t.r, range, D3D12_BARRIER_LAYOUT_COPY_DEST);
-            depth_twins_count(DEPTH_TWIN_COPIES_TO_DEPTH);
-        } else {
-            depth_twins_count(DEPTH_TWIN_COPIES_TO_TWIN);
-        }
-        TwinCopy item = t;
-        if (item.r->twin_through)
-            record_depth_stencil_copy(self, &item);
-        else
-            depth_twin_record_copy(self->desktop, item.copy, item.depth, item.twin, item.range, item.mips);
-        for (u32 k = 0; k < item.after_count; k++)
-            after[n++] = item.after[k];
+// Records the copy immediately after its entry barriers, then restores its final layouts. Activation
+// may split the list before the copy; it must not move later title barriers ahead of the copy.
+static void record_twin_copy(ConsoleCommandList* self, TwinCopy* t) {
+    if (t->copy == DEPTH_TWIN_COPY_TO_DEPTH) {
+        TargetRange range = {t->range.first_mip, t->range.mip_count, t->range.first_slice, t->range.slice_count};
+        if (t->range.all)
+            range = {0, ~0u, 0, ~0u};
+        list_targets_layer_copy(self, t->r, range, D3D12_BARRIER_LAYOUT_COPY_DEST);
+        depth_twins_count(DEPTH_TWIN_COPIES_TO_DEPTH);
+    } else {
+        depth_twins_count(DEPTH_TWIN_COPIES_TO_TWIN);
     }
-    D3D12_BARRIER_GROUP group = {D3D12_BARRIER_TYPE_TEXTURE, n};
-    group.pTextureBarriers = after;
+    if (t->r->twin_through)
+        record_depth_stencil_copy(self, t);
+    else
+        depth_twin_record_copy(self->desktop, t->copy, t->depth, t->twin, t->range, t->mips);
+    D3D12_BARRIER_GROUP group = {D3D12_BARRIER_TYPE_TEXTURE, t->after_count};
+    group.pTextureBarriers = t->after;
     self->desktop->Barrier(1, &group);
-    c->count = 0;
 }
 
 // --- frame dump snapshots ------------------------------------------------------------------------------
@@ -517,7 +498,6 @@ struct BarrierBatch {
     u32 buffer_count;
     u32 texture_count;
     bool global; // a UAV or aliasing barrier: wait for and flush everything
-    TwinCopies twins; // after the barriers
     DumpCandidates dumps; // after the whole batch
 };
 
@@ -546,7 +526,6 @@ static void flush(BarrierBatch* b) {
     b->buffer_count = 0;
     b->texture_count = 0;
     b->global = false;
-    record_twin_copies(b->self, &b->twins);
 }
 
 static void add_transition(BarrierBatch* b, const D3D12_RESOURCE_TRANSITION_BARRIER& t) {
@@ -572,8 +551,8 @@ static void add_transition(BarrierBatch* b, const D3D12_RESOURCE_TRANSITION_BARR
         o.Size = UINT64_MAX;
         return;
     }
-    // Room for three barriers and a twin copy (twin_barriers).
-    if (b->texture_count + 3 > BARRIER_BATCH || b->twins.count == TWIN_COPY_BATCH)
+    // Room for the entry barriers of a possible twin copy.
+    if (b->texture_count + 3 > BARRIER_BATCH)
         flush(b);
     D3D12_TEXTURE_BARRIER o;
     o.SyncBefore = D3D12_BARRIER_SYNC_ALL;
@@ -590,8 +569,10 @@ static void add_transition(BarrierBatch* b, const D3D12_RESOURCE_TRANSITION_BARR
     D3D12_BARRIER_LAYOUT after = console_layout_from_state(t.StateAfter);
     TwinCopy copy;
     b->texture_count += twin_barriers(r, before, after, o, b->textures + b->texture_count, &copy);
-    if (copy.copy != DEPTH_TWIN_COPY_NONE)
-        b->twins.items[b->twins.count++] = copy;
+    if (copy.copy != DEPTH_TWIN_COPY_NONE) {
+        flush(b);
+        record_twin_copy(b->self, &copy);
+    }
     note_dump(&b->dumps, b->self, r, desktop, o.LayoutAfter, before, after, o.Subresources);
 }
 
@@ -602,7 +583,6 @@ void console_record_resource_barriers(ConsoleCommandList* self, u32 count, const
     b.buffer_count = 0;
     b.texture_count = 0;
     b.global = false;
-    b.twins.count = 0;
     b.dumps.count = 0;
     for (u32 i = 0; i < count; i++) {
         const D3D12_RESOURCE_BARRIER& barrier = barriers[i];
@@ -688,20 +668,17 @@ static void record_buffer_group(ID3D12GraphicsCommandList7* list, const D3D12_BA
     }
 }
 
-// Records barriers `out` (`n` of them), then the twin copies after them.
-static void flush_textures(ConsoleCommandList* self, const D3D12_TEXTURE_BARRIER* out, u32 n, TwinCopies* twins) {
+// Records the queued texture barriers in order.
+static void flush_textures(ConsoleCommandList* self, const D3D12_TEXTURE_BARRIER* out, u32 n) {
     if (n) {
         D3D12_BARRIER_GROUP group = {D3D12_BARRIER_TYPE_TEXTURE, n};
         group.pTextureBarriers = out;
         self->desktop->Barrier(1, &group);
     }
-    record_twin_copies(self, twins);
 }
 
 static void record_texture_group(ConsoleCommandList* self, const D3D12_BARRIER_GROUP& g) {
     D3D12_TEXTURE_BARRIER out[BARRIER_BATCH];
-    TwinCopies twins;
-    twins.count = 0;
     DumpCandidates dumps;
     dumps.count = 0;
     u32 n = 0;
@@ -720,20 +697,23 @@ static void record_texture_group(ConsoleCommandList* self, const D3D12_BARRIER_G
         b.AccessAfter = texture_access(r, b.AccessAfter);
         if (texture_sync_tracks(r->desc))
             b.Flags &= ~D3D12_TEXTURE_BARRIER_FLAG_DISCARD; // their contents are kept
-        // Room for three barriers and a twin copy (twin_barriers).
-        if (n + 3 > BARRIER_BATCH || twins.count == TWIN_COPY_BATCH) {
-            flush_textures(self, out, n, &twins);
+        // Room for the entry barriers of a possible twin copy.
+        if (n + 3 > BARRIER_BATCH) {
+            flush_textures(self, out, n);
             n = 0;
         }
         TwinCopy copy;
         D3D12_BARRIER_LAYOUT title_before = console_desktop_layout(g.pTextureBarriers[i].LayoutBefore);
         D3D12_BARRIER_LAYOUT title_after = console_desktop_layout(g.pTextureBarriers[i].LayoutAfter);
         n += twin_barriers((ConsoleResource*)r, title_before, title_after, b, out + n, &copy);
-        if (copy.copy != DEPTH_TWIN_COPY_NONE)
-            twins.items[twins.count++] = copy;
+        if (copy.copy != DEPTH_TWIN_COPY_NONE) {
+            flush_textures(self, out, n);
+            n = 0;
+            record_twin_copy(self, &copy);
+        }
         note_dump(&dumps, self, r, b.pResource, b.LayoutAfter, title_before, title_after, b.Subresources);
     }
-    flush_textures(self, out, n, &twins);
+    flush_textures(self, out, n);
     record_dumps(self, &dumps);
 }
 
