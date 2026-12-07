@@ -5,6 +5,7 @@
 #include <stdlib.h>
 
 #include "common/log.h"
+#include "common/profile.h"
 #include "core/title.h"
 #include "gpu/presenter.h"
 #include "gpu/shader_cache.h"
@@ -790,7 +791,10 @@ u64 gpu_queue_execute(ID3D12CommandQueue* queue, u32 slot, u32 count, ID3D12Comm
             queue->ExecuteCommandLists(count, lists);
         return 0;
     }
+    bool prof = prof_enabled();
+    u64 t_lock0 = prof ? prof_now_qpc() : 0;
     AcquireSRWLockExclusive(&g_submit_lock);
+    u64 t_lock1 = prof ? prof_now_qpc() : 0;
     GpuQueueSlot& q = g_queues[slot];
     if (count) {
         follow_tiles_locked(q);
@@ -798,10 +802,20 @@ u64 gpu_queue_execute(ID3D12CommandQueue* queue, u32 slot, u32 count, ID3D12Comm
     }
     u64 number = ++q.submitted;
     q.queue->Signal(q.fence, number);
+    u64 t_exec1 = prof ? prof_now_qpc() : 0;
     q.executed = number;
     note_tile_submission_locked(slot, number);
+    u32 retired_before = g_retired_count;
+    u64 t_col0 = (prof && retired_before) ? prof_now_qpc() : 0;
     collect_locked();
+    u64 t_col1 = t_col0 ? prof_now_qpc() : 0;
     ReleaseSRWLockExclusive(&g_submit_lock);
+    if (prof) {
+        prof_record(PROF_SUBMIT_LOCK, prof_qpc_to_us(t_lock1 - t_lock0), 0, "gpu", "SubmitLock");
+        prof_record(PROF_D3D_EXEC, prof_qpc_to_us(t_exec1 - t_lock1), count, "gpu", "D3D12Execute");
+        if (t_col0)
+            prof_record(PROF_GPU_COLLECT, prof_qpc_to_us(t_col1 - t_col0), retired_before, "gpu", "GpuCollect");
+    }
     return number;
 }
 
@@ -821,17 +835,30 @@ void gpu_queue_execute_reserved(ID3D12CommandQueue* queue, u32 slot, u64 number,
             queue->ExecuteCommandLists(count, lists);
         return;
     }
+    bool prof = prof_enabled();
+    u64 t_lock0 = prof ? prof_now_qpc() : 0;
     AcquireSRWLockExclusive(&g_submit_lock);
+    u64 t_lock1 = prof ? prof_now_qpc() : 0;
     GpuQueueSlot& q = g_queues[slot];
     if (count) {
         follow_tiles_locked(q);
         q.queue->ExecuteCommandLists(count, lists);
     }
     q.queue->Signal(q.fence, number);
+    u64 t_exec1 = prof ? prof_now_qpc() : 0;
     q.executed = number;
     note_tile_submission_locked(slot, number);
+    u32 retired_before = g_retired_count;
+    u64 t_col0 = (prof && retired_before) ? prof_now_qpc() : 0;
     collect_locked();
+    u64 t_col1 = t_col0 ? prof_now_qpc() : 0;
     ReleaseSRWLockExclusive(&g_submit_lock);
+    if (prof) {
+        prof_record(PROF_SUBMIT_LOCK, prof_qpc_to_us(t_lock1 - t_lock0), 0, "gpu", "SubmitLock");
+        prof_record(PROF_D3D_EXEC, prof_qpc_to_us(t_exec1 - t_lock1), count, "gpu", "D3D12Execute");
+        if (t_col0)
+            prof_record(PROF_GPU_COLLECT, prof_qpc_to_us(t_col1 - t_col0), retired_before, "gpu", "GpuCollect");
+    }
 }
 
 u64 gpu_queue_completed(u32 slot) {

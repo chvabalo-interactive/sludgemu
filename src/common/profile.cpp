@@ -209,6 +209,17 @@ static const char* const k_stat_names[PROF_STAT_COUNT] = {
     "desc_mirror",
     "pt_submit",
     "target_tiles",
+    "desc_sync_written",
+    "desc_tick",
+    "queue_lock",
+    "backlog_run",
+    "texture_upload",
+    "target_prelude",
+    "d3d_exec",
+    "gpu_collect",
+    "submit_lock",
+    "queue_sync",
+    "pt_lock_wait",
 };
 
 #define PROF_TRACE_CAP 65536 // power of two

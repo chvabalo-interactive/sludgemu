@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "common/log.h"
+#include "common/profile.h"
 #include "core/memory.h"
 #include "gpu/address_directory.h"
 #include "gpu/gpu_ring.h"
@@ -1418,7 +1419,9 @@ static u64 flush() {
     Counters now, then;
     u64 ms = 0;
     u32 snapshots = 0;
+    u64 lock_t0 = prof_enabled() ? prof_now_qpc() : 0;
     AcquireSRWLockExclusive(&g_pt.lock);
+    u64 lock_ticks = lock_t0 ? (prof_now_qpc() - lock_t0) : 0;
     if (work_pending())
         flush_locked();
     u64 last = g_pt.last_submission;
@@ -1431,6 +1434,8 @@ static u64 flush() {
         g_pt.report_ms = now_ms;
     }
     ReleaseSRWLockExclusive(&g_pt.lock);
+    if (lock_t0)
+        prof_record(PROF_PT_LOCK_WAIT, prof_qpc_to_us(lock_ticks), 0, "gpu", "PTLockWait");
     if (ms)
         report(now, then, ms, snapshots);
     return last;
@@ -1439,9 +1444,12 @@ static u64 flush() {
 void gpu_page_tables_submit(ID3D12CommandQueue* queue) {
     if (!g_pt.live)
         return;
+    u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
     u64 last = flush();
     if (last)
         gpu_queue_wait_on(queue, g_pt.fence, last);
+    if (t0)
+        prof_record(PROF_PT_SUBMIT, prof_qpc_to_us(prof_now_qpc() - t0), 0, "gpu", "PageTablesSubmit");
 }
 
 void gpu_page_tables_release() {
