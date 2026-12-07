@@ -178,10 +178,13 @@ struct WatchMap {
 struct HotRegion {
     u64 region;
     u64 sample_va;
+    u64 alias_va;
     u32 count;
     u32 wait_ms;
     u32 route;
     u32 flags;
+    u32 alias_flags;
+    u32 alias_count;
     bool is_frame;
 };
 
@@ -257,7 +260,26 @@ static void hot_note(HotRegion* tbl, u64 va, u64 key, u32 route, u32 wait_ms) {
     if (empty < HOT_BUCKETS) {
         MemRange mr = {};
         u32 flags = va && mem_query_range((const void*)va, &mr) ? mr.flags : 0;
-        tbl[empty] = {reg, va, 1, wait_ms, route, flags, (key & FRAME_KEY) != 0};
+        u64 alias_va = 0;
+        u32 alias_flags = 0;
+        u32 alias_count = 0;
+        if (key & FRAME_KEY) {
+            u64 vas[8];
+            alias_count = mem_frame_addresses((key & ~FRAME_KEY) << MEM_PAGE_NUMBER_SHIFT, vas, ARRAY_COUNT(vas));
+            for (u32 k = 0; k < alias_count && k < ARRAY_COUNT(vas); k++) {
+                if (vas[k] == va)
+                    continue;
+                MemRange amr = {};
+                u32 afl = mem_query_range((const void*)vas[k], &amr) ? amr.flags : 0;
+                if (!alias_va || (afl & MEM_RANGE_GPU)) {
+                    alias_va = vas[k];
+                    alias_flags = afl;
+                    if (afl & MEM_RANGE_GPU)
+                        break;
+                }
+            }
+        }
+        tbl[empty] = {reg, va, alias_va, 1, wait_ms, route, flags, alias_flags, alias_count, (key & FRAME_KEY) != 0};
     }
 }
 
@@ -826,6 +848,132 @@ bool gpu_translate_current(u64 address, u64 size, GpuAddress* out, bool* out_pag
     if (mem_any_pending((const void*)address, size))
         return false;
     return gpu_translate_open(address, size, out);
+}
+
+bool gpu_page_tables_any_gpu_written(u64 address, u64 size) {
+    if (!g_pt.live || !size)
+        return false;
+    u64 end = address + size;
+    if (end < address)
+        return true;
+    u64 va_start = ALIGN_DOWN(address, MEM_PAGE_SIZE);
+    u64 va_end = ALIGN_UP(end, MEM_PAGE_SIZE);
+    u64 index = va_start >> PT_SEGMENT_SHIFT;
+    if (index >= PT_MAX_SEGMENTS || va_end > (index << PT_SEGMENT_SHIFT) + PT_SEGMENT_SIZE)
+        return true;
+    u64 segment_base = index << PT_SEGMENT_SHIFT;
+    u32 first = (u32)((va_start - segment_base) >> MEM_PAGE_SHIFT);
+    u32 last = (u32)((va_end - 1 - segment_base) >> MEM_PAGE_SHIFT);
+
+    bool written = false;
+    u64 pfns[256];
+    AcquireSRWLockShared(&g_pt.lock);
+    const Segment& seg = g_pt.segments[index];
+    if (seg.buffer) {
+        for (u32 p = first; p <= last; p++) {
+            u32 entry = page_entry(&g_pt.entries, (u32)index, p);
+            if ((entry & PT_ENTRY_WRITABLE) || (entry & PT_ENTRY_VALUE) == PT_ENTRY_WINDOW) {
+                written = true;
+                break;
+            }
+        }
+    }
+    for (u64 va = va_start; !written && va < va_end;) {
+        MemRange range;
+        if (!mem_query_range((const void*)va, &range)) {
+            va += MEM_PAGE_SIZE;
+            continue;
+        }
+        u64 range_end = (u64)range.base + range.size;
+        u64 stop = va_end < range_end ? va_end : range_end;
+        if (!(range.flags & (MEM_RANGE_GPU | MEM_RANGE_PLACEHOLDER))) {
+            va = ALIGN_UP(stop, MEM_PAGE_SIZE);
+            continue;
+        }
+        if (range.flags & MEM_RANGE_PLACEHOLDER) {
+            while (!written && va < stop) {
+                u64 rem_pages = ((stop - va) + MEM_PAGE_SIZE - 1) >> MEM_PAGE_SHIFT;
+                u64 batch = rem_pages < ARRAY_COUNT(pfns) ? rem_pages : ARRAY_COUNT(pfns);
+                if (!mem_frames_at((const void*)va, batch, pfns)) {
+                    va = ALIGN_UP(stop, MEM_PAGE_SIZE);
+                    break;
+                }
+                for (u64 i = 0; i < batch; i++) {
+                    if (pfns[i] == MEM_INVALID_PFN)
+                        continue;
+                    u64 id = pfns[i] >> MEM_PAGE_NUMBER_SHIFT;
+                    if (id < g_pt.frame_count && g_pt.frames[id].tile != GPU_NO_TILE &&
+                        (g_pt.frames[id].flags & UNIT_WRITABLE)) {
+                        written = true;
+                        break;
+                    }
+                }
+                va += batch << MEM_PAGE_SHIFT;
+            }
+        } else {
+            SectionUnits* s = find_section(va);
+            if (s) {
+                u64 first_p = (va - s->base) >> MEM_PAGE_SHIFT;
+                u64 last_p = ((stop - s->base) + MEM_PAGE_SIZE - 1) >> MEM_PAGE_SHIFT;
+                u64 sec_pages = s->size >> MEM_PAGE_SHIFT;
+                if (last_p > sec_pages)
+                    last_p = sec_pages;
+                for (u64 p = first_p; p < last_p; p++) {
+                    if (s->units[p].tile != GPU_NO_TILE && (s->units[p].flags & UNIT_WRITABLE)) {
+                        written = true;
+                        break;
+                    }
+                }
+            }
+            va = ALIGN_UP(stop, MEM_PAGE_SIZE);
+        }
+    }
+    ReleaseSRWLockShared(&g_pt.lock);
+    if (written)
+        return true;
+
+    if (gpu_window_overlaps(va_start, va_end - va_start))
+        return true;
+
+    // Check whether any bound physical frame in [va_start, va_end) has another virtual alias
+    // currently covered by a GPU window (through which a GPU shader could have written it).
+    for (u64 va = va_start; va < va_end;) {
+        MemRange range;
+        if (!mem_query_range((const void*)va, &range)) {
+            va += MEM_PAGE_SIZE;
+            continue;
+        }
+        u64 range_end = (u64)range.base + range.size;
+        u64 stop = va_end < range_end ? va_end : range_end;
+        if (!(range.flags & MEM_RANGE_PLACEHOLDER)) {
+            va = ALIGN_UP(stop, MEM_PAGE_SIZE);
+            continue;
+        }
+        while (va < stop) {
+            u64 rem_pages = ((stop - va) + MEM_PAGE_SIZE - 1) >> MEM_PAGE_SHIFT;
+            u64 batch = rem_pages < ARRAY_COUNT(pfns) ? rem_pages : ARRAY_COUNT(pfns);
+            if (!mem_frames_at((const void*)va, batch, pfns)) {
+                va = ALIGN_UP(stop, MEM_PAGE_SIZE);
+                break;
+            }
+            for (u64 i = 0; i < batch; i++) {
+                u64 pfn = pfns[i];
+                if (pfn == MEM_INVALID_PFN || !mem_physical_bound(pfn))
+                    continue;
+                u64 vas[8];
+                u32 n = mem_frame_addresses(pfn, vas, ARRAY_COUNT(vas));
+                if (n <= 1)
+                    continue;
+                u64 page_va = va + (i << MEM_PAGE_SHIFT);
+                for (u32 k = 0; k < n && k < ARRAY_COUNT(vas); k++) {
+                    if (vas[k] != page_va && gpu_window_overlaps(vas[k], MEM_PAGE_SIZE))
+                        return true;
+                }
+            }
+            va += batch << MEM_PAGE_SHIFT;
+        }
+    }
+    return false;
 }
 
 // --- title memory changes ----------------------------------------------------------------------------
@@ -1676,18 +1824,26 @@ static void report_hot(const char* label, const HotRegion* tbl, bool show_wait) 
     }
     if (!n)
         return;
-    char buf[512];
+    char buf[768];
     int off = 0;
     for (u32 k = 0; k < n && off < (int)sizeof(buf) - 1; k++) {
         const HotRegion& h = tbl[top[k]];
-        int w = show_wait
-                    ? snprintf(buf + off, sizeof(buf) - (usize)off,
-                               "%s0x%llx(cnt=%u wait=%ums r=%u fl=0x%x f=%u)", k ? " " : "",
-                               (unsigned long long)h.sample_va, h.count, h.wait_ms, h.route, h.flags,
-                               (u32)h.is_frame)
-                    : snprintf(buf + off, sizeof(buf) - (usize)off, "%s0x%llx(cnt=%u r=%u fl=0x%x f=%u)",
-                               k ? " " : "", (unsigned long long)h.sample_va, h.count, h.route, h.flags,
-                               (u32)h.is_frame);
+        int w;
+        if (show_wait && h.alias_va) {
+            w = snprintf(buf + off, sizeof(buf) - (usize)off,
+                         "%s0x%llx(cnt=%u wait=%ums r=%u fl=0x%x f=%u ali=0x%llx(fl=0x%x,n=%u))", k ? " " : "",
+                         (unsigned long long)h.sample_va, h.count, h.wait_ms, h.route, h.flags,
+                         (u32)h.is_frame, (unsigned long long)h.alias_va, h.alias_flags, h.alias_count);
+        } else if (show_wait) {
+            w = snprintf(buf + off, sizeof(buf) - (usize)off,
+                         "%s0x%llx(cnt=%u wait=%ums r=%u fl=0x%x f=%u)", k ? " " : "",
+                         (unsigned long long)h.sample_va, h.count, h.wait_ms, h.route, h.flags,
+                         (u32)h.is_frame);
+        } else {
+            w = snprintf(buf + off, sizeof(buf) - (usize)off, "%s0x%llx(cnt=%u r=%u fl=0x%x f=%u)",
+                         k ? " " : "", (unsigned long long)h.sample_va, h.count, h.route, h.flags,
+                         (u32)h.is_frame);
+        }
         if (w > 0)
             off += w < (int)sizeof(buf) - off ? w : (int)sizeof(buf) - off - 1;
     }

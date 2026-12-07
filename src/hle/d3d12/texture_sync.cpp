@@ -36,6 +36,49 @@ struct SyncEntry {
     // A texture GPU copies wrote (ConsoleResource::host_written) that the title made another texture over
     // since: views of placed memory no longer show it (texture_sync_host_written_at).
     bool superseded;
+    u8 last_mark_reason;
+};
+
+#define HOT_TEX_BUCKETS  64
+#define HOT_MARK_BUCKETS 32
+#define SYNC_REPORT_MS   10000
+
+struct SyncStats {
+    u64 mark_attempts[TEX_MARK_REASON_COUNT];
+    u64 marks_new[TEX_MARK_REASON_COUNT];
+    u64 uploads_by_reason[TEX_MARK_REASON_COUNT];
+    u64 batches;
+    u64 batches_cap64;
+    u64 detiled_loads;
+    u64 linear_copied;
+    u64 reserved_loads;
+    u64 subresources;
+    u64 staged_bytes;
+    u64 direct_bytes;
+    u64 placed_skipped;
+};
+
+struct HotTex {
+    u64 start;
+    u64 size;
+    u32 count;
+    u32 width;
+    u32 height;
+    u16 mips;
+    u16 first_mip;
+    u32 view_first_mip;
+    u8 reserved;
+    u8 linear;
+    u8 reason;
+};
+
+struct HotMark {
+    u64 region;
+    u64 sample_addr;
+    u64 max_size;
+    u32 calls;
+    u32 marked;
+    u8 reason;
 };
 
 struct TextureTiles;
@@ -98,6 +141,11 @@ static struct {
     volatile long refused;            // marks of such textures refused (refills of what the copy wrote)
     volatile long refused_cpu;        // of those, CPU writes after the copy (write watches ending)
     volatile long zero_filled;        // never filled from memory: loaded with zeros before the copy
+    SyncStats stats;                  // under g_sync.lock
+    SyncStats stats_reported;         // under g_sync.lock
+    HotTex hot_up[HOT_TEX_BUCKETS];   // under g_sync.lock
+    HotMark hot_mark[HOT_MARK_BUCKETS]; // under g_sync.lock
+    u64 stats_report_ms;              // under g_sync.lock
 } g_sync = {nullptr, 0, 0, nullptr, 0, 0, 0, 0, 0, SRWLOCK_INIT};
 
 static MemWatchTakeOp* s_watch_ops; // under g_sync.lock
@@ -252,16 +300,208 @@ static void dirty_list_push(ConsoleResource* r) {
     g_sync.dirty_list[g_sync.dirty_list_count++] = r;
 }
 
-static void mark_entry_dirty_locked(SyncEntry& e) {
+static const char* mark_reason_name(u8 r) {
+    static const char* const k_names[TEX_MARK_REASON_COUNT] = {"oth", "add", "map", "dev",
+                                                               "wat", "plc", "mip", "cpu"};
+    return r < TEX_MARK_REASON_COUNT ? k_names[r] : "?";
+}
+
+static void note_hot_up_locked(const SyncEntry& e) {
+    u32 empty = HOT_TEX_BUCKETS;
+    for (u32 i = 0; i < HOT_TEX_BUCKETS; i++) {
+        if (g_sync.hot_up[i].count) {
+            if (g_sync.hot_up[i].start == e.start) {
+                g_sync.hot_up[i].count++;
+                g_sync.hot_up[i].reason = e.last_mark_reason;
+                g_sync.hot_up[i].view_first_mip = e.resource->view_first_mip;
+                return;
+            }
+        } else if (empty == HOT_TEX_BUCKETS) {
+            empty = i;
+        }
+    }
+    if (empty < HOT_TEX_BUCKETS) {
+        const D3D12_RESOURCE_DESC1& d = e.resource->desc;
+        g_sync.hot_up[empty] = {e.start,
+                                e.end - e.start,
+                                1,
+                                (u32)d.Width,
+                                d.Height,
+                                d.MipLevels,
+                                (u16)e.resource->first_mip,
+                                e.resource->view_first_mip,
+                                (u8)(e.resource->reserved ? 1 : 0),
+                                (u8)(e.linear ? 1 : 0),
+                                e.last_mark_reason};
+    }
+}
+
+static void note_hot_mark_locked(u64 address, u64 size, u8 reason, u32 newly_marked) {
+    u64 reg = address & ~0xFFFFFull;
+    u32 empty = HOT_MARK_BUCKETS;
+    for (u32 i = 0; i < HOT_MARK_BUCKETS; i++) {
+        if (g_sync.hot_mark[i].calls) {
+            if (g_sync.hot_mark[i].region == reg && g_sync.hot_mark[i].reason == reason) {
+                g_sync.hot_mark[i].calls++;
+                g_sync.hot_mark[i].marked += newly_marked;
+                if (size > g_sync.hot_mark[i].max_size)
+                    g_sync.hot_mark[i].max_size = size;
+                return;
+            }
+        } else if (empty == HOT_MARK_BUCKETS) {
+            empty = i;
+        }
+    }
+    if (empty < HOT_MARK_BUCKETS)
+        g_sync.hot_mark[empty] = {reg, address, size, 1, newly_marked, reason};
+}
+
+struct SyncReportSnapshot {
+    SyncStats now;
+    SyncStats then;
+    HotTex hot_up[HOT_TEX_BUCKETS];
+    HotMark hot_mark[HOT_MARK_BUCKETS];
+    u64 ms;
+};
+
+static bool snapshot_sync_stats_locked(SyncReportSnapshot* out) {
+    u64 now_ms = GetTickCount64();
+    if (!g_sync.stats_report_ms) {
+        g_sync.stats_report_ms = now_ms;
+        return false;
+    }
+    if (now_ms - g_sync.stats_report_ms < SYNC_REPORT_MS)
+        return false;
+    out->ms = now_ms - g_sync.stats_report_ms;
+    out->now = g_sync.stats;
+    out->then = g_sync.stats_reported;
+    memcpy(out->hot_up, g_sync.hot_up, sizeof(out->hot_up));
+    memcpy(out->hot_mark, g_sync.hot_mark, sizeof(out->hot_mark));
+    g_sync.stats_reported = g_sync.stats;
+    g_sync.stats_report_ms = now_ms;
+    memset(g_sync.hot_up, 0, sizeof(g_sync.hot_up));
+    memset(g_sync.hot_mark, 0, sizeof(g_sync.hot_mark));
+    return memcmp(&out->now, &out->then, sizeof(SyncStats)) != 0;
+}
+
+static void log_sync_stats(const SyncReportSnapshot& s) {
+    const SyncStats& a = s.now;
+    const SyncStats& b = s.then;
+    u64 d_batches = a.batches - b.batches;
+    u64 d_cap64 = a.batches_cap64 - b.batches_cap64;
+    u64 d_loads = a.detiled_loads - b.detiled_loads;
+    u64 d_lin = a.linear_copied - b.linear_copied;
+    u64 d_res = a.reserved_loads - b.reserved_loads;
+    u64 d_subs = a.subresources - b.subresources;
+    u64 d_staged = (a.staged_bytes - b.staged_bytes) >> 20;
+    u64 d_direct = (a.direct_bytes - b.direct_bytes) >> 20;
+    u64 d_plc_skip = a.placed_skipped - b.placed_skipped;
+    LOG_I("d3d12",
+          "texture sync, last %.0f s: batches=%llu (cap64=%llu), loads=%llu (res=%llu lin=%llu subs=%llu), "
+          "staged=%llu MiB direct=%llu MiB, plc_skip=%llu; "
+          "marks_new(add/map/dev/wat/plc/mip/cpu=%llu/%llu/%llu/%llu/%llu/%llu/%llu); "
+          "up_rsn(add/map/dev/wat/plc/mip/cpu=%llu/%llu/%llu/%llu/%llu/%llu/%llu)",
+          (double)s.ms / 1000.0, (unsigned long long)d_batches, (unsigned long long)d_cap64,
+          (unsigned long long)(d_loads + d_lin), (unsigned long long)d_res, (unsigned long long)d_lin,
+          (unsigned long long)d_subs, (unsigned long long)d_staged, (unsigned long long)d_direct,
+          (unsigned long long)d_plc_skip,
+          (unsigned long long)(a.marks_new[TEX_MARK_ADD] - b.marks_new[TEX_MARK_ADD]),
+          (unsigned long long)(a.marks_new[TEX_MARK_MAP] - b.marks_new[TEX_MARK_MAP]),
+          (unsigned long long)(a.marks_new[TEX_MARK_DEV] - b.marks_new[TEX_MARK_DEV]),
+          (unsigned long long)(a.marks_new[TEX_MARK_WATCH] - b.marks_new[TEX_MARK_WATCH]),
+          (unsigned long long)(a.marks_new[TEX_MARK_PLACED] - b.marks_new[TEX_MARK_PLACED]),
+          (unsigned long long)(a.marks_new[TEX_MARK_MIPS] - b.marks_new[TEX_MARK_MIPS]),
+          (unsigned long long)(a.marks_new[TEX_MARK_CPU] - b.marks_new[TEX_MARK_CPU]),
+          (unsigned long long)(a.uploads_by_reason[TEX_MARK_ADD] - b.uploads_by_reason[TEX_MARK_ADD]),
+          (unsigned long long)(a.uploads_by_reason[TEX_MARK_MAP] - b.uploads_by_reason[TEX_MARK_MAP]),
+          (unsigned long long)(a.uploads_by_reason[TEX_MARK_DEV] - b.uploads_by_reason[TEX_MARK_DEV]),
+          (unsigned long long)(a.uploads_by_reason[TEX_MARK_WATCH] - b.uploads_by_reason[TEX_MARK_WATCH]),
+          (unsigned long long)(a.uploads_by_reason[TEX_MARK_PLACED] - b.uploads_by_reason[TEX_MARK_PLACED]),
+          (unsigned long long)(a.uploads_by_reason[TEX_MARK_MIPS] - b.uploads_by_reason[TEX_MARK_MIPS]),
+          (unsigned long long)(a.uploads_by_reason[TEX_MARK_CPU] - b.uploads_by_reason[TEX_MARK_CPU]));
+
+    u32 top[4] = {};
+    u32 n = 0;
+    for (u32 i = 0; i < HOT_TEX_BUCKETS; i++) {
+        if (!s.hot_up[i].count)
+            continue;
+        u32 pos = n;
+        while (pos > 0 && s.hot_up[i].count > s.hot_up[top[pos - 1]].count) {
+            if (pos < 4)
+                top[pos] = top[pos - 1];
+            pos--;
+        }
+        if (pos < 4) {
+            top[pos] = i;
+            if (n < 4)
+                n++;
+        }
+    }
+    if (n) {
+        char buf[768];
+        int off = 0;
+        for (u32 k = 0; k < n && off < (int)sizeof(buf) - 1; k++) {
+            const HotTex& h = s.hot_up[top[k]];
+            u32 vm = h.view_first_mip == 0xFFFFFFFFu ? 99u : h.view_first_mip;
+            int w = snprintf(buf + off, sizeof(buf) - (usize)off,
+                             "%s0x%llx(cnt=%u %ux%u %lluK m=%u fm=%u vm=%u res=%u lin=%u r=%s)",
+                             k ? " " : "", (unsigned long long)h.start, h.count, h.width, h.height,
+                             (unsigned long long)(h.size >> 10), (u32)h.mips, (u32)h.first_mip, vm,
+                             (u32)h.reserved, (u32)h.linear, mark_reason_name(h.reason));
+            if (w > 0)
+                off += w < (int)sizeof(buf) - off ? w : (int)sizeof(buf) - off - 1;
+        }
+        LOG_I("d3d12", "texture sync top up: %s", buf);
+    }
+
+    u32 mtop[4] = {};
+    u32 mn = 0;
+    for (u32 i = 0; i < HOT_MARK_BUCKETS; i++) {
+        if (!s.hot_mark[i].calls)
+            continue;
+        u32 pos = mn;
+        while (pos > 0 && s.hot_mark[i].marked > s.hot_mark[mtop[pos - 1]].marked) {
+            if (pos < 4)
+                mtop[pos] = mtop[pos - 1];
+            pos--;
+        }
+        if (pos < 4) {
+            mtop[pos] = i;
+            if (mn < 4)
+                mn++;
+        }
+    }
+    if (mn) {
+        char buf[512];
+        int off = 0;
+        for (u32 k = 0; k < mn && off < (int)sizeof(buf) - 1; k++) {
+            const HotMark& h = s.hot_mark[mtop[k]];
+            int w = snprintf(buf + off, sizeof(buf) - (usize)off, "%s0x%llx+%lluK(calls=%u marked=%u r=%s)",
+                             k ? " " : "", (unsigned long long)h.sample_addr,
+                             (unsigned long long)(h.max_size >> 10), h.calls, h.marked,
+                             mark_reason_name(h.reason));
+            if (w > 0)
+                off += w < (int)sizeof(buf) - off ? w : (int)sizeof(buf) - off - 1;
+        }
+        LOG_I("d3d12", "texture sync top burst mark: %s", buf);
+    }
+}
+
+static bool mark_entry_dirty_locked(SyncEntry& e, TextureMarkReason reason = TEX_MARK_OTHER) {
+    u8 r = (u8)reason < TEX_MARK_REASON_COUNT ? (u8)reason : (u8)TEX_MARK_OTHER;
+    g_sync.stats.mark_attempts[r]++;
     if (e.dirty)
-        return;
+        return false;
     e.dirty = true;
+    e.last_mark_reason = r;
+    g_sync.stats.marks_new[r]++;
     if (e.linear)
         g_sync.dirty_linear++;
     if (e.resource->host_written)
         g_sync.dirty_urgent++;
     InterlockedIncrement(&g_sync.dirty);
     dirty_list_push(e.resource);
+    return true;
 }
 
 static void clear_entry_dirty_locked(SyncEntry& e) {
@@ -324,9 +564,9 @@ void texture_sync_add(ConsoleResource* r) {
     if (span > g_sync.max_span)
         g_sync.max_span = span;
     g_sync.entries[at] = {r->gpu_address, entry_end, r, false, linear_layout(r->desc), nullptr, nullptr, nullptr,
-                          false, false};
+                          false, false, (u8)TEX_MARK_ADD};
     g_sync.count++;
-    mark_entry_dirty_locked(g_sync.entries[at]);
+    mark_entry_dirty_locked(g_sync.entries[at], TEX_MARK_ADD);
     if (texture_sync_traced(r->desc)) {
         LOG_I(
             "d3d12",
@@ -402,11 +642,12 @@ static void report_refused() {
           (long)g_sync.zero_filled);
 }
 
-void texture_sync_mark(u64 address, u64 size) {
+void texture_sync_mark(u64 address, u64 size, TextureMarkReason reason) {
     u64 end = address + size;
     AcquireSRWLockExclusive(&g_sync.lock);
     // Entries starting before `end` may overlap; textures are at most a few hundred MiB, so look back
     // from the first entry starting at or after `end`.
+    u32 newly_marked = 0;
     for (u32 i = lower_bound(end); i > 0; i--) {
         SyncEntry& e = g_sync.entries[i - 1];
         if (e.end <= address) {
@@ -421,12 +662,30 @@ void texture_sync_mark(u64 address, u64 size) {
                   refused ? " (refused: GPU copies wrote it)" : e.dirty ? " (already marked)" : "");
         if (refused) {
             InterlockedIncrement(&g_sync.refused);
+        } else if (mark_entry_dirty_locked(e, reason)) {
+            newly_marked++;
+        }
+    }
+    if (newly_marked >= 16)
+        note_hot_mark_locked(address, size, (u8)reason, newly_marked);
+    ReleaseSRWLockExclusive(&g_sync.lock);
+    report_refused();
+}
+
+void texture_sync_mark_resource(ConsoleResource* r, TextureMarkReason reason, bool only_if_gpu_written) {
+    if (!r || r->host_written)
+        return;
+    AcquireSRWLockExclusive(&g_sync.lock);
+    SyncEntry* e = find_entry_locked(r);
+    if (e && !e->dirty) {
+        if (only_if_gpu_written && e->loaded &&
+            !gpu_page_tables_any_gpu_written(e->start, e->end - e->start)) {
+            g_sync.stats.placed_skipped++;
         } else {
-            mark_entry_dirty_locked(e);
+            mark_entry_dirty_locked(*e, reason);
         }
     }
     ReleaseSRWLockExclusive(&g_sync.lock);
-    report_refused();
 }
 
 void texture_sync_host_written(ConsoleResource* r) {
@@ -544,7 +803,7 @@ static void trace_mapping(const u8* base, u64 size) {
 static void on_mapping_changed(const u8* base, u64 size) {
     if (g_trace.width)
         trace_mapping(base, size);
-    texture_sync_mark((u64)base, size);
+    texture_sync_mark((u64)base, size, TEX_MARK_MAP);
 }
 
 // A device finished writing [base, base + size): every texture there has new contents. A CPU write
@@ -557,7 +816,7 @@ static void on_written(u64 base, u64 size, MemWriteKind kind) {
         LOG_I("d3d12", "texture trace: %s 0x%llx+0x%llx",
               kind == MEM_DEVICE_WROTE ? "device wrote" : "watch ended", base, size);
     if (kind == MEM_DEVICE_WROTE) {
-        texture_sync_mark(base, size);
+        texture_sync_mark(base, size, TEX_MARK_DEV);
         return;
     }
     if (kind == MEM_WATCH_DROPPED || kind == MEM_DEVICE_WROTE_FRAMES)
@@ -581,7 +840,7 @@ static void on_written(u64 base, u64 size, MemWriteKind kind) {
             InterlockedIncrement(&g_sync.refused_cpu);
             refused_cpu = true;
         } else {
-            mark_entry_dirty_locked(e);
+            mark_entry_dirty_locked(e, TEX_MARK_WATCH);
         }
     }
     ReleaseSRWLockExclusive(&g_sync.lock);
@@ -1452,7 +1711,11 @@ bool texture_sync_record(u32 slot, u64* number, ID3D12GraphicsCommandList8* list
     // point that includes these uploads.
     if (!*number && (recorded || sources->count))
         *number = gpu_queue_reserve(slot);
+    SyncReportSnapshot snap;
+    bool do_report = snapshot_sync_stats_locked(&snap);
     ReleaseSRWLockExclusive(&g_sync.lock);
+    if (do_report)
+        log_sync_stats(snap);
     console_memory_check(); // textures made meanwhile, tiles mapped now
     return recorded;
 }
@@ -1498,7 +1761,11 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, ID3D1
         ID3D12CommandList* lists[1] = {list};
         *number = gpu_queue_execute(queue, slot, recorded ? 1 : 0, lists);
     }
+    SyncReportSnapshot snap;
+    bool do_report = snapshot_sync_stats_locked(&snap);
     ReleaseSRWLockExclusive(&g_sync.lock);
+    if (do_report)
+        log_sync_stats(snap);
     console_memory_check(); // textures made meanwhile, tiles mapped now
     if (prof) {
         u64 ts6 = prof_now_qpc();
@@ -1593,6 +1860,9 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
             clear_entry_dirty_locked(e);
             e.loaded = true;
             copied = true;
+            g_sync.stats.linear_copied++;
+            g_sync.stats.uploads_by_reason[e.last_mark_reason]++;
+            note_hot_up_locked(e);
             continue;
         }
         if (prof)
@@ -1698,7 +1968,7 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
     if (load_count && (!gpu_ring_alloc(scratch, total, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, &base) ||
                        (staged_total && !gpu_ring_alloc(staging, staged_total, 256, &staged_base)))) {
         for (u32 l = 0; l < load_count; l++) // with the next submission
-            mark_entry_dirty_locked(*loads[l].entry);
+            mark_entry_dirty_locked(*loads[l].entry, (TextureMarkReason)loads[l].entry->last_mark_reason);
         load_count = 0;
     }
     u64 r_alloc = prof ? prof_now_qpc() : 0;
@@ -1720,8 +1990,24 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
         }
         return copied;
     }
-    for (u32 l = 0; l < load_count; l++)
-        loads[l].entry->loaded = true;
+    g_sync.stats.batches++;
+    if (load_count == MAX_UPLOADS)
+        g_sync.stats.batches_cap64++;
+    for (u32 l = 0; l < load_count; l++) {
+        const Load& ld = loads[l];
+        ld.entry->loaded = true;
+        g_sync.stats.detiled_loads++;
+        g_sync.stats.subresources += ld.count;
+        if (ld.entry->resource->reserved)
+            g_sync.stats.reserved_loads++;
+        u64 span_bytes = ld.span_end - ld.span_start;
+        if (ld.staged != NOT_STAGED)
+            g_sync.stats.staged_bytes += span_bytes;
+        else
+            g_sync.stats.direct_bytes += span_bytes;
+        g_sync.stats.uploads_by_reason[ld.entry->last_mark_reason]++;
+        note_hot_up_locked(*ld.entry);
+    }
     keep_source(sources, scratch->buffer);
     if (staged_total) {
         keep_source(sources, staging->buffer);

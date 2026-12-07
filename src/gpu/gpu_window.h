@@ -33,6 +33,9 @@ bool gpu_translate_open(u64 address, u64 size, GpuAddress* out);
 // The window translation already made for `address`, without making one: false if there is none.
 bool gpu_window_find(u64 address, GpuAddress* out);
 
+// Whether any existing window translation overlaps [address, address + size).
+bool gpu_window_overlaps(u64 address, u64 size);
+
 // Bytes of title memory the GPU sees through heaps opened over it (memory reports): physical memory
 // chunks, other blocks, and windows over other blocks replaced by larger ones but kept (see
 // gpu_window.cpp).

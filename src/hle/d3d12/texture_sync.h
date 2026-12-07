@@ -45,8 +45,26 @@ void texture_sync_add(ConsoleResource* r);
 void texture_sync_remove(ConsoleResource* r);
 
 
+enum TextureMarkReason : u8 {
+    TEX_MARK_OTHER = 0,
+    TEX_MARK_ADD = 1,
+    TEX_MARK_MAP = 2,
+    TEX_MARK_DEV = 3,
+    TEX_MARK_WATCH = 4,
+    TEX_MARK_PLACED = 5,
+    TEX_MARK_MIPS = 6,
+    TEX_MARK_CPU = 7,
+    TEX_MARK_REASON_COUNT = 8,
+};
+
 // Title memory [address, address + size) has new contents. Mapping changes call this themselves.
-void texture_sync_mark(u64 address, u64 size);
+void texture_sync_mark(u64 address, u64 size, TextureMarkReason reason = TEX_MARK_OTHER);
+
+// Marks a single tracked texture dirty without affecting overlapping neighbors. With
+// `only_if_gpu_written`, skips re-marking an already-loaded texture when no GPU shader/window
+// could have written its memory behind texture_sync's back (CPU/device/remap changes already mark it).
+void texture_sync_mark_resource(ConsoleResource* r, TextureMarkReason reason,
+                                bool only_if_gpu_written = false);
 
 // A copy or resolve into `r` (a texture this keeps, texture_sync_tracks) was recorded. On console the copy
 // writes the texture's memory; here it writes the desktop texture only, so from then on nothing refills the

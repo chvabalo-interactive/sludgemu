@@ -1292,7 +1292,7 @@ ConsoleResource* console_placed_texture(u64 gpu_address, const D3D12_RESOURCE_DE
             // A new view may follow new contents in the memory, unless GPU copies wrote the texture: its
             // memory holds what was there before them (texture_sync_host_written).
             if (!r->host_written)
-                texture_sync_mark(gpu_address, info.SizeInBytes);
+                texture_sync_mark_resource(r, TEX_MARK_PLACED, true);
             return r;
         }
     }

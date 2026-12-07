@@ -342,6 +342,19 @@ bool gpu_window_find(u64 address, GpuAddress* out) {
     return w != nullptr;
 }
 
+bool gpu_window_overlaps(u64 address, u64 size) {
+    if (!size)
+        size = 1;
+    u64 end = address + size;
+    if (end < address)
+        end = UINT64_MAX;
+    AcquireSRWLockShared(&g_windows.lock);
+    u32 at = windows_at_or_below(end - 1);
+    bool hit = at > 0 && g_windows.list.entries[at - 1].end > address;
+    ReleaseSRWLockShared(&g_windows.lock);
+    return hit;
+}
+
 void gpu_window_usage(u64* chunks, u64* blocks, u64* replaced) {
     *chunks = *blocks = *replaced = 0;
     AcquireSRWLockShared(&g_chunk_lock);

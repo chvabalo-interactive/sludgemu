@@ -826,7 +826,7 @@ static void note_view_mips(ConsoleResource* r, const D3D12_SHADER_RESOURCE_VIEW_
         bool viewed_before = r->view_first_mip != 0xFFFFFFFFu;
         r->view_first_mip = mip;
         if (viewed_before) // larger mips are loaded now: they get tiles and their contents
-            texture_sync_mark(r->gpu_address, r->console_bytes ? r->console_bytes : 1);
+            texture_sync_mark_resource(r, TEX_MARK_MIPS, false);
     }
 }
 

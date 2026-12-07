@@ -59,6 +59,10 @@ void gpu_page_tables_release();
 // is already open. False otherwise (the caller reads title memory itself). For texture uploads.
 bool gpu_translate_current(u64 address, u64 size, GpuAddress* out, bool* out_page_table = nullptr);
 
+// Whether any page of [address, address + size) could have been written by GPU work via page tables
+// (PT_ENTRY_WRITABLE / UNIT_WRITABLE) or a GPU window (on this address or an alias of its frames).
+bool gpu_page_tables_any_gpu_written(u64 address, u64 size);
+
 // Routes title page `address` (window or tiles, as for any access) so that the address directory has it
 // from the next submission on: for pages only translated programs reach (gpu/address_directory.h). False if
 // it isn't graphics memory.
