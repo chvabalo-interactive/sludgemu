@@ -881,6 +881,15 @@ static bool emit_scalar_op(IrTranslator& x, const RdnaInst& in) {
         write64_scc(x, d, x.band(x.lshr(src64(x, in, 0), c), field));
         return true;
     }
+    case OP_S_BFE_I64: {
+        IrVal control = src(x, in, 1);
+        IrVal width = x.band(x.lshri(control, 16u), x.k(127));
+        IrVal shift = x.sub(x.k(64), x.umin(width, x.k(64)));
+        IrVal shifted = x.ashr(src64(x, in, 0), control);
+        IrVal field = x.ashr(x.shl(shifted, shift), shift);
+        write64_scc(x, d, x.sel(x.nonzero(width), field, x.k64(0)));
+        return true;
+    }
     case OP_S_BFM_B64:
         // Constant masks written to EXEC (lanes 0-31 and the like) fold, mask form and all.
         write64(x, d, x.shl(x.sub(x.shl(x.k64(1), src(x, in, 0)), x.k64(1)), src(x, in, 1)));
@@ -979,6 +988,22 @@ static bool emit_scalar_op(IrTranslator& x, const RdnaInst& in) {
     case OP_S_BITCMP1_B32: {
         IrVal bit = x.band(x.lshr(src(x, in, 0), src(x, in, 1)), x.k(1));
         ti_set_scc(x, in.op == OP_S_BITCMP0_B32 ? x.eq(bit, x.k(0)) : x.nonzero(bit));
+        return true;
+    }
+    case OP_S_BITCMP0_B64:
+    case OP_S_BITCMP1_B64: {
+        const RdnaOperand& source = in.src[0];
+        if (!t.exact && (source.kind == OPND_SGPR || source.kind == OPND_SPECIAL) &&
+            (ti_sgpr_is_mask(x, source.reg) || ti_sgpr_is_mask(x, source.reg + 1))) {
+            translator_fail(t, "%s on a mask without exact lanes at 0x%x", rdna_op_name(in.op), in.offset);
+            return false;
+        }
+        // Bit 5 selects the dword; the i32 shift masks the index to bits 4:0.
+        IrVal index = src(x, in, 1);
+        IrVal hi = x.nonzero(x.band(index, x.k(32)));
+        IrVal word = x.sel(hi, src(x, in, 0, 1), src(x, in, 0));
+        IrVal bit = x.band(x.lshr(word, index), x.k(1));
+        ti_set_scc(x, in.op == OP_S_BITCMP0_B64 ? x.eq(bit, x.k(0)) : x.nonzero(bit));
         return true;
     }
     case OP_S_CMP_EQ_U64:
@@ -1341,6 +1366,38 @@ static IrVal iclamp(IrTranslator& x, IrVal v, IrVal lo, IrVal hi) {
 
 static IrVal fclamp(IrTranslator& x, IrVal v, f32 lo, f32 hi) {
     return x.fmin(x.fmax(v, x.kf(lo)), x.kf(hi));
+}
+
+// Mesa ISA errata: use FP32 rounding and saturate to a byte. Bound the input first so the cast is safe.
+static IrVal f32_to_u8(IrTranslator& x, const RdnaInst& in) {
+    IrVal bits = u(x, in, 0);
+    if (in.src[0].abs)
+        bits = x.band(bits, x.k(0x7FFFFFFFu));
+    if (in.src[0].neg)
+        bits = x.bxor(bits, x.k(0x80000000u));
+    // Unsigned bit ordering rejects negative values and NaNs and clamps positive overflow.
+    bits = x.sel(x.icmp(IR_ICMP_ULE, bits, x.k(0x7F800000u)), bits, x.k(0));
+    IrVal limit = x.k(0x437F0000u); // 255.0f
+    IrVal v = x.as_f(x.sel(x.icmp(IR_ICMP_UGT, bits, limit), limit, bits));
+    IrVal mode = ir_var_read(x.m, x.float_mode), rnd = x.band(mode, x.k(3));
+    auto round_up = [&] {
+        // RDNA2: a kept positive subnormal rounds up to 1 even if the host flushes it.
+        IrVal sub = x.icmp(IR_ICMP_ULT, bits, x.k(0x00800000u));
+        IrVal kept = x.land(x.nonzero(bits), x.nonzero(x.band(mode, x.k(16))));
+        return x.sel(sub, x.sel(kept, x.kf(1.0f), x.kf(0.0f)), x.funary(DXOP_Round_pi, v));
+    };
+    u64 round;
+    if (ir_const_value(x.m, rnd, &round)) {
+        if (round == 0)
+            v = x.funary(DXOP_Round_ne, v);
+        else if (round == 1)
+            v = round_up();
+    } else {
+        v = x.sel(x.eq(rnd, x.k(0)), x.funary(DXOP_Round_ne, v),
+                  x.sel(x.eq(rnd, x.k(1)), round_up(), v));
+    }
+    // Down and toward zero are identical after bounding to nonnegative values.
+    return ir_cast(x.m, IR_FPTOUI, IR_I32, v);
 }
 
 // sin_rev / cos_rev: the console's sine and cosine take turns, not radians. Whole turns go first (x -
@@ -1798,13 +1855,19 @@ static bool emit_vector(IrTranslator& x, const RdnaInst& in) {
         bool all = in.src[0].kind == OPND_INLINE && in.src[0].reg == SRC_INT_MAX + 1; // -1
         bool lo = in.op == OP_V_MBCNT_LO_U32_B32;
         if (!t.exact) {
-            // Lanes below this one in the mask. With an all-ones mask, the lane index; otherwise the whole
-            // count happens in the LO step (it sees every lane of the desktop wave).
+            // Graphics use host lane numbering. Only a represented ballot counts active predicates.
             IrVal count;
-            if (all)
+            if (all) {
                 count = lo ? x.umin(x.lane, x.k(32)) : x.imax(x.sub(x.lane, x.k(32)), x.k(0));
-            else
+            } else if (graphics_mask_operand(t, in.src[0])) {
+                // In graphics the low dword represents the whole host ballot.
                 count = lo ? x.dx(DXOP_WavePrefixBitCount, IR_VOID, x.nonzero(u(x, in, 0))) : IR_NONE;
+            } else {
+                IrVal below = lo ? x.lane : x.imax(x.sub(x.lane, x.k(32)), x.k(0));
+                IrVal bits = x.sel(x.icmp(IR_ICMP_UGE, below, x.k(32)), x.k(~0u),
+                                   x.sub(x.shl(x.k(1), below), x.k(1)));
+                count = countbits(x, x.band(u(x, in, 0), bits));
+            }
             vwrite(x, in, count ? x.add(count, u(x, in, 1)) : u(x, in, 1));
             return true;
         }
@@ -2023,8 +2086,7 @@ static bool emit_vector(IrTranslator& x, const RdnaInst& in) {
     }
     case OP_V_CVT_PK_U8_F32: {
         IrVal byte = x.mul(x.band(u(x, in, 1), x.k(3)), x.k(8));
-        // Rounded to nearest even, saturated to [0, 255] (NaN 0).
-        IrVal v = x.umin(f32_to_u32(x, x.funary(DXOP_Round_ne, f(x, in, 0))), x.k(0xFFu));
+        IrVal v = f32_to_u8(x, in);
         vwrite(x, in, x.bor(x.band(u(x, in, 2), x.bnot(x.shl(x.k(0xFFu), byte))), x.shl(v, byte)));
         return true;
     }

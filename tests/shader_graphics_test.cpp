@@ -955,6 +955,59 @@ static void test_pair4(Paths& p) {
     built_release(ps7);
 }
 
+static void test_numeric_mbcnt(Paths& p, const ShaderInfo& vs_info, const Built& vs) {
+    // Export both the lane index and the numeric-mask result. Counting prior *active* lanes is
+    // incorrect here: mask 1 has just one set bit, independent of which fragments are active.
+    const u32 code[] = {
+        0xd7650008, 0x020100c1, // v_mbcnt_lo_u32_b32 v8, -1, 0
+        0xd7660008, 0x020210c1, // v_mbcnt_hi_u32_b32 v8, -1, v8
+        0xd7650009, 0x02010081, // v_mbcnt_lo_u32_b32 v9, 1, 0
+        0xd766000a, 0x02010081, // v_mbcnt_hi_u32_b32 v10, 1, 0
+        0x7e100d08, 0x7e120d09, 0x7e140d0a, // v_cvt_f32_u32
+        0xf800180f, 0x0a0a0908, // exp mrt0, v8, v9, v10, v10 done vm
+        0xbf810000,
+    };
+    Built ps;
+    if (build(p, "numeric mbcnt", code, sizeof(code), pixel_info(0, 64), &ps)) {
+        D3D12_INPUT_ELEMENT_DESC elements[SHADER_MAX_VERTEX_ELEMENTS];
+        DrawSetup d = {};
+        d.element_count = input_layout(vs_info, vs.hlsl_out, elements);
+        d.elements = elements;
+        d.vertices[0] = k_vertices1;
+        d.vertex_bytes[0] = sizeof(k_vertices1);
+        d.strides[0] = sizeof(Vertex1);
+        d.vertices[1] = k_dwords1;
+        d.vertex_bytes[1] = sizeof(k_dwords1);
+        d.strides[1] = 4;
+        d.vertex_count = 6;
+        d.targets = 1;
+        static const u32 user[12] = {};
+        d.constants = user;
+        d.constant_count = ARRAY_COUNT(user);
+        for (u32 ir = 0; ir < 2; ir++) {
+            f32 pixels[DRAW_TARGET_SIZE * DRAW_TARGET_SIZE * 4];
+            bool ran = run_draw(p.gpu, "numeric mbcnt", d, bytecode(vs, false), bytecode(ps, ir), pixels,
+                                nullptr);
+            CHECK(ran);
+            u32 seen = 0, wrong = 0;
+            for (u32 i = 0; ran && i < ARRAY_COUNT(pixels); i += 4) {
+                f32 lane = pixels[i];
+                if (lane == DRAW_CLEAR)
+                    continue;
+                seen += lane >= 2.0f;
+                wrong += pixels[i + 1] != (lane > 0.0f ? 1.0f : 0.0f) ||
+                         pixels[i + 2] != (lane > 32.0f ? 1.0f : 0.0f);
+            }
+            if (wrong)
+                printf("numeric mbcnt: %s gave %u fragments the wrong count\n", ir ? "IR" : "HLSL", wrong);
+            CHECK(seen > 0 && wrong == 0);
+        }
+    } else {
+        CHECK(false);
+    }
+    built_release(ps);
+}
+
 void test_shader_graphics() {
     Paths p = {};
     p.target = {32, 32};
@@ -999,6 +1052,7 @@ void test_shader_graphics() {
         CHECK(same_signatures("vs1", vs1));
         test_pair1(p, vs1);
         test_pair3(p, vs1);
+        test_numeric_mbcnt(p, vs_info, vs1);
     }
     built_release(vs1);
     test_pair2(p);

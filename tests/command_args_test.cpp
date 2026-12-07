@@ -170,6 +170,7 @@ static void test_copyable_footprints_match_desktop() {
         u16 depth;
         u16 mips;
         DXGI_FORMAT format;
+        u32 expected_subresources = 0;
     };
     const Case cases[] = {
         {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 100, 30, 1, 3, DXGI_FORMAT_R8G8B8A8_UNORM},
@@ -185,12 +186,16 @@ static void test_copyable_footprints_match_desktop() {
         {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 100, 10, 2, 1, DXGI_FORMAT_R24G8_TYPELESS},
         {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 64, 64, 1, 0, DXGI_FORMAT_R32G8X24_TYPELESS},
         {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 100, 10, 1, 1, DXGI_FORMAT_D16_UNORM},
+        {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 126, 10, 1, 1, DXGI_FORMAT_NV12, 2},
+        {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 258, 6, 1, 1, DXGI_FORMAT_P010, 2},
+        {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 120, 14, 1, 1, DXGI_FORMAT_P016, 2},
+        {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 120, 14, 2, 1, DXGI_FORMAT_NV12, 4},
         {D3D12_RESOURCE_DIMENSION_TEXTURE1D, 4000, 1, 5, 0, DXGI_FORMAT_R8_UNORM},
         {D3D12_RESOURCE_DIMENSION_TEXTURE3D, 64, 32, 20, 0, DXGI_FORMAT_R32_FLOAT},
         {D3D12_RESOURCE_DIMENSION_TEXTURE3D, 17, 9, 5, 0, DXGI_FORMAT_BC4_UNORM},
         {D3D12_RESOURCE_DIMENSION_BUFFER, 1000, 1, 1, 1, DXGI_FORMAT_UNKNOWN},
     };
-    const u64 bases[] = {0, 1536};
+    const u64 bases[] = {0, 1536, 1537};
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT ours[256], theirs[256];
     u32 our_rows[256], their_rows[256];
     u64 our_sizes[256], their_sizes[256];
@@ -201,8 +206,8 @@ static void test_copyable_footprints_match_desktop() {
             d1.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         D3D12_RESOURCE_DESC d = {d1.Dimension, 0,         d1.Width,      d1.Height, d1.DepthOrArraySize,
                                  d1.MipLevels, d1.Format, d1.SampleDesc, d1.Layout, d1.Flags};
-        // How many subresources there are: as many as desktop gives footprints for. Then the whole
-        // resource, and its last subresource alone.
+        // Discover the number of subresources with desktop, then query the whole resource and
+        // each subresource separately, including each plane of a planar texture.
         u64 their_total;
         u32 count = 0;
         for (u32 n = 1; n <= ARRAY_COUNT(theirs); n++) {
@@ -212,10 +217,27 @@ static void test_copyable_footprints_match_desktop() {
                 break;
             count = n;
         }
-        CHECK(count > 0);
+        if (!count && k.expected_subresources) {
+            // Planar video formats are optional on desktop adapters; there is no oracle without one.
+            D3D12_FEATURE_DATA_FORMAT_SUPPORT support = {k.format};
+            if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))) ||
+                !(support.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE2D)) {
+                printf("copyable footprints vs desktop: format %d skipped (not supported)\n", k.format);
+                continue;
+            }
+        }
+        bool counted = count > 0 && (!k.expected_subresources || count == k.expected_subresources);
+        CHECK(counted);
+        if (!counted) {
+            printf("  case %u (format %d): desktop gives %u subresources, expected %u\n", c, k.format, count,
+                   k.expected_subresources);
+            continue;
+        }
+        u32 requests = count > 1 ? count + 1 : 1;
         for (u32 b = 0; b < ARRAY_COUNT(bases); b++) {
-            for (u32 first = 0; first < count; first += count > 1 ? count - 1 : 1) {
-                u32 n = count - first;
+            for (u32 request = 0; request < requests; request++) {
+                u32 first = request ? request - 1 : 0;
+                u32 n = request ? 1 : count;
                 u64 our_total = 0;
                 their_total = 0;
                 device->GetCopyableFootprints(&d, first, n, bases[b], theirs, their_rows, their_sizes,

@@ -9,8 +9,8 @@
 // - translation time (shader_translate_ir: front end + ir_optimize) and lowering time (dxil_from_ir),
 //   the best of -r runs (default 1);
 // - the container's size, dxil.dll validation (errors grouped by message, operands left out);
-// - --dxc: the HLSL front end's program compiled by dxcompiler.dll as the emulator compiles it (-O3),
-//   timed (HLSL translation + compile) and sized; for vertex, pixel and mesh programs, the input and output
+// - --dxc: time HLSL translation and DXC -O3 compilation separately, and measure the output size. For
+//   vertex, pixel and mesh programs, the input and output
 //   signatures (ISG1, OSG1) compared byte for byte with DXC's, which a stage linking with a DXC-compiled one
 //   needs (differences only in the usage masks DXC derives from what its optimizer leaves are counted
 //   apart; a mesh program whose output signature differs at all fails the run);
@@ -611,7 +611,7 @@ struct DxilRow {
     bool translated, lowered, valid;
     f64 front_ms, lower_ms; // shader_translate_ir (front end + ir_optimize), dxil_from_ir
     u32 dxil_bytes, instructions, blocks;
-    f64 dxc_ms; // HLSL translation + DXC -O3 (0: not measured)
+    f64 hlsl_ms, dxc_ms; // HLSL translation and DXC -O3, separately (0: not measured)
     u32 dxc_bytes;
     f64 pso_ms, pso_dxc_ms; // CreateComputePipelineState (0: not measured, -1: refused)
     u8 signatures;          // SIGNATURES_*
@@ -735,6 +735,9 @@ static f64 col_dxil_kb(const DxilRow& r) {
 }
 static f64 col_instructions(const DxilRow& r) {
     return r.instructions;
+}
+static f64 col_hlsl_ms(const DxilRow& r) {
+    return r.hlsl_ms;
 }
 static f64 col_dxc_ms(const DxilRow& r) {
     return r.dxc_ms;
@@ -1163,7 +1166,7 @@ static int dxil_all(const char* sources, const DxilAllOptions& o, const ShaderTa
         if (csv)
             fprintf(csv,
                     "key,stage,isa_bytes,translated,lowered,valid,front_ms,lower_ms,dxil_bytes,instructions,"
-                    "blocks,dxc_ms,dxc_bytes,pso_ms,pso_dxc_ms,error\n");
+                    "blocks,hlsl_ms,dxc_ms,dxc_bytes,pso_ms,pso_dxc_ms,error\n");
     }
 
     DxilRow* rows = (DxilRow*)calloc(g_programs.count ? g_programs.count : 1, sizeof(DxilRow));
@@ -1265,14 +1268,16 @@ static int dxil_all(const char* sources, const DxilAllOptions& o, const ShaderTa
             free(messages);
         }
 
-        // The baseline: HLSL translation + DXC.
+        // The fallback path: report front end and DXC separately.
         IDxcBlob* object = nullptr;
         if (o.dxc && compiler && r.lowered) { // also for invalid ones (compared only where valid)
             f64 t0 = milliseconds_now();
             char dxc_error[160] = {};
-            if (shader_translate(bin, size, info, target, &hlsl) &&
-                dxc_compile(compiler, hlsl.hlsl, &object, dxc_error, sizeof(dxc_error), info.stage)) {
-                r.dxc_ms = milliseconds_now() - t0;
+            bool hlsl_ok = shader_translate(bin, size, info, target, &hlsl);
+            f64 t1 = milliseconds_now();
+            r.hlsl_ms = t1 - t0;
+            if (hlsl_ok && dxc_compile(compiler, hlsl.hlsl, &object, dxc_error, sizeof(dxc_error), info.stage)) {
+                r.dxc_ms = milliseconds_now() - t1;
                 r.dxc_bytes = (u32)object->GetBufferSize();
                 if (info.stage != SHADER_COMPUTE) {
                     bool verbose = o.verbose && r.valid;
@@ -1344,10 +1349,10 @@ static int dxil_all(const char* sources, const DxilAllOptions& o, const ShaderTa
             for (char* c = error; *c; c++)
                 if (*c == ',' || *c == '\n' || *c == '\r')
                     *c = ';';
-            fprintf(csv, "%s,%s,%u,%d,%d,%d,%.4f,%.4f,%u,%u,%u,%.3f,%u,%.3f,%.3f,%s\n", r.key,
+            fprintf(csv, "%s,%s,%u,%d,%d,%d,%.4f,%.4f,%u,%u,%u,%.4f,%.3f,%u,%.3f,%.3f,%s\n", r.key,
                     k_stage_names[info.stage & 3], r.isa_bytes, r.translated, r.lowered, r.valid, r.front_ms,
-                    r.lower_ms, r.dxil_bytes, r.instructions, r.blocks, r.dxc_ms, r.dxc_bytes, r.pso_ms,
-                    r.pso_dxc_ms, error);
+                    r.lower_ms, r.dxil_bytes, r.instructions, r.blocks, r.hlsl_ms, r.dxc_ms, r.dxc_bytes,
+                    r.pso_ms, r.pso_dxc_ms, error);
             fflush(csv);
         }
         free(bin);
@@ -1395,7 +1400,8 @@ static int dxil_all(const char* sources, const DxilAllOptions& o, const ShaderTa
     if (o.dxc) {
         printf("compared with HLSL + DXC -O3 (programs both build):\n");
         print_column("ours: translate + lower", rows, count, scratch, col_translate, row_compared);
-        print_column("DXC: HLSL + compile", rows, count, scratch, col_dxc_ms, row_compared);
+        print_column("fallback: HLSL translation", rows, count, scratch, col_hlsl_ms, row_compared);
+        print_column("fallback: DXC compile", rows, count, scratch, col_dxc_ms, row_compared);
         print_column("ours: DXIL KB", rows, count, scratch, col_dxil_kb, row_compared);
         print_column("DXC: DXIL KB", rows, count, scratch, col_dxc_kb, row_compared);
         print_column("size ours / DXC", rows, count, scratch, col_size_ratio, row_compared);

@@ -238,12 +238,12 @@ static void buffer_descriptor_bits(u64 buffer_address, u64 first_element, u32 nu
 }
 
 // What a buffer view's slot marker adds: that raw and structured views are raw views on desktop (whose bias
-// the shadow records, see DESCRIPTOR_MARKER_RAW_VIEW), and the type of value a typed view's desktop format
-// holds (DESCRIPTOR_MARKER_ELEMENT_SHIFT; `viewed`: the view isn't a null view, which holds floats).
-static u32 buffer_marker_bits(u32 structure_stride, bool raw, DXGI_FORMAT format, bool viewed) {
+// the shadow records, see DESCRIPTOR_MARKER_RAW_VIEW), and the actual desktop format of a live typed view.
+static u32 buffer_marker_bits(u32 structure_stride, bool raw, DXGI_FORMAT format, bool viewed,
+                              ShadowViewKind kind) {
     if (raw || structure_stride)
         return DESCRIPTOR_MARKER_RAW_VIEW;
-    return viewed ? (u32)desktop_view_element(format) << DESCRIPTOR_MARKER_ELEMENT_SHIFT : 0u;
+    return viewed ? typed_buffer_marker_format(kind, format) : 0u;
 }
 
 static D3D12_SHADER_RESOURCE_VIEW_DESC null_srv(D3D12_SRV_DIMENSION dimension);
@@ -714,7 +714,8 @@ static void write_title_buffer_srv(const DescriptorSlot& slot, u64 address,
     u32 bits[4];
     buffer_descriptor_bits(address, d.Buffer.FirstElement, d.Buffer.NumElements, d.Format, stride, raw,
                            desktop != nullptr, bits);
-    finish_buffer_write(slot, plan, bits, buffer_marker_bits(stride, raw, v.format, desktop != nullptr), &key);
+    u32 marker = buffer_marker_bits(stride, raw, v.format, desktop != nullptr, plan.kind);
+    finish_buffer_write(slot, plan, bits, marker, &key);
 }
 
 // An unordered access view the title made of buffer memory at `address`, with its counter at
@@ -735,7 +736,8 @@ static void write_title_buffer_uav(const DescriptorSlot& slot, u64 address,
     u32 bits[4];
     buffer_descriptor_bits(address, d.Buffer.FirstElement, d.Buffer.NumElements, d.Format, stride, raw,
                            desktop != nullptr, bits);
-    finish_buffer_write(slot, plan, bits, buffer_marker_bits(stride, raw, v.format, desktop != nullptr), &key);
+    u32 marker = buffer_marker_bits(stride, raw, v.format, desktop != nullptr, plan.kind);
+    finish_buffer_write(slot, plan, bits, marker, &key);
 }
 
 static bool is_buffer(void* resource) {

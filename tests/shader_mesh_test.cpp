@@ -439,6 +439,34 @@ static void check_refusals() {
               desc.desc.numthreads[0] == 64 && desc.desc.max_vertices == 48);
         CHECK(t.vs_param_mask == 1);
     }
+    // The desktop output budget counts vertices in multiples of 32 (DXIL validation's
+    // SmMeshShaderOutputSize): program G with param0..8 (40 components) and 200 vertices takes 160 x 224 =
+    // 35840 bytes, over 32 KiB though 160 x 200 is not. The HLSL front end refuses it before DXC; the IR
+    // front end keeps emitting it whole (with a warning), its outputs declared as before.
+    {
+        static u32 wide[ARRAY_COUNT(k_grid_program) + 16];
+        u32 n = 0;
+        for (u32 i = 0; i < ARRAY_COUNT(k_grid_program); i++) {
+            wide[n++] = k_grid_program[i];
+            if (k_grid_program[i] == 0xf800020f) { // exp param0, v11, v12, v13, v4
+                wide[n++] = k_grid_program[++i];
+                for (u32 p = 1; p < 9; p++) {
+                    wide[n++] = 0xf800000f | ((32u + p) << 4); // exp param<p>, v11, v12, v13, v4
+                    wide[n++] = k_grid_program[i];
+                }
+            }
+        }
+        CHECK(n == ARRAY_COUNT(wide));
+        ShaderInfo wide_info = grid_info();
+        wide_info.mesh_max_vertices = 200;
+        TranslatedShader hlsl = {}, ir_out = {};
+        bool hlsl_ok = shader_translate(wide, sizeof(wide), wide_info, k_target, &hlsl);
+        CHECK(!hlsl_ok && strstr(hlsl.error, "40 components x 200 vertices (35840 bytes per group)"));
+        hlsl.hlsl.release();
+        bool ir_ok = shader_translate_ir(wide, sizeof(wide), wide_info, k_target, ir, &desc, &ir_out);
+        CHECK(ir_ok && ir_out.vs_param_mask == 0x1FF && desc.desc.outputs.count == 10 &&
+              desc.desc.max_vertices == 200);
+    }
     ir_destroy(ir);
 }
 

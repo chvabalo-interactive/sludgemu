@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "gpu/formats.h"
+#include "hle/d3d12/command_fixups.h"
 #include "hle/fidelityfx/texture_handoff.h"
 #include "test.h"
 
@@ -151,7 +152,8 @@ static void srgb_barrier(ID3D12GraphicsCommandList7* list, ID3D12Resource* textu
 
 // Clears the texture through `clear_uav` (else through the sRGB render target view) to 0.5 and reads texel
 // (0, 0) back; false if the GPU didn't run it.
-static bool srgb_clear_and_read(SrgbGpu& g, bool clear_uav, u32* texel, bool legacy = false) {
+static bool srgb_clear_and_read(SrgbGpu& g, bool clear_uav, u32* texel, bool legacy = false,
+                                bool injected_copy = false) {
     const f32 half[4] = {0.5f, 0.5f, 0.5f, 0.5f};
     D3D12_BARRIER_LAYOUT layout =
         clear_uav ? D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS : D3D12_BARRIER_LAYOUT_RENDER_TARGET;
@@ -185,6 +187,19 @@ static bool srgb_clear_and_read(SrgbGpu& g, bool clear_uav, u32* texel, bool leg
         g.list->ResourceBarrier(1, &legacy_transition);
         ffx_texture_handoff(g.list, &handoff, 1, false);
         sync = D3D12_BARRIER_SYNC_ALL;
+    }
+    if (injected_copy) {
+        // The guest ended access in this submission. The layer adds a copy after the transition.
+        D3D12_TEXTURE_BARRIER b = {sync, D3D12_BARRIER_SYNC_NONE, access, D3D12_BARRIER_ACCESS_NO_ACCESS,
+                                   layout, D3D12_BARRIER_LAYOUT_COPY_SOURCE, g.texture,
+                                   {D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES}, D3D12_TEXTURE_BARRIER_FLAG_NONE};
+        console_barrier_before_injected_read(&b);
+        D3D12_BARRIER_GROUP group = {D3D12_BARRIER_TYPE_TEXTURE, 1};
+        group.pTextureBarriers = &b;
+        g.list->Barrier(1, &group);
+        layout = D3D12_BARRIER_LAYOUT_COPY_SOURCE;
+        sync = b.SyncAfter;
+        access = b.AccessAfter;
     }
     srgb_barrier(g.list, g.texture, sync, access, layout, D3D12_BARRIER_SYNC_COPY,
                  D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_LAYOUT_COPY_SOURCE);
@@ -316,6 +331,12 @@ static void test_gpu() {
     CHECK(errors == 0);
     printf("texture handoff: legacy UAV clear through enhanced COMMON transitions, debug layer errors %u\n",
            errors);
+    u32 snapshot_texel = 0;
+    CHECK(srgb_clear_and_read(g, false, &snapshot_texel, false, true));
+    CHECK(snapshot_texel == encoded);
+    errors = srgb_debug_errors(g);
+    CHECK(errors == 0);
+    printf("texture snapshot: read after guest NONE scope, debug layer errors %u\n", errors);
     srgb_gpu_release(g);
 }
 

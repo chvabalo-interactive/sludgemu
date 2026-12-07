@@ -598,12 +598,6 @@ static void list_destroy(void* object) {
     list_targets_free(self);
 }
 
-static ID3D12PipelineState* desktop_pso(void* console_pso) {
-    if (console_pso)
-        LOG_W_ONCE("d3d12", "command list: pipeline states are not translated yet, initial state ignored");
-    return nullptr;
-}
-
 static D3D12_COMMAND_LIST_TYPE WINAPI list_get_type(ConsoleCommandList* self) {
     return self->type;
 }
@@ -651,7 +645,8 @@ static HRESULT WINAPI list_reset_x(ConsoleCommandList* self, ConsoleCommandAlloc
     self->allocator = allocator;
     HRESULT hr = begin_segment(self, 0);
     self->recording = SUCCEEDED(hr);
-    desktop_pso(initial_state);
+    if (self->recording)
+        self->state.pipeline = (ConsolePipelineState*)initial_state;
     (void)flags; // sync and state-minimizing hints for the console command processor
     return hr;
 }
@@ -663,8 +658,9 @@ static HRESULT WINAPI list_reset(ConsoleCommandList* self, ConsoleCommandAllocat
 
 static void WINAPI list_clear_state(ConsoleCommandList* self, void* pso) {
     list_end_indirect_batch(self); // predication goes too
-    self->desktop->ClearState(desktop_pso(pso));
+    self->desktop->ClearState(nullptr);
     memset(&self->state, 0, sizeof(self->state));
+    self->state.pipeline = (ConsolePipelineState*)pso;
 }
 
 // --- barriers and synchronization --------------------------------------------------------------------
@@ -1239,8 +1235,6 @@ HRESULT console_create_command_list(ConsoleDevice* device, const ConsoleCommandL
         LOG_E("d3d12", "CreateCommandListX: list type %d not supported yet", desc->type);
         return E_NOTIMPL;
     }
-    desktop_pso(initial_state);
-
     // The segments own the desktop lists, so the object itself has no desktop counterpart.
     ConsoleCommandList* list =
         (ConsoleCommandList*)console_alloc(sizeof(ConsoleCommandList), &k_list_class, g_list_table, nullptr);
@@ -1256,5 +1250,7 @@ HRESULT console_create_command_list(ConsoleDevice* device, const ConsoleCommandL
         return hr;
     }
     list->recording = true;
+    // Keep the guest PSO; the draw or dispatch resolves its desktop variant.
+    list->state.pipeline = (ConsolePipelineState*)initial_state;
     return console_return(list, iid, out);
 }

@@ -799,6 +799,8 @@ static void decode_buffer(Reader& r, u32 w, u32 w1, RdnaInst* in, bool typed) {
 static void decode_ds(u32 w, u32 w1, RdnaInst* in) {
     in->enc = ENC_DS;
     in->op = g_ds[bits(w, 18, 8)];
+    if (in->op == OP_DS_NOP)
+        return;
     in->mem.offset = (s32)bits(w, 0, 8);
     in->mem.offset1 = (u8)bits(w, 8, 8);
     in->mem.gds = bits(w, 17, 1);

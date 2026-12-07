@@ -222,9 +222,9 @@ struct InlineSampler {
 // descriptor whole; a buffer descriptor in dwords 0-3, then the title's own bytes; slots holding no
 // descriptor, their bytes as they are, with kind SHADOW_VIEW_UAV for the null view they get); dword 8: the
 // desktop view's kind (ShadowViewKind, bits 0-7), its bias (bits 8-11, see SHADER_SHADOW_BIAS_SHIFT),
-// SHADER_SHADOW_READ_ONLY and the type of its values (bits 13-14, see SHADER_SHADOW_ELEMENT_SHIFT). The
-// dword at console heap byte address A (a slot's 32 bytes, then the next slot's) is at A + A / 32 * 4 in
-// the shadow.
+// SHADER_SHADOW_READ_ONLY, the type of its values (bits 13-14, see SHADER_SHADOW_ELEMENT_SHIFT), and
+// SHADER_SHADOW_BUFFER_R32. The dword at console heap byte address A (a slot's 32 bytes, then the next
+// slot's) is at A + A / 32 * 4 in the shadow.
 #define SHADER_DESCRIPTOR_SHADOW_SPACE 101
 #define SHADER_SHADOW_DESCRIPTOR_BYTES 32
 #define SHADER_SHADOW_RECORD_BYTES     36
@@ -258,6 +258,9 @@ struct InlineSampler {
 // for null views, raw buffer views and data slots.
 #define SHADER_SHADOW_ELEMENT_SHIFT 13
 #define SHADER_SHADOW_ELEMENT_MASK  3u
+// The live desktop view is a typed buffer UAV of exactly R32_UINT or R32_SINT (signedness comes from
+// ShadowElement). A stride of 4 and integer values alone also describe packed formats like R16G16_UINT.
+#define SHADER_SHADOW_BUFFER_R32 (1u << 15)
 // Console byte offsets into heap buffers clamp to this before the bias is added: an offset this large is
 // out of bounds on both sides (desktop buffer views hold at most 2^29 bytes), and clamping keeps a negative
 // offset from wrapping into the bias bytes before the base.

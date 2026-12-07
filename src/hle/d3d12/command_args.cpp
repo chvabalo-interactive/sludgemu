@@ -127,7 +127,7 @@ bool console_copyable_footprints(const D3D12_RESOURCE_DESC1& d, u32 first, u32 c
         if (first != 0 || count != 1)
             return false;
         if (layouts)
-            layouts[0] = {ALIGN_UP(base, (u64)D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT),
+            layouts[0] = {base,
                           {DXGI_FORMAT_UNKNOWN, (UINT)d.Width, 1, 1,
                            (UINT)ALIGN_UP(d.Width, (u64)D3D12_TEXTURE_DATA_PITCH_ALIGNMENT)}};
         if (rows)
@@ -141,8 +141,14 @@ bool console_copyable_footprints(const D3D12_RESOURCE_DESC1& d, u32 first, u32 c
     FormatInfo f = format_info(d.Format);
     if (f.kind == FORMAT_KIND_UNKNOWN || !f.bytes_per_element)
         return false;
+    const bool video_420 = d.Format == DXGI_FORMAT_NV12 || d.Format == DXGI_FORMAT_P010 ||
+                           d.Format == DXGI_FORMAT_P016;
+    // These 4:2:0 formats are even-sized 2D textures or arrays, without mipmaps.
+    if (video_420 && (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.MipLevels != 1 ||
+                      !d.Width || !d.Height || (d.Width & 1) || (d.Height & 1)))
+        return false;
     DXGI_FORMAT depth_format = DXGI_FORMAT_UNKNOWN;
-    u32 planes = depth_stencil_planes(d.Format, &depth_format) ? 2 : 1;
+    u32 planes = video_420 || depth_stencil_planes(d.Format, &depth_format) ? 2 : 1;
     u32 mips = d.MipLevels ? d.MipLevels : full_mip_count(d);
     u32 slices = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : d.DepthOrArraySize;
     if ((u64)first + count > (u64)mips * slices * planes)
@@ -155,7 +161,7 @@ bool console_copyable_footprints(const D3D12_RESOURCE_DESC1& d, u32 first, u32 c
         DXGI_FORMAT format = d.Format;
         u32 bpe = f.bytes_per_element, bw = f.block_width ? f.block_width : 1,
             bh = f.block_height ? f.block_height : 1;
-        if (planes == 2) {
+        if (depth_format != DXGI_FORMAT_UNKNOWN) {
             format = plane == 0 ? depth_format : DXGI_FORMAT_R8_TYPELESS;
             bpe = plane == 0 ? 4 : 1;
             bw = bh = 1;
@@ -165,12 +171,25 @@ bool console_copyable_footprints(const D3D12_RESOURCE_DESC1& d, u32 first, u32 c
         u32 depth = 1;
         if (d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
             depth = d.DepthOrArraySize >> mip ? d.DepthOrArraySize >> mip : 1;
+        if (video_420) {
+            const bool wide = d.Format != DXGI_FORMAT_NV12;
+            if (plane == 0) {
+                format = wide ? DXGI_FORMAT_R16_TYPELESS : DXGI_FORMAT_R8_TYPELESS;
+            } else {
+                // Each chroma texel holds an interleaved U/V pair for four luma texels.
+                format = wide ? DXGI_FORMAT_R16G16_TYPELESS : DXGI_FORMAT_R8G8_TYPELESS;
+                w /= 2;
+                h /= 2;
+                bpe *= 2;
+            }
+        }
         u64 row_size = (w + bw - 1) / bw * bpe;
         u32 row_count = (h + bh - 1) / bh;
         // Rows of planar formats align to the pitch alignment once per plane, as the D3D12 runtime lays
         // them out (test_copyable_footprints_match_desktop compares with it).
         u64 pitch = ALIGN_UP(row_size, (u64)D3D12_TEXTURE_DATA_PITCH_ALIGNMENT * planes);
-        offset = ALIGN_UP(base + offset, (u64)D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT) - base;
+        // BaseOffset is added to the independently aligned footprint offsets.
+        offset = ALIGN_UP(offset, (u64)D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
         if (layouts)
             layouts[i] = {
                 base + offset,

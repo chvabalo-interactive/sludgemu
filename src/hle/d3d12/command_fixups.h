@@ -26,6 +26,12 @@ bool console_sync_needs_barrier(u32 sync_flags);
 // selectors (which command processor engine runs the flush) do nothing on desktop.
 bool console_flush_needs_barrier(u32 flush_flags);
 
+// Normalizes desktop sync masks after widening accesses for our translated commands. A deliberate
+// NONE/NO_ACCESS pair, e.g. at a submission boundary, remains intact.
+D3D12_BARRIER_SYNC console_barrier_sync(D3D12_BARRIER_SYNC sync, D3D12_BARRIER_ACCESS access);
+// An injected texture read follows in this submission, so its preceding barrier can't promise NONE.
+void console_barrier_before_injected_read(D3D12_TEXTURE_BARRIER* barrier);
+
 // --- depth-stencil clears ----------------------------------------------------------------------------
 
 // The desktop flags of a console ClearDepthStencilView: depth and stencil; console-only bits above them
