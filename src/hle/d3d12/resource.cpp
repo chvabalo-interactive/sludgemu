@@ -645,10 +645,15 @@ ID3D12Resource* console_resource_desktop(ConsoleResource* r, u64* offset, GpuAcc
         return a.buffer;
     }
     *offset = 0;
+    ID3D12Resource* texture = *(ID3D12Resource* volatile*)&r->texture;
+    if (texture)
+        return texture;
     AcquireSRWLockExclusive(&r->lock);
-    if (!r->texture)
-        r->texture = create_texture(r);
-    ID3D12Resource* texture = r->texture;
+    texture = r->texture;
+    if (!texture) {
+        texture = create_texture(r);
+        InterlockedExchangePointer((PVOID volatile*)&r->texture, texture);
+    }
     ReleaseSRWLockExclusive(&r->lock);
     return texture;
 }

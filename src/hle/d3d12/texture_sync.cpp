@@ -17,6 +17,11 @@
 
 struct TextureTiles;
 
+struct SubresourceExtent {
+    u64 start;
+    u64 end;
+};
+
 struct SyncEntry {
     u64 start;
     u64 end;
@@ -25,6 +30,7 @@ struct SyncEntry {
     bool linear; // laid out for CPU writes: copied by the GPU where the layout allows
     // How its subresources are laid out, for detiling (made at the first upload; plan order).
     ConsoleSubresourceAddressing* addressing;
+    SubresourceExtent* extents; // cached console_subresource_extent() per subresource
     TextureTiles* tiles; // reserved desktop textures: their tiles (made at the first upload)
     bool loaded;         // a load from title memory was recorded (zeros included)
     // A texture GPU copies wrote (ConsoleResource::host_written) that the title made another texture over
@@ -57,6 +63,9 @@ static struct {
     ConsoleResource** dirty_list; // dirty entries in mark order (under lock); count matches dirty
     u32 dirty_list_count;
     u32 dirty_list_capacity;
+    u32 dirty_linear; // dirty entries with e.linear (under lock)
+    u32 dirty_urgent; // dirty entries with e.resource->host_written (under lock)
+    u64 max_span;     // largest (end - start) ever registered in entries[] (under lock)
     SRWLOCK lock;
     volatile long dirty; // entries marked and not uploaded yet
     // Removed textures whose tiles are still mapped (with a reference to each texture): the next
@@ -89,7 +98,7 @@ static struct {
     volatile long refused;            // marks of such textures refused (refills of what the copy wrote)
     volatile long refused_cpu;        // of those, CPU writes after the copy (write watches ending)
     volatile long zero_filled;        // never filled from memory: loaded with zeros before the copy
-} g_sync = {nullptr, 0, 0, nullptr, 0, 0, SRWLOCK_INIT};
+} g_sync = {nullptr, 0, 0, nullptr, 0, 0, 0, 0, 0, SRWLOCK_INIT};
 
 static MemWatchTakeOp* s_watch_ops; // under g_sync.lock
 static u32 s_watch_ops_cap;
@@ -247,8 +256,23 @@ static void mark_entry_dirty_locked(SyncEntry& e) {
     if (e.dirty)
         return;
     e.dirty = true;
+    if (e.linear)
+        g_sync.dirty_linear++;
+    if (e.resource->host_written)
+        g_sync.dirty_urgent++;
     InterlockedIncrement(&g_sync.dirty);
     dirty_list_push(e.resource);
+}
+
+static void clear_entry_dirty_locked(SyncEntry& e) {
+    if (!e.dirty)
+        return;
+    e.dirty = false;
+    if (e.linear && g_sync.dirty_linear)
+        g_sync.dirty_linear--;
+    if (e.resource->host_written && g_sync.dirty_urgent)
+        g_sync.dirty_urgent--;
+    InterlockedDecrement(&g_sync.dirty);
 }
 
 static void dirty_list_remove(ConsoleResource* r) {
@@ -295,8 +319,12 @@ void texture_sync_add(ConsoleResource* r) {
     memmove(&g_sync.entries[at + 1], &g_sync.entries[at], (g_sync.count - at) * sizeof(SyncEntry));
     // Its memory may hold the contents already; if it isn't mapped yet, the upload is skipped and the
     // mapping marks it again.
-    g_sync.entries[at] = {r->gpu_address, contents_end(r, info.SizeInBytes), r, false, linear_layout(r->desc),
-                          nullptr, nullptr, false, false};
+    u64 entry_end = contents_end(r, info.SizeInBytes);
+    u64 span = entry_end - r->gpu_address;
+    if (span > g_sync.max_span)
+        g_sync.max_span = span;
+    g_sync.entries[at] = {r->gpu_address, entry_end, r, false, linear_layout(r->desc), nullptr, nullptr, nullptr,
+                          false, false};
     g_sync.count++;
     mark_entry_dirty_locked(g_sync.entries[at]);
     if (texture_sync_traced(r->desc)) {
@@ -337,11 +365,12 @@ void texture_sync_remove(ConsoleResource* r) {
             continue;
         if (g_sync.entries[i].dirty) {
             dirty_list_remove(r);
-            InterlockedDecrement(&g_sync.dirty);
+            clear_entry_dirty_locked(g_sync.entries[i]);
         }
         if (r->host_written && !r->placed_view)
             InterlockedDecrement(&g_sync.host_written_live);
         free(g_sync.entries[i].addressing);
+        free(g_sync.entries[i].extents);
         retire_tiles(r->texture, g_sync.entries[i].tiles);
         start = g_sync.entries[i].start;
         size = g_sync.entries[i].end - start;
@@ -381,7 +410,7 @@ void texture_sync_mark(u64 address, u64 size) {
     for (u32 i = lower_bound(end); i > 0; i--) {
         SyncEntry& e = g_sync.entries[i - 1];
         if (e.end <= address) {
-            if (address - e.start > GiB(4))
+            if (!g_sync.max_span || address - e.start >= g_sync.max_span)
                 break; // far before: nothing earlier can reach
             continue;
         }
@@ -414,6 +443,8 @@ void texture_sync_host_written(ConsoleResource* r) {
                 continue;
             if (!r->placed_view)
                 InterlockedIncrement(&g_sync.host_written_live);
+            if (e.dirty)
+                g_sync.dirty_urgent++;
             // Never filled: the load zero-fills it (record_uploads), before the copy's submission runs it.
             if (!e.loaded && !r->reserved)
                 mark_entry_dirty_locked(e);
@@ -812,7 +843,8 @@ static u64 desc_hash(const ConsoleTextureDesc& t) {
 
 // The addressing of every subresource of a texture, in plan order (slice by slice, mip by mip);
 // nullptr (logged) if its layout can't be detiled.
-static ConsoleSubresourceAddressing* make_addressing(const ConsoleResource* r, u32 count) {
+static ConsoleSubresourceAddressing* make_addressing(const ConsoleResource* r, u32 count,
+                                                     SubresourceExtent** extents_out) {
     ConsoleTextureDesc t = layout_desc(r->desc);
     ConsoleTextureLayout layout;
     if (!console_texture_layout(t, &layout))
@@ -835,6 +867,12 @@ static ConsoleSubresourceAddressing* make_addressing(const ConsoleResource* r, u
         }
     }
     g_checked[slot] = h;
+    SubresourceExtent* ext = (SubresourceExtent*)malloc(count * sizeof(*ext));
+    if (ext) {
+        for (u32 i = 0; i < count; i++)
+            console_subresource_extent(a[i], &ext[i].start, &ext[i].end);
+    }
+    *extents_out = ext;
     return a;
 }
 
@@ -1298,8 +1336,14 @@ static void staged_span(const SyncEntry& e, const SubresourceCopy* copies, u32 c
     }
     u32 mips = desktop_mips(e.resource);
     for (u32 k = 0; k < count; k++) {
+        u32 sub = copies[k].slice * mips + copies[k].mip;
         u64 s, t;
-        console_subresource_extent(e.addressing[copies[k].slice * mips + copies[k].mip], &s, &t);
+        if (e.extents) {
+            s = e.extents[sub].start;
+            t = e.extents[sub].end;
+        } else {
+            console_subresource_extent(e.addressing[sub], &s, &t);
+        }
         lo = s < lo ? s : lo;
         hi = t > hi ? t : hi;
     }
@@ -1471,7 +1515,7 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
                            GpuRing* staging, bool* used_pt) {
     bool prof = prof_enabled();
     u64 r0 = prof ? prof_now_qpc() : 0;
-    u64 scan_res = 0, scan_tiles = 0, scan_trans = 0, scan_watch = 0;
+    u64 scan_map = 0, scan_res = 0, scan_tiles = 0, scan_trans = 0, scan_watch = 0;
     Load loads[MAX_UPLOADS];
     u32 load_count = 0, copy_count = 0, watch_count = 0;
     u64 total = 0, staged_total = 0;
@@ -1481,19 +1525,20 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
     // the GPU within the budget, and the rest wait for the next submission.
     u32 kept = 0;
     for (u32 idx = 0; idx < g_sync.dirty_list_count; idx++) {
+        bool sources_full = sources->count + 4 >= TEXTURE_UPLOAD_SOURCES;
+        bool budget_full =
+            load_count == MAX_UPLOADS || (load_count && (total >= UPLOAD_BUDGET || staged_total >= UPLOAD_BUDGET));
+        if ((sources_full && !g_sync.dirty_linear) ||
+            (budget_full && !g_sync.dirty_linear && !g_sync.dirty_urgent)) {
+            u32 rem = g_sync.dirty_list_count - idx;
+            memmove(&g_sync.dirty_list[kept], &g_sync.dirty_list[idx], rem * sizeof(ConsoleResource*));
+            kept += rem;
+            break;
+        }
         SyncEntry* ep = find_entry_locked(g_sync.dirty_list[idx]);
         if (!ep || !ep->dirty)
             continue;
         SyncEntry& e = *ep;
-        // Still being written: uploaded once the writes finish (they mark it again). Protecting it now
-        // would also fail writes the kernel makes.
-        bool traced = texture_sync_traced(e.resource->desc);
-        if (mem_device_writes_pending(e.start, e.end - e.start)) {
-            if (traced)
-                LOG_I("d3d12", "texture trace: %p waits for device writes", (void*)e.resource);
-            g_sync.dirty_list[kept++] = e.resource;
-            continue;
-        }
         const D3D12_RESOURCE_DESC1& d = e.resource->desc;
         u32 subresources = desktop_mips(e.resource) *
                            (d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : d.DepthOrArraySize);
@@ -1506,8 +1551,18 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
             g_sync.dirty_list[kept++] = e.resource;
             continue;
         }
+        // Still being written: uploaded once the writes finish (they mark it again). Protecting it now
+        // would also fail writes the kernel makes.
+        bool traced = texture_sync_traced(e.resource->desc);
+        if (mem_device_writes_pending(e.start, e.end - e.start)) {
+            if (traced)
+                LOG_I("d3d12", "texture trace: %p waits for device writes", (void*)e.resource);
+            g_sync.dirty_list[kept++] = e.resource;
+            continue;
+        }
         // Partly mapped textures are loaded too: the GPU reads what is mapped, and mapping more pages
         // marks the texture again. One batched bitmap covers up to 256 MiB and feeds update_tiles().
+        u64 t_map = prof ? prof_now_qpc() : 0;
         u64 e_size = e.end - e.start;
         u64 bm_base = e.start >> MEM_PAGE_SHIFT;
         u64 bm_pages = e_size ? (((e.end - 1) >> MEM_PAGE_SHIFT) - bm_base + 1) : 0;
@@ -1530,15 +1585,18 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
         if (traced)
             trace_contents(full ? "loading (or deferred)" : "loading", e);
         if (mapped && e.linear && copy_from_title_memory(list, e.resource, e.end - e.start, sources, used_pt)) {
+            if (prof)
+                scan_map += prof_now_qpc() - t_map;
             if (traced)
                 LOG_I("d3d12", "texture trace: %p copied from title memory", (void*)e.resource);
             push_watch_op(&watch_count, e.start, e.end - e.start);
-            e.dirty = false;
+            clear_entry_dirty_locked(e);
             e.loaded = true;
-            InterlockedDecrement(&g_sync.dirty);
             copied = true;
             continue;
         }
+        if (prof)
+            scan_map += prof_now_qpc() - t_map;
         if (full) {
             g_sync.dirty_list[kept++] = e.resource;
             continue;
@@ -1549,8 +1607,7 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
         }
         if (any_mapped)
             push_watch_op(&watch_count, e.start, e.end - e.start);
-        e.dirty = false;
-        InterlockedDecrement(&g_sync.dirty);
+        clear_entry_dirty_locked(e);
         if (!any_mapped && !zero_fill) {
             // Nothing to read yet: pages arrive with a later mapping, which marks it again. Tiles of
             // memory the title unmapped go now.
@@ -1566,7 +1623,7 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
         u64 unused;
         ID3D12Resource* texture = console_resource_desktop(e.resource, &unused, GPU_READ);
         if (texture && !e.addressing)
-            e.addressing = make_addressing(e.resource, subresources);
+            e.addressing = make_addressing(e.resource, subresources, &e.extents);
         if (prof)
             scan_res += prof_now_qpc() - t_res;
         if (!texture || !e.addressing) {
@@ -1648,6 +1705,8 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
     if (!load_count) {
         if (prof) {
             prof_record(PROF_TS_REC_SCAN, prof_qpc_to_us(r1 - r0), 0);
+            if (scan_map)
+                prof_record(PROF_TS_SCAN_MAP, prof_qpc_to_us(scan_map));
             if (scan_res)
                 prof_record(PROF_TS_SCAN_RES, prof_qpc_to_us(scan_res));
             if (scan_tiles)
@@ -1799,6 +1858,8 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
     if (prof) {
         u64 r2 = prof_now_qpc();
         prof_record(PROF_TS_REC_SCAN, prof_qpc_to_us(r1 - r0), load_count);
+        if (scan_map)
+            prof_record(PROF_TS_SCAN_MAP, prof_qpc_to_us(scan_map));
         if (scan_res)
             prof_record(PROF_TS_SCAN_RES, prof_qpc_to_us(scan_res));
         if (scan_tiles)

@@ -236,6 +236,7 @@ static const char* const k_stat_names[PROF_STAT_COUNT] = {
     "ts_lock_wait",
     "ts_unmaps",
     "ts_rec_scan",
+    "ts_scan_map",
     "ts_scan_res",
     "ts_scan_tiles",
     "ts_scan_trans",
