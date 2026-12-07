@@ -1,5 +1,6 @@
 #include "gpu/page_tables.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -172,8 +173,21 @@ struct WatchMap {
     u32 used;     // slots not empty, removed ones included
 };
 
+#define HOT_BUCKETS 128
+
+struct HotRegion {
+    u64 region;
+    u64 sample_va;
+    u32 count;
+    u32 wait_ms;
+    u32 route;
+    u32 flags;
+    bool is_frame;
+};
+
 static struct {
     SRWLOCK lock;
+    SRWLOCK download_lock;
     bool live;
     Segment segments[PT_MAX_SEGMENTS];
     PageEntries entries; // of every segment, counting the entries mapping each tile
@@ -220,7 +234,32 @@ static struct {
     Counters counters; // so far
     Counters reported; // as of the last report
     u64 report_ms;
-} g_pt = {SRWLOCK_INIT};
+    HotRegion hot_up[HOT_BUCKETS];
+    HotRegion hot_dl[HOT_BUCKETS];
+} g_pt = {SRWLOCK_INIT, SRWLOCK_INIT};
+
+static u32 s_download_before[GPU_TILE_SIZE / 4]; // under g_pt.download_lock
+
+static void hot_note(HotRegion* tbl, u64 va, u64 key, u32 route, u32 wait_ms) {
+    u64 reg = va & ~0xFFFFFull;
+    u32 empty = HOT_BUCKETS;
+    for (u32 i = 0; i < HOT_BUCKETS; i++) {
+        if (tbl[i].count) {
+            if (tbl[i].region == reg) {
+                tbl[i].count++;
+                tbl[i].wait_ms += wait_ms;
+                return;
+            }
+        } else if (empty == HOT_BUCKETS) {
+            empty = i;
+        }
+    }
+    if (empty < HOT_BUCKETS) {
+        MemRange mr = {};
+        u32 flags = va && mem_query_range((const void*)va, &mr) ? mr.flags : 0;
+        tbl[empty] = {reg, va, 1, wait_ms, route, flags, (key & FRAME_KEY) != 0};
+    }
+}
 
 // --- units -------------------------------------------------------------------------------------------
 
@@ -1286,11 +1325,13 @@ static bool record_upload_slice(ID3D12GraphicsCommandList* list, u32 start, u32 
             at += GPU_TILE_SIZE;
             g_pt.counters.whole_pages++;
             Unit* up_u = unit_of(up.key);
+            u32 up_route = (up_u->flags & UNIT_ROUTE_MASK) >> UNIT_ROUTE_SHIFT;
             if (up.key & FRAME_KEY)
                 g_pt.counters.whole_frame++;
             if (up_u->flags & UNIT_GPU_LOCAL)
                 g_pt.counters.whole_gpu_local++;
-            g_pt.counters.whole_by_route[(up_u->flags & UNIT_ROUTE_MASK) >> UNIT_ROUTE_SHIFT]++;
+            g_pt.counters.whole_by_route[up_route]++;
+            hot_note(g_pt.hot_up, up_u->va, up.key, up_route, 0);
             recorded = true;
             continue;
         }
@@ -1606,8 +1647,47 @@ static bool work_pending() {
            g_pt.returns.count || gpu_directory_pending();
 }
 
+static void report_hot(const char* label, const HotRegion* tbl, bool show_wait) {
+    u32 top[4] = {};
+    u32 n = 0;
+    for (u32 i = 0; i < HOT_BUCKETS; i++) {
+        if (!tbl[i].count)
+            continue;
+        u32 pos = n;
+        while (pos > 0 && tbl[i].count > tbl[top[pos - 1]].count) {
+            if (pos < 4)
+                top[pos] = top[pos - 1];
+            pos--;
+        }
+        if (pos < 4) {
+            top[pos] = i;
+            if (n < 4)
+                n++;
+        }
+    }
+    if (!n)
+        return;
+    char buf[512];
+    int off = 0;
+    for (u32 k = 0; k < n && off < (int)sizeof(buf) - 1; k++) {
+        const HotRegion& h = tbl[top[k]];
+        int w = show_wait
+                    ? snprintf(buf + off, sizeof(buf) - (usize)off,
+                               "%s0x%llx(cnt=%u wait=%ums r=%u fl=0x%x f=%u)", k ? " " : "",
+                               (unsigned long long)h.sample_va, h.count, h.wait_ms, h.route, h.flags,
+                               (u32)h.is_frame)
+                    : snprintf(buf + off, sizeof(buf) - (usize)off, "%s0x%llx(cnt=%u r=%u fl=0x%x f=%u)",
+                               k ? " " : "", (unsigned long long)h.sample_va, h.count, h.route, h.flags,
+                               (u32)h.is_frame);
+        if (w > 0)
+            off += w < (int)sizeof(buf) - off ? w : (int)sizeof(buf) - off - 1;
+    }
+    LOG_I("gpu", "page tables top %s: %s", label, buf);
+}
+
 // Logs what the counters did since the last report: at most every REPORT_MS, and only when something moved.
-static void report(const Counters& now, const Counters& then, u64 ms, u32 snapshots) {
+static void report(const Counters& now, const Counters& then, u64 ms, u32 snapshots,
+                   const HotRegion* hot_up, const HotRegion* hot_dl) {
     if (!memcmp(&now, &then, sizeof(now)))
         return;
     double seconds = (double)ms / 1000.0;
@@ -1637,6 +1717,8 @@ static void report(const Counters& now, const Counters& then, u64 ms, u32 snapsh
           now.downloads_by_route[ROUTE_NONCONTIG] - then.downloads_by_route[ROUTE_NONCONTIG],
           now.downloads_by_route[ROUTE_ANY_TILED] - then.downloads_by_route[ROUTE_ANY_TILED],
           now.downloads_by_route[ROUTE_STALE] - then.downloads_by_route[ROUTE_STALE]);
+    report_hot("dl", hot_dl, true);
+    report_hot("up", hot_up, false);
 }
 
 // Flushes what is pending and returns the page table work submitted so far. Under the lock: another
@@ -1646,6 +1728,8 @@ static u64 flush(bool poll = true) {
         mem_poll_device_writes(); // writes finished since go up now
     u64 now_ms = GetTickCount64();
     Counters now, then;
+    HotRegion hot_up[HOT_BUCKETS];
+    HotRegion hot_dl[HOT_BUCKETS];
     u64 ms = 0;
     u32 snapshots = 0;
     u64 lock_t0 = prof_enabled() ? prof_now_qpc() : 0;
@@ -1661,12 +1745,16 @@ static u64 flush(bool poll = true) {
         snapshots = g_pt.snapshots;
         g_pt.reported = g_pt.counters;
         g_pt.report_ms = now_ms;
+        memcpy(hot_up, g_pt.hot_up, sizeof(hot_up));
+        memcpy(hot_dl, g_pt.hot_dl, sizeof(hot_dl));
+        memset(g_pt.hot_up, 0, sizeof(g_pt.hot_up));
+        memset(g_pt.hot_dl, 0, sizeof(g_pt.hot_dl));
     }
     ReleaseSRWLockExclusive(&g_pt.lock);
     if (lock_t0)
         prof_record(PROF_PT_LOCK_WAIT, prof_qpc_to_us(lock_ticks), 0, "gpu", "PTLockWait");
     if (ms)
-        report(now, then, ms, snapshots);
+        report(now, then, ms, snapshots, hot_up, hot_dl);
     return last;
 }
 
@@ -1712,9 +1800,18 @@ bool gpu_page_tables_route(u64 address) {
 // do while the page is taken (the CPU waits for it, devices fail on it), and that write is the newer one.
 // Each dword is replaced atomically, so a write landing during the merge isn't lost either.
 static void merge_copied_back(volatile LONG* host, const u32* before, const u32* copy) {
-    for (u32 i = 0; i < GPU_TILE_SIZE / 4; i++)
-        if (copy[i] != before[i])
-            InterlockedCompareExchange(&host[i], (LONG)copy[i], (LONG)before[i]);
+    const u64* b64 = (const u64*)before;
+    const u64* c64 = (const u64*)copy;
+    for (u32 q = 0; q < GPU_TILE_SIZE / 8; q++) {
+        if (b64[q] == c64[q])
+            continue;
+        u32 i0 = q * 2;
+        if (copy[i0] != before[i0])
+            InterlockedCompareExchange(&host[i0], (LONG)copy[i0], (LONG)before[i0]);
+        u32 i1 = i0 + 1;
+        if (copy[i1] != before[i1])
+            InterlockedCompareExchange(&host[i1], (LONG)copy[i1], (LONG)before[i1]);
+    }
 }
 
 // The work that may have written unit `u` and isn't done: work handed to the queues since it was taken
@@ -1739,19 +1836,15 @@ static void on_taken(const void* addr) {
     u64 va = ALIGN_DOWN((u64)addr, MEM_PAGE_SIZE);
     // A device that just wrote the page gives it back with its data (the newer), see on_written.
     mem_poll_device_writes();
-    // The page goes back under the lock: a submission in between would find the unit not taken while
-    // the page still is.
     AcquireSRWLockExclusive(&g_pt.lock);
     g_pt.counters.taken_faults++;
     u64 key = 0;
     Unit* u = tiled_unit_at(va, &key);
     // Titles read what GPU work wrote after waiting for that work (a fence), so it is mostly done. Work
-    // still running that may write the page is waited for, which never waits for this thread: only work
-    // already handed to the queues counts, and handed work waits for nothing but other handed work (work
-    // held back for the CPU, which waiting for all the work submitted would include, could wait for this
-    // very thread). Waited for without the lock (the page stays taken, so submissions meanwhile leave the
-    // unit alone), and then once only: work handed since is newer than anything the title waited for.
+    // still running that may write the page is waited for without any lock held (the page stays taken, so
+    // submissions meanwhile leave the unit alone), and then once only.
     GpuRetirePoint writers;
+    u32 fault_wait_ms = 0;
     if (u && (u->flags & UNIT_TAKEN) && unfinished_writers(u, &writers)) {
         ReleaseSRWLockExclusive(&g_pt.lock);
         LARGE_INTEGER t0, t1, freq;
@@ -1764,44 +1857,65 @@ static void on_taken(const void* addr) {
                        "a CPU access of a GPU-written page at 0x%llx waited %u ms for GPU work that may "
                        "write it; the page is copied back as it is",
                        va, TAKE_WAIT_MS);
+        u64 wait_us = (u64)(t1.QuadPart - t0.QuadPart) * 1000000 / (u64)freq.QuadPart;
+        fault_wait_ms = (u32)(wait_us / 1000);
         AcquireSRWLockExclusive(&g_pt.lock);
         g_pt.counters.waited++;
-        g_pt.counters.wait_us += (u64)(t1.QuadPart - t0.QuadPart) * 1000000 / (u64)freq.QuadPart;
+        g_pt.counters.wait_us += wait_us;
         g_pt.counters.wait_timeouts += !done;
-        u = tiled_unit_at(va, &key); // another thread may have copied it back meanwhile, or it went
+        u = tiled_unit_at(va, &key);
     }
     if (!u || !(u->flags & UNIT_TAKEN)) {
         mem_give_pages((const void*)va, MEM_PAGE_SIZE); // not ours (any more): the access goes on
         ReleaseSRWLockExclusive(&g_pt.lock);
         return;
     }
+    ReleaseSRWLockExclusive(&g_pt.lock);
+
+    // Serialize readback buffer use under download_lock (strict lock order: download_lock -> g_pt.lock)
+    // so g_pt.lock is NOT held during gpu_queue_wait().
+    AcquireSRWLockExclusive(&g_pt.download_lock);
+    AcquireSRWLockExclusive(&g_pt.lock);
+    u = tiled_unit_at(va, &key);
+    if (!u || !(u->flags & UNIT_TAKEN)) {
+        mem_give_pages((const void*)va, MEM_PAGE_SIZE);
+        ReleaseSRWLockExclusive(&g_pt.lock);
+        ReleaseSRWLockExclusive(&g_pt.download_lock);
+        return;
+    }
     u64 taken_t0 = prof_enabled() ? prof_now_qpc() : 0;
+    u32 tile = u->tile;
     u8* host = host_page(u, key, true);
     if (!begin_list(g_pt.download)) {
-        // The CPU gets the page as it is (older than the GPU's copy), and the unit agrees: its next upload
-        // is the whole page.
         LOG_E("gpu", "a GPU-written page at 0x%llx can't be copied back; the CPU reads it as it was", va);
         u->flags &= ~UNIT_TAKEN;
         drop_snapshot(u);
         list_unit(u, key);
-    } else {
-        // Title memory as it was before the copy. GPU work goes on meanwhile, and immediate writes reach
-        // title memory through a window as well as the tile (command_list_work.cpp write_values): one that
-        // lands after the copy read the tile is newer in title memory than in the copy, so only the dwords
-        // title memory still holds as before take the copy's (see merge_copied_back).
-        static u32 s_before[GPU_TILE_SIZE / 4]; // under the page tables lock
-        if (host)
-            memcpy(s_before, host, GPU_TILE_SIZE);
-        g_pt.download.list->CopyBufferRegion(g_pt.readback, 0, g_pt.pool_view, (u64)u->tile * GPU_TILE_SIZE,
-                                             GPU_TILE_SIZE);
-        g_pt.download.list->Close();
-        ID3D12CommandList* lists[] = {g_pt.download.list};
-        g_pt.download.submission = gpu_queue_execute(g_pt.queue, g_pt.slot, 1, lists);
-        gpu_queue_wait(g_pt.slot, g_pt.download.submission);
-        if (host) {
-            merge_copied_back((volatile LONG*)host, s_before, (const u32*)g_pt.readback_mapped);
-            // What the tile holds now, for the next upload to send only what the CPU changes (see
-            // Snapshots). Without one, that upload is the whole page.
+        mem_give_pages((const void*)va, MEM_PAGE_SIZE);
+        ReleaseSRWLockExclusive(&g_pt.lock);
+        ReleaseSRWLockExclusive(&g_pt.download_lock);
+        if (taken_t0)
+            prof_record(PROF_PT_ON_TAKEN, prof_qpc_to_us(prof_now_qpc() - taken_t0), 0, "gpu", "PTOnTaken");
+        return;
+    }
+    if (host)
+        memcpy(s_download_before, host, GPU_TILE_SIZE);
+    g_pt.download.list->CopyBufferRegion(g_pt.readback, 0, g_pt.pool_view, (u64)tile * GPU_TILE_SIZE,
+                                         GPU_TILE_SIZE);
+    g_pt.download.list->Close();
+    ID3D12CommandList* lists[] = {g_pt.download.list};
+    u64 sub = gpu_queue_execute(g_pt.queue, g_pt.slot, 1, lists);
+    g_pt.download.submission = sub;
+    ReleaseSRWLockExclusive(&g_pt.lock);
+
+    gpu_queue_wait(g_pt.slot, sub);
+
+    AcquireSRWLockExclusive(&g_pt.lock);
+    u = unit_of(key);
+    if (u && u->tile == tile && (u->flags & UNIT_TAKEN)) {
+        u8* cur_host = host ? host_page(u, key, false) : nullptr;
+        if (cur_host) {
+            merge_copied_back((volatile LONG*)cur_host, s_download_before, (const u32*)g_pt.readback_mapped);
             if (u32* snapshot = unit_snapshot(u))
                 memcpy(snapshot, g_pt.readback_mapped, GPU_TILE_SIZE);
         } else {
@@ -1809,11 +1923,15 @@ static void on_taken(const void* addr) {
         }
         u->flags &= ~UNIT_TAKEN;
         list_unit(u, key); // taken again at the next submission
+        u32 dl_route = (u->flags & UNIT_ROUTE_MASK) >> UNIT_ROUTE_SHIFT;
         g_pt.counters.downloads++;
-        g_pt.counters.downloads_by_route[(u->flags & UNIT_ROUTE_MASK) >> UNIT_ROUTE_SHIFT]++;
+        g_pt.counters.downloads_by_route[dl_route]++;
+        hot_note(g_pt.hot_dl, va, key, dl_route, fault_wait_ms);
     }
-    mem_give_pages((const void*)va, MEM_PAGE_SIZE);
+    if (!u || !(u->flags & UNIT_TAKEN))
+        mem_give_pages((const void*)va, MEM_PAGE_SIZE);
     ReleaseSRWLockExclusive(&g_pt.lock);
+    ReleaseSRWLockExclusive(&g_pt.download_lock);
     if (taken_t0)
         prof_record(PROF_PT_ON_TAKEN, prof_qpc_to_us(prof_now_qpc() - taken_t0), 0, "gpu", "PTOnTaken");
 }
