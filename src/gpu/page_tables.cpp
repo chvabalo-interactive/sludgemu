@@ -1101,10 +1101,68 @@ static void drop_tile_entries(u32 tile) {
     page_entries_visit(&g_pt.entries, 0, (u64)PT_MAX_SEGMENTS << PT_SEGMENT_SHIFT, drop_tile_visit, &tile);
 }
 
+// Leaf-locked inbox for MEM_WATCH_ENDED events so VEH page-fault handlers never stall on g_pt.lock.
+// Strictly ordered after g_pt.lock when both are held.
+struct PtWatchEvent {
+    u64 base;
+    u64 size;
+};
+
+static struct {
+    SRWLOCK lock;
+    PtWatchEvent* items;
+    u32 count;
+    u32 capacity;
+    volatile long pending;
+} g_pt_watch_inbox = {SRWLOCK_INIT};
+
+static PtWatchEvent* s_pt_watch_drain; // owned exclusively by g_pt.lock
+static u32 s_pt_watch_drain_cap;
+
+static Unit* tiled_unit_at(u64 va, u64* key);
+static u64 watched_take(u64 va);
+static void list_unit(Unit* u, u64 key);
+
+static void drain_pt_watch_inbox_locked() {
+    if (!g_pt_watch_inbox.pending)
+        return;
+    PtWatchEvent* batch = nullptr;
+    u32 n = 0;
+    AcquireSRWLockExclusive(&g_pt_watch_inbox.lock);
+    if (g_pt_watch_inbox.count) {
+        batch = g_pt_watch_inbox.items;
+        n = g_pt_watch_inbox.count;
+        u32 cap = g_pt_watch_inbox.capacity;
+        g_pt_watch_inbox.items = s_pt_watch_drain;
+        g_pt_watch_inbox.capacity = s_pt_watch_drain_cap;
+        g_pt_watch_inbox.count = 0;
+        s_pt_watch_drain = batch;
+        s_pt_watch_drain_cap = cap;
+    }
+    InterlockedExchange(&g_pt_watch_inbox.pending, 0);
+    ReleaseSRWLockExclusive(&g_pt_watch_inbox.lock);
+
+    for (u32 i = 0; i < n; i++) {
+        u64 base = batch[i].base;
+        u64 size = batch[i].size;
+        for (u64 va = ALIGN_UP(base, MEM_PAGE_SIZE); va + MEM_PAGE_SIZE <= base + size; va += MEM_PAGE_SIZE) {
+            u64 key = 0;
+            Unit* u = tiled_unit_at(va, &key);
+            if (u && (u->flags & UNIT_WATCHED) && u->va == va) {
+                u->flags = (u->flags & ~UNIT_WATCHED) | UNIT_DIRTY;
+                list_unit(u, key);
+                watched_take(va);
+                g_pt.counters.watch_faults++;
+            }
+        }
+    }
+}
+
 static void on_mapping_changed(const u8* base, u64 size) {
     if (!g_pt.live)
         return;
     AcquireSRWLockExclusive(&g_pt.lock);
+    drain_pt_watch_inbox_locked();
     u64 start = (u64)base;
     stale_range(start, size);
     // A range of graphics memory released (and maybe another made at its address since): its units and
@@ -1128,6 +1186,7 @@ static void on_frames_freed(u64 count, const u64* pfns) {
     if (!g_pt.live)
         return;
     AcquireSRWLockExclusive(&g_pt.lock);
+    drain_pt_watch_inbox_locked();
     for (u64 i = 0; i < count; i++) {
         u64 id = pfns[i] >> MEM_PAGE_NUMBER_SHIFT;
         if (id >= g_pt.frame_count)
@@ -1165,7 +1224,24 @@ static u64 frame_address(u64 key);
 static void on_written(u64 base, u64 size, MemWriteKind kind) {
     if (!g_pt.live)
         return;
+    if (kind == MEM_WATCH_ENDED) {
+        AcquireSRWLockExclusive(&g_pt_watch_inbox.lock);
+        if (g_pt_watch_inbox.count == g_pt_watch_inbox.capacity) {
+            u32 cap = g_pt_watch_inbox.capacity ? g_pt_watch_inbox.capacity * 2 : 256;
+            PtWatchEvent* grown =
+                (PtWatchEvent*)realloc(g_pt_watch_inbox.items, cap * sizeof(PtWatchEvent));
+            if (!grown)
+                FATAL("out of memory queuing page table watch events");
+            g_pt_watch_inbox.items = grown;
+            g_pt_watch_inbox.capacity = cap;
+        }
+        g_pt_watch_inbox.items[g_pt_watch_inbox.count++] = {base, size};
+        InterlockedExchange(&g_pt_watch_inbox.pending, 1);
+        ReleaseSRWLockExclusive(&g_pt_watch_inbox.lock);
+        return;
+    }
     AcquireSRWLockExclusive(&g_pt.lock);
+    drain_pt_watch_inbox_locked();
     if (kind == MEM_WATCH_DROPPED) {
         // Other memory mapped where a unit's watch was: it is armed again where the unit shows now, and
         // what the CPU wrote meanwhile goes up with it. Found by the watch's address (what is mapped
@@ -1199,17 +1275,6 @@ static void on_written(u64 base, u64 size, MemWriteKind kind) {
             drop_snapshot(u); // the device's data goes up whole: it is newer than anything the tile held
             u->flags |= UNIT_DIRTY;
             list_unit(u, key);
-        }
-    } else if (kind == MEM_WATCH_ENDED) {
-        for (u64 va = ALIGN_UP(base, MEM_PAGE_SIZE); va + MEM_PAGE_SIZE <= base + size; va += MEM_PAGE_SIZE) {
-            u64 key = 0;
-            Unit* u = tiled_unit_at(va, &key);
-            if (u && (u->flags & UNIT_WATCHED) && u->va == va) {
-                u->flags = (u->flags & ~UNIT_WATCHED) | UNIT_DIRTY;
-                list_unit(u, key);
-                watched_take(va);
-                g_pt.counters.watch_faults++;
-            }
         }
     } else {
         for (u64 va = ALIGN_DOWN(base, MEM_PAGE_SIZE); va < base + size; va += MEM_PAGE_SIZE) {
@@ -1962,6 +2027,7 @@ static u64 flush(bool poll = true) {
     u64 lock_t0 = prof_enabled() ? prof_now_qpc() : 0;
     AcquireSRWLockExclusive(&g_pt.lock);
     u64 lock_ticks = lock_t0 ? (prof_now_qpc() - lock_t0) : 0;
+    drain_pt_watch_inbox_locked();
     if (work_pending())
         flush_locked();
     u64 last = g_pt.last_submission;
@@ -2075,6 +2141,7 @@ static void on_taken(const void* addr) {
     // A device that just wrote the page gives it back with its data (the newer), see on_written.
     mem_poll_device_writes();
     AcquireSRWLockExclusive(&g_pt.lock);
+    drain_pt_watch_inbox_locked();
     g_pt.counters.taken_faults++;
     u64 key = 0;
     Unit* u = tiled_unit_at(va, &key);
