@@ -174,6 +174,8 @@ static bool run_uploads_on_tile_queue() {
     g_uploads.lists.name = "texture uploads";
     g_uploads.scratch.slot = g_uploads.staging.slot = slot;
     g_uploads.staging.upload = true;
+    g_uploads.scratch.soft_cap = MiB(256);
+    g_uploads.staging.soft_cap = MiB(256);
     if (texture_sync_has_dirty())
         gpu_page_tables_submit(queue);
     u64 ul2 = tu0 ? prof_now_qpc() : 0;
