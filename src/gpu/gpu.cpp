@@ -3,6 +3,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "common/log.h"
 #include "common/profile.h"
@@ -631,6 +632,24 @@ bool gpu_video_memory(GpuVideoMemory* out) {
 // Each queue that runs translated work counts its submissions on a fence. A retired object waits
 // until every queue has finished what it had submitted when the object was retired.
 
+#define QUEUE_FENCE_HISTORY 128
+#define QUEUE_EXEC_HISTORY  64
+
+struct QueueFenceOp {
+    u64 fence_ptr;
+    u64 value;
+    u64 after_exec;
+    bool is_wait;
+};
+
+struct QueueExecOp {
+    u64 number;
+    u32 list_count;
+    u64 tile_wait;
+    u64 first_list; // raw pointer for g_dred_markers lookup ONLY; never dereference
+    u64 last_list;
+};
+
 struct GpuQueueSlot {
     ID3D12CommandQueue* queue; // nullptr: free slot
     ID3D12Fence* fence;
@@ -639,6 +658,10 @@ struct GpuQueueSlot {
     u32 generation;     // counts the queues that held the slot
     bool follows_tiles; // waits for the tile queue before running lists (gpu_queue_follow_tiles)
     u64 tiles_waited;   // the tile queue submission it last waited for
+    QueueFenceOp fence_hist[QUEUE_FENCE_HISTORY];
+    u32 fence_hist_next;
+    QueueExecOp exec_hist[QUEUE_EXEC_HISTORY];
+    u32 exec_hist_next;
 };
 
 struct RetiredObject {
@@ -809,6 +832,15 @@ u64 gpu_queue_submitted(u32 slot) {
     return number;
 }
 
+// Caller holds g_submit_lock exclusively.
+static void record_exec_op_locked(GpuQueueSlot& q, u64 number, u32 count, ID3D12CommandList* const* lists) {
+    u32 idx = q.exec_hist_next % QUEUE_EXEC_HISTORY;
+    u64 first = (count && lists) ? (u64)(uintptr_t)lists[0] : 0;
+    u64 last = (count && lists) ? (u64)(uintptr_t)lists[count - 1] : 0;
+    q.exec_hist[idx] = {number, count, q.tiles_waited, first, last};
+    q.exec_hist_next++;
+}
+
 u64 gpu_queue_execute(ID3D12CommandQueue* queue, u32 slot, u32 count, ID3D12CommandList* const* lists) {
     if (slot >= GPU_MAX_QUEUES) {
         if (count)
@@ -828,6 +860,7 @@ u64 gpu_queue_execute(ID3D12CommandQueue* queue, u32 slot, u32 count, ID3D12Comm
     q.queue->Signal(q.fence, number);
     u64 t_exec1 = prof ? prof_now_qpc() : 0;
     q.executed = number;
+    record_exec_op_locked(q, number, count, lists);
     note_tile_submission_locked(slot, number);
     u32 retired_before = g_retired_count;
     u64 t_col0 = (prof && retired_before) ? prof_now_qpc() : 0;
@@ -875,6 +908,7 @@ void gpu_queue_execute_reserved(ID3D12CommandQueue* queue, u32 slot, u64 number,
     q.queue->Signal(q.fence, number);
     u64 t_exec1 = prof ? prof_now_qpc() : 0;
     q.executed = number;
+    record_exec_op_locked(q, number, count, lists);
     note_tile_submission_locked(slot, number);
     u32 retired_before = g_retired_count;
     u64 t_col0 = (prof && retired_before) ? prof_now_qpc() : 0;
@@ -1067,18 +1101,37 @@ bool gpu_fence_wait_covered(ID3D12Fence* fence, u64 value) {
     return queued;
 }
 
+// Caller holds g_submit_lock exclusively.
+static void record_fence_op_locked(u32 slot, ID3D12Fence* fence, u64 value, bool is_wait) {
+    if (slot == GPU_NO_QUEUE)
+        return;
+    GpuQueueSlot& q = g_queues[slot];
+    u32 idx = q.fence_hist_next % QUEUE_FENCE_HISTORY;
+    q.fence_hist[idx] = {(u64)(uintptr_t)fence, value, q.executed, is_wait};
+    q.fence_hist_next++;
+}
+
 void gpu_queue_wait_on(ID3D12CommandQueue* queue, ID3D12Fence* fence, u64 value) {
     queue->Wait(fence, value);
+    AcquireSRWLockExclusive(&g_submit_lock);
+    record_fence_op_locked(slot_of(queue), fence, value, true);
+    ReleaseSRWLockExclusive(&g_submit_lock);
 }
 
 // Under the lock, so the signal's place among the queue's submissions is the one noted. Signals of
 // queues without a slot cover nothing: waits on their fences wait for the fence itself.
 void gpu_queue_signal_on(ID3D12CommandQueue* queue, ID3D12Fence* fence, u64 value) {
     AcquireSRWLockExclusive(&g_submit_lock);
-    queue->Signal(fence, value);
     u32 slot = slot_of(queue);
-    if (slot != GPU_NO_QUEUE)
+    u64 prev = fence->GetCompletedValue();
+    if (prev != UINT64_MAX && value < prev)
+        LOG_W("gpu", "queue slot=%u signaled fence 0x%llx backwards: %llu -> %llu", slot,
+              (unsigned long long)(uintptr_t)fence, (unsigned long long)prev, (unsigned long long)value);
+    queue->Signal(fence, value);
+    if (slot != GPU_NO_QUEUE) {
         note_queued_signal(fence, value, slot, g_queues[slot].executed + 1);
+        record_fence_op_locked(slot, fence, value, false);
+    }
     ReleaseSRWLockExclusive(&g_submit_lock);
 }
 
@@ -1246,7 +1299,103 @@ void gpu_dump_queues() {
               "  slot=%u submitted=%llu executed=%llu completed=%llu follows_tiles=%d tiles_waited=%llu", q,
               (unsigned long long)s.submitted, (unsigned long long)s.executed, (unsigned long long)comp,
               (int)s.follows_tiles, (unsigned long long)s.tiles_waited);
+        if (comp < s.executed) {
+            if (s.exec_hist_next > 0) {
+                u32 ecount = s.exec_hist_next < QUEUE_EXEC_HISTORY ? s.exec_hist_next : QUEUE_EXEC_HISTORY;
+                u32 estart = s.exec_hist_next - ecount;
+                for (u32 k = 0; k < ecount; k++) {
+                    const QueueExecOp& op = s.exec_hist[(estart + k) % QUEUE_EXEC_HISTORY];
+                    if (op.number < comp || op.number > comp + 4)
+                        continue;
+                    LOG_I("gpu", "    [E] exec=%llu lists=%u tile_wait=%llu first=0x%llx last=0x%llx",
+                          (unsigned long long)op.number, op.list_count, (unsigned long long)op.tile_wait,
+                          (unsigned long long)op.first_list, (unsigned long long)op.last_list);
+                    if (op.number == comp + 1 && op.first_list &&
+                        TryAcquireSRWLockShared(&g_dred_markers_lock)) {
+                        const DredListMarkers* dm =
+                            find_dred_list((ID3D12GraphicsCommandList*)(uintptr_t)op.first_list, false);
+                        if (dm) {
+                            u32 show = dm->count < 8 ? dm->count : 8;
+                            LOG_I("gpu", "      first_list markers (total=%u, showing first %u):", dm->count,
+                                  show);
+                            for (u32 m = 0; m < show; m++)
+                                LOG_I("gpu", "        #%u: %s", m, dm->entries[m]);
+                            if (dm->count > show) {
+                                char seen[16][48];
+                                u32 seen_count = 0;
+                                for (u32 m = 0; m < dm->count && seen_count < ARRAY_COUNT(seen); m++) {
+                                    const char* e = dm->entries[m];
+                                    const char* paren = strstr(e, " (");
+                                    usize len = paren ? (usize)(paren - e) : strlen(e);
+                                    if (len >= sizeof(seen[0]))
+                                        len = sizeof(seen[0]) - 1;
+                                    bool dup = false;
+                                    for (u32 j = 0; j < seen_count; j++) {
+                                        if (strlen(seen[j]) == len && memcmp(seen[j], e, len) == 0) {
+                                            dup = true;
+                                            break;
+                                        }
+                                    }
+                                    if (!dup) {
+                                        memcpy(seen[seen_count], e, len);
+                                        seen[seen_count][len] = 0;
+                                        LOG_I("gpu", "        unique[%u] first@#%u: %s", seen_count, m, e);
+                                        seen_count++;
+                                    }
+                                }
+                                u32 tail_start = dm->count > 4 ? dm->count - 4 : show;
+                                if (tail_start < show)
+                                    tail_start = show;
+                                for (u32 m = tail_start; m < dm->count; m++)
+                                    LOG_I("gpu", "        tail #%u: %s", m, dm->entries[m]);
+                            }
+                        }
+                        if (op.list_count > 1 && op.last_list && op.last_list != op.first_list) {
+                            const DredListMarkers* dm_last =
+                                find_dred_list((ID3D12GraphicsCommandList*)(uintptr_t)op.last_list, false);
+                            if (dm_last) {
+                                u32 lshow = dm_last->count < 4 ? dm_last->count : 4;
+                                LOG_I("gpu", "      last_list markers (total=%u, showing %u):", dm_last->count,
+                                      lshow);
+                                for (u32 m = 0; m < lshow; m++)
+                                    LOG_I("gpu", "        #%u: %s", m, dm_last->entries[m]);
+                            }
+                        }
+                        ReleaseSRWLockShared(&g_dred_markers_lock);
+                    }
+                }
+            }
+            if (s.fence_hist_next > 0) {
+                u32 count = s.fence_hist_next < QUEUE_FENCE_HISTORY ? s.fence_hist_next : QUEUE_FENCE_HISTORY;
+                u32 start = s.fence_hist_next - count;
+                for (u32 k = 0; k < count; k++) {
+                    const QueueFenceOp& op = s.fence_hist[(start + k) % QUEUE_FENCE_HISTORY];
+                    if (op.after_exec + 1 < comp)
+                        continue;
+                    LOG_I("gpu", "    [%c] fence=0x%llx val=%llu after_exec=%llu", op.is_wait ? 'W' : 'S',
+                          (unsigned long long)op.fence_ptr, (unsigned long long)op.value,
+                          (unsigned long long)op.after_exec);
+                }
+            }
+        }
     }
-    if (locked)
+    if (locked) {
+        u32 interesting = 0;
+        for (u32 i = 0; i < QUEUED_SIGNALS; i++) {
+            const QueuedSignal& s = g_queued_signals[i];
+            if (!s.fence)
+                continue;
+            bool pend = signal_pending(s);
+            u64 fcomp = s.fence->GetCompletedValue();
+            if (pend || fcomp < s.value) {
+                LOG_I("gpu",
+                      "  queued_sig fence=0x%llx val=%llu completed=%llu slot=%u before=%llu pending=%d",
+                      (unsigned long long)(uintptr_t)s.fence, (unsigned long long)s.value,
+                      (unsigned long long)fcomp, s.slot, (unsigned long long)s.before, (int)pend);
+                interesting++;
+            }
+        }
+        LOG_I("gpu", "  queued_signals total=%u interesting=%u", g_queued_signal_count, interesting);
         ReleaseSRWLockShared(&g_submit_lock);
+    }
 }

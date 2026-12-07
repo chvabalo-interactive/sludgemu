@@ -89,6 +89,8 @@ HRESULT console_fence_signal_cpu(ConsoleFence* fence, u64 value);
 ID3D12Fence* console_sync_fence(u64 address);
 // A queue reaches GPU work waiting for the counter at `address` to reach `value` (see fence.cpp).
 void console_counter_wait(u64 address, u64 value);
+// Non-blocking diagnostic dump of console fences and title counters (for fatal crash logs).
+void console_fences_dump();
 
 // The allocation callback lets titles supply console command buffer memory. Recording goes to
 // desktop command lists instead, so it is kept but never called.

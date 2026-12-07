@@ -513,6 +513,7 @@ static LONG CALLBACK vectored_handler(EXCEPTION_POINTERS* ep) {
             gpu_dump_queues();
             gpu_page_tables_dump();
             console_queues_dump();
+            console_fences_dump();
             prof_dump_summary("fatal/watchdog exception");
         }
     }
@@ -529,6 +530,7 @@ static LONG WINAPI unhandled_filter(EXCEPTION_POINTERS* ep) {
         gpu_dump_queues();
         gpu_page_tables_dump();
         console_queues_dump();
+        console_fences_dump();
         prof_dump_summary("UNHANDLED exception");
     }
     write_minidump(ep);
