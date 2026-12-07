@@ -45,6 +45,8 @@ bool gpu_translate_reach(u64 address, u64 reach, GpuAccess access, GpuAddress* o
 // CPU wrote, on the page tables' own queue, which `queue` then waits for, and takes from the CPU the
 // pages GPU work may write. Call right before submitting the title's work.
 void gpu_page_tables_submit(ID3D12CommandQueue* queue);
+// Same as gpu_page_tables_submit, for callers that already called mem_poll_device_writes() before taking a lock.
+void gpu_page_tables_submit_polled(ID3D12CommandQueue* queue);
 
 // The CPU is about to release GPU work waiting on it (a counter store, a fence signal). Titles fill data
 // after submitting the work that reads it, so what the CPU wrote before the release reaches the GPU's
@@ -55,7 +57,7 @@ void gpu_page_tables_release();
 // of it (GPU work may have written their copy), else through a window over title memory if it is one
 // block of it, nothing in it is pending (mem_any_pending) and, for physical memory, its chunk's window
 // is already open. False otherwise (the caller reads title memory itself). For texture uploads.
-bool gpu_translate_current(u64 address, u64 size, GpuAddress* out);
+bool gpu_translate_current(u64 address, u64 size, GpuAddress* out, bool* out_page_table = nullptr);
 
 // Routes title page `address` (window or tiles, as for any access) so that the address directory has it
 // from the next submission on: for pages only translated programs reach (gpu/address_directory.h). False if

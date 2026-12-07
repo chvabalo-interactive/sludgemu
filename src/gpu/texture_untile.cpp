@@ -120,19 +120,35 @@ static void make_params(const ConsoleSubresourceAddressing& a, u32 row_pitch, u3
     memcpy(p.bits + 28, a.bits_z, sizeof(a.bits_z));
 }
 
-bool gpu_untile(ID3D12GraphicsCommandList* list, u64 source, const ConsoleSubresourceAddressing& a, u64 destination,
-                u32 row_pitch, u32 slice_pitch) {
-    if (!ready() || a.base > 0xFFFFFFFFull || a.slice_stride > 0xFFFFFFFFull)
+bool gpu_untile_begin(ID3D12GraphicsCommandList* list) {
+    if (!ready())
+        return false;
+    list->SetComputeRootSignature(g_signature);
+    list->SetPipelineState(g_pipeline);
+    return true;
+}
+
+bool gpu_untile_dispatch(ID3D12GraphicsCommandList* list, u64 source, const ConsoleSubresourceAddressing& a,
+                         u64 destination, u32 row_pitch, u32 slice_pitch, u64* bound_source) {
+    if (a.base > 0xFFFFFFFFull || a.slice_stride > 0xFFFFFFFFull)
         return false;
     UntileParams p;
     make_params(a, row_pitch, slice_pitch, &p);
-    list->SetComputeRootSignature(g_signature);
-    list->SetPipelineState(g_pipeline);
     list->SetComputeRoot32BitConstants(ROOT_PARAMS, sizeof(p) / 4, &p, 0);
-    list->SetComputeRootShaderResourceView(ROOT_SOURCE, source);
+    if (!bound_source || *bound_source != source) {
+        list->SetComputeRootShaderResourceView(ROOT_SOURCE, source);
+        if (bound_source)
+            *bound_source = source;
+    }
     list->SetComputeRootUnorderedAccessView(ROOT_DESTINATION, destination);
     list->Dispatch((p.units + 63) / 64, a.height, a.depth);
     return true;
+}
+
+bool gpu_untile(ID3D12GraphicsCommandList* list, u64 source, const ConsoleSubresourceAddressing& a, u64 destination,
+                u32 row_pitch, u32 slice_pitch) {
+    return gpu_untile_begin(list) &&
+           gpu_untile_dispatch(list, source, a, destination, row_pitch, slice_pitch, nullptr);
 }
 
 bool gpu_retile(ID3D12GraphicsCommandList* list, D3D12_GPU_DESCRIPTOR_HANDLE view, bool float_view,

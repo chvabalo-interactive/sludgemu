@@ -742,7 +742,7 @@ static bool keep_source(TextureUploadSources* sources, ID3D12Resource* resource)
 // window: each mip is a footprint at its offset and pitch in the console layout. False (nothing
 // recorded) if the layout isn't one copies can take.
 static bool copy_from_title_memory(ID3D12GraphicsCommandList8* list, ConsoleResource* r, u64 size,
-                                   TextureUploadSources* sources) {
+                                   TextureUploadSources* sources, bool* used_pt) {
     const D3D12_RESOURCE_DESC1& d = r->desc;
     if (d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D || d.DepthOrArraySize != 1)
         return false;
@@ -758,7 +758,8 @@ static bool copy_from_title_memory(ID3D12GraphicsCommandList8* list, ConsoleReso
     const ConsolePlaneLayout& p = layout.planes[0];
     bool unrestricted = unrestricted_copy_pitch();
     GpuAddress window;
-    if (!gpu_translate_current(r->gpu_address, size, &window))
+    bool is_pt = false;
+    if (!gpu_translate_current(r->gpu_address, size, &window, &is_pt))
         return false; // not one block of memory for the GPU
     for (u32 m = r->first_mip; m < layout.mip_levels; m++) {
         u64 at = window.offset + p.base_offset + p.mips[m].offset;
@@ -771,6 +772,8 @@ static bool copy_from_title_memory(ID3D12GraphicsCommandList8* list, ConsoleReso
     ID3D12Resource* texture = console_resource_desktop(r, &unused, GPU_READ);
     if (!texture || sources->count + 2 >= TEXTURE_UPLOAD_SOURCES)
         return false;
+    if (used_pt && is_pt)
+        *used_pt = true;
     keep_source(sources, window.buffer);
     keep_source(sources, texture);
     texture_barrier(list, texture, true);
@@ -1386,7 +1389,7 @@ static void submit_tile_changes() {
 }
 
 static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSources* sources, GpuRing* scratch,
-                           GpuRing* staging);
+                           GpuRing* staging, bool* used_pt = nullptr);
 
 bool texture_sync_record(u32 slot, u64* number, ID3D12GraphicsCommandList8* list,
                          TextureUploadSources* sources, GpuRing* scratch, GpuRing* staging) {
@@ -1397,7 +1400,7 @@ bool texture_sync_record(u32 slot, u64* number, ID3D12GraphicsCommandList8* list
     AcquireSRWLockExclusive(&g_sync.lock);
     issue_unmaps(); // before the uploads, whose mappings may map such a group again
     unmap_removed();
-    bool recorded = g_sync.dirty && record_uploads(list, sources, scratch, staging);
+    bool recorded = g_sync.dirty && record_uploads(list, sources, scratch, staging, nullptr);
     submit_tile_changes();
     drop_unmaps();
     // Numbered before other threads go on: memory of a texture let go of meanwhile (texture_sync_remove
@@ -1429,7 +1432,8 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, ID3D1
     issue_unmaps(); // before the uploads, whose mappings may map such a group again
     unmap_removed();
     u64 ts3 = prof ? prof_now_qpc() : 0;
-    bool recorded = g_sync.dirty && record_uploads(list, sources, scratch, staging);
+    bool used_pt = false;
+    bool recorded = g_sync.dirty && record_uploads(list, sources, scratch, staging, &used_pt);
     u64 ts4 = prof ? prof_now_qpc() : 0;
     submit_tile_changes(); // on the same queue: the mappings run before the uploads
     drop_unmaps();
@@ -1440,6 +1444,13 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, ID3D1
     // waits for the lock) is retired against a point that includes these uploads. No number is reserved
     // ahead: the queue has other users, whose submissions would be counted before an unfinished one.
     if (recorded || sources->count) {
+        if (recorded && used_pt) {
+            u64 pt0 = prof ? prof_now_qpc() : 0;
+            gpu_page_tables_submit_polled(queue);
+            if (prof)
+                prof_record(PROF_UPLOADS_PT_SUBMIT, prof_qpc_to_us(prof_now_qpc() - pt0), 0, "d3d12",
+                            "UploadsPTSubmit");
+        }
         ID3D12CommandList* lists[1] = {list};
         *number = gpu_queue_execute(queue, slot, recorded ? 1 : 0, lists);
     }
@@ -1457,9 +1468,10 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, ID3D1
 // Records the uploads of marked textures into `list`, mapping reserved textures' tiles on the way.
 // Returns whether anything was recorded. Sync lock held.
 static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSources* sources, GpuRing* scratch,
-                           GpuRing* staging) {
+                           GpuRing* staging, bool* used_pt) {
     bool prof = prof_enabled();
     u64 r0 = prof ? prof_now_qpc() : 0;
+    u64 scan_res = 0, scan_tiles = 0, scan_trans = 0, scan_watch = 0;
     Load loads[MAX_UPLOADS];
     u32 load_count = 0, copy_count = 0, watch_count = 0;
     u64 total = 0, staged_total = 0;
@@ -1517,7 +1529,7 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
         bool zero_fill = !any_mapped && urgent && !e.loaded && !e.resource->reserved;
         if (traced)
             trace_contents(full ? "loading (or deferred)" : "loading", e);
-        if (mapped && e.linear && copy_from_title_memory(list, e.resource, e.end - e.start, sources)) {
+        if (mapped && e.linear && copy_from_title_memory(list, e.resource, e.end - e.start, sources, used_pt)) {
             if (traced)
                 LOG_I("d3d12", "texture trace: %p copied from title memory", (void*)e.resource);
             push_watch_op(&watch_count, e.start, e.end - e.start);
@@ -1542,14 +1554,21 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
         if (!any_mapped && !zero_fill) {
             // Nothing to read yet: pages arrive with a later mapping, which marks it again. Tiles of
             // memory the title unmapped go now.
-            if (e.tiles)
+            if (e.tiles) {
+                u64 t0 = prof ? prof_now_qpc() : 0;
                 update_tiles(sources, e, e.resource->texture, false, false);
+                if (prof)
+                    scan_tiles += prof_now_qpc() - t0;
+            }
             continue;
         }
+        u64 t_res = prof ? prof_now_qpc() : 0;
         u64 unused;
         ID3D12Resource* texture = console_resource_desktop(e.resource, &unused, GPU_READ);
         if (texture && !e.addressing)
             e.addressing = make_addressing(e.resource, subresources);
+        if (prof)
+            scan_res += prof_now_qpc() - t_res;
         if (!texture || !e.addressing) {
             if (traced)
                 LOG_I("d3d12", "texture trace: %p can't be loaded (%s)", (void*)e.resource,
@@ -1558,9 +1577,14 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
         }
         const u32* mapped_subresources = nullptr;
         if (e.resource->reserved) {
+            u64 t_tiles = prof ? prof_now_qpc() : 0;
             if (!e.tiles)
                 e.tiles = make_tiles(e, texture);
-            if (!e.tiles || !update_tiles(sources, e, texture, mapped, any_mapped, bm_ptr, bm_base, bm_pages)) {
+            bool tiles_ok =
+                e.tiles && update_tiles(sources, e, texture, mapped, any_mapped, bm_ptr, bm_base, bm_pages);
+            if (prof)
+                scan_tiles += prof_now_qpc() - t_tiles;
+            if (!tiles_ok) {
                 if (traced)
                     LOG_I("d3d12", "texture trace: %p has no tile with memory", (void*)e.resource);
                 continue;
@@ -1584,7 +1608,14 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
             InterlockedIncrement(&g_sync.zero_filled);
         // The GPU's copy where the page tables hold one (GPU work may have written it), else title memory
         // (staged: unmapped memory reads zeros there).
-        if (any_mapped && gpu_translate_current(e.start, e.end - e.start, &window)) {
+        bool is_pt = false;
+        u64 t_tr = prof ? prof_now_qpc() : 0;
+        bool has_window = any_mapped && gpu_translate_current(e.start, e.end - e.start, &window, &is_pt);
+        if (prof)
+            scan_trans += prof_now_qpc() - t_tr;
+        if (has_window) {
+            if (used_pt && is_pt)
+                *used_pt = true;
             keep_source(sources, window.buffer);
             loads[load_count++] = {
                 &e, texture, window.desktop_address, NOT_STAGED, 0, e.end - e.start, copy_count, count};
@@ -1599,8 +1630,12 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
     }
     g_sync.dirty_list_count = kept;
     // Arm write watches in one batch before reading title memory (mem_copy_mapped) or executing GPU copies.
-    if (watch_count)
+    if (watch_count) {
+        u64 t_w = prof ? prof_now_qpc() : 0;
         mem_watch_and_take_batch(s_watch_ops, watch_count, 0, nullptr);
+        if (prof)
+            scan_watch += prof_now_qpc() - t_w;
+    }
     u64 r1 = prof ? prof_now_qpc() : 0;
     u64 base = 0, staged_base = 0;
     if (load_count && (!gpu_ring_alloc(scratch, total, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, &base) ||
@@ -1613,6 +1648,14 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
     if (!load_count) {
         if (prof) {
             prof_record(PROF_TS_REC_SCAN, prof_qpc_to_us(r1 - r0), 0);
+            if (scan_res)
+                prof_record(PROF_TS_SCAN_RES, prof_qpc_to_us(scan_res));
+            if (scan_tiles)
+                prof_record(PROF_TS_SCAN_TILES, prof_qpc_to_us(scan_tiles));
+            if (scan_trans)
+                prof_record(PROF_TS_SCAN_TRANS, prof_qpc_to_us(scan_trans));
+            if (scan_watch)
+                prof_record(PROF_TS_SCAN_WATCH, prof_qpc_to_us(scan_watch));
             prof_record(PROF_TS_REC_STAGE, prof_qpc_to_us(r_alloc - r1), total + staged_total);
             prof_record(PROF_TS_REC_ALLOC, prof_qpc_to_us(r_alloc - r1), total + staged_total);
         }
@@ -1635,45 +1678,135 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
     }
     u64 r_copy = prof ? prof_now_qpc() : 0;
 
-    // Detile everything into the ring, then copy it into the textures.
+    // Detile everything into the ring (setting pipeline/root-signature once), then copy into textures.
     scratch_barrier(list, scratch->buffer, D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_ACCESS_NO_ACCESS,
                     D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
-    for (u32 l = 0; l < load_count; l++) {
-        const Load& ld = loads[l];
-        u32 mips = desktop_mips(ld.entry->resource);
-        for (u32 k = 0; k < ld.count; k++) {
-            const SubresourceCopy& c = s_copies[ld.first + k];
-            ConsoleSubresourceAddressing a = ld.entry->addressing[c.slice * mips + c.mip];
-            a.base -= ld.span_start; // the source starts there (staged_span starts at or before the base)
-            gpu_untile(list, ld.source, a, scratch->address + base + c.offset, (u32)c.row_pitch,
-                       (u32)c.slice_pitch);
+    if (gpu_untile_begin(list)) {
+        u64 bound_source = 0;
+        for (u32 l = 0; l < load_count; l++) {
+            const Load& ld = loads[l];
+            u32 mips = desktop_mips(ld.entry->resource);
+            for (u32 k = 0; k < ld.count; k++) {
+                const SubresourceCopy& c = s_copies[ld.first + k];
+                ConsoleSubresourceAddressing a = ld.entry->addressing[c.slice * mips + c.mip];
+                a.base -= ld.span_start; // the source starts there (staged_span starts at or before the base)
+                gpu_untile_dispatch(list, ld.source, a, scratch->address + base + c.offset, (u32)c.row_pitch,
+                                    (u32)c.slice_pitch, &bound_source);
+            }
         }
     }
-    scratch_barrier(list, scratch->buffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_SYNC_COPY,
-                    D3D12_BARRIER_ACCESS_COPY_SOURCE);
-    for (u32 l = 0; l < load_count; l++) {
-        const Load& ld = loads[l];
-        const D3D12_RESOURCE_DESC1& d = ld.entry->resource->desc;
-        u32 mips = desktop_mips(ld.entry->resource);
-        texture_barrier(list, ld.texture, true);
-        for (u32 k = 0; k < ld.count; k++) {
-            const SubresourceCopy& c = s_copies[ld.first + k];
-            D3D12_TEXTURE_COPY_LOCATION dst = {ld.texture, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
-            dst.SubresourceIndex = c.mip + c.slice * mips;
-            D3D12_TEXTURE_COPY_LOCATION src = {scratch->buffer, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
-            src.PlacedFootprint.Offset = base + c.offset;
-            src.PlacedFootprint.Footprint = {format_desktop_resource(d.Format), c.width, c.height, c.depth,
-                                             (UINT)c.row_pitch};
-            list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    bool has_dup_tex = false;
+    for (u32 l = 1; l < load_count && !has_dup_tex; l++) {
+        for (u32 j = 0; j < l; j++) {
+            if (loads[l].texture == loads[j].texture) {
+                has_dup_tex = true;
+                break;
+            }
         }
-        texture_barrier(list, ld.texture, false);
     }
-    scratch_barrier(list, scratch->buffer, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_SOURCE,
-                    D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_ACCESS_NO_ACCESS);
+    if (!has_dup_tex) {
+        D3D12_BUFFER_BARRIER pre_buf = {D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                                        D3D12_BARRIER_SYNC_COPY,
+                                        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                                        D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                                        scratch->buffer,
+                                        0,
+                                        UINT64_MAX};
+        D3D12_TEXTURE_BARRIER tex_barriers[MAX_UPLOADS];
+        for (u32 l = 0; l < load_count; l++) {
+            D3D12_TEXTURE_BARRIER& b = tex_barriers[l];
+            b = {};
+            b.SyncBefore = D3D12_BARRIER_SYNC_ALL;
+            b.SyncAfter = D3D12_BARRIER_SYNC_COPY;
+            b.AccessBefore = D3D12_BARRIER_ACCESS_COMMON;
+            b.AccessAfter = D3D12_BARRIER_ACCESS_COPY_DEST;
+            b.LayoutBefore = D3D12_BARRIER_LAYOUT_COMMON;
+            b.LayoutAfter = D3D12_BARRIER_LAYOUT_COMMON;
+            b.pResource = loads[l].texture;
+            b.Subresources.IndexOrFirstMipLevel = 0xFFFFFFFF;
+        }
+        D3D12_BARRIER_GROUP pre_groups[2] = {};
+        pre_groups[0].Type = D3D12_BARRIER_TYPE_BUFFER;
+        pre_groups[0].NumBarriers = 1;
+        pre_groups[0].pBufferBarriers = &pre_buf;
+        pre_groups[1].Type = D3D12_BARRIER_TYPE_TEXTURE;
+        pre_groups[1].NumBarriers = load_count;
+        pre_groups[1].pTextureBarriers = tex_barriers;
+        list->Barrier(2, pre_groups);
+
+        for (u32 l = 0; l < load_count; l++) {
+            const Load& ld = loads[l];
+            const D3D12_RESOURCE_DESC1& d = ld.entry->resource->desc;
+            u32 mips = desktop_mips(ld.entry->resource);
+            DXGI_FORMAT fmt = format_desktop_resource(d.Format);
+            for (u32 k = 0; k < ld.count; k++) {
+                const SubresourceCopy& c = s_copies[ld.first + k];
+                D3D12_TEXTURE_COPY_LOCATION dst = {ld.texture, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+                dst.SubresourceIndex = c.mip + c.slice * mips;
+                D3D12_TEXTURE_COPY_LOCATION src = {scratch->buffer, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+                src.PlacedFootprint.Offset = base + c.offset;
+                src.PlacedFootprint.Footprint = {fmt, c.width, c.height, c.depth, (UINT)c.row_pitch};
+                list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+            }
+        }
+
+        D3D12_BUFFER_BARRIER post_buf = {D3D12_BARRIER_SYNC_COPY,
+                                         D3D12_BARRIER_SYNC_NONE,
+                                         D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                                         D3D12_BARRIER_ACCESS_NO_ACCESS,
+                                         scratch->buffer,
+                                         0,
+                                         UINT64_MAX};
+        for (u32 l = 0; l < load_count; l++) {
+            D3D12_TEXTURE_BARRIER& b = tex_barriers[l];
+            b.SyncBefore = D3D12_BARRIER_SYNC_COPY;
+            b.SyncAfter = D3D12_BARRIER_SYNC_ALL;
+            b.AccessBefore = D3D12_BARRIER_ACCESS_COPY_DEST;
+            b.AccessAfter = D3D12_BARRIER_ACCESS_COMMON;
+        }
+        D3D12_BARRIER_GROUP post_groups[2] = {};
+        post_groups[0].Type = D3D12_BARRIER_TYPE_BUFFER;
+        post_groups[0].NumBarriers = 1;
+        post_groups[0].pBufferBarriers = &post_buf;
+        post_groups[1].Type = D3D12_BARRIER_TYPE_TEXTURE;
+        post_groups[1].NumBarriers = load_count;
+        post_groups[1].pTextureBarriers = tex_barriers;
+        list->Barrier(2, post_groups);
+    } else {
+        scratch_barrier(list, scratch->buffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_SYNC_COPY,
+                        D3D12_BARRIER_ACCESS_COPY_SOURCE);
+        for (u32 l = 0; l < load_count; l++) {
+            const Load& ld = loads[l];
+            const D3D12_RESOURCE_DESC1& d = ld.entry->resource->desc;
+            u32 mips = desktop_mips(ld.entry->resource);
+            texture_barrier(list, ld.texture, true);
+            for (u32 k = 0; k < ld.count; k++) {
+                const SubresourceCopy& c = s_copies[ld.first + k];
+                D3D12_TEXTURE_COPY_LOCATION dst = {ld.texture, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+                dst.SubresourceIndex = c.mip + c.slice * mips;
+                D3D12_TEXTURE_COPY_LOCATION src = {scratch->buffer, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+                src.PlacedFootprint.Offset = base + c.offset;
+                src.PlacedFootprint.Footprint = {format_desktop_resource(d.Format), c.width, c.height, c.depth,
+                                                 (UINT)c.row_pitch};
+                list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+            }
+            texture_barrier(list, ld.texture, false);
+        }
+        scratch_barrier(list, scratch->buffer, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                        D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_ACCESS_NO_ACCESS);
+    }
     if (prof) {
         u64 r2 = prof_now_qpc();
         prof_record(PROF_TS_REC_SCAN, prof_qpc_to_us(r1 - r0), load_count);
+        if (scan_res)
+            prof_record(PROF_TS_SCAN_RES, prof_qpc_to_us(scan_res));
+        if (scan_tiles)
+            prof_record(PROF_TS_SCAN_TILES, prof_qpc_to_us(scan_tiles));
+        if (scan_trans)
+            prof_record(PROF_TS_SCAN_TRANS, prof_qpc_to_us(scan_trans));
+        if (scan_watch)
+            prof_record(PROF_TS_SCAN_WATCH, prof_qpc_to_us(scan_watch));
         prof_record(PROF_TS_REC_STAGE, prof_qpc_to_us(r2 - r1), total + staged_total);
         prof_record(PROF_TS_REC_ALLOC, prof_qpc_to_us(r_alloc - r1), total + staged_total);
         prof_record(PROF_TS_REC_COPY, prof_qpc_to_us(r_copy - r_alloc), staged_total);
