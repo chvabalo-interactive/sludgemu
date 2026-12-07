@@ -610,7 +610,7 @@ void texture_sync_init() {
     g_sync.tile_queue = gpu_tile_queue(); // (logged if there is none: textures are whole then)
     g_sync.tile_slot = gpu_tile_queue_slot();
     mem_add_mapping_listener(on_mapping_changed);
-    mem_add_write_listener(on_written);
+    mem_add_write_listener(on_written, 0);
 }
 
 static bool unmaps_due();

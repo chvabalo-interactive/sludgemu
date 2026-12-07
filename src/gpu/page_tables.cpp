@@ -2046,7 +2046,7 @@ void gpu_page_tables_init() {
     for (u32 i = 0; i < g_pt.frame_count; i++)
         g_pt.frames[i].tile = GPU_NO_TILE;
     mem_add_mapping_listener(on_mapping_changed);
-    mem_add_write_listener(on_written);
+    mem_add_write_listener(on_written, WATCH_CLIENT);
     mem_set_taken_listener(on_taken);
     mem_set_frames_freed_listener(on_frames_freed);
     mem_set_gpu_protection_listener(on_gpu_protection_changed);

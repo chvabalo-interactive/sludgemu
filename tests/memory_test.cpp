@@ -1584,6 +1584,105 @@ static void test_mapped_pages_and_direct_copy() {
     mem_set_taken_listener(nullptr);
 }
 
+static struct {
+    u32 ended;
+    u32 dropped;
+    u32 device;
+    u64 last_base;
+    u64 last_size;
+    u32 exact_page_count;
+} g_client_test[2];
+
+static void on_write_client0(u64 base, u64 size, MemWriteKind kind) {
+    if (kind == MEM_WATCH_ENDED) {
+        g_client_test[0].ended++;
+        g_client_test[0].last_base = base;
+        g_client_test[0].last_size = size;
+    } else if (kind == MEM_WATCH_DROPPED) {
+        g_client_test[0].dropped++;
+    } else {
+        g_client_test[0].device++;
+    }
+}
+
+static void on_write_client1(u64 base, u64 size, MemWriteKind kind) {
+    if (kind == MEM_WATCH_ENDED) {
+        g_client_test[1].ended++;
+        g_client_test[1].last_base = base;
+        g_client_test[1].last_size = size;
+        if (size == PAGE)
+            g_client_test[1].exact_page_count++;
+    } else if (kind == MEM_WATCH_DROPPED) {
+        g_client_test[1].dropped++;
+    } else {
+        g_client_test[1].device++;
+    }
+}
+
+static void test_write_listener_client_and_many_reports() {
+    memset(g_client_test, 0, sizeof(g_client_test));
+    mem_add_write_listener(on_write_client0, 0);
+    mem_add_write_listener(on_write_client1, 1);
+
+    // 1. Client isolation: client 0 arms a 16-page (1 MiB) watch, client 1 arms a 1-page watch on page 0.
+    // Writing 1 byte to page 0 must deliver only client 0's 1 MiB report to client 0 and only client 1's
+    // 64 KiB report to client 1 (zero cross-client contamination).
+    u8* range = (u8*)mem_alloc_virtual(nullptr, 80 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE,
+                                       {0, 0, 0}, MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS, 0);
+    CHECK(range != nullptr);
+    if (range) {
+        mem_watch_writes(range, 16 * PAGE, 0);
+        mem_watch_writes(range, PAGE, 1);
+        range[0] = 0x42;
+        CHECK(g_client_test[0].ended == 1 && g_client_test[0].last_base == (u64)range &&
+              g_client_test[0].last_size == 16 * PAGE);
+        CHECK(g_client_test[1].ended == 1 && g_client_test[1].last_base == (u64)range &&
+              g_client_test[1].last_size == PAGE);
+
+        // 2. Device writes reach all listeners regardless of client filter.
+        HANDLE ev = CreateEventW(nullptr, TRUE, TRUE, nullptr);
+        CHECK(ev != nullptr);
+        if (ev) {
+            MemSpan sp = {(u64)range, PAGE, false};
+            mem_expect_device_writes(ev, &sp, 1);
+            mem_poll_device_writes();
+            CHECK(g_client_test[0].device == 1 && g_client_test[1].device == 1);
+        }
+
+        // 3. Unlimited exact reporting (> 64 watches, exercising inline + heap spill in ReportList):
+        // arm 80 distinct 64 KiB watches for client 1 and end all of them in one mem_end_write_watches.
+        memset(g_client_test, 0, sizeof(g_client_test));
+        for (u32 i = 0; i < 80; i++)
+            mem_watch_writes(range + (u64)i * PAGE, PAGE, 1);
+        mem_end_write_watches(range, 80 * PAGE);
+        CHECK(g_client_test[0].ended == 0);
+        CHECK(g_client_test[1].ended == 80 && g_client_test[1].exact_page_count == 80);
+        for (u32 i = 0; i < 80; i++)
+            CHECK(page_writable(range + (u64)i * PAGE));
+        CHECK(mem_release(range));
+    }
+
+    // 4. Dropped watches are also client-scoped on placeholder remaps.
+    u64 pfns[2] = {};
+    CHECK(mem_physical_alloc(2, pfns));
+    u8* ph = (u8*)mem_reserve_placeholder(2 * PAGE, {0, 0, 0}, MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS,
+                                          PAGE_READWRITE, 0);
+    CHECK(ph != nullptr);
+    if (ph) {
+        CHECK(mem_map_physical(ph, 1, &pfns[0]));
+        ph[0] = 1;
+        memset(g_client_test, 0, sizeof(g_client_test));
+        mem_watch_writes(ph, PAGE, 1);
+        CHECK(mem_map_physical(ph, 1, &pfns[1])); // remapping drops client 1's watch only
+        CHECK(g_client_test[0].dropped == 0 && g_client_test[1].dropped == 1);
+        CHECK(mem_release(ph));
+    }
+    mem_physical_free(2, pfns);
+
+    mem_remove_write_listener(on_write_client0);
+    mem_remove_write_listener(on_write_client1);
+}
+
 void test_xapu_decode();
 void test_xapu_convert();
 void test_xdsp();
@@ -1658,6 +1757,7 @@ int main(int argc, char** argv) {
     test_frame_aliases_many();
     test_watch_hash_and_va_index();
     test_mapped_pages_and_direct_copy();
+    test_write_listener_client_and_many_reports();
     test_device_writes();
     test_shared_tiles();
     test_tile_classes();

@@ -226,8 +226,11 @@ enum MemWriteKind {
     MEM_DEVICE_WROTE_FRAMES, // a device finished writing page frames: `size` bytes from the frame with page
                              // number `base` (a frame span, see MemSpan), wherever they show
 };
+#define MEM_WRITE_ALL_CLIENTS 0xFFFFFFFFu
 typedef void (*MemWriteListener)(u64 base, u64 size, MemWriteKind kind); // called without memory locks held
-void mem_add_write_listener(MemWriteListener listener);
+// When `client != MEM_WRITE_ALL_CLIENTS`, MEM_WATCH_ENDED and MEM_WATCH_DROPPED are delivered only for
+// watches armed by that `client`; MEM_DEVICE_WROTE / MEM_DEVICE_WROTE_FRAMES are always delivered.
+void mem_add_write_listener(MemWriteListener listener, u32 client = MEM_WRITE_ALL_CLIENTS);
 void mem_remove_write_listener(MemWriteListener listener);
 void mem_watch_writes(const void* base, u64 size, u32 client = 0);
 

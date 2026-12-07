@@ -1279,7 +1279,7 @@ void console_descriptor_heap_init() {
     ID3D12Device13* device = gpu_device();
     for (u32 t = 0; t < D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES; t++)
         g_desktop_stride[t] = device->GetDescriptorHandleIncrementSize((D3D12_DESCRIPTOR_HEAP_TYPE)t);
-    mem_add_write_listener(on_heap_written);
+    mem_add_write_listener(on_heap_written, HEAP_WATCH_CLIENT);
     D3D12_FEATURE_DATA_D3D12_OPTIONS19 o19 = {};
     if (SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS19, &o19, sizeof(o19)))) {
         if (o19.MaxViewDescriptorHeapSize > g_max_visible_resources)
