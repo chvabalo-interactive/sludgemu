@@ -2550,7 +2550,8 @@ static bool emit_swizzle(Translator& t, const RdnaInst& in, u32 offset) {
     } else if (offset >= 0xc000u) {
         u32 rotate = (offset >> 5) & 31u;
         u32 delta = offset & 0x0400u ? 32u - rotate : rotate;
-        emit(t, "i_ = (i_ + %uu) & 31u;", delta);
+        // Preserve the original lane's masked bits, filling the others from the rotated lane.
+        emit(t, "i_ = (i_ & %uu) | ((i_ + %uu) & %uu);", mask, delta, 31u ^ mask);
     } else if (offset & 0x8000u) {
         emit(t, "i_ = (i_ & ~3u) | ((%uu >> ((i_ & 3u) * 2u)) & 3u);", offset & 255u);
     } else {
@@ -2890,10 +2891,6 @@ static bool emit_lds(Translator& t, const RdnaInst& in) {
                        addr, offset));
         return true;
     case OP_DS_SWIZZLE_B32:
-        if (offset >= 0xc000u && offset < 0xe000u && (offset & 31u)) {
-            translator_fail(t, "ds_swizzle_b32 with masked rotation at 0x%x", in.offset);
-            return false;
-        }
         return emit_swizzle(t, in, offset);
     default:
         translator_fail(t, "unsupported %s", rdna_op_name(in.op));

@@ -723,10 +723,9 @@ static void test_cross_lane(IrModule* ir, IrShaderDesc* desc, TranslatedShader* 
     CHECK(shader_translate(k_swizzle, sizeof(k_swizzle), wave64_info(), {32, 32}, &hlsl));
     CHECK(strstr(hlsl.hlsl.data, "g_lds[") == nullptr);
     u32 masked[] = {0xd8d4c021, 0x04000000, STORE_V4, END};
-    CHECK(!translate(ir, masked, sizeof(masked), true, desc, out, dump));
-    CHECK(strstr(out->error, "masked rotation") != nullptr);
-    CHECK(!shader_translate(masked, sizeof(masked), wave64_info(), {32, 32}, &hlsl));
-    CHECK(strstr(hlsl.error, "masked rotation") != nullptr);
+    CHECK(translate(ir, masked, sizeof(masked), true, desc, out, dump));
+    CHECK(count(*dump, "waveReadLaneAt") == 2);
+    CHECK(shader_translate(masked, sizeof(masked), wave64_info(), {32, 32}, &hlsl));
     hlsl.hlsl.release();
     CHECK(!translate_with(ir, k_gds_append, sizeof(k_gds_append), lds, true, desc, out, dump));
     CHECK(strstr(out->error, "GDS access") != nullptr);

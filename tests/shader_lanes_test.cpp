@@ -722,6 +722,36 @@ static const u32 k_swizzle_program[] = {
     0xe0701400, 0x80000502, // store region 4
     0xd8d4ffff, 0x05000001, // ds_swizzle_b32 v5, v1, FFT 31
     0xe0701500, 0x80000502, // store region 5
+    0xd8d4c021, 0x05000001, // rotate left one, preserve bit 0
+    0xe0701600, 0x80000502,
+    0xd8d4c421, 0x05000001, // rotate right one, preserve bit 0
+    0xe0701700, 0x80000502,
+    0xd8d4c023, 0x05000001, // rotate left one, preserve bits 0 and 1
+    0xe0701800, 0x80000502,
+    0xd8d4d821, 0x05000001, // same as 0xc021 (ignored bits 11 and 12)
+    0xe0701900, 0x80000502,
+    0x4a080281,             // v4 = lane + 1, before the in-place masked rotation
+    0x92fe9d86,             // lanes 29-34
+    0xd8d4c021, 0x04000004,
+    0xbefe04c1,
+    0xe0701a00, 0x80000402,
+    0xbf810000,
+};
+
+// The wave32 program uses only the low lane count and 32-bit writes to EXEC.
+static const u32 k_swizzle32_program[] = {
+    0xbe8203c1, 0xbe830380,
+    0xd7650001, 0x020100c1, // v_mbcnt_lo: v1 = lane
+    0x34040282,             // v2 = byte address
+    0xd8d4c021, 0x05000001, 0xe0701600, 0x80000502,
+    0xd8d4c421, 0x05000001, 0xe0701700, 0x80000502,
+    0xd8d4c023, 0x05000001, 0xe0701800, 0x80000502,
+    0xd8d4d821, 0x05000001, 0xe0701900, 0x80000502,
+    0x4a080281,             // v4 = lane + 1
+    0xbefe03ff, 0xe0000000, // s_mov_b32 exec_lo, lanes 29-31
+    0xd8d4c021, 0x04000004, // in-place, with an EXEC-off source for lane 31
+    0xbefe03c1,             // s_mov_b32 exec_lo, -1
+    0xe0701a00, 0x80000402,
     0xbf810000,
 };
 
@@ -2472,9 +2502,23 @@ static u32 swizzle_at(const void*, u32 n) {
     }
     case 5:
         return lane;
+    case 6:
+    case 9:
+        return lane & 1u ? half | ((lane + 2) % 32) : lane;
+    case 7:
+        return lane & 1u ? lane : half | ((lane + 30) % 32);
+    case 8:
+        return (lane & 3u) == 3u ? half | ((lane + 4) % 32) : lane;
+    case 10: {
+        static const u8 k_partial[] = {32, 31, 0, 33, 0, 35}; // lanes 29..34
+        return lane < 29 || lane > 34 ? lane + 1 : k_partial[lane - 29];
+    }
     default:
         return UNWRITTEN;
     }
+}
+static u32 swizzle32_at(const void* context, u32 n) {
+    return n / 64 >= 6 && n % 64 < 32 ? swizzle_at(context, n) : UNWRITTEN;
 }
 static u32 wrap_at(const void*, u32 n) {
     return wrap_expected(n / 64, n % 64);
@@ -3613,6 +3657,8 @@ void test_shader_lanes() {
          nullptr},
         {"ds_swizzle_b32", k_swizzle_program, sizeof(k_swizzle_program), compute_info(64, 0), swizzle_at,
          nullptr},
+        {"ds_swizzle_b32 wave32", k_swizzle32_program, sizeof(k_swizzle32_program), flow32,
+         swizzle32_at, nullptr},
         {"program M", k_wrap_program, sizeof(k_wrap_program), compute_info(64, 0), wrap_at, nullptr, true},
         {"program N", k_lds_signed_program, sizeof(k_lds_signed_program), compute_info(64, 1024),
          lds_signed_at, nullptr},
