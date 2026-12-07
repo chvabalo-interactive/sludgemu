@@ -120,7 +120,7 @@ bool gpu_ring_alloc(GpuRing* r, u64 bytes, u64 alignment, u64* offset) {
     // Non-blocking internal queues (page tables, tile queue) never wait on title queues, so waiting for
     // their oldest in-flight submission before growing past soft_cap avoids multi-GiB upload rings and
     // CreateCommittedResource stalls on 16 GiB hosts without any deadlock risk.
-    if (r->soft_cap && r->space.size >= r->soft_cap) {
+    if (r->soft_cap && (r->space.size >= r->soft_cap || ring_space_in_use(&r->space) + bytes > r->soft_cap)) {
         while (r->space.count && r->space.uses[r->space.first].submission) {
             u64 oldest = r->space.uses[r->space.first].submission;
             gpu_queue_wait(r->slot, oldest);
