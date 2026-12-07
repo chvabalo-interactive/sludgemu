@@ -656,8 +656,23 @@ static void copy_to_placed_views(ConsoleCommandList* self, void* dst, const Plac
     }
 }
 
+struct ClBucketScope {
+    ConsoleCommandList* list;
+    ClProfBucket bucket;
+    u64 t0;
+    ClBucketScope(ConsoleCommandList* l, ClProfBucket b)
+        : list(l), bucket(b), t0(prof_enabled() ? prof_now_qpc() : 0) {}
+    ~ClBucketScope() {
+        if (t0) {
+            list->prof_ticks[bucket] += prof_now_qpc() - t0;
+            list->prof_counts[bucket]++;
+        }
+    }
+};
+
 static void WINAPI list_copy_buffer_region(ConsoleCommandList* self, void* dst, UINT64 dst_offset, void* src,
                                            UINT64 src_offset, UINT64 size) {
+    ClBucketScope prof_scope(self, CL_PROF_OTHER_CMD);
     list_end_indirect_batch(self);
     u64 dst_base, src_base;
     ID3D12Resource* d = list_resource(dst, &dst_base, GPU_WRITE);
@@ -694,6 +709,7 @@ static bool copy_location(const D3D12_TEXTURE_COPY_LOCATION* in, D3D12_TEXTURE_C
 static void WINAPI list_copy_texture_region(ConsoleCommandList* self, const D3D12_TEXTURE_COPY_LOCATION* dst,
                                             UINT x, UINT y, UINT z, const D3D12_TEXTURE_COPY_LOCATION* src,
                                             const D3D12_BOX* box) {
+    ClBucketScope prof_scope(self, CL_PROF_OTHER_CMD);
     D3D12_TEXTURE_COPY_LOCATION d, s;
     list_end_indirect_batch(self);
     if (!copy_location(dst, &d, GPU_WRITE) || !copy_location(src, &s, GPU_READ)) {
@@ -710,6 +726,7 @@ static void WINAPI list_copy_texture_region(ConsoleCommandList* self, const D3D1
 }
 
 static void WINAPI list_copy_resource(ConsoleCommandList* self, void* dst, void* src) {
+    ClBucketScope prof_scope(self, CL_PROF_OTHER_CMD);
     list_end_indirect_batch(self);
     ConsoleResource* dr = (ConsoleResource*)dst;
     u64 dst_base, src_base;
@@ -848,6 +865,7 @@ static void WINAPI list_atomic_copy_buffer_uint64(ConsoleCommandList* self, void
 
 static void WINAPI list_copy_memory_to_memory_x(ConsoleCommandList* self, UINT64 dst, UINT64 src, UINT64 size,
                                                 UINT) {
+    ClBucketScope prof_scope(self, CL_PROF_OTHER_CMD);
     list_end_indirect_batch(self);
     GpuAddress d, s;
     if (translate(dst, size, GPU_WRITE, &d) && translate(src, size, GPU_READ, &s))
@@ -859,6 +877,7 @@ static void WINAPI list_copy_memory_to_memory_x(ConsoleCommandList* self, UINT64
 static void WINAPI list_clear_depth_stencil_view(ConsoleCommandList* self, D3D12_CPU_DESCRIPTOR_HANDLE view,
                                                  D3D12_CLEAR_FLAGS flags, FLOAT depth, UINT8 stencil,
                                                  UINT count, const D3D12_RECT* rects) {
+    ClBucketScope prof_scope(self, CL_PROF_OTHER_CMD);
     D3D12_CLEAR_FLAGS desktop_flags = console_clear_flags((u32)flags);
     if (!desktop_flags)
         return;
@@ -871,6 +890,7 @@ static void WINAPI list_clear_depth_stencil_view(ConsoleCommandList* self, D3D12
 
 static void WINAPI list_clear_render_target_view(ConsoleCommandList* self, D3D12_CPU_DESCRIPTOR_HANDLE view,
                                                  const FLOAT color[4], UINT count, const D3D12_RECT* rects) {
+    ClBucketScope prof_scope(self, CL_PROF_OTHER_CMD);
     D3D12_CPU_DESCRIPTOR_HANDLE d;
     if (list_cpu_descriptor(view.ptr, 1, &d)) {
         list_targets_clear(self, view.ptr, false);
@@ -896,6 +916,7 @@ static bool uav_clear_args(ConsoleCommandList* self, D3D12_GPU_DESCRIPTOR_HANDLE
 static void WINAPI list_clear_uav_uint(ConsoleCommandList* self, D3D12_GPU_DESCRIPTOR_HANDLE gpu,
                                        D3D12_CPU_DESCRIPTOR_HANDLE cpu, void* resource, const UINT values[4],
                                        UINT count, const D3D12_RECT* rects) {
+    ClBucketScope prof_scope(self, CL_PROF_OTHER_CMD);
     list_end_indirect_batch(self);
     D3D12_GPU_DESCRIPTOR_HANDLE g;
     D3D12_CPU_DESCRIPTOR_HANDLE c;
@@ -907,6 +928,7 @@ static void WINAPI list_clear_uav_uint(ConsoleCommandList* self, D3D12_GPU_DESCR
 static void WINAPI list_clear_uav_float(ConsoleCommandList* self, D3D12_GPU_DESCRIPTOR_HANDLE gpu,
                                         D3D12_CPU_DESCRIPTOR_HANDLE cpu, void* resource,
                                         const FLOAT values[4], UINT count, const D3D12_RECT* rects) {
+    ClBucketScope prof_scope(self, CL_PROF_OTHER_CMD);
     list_end_indirect_batch(self);
     D3D12_GPU_DESCRIPTOR_HANDLE g;
     D3D12_CPU_DESCRIPTOR_HANDLE c;
@@ -940,6 +962,7 @@ static void WINAPI list_discard_resource(ConsoleCommandList* self, void* resourc
 // keeps such newer values, see merge_copied_back).
 static void write_values(ConsoleCommandList* self, u64 address, const u32* values, u32 count,
                          D3D12_WRITEBUFFERIMMEDIATE_MODE mode) {
+    ClBucketScope prof_scope(self, CL_PROF_OTHER_CMD);
     list_end_indirect_batch(self);
     D3D12_WRITEBUFFERIMMEDIATE_PARAMETER params[128];
     D3D12_WRITEBUFFERIMMEDIATE_MODE modes[128];
@@ -948,6 +971,14 @@ static void write_values(ConsoleCommandList* self, u64 address, const u32* value
     u64 bytes = (u64)count * 4;
     if (count > ARRAY_COUNT(params) / 2) {
         LOG_W_ONCE("d3d12", "immediate write of %u values at 0x%llx is too large; dropped", count, address);
+        return;
+    }
+    if (console_fence_at(address) && console_translate_coherent(address, bytes, &coherent)) {
+        for (u32 i = 0; i < count; i++) {
+            params[i] = {coherent + i * 4, values[i]};
+            modes[i] = mode;
+        }
+        self->desktop->WriteBufferImmediate(count, params, modes);
         return;
     }
     if (!translate(address, bytes, GPU_WRITE, &a)) {
@@ -1180,6 +1211,7 @@ static void WINAPI list_end_query(ConsoleCommandList* self, ConsoleQueryHeap* he
 static void WINAPI list_resolve_query_data(ConsoleCommandList* self, ConsoleQueryHeap* heap,
                                            D3D12_QUERY_TYPE type, UINT start, UINT count, void* dst,
                                            UINT64 dst_offset) {
+    ClBucketScope prof_scope(self, CL_PROF_OTHER_CMD);
     list_end_indirect_batch(self);
     u64 base;
     ID3D12Resource* d = list_resource(dst, &base, GPU_WRITE); // the CPU reads it back through a download

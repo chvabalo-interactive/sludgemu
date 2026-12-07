@@ -262,6 +262,14 @@ static const char* const k_stat_names[PROF_STAT_COUNT] = {
     "cl_barrier",
     "cl_indirect",
     "cl_draw_call",
+    "cl_root_addr",
+    "cl_other_cmd",
+    "view_create",
+    "view_copy",
+    "veh_write_fault",
+    "veh_access_fault",
+    "worker_os_wait",
+    "worker_sleep",
 };
 
 #define PROF_TRACE_CAP 65536 // power of two
@@ -349,6 +357,29 @@ void prof_add_batch(ProfStat stat, u64 count, u64 total_us) {
     }
 }
 
+void prof_add_view_sample(bool is_copy, u64 ticks) {
+    ThreadActivity* slot = prof_current_activity();
+    if (!slot) {
+        prof_add_batch(is_copy ? PROF_VIEW_COPY : PROF_VIEW_CREATE, 1, prof_qpc_to_us(ticks));
+        return;
+    }
+    if (is_copy) {
+        slot->view_copy_ticks += ticks;
+        if (++slot->view_copy_count >= 256) {
+            prof_add_batch(PROF_VIEW_COPY, slot->view_copy_count, prof_qpc_to_us(slot->view_copy_ticks));
+            slot->view_copy_count = 0;
+            slot->view_copy_ticks = 0;
+        }
+    } else {
+        slot->view_create_ticks += ticks;
+        if (++slot->view_create_count >= 256) {
+            prof_add_batch(PROF_VIEW_CREATE, slot->view_create_count, prof_qpc_to_us(slot->view_create_ticks));
+            slot->view_create_count = 0;
+            slot->view_create_ticks = 0;
+        }
+    }
+}
+
 // --- frame time percentiles --------------------------------------------------------------------------
 
 #define PROF_FRAME_RING 2048
@@ -395,6 +426,7 @@ static bool compute_frame_percentiles(f64* p50_ms, f64* p95_ms, f64* p99_ms, f64
 }
 
 static volatile long g_present_tid = 0;
+static volatile long g_present_signalers[16];
 
 struct FenceEventEntry {
     void* volatile handle;
@@ -412,6 +444,30 @@ static volatile long g_event_signal_rr = 0;
 
 DWORD prof_present_tid() {
     return (DWORD)g_present_tid;
+}
+
+void prof_mark_present_signaler(DWORD tid) {
+    if (!g_prof_enabled || !tid)
+        return;
+    for (u32 i = 0; i < ARRAY_COUNT(g_present_signalers); i++) {
+        if ((DWORD)g_present_signalers[i] == tid)
+            return;
+    }
+    for (u32 i = 0; i < ARRAY_COUNT(g_present_signalers); i++) {
+        if (g_present_signalers[i] == 0 &&
+            InterlockedCompareExchange(&g_present_signalers[i], (long)tid, 0) == 0)
+            return;
+    }
+}
+
+bool prof_is_present_signaler(DWORD tid) {
+    if (!tid)
+        return false;
+    for (u32 i = 0; i < ARRAY_COUNT(g_present_signalers); i++) {
+        if ((DWORD)g_present_signalers[i] == tid)
+            return true;
+    }
+    return false;
 }
 
 void prof_note_event_signal(HANDLE handle, DWORD tid) {

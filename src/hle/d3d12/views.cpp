@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "common/log.h"
+#include "common/profile.h"
 #include "gpu/formats.h"
 #include "gpu/gpu_window.h"
 #include "hle/d3d12/command_fixups.h"
@@ -14,6 +15,16 @@
 #include "hle/d3d12/texture_sync.h"
 #include "hle/d3d12/view_records.h"
 #include "hle/d3d12/views.h"
+
+struct ViewProfScope {
+    bool is_copy;
+    u64 t0;
+    explicit ViewProfScope(bool copy) : is_copy(copy), t0(prof_enabled() ? prof_now_qpc() : 0) {}
+    ~ViewProfScope() {
+        if (t0)
+            prof_add_view_sample(is_copy, prof_now_qpc() - t0);
+    }
+};
 
 // Console slots get a marker naming the view they hold (their desktop descriptor, or a view record, see
 // DESCRIPTOR_MARKER_MAGIC), which makes a title's own raw copies of descriptor memory recognizable.
@@ -759,6 +770,7 @@ void write_constant_buffer_view(u64 address, u64 size, D3D12_CPU_DESCRIPTOR_HAND
 void WINAPI device_create_constant_buffer_view(ConsoleDevice* self,
                                                const D3D12_CONSTANT_BUFFER_VIEW_DESC* desc,
                                                D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+    ViewProfScope prof_scope(false);
     DescriptorSlot slot;
     if (!console_descriptor_slots(dest.ptr, 1, &slot))
         return;
@@ -893,6 +905,7 @@ static ID3D12Resource* texture_srv(ConsoleDevice* self, const ConsoleResource* r
 void WINAPI device_create_shader_resource_view(ConsoleDevice* self, void* resource,
                                                const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
                                                D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+    ViewProfScope prof_scope(false);
     DescriptorSlot slot;
     if (!console_descriptor_slots(dest.ptr, 1, &slot))
         return;
@@ -964,6 +977,7 @@ static ID3D12Resource* depth_twin_uav(ConsoleResource* r, D3D12_UNORDERED_ACCESS
 
 void WINAPI device_create_unordered_access_view(ConsoleDevice* self, void* resource, void* counter,
                                                 const void* desc, D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+    ViewProfScope prof_scope(false);
     DescriptorSlot slot;
     if (!console_descriptor_slots(dest.ptr, 1, &slot))
         return;
@@ -1010,6 +1024,7 @@ void WINAPI device_create_unordered_access_view(ConsoleDevice* self, void* resou
 void WINAPI device_create_render_target_view(ConsoleDevice* self, void* resource,
                                              const D3D12_RENDER_TARGET_VIEW_DESC* desc,
                                              D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+    ViewProfScope prof_scope(false);
     DescriptorSlot slot;
     if (!console_descriptor_slots(dest.ptr, 1, &slot))
         return;
@@ -1031,6 +1046,7 @@ void WINAPI device_create_render_target_view(ConsoleDevice* self, void* resource
 void WINAPI device_create_depth_stencil_view(ConsoleDevice* self, void* resource,
                                              const D3D12_DEPTH_STENCIL_VIEW_DESC* desc,
                                              D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+    ViewProfScope prof_scope(false);
     DescriptorSlot slot;
     if (!console_descriptor_slots(dest.ptr, 1, &slot))
         return;
@@ -1049,6 +1065,7 @@ void WINAPI device_create_depth_stencil_view(ConsoleDevice* self, void* resource
 
 void WINAPI device_create_sampler(ConsoleDevice* self, const D3D12_SAMPLER_DESC* desc,
                                   D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+    ViewProfScope prof_scope(false);
     DescriptorSlot slot;
     if (!desc || !console_descriptor_slots(dest.ptr, 1, &slot))
         return;
@@ -1103,6 +1120,7 @@ static void copy_range(ConsoleDevice* self, u64 dest, u64 src, u32 count, D3D12_
 
 void WINAPI device_copy_descriptors_simple(ConsoleDevice* self, UINT count, D3D12_CPU_DESCRIPTOR_HANDLE dest,
                                            D3D12_CPU_DESCRIPTOR_HANDLE src, D3D12_DESCRIPTOR_HEAP_TYPE type) {
+    ViewProfScope prof_scope(true);
     if (count)
         copy_range(self, dest.ptr, src.ptr, count, type);
 }
@@ -1113,6 +1131,7 @@ void WINAPI device_copy_descriptors(ConsoleDevice* self, UINT dest_range_count,
                                     const D3D12_CPU_DESCRIPTOR_HANDLE* dest_starts, const UINT* dest_sizes,
                                     UINT src_range_count, const D3D12_CPU_DESCRIPTOR_HANDLE* src_starts,
                                     const UINT* src_sizes, D3D12_DESCRIPTOR_HEAP_TYPE type) {
+    ViewProfScope prof_scope(true);
     u32 console_stride = console_descriptor_size(type);
     if (!console_stride)
         return;
@@ -1171,6 +1190,7 @@ u64 console_view_location_x(const void* desc, bool unordered_access) {
 
 void WINAPI device_create_placed_raw_srv_x(ConsoleDevice* self, const D3D12_RESOURCE_DESC* resource_desc,
                                            const ConsoleSrvDescX* desc, D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+    ViewProfScope prof_scope(false);
     DescriptorSlot slot;
     if (!resource_desc || !desc || !console_descriptor_slots(dest.ptr, 1, &slot))
         return;
@@ -1226,6 +1246,7 @@ void WINAPI device_create_placed_raw_srv_x(ConsoleDevice* self, const D3D12_RESO
 
 void WINAPI device_create_placed_raw_uav_x(ConsoleDevice* self, const D3D12_RESOURCE_DESC* resource_desc,
                                            const ConsoleUavDescX* desc, D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+    ViewProfScope prof_scope(false);
     DescriptorSlot slot;
     if (!resource_desc || !desc || !console_descriptor_slots(dest.ptr, 1, &slot))
         return;
@@ -1332,6 +1353,7 @@ static D3D12_SAMPLER_DESC2 desktop_sampler_desc(const ConsoleSamplerDescX& c) {
 
 void WINAPI device_create_sampler_x(ConsoleDevice* self, const ConsoleSamplerDescX* desc,
                                     D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+    ViewProfScope prof_scope(false);
     DescriptorSlot slot;
     if (!desc || !console_descriptor_slots(dest.ptr, 1, &slot))
         return;

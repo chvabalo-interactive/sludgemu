@@ -366,7 +366,10 @@ static ULONGLONG WINAPI hk_GetTickCount64() {
 }
 
 static DWORD WINAPI hk_SleepEx(DWORD ms, BOOL alertable) {
-    u64 t0 = (prof_enabled() && ms > 0 && GetCurrentThreadId() == prof_present_tid()) ? prof_now_qpc() : 0;
+    DWORD tid = (prof_enabled() && ms > 0) ? GetCurrentThreadId() : 0;
+    bool is_present = tid && tid == prof_present_tid();
+    bool is_worker = tid && !is_present && prof_is_present_signaler(tid);
+    u64 t0 = (is_present || is_worker) ? prof_now_qpc() : 0;
     DWORD rc = SleepEx(ms, alertable);
     if (rc == 0 && !alertable && ms >= 500 && shader_translation_stall_active()) {
         u64 w0 = GetTickCount64();
@@ -380,8 +383,13 @@ static DWORD WINAPI hk_SleepEx(DWORD ms, BOOL alertable) {
                   "held shader/PSO compile stall",
                   ms, (unsigned long long)extra, GetCurrentThreadId());
     }
-    if (t0)
-        prof_record(PROF_SLEEP_PRESENT, prof_qpc_to_us(prof_now_qpc() - t0), ms, "sync", "SleepPresent");
+    if (t0) {
+        u64 dur_us = prof_qpc_to_us(prof_now_qpc() - t0);
+        if (is_present)
+            prof_record(PROF_SLEEP_PRESENT, dur_us, ms, "sync", "SleepPresent");
+        else
+            prof_record(PROF_WORKER_SLEEP, dur_us, ms, "sync", "WorkerSleep");
+    }
     return rc;
 }
 
@@ -409,12 +417,25 @@ static DWORD WINAPI hk_WaitForSingleObjectEx(HANDLE handle, DWORD ms, BOOL alert
     if (rc != WAIT_FAILED) {
         u64 dur_us = prof_qpc_to_us(prof_now_qpc() - t0);
         u64 fval = 0;
-        if (prof_match_fence_event(handle, rc == WAIT_OBJECT_0, &fval))
+        if (prof_match_fence_event(handle, rc == WAIT_OBJECT_0, &fval)) {
             prof_record(PROF_WAIT_GPU_FENCE, dur_us, fval, "sync", "WaitGpuFence");
-        else if (GetCurrentThreadId() == prof_present_tid()) {
-            u64 key = ((u64)prof_last_event_signaler(handle) << 32) |
-                      ((u64)(uintptr_t)handle & 0xFFFFFFFFull);
-            prof_record(PROF_WAIT_OS_EVENT, dur_us, key, "sync", "WaitOsEvent");
+        } else {
+            DWORD tid = GetCurrentThreadId();
+            if (tid == prof_present_tid()) {
+                DWORD sig = prof_last_event_signaler(handle);
+                if (sig)
+                    prof_mark_present_signaler(sig);
+                u64 key = ((u64)sig << 32) | ((u64)(uintptr_t)handle & 0xFFFFFFFFull);
+                prof_record(PROF_WAIT_OS_EVENT, dur_us, key, "sync", "WaitOsEvent");
+            } else if (prof_is_present_signaler(tid)) {
+                if (dur_us < 500) {
+                    prof_add_batch(PROF_WORKER_OS_WAIT, 1, dur_us);
+                } else {
+                    u64 key = ((u64)prof_last_event_signaler(handle) << 32) |
+                              ((u64)(uintptr_t)handle & 0xFFFFFFFFull);
+                    prof_record(PROF_WORKER_OS_WAIT, dur_us, key, "sync", "WorkerOsWait");
+                }
+            }
         }
     }
     return rc;
@@ -443,13 +464,29 @@ static DWORD WINAPI hk_WaitForMultipleObjects(DWORD count, const HANDLE* handles
                 fval = v;
             }
         }
-        if (is_fence)
+        if (is_fence) {
             prof_record(PROF_WAIT_GPU_FENCE, dur_us, fval, "sync", "WaitGpuFence");
-        else if (GetCurrentThreadId() == prof_present_tid()) {
-            HANDLE woken = (signaled && !wait_all) ? handles[rc - WAIT_OBJECT_0] : (n ? handles[0] : nullptr);
-            u64 key = ((u64)prof_last_event_signaler(woken) << 32) |
-                      ((u64)(uintptr_t)woken & 0xFFFFFFFFull);
-            prof_record(PROF_WAIT_OS_EVENT, dur_us, key, "sync", "WaitOsEvent");
+        } else {
+            DWORD tid = GetCurrentThreadId();
+            if (tid == prof_present_tid()) {
+                HANDLE woken =
+                    (signaled && !wait_all) ? handles[rc - WAIT_OBJECT_0] : (n ? handles[0] : nullptr);
+                DWORD sig = prof_last_event_signaler(woken);
+                if (sig)
+                    prof_mark_present_signaler(sig);
+                u64 key = ((u64)sig << 32) | ((u64)(uintptr_t)woken & 0xFFFFFFFFull);
+                prof_record(PROF_WAIT_OS_EVENT, dur_us, key, "sync", "WaitOsEvent");
+            } else if (prof_is_present_signaler(tid)) {
+                if (dur_us < 500) {
+                    prof_add_batch(PROF_WORKER_OS_WAIT, 1, dur_us);
+                } else {
+                    HANDLE woken =
+                        (signaled && !wait_all) ? handles[rc - WAIT_OBJECT_0] : (n ? handles[0] : nullptr);
+                    u64 key = ((u64)prof_last_event_signaler(woken) << 32) |
+                              ((u64)(uintptr_t)woken & 0xFFFFFFFFull);
+                    prof_record(PROF_WORKER_OS_WAIT, dur_us, key, "sync", "WorkerOsWait");
+                }
+            }
         }
     }
     return rc;

@@ -4,6 +4,7 @@
 #include <stdlib.h>
 
 #include "common/log.h"
+#include "common/profile.h"
 #include "common/thread_slot.h"
 #include "core/memory_internal.h"
 
@@ -1662,9 +1663,17 @@ static LONG access_fault(EXCEPTION_POINTERS* ep) {
     if (e->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || e->NumberParameters < 2)
         return EXCEPTION_CONTINUE_SEARCH;
     const u8* addr = (const u8*)e->ExceptionInformation[1];
-    if (tracking_access_fault((u64)addr) ||
-        (e->ExceptionInformation[0] == 1 && tracking_write_fault(ep, (u64)addr))) {
+    u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
+    if (tracking_access_fault((u64)addr)) {
         g_retry_address.set(0); // claimed: retries start over
+        if (t0)
+            prof_add_batch(PROF_VEH_ACCESS_FAULT, 1, prof_qpc_to_us(prof_now_qpc() - t0));
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (e->ExceptionInformation[0] == 1 && tracking_write_fault(ep, (u64)addr)) {
+        g_retry_address.set(0); // claimed: retries start over
+        if (t0)
+            prof_add_batch(PROF_VEH_WRITE_FAULT, 1, prof_qpc_to_us(prof_now_qpc() - t0));
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     ULONG_PTR access = e->ExceptionInformation[0];
@@ -1698,6 +1707,8 @@ static LONG access_fault(EXCEPTION_POINTERS* ep) {
         g_retry_address.set(0);
     if (!retry && s && access == 1)
         tracking_describe_write_fault((u64)addr);
+    if (t0 && retry)
+        prof_add_batch(PROF_VEH_ACCESS_FAULT, 1, prof_qpc_to_us(prof_now_qpc() - t0));
     return retry ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
 }
 

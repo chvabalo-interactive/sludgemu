@@ -85,6 +85,14 @@ enum ProfStat : u32 {
     PROF_CL_BARRIER,
     PROF_CL_INDIRECT,
     PROF_CL_DRAW_CALL,
+    PROF_CL_ROOT_ADDR,
+    PROF_CL_OTHER_CMD,
+    PROF_VIEW_CREATE,
+    PROF_VIEW_COPY,
+    PROF_VEH_WRITE_FAULT,
+    PROF_VEH_ACCESS_FAULT,
+    PROF_WORKER_OS_WAIT,
+    PROF_WORKER_SLEEP,
     PROF_STAT_COUNT,
 };
 
@@ -112,6 +120,10 @@ struct ThreadActivity {
     volatile const char* scope;
     volatile u64 detail_hash;
     volatile u64 start_qpc;
+    u64 view_create_ticks;
+    u64 view_copy_ticks;
+    u32 view_create_count;
+    u32 view_copy_count;
 };
 
 ThreadActivity* prof_current_activity();
@@ -157,11 +169,18 @@ void prof_record(ProfStat stat, u64 dur_us, u64 key = 0, const char* trace_cat =
 // Adds a batch of pre-aggregated counts and total microseconds to a stat without emitting trace events.
 void prof_add_batch(ProfStat stat, u64 count, u64 total_us);
 
+// Accumulates a view create/copy QPC sample into the calling thread's ThreadActivity slot, flushing every 256 samples.
+void prof_add_view_sample(bool is_copy, u64 ticks);
+
 // Records a completed frame presentation for p50/p95/p99 frame-time telemetry.
 void prof_frame_presented();
 
 // Thread ID that most recently called prof_frame_presented() (0 before first present).
 DWORD prof_present_tid();
+
+// Lock-free registry of worker thread IDs observed signaling WaitOsEvent on the Present thread.
+void prof_mark_present_signaler(DWORD tid);
+bool prof_is_present_signaler(DWORD tid);
 
 // Lock-free registry of Win32 HANDLEs armed via ID3D12Fence::SetEventOnCompletion.
 void prof_note_fence_event(HANDLE event, u64 value);

@@ -303,8 +303,12 @@ enum ClProfBucket : u32 {
     CL_PROF_BARRIER,
     CL_PROF_INDIRECT,
     CL_PROF_DRAW_CALL,
+    CL_PROF_ROOT_ADDR,
+    CL_PROF_OTHER_CMD,
     CL_PROF_COUNT,
 };
+
+#define LIST_TABLE_SEEN_CAP 256 // power of two; per-list O(1) dedup of noted descriptor tables
 
 struct ConsoleCommandList {
     ConsoleObjectHeader header;
@@ -393,6 +397,14 @@ struct ConsoleCommandList {
     u32 target_layout_count;
     u64 prof_ticks[CL_PROF_COUNT];
     u32 prof_counts[CL_PROF_COUNT];
+    struct TableSeen {
+        ConsoleDescriptorHeap* heap;
+        u32 first;
+        u32 count;
+        u32 desktop_first;
+        u32 gen;
+    } table_seen[LIST_TABLE_SEEN_CAP];
+    u32 table_seen_gen;
     u32 target_layout_capacity;
 };
 

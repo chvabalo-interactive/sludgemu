@@ -831,10 +831,26 @@ bool gpu_translate(u64 address, u64 size, GpuAccess access, GpuAddress* out) {
         // Not one block of memory (frames mapped out of order, aliases): the page tables serve it.
     }
     u32 route_reason = any_tiled ? ROUTE_ANY_TILED : (any_window || prefer) ? ROUTE_NONCONTIG : miss_reason;
-    if (ok && any_window)
-        LOG_W_ONCE("gpu", "GPU access 0x%llx+0x%llx mixes windowed memory with page tables; the page tables "
-                          "serve it, and earlier views of the windowed part see title memory",
-                   address, size);
+    // Pre-validate that every unresolved page in [first, last] is valid graphics memory before mutating
+    // any page (so an invalid/oversized access never demotes earlier PT_ENTRY_WINDOW pages into tiles).
+    for (u32 p = first; ok && p <= last; p++) {
+        if (page_ready(page_entry(&g_pt.entries, (u32)index, p), access))
+            continue;
+        u64 va = segment_base + ((u64)p << MEM_PAGE_SHIFT);
+        MemRange mr;
+        if (!mem_query_range((const void*)va, &mr) || !(mr.flags & MEM_RANGE_GPU)) {
+            LOG_E("gpu", "GPU access 0x%llx+0x%llx reaches 0x%llx, which isn't graphics memory", address, size, va);
+            ok = false;
+        }
+    }
+    if (ok && any_window) {
+        static volatile long s_mix_logs = 0;
+        if (InterlockedIncrement(&s_mix_logs) <= 8)
+            LOG_W("gpu",
+                  "GPU %s 0x%llx+0x%llx (route=%u) mixes windowed memory with page tables; the page tables "
+                  "serve it, and earlier views of the windowed part see title memory",
+                  access == GPU_WRITE ? "write" : "read", address, size, route_reason);
+    }
     for (u32 p = first; ok && p <= last; p++) {
         if (page_ready(page_entry(&g_pt.entries, (u32)index, p), access))
             continue;
@@ -2063,8 +2079,19 @@ static bool unfinished_writers(const Unit* u, GpuRetirePoint* out) {
 
 // The CPU reached a page GPU work may have written: its tile comes back to title memory once the work
 // handed to the queues since the unit was taken is done.
+struct OnTakenProfScope {
+    u64 va;
+    u64 t0;
+    explicit OnTakenProfScope(u64 addr) : va(addr), t0(prof_enabled() ? prof_now_qpc() : 0) {}
+    ~OnTakenProfScope() {
+        if (t0)
+            prof_record(PROF_PT_ON_TAKEN, prof_qpc_to_us(prof_now_qpc() - t0), va, "gpu", "PTOnTaken");
+    }
+};
+
 static void on_taken(const void* addr) {
     u64 va = ALIGN_DOWN((u64)addr, MEM_PAGE_SIZE);
+    OnTakenProfScope taken_prof(va);
     // A device that just wrote the page gives it back with its data (the newer), see on_written.
     mem_poll_device_writes();
     AcquireSRWLockExclusive(&g_pt.lock);
@@ -2114,7 +2141,6 @@ static void on_taken(const void* addr) {
         ReleaseSRWLockExclusive(&g_pt.download_lock);
         return;
     }
-    u64 taken_t0 = prof_enabled() ? prof_now_qpc() : 0;
     u32 tile = u->tile;
     u8* host = host_page(u, key, true);
     if (!begin_list(g_pt.download)) {
@@ -2125,8 +2151,6 @@ static void on_taken(const void* addr) {
         mem_give_pages((const void*)va, MEM_PAGE_SIZE);
         ReleaseSRWLockExclusive(&g_pt.lock);
         ReleaseSRWLockExclusive(&g_pt.download_lock);
-        if (taken_t0)
-            prof_record(PROF_PT_ON_TAKEN, prof_qpc_to_us(prof_now_qpc() - taken_t0), 0, "gpu", "PTOnTaken");
         return;
     }
     if (host)
@@ -2163,8 +2187,6 @@ static void on_taken(const void* addr) {
         mem_give_pages((const void*)va, MEM_PAGE_SIZE);
     ReleaseSRWLockExclusive(&g_pt.lock);
     ReleaseSRWLockExclusive(&g_pt.download_lock);
-    if (taken_t0)
-        prof_record(PROF_PT_ON_TAKEN, prof_qpc_to_us(prof_now_qpc() - taken_t0), 0, "gpu", "PTOnTaken");
 }
 
 // A page write views reach whose GPU protection changed: resolved again before the GPU next runs title work
