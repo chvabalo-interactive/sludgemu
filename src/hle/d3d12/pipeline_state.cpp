@@ -1091,8 +1091,8 @@ static ID3D12PipelineState* make_graphics(const ConsolePipelineState* pso, const
             const ShaderBinary* use_ps = got_ps ? &fb_ps : ps;
             graphics_pipeline_describe(pso->fixed, o, pso->mesh, signature, use_first, use_ps, gs, &d);
             hr = graphics_pipeline_create(d, key, &desktop, origin);
-            free(fb_first.dxil);
-            free(fb_ps.dxil);
+            shader_binary_free(&fb_first);
+            shader_binary_free(&fb_ps);
         }
     }
     *result = hr;
@@ -1138,7 +1138,7 @@ static ID3D12PipelineState* create_compute(const ConsolePipelineState* pso, ID3D
         if (shader_program_compile_hlsl(pso->programs[0], &fallback)) {
             d.CS = {fallback.dxil, fallback.dxil_size};
             hr = pipeline_store_make_compute(g_device, d, key, &desktop, origin);
-            free(fallback.dxil);
+            shader_binary_free(&fallback);
         }
     }
     *result = hr;

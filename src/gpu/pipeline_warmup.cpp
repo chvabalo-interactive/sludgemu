@@ -527,7 +527,7 @@ static const D3D12_SHADER_BYTECODE* recipe_geometry(const BookRecipe& r, bool* n
     if (!shader_cache_load(r.programs[0], r.code_sizes[0], &vs))
         return nullptr;
     u32 mask = vs.vs_param_mask;
-    free(vs.dxil);
+    shader_binary_free(&vs);
     return shader_rect_list_gs(mask);
 }
 
