@@ -15,6 +15,9 @@
 #include "gpu/static_samplers.h"
 
 static GpuOptions g_options;
+// Objects get names (gpu_set_name) for the debug layer, or for a graphics debugger loaded into the
+// process: captures name what they show.
+static bool g_names;
 static ID3D12Device13* g_device = nullptr;
 static IDXGIFactory6* g_factory = nullptr;
 static IDXGIAdapter3* g_adapter = nullptr; // for memory budgets
@@ -27,6 +30,7 @@ static bool g_aniso_point_mip = false;
 
 void gpu_set_options(const GpuOptions& options) {
     g_options = options;
+    g_names = options.debug_layer || GetModuleHandleW(L"renderdoc.dll") || GetModuleHandleW(L"WinPixGpuCapturer.dll");
 }
 
 const GpuOptions& gpu_options() {
@@ -1455,7 +1459,7 @@ void gpu_queue_signal_on(ID3D12CommandQueue* queue, ID3D12Fence* fence, u64 valu
 }
 
 void gpu_set_name(ID3D12Object* object, const char* format, ...) {
-    if (!g_options.debug_layer || !object)
+    if (!g_names || !object)
         return;
     char name[128];
     va_list args;

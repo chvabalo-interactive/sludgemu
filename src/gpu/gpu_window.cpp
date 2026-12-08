@@ -213,8 +213,6 @@ static MemBlock window_extent(const MemBlock& block, u64 address, u64 size) {
     return {(u8*)lo, hi - lo, block.host + (lo - (u64)block.base)};
 }
 
-// A capture tool (RenderDoc) is loaded: windows are mapped for it (see place_window).
-static bool g_capture_tool;
 // Set after the runtime reports that opening a heap over host memory is unavailable.
 static volatile long g_open_heap_unsupported;
 
@@ -248,14 +246,8 @@ static ID3D12Resource* place_window(ID3D12Heap* heap, u64 offset, u64 size) {
         LOG_E("gpu", "cannot place a window buffer of 0x%llx bytes (0x%08lx)", size, (unsigned long)hr);
         return nullptr;
     }
-    // RenderDoc sees CPU writes to buffer memory only through mappings it knows of; mapping windows
-    // keeps captures faithful to what the title wrote during the frame (constant buffers above all).
-    if (g_capture_tool) {
-        void* mapped = nullptr;
-        D3D12_RANGE none = {0, 0};
-        if (FAILED(buffer->Map(0, &none, &mapped)))
-            LOG_W_ONCE("gpu", "cannot map window buffers for the capture tool; captures miss CPU writes");
-    }
+    // Not mapped for capture tools: RenderDoc then keeps a shadow of every mapped window to find CPU writes
+    // (gigabytes at capture start), and still doesn't see what the title writes into the memory itself.
     return buffer;
 }
 
@@ -757,6 +749,5 @@ static void on_mapping_changed(const u8* base, u64 size) {
 }
 
 void gpu_window_init() {
-    g_capture_tool = GetModuleHandleW(L"renderdoc.dll") != nullptr;
     mem_add_mapping_listener(on_mapping_changed);
 }
