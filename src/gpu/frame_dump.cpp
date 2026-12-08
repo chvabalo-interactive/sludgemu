@@ -10,8 +10,10 @@
 #include "platform/window.h"
 #include "shaders/frame_dump_stats_cs.h"
 #include "shaders/frame_dump_stats_int_cs.h"
+#include "shaders/frame_dump_stats_volume_cs.h"
 #include "shaders/frame_dump_thumb_cs.h"
 #include "shaders/frame_dump_thumb_int_cs.h"
+#include "shaders/frame_dump_thumb_volume_cs.h"
 
 // Snapshots one dump holds, and the bytes of their thumbnails (four floats a texel).
 #define MAX_ENTRIES  2048
@@ -34,8 +36,12 @@ struct ThumbParams {
     u32 thumb_offset;
     u32 stats_offset;
     u32 is_signed;
-    u32 pad;
+    u32 slice_width;
+    u32 slice_height;
+    u32 depth;
 };
+
+enum { VARIANT_FLOAT, VARIANT_INTEGER, VARIANT_VOLUME, VARIANT_COUNT };
 
 struct Entry {
     volatile long ready; // the fields below are filled
@@ -64,8 +70,8 @@ static struct {
     bool ready;
     ID3D12Device* device;
     ID3D12RootSignature* signature;
-    ID3D12PipelineState* thumb[2]; // float, integer
-    ID3D12PipelineState* stats[2];
+    ID3D12PipelineState* thumb[VARIANT_COUNT];
+    ID3D12PipelineState* stats[VARIANT_COUNT];
     ID3D12DescriptorHeap* heap;
     u32 descriptor_size;
     // The dump buffer: statistics (MAX_ENTRIES * STATS_BYTES), then thumbnails. System memory the CPU reads
@@ -150,14 +156,21 @@ static bool ensure_ready() {
     bool ok = SUCCEEDED(device->CreateRootSignature(0, k_frame_dump_thumb_cs, sizeof(k_frame_dump_thumb_cs),
                                                     IID_PPV_ARGS(&g_fd.signature)));
     if (ok) {
-        g_fd.thumb[0] = make_pipeline(device, k_frame_dump_thumb_cs, sizeof(k_frame_dump_thumb_cs));
-        g_fd.thumb[1] = make_pipeline(device, k_frame_dump_thumb_int_cs, sizeof(k_frame_dump_thumb_int_cs));
-        g_fd.stats[0] = make_pipeline(device, k_frame_dump_stats_cs, sizeof(k_frame_dump_stats_cs));
-        g_fd.stats[1] = make_pipeline(device, k_frame_dump_stats_int_cs, sizeof(k_frame_dump_stats_int_cs));
+        g_fd.thumb[VARIANT_FLOAT] = make_pipeline(device, k_frame_dump_thumb_cs, sizeof(k_frame_dump_thumb_cs));
+        g_fd.thumb[VARIANT_INTEGER] =
+            make_pipeline(device, k_frame_dump_thumb_int_cs, sizeof(k_frame_dump_thumb_int_cs));
+        g_fd.thumb[VARIANT_VOLUME] =
+            make_pipeline(device, k_frame_dump_thumb_volume_cs, sizeof(k_frame_dump_thumb_volume_cs));
+        g_fd.stats[VARIANT_FLOAT] = make_pipeline(device, k_frame_dump_stats_cs, sizeof(k_frame_dump_stats_cs));
+        g_fd.stats[VARIANT_INTEGER] =
+            make_pipeline(device, k_frame_dump_stats_int_cs, sizeof(k_frame_dump_stats_int_cs));
+        g_fd.stats[VARIANT_VOLUME] =
+            make_pipeline(device, k_frame_dump_stats_volume_cs, sizeof(k_frame_dump_stats_volume_cs));
         D3D12_DESCRIPTOR_HEAP_DESC h = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, MAX_ENTRIES,
                                         D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
-        ok = g_fd.thumb[0] && g_fd.thumb[1] && g_fd.stats[0] && g_fd.stats[1] &&
-             SUCCEEDED(device->CreateDescriptorHeap(&h, IID_PPV_ARGS(&g_fd.heap)));
+        for (u32 i = 0; i < VARIANT_COUNT; i++)
+            ok = ok && g_fd.thumb[i] && g_fd.stats[i];
+        ok = ok && SUCCEEDED(device->CreateDescriptorHeap(&h, IID_PPV_ARGS(&g_fd.heap)));
     }
     void* mapped = nullptr;
     void* done = nullptr;
@@ -204,6 +217,22 @@ static bool is_typeless(DXGI_FORMAT f) {
         return true;
     default:
         return false;
+    }
+}
+
+// Depth textures whose desktop counterparts keep a typeless format read through their depth plane.
+static DXGI_FORMAT depth_plane_format(DXGI_FORMAT f) {
+    switch (f) {
+    case DXGI_FORMAT_R32G8X24_TYPELESS:
+        return DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+    case DXGI_FORMAT_R24G8_TYPELESS:
+        return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+    case DXGI_FORMAT_R32_TYPELESS:
+        return DXGI_FORMAT_R32_FLOAT;
+    case DXGI_FORMAT_R16_TYPELESS:
+        return DXGI_FORMAT_R16_UNORM;
+    default:
+        return f;
     }
 }
 
@@ -418,9 +447,14 @@ bool frame_dump_snapshot(ID3D12GraphicsCommandList7* list, ID3D12Resource* textu
     e->mips = d.MipLevels;
     e->samples = d.SampleDesc.Count;
     e->view_format = is_typeless(d.Format) ? source.desktop_format : d.Format;
+    if (is_typeless(e->view_format) && (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
+        e->view_format = depth_plane_format(e->view_format);
     e->thumb_width = e->thumb_height = 0;
-    if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D)
-        e->skipped = "not a 2D texture";
+    bool volume = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D && !volume)
+        e->skipped = "not a 2D or 3D texture";
+    else if (volume && integer_kind(e->view_format))
+        e->skipped = "a 3D texture of an integer format";
     else if (d.SampleDesc.Count > 1)
         e->skipped = "multisampled";
     else if (is_typeless(e->view_format))
@@ -432,8 +466,14 @@ bool frame_dump_snapshot(ID3D12GraphicsCommandList7* list, ID3D12Resource* textu
         publish(e);
         return false;
     }
-    // Thumbnails keep the aspect, at most FRAME_DUMP_THUMB_SIZE on a side and never larger than the texture.
-    u32 w = e->width, h = e->height;
+    // A 3D texture is read as a grid of its depth slices, as square as it gets.
+    u32 depth = volume ? d.DepthOrArraySize : 1;
+    u32 columns = 1;
+    while (columns * columns < depth)
+        columns++;
+    u32 rows = (depth + columns - 1) / columns;
+    u32 w = e->width * columns, h = e->height * rows;
+    // Thumbnails keep the aspect, at most FRAME_DUMP_THUMB_SIZE on a side and never larger than the image.
     u32 longest = w > h ? w : h;
     u32 tw = w, th = h;
     if (longest > FRAME_DUMP_THUMB_SIZE) {
@@ -455,10 +495,15 @@ bool frame_dump_snapshot(ID3D12GraphicsCommandList7* list, ID3D12Resource* textu
 
     D3D12_SHADER_RESOURCE_VIEW_DESC v = {};
     v.Format = e->view_format;
-    v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
     v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    v.Texture2DArray.MipLevels = 1;
-    v.Texture2DArray.ArraySize = 1;
+    if (volume) {
+        v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+        v.Texture3D.MipLevels = 1;
+    } else {
+        v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+        v.Texture2DArray.MipLevels = 1;
+        v.Texture2DArray.ArraySize = 1;
+    }
     D3D12_CPU_DESCRIPTOR_HANDLE cpu = g_fd.heap->GetCPUDescriptorHandleForHeapStart();
     cpu.ptr += (u64)index * g_fd.descriptor_size;
     g_fd.device->CreateShaderResourceView(texture, &v, cpu);
@@ -472,9 +517,9 @@ bool frame_dump_snapshot(ID3D12GraphicsCommandList7* list, ID3D12Resource* textu
     texture_barrier(list, texture, D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON, layout,
                     D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, read_layout);
     u32 kind = integer_kind(e->view_format);
-    u32 variant = kind ? 1 : 0;
+    u32 variant = volume ? VARIANT_VOLUME : kind ? VARIANT_INTEGER : VARIANT_FLOAT;
     ThumbParams p = {w, h, tw, th, (u32)(MAX_ENTRIES * STATS_BYTES + e->thumb_offset), index * STATS_BYTES,
-                     kind == 2 ? 1u : 0u, 0};
+                     kind == 2 ? 1u : 0u, e->width, e->height, depth};
     ID3D12DescriptorHeap* heaps[1] = {g_fd.heap};
     list->SetDescriptorHeaps(1, heaps);
     list->SetComputeRootSignature(g_fd.signature);
