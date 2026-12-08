@@ -83,7 +83,8 @@ static struct {
     u32 presents; // since the dump was armed
     u64 armed_qpc;
     bool key_down;
-    u64 scheduled_ms; // GetTickCount64 time of a scheduled dump (0: none)
+    u64 scheduled_ms;      // GetTickCount64 time of a scheduled dump (0: none)
+    u32 scheduled_seconds; // a scheduled dump's time after the first present, until that present
 } g_fd;
 
 bool frame_dump_enabled() {
@@ -101,7 +102,7 @@ void frame_dump_set_directory(const wchar_t* directory) {
 }
 
 void frame_dump_schedule(u32 seconds) {
-    g_fd.scheduled_ms = GetTickCount64() + (u64)seconds * 1000;
+    g_fd.scheduled_seconds = seconds;
 }
 
 bool frame_dump_armed() {
@@ -312,6 +313,11 @@ void frame_dump_present() {
     bool down = (key & 0x8000) != 0;
     bool pressed = ((key & 1) || (down && !g_fd.key_down)) && GetForegroundWindow() == window_main();
     g_fd.key_down = down;
+    // Counted from the first present: pipeline warm-up before the title starts takes varying time.
+    if (g_fd.scheduled_seconds) {
+        g_fd.scheduled_ms = GetTickCount64() + (u64)g_fd.scheduled_seconds * 1000;
+        g_fd.scheduled_seconds = 0;
+    }
     if (g_fd.scheduled_ms && GetTickCount64() >= g_fd.scheduled_ms) {
         g_fd.scheduled_ms = 0;
         pressed = true;

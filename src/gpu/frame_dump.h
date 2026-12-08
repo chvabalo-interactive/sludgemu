@@ -29,7 +29,7 @@
 // Whether dumps are enabled (a directory was given); fixed after frame_dump_set_directory.
 bool frame_dump_enabled();
 void frame_dump_set_directory(const wchar_t* directory);
-// Also dumps the frame presented `seconds` after this call (once; F9 still works).
+// Also dumps the frame presented `seconds` after the title's first present (once; F9 still works).
 void frame_dump_schedule(u32 seconds);
 
 // Per title present (queue PresentX, on the presenting thread): starts and ends dumps.

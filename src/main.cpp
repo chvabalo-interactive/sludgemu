@@ -12,7 +12,8 @@
 //   --frame-stats      log presents per second and the longest frame interval, every second
 //   --frame-dump[=DIR] F9 dumps what every pass of the next frame wrote (default DIR: frame_dumps next to
 //                      sludgemu.exe; see gpu/frame_dump.h)
-//   --frame-dump-at=S  also dump the frame presented S seconds after start (implies --frame-dump)
+//   --frame-dump-at=S  also dump the frame presented S seconds after the title's first present (implies
+//                      --frame-dump)
 //   --model=MODEL      console to present as: series-x or series-s (default: what the host fits)
 //   --no-warm-pipelines  start the title without first making the compute pipelines earlier runs
 //                        recorded that the driver doesn't have cached (gpu/pipeline_warmup.h)
