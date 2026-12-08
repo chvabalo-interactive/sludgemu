@@ -1019,6 +1019,23 @@ static bool native_constant_buffer(const ConsoleDescriptorHeap* heap, const u8* 
     return true;
 }
 
+// Whether every page of [address, address + bytes) is memory the GPU sees.
+static bool graphics_memory(u64 address, u64 bytes) {
+    u64 last = address + (bytes ? bytes - 1 : 0);
+    if (last < address)
+        return false;
+    for (u64 page = address & ~(u64)(MEM_PAGE_SIZE - 1); page <= last;) {
+        MemRange r;
+        if (!mem_query_range((const void*)page, &r) || !(r.flags & MEM_RANGE_GPU))
+            return false;
+        u64 end = (u64)r.base + r.size; // the range covers the pages up to its end
+        if (end <= page)
+            return false;
+        page = end;
+    }
+    return true;
+}
+
 static bool mirror_native_constant_buffer(ConsoleDescriptorHeap* heap, u32 desktop_index, const u8* console,
                                           u64 address, u64 records, u32 generation) {
     ConsoleDescriptorHeap::NativeView* seen = heap->native ? &heap->native[desktop_index] : nullptr;
@@ -1036,7 +1053,16 @@ static bool mirror_native_constant_buffer(ConsoleDescriptorHeap* heap, u32 deskt
         return false;
     }
     D3D12_CPU_DESCRIPTOR_HANDLE dst = {heap->visible_cpu_start + (u64)desktop_index * heap->desktop_stride};
-    write_constant_buffer_view(address, records * 16, dst);
+    // Titles leave constant buffer descriptors naming no memory in slots no program reads (small numbers, all
+    // ones as the address): read, such a buffer is unmapped memory, which reads zeros. A null view reads so.
+    u64 viewed = address;
+    if (address && records && !graphics_memory(address, records * 16)) {
+        LOG_W_ONCE("d3d12", "a constant buffer descriptor the title wrote names 0x%llx+0x%llx, which isn't "
+                            "graphics memory: it reads zeros (logged once)",
+                   (unsigned long long)address, (unsigned long long)(records * 16));
+        viewed = 0;
+    }
+    write_constant_buffer_view(viewed, records * 16, dst);
     write_shadow(heap, desktop_index, console, nullptr);
     if (seen) {
         seen->address = address;
