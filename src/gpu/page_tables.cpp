@@ -19,6 +19,12 @@
 static_assert(PT_PAGE_SHIFT == MEM_PAGE_SHIFT && PT_NO_TILE == GPU_NO_TILE,
               "page tables and memory disagree");
 
+// The tile pool is seen through several reserved buffers of fewer than 2^32 bytes each (graphics debuggers
+// track only those; see gpu/page_entries.h), a whole number of heaps per buffer.
+#define POOL_VIEW_HEAPS ((u32)((GiB(4) - 1) / ((u64)GPU_TILE_HEAP_TILES * GPU_TILE_SIZE)))
+#define POOL_VIEW_TILES (POOL_VIEW_HEAPS * GPU_TILE_HEAP_TILES)
+#define POOL_VIEWS      ((GPU_TILE_MAX_HEAPS + POOL_VIEW_HEAPS - 1) / POOL_VIEW_HEAPS)
+
 struct Segment {
     ID3D12Resource* volatile buffer;
     u64 desktop_address;
@@ -218,8 +224,9 @@ static struct {
     u32 next_list;
     CopyList download;
     GpuRing staging;
-    ID3D12Resource* pool_view;            // every tile of the pool at tile * GPU_TILE_SIZE, for copies
-    u32 pool_serials[GPU_TILE_MAX_HEAPS]; // the heaps the view maps (gpu_tile_heap_serial)
+    // Every tile of the pool, for copies: POOL_VIEW_HEAPS heaps per view (see pool_tile).
+    ID3D12Resource* pool_views[POOL_VIEWS];
+    u32 pool_serials[GPU_TILE_MAX_HEAPS]; // the heaps the views map (gpu_tile_heap_serial)
     ID3D12Resource* zeros;                // a tile of zeros (upload heap)
     ID3D12Resource* readback;             // a tile's worth of readback memory
     u8* readback_mapped;
@@ -1336,16 +1343,23 @@ static bool begin_list(CopyList& l) {
 }
 
 // Maps the heaps of the pool the view doesn't show yet (tiles handed out since). Page tables lock held.
+// The pool view holding `tile`, and the tile's offset in it.
+static ID3D12Resource* pool_tile(u32 tile, u64* offset) {
+    *offset = (u64)(tile % POOL_VIEW_TILES) * GPU_TILE_SIZE;
+    return g_pt.pool_views[tile / POOL_VIEW_TILES];
+}
+
 static void map_pool_heaps() {
     for (u32 h = 0; h < GPU_TILE_MAX_HEAPS; h++) {
         u32 serial = gpu_tile_heap_serial(h * GPU_TILE_HEAP_TILES);
         if (!serial || serial == g_pt.pool_serials[h])
             continue;
-        D3D12_TILED_RESOURCE_COORDINATE at = {h * GPU_TILE_HEAP_TILES, 0, 0, 0};
+        D3D12_TILED_RESOURCE_COORDINATE at = {(h % POOL_VIEW_HEAPS) * GPU_TILE_HEAP_TILES, 0, 0, 0};
         D3D12_TILE_REGION_SIZE region = {GPU_TILE_HEAP_TILES, FALSE, 0, 0, 0};
         UINT offset = 0, count = GPU_TILE_HEAP_TILES;
-        g_pt.queue->UpdateTileMappings(g_pt.pool_view, 1, &at, &region, gpu_tile_heap(h * GPU_TILE_HEAP_TILES), 1,
-                                       nullptr, &offset, &count, D3D12_TILE_MAPPING_FLAG_NONE);
+        g_pt.queue->UpdateTileMappings(g_pt.pool_views[h / POOL_VIEW_HEAPS], 1, &at, &region,
+                                       gpu_tile_heap(h * GPU_TILE_HEAP_TILES), 1, nullptr, &offset, &count,
+                                       D3D12_TILE_MAPPING_FLAG_NONE);
         g_pt.pool_serials[h] = serial;
     }
 }
@@ -1603,7 +1617,8 @@ static bool record_upload_slice(ID3D12GraphicsCommandList* list, u32 start, u32 
     bool recorded = false;
     for (u32 i = start; i < end; i++) {
         const Upload& up = s_uploads.items[i];
-        u64 dst = (u64)up.tile * GPU_TILE_SIZE;
+        u64 dst = 0;
+        ID3D12Resource* pool = pool_tile(up.tile, &dst);
         if (up.host && staged && up.changed) {
             // The staged dwords are the snapshot's from now on: read once, so both hold the same values.
             u32* snapshot = unit_of(up.key)->snapshot;
@@ -1613,7 +1628,7 @@ static bool record_upload_slice(ID3D12GraphicsCommandList* list, u32 start, u32 
                 // still read `up.host` once while avoiding CPU reads from write-combined upload memory.
                 memcpy((u8*)snapshot + offset, up.host + offset, size);
                 memcpy(g_pt.staging.mapped + at, (const u8*)snapshot + offset, size);
-                list->CopyBufferRegion(g_pt.pool_view, dst + offset, g_pt.staging.buffer, at, size);
+                list->CopyBufferRegion(pool, dst + offset, g_pt.staging.buffer, at, size);
                 at += size;
                 g_pt.counters.changed_dwords += size / 4;
             }
@@ -1624,7 +1639,7 @@ static bool record_upload_slice(ID3D12GraphicsCommandList* list, u32 start, u32 
         }
         if (up.host && staged) {
             memcpy(g_pt.staging.mapped + at, up.host, GPU_TILE_SIZE);
-            list->CopyBufferRegion(g_pt.pool_view, dst, g_pt.staging.buffer, at, GPU_TILE_SIZE);
+            list->CopyBufferRegion(pool, dst, g_pt.staging.buffer, at, GPU_TILE_SIZE);
             at += GPU_TILE_SIZE;
             g_pt.counters.whole_pages++;
             Unit* up_u = unit_of(up.key);
@@ -1641,7 +1656,7 @@ static bool record_upload_slice(ID3D12GraphicsCommandList* list, u32 start, u32 
         // Defined meanwhile: a tile without data yet reads zeros (as does title memory without any). One
         // holding data keeps it until its upload, which may hold GPU writes zeros would lose.
         if (list && (!up.host || up.fresh)) {
-            list->CopyBufferRegion(g_pt.pool_view, dst, g_pt.zeros, 0, GPU_TILE_SIZE);
+            list->CopyBufferRegion(pool, dst, g_pt.zeros, 0, GPU_TILE_SIZE);
             recorded = true;
         }
         if (up.host) {
@@ -1781,8 +1796,9 @@ static u32 record_returns(ID3D12GraphicsCommandList* list) {
         }
         if (!reached)
             break; // later returns wait for later work
-        list->CopyBufferRegion(g_pt.return_buffer, (u64)n * GPU_TILE_SIZE, g_pt.pool_view,
-                               (u64)r.tile * GPU_TILE_SIZE, GPU_TILE_SIZE);
+        u64 src = 0;
+        ID3D12Resource* pool = pool_tile(r.tile, &src);
+        list->CopyBufferRegion(g_pt.return_buffer, (u64)n * GPU_TILE_SIZE, pool, src, GPU_TILE_SIZE);
         r.slot = n++;
     }
     return n;
@@ -1801,6 +1817,8 @@ static void directory_update(u64 va) {
             continue;
         const Segment& s = g_pt.segments[index - k];
         u64 offset = va - ((index - k) << PT_SEGMENT_SHIFT);
+        if (offset >= PT_SEGMENT_SIZE)
+            continue; // a granule's last page: past the end of the segment before
         entries[k] = page_entry(&g_pt.entries, (u32)(index - k), (u32)(offset >> MEM_PAGE_SHIFT));
         if (pt_entry_mapped(entries[k])) {
             gpu_directory_set(va, s.buffer, offset);
@@ -2222,8 +2240,9 @@ static void on_taken(const void* addr) {
     }
     if (host)
         memcpy(s_download_before, host, GPU_TILE_SIZE);
-    g_pt.download.list->CopyBufferRegion(g_pt.readback, 0, g_pt.pool_view, (u64)tile * GPU_TILE_SIZE,
-                                         GPU_TILE_SIZE);
+    u64 src = 0;
+    ID3D12Resource* pool = pool_tile(tile, &src);
+    g_pt.download.list->CopyBufferRegion(g_pt.readback, 0, pool, src, GPU_TILE_SIZE);
     g_pt.download.list->Close();
     ID3D12CommandList* lists[] = {g_pt.download.list};
     u64 sub = gpu_queue_execute(g_pt.queue, g_pt.slot, 1, lists);
@@ -2316,14 +2335,21 @@ void gpu_page_tables_init() {
 
     D3D12_RESOURCE_DESC desc = {};
     desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    desc.Width = (u64)GPU_TILE_MAX_HEAPS * GPU_TILE_HEAP_TILES * GPU_TILE_SIZE;
     desc.Height = 1;
     desc.DepthOrArraySize = 1;
     desc.MipLevels = 1;
     desc.SampleDesc.Count = 1;
     desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    HRESULT hr = device->CreateReservedResource2(&desc, D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, nullptr, 0, nullptr,
-                                                 IID_PPV_ARGS(&g_pt.pool_view));
+    HRESULT hr = S_OK;
+    for (u32 v = 0; v < POOL_VIEWS && SUCCEEDED(hr); v++) {
+        u32 heaps = GPU_TILE_MAX_HEAPS - v * POOL_VIEW_HEAPS;
+        heaps = heaps < POOL_VIEW_HEAPS ? heaps : POOL_VIEW_HEAPS;
+        desc.Width = (u64)heaps * GPU_TILE_HEAP_TILES * GPU_TILE_SIZE;
+        hr = device->CreateReservedResource2(&desc, D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, nullptr, 0, nullptr,
+                                             IID_PPV_ARGS(&g_pt.pool_views[v]));
+        if (SUCCEEDED(hr))
+            gpu_set_name(g_pt.pool_views[v], "page tables: tile pool view %u", v);
+    }
     g_pt.zeros = create_buffer(D3D12_HEAP_TYPE_UPLOAD, GPU_TILE_SIZE, "page tables: zeros");
     g_pt.readback = create_buffer(D3D12_HEAP_TYPE_READBACK, GPU_TILE_SIZE, "page tables: readback");
     void* zeros = nullptr;
@@ -2333,7 +2359,6 @@ void gpu_page_tables_init() {
         return;
     }
     memset(zeros, 0, GPU_TILE_SIZE);
-    gpu_set_name(g_pt.pool_view, "page tables: tile pool view");
     // Without it, tiles the GPU may have written stay with their frames once nothing maps them.
     g_pt.return_buffer =
         create_buffer(D3D12_HEAP_TYPE_READBACK, (u64)RETURN_TILES * GPU_TILE_SIZE, "page tables: returns");
