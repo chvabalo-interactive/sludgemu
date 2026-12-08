@@ -241,11 +241,18 @@ static const char* breadcrumb_op_name(D3D12_AUTO_BREADCRUMB_OP op) {
     }
 }
 
+#define DRED_OLD_RECORDINGS 3
+
 struct DredListMarkers {
     ID3D12GraphicsCommandList* list;
     char (*entries)[96];
     u32 count;
     u32 capacity;
+    // The list's earlier recordings, newest first: a list is often reset and recorded again while the GPU
+    // still runs what it held, and a removal report must name the markers of the recording that stopped.
+    char (*old_entries[DRED_OLD_RECORDINGS])[96];
+    u32 old_count[DRED_OLD_RECORDINGS];
+    u32 old_capacity[DRED_OLD_RECORDINGS];
     u32 bc_slot;
     u32 bc_gen;
     bool bc_active;
@@ -330,6 +337,19 @@ void gpu_dred_reset_list(ID3D12GraphicsCommandList* list) {
     AcquireSRWLockExclusive(&g_dred_markers_lock);
     DredListMarkers* dm = find_dred_list(list, is_compute);
     if (dm) {
+        // The oldest recording's buffer becomes the new one's.
+        char (*recycled)[96] = dm->old_entries[DRED_OLD_RECORDINGS - 1];
+        u32 recycled_capacity = dm->old_capacity[DRED_OLD_RECORDINGS - 1];
+        for (u32 k = DRED_OLD_RECORDINGS - 1; k > 0; k--) {
+            dm->old_entries[k] = dm->old_entries[k - 1];
+            dm->old_count[k] = dm->old_count[k - 1];
+            dm->old_capacity[k] = dm->old_capacity[k - 1];
+        }
+        dm->old_entries[0] = dm->entries;
+        dm->old_count[0] = dm->count;
+        dm->old_capacity[0] = dm->capacity;
+        dm->entries = recycled;
+        dm->capacity = recycled_capacity;
         dm->count = 0;
         dm->bc_active = false;
         if (is_compute) {
@@ -386,8 +406,14 @@ void gpu_dred_record_marker(ID3D12GraphicsCommandList* list, const char* text) {
     if (bc_va)
         write_dred_bc(list, bc_va, bc_val, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN);
     if (text) {
-        static const wchar_t k_mark[] = L"M";
-        list->SetMarker(0, k_mark, sizeof(k_mark));
+        // The text goes into the marker itself: DRED keeps it as the operation's context, which still names
+        // it after the list was reset and recorded again (the entries above then describe the new recording).
+        wchar_t mark[96];
+        u32 n = 0;
+        for (; text[n] && n + 1 < ARRAY_COUNT(mark); n++)
+            mark[n] = (wchar_t)(u8)text[n];
+        mark[n] = 0;
+        list->SetMarker(0, mark, (n + 1) * sizeof(wchar_t));
     }
 }
 
@@ -436,18 +462,45 @@ static void log_dred(ID3D12Device* device) {
             u32 from = done > 12 ? done - 12 : 0;
             AcquireSRWLockShared(&g_dred_markers_lock);
             DredListMarkers* dm = find_dred_list(n->pCommandList, false);
+            // The recording whose marker count matches the operations DRED kept (the newest that does).
+            u32 markers = 0;
+            for (u32 i = 0; i < n->BreadcrumbCount; i++)
+                markers += n->pCommandHistory[i] == D3D12_AUTO_BREADCRUMB_OP_SETMARKER ? 1u : 0u;
+            char (*names)[96] = nullptr;
+            u32 name_count = 0;
+            if (dm && dm->count == markers) {
+                names = dm->entries;
+                name_count = dm->count;
+            }
+            for (u32 k = 0; dm && !names && k < DRED_OLD_RECORDINGS; k++)
+                if (dm->old_entries[k] && dm->old_count[k] == markers) {
+                    names = dm->old_entries[k];
+                    name_count = dm->old_count[k];
+                }
             u32 marker_idx = 0;
             const char* last_marker = nullptr;
+            char last_marker_text[96];
             u32 last_marker_op = 0;
             for (u32 i = 0; i < n->BreadcrumbCount && i <= done + 4; i++) {
                 D3D12_AUTO_BREADCRUMB_OP op = n->pCommandHistory[i];
                 const char* tracked = nullptr;
+                char from_context[96];
                 if (op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER) {
-                    if (dm && marker_idx < dm->count)
-                        tracked = dm->entries[marker_idx];
+                    // DRED's own copy of the marker text first: the list may have been recorded again since.
+                    const wchar_t* ctx = breadcrumb_context(n, i);
+                    if (ctx && !(ctx[0] == L'M' && !ctx[1])) {
+                        u32 k = 0;
+                        for (; ctx[k] && k + 1 < sizeof(from_context); k++)
+                            from_context[k] = (char)ctx[k];
+                        from_context[k] = 0;
+                        tracked = from_context;
+                    } else if (names && marker_idx < name_count) {
+                        tracked = names[marker_idx];
+                    }
                     marker_idx++;
                     if (i <= done && tracked) {
-                        last_marker = tracked;
+                        snprintf(last_marker_text, sizeof(last_marker_text), "%s", tracked);
+                        last_marker = last_marker_text;
                         last_marker_op = i;
                     }
                 }
