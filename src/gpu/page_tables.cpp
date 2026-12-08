@@ -226,7 +226,7 @@ static struct {
     GpuRing staging;
     // Every tile of the pool, for copies: POOL_VIEW_HEAPS heaps per view (see pool_tile).
     ID3D12Resource* pool_views[POOL_VIEWS];
-    u32 pool_serials[GPU_TILE_MAX_HEAPS]; // the heaps the views map (gpu_tile_heap_serial)
+    u32 pool_serials[GPU_TILE_MAX_HEAPS]; // the heaps the views map (gpu_tile_heap_serial; 0: none)
     ID3D12Resource* zeros;                // a tile of zeros (upload heap)
     ID3D12Resource* readback;             // a tile's worth of readback memory
     u8* readback_mapped;
@@ -1350,29 +1350,33 @@ static ID3D12Resource* pool_tile(u32 tile, u64* offset) {
 }
 
 // Maps new heaps of the pool into the views, and unmaps those retiring (empty, released once no view maps
-// them: gpu_tile_heap_retiring), so the views never name a released heap.
+// them: gpu_tile_heap_retiring), so the views never name a released heap. A heap a view maps is neither
+// released nor replaced before the view unmaps it.
 static void map_pool_heaps() {
     for (u32 h = 0; h < GPU_TILE_MAX_HEAPS; h++) {
-        u32 serial = gpu_tile_heap_serial(h * GPU_TILE_HEAP_TILES);
         D3D12_TILED_RESOURCE_COORDINATE at = {(h % POOL_VIEW_HEAPS) * GPU_TILE_HEAP_TILES, 0, 0, 0};
         D3D12_TILE_REGION_SIZE region = {GPU_TILE_HEAP_TILES, FALSE, 0, 0, 0};
         ID3D12Resource* view = g_pt.pool_views[h / POOL_VIEW_HEAPS];
-        if (g_pt.pool_serials[h] && (serial != g_pt.pool_serials[h] || gpu_tile_heap_retiring(h))) {
+        if (g_pt.pool_serials[h]) {
+            if (!gpu_tile_heap_retiring(h))
+                continue;
             D3D12_TILE_RANGE_FLAGS unmapped = D3D12_TILE_RANGE_FLAG_NULL;
             UINT count = GPU_TILE_HEAP_TILES;
             g_pt.queue->UpdateTileMappings(view, 1, &at, &region, nullptr, 1, &unmapped, nullptr, &count,
                                            D3D12_TILE_MAPPING_FLAG_NONE);
             g_pt.pool_serials[h] = 0;
             gpu_tile_heap_unviewed(h);
-            serial = gpu_tile_heap_serial(h * GPU_TILE_HEAP_TILES); // 0 if it went
         }
-        if (!serial || serial == g_pt.pool_serials[h])
+        if (!gpu_tile_heap_serial(h * GPU_TILE_HEAP_TILES))
+            continue; // no heap there (a read without the pool's lock: one made since is mapped next time)
+        u32 serial = 0;
+        ID3D12Heap* heap = gpu_tile_heap_view(h, &serial);
+        if (!heap)
             continue;
         UINT offset = 0, count = GPU_TILE_HEAP_TILES;
-        g_pt.queue->UpdateTileMappings(view, 1, &at, &region, gpu_tile_heap(h * GPU_TILE_HEAP_TILES), 1, nullptr,
-                                       &offset, &count, D3D12_TILE_MAPPING_FLAG_NONE);
+        g_pt.queue->UpdateTileMappings(view, 1, &at, &region, heap, 1, nullptr, &offset, &count,
+                                       D3D12_TILE_MAPPING_FLAG_NONE);
         g_pt.pool_serials[h] = serial;
-        gpu_tile_heap_viewed(h);
     }
 }
 

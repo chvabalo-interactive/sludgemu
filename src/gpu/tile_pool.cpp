@@ -230,17 +230,20 @@ u32 gpu_tile_heap_serial(u32 tile) {
     return h.heap ? h.serial : 0;
 }
 
-void gpu_tile_heap_viewed(u32 heap) {
+ID3D12Heap* gpu_tile_heap_view(u32 heap, u32* serial) {
+    // Under the lock, so the pool can't release the heap between handing it out and marking it viewed.
     AcquireSRWLockExclusive(&g_pool.lock);
-    g_pool.heaps[heap].viewed = g_pool.heaps[heap].heap != nullptr;
+    TileHeap& h = g_pool.heaps[heap];
+    ID3D12Heap* viewed = h.heap && !h.retiring ? h.heap : nullptr;
+    *serial = viewed ? h.serial : 0;
+    h.viewed = viewed != nullptr;
     ReleaseSRWLockExclusive(&g_pool.lock);
+    return viewed;
 }
 
 bool gpu_tile_heap_retiring(u32 heap) {
-    AcquireSRWLockShared(&g_pool.lock);
-    bool retiring = g_pool.heaps[heap].retiring;
-    ReleaseSRWLockShared(&g_pool.lock);
-    return retiring;
+    // Set under the lock; read without it: a heap seen too late is unmapped by the next call.
+    return g_pool.heaps[heap].retiring;
 }
 
 void gpu_tile_heap_unviewed(u32 heap) {
