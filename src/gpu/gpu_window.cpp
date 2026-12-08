@@ -51,17 +51,24 @@ static struct {
 
 // Readers find windows in the published snapshot without the lock: they count themselves in while they
 // look (snap_enter/snap_leave), and replaced snapshots are freed once no reader is in, which then can't
-// hold one (a reader counting in afterwards loads the newer snapshot).
-static const WindowSnapshot* volatile g_windows_snap = nullptr;
-static volatile long g_snap_readers;
+// hold one (a reader counting in afterwards loads the newer snapshot). Sharded across 64 cache-line-padded
+// reader slots to eliminate cross-core atomic contention across command-recording workers.
+#define WINDOW_SNAP_READER_SLOTS 64u
+struct alignas(64) WindowSnapReaderSlot {
+    volatile long count;
+};
+alignas(64) static const WindowSnapshot* volatile g_windows_snap = nullptr;
+static WindowSnapReaderSlot g_snap_readers[WINDOW_SNAP_READER_SLOTS];
 
-static const WindowSnapshot* snap_enter() {
-    InterlockedIncrement(&g_snap_readers); // a full barrier: the load below comes after
+static const WindowSnapshot* snap_enter(u32* slot_out) {
+    u32 slot = (GetCurrentThreadId() * 0x9E3779B1u) >> 26;
+    *slot_out = slot;
+    InterlockedIncrement(&g_snap_readers[slot].count); // a full barrier: the load below comes after
     return g_windows_snap;
 }
 
-static void snap_leave() {
-    InterlockedDecrement(&g_snap_readers);
+static void snap_leave(u32 slot) {
+    InterlockedDecrement(&g_snap_readers[slot].count);
 }
 
 static void publish_window_snapshot_locked() {
@@ -80,7 +87,14 @@ static void publish_window_snapshot_locked() {
         prev->retired_next = g_windows.retired_head;
         g_windows.retired_head = prev;
     }
-    if (InterlockedCompareExchange(&g_snap_readers, 0, 0) == 0) {
+    bool all_zero = true;
+    for (u32 i = 0; i < WINDOW_SNAP_READER_SLOTS; i++) {
+        if (InterlockedCompareExchange(&g_snap_readers[i].count, 0, 0) != 0) {
+            all_zero = false;
+            break;
+        }
+    }
+    if (all_zero) {
         while (WindowSnapshot* r = g_windows.retired_head) {
             g_windows.retired_head = r->retired_next;
             free(r);
@@ -325,7 +339,8 @@ static ID3D12Resource* open_private_window(const MemBlock& block) {
 static bool translate(u64 address, u64 size, bool quiet, bool open_chunk, bool bind, GpuAddress* out) {
     if (size == 0)
         size = 1;
-    const WindowSnapshot* snap = snap_enter();
+    u32 snap_slot;
+    const WindowSnapshot* snap = snap_enter(&snap_slot);
     bool in_window = false;
     if (snap) {
         const Window* w = snapshot_find_window(snap, address);
@@ -334,7 +349,7 @@ static bool translate(u64 address, u64 size, bool quiet, bool open_chunk, bool b
             in_window = true;
         }
     }
-    snap_leave();
+    snap_leave(snap_slot);
     if (in_window)
         return true;
     // Keep existing translations valid; only new windows are unavailable.
@@ -423,11 +438,12 @@ static bool translate(u64 address, u64 size, bool quiet, bool open_chunk, bool b
 }
 
 bool gpu_window_find(u64 address, GpuAddress* out) {
-    const WindowSnapshot* snap = snap_enter();
+    u32 snap_slot;
+    const WindowSnapshot* snap = snap_enter(&snap_slot);
     const Window* w = snap ? snapshot_find_window(snap, address) : nullptr;
     if (w)
         fill(w, address, out);
-    snap_leave();
+    snap_leave(snap_slot);
     return w != nullptr;
 }
 
@@ -437,13 +453,14 @@ bool gpu_window_overlaps(u64 address, u64 size) {
     u64 end = address + size;
     if (end < address)
         end = UINT64_MAX;
-    const WindowSnapshot* snap = snap_enter();
+    u32 snap_slot;
+    const WindowSnapshot* snap = snap_enter(&snap_slot);
     bool overlaps = false;
     if (snap) {
         u32 at = snapshot_at_or_below(snap, end - 1);
         overlaps = at > 0 && snap->entries[at - 1].end > address;
     }
-    snap_leave();
+    snap_leave(snap_slot);
     return overlaps;
 }
 
@@ -663,7 +680,8 @@ u32 gpu_window_chunk_count() {
 bool gpu_translate_bound_physical(u64 address, u64 size, bool allow_open_chunk, GpuAddress* out) {
     if (size == 0)
         size = 1;
-    const WindowSnapshot* snap = snap_enter();
+    u32 snap_slot;
+    const WindowSnapshot* snap = snap_enter(&snap_slot);
     bool in_window = false;
     if (snap) {
         const Window* w = snapshot_find_window(snap, address);
@@ -672,7 +690,7 @@ bool gpu_translate_bound_physical(u64 address, u64 size, bool allow_open_chunk, 
             in_window = true;
         }
     }
-    snap_leave();
+    snap_leave(snap_slot);
     if (in_window)
         return true;
     // Keep existing translations valid; only new windows are unavailable.

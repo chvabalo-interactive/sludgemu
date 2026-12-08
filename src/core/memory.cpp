@@ -1674,20 +1674,23 @@ static LONG access_fault(EXCEPTION_POINTERS* ep) {
     if (e->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || e->NumberParameters < 2)
         return EXCEPTION_CONTINUE_SEARCH;
     const u8* addr = (const u8*)e->ExceptionInformation[1];
+    ULONG_PTR access = e->ExceptionInformation[0];
     u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
-    if (tracking_access_fault((u64)addr)) {
+    if (access == 1) {
+        bool was_taken = false;
+        if (tracking_write_fault(ep, (u64)addr, &was_taken)) {
+            g_retry_address.set(0); // claimed: retries start over
+            if (t0)
+                prof_add_batch(was_taken ? PROF_VEH_ACCESS_FAULT : PROF_VEH_WRITE_FAULT, 1,
+                               prof_qpc_to_us(prof_now_qpc() - t0));
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+    } else if (tracking_access_fault((u64)addr)) {
         g_retry_address.set(0); // claimed: retries start over
         if (t0)
             prof_add_batch(PROF_VEH_ACCESS_FAULT, 1, prof_qpc_to_us(prof_now_qpc() - t0));
         return EXCEPTION_CONTINUE_EXECUTION;
     }
-    if (e->ExceptionInformation[0] == 1 && tracking_write_fault(ep, (u64)addr)) {
-        g_retry_address.set(0); // claimed: retries start over
-        if (t0)
-            prof_add_batch(PROF_VEH_WRITE_FAULT, 1, prof_qpc_to_us(prof_now_qpc() - t0));
-        return EXCEPTION_CONTINUE_EXECUTION;
-    }
-    ULONG_PTR access = e->ExceptionInformation[0];
     // Fast reject untracked faults under shared lock so they never contend on range_lock exclusive.
     AcquireSRWLockShared(&g_mem.range_lock);
     bool in_range = find_range_locked(addr) != nullptr;

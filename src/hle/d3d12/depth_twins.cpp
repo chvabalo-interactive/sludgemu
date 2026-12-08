@@ -323,13 +323,19 @@ DXGI_FORMAT depth_twin_view_format(DXGI_FORMAT twin, DXGI_FORMAT view) {
 // --- report ------------------------------------------------------------------------------------------
 
 static volatile long g_counters[DEPTH_TWIN_COUNTER_KINDS];
+static volatile long g_any_twin_activity = 0;
 
 void depth_twins_count(DepthTwinCounter counter) {
-    if (counter < DEPTH_TWIN_COUNTER_KINDS)
+    if (counter < DEPTH_TWIN_COUNTER_KINDS) {
         InterlockedIncrement(&g_counters[counter]);
+        if (!g_any_twin_activity)
+            InterlockedExchange(&g_any_twin_activity, 1);
+    }
 }
 
 void depth_twins_report() {
+    if (!g_any_twin_activity)
+        return;
     static volatile LONG64 s_next = 0;
     LONG64 now = (LONG64)GetTickCount64();
     LONG64 next = s_next;

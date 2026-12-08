@@ -274,9 +274,10 @@ void tracking_range_released(RangeSlot* s);
 void tracking_frame_freed(u32 id);
 // Whether any host page of frame ID `id` is currently taken from the CPU. Lock-free read.
 bool tracking_frame_taken(u32 id);
-// A write fault on memory tracking protects (watches end; a trapped store gets single-stepped), and
-// the single step after a trapped store. Whether the exception was handled.
-bool tracking_write_fault(EXCEPTION_POINTERS* ep, u64 addr);
+// A write fault on memory tracking protects (taken pages first, then watches, then trapped stores),
+// and the single step after a trapped store. Whether the exception was handled (`*was_taken`: handled
+// as a taken-page access rather than a write watch).
+bool tracking_write_fault(EXCEPTION_POINTERS* ep, u64 addr, bool* was_taken);
 // A fault at `addr` on a taken page: the taken listener gives it back. True if the access can retry.
 bool tracking_access_fault(u64 addr);
 // Whether tracking protects the page at `addr` against this access (taken, or watched for a write): a
