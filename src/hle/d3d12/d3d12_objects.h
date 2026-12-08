@@ -652,6 +652,11 @@ struct ConsoleDescriptorHeap {
     // Per slot, the view record (see console_view_record) the slot holds a reference to: the view made
     // in it or copied into it through the API, 0 for none. Allocated with the first one.
     volatile u64* records;
+    // Per shader-visible slot, the view record whose view the desktop slot shows, holding a reference: 0
+    // for none. Programs reach slots without tables (bindless), so a view a slot shows must outlive every
+    // copy that named it, as console descriptors keep their memory reachable for as long as they sit in a
+    // heap. Allocated with the first one.
+    volatile u64* shown;
     // Shader-visible resource heaps: the descriptor shadow translated shaders read descriptor bits
     // and view kinds from (see translate.h), a record per shader-visible slot, written with the slot.
     // In system memory (an upload heap, persistently mapped): reads are few and cached.
