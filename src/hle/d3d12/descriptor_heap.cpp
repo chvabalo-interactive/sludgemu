@@ -522,12 +522,12 @@ struct alignas(64) RecordTable {
     SRWLOCK heap_lock;
 };
 
-// Resource view records are sharded 16-way by upper hash bits to eliminate SRWLOCK contention across
+// Resource view records are sharded 64-way by upper hash bits to eliminate SRWLOCK contention across
 // concurrent command-recording threads. Each shard uses indices 0..(VIEW_RECORD_MAX_CHUNKS*VIEW_RECORD_CHUNK-1)
-// (22 bits), leaving bits 24..27 in the 64-bit record id free to tag the shard index.
-#define RESOURCE_RECORD_SHARDS 16u
+// (22 bits), leaving bits 24..29 in the 64-bit record id free to tag the shard index.
+#define RESOURCE_RECORD_SHARDS 64u
 #define RECORD_SHARD_SHIFT     24u
-#define RECORD_SHARD_MASK      0xFu
+#define RECORD_SHARD_MASK      0x3Fu
 static_assert((u64)VIEW_RECORD_MAX_CHUNKS * VIEW_RECORD_CHUNK <= (1ull << RECORD_SHARD_SHIFT),
               "record shard bits must not overlap view record indices");
 static_assert(((u64)RECORD_SHARD_MASK << RECORD_SHARD_SHIFT) <= 0xFFFFFFFFull,

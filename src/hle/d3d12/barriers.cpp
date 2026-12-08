@@ -470,6 +470,7 @@ static void reset_snapshot_reads(ConsoleCommandList* self) {
     // Draws note their tables while flushing root arguments, so those go again.
     self->dump_read_count = 0;
     self->dump_reads_more = false;
+    self->state.root_dirty_mask[0] = self->state.root_dirty_mask[1] = ~0ull;
     self->state.user_data_dirty[0] = self->state.user_data_dirty[1] = true;
 }
 

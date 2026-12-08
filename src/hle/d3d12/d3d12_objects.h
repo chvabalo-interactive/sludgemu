@@ -234,8 +234,10 @@ struct ListState {
     ConsoleDescriptorHeap* heaps[2]; // bound shader-visible heaps: views, samplers
     RootArgs graphics;
     RootArgs compute;
-    bool user_data_dirty[2];                 // graphics, compute: root arguments changed since the last flush
-    UserData emitted_user_data[2];           // graphics, compute: last user data emitted on desktop list
+    bool user_data_dirty[2];                          // graphics, compute: root arguments changed since the last flush
+    UserData emitted_user_data[2];                    // graphics, compute: last user data emitted on desktop list
+    u64 root_dirty_mask[2];                           // bit i = root param i dirty; ~0ull = full rebuild
+    const ConsolePipelineState* emitted_table_pso[2]; // pipeline whose table_reach was used in emitted_user_data
     ConsolePipelineState* pipeline;          // set by the title (not referenced: the title keeps it alive)
     ID3D12PipelineState* bound;              // the desktop pipeline set on the desktop list
     ID3D12RootSignature* bound_signature[2]; // graphics, compute: set on the desktop list
@@ -520,6 +522,7 @@ struct ConsoleResource {
     // Mirrored texture_sync state for lock-free placed-texture fast path (texture_sync.cpp).
     u64 sync_size;
     volatile u8 sync_state;
+    u32 swizzle; // cached placed_target_swizzle(desc) for non-buffer resources
 };
 
 void console_resource_init();
@@ -833,6 +836,7 @@ struct ConsoleRootSignature {
     u8 user_sgpr[ROOT_MAX_PARAMETERS];         // each parameter's first user SGPR
     s8 desktop_parameter[ROOT_MAX_PARAMETERS]; // root descriptors: their desktop root parameter
     u32 table_extent[ROOT_MAX_PARAMETERS];     // declared descriptor count for each table parameter
+    u64 table_param_mask;                      // bit i set if parameter i is a descriptor table
     s8 shadow_parameter;                       // the descriptor shadow's root SRV, or -1 (no room)
     s8 directory_parameter;                    // the address directory's root SRV, or -1
     s8 misses_parameter;                       // the directory's miss record's root UAV, or -1

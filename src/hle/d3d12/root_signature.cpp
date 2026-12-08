@@ -468,6 +468,7 @@ HRESULT console_create_root_signature(ConsoleDevice* device, const void* blob, u
             constants += p.Constants.Num32BitValues;
         const ConsoleRootParameter& rp = rs->layout.parameters[i];
         if (rp.type == ROOT_TABLE) {
+            rs->table_param_mask |= 1ull << i;
             u32 extent = 0, next = 0;
             for (u32 r = 0; r < rp.range_count; r++) {
                 u32 offset = rp.ranges[r].offset == ~0u ? next : rp.ranges[r].offset;

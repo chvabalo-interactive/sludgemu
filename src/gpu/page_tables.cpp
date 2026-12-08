@@ -842,16 +842,22 @@ bool gpu_translate(u64 address, u64 size, GpuAccess access, GpuAddress* out) {
     }
     u32 route_reason = any_tiled ? ROUTE_ANY_TILED : (any_window || prefer) ? ROUTE_NONCONTIG : miss_reason;
     u64 bad_va = 0;
-    // Pre-validate that every unresolved page in [first, last] is valid graphics memory before mutating
-    // any page (so an invalid/oversized access never demotes earlier PT_ENTRY_WINDOW pages into tiles).
-    for (u32 p = first; ok && p <= last; p++) {
-        if (page_ready(page_entry(&g_pt.entries, (u32)index, p), access))
-            continue;
-        u64 va = segment_base + ((u64)p << MEM_PAGE_SHIFT);
+    bool crossed_range = false;
+    // Pre-validate that [address, address + size) stays within a single graphics memory range before
+    // mutating any page (so an invalid/oversized access crossing into an adjacent independent GPU range
+    // never demotes earlier PT_ENTRY_WINDOW pages into tiles).
+    if (ok) {
         MemRange mr;
-        if (!mem_query_range((const void*)va, &mr) || !(mr.flags & MEM_RANGE_GPU)) {
-            bad_va = va;
+        if (!mem_query_range((const void*)address, &mr) || !(mr.flags & MEM_RANGE_GPU)) {
+            bad_va = segment_base + ((u64)first << MEM_PAGE_SHIFT);
             ok = false;
+        } else {
+            u64 range_end = (u64)mr.base + mr.size;
+            if (address + size > range_end) {
+                bad_va = range_end;
+                crossed_range = true;
+                ok = false;
+            }
         }
     }
     if (ok && any_window) {
@@ -876,8 +882,9 @@ bool gpu_translate(u64 address, u64 size, GpuAccess access, GpuAddress* out) {
         static volatile long s_invalid_gpu_logs = 0;
         long n = InterlockedIncrement(&s_invalid_gpu_logs);
         if (n <= 16 || (n & (n - 1)) == 0)
-            LOG_E("gpu", "GPU access 0x%llx+0x%llx reaches 0x%llx, which isn't graphics memory (count=%ld)",
-                  address, size, bad_va, n);
+            LOG_E("gpu", "GPU access 0x%llx+0x%llx reaches 0x%llx, which %s (count=%ld)",
+                  address, size, bad_va,
+                  crossed_range ? "crosses past its graphics memory range" : "isn't graphics memory", n);
     }
     return ok;
 }

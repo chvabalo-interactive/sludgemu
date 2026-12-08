@@ -81,26 +81,26 @@ struct ViewRecord {
 };
 
 struct ViewRecords {
-    SRWLOCK lock;
-    ViewRecord* volatile chunks[VIEW_RECORD_MAX_CHUNKS];
-    volatile u32 count; // indices handed out so far (all inside chunks)
-    u32 free_head;      // free list through `next`
-    u32* buckets;       // hash chain heads
+    alignas(64) SRWLOCK lock;
+    alignas(64) u32* buckets; // hash chain heads
     u32 bucket_mask;
+    volatile u32 count; // indices handed out so far (all inside chunks)
     u32 live;
+    u32 free_head; // free list through `next`
     // Records whose last reference was dropped since the last tick: a lock-free stack through orphan_next
     // (VIEW_RECORD_NONE: empty), which the tick moves to `orphans`.
-    volatile long pending;
-    u32* orphans; // live records that had their last reference dropped (some were taken again since)
+    alignas(64) volatile long pending;
+    alignas(64) volatile u32 epoch;
+    u64 epoch_ms;                  // when the epoch began
+    volatile u32 dead_ready_epoch; // `died` epoch of `dead[dead_head]`, or 0 when empty
+    u32* orphans;                  // live records that had their last reference dropped (some were taken again since)
     u32 orphan_count;
     u32 orphan_capacity;
     u32* dead; // dead records, oldest first
     u32 dead_count;
     u32 dead_capacity;
-    u32 dead_head;                 // first unpopped index in `dead`
-    volatile u32 dead_ready_epoch; // `died` epoch of `dead[dead_head]`, or 0 when empty
-    volatile u32 epoch;
-    u64 epoch_ms; // when the epoch began
+    u32 dead_head; // first unpopped index in `dead`
+    alignas(64) ViewRecord* volatile chunks[VIEW_RECORD_MAX_CHUNKS];
 };
 
 void view_records_init(ViewRecords* t);

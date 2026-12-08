@@ -25,14 +25,25 @@ void view_records_free(ViewRecords* t) {
 }
 
 u32 view_key_hash(const ViewKey& key) {
-    u64 words[sizeof(ViewKey) / 8];
+    static_assert(sizeof(ViewKey) == 15 * sizeof(u64), "view_key_hash expects 15 u64 words");
+    u64 words[15];
     memcpy(words, &key, sizeof(words));
-    u64 h = 0x9E3779B97F4A7C15ull;
-    for (u32 i = 0; i < ARRAY_COUNT(words); i++) {
-        h ^= words[i];
-        h *= 0xBF58476D1CE4E5B9ull;
-        h ^= h >> 31;
+    u64 h0 = 0x9E3779B97F4A7C15ull;
+    u64 h1 = 0xBF58476D1CE4E5B9ull;
+    u64 h2 = 0x94D049BB133111EBull;
+    for (u32 i = 0; i < 15; i += 3) {
+        h0 = (h0 ^ words[i]) * 0xBF58476D1CE4E5B9ull;
+        h1 = (h1 ^ words[i + 1]) * 0x94D049BB133111EBull;
+        h2 = (h2 ^ words[i + 2]) * 0x9E3779B97F4A7C15ull;
+        h0 ^= h0 >> 31;
+        h1 ^= h1 >> 31;
+        h2 ^= h2 >> 31;
     }
+    u64 h = h0 ^ h1 ^ h2;
+    h *= 0xBF58476D1CE4E5B9ull;
+    h ^= h >> 31;
+    h *= 0x94D049BB133111EBull;
+    h ^= h >> 31;
     return (u32)(h ^ (h >> 32));
 }
 
