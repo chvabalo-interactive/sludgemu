@@ -183,11 +183,36 @@ static void register_heap(ConsoleDescriptorHeap* heap) {
 #define HEAP_WATCH_CHUNK  KiB(16)
 #define HEAP_WATCH_CLIENT 0x48454150u // "HEAP": the watches' owner (see mem_watch_writes)
 
+struct MirrorCounts {
+    u64 scanned;
+    u64 changed;
+    u64 cbv;
+    u64 rec;
+    u64 data;
+};
+
+static void mirror_range(ConsoleDescriptorHeap* heap, u32 first, u32 count, u32 desktop_first,
+                         MirrorCounts* stats);
+
 static struct {
     volatile long chunks;          // chunks mirrored again so far
     volatile long next_log;        // the count logged next
     volatile s64 last_log_ms;      // periodic 30s delta log timestamp
     volatile long last_log_chunks; // chunk count at last periodic log
+    volatile s64 watch_us;         // profiling-only breakdown counters
+    volatile s64 mirror_us;
+    volatile s64 slots_scanned;
+    volatile s64 slots_changed;
+    volatile s64 slots_cbv;
+    volatile s64 slots_rec;
+    volatile s64 slots_data;
+    volatile s64 last_watch_us;
+    volatile s64 last_mirror_us;
+    volatile s64 last_slots_scanned;
+    volatile s64 last_slots_changed;
+    volatile s64 last_slots_cbv;
+    volatile s64 last_slots_rec;
+    volatile s64 last_slots_data;
 } g_written;
 
 static void watch_chunk_batch(ConsoleDescriptorHeap* heap, const u32* chunks, u32 count) {
@@ -432,10 +457,17 @@ void console_descriptor_sync_written() {
         long faulted_n = 0;
         u32 dirty_chunks[256];
         u32 dirty_n = 0;
+        bool prof = prof_enabled();
+        u64 w_ticks = 0, m_ticks = 0;
+        MirrorCounts mc = {};
         auto flush_dirty = [&]() {
             if (!dirty_n)
                 return;
+            u64 t0 = prof ? prof_now_qpc() : 0;
             watch_chunk_batch(heap, dirty_chunks, dirty_n); // armed before reading: writes from now on show next time
+            u64 t1 = prof ? prof_now_qpc() : 0;
+            if (prof)
+                w_ticks += t1 - t0;
             u32 idx = 0;
             while (idx < dirty_n) {
                 u32 start_c = dirty_chunks[idx];
@@ -449,8 +481,10 @@ void console_descriptor_sync_written() {
                 u32 n = (end_c - start_c) * per_chunk;
                 if (n > heap->identity_count - first)
                     n = heap->identity_count - first;
-                console_descriptor_mirror(heap, first, n, first);
+                mirror_range(heap, first, n, first, prof ? &mc : nullptr);
             }
+            if (prof)
+                m_ticks += prof_now_qpc() - t1;
             dirty_n = 0;
         };
         for (u32 w = 0; w < (heap->watch_chunks + 63) / 64; w++) {
@@ -467,6 +501,15 @@ void console_descriptor_sync_written() {
         flush_dirty();
         console_release(heap);
         if (faulted_n) {
+            if (prof) {
+                InterlockedAdd64(&g_written.watch_us, (s64)prof_qpc_to_us(w_ticks));
+                InterlockedAdd64(&g_written.mirror_us, (s64)prof_qpc_to_us(m_ticks));
+                InterlockedAdd64(&g_written.slots_scanned, (s64)mc.scanned);
+                InterlockedAdd64(&g_written.slots_changed, (s64)mc.changed);
+                InterlockedAdd64(&g_written.slots_cbv, (s64)mc.cbv);
+                InterlockedAdd64(&g_written.slots_rec, (s64)mc.rec);
+                InterlockedAdd64(&g_written.slots_data, (s64)mc.data);
+            }
             long total = InterlockedAdd(&g_written.chunks, faulted_n);
             if (total >= g_written.next_log) {
                 InterlockedExchange(&g_written.next_log, total * 4 > 64 ? total * 4 : 64);
@@ -482,9 +525,28 @@ void console_descriptor_sync_written() {
                 long prev_chunks = InterlockedExchange(&g_written.last_log_chunks, total);
                 long delta = total - prev_chunks;
                 double secs = (double)(now_ms - prev_ms) / 1000.0;
-                LOG_I("d3d12",
-                      "descriptor memory title-written rate: +%ld faulted chunks in %.1fs (%.1f/s, total %ld chunks of %u slots)",
-                      delta, secs, secs > 0.0 ? (double)delta / secs : 0.0, total, per_chunk);
+                if (prof) {
+                    s64 wu = g_written.watch_us, mu = g_written.mirror_us;
+                    s64 sc = g_written.slots_scanned, ch = g_written.slots_changed;
+                    s64 cb = g_written.slots_cbv, rc = g_written.slots_rec, dt = g_written.slots_data;
+                    s64 dw = wu - InterlockedExchange64(&g_written.last_watch_us, wu);
+                    s64 dm = mu - InterlockedExchange64(&g_written.last_mirror_us, mu);
+                    s64 dsc = sc - InterlockedExchange64(&g_written.last_slots_scanned, sc);
+                    s64 dch = ch - InterlockedExchange64(&g_written.last_slots_changed, ch);
+                    s64 dcb = cb - InterlockedExchange64(&g_written.last_slots_cbv, cb);
+                    s64 drc = rc - InterlockedExchange64(&g_written.last_slots_rec, rc);
+                    s64 ddt = dt - InterlockedExchange64(&g_written.last_slots_data, dt);
+                    LOG_I("d3d12",
+                          "descriptor memory title-written rate: +%ld faulted chunks in %.1fs (%.1f/s, total %ld chunks of %u slots) "
+                          "watch=%.1fms mirror=%.1fms (scan=%lld chg=%lld cbv=%lld rec=%lld data=%lld)",
+                          delta, secs, secs > 0.0 ? (double)delta / secs : 0.0, total, per_chunk,
+                          (double)dw / 1000.0, (double)dm / 1000.0, (long long)dsc, (long long)dch,
+                          (long long)dcb, (long long)drc, (long long)ddt);
+                } else {
+                    LOG_I("d3d12",
+                          "descriptor memory title-written rate: +%ld faulted chunks in %.1fs (%.1f/s, total %ld chunks of %u slots)",
+                          delta, secs, secs > 0.0 ? (double)delta / secs : 0.0, total, per_chunk);
+                }
             }
         }
     }
@@ -1553,15 +1615,31 @@ void console_descriptor_publish(const DescriptorSlot& slot, u32 count) {
 
 // Mirrors console slot `i` (its bytes copied to `console`) into shader-visible slot `d`.
 static bool mirror_slot(ConsoleDescriptorHeap* heap, u32 i, u32 d, const u8* console, u32 window_gen,
-                        DescriptorCopyBatch* batch) {
+                        DescriptorCopyBatch* batch, MirrorCounts* stats = nullptr) {
     u32 type_word;
     u64 names, address, records;
-    if (native_constant_buffer(heap, console, &address, &records))
-        return mirror_native_constant_buffer(heap, d, console, address, records, window_gen);
-    else if (slot_marker(heap, console, &type_word, &names) && (type_word & DESCRIPTOR_MARKER_RECORD))
-        return mirror_record_view(heap, i, d, console, type_word, names, batch);
-    else
-        return mirror_data_slot(heap, i, d, console, batch);
+    if (native_constant_buffer(heap, console, &address, &records)) {
+        bool w = mirror_native_constant_buffer(heap, d, console, address, records, window_gen);
+        if (stats && w) {
+            stats->changed++;
+            stats->cbv++;
+        }
+        return w;
+    } else if (slot_marker(heap, console, &type_word, &names) && (type_word & DESCRIPTOR_MARKER_RECORD)) {
+        bool w = mirror_record_view(heap, i, d, console, type_word, names, batch);
+        if (stats && w) {
+            stats->changed++;
+            stats->rec++;
+        }
+        return w;
+    } else {
+        bool w = mirror_data_slot(heap, i, d, console, batch);
+        if (stats && w) {
+            stats->changed++;
+            stats->data++;
+        }
+        return w;
+    }
 }
 
 bool console_descriptor_target(const ConsoleDescriptorHeap* heap, u32 slot, u64* address, char* kind) {
@@ -1597,13 +1675,16 @@ bool console_descriptor_target(const ConsoleDescriptorHeap* heap, u32 slot, u64*
     return true;
 }
 
-void console_descriptor_mirror(ConsoleDescriptorHeap* heap, u32 first, u32 count, u32 desktop_first) {
+static void mirror_range(ConsoleDescriptorHeap* heap, u32 first, u32 count, u32 desktop_first,
+                         MirrorCounts* stats) {
     if (!heap->visible || first >= heap->desc.NumDescriptors || desktop_first >= heap->visible_count)
         return;
     if (count > heap->desc.NumDescriptors - first)
         count = heap->desc.NumDescriptors - first;
     if (count > heap->visible_count - desktop_first)
         count = heap->visible_count - desktop_first;
+    if (stats)
+        stats->scanned += count;
     // Mirrored from a copy of each slot, compared with the slot after its view is written: shader-visible
     // slots are shared, tables may reach slots other title threads are filling meanwhile (past what the
     // table's own ranges cover), and another thread may mirror the slot's new bytes before this one writes
@@ -1645,13 +1726,17 @@ void console_descriptor_mirror(ConsoleDescriptorHeap* heap, u32 first, u32 count
         for (u32 round = 0; round < 4; round++) {
             u8 console[CONSOLE_DESCRIPTOR_SIZE_RESOURCE] = {};
             memcpy(console, live, bytes);
-            bool did_write = mirror_slot(heap, i, d, console, window_gen, &batch);
+            bool did_write = mirror_slot(heap, i, d, console, window_gen, &batch, stats);
             if (!did_write || memcmp(console, live, bytes) == 0)
                 break;
             flush_copy_batch(&batch, heap->desktop_type);
         }
     }
     flush_copy_batch(&batch, heap->desktop_type);
+}
+
+void console_descriptor_mirror(ConsoleDescriptorHeap* heap, u32 first, u32 count, u32 desktop_first) {
+    mirror_range(heap, first, count, desktop_first, nullptr);
 }
 
 // --- relocation ring ---------------------------------------------------------------------------------

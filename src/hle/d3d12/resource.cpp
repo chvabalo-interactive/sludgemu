@@ -827,7 +827,8 @@ void console_resource_init() {
 static ConsoleResource* new_resource(u64 gpu_address, const D3D12_RESOURCE_DESC1* desc,
                                      const D3D12_HEAP_PROPERTIES& heap, D3D12_HEAP_FLAGS heap_flags,
                                      D3D12_BARRIER_LAYOUT initial_layout, const D3D12_CLEAR_VALUE* clear,
-                                     u32 first_mip = 0, bool placed_view = false) {
+                                     u32 first_mip = 0, bool placed_view = false, u64 known_console_bytes = 0,
+                                     u32 known_swizzle = ~0u) {
     ConsoleResource* r = (ConsoleResource*)console_alloc(sizeof(ConsoleResource), &k_resource_class,
                                                          g_resource_table, nullptr);
     r->desc = *desc;
@@ -842,8 +843,9 @@ static ConsoleResource* new_resource(u64 gpu_address, const D3D12_RESOURCE_DESC1
     InitializeSRWLock(&r->lock);
     r->first_mip = first_mip;
     r->placed_view = placed_view;
+    r->console_bytes = known_console_bytes;
     if (r->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
-        r->swizzle = placed_target_swizzle(r->desc);
+        r->swizzle = known_swizzle != ~0u ? known_swizzle : placed_target_swizzle(r->desc);
     if (placed_view)
         r->view_first_mip = 0xFFFFFFFFu;
     if (texture_sync_tracks(r->desc))
@@ -881,7 +883,8 @@ HRESULT console_create_committed_resource(ConsoleDevice* device, const D3D12_HEA
           "flags 0x%x",
           memory, heap->Type, heap_flags, desc->Dimension, desc->Width, desc->Height, desc->DepthOrArraySize,
           desc->MipLevels, desc->Format, desc->Flags);
-    ConsoleResource* r = new_resource((u64)memory, desc, *heap, heap_flags, initial_layout, clear);
+    ConsoleResource* r =
+        new_resource((u64)memory, desc, *heap, heap_flags, initial_layout, clear, 0, false, info.SizeInBytes);
     r->owned_memory = memory;
     r->owned_attributes = attributes;
     if (written_texture(r))
@@ -908,21 +911,24 @@ HRESULT console_create_placed_resource(ConsoleDevice* device, u64 gpu_address,
 
     D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
                                   D3D12_MEMORY_POOL_UNKNOWN, 1, 1};
-    ConsoleResource* r = new_resource(gpu_address, desc, heap, D3D12_HEAP_FLAG_NONE, initial_layout, clear);
-    if (written_texture(r)) {
-        add_written_texture(r);
-    } else if (texture_sync_tracks(r->desc)) {
-        D3D12_RESOURCE_ALLOCATION_INFO info = console_resource_allocation_info(*desc);
-        if (info.SizeInBytes != UINT64_MAX)
-            shadow_written_textures(gpu_address, gpu_address + info.SizeInBytes);
-    }
-    // Memory a copied-into texture had holds this one now (buffers don't say so: titles place buffers over
-    // whole pools to address them).
+    u64 console_bytes = 0;
     if (desc->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
         D3D12_RESOURCE_ALLOCATION_INFO info = console_resource_allocation_info(*desc);
         if (info.SizeInBytes != UINT64_MAX)
-            texture_sync_supersede(gpu_address, gpu_address + info.SizeInBytes);
+            console_bytes = info.SizeInBytes;
     }
+    ConsoleResource* r =
+        new_resource(gpu_address, desc, heap, D3D12_HEAP_FLAG_NONE, initial_layout, clear, 0, false, console_bytes);
+    if (written_texture(r)) {
+        add_written_texture(r);
+    } else if (texture_sync_tracks(r->desc)) {
+        if (console_bytes)
+            shadow_written_textures(gpu_address, gpu_address + console_bytes);
+    }
+    // Memory a copied-into texture had holds this one now (buffers don't say so: titles place buffers over
+    // whole pools to address them).
+    if (desc->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && console_bytes)
+        texture_sync_supersede(gpu_address, gpu_address + console_bytes);
     HRESULT hr = console_return(r, iid, out);
     if (pt0)
         prof_record(PROF_PLACED_RESOURCE, prof_qpc_to_us(prof_now_qpc() - pt0), gpu_address, "d3d12",
@@ -1003,13 +1009,17 @@ static void update_written_reach(u32 from) {
 }
 
 static void add_written_texture(ConsoleResource* r) {
-    D3D12_RESOURCE_ALLOCATION_INFO info = console_resource_allocation_info(r->desc);
-    if (info.SizeInBytes == UINT64_MAX)
-        return;
+    u64 size = r->console_bytes;
+    if (!size) {
+        D3D12_RESOURCE_ALLOCATION_INFO info = console_resource_allocation_info(r->desc);
+        if (info.SizeInBytes == UINT64_MAX)
+            return;
+        size = info.SizeInBytes;
+    }
     WrittenTexture e = {};
     e.start = r->gpu_address;
-    e.end = r->gpu_address + info.SizeInBytes;
-    e.swizzle = placed_target_swizzle(r->desc);
+    e.end = r->gpu_address + size;
+    e.swizzle = r->swizzle;
     e.resource = r;
     FormatKind kind = format_info(r->desc.Format).kind;
     if (kind == FORMAT_KIND_DEPTH_STENCIL) {
@@ -1211,22 +1221,39 @@ static ConsoleResource* placed_target(u64 address, const D3D12_RESOURCE_DESC1& d
 // --- textures of placed memory ----------------------------------------------------------------------
 
 static struct {
-    ConsoleResource** entries; // sorted by address; the slots keeping them hold the references
+    ConsoleResource** buckets; // power-of-two intrusive hash table keyed by gpu_address (r->placed_next)
+    u32 bucket_mask;
     u32 count;
-    u32 capacity;
     SRWLOCK lock;
 } g_placed = {nullptr, 0, 0, SRWLOCK_INIT};
 
-static u32 placed_lower_bound(u64 address) {
-    u32 lo = 0, hi = g_placed.count;
-    while (lo < hi) {
-        u32 mid = lo + (hi - lo) / 2;
-        if (g_placed.entries[mid]->gpu_address < address)
-            lo = mid + 1;
-        else
-            hi = mid;
+static u32 placed_hash(u64 address, u32 mask) {
+    return (u32)(((address >> 8) * 0x9E3779B97F4A7C15ull) >> 32) & mask;
+}
+
+static bool placed_grow_locked() {
+    u32 cap = g_placed.buckets ? (g_placed.bucket_mask + 1) * 2 : 4096;
+    ConsoleResource** nb = (ConsoleResource**)calloc(cap, sizeof(ConsoleResource*));
+    if (!nb)
+        return false;
+    u32 mask = cap - 1;
+    if (g_placed.buckets) {
+        u32 old_cap = g_placed.bucket_mask + 1;
+        for (u32 i = 0; i < old_cap; i++) {
+            ConsoleResource* r = g_placed.buckets[i];
+            while (r) {
+                ConsoleResource* next = r->placed_next;
+                u32 b = placed_hash(r->gpu_address, mask);
+                r->placed_next = nb[b];
+                nb[b] = r;
+                r = next;
+            }
+        }
+        free(g_placed.buckets);
     }
-    return lo;
+    g_placed.buckets = nb;
+    g_placed.bucket_mask = mask;
+    return true;
 }
 
 // Whether two descriptions lay out the same texture (the placement alignment doesn't matter). Layouts
@@ -1245,13 +1272,16 @@ static bool same_texture(const ConsoleResource* r, const D3D12_RESOURCE_DESC1& b
 
 static void forget_placed_texture(ConsoleResource* r) {
     AcquireSRWLockExclusive(&g_placed.lock);
-    for (u32 i = placed_lower_bound(r->gpu_address);
-         i < g_placed.count && g_placed.entries[i]->gpu_address == r->gpu_address; i++) {
-        if (g_placed.entries[i] == r) {
-            memmove(&g_placed.entries[i], &g_placed.entries[i + 1],
-                    (g_placed.count - i - 1) * sizeof(ConsoleResource*));
-            g_placed.count--;
-            break;
+    if (g_placed.buckets) {
+        ConsoleResource** link = &g_placed.buckets[placed_hash(r->gpu_address, g_placed.bucket_mask)];
+        while (*link) {
+            if (*link == r) {
+                *link = r->placed_next;
+                r->placed_next = nullptr;
+                g_placed.count--;
+                break;
+            }
+            link = &(*link)->placed_next;
         }
     }
     ReleaseSRWLockExclusive(&g_placed.lock);
@@ -1290,21 +1320,24 @@ ConsoleResource* console_placed_texture(u64 gpu_address, const D3D12_RESOURCE_DE
     u32 desc_swizzle = 0;
     bool have_swizzle = false;
     AcquireSRWLockShared(&g_placed.lock);
-    for (u32 i = placed_lower_bound(gpu_address);
-         i < g_placed.count && g_placed.entries[i]->gpu_address == gpu_address; i++) {
-        ConsoleResource* r = g_placed.entries[i];
-        if (!have_swizzle) {
-            desc_swizzle = placed_target_swizzle(desc);
-            have_swizzle = true;
-        }
-        // One being destroyed (its last slot was just rewritten) is left to go.
-        if (same_texture(r, desc, desc_swizzle) && r->first_mip == first_mip && console_try_add_ref(r)) {
-            ReleaseSRWLockShared(&g_placed.lock);
-            // A new view may follow new contents in the memory, unless GPU copies wrote the texture: its
-            // memory holds what was there before them (texture_sync_host_written).
-            if (!r->host_written)
-                texture_sync_mark_resource(r, TEX_MARK_PLACED, true);
-            return r;
+    if (g_placed.buckets) {
+        for (ConsoleResource* r = g_placed.buckets[placed_hash(gpu_address, g_placed.bucket_mask)]; r;
+             r = r->placed_next) {
+            if (r->gpu_address != gpu_address)
+                continue;
+            if (!have_swizzle) {
+                desc_swizzle = placed_target_swizzle(desc);
+                have_swizzle = true;
+            }
+            // One being destroyed (its last slot was just rewritten) is left to go.
+            if (same_texture(r, desc, desc_swizzle) && r->first_mip == first_mip && console_try_add_ref(r)) {
+                ReleaseSRWLockShared(&g_placed.lock);
+                // A new view may follow new contents in the memory, unless GPU copies wrote the texture: its
+                // memory holds what was there before them (texture_sync_host_written).
+                if (!r->host_written)
+                    texture_sync_mark_resource(r, TEX_MARK_PLACED, true);
+                return r;
+            }
         }
     }
     ReleaseSRWLockShared(&g_placed.lock);
@@ -1322,36 +1355,33 @@ ConsoleResource* console_placed_texture(u64 gpu_address, const D3D12_RESOURCE_DE
     D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
                                   D3D12_MEMORY_POOL_UNKNOWN, 1, 1};
     ConsoleResource* fresh = new_resource(gpu_address, &desc, heap, D3D12_HEAP_FLAG_NONE,
-                                          D3D12_BARRIER_LAYOUT_COMMON, nullptr, first_mip, true);
+                                          D3D12_BARRIER_LAYOUT_COMMON, nullptr, first_mip, true,
+                                          info.SizeInBytes, desc_swizzle);
 
     AcquireSRWLockExclusive(&g_placed.lock);
-    u32 at = placed_lower_bound(gpu_address);
-    for (u32 i = at; i < g_placed.count && g_placed.entries[i]->gpu_address == gpu_address; i++) {
-        ConsoleResource* r = g_placed.entries[i];
-        if (same_texture(r, desc, desc_swizzle) && r->first_mip == first_mip && console_try_add_ref(r)) {
-            ReleaseSRWLockExclusive(&g_placed.lock);
-            console_release(fresh);
-            if (!r->host_written)
-                texture_sync_mark_resource(r, TEX_MARK_PLACED, true);
-            return r;
+    if (g_placed.buckets) {
+        for (ConsoleResource* r = g_placed.buckets[placed_hash(gpu_address, g_placed.bucket_mask)]; r;
+             r = r->placed_next) {
+            if (r->gpu_address == gpu_address && same_texture(r, desc, desc_swizzle) &&
+                r->first_mip == first_mip && console_try_add_ref(r)) {
+                ReleaseSRWLockExclusive(&g_placed.lock);
+                console_release(fresh);
+                if (!r->host_written)
+                    texture_sync_mark_resource(r, TEX_MARK_PLACED, true);
+                return r;
+            }
         }
     }
-    if (g_placed.count == g_placed.capacity) {
-        u32 capacity = g_placed.capacity ? g_placed.capacity * 2 : 1024;
-        ConsoleResource** grown =
-            (ConsoleResource**)realloc(g_placed.entries, capacity * sizeof(ConsoleResource*));
-        if (!grown) {
-            ReleaseSRWLockExclusive(&g_placed.lock);
-            console_release(fresh);
-            LOG_E("d3d12", "out of memory tracking textures of placed memory");
-            return nullptr;
-        }
-        g_placed.entries = grown;
-        g_placed.capacity = capacity;
+    if ((!g_placed.buckets || g_placed.count >= g_placed.bucket_mask + 1) && !placed_grow_locked() &&
+        !g_placed.buckets) {
+        ReleaseSRWLockExclusive(&g_placed.lock);
+        console_release(fresh);
+        LOG_E("d3d12", "out of memory tracking textures of placed memory");
+        return nullptr;
     }
-    memmove(&g_placed.entries[at + 1], &g_placed.entries[at],
-            (g_placed.count - at) * sizeof(ConsoleResource*));
-    g_placed.entries[at] = fresh;
+    u32 b = placed_hash(gpu_address, g_placed.bucket_mask);
+    fresh->placed_next = g_placed.buckets[b];
+    g_placed.buckets[b] = fresh;
     g_placed.count++;
     ReleaseSRWLockExclusive(&g_placed.lock);
     return fresh;
@@ -1364,14 +1394,14 @@ u32 console_placed_copy_targets(const ConsoleResource* written, ConsoleResource*
     u32 count = 0;
     u32 written_swizzle = written->swizzle;
     AcquireSRWLockShared(&g_placed.lock);
-    for (u32 i = placed_lower_bound(written->gpu_address);
-         i < g_placed.count && g_placed.entries[i]->gpu_address == written->gpu_address && count < capacity &&
-         count < ARRAY_COUNT(found);
-         i++) {
-        ConsoleResource* r = g_placed.entries[i];
-        if (placed_copy_compatible(written->desc, written_swizzle, r->desc, r->swizzle) &&
-            console_try_add_ref(r))
-            found[count++] = r;
+    if (g_placed.buckets) {
+        for (ConsoleResource* r = g_placed.buckets[placed_hash(written->gpu_address, g_placed.bucket_mask)];
+             r && count < capacity && count < ARRAY_COUNT(found); r = r->placed_next) {
+            if (r->gpu_address == written->gpu_address &&
+                placed_copy_compatible(written->desc, written_swizzle, r->desc, r->swizzle) &&
+                console_try_add_ref(r))
+                found[count++] = r;
+        }
     }
     ReleaseSRWLockShared(&g_placed.lock);
     // Desktop textures made outside the lock (creation takes the texture's own): one that can't be made
@@ -1425,7 +1455,9 @@ static void count_texture(ConsoleResource* r, const D3D12_RESOURCE_DESC1& deskto
         desktop.SizeInBytes = (u64)r->slots.count * GPU_SLOT_SIZE;
     else if (!r->reserved && !r->target)
         desktop = gpu_device()->GetResourceAllocationInfo2(0, 1, &desktop_desc, nullptr);
-    D3D12_RESOURCE_ALLOCATION_INFO console = console_resource_allocation_info(r->desc);
+    u64 console_bytes = r->console_bytes;
+    if (!console_bytes)
+        console_bytes = console_resource_allocation_info(r->desc).SizeInBytes;
     AcquireSRWLockExclusive(&g_textures.lock);
     if (g_textures.count == g_textures.capacity) {
         u32 capacity = g_textures.capacity ? g_textures.capacity * 2 : 1024;
@@ -1441,7 +1473,7 @@ static void count_texture(ConsoleResource* r, const D3D12_RESOURCE_DESC1& deskto
     r->texture_counted = true;
     r->texture_index = g_textures.count;
     r->desktop_bytes = desktop.SizeInBytes;
-    r->console_bytes = console.SizeInBytes;
+    r->console_bytes = console_bytes;
     g_textures.live[g_textures.count++] = r;
     g_textures.bytes += desktop.SizeInBytes;
     ReleaseSRWLockExclusive(&g_textures.lock);

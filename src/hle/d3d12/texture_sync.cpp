@@ -14,6 +14,7 @@
 #include "gpu/texture_untile.h"
 #include "gpu/tile_pool.h"
 #include "hle/d3d12/placed_targets.h"
+#include "hle/d3d12/sync_span_index.h"
 
 struct TextureTiles;
 
@@ -38,13 +39,11 @@ struct SyncEntry {
     SubresourceExtent* extents; // cached console_subresource_extent() per subresource
     TextureTiles* tiles; // reserved desktop textures: their tiles (made at the first upload)
     bool loaded;         // a load from title memory was recorded (zeros included)
-    // A texture GPU copies wrote (ConsoleResource::host_written) that the title made another texture over
-    // since: views of placed memory no longer show it (texture_sync_host_written_at).
-    bool superseded;
     u8 last_mark_reason;
     u8 strip_count;  // > 0: watched in (1 << strip_shift)-byte strips under TEX_STRIP_WATCH_CLIENT
     u8 strip_shift;  // power-of-two strip size shift when strip_count > 0
     u64 dirty_strips; // bitmask of dirty strips (~0ull = full texture)
+    SyncEntry* pool_next; // freelist link when pooled
 };
 
 struct StripEntryRef {
@@ -248,17 +247,21 @@ static void host_written_supersede_locked(u64 start, u64 end) {
     ReleaseSRWLockExclusive(&g_host_written.lock);
 }
 
+#define SYNC_ENTRY_CHUNK 1024u
+
 static struct {
-    SyncEntry* entries; // sorted by start; textures may overlap (aliasing)
-    u32 count;
-    u32 capacity;
+    SRWLOCK lock;
+    SyncSpanIndex span_index; // 2-level sorted block index of live SyncEntry* spans (under lock)
+    SyncEntry** pool_chunks;  // stable chunked storage so SyncEntry* pointers never move (under lock)
+    u32 pool_chunk_count;
+    u32 pool_chunk_cap;
+    u32 pool_next_in_chunk;
+    SyncEntry* free_entry_head;
     ConsoleResource** dirty_list; // dirty entries in mark order (under lock); count matches dirty
     u32 dirty_list_count;
     u32 dirty_list_capacity;
     u32 dirty_linear; // dirty entries with e.linear (under lock)
     u32 dirty_urgent; // dirty entries with e.resource->host_written (under lock)
-    u64 max_span;     // largest (end - start) ever registered in entries[] (under lock)
-    SRWLOCK lock;
     volatile long dirty; // entries marked and not uploaded yet
     volatile LONG64 placed_skipped_fast; // lock-free placed-texture skips folded into stats.placed_skipped
     // Removed textures whose tiles are still mapped (with a reference to each texture): the next
@@ -300,7 +303,7 @@ static struct {
     u32 strip_entry_count;
     u32 strip_entry_capacity;
     u64 max_strip_span;
-} g_sync = {nullptr, 0, 0, nullptr, 0, 0, 0, 0, 0, SRWLOCK_INIT};
+} g_sync = {SRWLOCK_INIT};
 
 static MemWatchTakeOp* s_watch_ops; // under g_sync.lock
 static u32 s_watch_ops_cap;
@@ -424,24 +427,39 @@ static u64 contents_end(const ConsoleResource* r, u64 size) {
     return r->gpu_address + end;
 }
 
-static u32 lower_bound(u64 start) {
-    u32 lo = 0, hi = g_sync.count;
-    while (lo < hi) {
-        u32 mid = lo + (hi - lo) / 2;
-        if (g_sync.entries[mid].start < start)
-            lo = mid + 1;
-        else
-            hi = mid;
+static SyncEntry* alloc_sync_entry_locked() {
+    if (SyncEntry* e = g_sync.free_entry_head) {
+        g_sync.free_entry_head = e->pool_next;
+        e->pool_next = nullptr;
+        return e;
     }
-    return lo;
+    if (g_sync.pool_chunk_count == 0 || g_sync.pool_next_in_chunk == SYNC_ENTRY_CHUNK) {
+        if (g_sync.pool_chunk_count == g_sync.pool_chunk_cap) {
+            u32 cap = g_sync.pool_chunk_cap ? g_sync.pool_chunk_cap * 2 : 16;
+            SyncEntry** grown = (SyncEntry**)realloc(g_sync.pool_chunks, (usize)cap * sizeof(SyncEntry*));
+            if (!grown)
+                return nullptr;
+            g_sync.pool_chunks = grown;
+            g_sync.pool_chunk_cap = cap;
+        }
+        SyncEntry* chunk = (SyncEntry*)malloc(SYNC_ENTRY_CHUNK * sizeof(SyncEntry));
+        if (!chunk)
+            return nullptr;
+        g_sync.pool_chunks[g_sync.pool_chunk_count++] = chunk;
+        g_sync.pool_next_in_chunk = 0;
+    }
+    return &g_sync.pool_chunks[g_sync.pool_chunk_count - 1][g_sync.pool_next_in_chunk++];
+}
+
+static void free_sync_entry_locked(SyncEntry* e) {
+    if (!e)
+        return;
+    e->pool_next = g_sync.free_entry_head;
+    g_sync.free_entry_head = e;
 }
 
 static SyncEntry* find_entry_locked(ConsoleResource* r) {
-    for (u32 i = lower_bound(r->gpu_address); i < g_sync.count && g_sync.entries[i].start == r->gpu_address;
-         i++)
-        if (g_sync.entries[i].resource == r)
-            return &g_sync.entries[i];
-    return nullptr;
+    return r ? r->sync_entry : nullptr;
 }
 
 static void dirty_list_push(ConsoleResource* r) {
@@ -833,31 +851,28 @@ static bool drain_inboxes_locked(u64* refused_base_out = nullptr, u64* refused_s
 
         for (u32 i = 0; i < n; i++) {
             const AddInboxItem& item = batch[i];
-            if (g_sync.count == g_sync.capacity) {
-                u32 capacity = g_sync.capacity ? g_sync.capacity * 2 : 256;
-                SyncEntry* grown = (SyncEntry*)realloc(g_sync.entries, capacity * sizeof(SyncEntry));
-                if (!grown) {
-                    LOG_E("d3d12", "out of memory tracking textures; texture at 0x%llx won't get its contents",
-                          item.start);
-                    continue;
-                }
-                g_sync.entries = grown;
-                g_sync.capacity = capacity;
+            SyncEntry* e = alloc_sync_entry_locked();
+            if (!e) {
+                LOG_E("d3d12", "out of memory tracking textures; texture at 0x%llx won't get its contents",
+                      item.start);
+                continue;
             }
-            u32 at = lower_bound(item.start);
-            memmove(&g_sync.entries[at + 1], &g_sync.entries[at], (g_sync.count - at) * sizeof(SyncEntry));
             u64 span = item.end - item.start;
-            if (span > g_sync.max_span)
-                g_sync.max_span = span;
             u8 strip_shift = 0;
             u8 strips = compute_strip_layout(item.resource, span, item.linear, &strip_shift);
-            g_sync.entries[at] = {item.start, item.end,    item.resource, false,  item.linear,
-                                  nullptr,    nullptr,     nullptr,       false,  false,
-                                  (u8)TEX_MARK_ADD, strips, strip_shift,  ~0ull};
-            g_sync.count++;
+            *e = {item.start,         item.end,    item.resource, false,   item.linear,
+                  nullptr,            nullptr,     nullptr,       false,   (u8)TEX_MARK_ADD,
+                  strips,             strip_shift, ~0ull,         nullptr};
+            if (!sync_span_index_insert(&g_sync.span_index, item.start, item.end, e)) {
+                free_sync_entry_locked(e);
+                LOG_E("d3d12", "out of memory tracking textures; texture at 0x%llx won't get its contents",
+                      item.start);
+                continue;
+            }
+            item.resource->sync_entry = e;
             if (strips > 0)
                 strip_entries_add(item.start, item.end, item.resource);
-            mark_entry_dirty_locked(g_sync.entries[at], TEX_MARK_ADD);
+            mark_entry_dirty_locked(*e, TEX_MARK_ADD);
         }
     }
 
@@ -916,10 +931,10 @@ static bool drain_inboxes_locked(u64* refused_base_out = nullptr, u64* refused_s
         for (u32 k = 0; k < n; k++) {
             u64 base = batch[k].base;
             u64 size = batch[k].size;
-            for (u32 i = lower_bound(base); i < g_sync.count && g_sync.entries[i].start == base; i++) {
-                SyncEntry& e = g_sync.entries[i];
+            sync_span_index_for_each_at_start(&g_sync.span_index, base, [&](const SyncSpanItem& it) {
+                SyncEntry& e = *(SyncEntry*)it.payload;
                 if (e.end != base + size)
-                    continue;
+                    return;
                 // On console this write reaches the memory a GPU copy wrote, and the texture shows both. Desktop
                 // has the copy's result in the texture only and can't merge the write into it: the GPU's contents
                 // stay (texture_sync_host_written).
@@ -940,7 +955,7 @@ static bool drain_inboxes_locked(u64* refused_base_out = nullptr, u64* refused_s
                 } else {
                     mark_entry_dirty_locked(e, TEX_MARK_WATCH);
                 }
-            }
+            });
         }
     }
     if (g_strip_watch_inbox.pending) {
@@ -1021,12 +1036,16 @@ static void report_refused_cpu(bool refused_cpu, u64 base, u64 size) {
 }
 
 void texture_sync_add(ConsoleResource* r) {
-    D3D12_RESOURCE_ALLOCATION_INFO info = console_resource_allocation_info(r->desc);
-    if (info.SizeInBytes == UINT64_MAX)
-        return;
+    u64 console_bytes = r->console_bytes;
+    if (!console_bytes) {
+        D3D12_RESOURCE_ALLOCATION_INFO info = console_resource_allocation_info(r->desc);
+        if (info.SizeInBytes == UINT64_MAX)
+            return;
+        console_bytes = info.SizeInBytes;
+    }
     // Its memory may hold the contents already; if it isn't mapped yet, the upload is skipped and the
     // mapping marks it again.
-    u64 entry_end = contents_end(r, info.SizeInBytes);
+    u64 entry_end = contents_end(r, console_bytes);
     u64 span = entry_end - r->gpu_address;
     bool lin = linear_layout(r->desc);
     r->sync_size = span;
@@ -1053,7 +1072,7 @@ void texture_sync_add(ConsoleResource* r) {
         LOG_I(
             "d3d12",
             "texture trace: added %p at 0x%llx-0x%llx (%llux%u, %u mips, format %d, layout 0x%x, flags 0x%x)",
-            (void*)r, r->gpu_address, r->gpu_address + info.SizeInBytes, r->desc.Width, r->desc.Height,
+            (void*)r, r->gpu_address, r->gpu_address + console_bytes, r->desc.Width, r->desc.Height,
             r->desc.MipLevels, r->desc.Format, r->desc.Layout, r->desc.Flags);
         ConsoleTextureLayout layout;
         if (console_texture_layout(layout_desc(r->desc), &layout)) {
@@ -1084,13 +1103,10 @@ void texture_sync_remove(ConsoleResource* r) {
     u64 ref_base = 0, ref_size = 0;
     AcquireSRWLockExclusive(&g_sync.lock);
     bool refused_cpu = drain_inboxes_locked(&ref_base, &ref_size);
-    for (u32 i = lower_bound(r->gpu_address); i < g_sync.count && g_sync.entries[i].start == r->gpu_address;
-         i++) {
-        if (g_sync.entries[i].resource != r)
-            continue;
-        if (g_sync.entries[i].dirty) {
+    if (SyncEntry* e = r->sync_entry) {
+        if (e->dirty) {
             dirty_list_remove(r);
-            clear_entry_dirty_locked(g_sync.entries[i]);
+            clear_entry_dirty_locked(*e);
         }
         if (r->host_written && !r->placed_view) {
             host_written_remove_locked(r);
@@ -1098,25 +1114,29 @@ void texture_sync_remove(ConsoleResource* r) {
         }
         r->sync_state = 0;
         r->sync_size = 0;
-        free(g_sync.entries[i].addressing);
-        free(g_sync.entries[i].extents);
-        retire_tiles(r->texture, g_sync.entries[i].tiles);
-        start = g_sync.entries[i].start;
-        size = g_sync.entries[i].end - start;
-        removed_strips = g_sync.entries[i].strip_count;
-        removed_strip_shift = g_sync.entries[i].strip_shift;
+        r->sync_entry = nullptr;
+        free(e->addressing);
+        free(e->extents);
+        retire_tiles(r->texture, e->tiles);
+        start = e->start;
+        size = e->end - start;
+        removed_strips = e->strip_count;
+        removed_strip_shift = e->strip_shift;
         if (removed_strips > 0)
             strip_entries_remove(r);
-        memmove(&g_sync.entries[i], &g_sync.entries[i + 1], (g_sync.count - i - 1) * sizeof(SyncEntry));
-        g_sync.count--;
-        break;
+        sync_span_index_remove(&g_sync.span_index, start, e);
+        free_sync_entry_locked(e);
     }
     // The watch armed for this range belongs to every texture over exactly that memory: it ends with the
     // last of them.
     bool shared = false;
-    for (u32 i = lower_bound(start); size && i < g_sync.count && g_sync.entries[i].start == start; i++)
-        shared |= g_sync.entries[i].end - start == size && g_sync.entries[i].strip_count == removed_strips &&
-                  g_sync.entries[i].strip_shift == removed_strip_shift;
+    if (size) {
+        sync_span_index_for_each_at_start(&g_sync.span_index, start, [&](const SyncSpanItem& it) {
+            const SyncEntry* o = (const SyncEntry*)it.payload;
+            shared |= o->end - start == size && o->strip_count == removed_strips &&
+                      o->strip_shift == removed_strip_shift;
+        });
+    }
     ReleaseSRWLockExclusive(&g_sync.lock);
     report_refused_cpu(refused_cpu, ref_base, ref_size);
     if (size && !shared) {
@@ -1160,16 +1180,9 @@ void texture_sync_mark(u64 address, u64 size, TextureMarkReason reason) {
     u64 ref_base = 0, ref_size = 0;
     AcquireSRWLockExclusive(&g_sync.lock);
     bool refused_cpu = drain_inboxes_locked(&ref_base, &ref_size);
-    // Entries starting before `end` may overlap; textures are at most a few hundred MiB, so look back
-    // from the first entry starting at or after `end`.
     u32 newly_marked = 0;
-    for (u32 i = lower_bound(end); i > 0; i--) {
-        SyncEntry& e = g_sync.entries[i - 1];
-        if (e.end <= address) {
-            if (!g_sync.max_span || address - e.start >= g_sync.max_span)
-                break; // far before: nothing earlier can reach
-            continue;
-        }
+    sync_span_index_for_each_overlap(&g_sync.span_index, address, end, [&](const SyncSpanItem& it) {
+        SyncEntry& e = *(SyncEntry*)it.payload;
         // The memory holds what was there before a GPU copy into the texture (texture_sync_host_written).
         bool refused = e.resource->host_written;
         if (texture_sync_traced(e.resource->desc))
@@ -1180,7 +1193,7 @@ void texture_sync_mark(u64 address, u64 size, TextureMarkReason reason) {
         } else if (mark_entry_dirty_locked(e, reason)) {
             newly_marked++;
         }
-    }
+    });
     if (newly_marked >= 16)
         note_hot_mark_locked(address, size, (u8)reason, newly_marked);
     ReleaseSRWLockExclusive(&g_sync.lock);
@@ -1226,11 +1239,8 @@ void texture_sync_host_written(ConsoleResource* r) {
     if (!r->host_written) {
         r->host_written = true;
         InterlockedIncrement(&g_sync.host_written_total);
-        u64 start = r->gpu_address;
-        for (u32 i = lower_bound(start); i < g_sync.count && g_sync.entries[i].start == start; i++) {
-            SyncEntry& e = g_sync.entries[i];
-            if (e.resource != r)
-                continue;
+        if (SyncEntry* ep = find_entry_locked(r)) {
+            SyncEntry& e = *ep;
             if (!r->placed_view) {
                 host_written_add_locked(e.start, e.end, r);
                 InterlockedIncrement(&g_sync.host_written_live);
@@ -1243,7 +1253,6 @@ void texture_sync_host_written(ConsoleResource* r) {
             if (texture_sync_traced(r->desc))
                 LOG_I("d3d12", "texture trace: %p written by GPU copies%s", (void*)r,
                       e.loaded ? "" : " (never filled from memory)");
-            break;
         }
     }
     ReleaseSRWLockExclusive(&g_sync.lock);
@@ -1284,22 +1293,7 @@ ConsoleResource* texture_sync_host_written_at(u64 address, const D3D12_RESOURCE_
 void texture_sync_supersede(u64 start, u64 end) {
     if (!g_sync.host_written_live)
         return;
-    u64 ref_base = 0, ref_size = 0;
-    AcquireSRWLockExclusive(&g_sync.lock);
-    bool refused_cpu = drain_inboxes_locked(&ref_base, &ref_size);
-    for (u32 i = lower_bound(end); i > 0; i--) { // (as texture_sync_mark looks back)
-        SyncEntry& e = g_sync.entries[i - 1];
-        if (e.end <= start) {
-            if (start - e.start > GiB(4))
-                break;
-            continue;
-        }
-        if (e.resource->host_written && !e.resource->placed_view)
-            e.superseded = true;
-    }
     host_written_supersede_locked(start, end);
-    ReleaseSRWLockExclusive(&g_sync.lock);
-    report_refused_cpu(refused_cpu, ref_base, ref_size);
 }
 
 bool texture_sync_trace_overlaps(u64 address, u64 size) {
@@ -1307,10 +1301,12 @@ bool texture_sync_trace_overlaps(u64 address, u64 size) {
         return false;
     bool found = false;
     AcquireSRWLockShared(&g_sync.lock);
-    for (u32 i = 0; i < g_sync.count && !found; i++) {
-        const SyncEntry& e = g_sync.entries[i];
+    sync_span_index_for_each(&g_sync.span_index, [&](const SyncSpanItem& it) {
+        if (found)
+            return;
+        const SyncEntry& e = *(const SyncEntry*)it.payload;
         found = e.start < address + size && e.end > address && texture_sync_traced(e.resource->desc);
-    }
+    });
     ReleaseSRWLockShared(&g_sync.lock);
     return found;
 }
@@ -1318,10 +1314,10 @@ bool texture_sync_trace_overlaps(u64 address, u64 size) {
 // Traced textures over [base, base + size): which of their pages are mapped now, and to which frames.
 static void trace_mapping(const u8* base, u64 size) {
     AcquireSRWLockShared(&g_sync.lock);
-    for (u32 i = 0; i < g_sync.count; i++) {
-        const SyncEntry& e = g_sync.entries[i];
+    sync_span_index_for_each(&g_sync.span_index, [&](const SyncSpanItem& it) {
+        const SyncEntry& e = *(const SyncEntry*)it.payload;
         if (e.start >= (u64)base + size || e.end <= (u64)base || !texture_sync_traced(e.resource->desc))
-            continue;
+            return;
         char text[640];
         u32 used = 0;
         text[0] = 0;
@@ -1334,7 +1330,7 @@ static void trace_mapping(const u8* base, u64 size) {
         }
         LOG_I("d3d12", "texture trace: %p remapped by 0x%llx+0x%llx; frames now%s", (void*)e.resource,
               (u64)base, size, text);
-    }
+    });
     ReleaseSRWLockShared(&g_sync.lock);
 }
 
@@ -2514,8 +2510,11 @@ bool texture_sync_record(u32 slot, u64* number, ID3D12GraphicsCommandList8* list
 }
 
 bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, ID3D12GraphicsCommandList8* list,
-                         TextureUploadSources* sources, GpuRing* scratch, GpuRing* staging) {
+                         TextureUploadSources* sources, GpuRing* scratch, GpuRing* staging,
+                         bool* all_drained) {
     *number = 0;
+    if (all_drained)
+        *all_drained = false;
     report_refused();
     bool prof = prof_enabled();
     u64 ts0 = prof ? prof_now_qpc() : 0;
@@ -2525,6 +2524,8 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, ID3D1
         prof_record(PROF_TS_POLL_DEV, prof_qpc_to_us(ts1 - ts0));
     if (!g_sync.removed_count && !g_sync.dirty && !g_sync.pending_count && !g_add_inbox.pending &&
         !g_mark_res_inbox.pending && !g_watch_inbox.pending && !g_strip_watch_inbox.pending) {
+        if (all_drained)
+            *all_drained = true;
         list->Close(); // taken again by the pool's next begin
         return false;
     }
@@ -2559,6 +2560,8 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, ID3D1
     }
     SyncReportSnapshot snap;
     bool do_report = snapshot_sync_stats_locked(&snap);
+    if (all_drained)
+        *all_drained = (g_sync.dirty == 0 && g_sync.removed_count == 0);
     ReleaseSRWLockExclusive(&g_sync.lock);
     report_refused_cpu(refused_cpu, ref_base, ref_size);
     if (do_report)

@@ -2098,6 +2098,7 @@ void test_indirect_check();
 void test_view_records();
 void test_game_save();
 void test_placed_targets();
+void test_sync_span_index();
 void test_depth_twins();
 void test_srgb_uav();
 void test_pipeline_admission();
@@ -2183,6 +2184,7 @@ int main(int argc, char** argv) {
     test_game_save();
     test_profile();
     test_placed_targets();
+    test_sync_span_index();
     if (!cpu_only) {
         test_depth_twins();
         test_srgb_uav();

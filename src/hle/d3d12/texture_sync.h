@@ -129,4 +129,5 @@ bool texture_sync_record(u32 slot, u64* number, ID3D12GraphicsCommandList8* list
 // it. `*number` is the submission (0 if nothing was submitted); the caller gives the rings
 // gpu_ring_submitted and retires `sources`. Returns whether anything was recorded.
 bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, ID3D12GraphicsCommandList8* list,
-                         TextureUploadSources* sources, GpuRing* scratch, GpuRing* staging);
+                         TextureUploadSources* sources, GpuRing* scratch, GpuRing* staging,
+                         bool* all_drained = nullptr);
