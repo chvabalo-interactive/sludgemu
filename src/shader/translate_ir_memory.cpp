@@ -493,12 +493,40 @@ bool ti_emit_element_region(IrTranslator& x, u32 first, u32 block_end, u32* next
     return true;
 }
 
+struct LazyVgprSnapshot {
+    u32 count;
+    u16 list[512];
+    TiLazyVgpr entries[512];
+};
+
+static void save_lazy_state(const IrTranslator& x, LazyVgprSnapshot& snap) {
+    snap.count = x.lazy_count;
+    for (u32 i = 0; i < snap.count; i++) {
+        u16 entry = x.lazy_list[i];
+        snap.list[i] = entry;
+        snap.entries[i] = x.lazy_vgpr[entry >> 1][entry & 1];
+    }
+}
+
+static void restore_lazy_state(IrTranslator& x, const LazyVgprSnapshot& snap) {
+    for (u32 i = 0; i < x.lazy_count; i++) {
+        u16 entry = x.lazy_list[i];
+        x.lazy_vgpr[entry >> 1][entry & 1].active = false;
+        x.lazy_vgpr[entry >> 1][entry & 1].in_list = false;
+    }
+    x.lazy_count = snap.count;
+    for (u32 i = 0; i < snap.count; i++) {
+        u16 entry = snap.list[i];
+        x.lazy_list[i] = entry;
+        x.lazy_vgpr[entry >> 1][entry & 1] = snap.entries[i];
+    }
+}
+
 bool ti_emit_view_region(IrTranslator& x, u32 first, u32 block_end, u32* next) {
     Translator& t = x.t;
     u32 reg, dwords;
     if (x.stub_memory || !reads_by_shadow(t, t.program.insts[first], &reg, &dwords))
         return false;
-    ti_flush_lazy_vgprs(x);
     x.region_tags = t.tags; // for subsequent arms
     u32 end = run_end(t, first, block_end, reg, continues_view_run, x.region_tags);
     bool elements = false;
@@ -509,6 +537,108 @@ bool ti_emit_view_region(IrTranslator& x, u32 first, u32 block_end, u32* next) {
                 (in.enc == ENC_MIMG && image_takes_element(image_form(in.op))) || typed_buffer_access(in);
         }
     }
+
+    // Pure read-only view regions never alter EXEC or open guards: preserve lazy EXEC-masked VGPRs across
+    // arms so address computations avoid pre-branch selects and loaded results join as raw values before
+    // staying lazy under the same EXEC.
+    bool preserve_lazy = (x.guard_join == IR_NO_BLOCK && t.lanes == 1);
+    IrVal exec_val = IR_NONE;
+    IrVal exec_cond = IR_NONE;
+    u8 written_regs[64];
+    IrVal pre_old[64];
+    u32 written_count = 0;
+    if (preserve_lazy) {
+        exec_val = ti_sgpr(x, SRC_EXEC_LO + lane_mask_part(t));
+        u64 c;
+        if (ir_const_value(x.m, exec_val, &c))
+            preserve_lazy = false;
+    }
+    if (preserve_lazy) {
+        u8 seen[256] = {};
+        for (u32 i = first; i < end && preserve_lazy; i++) {
+            if (t.lane_write[i] != 0) {
+                preserve_lazy = false;
+                break;
+            }
+            const RdnaInst& in = t.program.insts[i];
+            if (in.dst[0].kind == OPND_VGPR) {
+                u32 cnt = in.dst[0].count ? in.dst[0].count : 4u;
+                for (u32 k = 0; k < cnt; k++) {
+                    u8 r = (u8)((in.dst[0].reg + k) & 255);
+                    if (!seen[r]) {
+                        if (written_count == ARRAY_COUNT(written_regs)) {
+                            preserve_lazy = false;
+                            break;
+                        }
+                        seen[r] = 1;
+                        written_regs[written_count++] = r;
+                    }
+                }
+            }
+        }
+    }
+
+    LazyVgprSnapshot snap = {};
+    if (!preserve_lazy) {
+        ti_flush_lazy_vgprs(x);
+    } else {
+        // Defensive: flush any stale lazy VGPR written under a different EXEC before snapshotting.
+        for (u32 i = 0; i < x.lazy_count; i++) {
+            u16 entry = x.lazy_list[i];
+            u32 r = entry >> 1, h = entry & 1;
+            TiLazyVgpr& l = x.lazy_vgpr[r][h];
+            if (l.active && l.exec_val != exec_val) {
+                l.active = false;
+                if (l.new_val != l.old_val)
+                    ir_var_write(x.m, x.vgpr_var[r][h], x.sel(l.exec_cond, l.new_val, l.old_val));
+            }
+        }
+        exec_cond = x.ne(exec_val, x.k(0));
+        save_lazy_state(x, snap);
+        for (u32 w = 0; w < written_count; w++) {
+            u8 r = written_regs[w];
+            const TiLazyVgpr& l = x.lazy_vgpr[r][0];
+            pre_old[w] = l.active ? l.old_val : ir_var_read(x.m, x.vgpr_var[r][0]);
+        }
+    }
+
+    auto commit_arm = [&]() {
+        if (!preserve_lazy) {
+            ti_flush_lazy_vgprs(x);
+            return;
+        }
+        for (u32 w = 0; w < written_count; w++) {
+            u8 r = written_regs[w];
+            const TiLazyVgpr& l = x.lazy_vgpr[r][0];
+            if (l.active)
+                ir_var_write(x.m, x.vgpr_var[r][0], l.new_val);
+        }
+    };
+    auto finish_join = [&]() {
+        if (!preserve_lazy)
+            return;
+        restore_lazy_state(x, snap);
+        for (u32 w = 0; w < written_count; w++) {
+            u8 r = written_regs[w];
+            IrVal joined = ir_var_read(x.m, x.vgpr_var[r][0]);
+            ir_var_write(x.m, x.vgpr_var[r][0], pre_old[w]);
+            TiLazyVgpr& l = x.lazy_vgpr[r][0];
+            if (joined == pre_old[w]) {
+                l.active = false;
+            } else {
+                l.old_val = pre_old[w];
+                l.exec_val = exec_val;
+                l.exec_cond = exec_cond;
+                l.new_val = joined;
+                l.active = true;
+                if (!l.in_list) {
+                    l.in_list = true;
+                    x.lazy_list[x.lazy_count++] = (u16)(r << 1);
+                }
+            }
+        }
+    };
+
     IrVal is_uav = region_kind_is_uav(x, reg, t.program.block_of[first]);
     if (elements) {
         // Combine view kind (UAV vs SRV) and element type (float vs integer) into one flat 4-way switch:
@@ -529,17 +659,20 @@ bool ti_emit_view_region(IrTranslator& x, u32 first, u32 block_end, u32* next) {
         for (u32 a = 0; a < 4 && !t.failed; a++) {
             t.tags = x.region_tags;
             ir_set_block(x.m, arms[a]);
+            if (preserve_lazy)
+                restore_lazy_state(x, snap);
             x.view_read_write = (a & 2) != 0;
             x.element_integer = (a & 1) != 0;
             for (u32 i = first; i < end && !t.failed; i++)
                 ti_emit_one(x, i);
-            ti_flush_lazy_vgprs(x);
+            commit_arm();
             ir_br(x.m, join);
         }
         x.element_forced = false;
         x.view_forced = false;
         ir_seal(x.m, join);
         ir_set_block(x.m, join);
+        finish_join();
         *next = end;
         return true;
     }
@@ -551,15 +684,18 @@ bool ti_emit_view_region(IrTranslator& x, u32 first, u32 block_end, u32* next) {
             t.tags = x.region_tags;
             ir_set_block(x.m, read_only);
         }
+        if (preserve_lazy)
+            restore_lazy_state(x, snap);
         x.view_read_write = pass == 0;
         for (u32 i = first; i < end && !t.failed; i++)
             ti_emit_one(x, i);
-        ti_flush_lazy_vgprs(x);
+        commit_arm();
         ir_br(x.m, join);
     }
     x.view_forced = false;
     ir_seal(x.m, join);
     ir_set_block(x.m, join);
+    finish_join();
     *next = end;
     return true;
 }
