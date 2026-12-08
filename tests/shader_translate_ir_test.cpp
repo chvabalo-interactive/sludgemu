@@ -1216,6 +1216,38 @@ static void test_heap_buffer_atomics(IrModule* ir, IrShaderDesc& desc, Translate
     dxil_lowering_destroy(lowering);
 }
 
+// A pixel shader exporting an integer's bits as one 32-bit value (EXPORT_32_R): to a float target the output
+// is a float holding those bits, to an unsigned integer target (the pipeline's target formats, see
+// ShaderInfo::ps_integer_targets) a U32 output storing them unchanged.
+static const u32 k_export_32_r[] = {
+    0x7e040285,             // v_mov_b32_e32 v2, 5
+    0xf8001801, 0x00000002, // exp mrt0, v2, off, off, off done vm
+    END,
+};
+
+static void test_integer_targets(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out, Text& dump) {
+    ShaderInfo pixel = {};
+    pixel.stage = SHADER_PIXEL;
+    pixel.wave_size = 64;
+    pixel.ps_color_format = 1; // EXPORT_32_R to target 0
+    pixel.resource_heap_sgpr = pixel.sampler_heap_sgpr = NO_HEAP_SGPR;
+    CHECK(translate_with(ir, k_export_32_r, sizeof(k_export_32_r), pixel, false, &desc, &out, &dump));
+    CHECK(desc.desc.outputs.count >= 1 && desc.desc.outputs.elements[0].component_type == DXIL_COMP_F32);
+    CHECK(count(dump, "storeOutput.f32(i32 5, i32 0, i32 0, i8 0, float %") == 1);
+    pixel.ps_integer_targets = 1; // target 0 unsigned
+    CHECK(translate_with(ir, k_export_32_r, sizeof(k_export_32_r), pixel, false, &desc, &out, &dump));
+    CHECK(desc.desc.outputs.count >= 1 && desc.desc.outputs.elements[0].component_type == DXIL_COMP_U32);
+    // Its bits as they are: no conversion by value.
+    CHECK(count(dump, "storeOutput.i32(i32 5, i32 0, i32 0, i8 0, i32 %") == 1 && count(dump, "fpto") == 0);
+    // The components the export leaves out read (0, 0, 0, 1) as integers.
+    CHECK(count(dump, "storeOutput.i32(i32 5, i32 0, i32 0, i8 3, i32 1)") == 1);
+    // The HLSL front end declares and writes it the same way.
+    TranslatedShader hlsl = {};
+    CHECK(shader_translate(k_export_32_r, sizeof(k_export_32_r), pixel, {32, 32}, &hlsl));
+    CHECK(hlsl.hlsl.data && strstr(hlsl.hlsl.data, "uint4 t0 : SV_Target0;") &&
+          strstr(hlsl.hlsl.data, "output.t0 = uint4("));
+}
+
 void test_shader_translate_ir() {
     test_exact_unorm();
     rdna_init();
@@ -1223,6 +1255,8 @@ void test_shader_translate_ir() {
     IrShaderDesc desc;
     TranslatedShader out = {};
     Text dump = {};
+
+    test_integer_targets(ir, desc, out, dump);
 
     CHECK(translate(ir, k_full_exec, sizeof(k_full_exec), true, &desc, &out, &dump));
     CHECK(strstr(dump.data, "add i32") != nullptr);

@@ -885,6 +885,7 @@ enum CopyRunKind : u8 {
     COPY_RUN_SKIP = 0,
     COPY_RUN_ZERO = 1,
     COPY_RUN_COPY = 2,
+    COPY_RUN_FRAME, // straight from the frame's own memory (bound, nothing tracking it): no backing needed
 };
 
 struct CopyRun {
@@ -892,22 +893,24 @@ struct CopyRun {
     u64 len;
     CopyRunKind kind;
     bool need_prepare;
+    const u8* frame; // COPY_RUN_FRAME: where the run starts in frame memory
 };
 
 static bool push_copy_run(CopyRun* runs, u32* count, u32 cap, u64 offset, u64 len, CopyRunKind kind,
-                          bool need_prepare) {
+                          bool need_prepare, const u8* frame = nullptr) {
     if (!len)
         return true;
     if (*count) {
         CopyRun& prev = runs[*count - 1];
-        if (prev.kind == kind && prev.need_prepare == need_prepare && prev.offset + prev.len == offset) {
+        if (prev.kind == kind && prev.need_prepare == need_prepare && prev.offset + prev.len == offset &&
+            (kind != COPY_RUN_FRAME || prev.frame + prev.len == frame)) {
             prev.len += len;
             return true;
         }
     }
     if (*count == cap)
         return false;
-    runs[(*count)++] = {offset, len, kind, need_prepare};
+    runs[(*count)++] = {offset, len, kind, need_prepare, frame};
     return true;
 }
 
@@ -989,9 +992,15 @@ void mem_copy_mapped(u8* dst, const void* src, u64 size, bool zero_unmapped) {
                     } else {
                         u32 real = g_mem.id_to_real[id];
                         if (!tracking_frame_taken(id)) {
+                            // Copied once the locks are released (frame memory stays mapped for the
+                            // process: a frame freed meanwhile only reads stale).
                             u64 page_off = (u64)(at - s->info.base) & (MEM_PAGE_SIZE - 1);
                             u64 chunk = (u64)(p_stop - at);
-                            memcpy(dst + (at - start_ptr), real_ptr(real) + page_off, (usize)chunk);
+                            if (!push_copy_run(runs, &run_count, ARRAY_COUNT(runs), (u64)(at - start_ptr),
+                                               chunk, COPY_RUN_FRAME, false, real_ptr(real) + page_off)) {
+                                full = true;
+                                break;
+                            }
                             at = p_stop;
                             direct_bytes += chunk;
                             if (direct_bytes >= MiB(1)) {
@@ -1026,6 +1035,8 @@ void mem_copy_mapped(u8* dst, const void* src, u64 size, bool zero_unmapped) {
                 memcpy(dst + r.offset, start_ptr + r.offset, r.len);
             } else if (r.kind == COPY_RUN_ZERO) {
                 memset(dst + r.offset, 0, r.len);
+            } else if (r.kind == COPY_RUN_FRAME) {
+                memcpy(dst + r.offset, r.frame, r.len);
             }
         }
     }

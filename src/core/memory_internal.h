@@ -51,7 +51,7 @@ typedef PVOID(WINAPI* MapViewOfFile3Fn)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, 
                                         MEM_EXTENDED_PARAMETER*, ULONG);
 typedef BOOL(WINAPI* UnmapViewOfFile2Fn)(HANDLE, PVOID, ULONG);
 
-#define MAX_MAPPING_LISTENERS 8
+#define MAX_MAPPING_LISTENERS 16
 
 #define ALIAS_NONE 0xFFFFFFFFu
 

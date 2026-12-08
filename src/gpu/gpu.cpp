@@ -813,7 +813,6 @@ static IUnknown** g_async_rel_objs = nullptr;
 static u32 g_async_rel_head = 0;
 static u32 g_async_rel_count = 0;
 static u32 g_async_rel_cap = 0; // power of two
-static bool g_async_rel_busy = false;
 static volatile long g_async_rel_stop = 0;
 static HANDLE g_async_rel_event = nullptr;
 static HANDLE g_async_rel_drained = nullptr;
@@ -826,7 +825,6 @@ static DWORD WINAPI async_release_thread(void*) {
         u32 n = 0;
         AcquireSRWLockExclusive(&g_async_rel_lock);
         if (g_async_rel_count) {
-            g_async_rel_busy = true;
             ResetEvent(g_async_rel_drained);
             u32 mask = g_async_rel_cap - 1;
             while (g_async_rel_count && n < ARRAY_COUNT(batch)) {
@@ -835,7 +833,6 @@ static DWORD WINAPI async_release_thread(void*) {
                 g_async_rel_count--;
             }
         } else {
-            g_async_rel_busy = false;
             SetEvent(g_async_rel_drained);
         }
         bool stop = g_async_rel_stop != 0 && !g_async_rel_count;
@@ -874,7 +871,11 @@ static void stop_async_release_thread() {
         return;
     InterlockedExchange(&g_async_rel_stop, 1);
     SetEvent(g_async_rel_event);
-    WaitForSingleObject(g_async_rel_thread, 5000);
+    if (WaitForSingleObject(g_async_rel_thread, 5000) != WAIT_OBJECT_0) {
+        // Still releasing: its events stay (it uses them), the process ends without it.
+        LOG_W("gpu", "the release thread didn't finish within 5 s");
+        return;
+    }
     CloseHandle(g_async_rel_thread);
     CloseHandle(g_async_rel_event);
     CloseHandle(g_async_rel_drained);
@@ -1560,8 +1561,25 @@ void gpu_wait_idle() {
         if (n < ARRAY_COUNT(released))
             break;
     }
-    if (g_async_rel_drained)
-        WaitForSingleObject(g_async_rel_drained, INFINITE);
+    // Objects queued for the release thread go now, on this thread; then the batch it may be releasing
+    // is waited for.
+    for (;;) {
+        AcquireSRWLockExclusive(&g_async_rel_lock);
+        u32 n = 0;
+        u32 mask = g_async_rel_cap ? g_async_rel_cap - 1 : 0;
+        while (g_async_rel_count && n < ARRAY_COUNT(released)) {
+            released[n++] = g_async_rel_objs[g_async_rel_head];
+            g_async_rel_head = (g_async_rel_head + 1) & mask;
+            g_async_rel_count--;
+        }
+        ReleaseSRWLockExclusive(&g_async_rel_lock);
+        for (u32 i = 0; i < n; i++)
+            released[i]->Release();
+        if (n < ARRAY_COUNT(released))
+            break;
+    }
+    if (g_async_rel_drained && WaitForSingleObject(g_async_rel_drained, 10000) != WAIT_OBJECT_0)
+        LOG_W("gpu", "the release thread is still releasing after 10 s; going on");
 }
 
 void gpu_dump_queues() {

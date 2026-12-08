@@ -54,6 +54,7 @@
 #include "gpu/warm_pool.h"
 #include "hle/d3d12/d3d12_objects.h"
 #include "hle/d3d12/d3d12_tables.h"
+#include "hle/d3d12/descriptor_shadow.h"
 #include "hle/d3d12/pixel_link.h"
 #include "shader/console_container.h"
 
@@ -526,6 +527,7 @@ enum StreamSubobject : u32 {
     STREAM_INPUT_LAYOUT = 12,
     STREAM_STRIP_CUT = 13,
     STREAM_TOPOLOGY_TYPE = 14,
+    STREAM_RENDER_TARGET_FORMATS = 15,
     STREAM_DEPTH_STENCIL1 = 21,
     STREAM_AS = 23,
     STREAM_MS = 24,
@@ -541,6 +543,7 @@ struct StreamPipeline {
     D3D12_SHADER_BYTECODE vs, ps, ms, cs;
     D3D12_INPUT_LAYOUT_DESC layout; // the title's, valid while the pipeline is made
     PipelineFixedState fixed;
+    D3D12_RT_FORMAT_ARRAY targets; // the render target formats the pipeline is made for (console formats)
 };
 
 // D3D12's defaults for what a stream leaves out.
@@ -657,6 +660,9 @@ static bool read_stream(const D3D12_PIPELINE_STATE_STREAM_DESC* desc, StreamPipe
         case STREAM_TOPOLOGY_TYPE:
             memcpy(&out->fixed.topology_type, p, 4);
             break;
+        case STREAM_RENDER_TARGET_FORMATS:
+            memcpy(&out->targets, p, sizeof(out->targets));
+            break;
         default:
             break; // formats, sample description, flags and console extensions: not needed here
         }
@@ -694,6 +700,17 @@ static void fetch_layout(const D3D12_INPUT_LAYOUT_DESC& layout, const ConsoleCon
     }
 }
 
+// The number type of each render target of `targets` (ShaderInfo::ps_integer_targets).
+static u16 integer_targets(const D3D12_RT_FORMAT_ARRAY& targets) {
+    u16 mask = 0;
+    u32 count = targets.NumRenderTargets < 8 ? targets.NumRenderTargets : 8;
+    for (u32 i = 0; i < count; i++) {
+        ShadowElement element = desktop_view_element(format_desktop(targets.RTFormats[i]));
+        mask |= (u16)((element == SHADOW_ELEMENT_UINT ? 1u : element == SHADOW_ELEMENT_SINT ? 2u : 0u) << (i * 2));
+    }
+    return mask;
+}
+
 // The pixel program of a stream pipeline, its inputs linked to the outputs of `exporter` (the vertex or mesh
 // shader's container).
 static bool request_stream_pixel(ConsolePipelineState* pso, const StreamPipeline& sp,
@@ -718,6 +735,8 @@ static bool request_stream_pixel(ConsolePipelineState* pso, const StreamPipeline
     info.ps_input_addr = ps.ps_input_addr;
     info.ps_color_format = ps.ps_color_format;
     info.ps_db_shader_control = ps.db_shader_control;
+    info.ps_integer_targets = integer_targets(sp.targets);
+    pso->ps_integer_targets = info.ps_integer_targets;
     console_link_pixel_inputs(exporter, ps, &info);
     pso->programs[1] = shader_program_get(ps.code, ps.code_size, info);
     console_container_close(&ps);
@@ -1187,6 +1206,18 @@ static PipelineVariant* add_variant(ConsolePipelineState* pso, const PipelineOut
     if (!v)
         LOG_W_ONCE("d3d12", "a pipeline is drawn with more than %d sets of formats; draws skipped",
                    PIPELINE_MAX_VARIANTS);
+    // The pixel program declares each output as the number type of the target its pipeline was made for;
+    // a target of another type bound in its place takes the output converted by value.
+    if (*added && !pso->compute) {
+        for (u32 i = 0; i < key.render_target_count && i < 8; i++) {
+            ShadowElement bound = desktop_view_element((DXGI_FORMAT)key.render_target_formats[i]);
+            if (key.render_target_formats[i] && (u32)bound != ((pso->ps_integer_targets >> (i * 2)) & 3u))
+                LOG_W_ONCE("d3d12",
+                           "render target %u of format %u is drawn with a pixel program made for a target of "
+                           "another number type (made for 0x%x); its output is converted by value",
+                           i, key.render_target_formats[i], pso->ps_integer_targets);
+        }
+    }
     return v;
 }
 

@@ -4,7 +4,7 @@
 # The shader library logs through common/log (the IR reports builder errors there). dxil-all and ir-gpu
 # validate with dxil.dll, dxil-all compiles the HLSL path with dxcompiler.dll, and both create pipelines on
 # the Agility runtime: those are copied next to the tool as next to sludgemu.exe.
-add_executable(shader_tool shader_tool.cpp shader_tool_dxil.cpp ${PROJECT_SOURCE_DIR}/src/common/log.cpp
+add_executable(shader_tool shader_tool.cpp shader_tool_dxil.cpp shader_tool_lanes.cpp ${PROJECT_SOURCE_DIR}/src/common/log.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/code_store.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/agility.cpp)
 target_include_directories(shader_tool PRIVATE ${PROJECT_SOURCE_DIR}/src)

@@ -671,6 +671,8 @@ struct ConsoleDescriptorHeap {
     u64 writable_page_base;
     u8* volatile* writable_pages;
     u32 writable_page_count;
+    volatile long writable_generation; // counts mapping changes over the heap: a page resolved across
+                                       // one isn't kept
 };
 
 // Where a console descriptor handle points.
@@ -928,6 +930,7 @@ struct ConsolePipelineState {
     bool translated;            // programs were requested (otherwise draws with it are skipped)
     ShaderProgram* programs[2]; // graphics: vertex, pixel (may be null); compute: compute
     PipelineFixedState fixed;
+    u16 ps_integer_targets; // the pixel program's target number types (ShaderInfo::ps_integer_targets)
 
     // Pipelines with the same programs and fixed-function state share it: what desktop pipelines
     // drawn with are remembered by (0: not translated).

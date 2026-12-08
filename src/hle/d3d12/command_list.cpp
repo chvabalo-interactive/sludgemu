@@ -1068,19 +1068,6 @@ static void WINAPI list_om_set_depth_bounds(ConsoleCommandList* self, FLOAT min,
     self->desktop->OMSetDepthBounds(min, max);
 }
 
-// Translated pixel shaders output floats to every render target: integer formats would need their outputs
-// declared as integers (the console's exports carry the integer bits), which isn't carried out yet. Each
-// integer format is named once, when first bound.
-static void note_integer_target(u32 format) {
-    static volatile long logged[256 / 32];
-    if (format >= 256 || desktop_view_element((DXGI_FORMAT)format) == SHADOW_ELEMENT_FLOAT)
-        return;
-    long bit = 1L << (format % 32);
-    if (InterlockedOr(&logged[format / 32], bit) & bit)
-        return;
-    LOG_W("d3d12", "render target of integer format %u bound: pixel shaders output floats to it", format);
-}
-
 static void WINAPI list_om_set_render_targets(ConsoleCommandList* self, UINT count,
                                               const D3D12_CPU_DESCRIPTOR_HANDLE* targets, BOOL single_range,
                                               const D3D12_CPU_DESCRIPTOR_HANDLE* depth) {
@@ -1128,7 +1115,6 @@ static void WINAPI list_om_set_render_targets(ConsoleCommandList* self, UINT cou
         u64 handle = single_range ? targets[0].ptr + i * CONSOLE_DESCRIPTOR_SIZE_RTV : targets[i].ptr;
         TargetViewInfo info;
         if (view_target_info(handle, &info)) {
-            note_integer_target(info.format);
             o.render_target_formats[i] = (u8)info.format;
             o.sample_count = (u8)info.samples;
             s.bound_targets[i] = info.target;

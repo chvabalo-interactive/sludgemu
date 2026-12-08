@@ -189,6 +189,10 @@ struct ShaderInfo {
     u8 initial_float_mode;
     bool has_initial_float_mode; // older captures and raw code retain the default 0xC0
     u8 vgpr_blocks; // encoded packet VGPRS + 1; translated using the program's wave size
+    // Pixel shaders: the number type of each render target the pipeline is made for, 2 bits per target (0
+    // float, unorm or snorm; 1 unsigned integer; 2 signed integer). 32-bit exports carry an integer target's
+    // bits, which its output is declared as: a float output to an integer target is converted by value.
+    u16 ps_integer_targets;
 };
 
 // Mesh shaders: groups along X per row of a desktop dispatch. A translated mesh program's group is
