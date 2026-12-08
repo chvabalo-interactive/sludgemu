@@ -9,8 +9,8 @@
 //
 // With a dump directory given (--frame-dump), F9 in the title's window dumps the next frame. Each time a
 // title barrier ends a pass on a texture (leaves a render target, depth write or unordered access layout
-// for another), a snapshot of the texture's mip 0, slice 0 is recorded right after it in the same list: a
-// thumbnail (point samples, four floats a texel, at most FRAME_DUMP_THUMB_SIZE on a side) and statistics
+// for another), a snapshot of the texture's mip 0, slice 0 (every depth slice of a 3D texture, laid out
+// in a grid) is recorded right after it in the same list: a thumbnail (point samples, four floats a texel, at most FRAME_DUMP_THUMB_SIZE on a side) and statistics
 // of every texel (per channel the smallest and largest finite value, how many are NaN or infinite). The
 // shader programs of the pipeline last set on the list, the title's innermost debug event name and the
 // resources the list's draws and dispatches read since its previous snapshot go with it. Snapshots are recorded while the title records the lists of one frame (from one present to the next
@@ -58,7 +58,7 @@ struct FrameDumpSource {
     bool reads_more;
 };
 
-// Records a snapshot of mip 0, slice 0 of desktop texture `texture`, which a title barrier just left in
+// Records a snapshot of mip 0, slice 0 (a 3D texture's every depth slice) of desktop texture `texture`, which a title barrier just left in
 // desktop layout `layout`, into `list` (a direct or compute list). The texture is taken to a shader
 // resource layout and back, and the list's descriptor heaps, root signature and pipeline change: the
 // caller sets the list's own again when this returns true. False when nothing was recorded (the dump
