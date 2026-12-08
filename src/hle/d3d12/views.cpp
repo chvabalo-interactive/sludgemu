@@ -1118,7 +1118,8 @@ static void copy_range(ConsoleDevice* self, u64 dest, u64 src, u32 count, D3D12_
         LOG_E_ONCE("d3d12", "descriptor copy between heap types %d and %d", s.type, d.type);
         return;
     }
-    self->desktop->CopyDescriptorsSimple(count, d.cpu, s.cpu, d.type);
+    if (d.type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV || d.type == D3D12_DESCRIPTOR_HEAP_TYPE_DSV)
+        self->desktop->CopyDescriptorsSimple(count, d.cpu, s.cpu, d.type);
     // The console slots and the records they name first: publishing writes the shadow records from them.
     console_descriptor_copy_bytes(d, s, count);
     console_descriptor_copy_records(d, s, count);

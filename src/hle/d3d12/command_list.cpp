@@ -102,6 +102,9 @@ bool list_cpu_descriptor(u64 handle, u32 count, D3D12_CPU_DESCRIPTOR_HANDLE* out
     DescriptorSlot slot;
     if (!console_descriptor_slots(handle, count, &slot))
         return false;
+    if (count == 1 && (slot.type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ||
+                       slot.type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER))
+        return console_descriptor_cpu_handle(slot, out);
     *out = slot.cpu;
     return true;
 }

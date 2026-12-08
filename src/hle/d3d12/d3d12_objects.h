@@ -741,8 +741,13 @@ bool console_descriptor_target(const ConsoleDescriptorHeap* heap, u32 slot, u64*
 // they are not all inside one live heap and within what its desktop mirror holds.
 bool console_descriptor_slots(u64 handle, u32 count, DescriptorSlot* out);
 
-// After writing `count` descriptors at slot.cpu (and their view records), updates the shader-visible copy
-// and the descriptor shadow.
+// Resolves a CPU-only desktop descriptor handle for a single slot: RTV/DSV use slot.cpu; CBV_SRV_UAV and
+// SAMPLER resolve their live view record's CPU descriptor (for ClearUnorderedAccessView* without keeping
+// redundant copies in heap->cpu).
+bool console_descriptor_cpu_handle(const DescriptorSlot& slot, D3D12_CPU_DESCRIPTOR_HANDLE* out);
+
+// After copying `count` descriptors (console bytes and view records updated), updates the shader-visible
+// copy and the descriptor shadow from view records / native CBV bytes without mirroring through slot.cpu.
 void console_descriptor_publish(const DescriptorSlot& slot, u32 count);
 
 // Writes `bytes` from `src` to `console_dest` inside `heap`, routing watched identity slots through
@@ -753,18 +758,19 @@ void console_descriptor_write_bytes(ConsoleDescriptorHeap* heap, u8* console_des
 // Overlap-safe copy of `count` console descriptors from `src` to `dest` without tripping HEAP write watches.
 void console_descriptor_copy_bytes(const DescriptorSlot& dest, const DescriptorSlot& src, u32 count);
 
-// Unified record-backed view write (SRV/UAV/Sampler): acquires/creates the view record once, writes the
-// console marker via writable alias, updates slot.cpu/records, and updates slot.visible_cpu/shadow/native.
+// Unified record-backed view write (SRV/UAV/Sampler): reuses the slot's existing record lock-free on key
+// match or acquires/creates the view record, writes the console marker via writable alias, updates
+// heap->records, and updates slot.visible_cpu/shadow/native without mirroring into slot.cpu.
 void console_descriptor_write_record(const DescriptorSlot& slot, const ViewKey& key);
 
-// Unified CBV write: writes the native console CBV via writable alias, drops any prior record, writes
-// slot.cpu, and updates slot.visible_cpu/shadow/native without double-translating or redundant copies.
+// Unified CBV write: writes the native console CBV via writable alias, drops any prior record, and updates
+// slot.visible_cpu/shadow/native directly without mirroring into slot.cpu or double-translating.
 void console_descriptor_write_cbv(const DescriptorSlot& slot, u64 cbv_addr, u64 cbv_size,
                                   u64 native_addr, u64 native_records);
 
 // Before publishing `count` descriptors copied from `src` to `dest` (console slots already copied): the
-// copies take references to the records their markers name, and get those records' desktop views where the
-// sources' desktop descriptors aren't them (the title copied markers into the sources itself).
+// copies take references to the records their markers name (skipping refcount churn on same-record slots),
+// without copying into dest.cpu.
 void console_descriptor_copy_records(const DescriptorSlot& dest, const DescriptorSlot& src, u32 count);
 
 // Ages view records (frees those nothing used for a while); cheap when there is nothing to do. Called

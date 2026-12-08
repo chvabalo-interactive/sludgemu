@@ -67,9 +67,14 @@ static struct {
 } g_heaps = {nullptr, nullptr, 0, 0, SRWLOCK_INIT, nullptr};
 
 // Lookups read the published snapshot without the lock, counted in while they do; replaced snapshots are
-// freed once no lookup is in (one counting in afterwards loads the newer snapshot).
+// freed once no lookup is in (one counting in afterwards loads the newer snapshot). Sharded across 64
+// cache-line-padded reader slots to eliminate cross-core atomic contention across recording workers.
+#define HEAP_SNAP_READER_SLOTS 64u
+struct alignas(64) HeapSnapReaderSlot {
+    volatile long count;
+};
 static const HeapSnapshot* volatile g_heaps_snap = nullptr;
-static volatile long g_heaps_snap_readers;
+static HeapSnapReaderSlot g_heaps_snap_readers[HEAP_SNAP_READER_SLOTS];
 
 static void publish_heap_snapshot_locked() {
     usize bytes = offsetof(HeapSnapshot, entries) + (usize)g_heaps.count * sizeof(HeapEntry);
@@ -85,7 +90,14 @@ static void publish_heap_snapshot_locked() {
         prev->retired_next = g_heaps.retired;
         g_heaps.retired = prev;
     }
-    if (InterlockedCompareExchange(&g_heaps_snap_readers, 0, 0) == 0) {
+    bool all_zero = true;
+    for (u32 i = 0; i < HEAP_SNAP_READER_SLOTS; i++) {
+        if (InterlockedCompareExchange(&g_heaps_snap_readers[i].count, 0, 0) != 0) {
+            all_zero = false;
+            break;
+        }
+    }
+    if (all_zero) {
         while (HeapSnapshot* r = g_heaps.retired) {
             g_heaps.retired = r->retired_next;
             free(r);
@@ -478,10 +490,11 @@ static void unregister_heap(ConsoleDescriptorHeap* heap) {
 
 bool console_descriptor_slots(u64 handle, u32 count, DescriptorSlot* out) {
     bool ok = false;
-    InterlockedIncrement(&g_heaps_snap_readers); // a full barrier: the load below comes after
+    u32 rslot = (GetCurrentThreadId() * 0x9E3779B1u) >> 26;
+    InterlockedIncrement(&g_heaps_snap_readers[rslot].count); // a full barrier: the load below comes after
     const HeapSnapshot* snap = g_heaps_snap;
     ConsoleDescriptorHeap* heap = snap ? snapshot_heap_holding(snap, handle) : nullptr;
-    InterlockedDecrement(&g_heaps_snap_readers);
+    InterlockedDecrement(&g_heaps_snap_readers[rslot].count);
     if (heap) {
         u64 offset = handle - (u64)heap->memory;
         u64 index = offset / heap->stride;
@@ -704,6 +717,8 @@ static volatile u64* heap_records(ConsoleDescriptorHeap* heap) {
 static void set_record(ConsoleDescriptorHeap* heap, u32 index, u64 id) {
     if (!heap->records && !id)
         return; // no record held there yet
+    if (!id && *(const volatile u64*)&heap->records[index] == 0)
+        return;
     u64 old = (u64)InterlockedExchange64((volatile LONG64*)&heap_records(heap)[index], (LONG64)id);
     if (old) {
         u64 old_raw;
@@ -722,6 +737,24 @@ static bool slot_marker(const ConsoleDescriptorHeap* heap, const u8* console, u3
     return (u32)q0 == DESCRIPTOR_MARKER_MAGIC && (*type_word & 0xFF) == (u32)heap->desktop_type;
 }
 
+bool console_descriptor_cpu_handle(const DescriptorSlot& slot, D3D12_CPU_DESCRIPTOR_HANDLE* out) {
+    if (!has_records(slot.type)) {
+        *out = slot.cpu;
+        return true;
+    }
+    u32 type_word;
+    u64 names;
+    if (slot_marker(slot.heap, slot.console, &type_word, &names) && (type_word & DESCRIPTOR_MARKER_RECORD)) {
+        u64 raw_id;
+        RecordTable* t = record_table_for_id(slot.type, names, &raw_id);
+        const ViewRecord* r = view_records_use(&t->records, raw_id);
+        *out = r ? record_descriptor(t, view_record_index(raw_id)) : null_descriptor(slot.type, type_word);
+        return true;
+    }
+    *out = null_data_descriptor(slot.type);
+    return true;
+}
+
 void console_descriptor_copy_records(const DescriptorSlot& dest, const DescriptorSlot& src, u32 count) {
     if (!has_records(dest.type))
         return;
@@ -729,25 +762,20 @@ void console_descriptor_copy_records(const DescriptorSlot& dest, const Descripto
     bool backwards = dest.heap == src.heap && dest.index > src.index;
     for (u32 k = 0; k < count; k++) {
         u32 i = backwards ? count - 1 - k : k;
-        u64 held = src.heap->records ? src.heap->records[src.index + i] : 0;
         u32 type_word;
         u64 names;
         u64 id = 0;
         if (slot_marker(dest.heap, dest.console + (u64)i * dest.heap->stride, &type_word, &names) &&
             (type_word & DESCRIPTOR_MARKER_RECORD)) {
-            // The copy takes the record the copied marker names. That is the one the source holds unless the
-            // title copied another slot's marker into the source since: then the source's desktop descriptor
-            // (copied with the range) isn't the view, the record's is. A record no slot references any more
-            // is taken too, so it lives while this slot names it.
+            // The copy takes the record the copied marker names, keeping it alive while this slot names it.
+            // If the destination already holds a reference to that exact live record, touch it and skip
+            // add_ref + exchange + release.
+            u64 prev = dest.heap->records ? *(const volatile u64*)&dest.heap->records[dest.index + i] : 0;
             u64 raw_id;
             RecordTable* t = record_table_for_id(dest.type, names, &raw_id);
+            if (prev == names && names != 0 && view_records_use(&t->records, raw_id))
+                continue;
             id = view_records_add_ref(&t->records, raw_id) ? names : 0;
-            if (id != held || !id) {
-                D3D12_CPU_DESCRIPTOR_HANDLE to = {dest.cpu.ptr + (u64)i * dest.desktop_stride};
-                D3D12_CPU_DESCRIPTOR_HANDLE from =
-                    id ? record_descriptor(t, view_record_index(raw_id)) : null_descriptor(dest.type, type_word);
-                gpu_device()->CopyDescriptorsSimple(1, to, from, dest.type);
-            }
         }
         set_record(dest.heap, dest.index + i, id);
     }
@@ -1143,7 +1171,7 @@ static bool mirror_record_view(ConsoleDescriptorHeap* heap, u32 slot, u32 deskto
     bool same = seen && seen->generation && seen->address == id && seen->records == SEEN_RECORD;
     if (same && rec_epoch != 0 && seen->epoch == rec_epoch) {
         // Already touched in this 250 ms epoch (grace is 16 epochs): guaranteed live, skip ViewRecord lookup.
-        if (!(type_word & DESCRIPTOR_MARKER_IMAGE)) {
+        if (heap->shadow_cpu && !(type_word & DESCRIPTOR_MARKER_IMAGE)) {
             u64 t0, t1;
             memcpy(&t0, console + 16, 8);
             memcpy(&t1, console + 24, 8);
@@ -1159,7 +1187,7 @@ static bool mirror_record_view(ConsoleDescriptorHeap* heap, u32 slot, u32 deskto
     const ViewRecord* r = view_records_use(&t->records, raw_id); // keeps it alive while copies use it
     if (r && same) {
         seen->epoch = rec_epoch;
-        if (!(type_word & DESCRIPTOR_MARKER_IMAGE)) {
+        if (heap->shadow_cpu && !(type_word & DESCRIPTOR_MARKER_IMAGE)) {
             u64 t0, t1;
             memcpy(&t0, console + 16, 8);
             memcpy(&t1, console + 24, 8);
@@ -1187,7 +1215,8 @@ static bool mirror_record_view(ConsoleDescriptorHeap* heap, u32 slot, u32 deskto
     if (seen) {
         seen->address = id;
         seen->records = SEEN_RECORD;
-        memcpy(seen->tail, console + 16, 16);
+        if (heap->stride >= CONSOLE_DESCRIPTOR_SIZE_RESOURCE)
+            memcpy(seen->tail, console + 16, 16);
         seen->generation = r ? 1 : 0; // a null view is written again, the record may be named anew
         seen->epoch = r ? rec_epoch : 0;
     }
@@ -1260,24 +1289,50 @@ void console_descriptor_write_record(const DescriptorSlot& slot, const ViewKey& 
     u32 hash = view_key_hash(key);
     u32 shard = 0;
     RecordTable* t = record_table_for_hash(slot.type, hash, &shard);
-    u32 rec_index;
-    u64 raw_id = view_records_acquire(&t->records, key, hash, &rec_index);
-    if (!raw_id && rec_index != VIEW_RECORD_NONE) {
-        if (record_chunk_ready(t, rec_index) && hold_payload(key)) {
-            // Made before the record can be found: whoever finds it copies a finished view.
-            write_record_view(key, record_descriptor(t, rec_index));
-            bool fresh;
-            raw_id = view_records_insert(&t->records, rec_index, key, hash, &fresh);
-            if (!fresh)
-                drop_payload(key, false);
-        } else {
-            view_records_unreserve(&t->records, rec_index);
+    ConsoleDescriptorHeap* heap = slot.heap;
+    u32 index = slot.index;
+    u64 id = 0;
+    u64 raw_id = 0;
+    bool reused_slot = false;
+    if (has_records(slot.type) && heap->records) {
+        u64 prev_id = *(const volatile u64*)&heap->records[index];
+        if (prev_id) {
+            u64 prev_raw;
+            RecordTable* prev_t = record_table_for_id(slot.type, prev_id, &prev_raw);
+            if (prev_t == t) {
+                const ViewRecord* pr = view_records_use(&t->records, prev_raw);
+                if (pr && pr->hash == hash && memcmp(&pr->key, &key, sizeof(ViewKey)) == 0) {
+                    u32 prev_gen = (u32)(prev_raw >> 32);
+                    if (pr->generation == prev_gen && pr->state == VIEW_RECORD_LIVE &&
+                        *(const volatile u64*)&heap->records[index] == prev_id) {
+                        id = prev_id;
+                        raw_id = prev_raw;
+                        reused_slot = true;
+                    }
+                }
+            }
         }
     }
-    u64 id = encode_record_id(slot.type, shard, raw_id);
-    if (!id) {
-        LOG_E_ONCE("d3d12", "no view record for a view (heap type %d, type word 0x%x): writing null views",
-                   slot.type, key.type_word);
+    if (!reused_slot) {
+        u32 rec_index;
+        raw_id = view_records_acquire(&t->records, key, hash, &rec_index);
+        if (!raw_id && rec_index != VIEW_RECORD_NONE) {
+            if (record_chunk_ready(t, rec_index) && hold_payload(key)) {
+                // Made before the record can be found: whoever finds it copies a finished view.
+                write_record_view(key, record_descriptor(t, rec_index));
+                bool fresh;
+                raw_id = view_records_insert(&t->records, rec_index, key, hash, &fresh);
+                if (!fresh)
+                    drop_payload(key, false);
+            } else {
+                view_records_unreserve(&t->records, rec_index);
+            }
+        }
+        id = encode_record_id(slot.type, shard, raw_id);
+        if (!id) {
+            LOG_E_ONCE("d3d12", "no view record for a view (heap type %d, type word 0x%x): writing null views",
+                       slot.type, key.type_word);
+        }
     }
     u64 t1 = t0 ? prof_now_qpc() : 0;
     if (t0)
@@ -1285,18 +1340,13 @@ void console_descriptor_write_record(const DescriptorSlot& slot, const ViewKey& 
     u32 rec_epoch = *(const volatile u32*)&t->records.epoch;
     D3D12_CPU_DESCRIPTOR_HANDLE src_desc =
         raw_id ? record_descriptor(t, view_record_index(raw_id)) : null_descriptor(slot.type, key.type_word);
-    ConsoleDescriptorHeap* heap = slot.heap;
-    u32 index = slot.index;
-    u64 prev_id = (has_records(slot.type) && heap->records) ? heap->records[index] : 0;
-    if (!id || prev_id != id)
-        gpu_device()->CopyDescriptorsSimple(1, slot.cpu, src_desc, slot.type);
     struct {
         u32 magic;
         u32 type;
         u64 id;
     } marker = {DESCRIPTOR_MARKER_MAGIC, key.type_word, id};
     console_descriptor_write_bytes(heap, slot.console, &marker, sizeof(marker));
-    if (has_records(slot.type) && (heap->records || id)) {
+    if (!reused_slot && has_records(slot.type) && (heap->records || id)) {
         u64 old = (u64)InterlockedExchange64((volatile LONG64*)&heap_records(heap)[index], (LONG64)id);
         if (old) {
             u64 old_raw;
@@ -1348,7 +1398,6 @@ void console_descriptor_write_cbv(const DescriptorSlot& slot, u64 cbv_addr, u64 
     console_descriptor_write_bytes(heap, slot.console, native, sizeof(native));
     if (has_records(slot.type))
         set_record(heap, index, 0);
-    write_constant_buffer_view(cbv_addr, cbv_size, slot.cpu);
     if (!slot.visible_cpu.ptr)
         return;
     u32 window_gen = gpu_window_generation();
@@ -1368,7 +1417,7 @@ void console_descriptor_write_cbv(const DescriptorSlot& slot, u64 cbv_addr, u64 
         return;
     }
     if (cbv_addr != 0 && cbv_addr == masked_addr && cbv_size == masked_recs * 16) {
-        gpu_device()->CopyDescriptorsSimple(1, slot.visible_cpu, slot.cpu, slot.type);
+        write_constant_buffer_view(cbv_addr, cbv_size, slot.visible_cpu);
         write_shadow(heap, index, slot.console, nullptr);
         if (seen) {
             seen->address = masked_addr;
@@ -1395,40 +1444,10 @@ void console_descriptor_publish(const DescriptorSlot& slot, u32 count) {
     if (count == 1) {
         u32 index = slot.index;
         const u8* console = slot.console;
-        ConsoleDescriptorHeap::NativeView* seen = heap->native ? &heap->native[index] : nullptr;
         u32 type_word;
         u64 names, address, size;
         if (slot_marker(heap, console, &type_word, &names) && (type_word & DESCRIPTOR_MARKER_RECORD)) {
-            u64 raw_id;
-            RecordTable* t = record_table_for_id(slot.type, names, &raw_id);
-            u32 rec_epoch = *(const volatile u32*)&t->records.epoch;
-            const ViewRecord* r = view_records_use(&t->records, raw_id);
-            bool same_vis = r && seen && seen->generation && seen->records == SEEN_RECORD && seen->address == names;
-            if (same_vis) {
-                seen->epoch = rec_epoch;
-                if (heap->shadow_cpu && !(type_word & DESCRIPTOR_MARKER_IMAGE)) {
-                    u64 t0, t1;
-                    memcpy(&t0, console + 16, 8);
-                    memcpy(&t1, console + 24, 8);
-                    if (seen->tail[0] != t0 || seen->tail[1] != t1) {
-                        write_shadow_tail(heap, index, console);
-                        seen->tail[0] = t0;
-                        seen->tail[1] = t1;
-                    }
-                }
-                return;
-            }
-            gpu_device()->CopyDescriptorsSimple(1, slot.visible_cpu, slot.cpu, slot.type);
-            if (heap->shadow_cpu)
-                write_shadow(heap, index, console, r ? r->key.bits : nullptr);
-            if (seen) {
-                seen->address = names;
-                seen->records = SEEN_RECORD;
-                if (heap->stride >= CONSOLE_DESCRIPTOR_SIZE_RESOURCE)
-                    memcpy(seen->tail, console + 16, 16);
-                seen->generation = r ? 1 : 0;
-                seen->epoch = r ? rec_epoch : 0;
-            }
+            mirror_record_view(heap, index, index, console, type_word, names, nullptr);
             return;
         }
         if (native_constant_buffer(heap, console, &address, &size)) {
@@ -1438,42 +1457,18 @@ void console_descriptor_publish(const DescriptorSlot& slot, u32 count) {
         mirror_data_slot(heap, index, index, console);
         return;
     }
-    gpu_device()->CopyDescriptorsSimple(count, slot.visible_cpu, slot.cpu, slot.type);
     DescriptorCopyBatch batch = {};
     // Published slots keep their index in the shader-visible heap (see console_descriptor_slots).
     for (u32 i = 0; i < count; i++) {
         u32 index = slot.index + i;
         const u8* console = slot.console + (u64)i * heap->stride;
-        ConsoleDescriptorHeap::NativeView* seen = heap->native ? &heap->native[index] : nullptr;
-        if (seen) {
-            seen->generation = 0; // the copy above replaced what a mirror wrote
-            seen->epoch = 0;
-        }
         u32 type_word;
         u64 names, address, size;
         if (slot_marker(heap, console, &type_word, &names) && (type_word & DESCRIPTOR_MARKER_RECORD)) {
-            // The slot holds a reference to the record (written or copied through the API), whose view the
-            // CPU-only descriptor copied above has.
-            u64 raw_id;
-            RecordTable* t = record_table_for_id(slot.type, names, &raw_id);
-            u32 rec_epoch = *(const volatile u32*)&t->records.epoch;
-            const ViewRecord* r = view_records_use(&t->records, raw_id);
-            if (heap->shadow_cpu)
-                write_shadow(heap, index, console, r ? r->key.bits : nullptr);
-            if (seen) {
-                seen->address = names;
-                seen->records = SEEN_RECORD;
-                if (heap->stride >= CONSOLE_DESCRIPTOR_SIZE_RESOURCE)
-                    memcpy(seen->tail, console + 16, 16);
-                seen->generation = r ? 1 : 0;
-                seen->epoch = r ? rec_epoch : 0;
-            }
+            mirror_record_view(heap, index, index, console, type_word, names, &batch);
         } else if (native_constant_buffer(heap, console, &address, &size)) {
-            // Made from the descriptor itself: the CPU-only descriptor copied with it may predate it (the
-            // title wrote the source slot itself).
             mirror_native_constant_buffer(heap, index, console, address, size, window_gen);
         } else {
-            // The CPU-only descriptor copied above isn't a view of these bytes.
             mirror_data_slot(heap, index, index, console, &batch);
         }
     }
