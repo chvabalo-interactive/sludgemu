@@ -332,8 +332,8 @@ static bool flow_loops_leave(Flow& f, const Program& p) {
 // --- loop caps ---------------------------------------------------------------------------------------
 //
 // Every loop gets an iteration cap (SHADER_LOOP_CAP_PIXEL ...), but for loops whose trip count the program
-// fixes itself: a counter in an SGPR, started at a constant on every way into the loop, stepped by a
-// constant once per iteration, and compared with a constant by a branch that leaves the loop. Such a loop
+// fixes itself: a counter in an SGPR, started at a constant on every way into the loop, stepped by constants
+// every iteration, and compared with a constant by a branch that leaves the loop. Such a loop
 // runs the same count on desktop as on console, which the translator works out by running the counter; up
 // to SHADER_LOOP_CAP_FIXED iterations it needs no counter of ours, and longer ones are capped there.
 
@@ -475,32 +475,39 @@ static u32 iterations_by(const Translator& t, const Flow& f, u32 h, u32 latch, u
     LoopTest test;
     if (cmp_at == ~0u || !loop_test(p.insts[cmp_at], &test))
         return 0;
-    // The counter's only write in the loop: its step, once per iteration (in a block every iteration runs
-    // once: not in a loop inside this one, and dominating the latch).
-    u32 update_block = FLOW_NONE, update_at = 0, writes = 0;
+    // The counter's writes in the loop: constant steps, each in a block every iteration runs once (not in a
+    // loop inside this one, and dominating the latch). Compilers unroll counted loops into several steps
+    // per test; per iteration they add up to the steps before the test and the steps after it. Blocks
+    // dominating the latch lie on one chain of dominators with `x`, so each step is on one side of it.
+    u32 before = 0, after = 0;
+    bool stepped = false;
     for (u32 i = 0; i < f.reached; i++) {
         u32 b = f.rpo[i];
         if (!in_loop(f, b, h))
             continue;
-        for (u32 j = p.blocks[b].first; j < p.blocks[b].end; j++)
-            if (loop_writes(p.insts[j], test.reg)) {
-                writes++;
-                update_block = b;
-                update_at = j;
-            }
+        for (u32 j = p.blocks[b].first; j < p.blocks[b].end; j++) {
+            if (!loop_writes(p.insts[j], test.reg))
+                continue;
+            u32 step = 0;
+            if (f.loop[b] != h || !dominates(f, b, latch) || !loop_step(p.insts[j], test.reg, &step))
+                return 0;
+            bool first;
+            if (b == x)
+                first = j < cmp_at;
+            else if (dominates(f, b, x))
+                first = true;
+            else if (dominates(f, x, b))
+                first = false;
+            else
+                return 0;
+            if (first)
+                before += step;
+            else
+                after += step;
+            stepped = true;
+        }
     }
-    u32 step = 0;
-    if (writes != 1 || f.loop[update_block] != h || !loop_step(p.insts[update_at], test.reg, &step) ||
-        step == 0)
-        return 0;
-    bool update_first;
-    if (update_block == x)
-        update_first = update_at < cmp_at;
-    else if (dominates(f, update_block, x))
-        update_first = true;
-    else if (dominates(f, x, update_block) && dominates(f, update_block, latch))
-        update_first = false;
-    else
+    if (!stepped || before + after == 0)
         return 0;
     // Its start on every way in: a constant where each block entering the loop ends.
     u32 most = 0;
@@ -518,11 +525,9 @@ static u32 iterations_by(const Translator& t, const Flow& f, u32 h, u32 latch, u
         // Run the counter: iteration n runs the body, steps and tests once.
         u32 n = 1;
         for (;; n++) {
-            if (update_first)
-                v += step;
+            v += before;
             bool stay = loop_test_holds(test, v) == stay_scc;
-            if (!update_first)
-                v += step;
+            v += after;
             if (!stay)
                 break;
             if (n == SHADER_LOOP_CAP_FIXED)

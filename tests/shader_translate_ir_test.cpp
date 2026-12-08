@@ -826,6 +826,20 @@ static const u32 k_loop_fixed[] = {
     STORE_V4,   END,
 };
 
+// The fixed loop unrolled by two, as compilers emit counted loops: two steps of the counter per test, 5 runs.
+static const u32 k_loop_fixed_unrolled[] = {
+    0xbe840380, // s_mov_b32 s4, 0
+    0x7e080280, // v_mov_b32_e32 v4, 0
+    0x34040082, // v_lshlrev_b32_e32 v2, 2, v0
+    0x4a080883, // loop: v_add_nc_u32_e32 v4, 3, v4
+    0x80048104, // s_add_u32 s4, s4, 1
+    0x4a080883, // v_add_nc_u32_e32 v4, 3, v4
+    0x80048104, // s_add_u32 s4, s4, 1
+    0xbf0a8a04, // s_cmp_lt_u32 s4, 10
+    0xbf85fffa, // s_cbranch_scc1 loop
+    STORE_V4,   END,
+};
+
 // A fixed loop tested at its top, stepped after the test, of 100000 runs: past SHADER_LOOP_CAP_FIXED, which
 // caps it.
 static const u32 k_loop_fixed_long[] = {
@@ -885,6 +899,9 @@ static void test_loop_caps(IrModule* ir, IrShaderDesc* desc, TranslatedShader* o
     CHECK(count(*dump, "icmp ult i32") == 1 && count(*dump, "waveIsFirstLane") == 0 &&
           count(*dump, "atomic") == 0);
     CHECK(!out->uses_miss_record && !declares(*desc, DXIL_CLASS_UAV, SHADER_DIRECTORY_SPACE));
+    // Unrolled, it is as fixed: the steps between two tests add up.
+    CHECK(translate(ir, k_loop_fixed_unrolled, sizeof(k_loop_fixed_unrolled), false, desc, out, dump));
+    CHECK(count(*dump, "waveIsFirstLane") == 0 && count(*dump, "atomic") == 0 && !out->uses_miss_record);
     // 100000 runs pass the ceiling: capped there (the counter is stepped on the unconditional jump back).
     CHECK(translate(ir, k_loop_fixed_long, sizeof(k_loop_fixed_long), false, desc, out, dump));
     CHECK(count(*dump, ", 0x10000\n") == 1 && count(*dump, "i32 0x3010000)") == 1);
