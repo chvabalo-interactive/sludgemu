@@ -16,6 +16,8 @@ struct TileHeap {
     ID3D12Heap* heap; // nullptr: an empty slot
     u32 serial;       // of the heap, counting every heap made
     u32 free;
+    bool viewed;   // a pool view maps it (gpu_tile_heap_viewed)
+    bool retiring; // empty and released once no view maps it; no tiles are handed out from it
     u64 taken[HEAP_WORDS]; // a bit per tile: handed out, or freed and not reclaimed yet
 };
 
@@ -69,8 +71,16 @@ static void seal_locked() {
     g_pool.sealed += open;
 }
 
-// Takes back the tiles of batches the GPU is done with (oldest first), and releases empty heaps beyond
-// the spares.
+// Every tile of the heap is free and nothing maps any (tiles are unmapped before they are freed).
+static void release_heap_locked(TileHeap& h) {
+    gpu_retire(h.heap);
+    h.heap = nullptr;
+    h.retiring = false;
+    g_pool.heap_count--;
+}
+
+// Takes back the tiles of batches the GPU is done with (oldest first), and releases (or retires) empty
+// heaps beyond the spares.
 static void reclaim_locked() {
     u32 batches = 0, tiles = 0;
     while (batches < g_pool.batch_count && gpu_retire_point_reached(g_pool.batches[batches].point))
@@ -88,11 +98,12 @@ static void reclaim_locked() {
     u32 empty = 0;
     for (u32 i = MAX_TILE_HEAPS; i-- > 0;) {
         TileHeap& h = g_pool.heaps[i];
-        if (!h.heap || h.free != GPU_TILE_HEAP_TILES || ++empty <= SPARE_HEAPS)
+        if (!h.heap || h.retiring || h.free != GPU_TILE_HEAP_TILES || ++empty <= SPARE_HEAPS)
             continue;
-        gpu_retire(h.heap); // resources may still name its tiles in mappings nothing reads
-        h.heap = nullptr;
-        g_pool.heap_count--;
+        if (h.viewed)
+            h.retiring = true; // released once the view unmapped it
+        else
+            release_heap_locked(h);
     }
 }
 
@@ -138,6 +149,7 @@ static bool create_heap_locked(u32 slot) {
     h.heap = heap;
     h.serial = ++g_pool.serial;
     h.free = GPU_TILE_HEAP_TILES;
+    h.viewed = h.retiring = false;
     memset(h.taken, 0, sizeof(h.taken));
     g_pool.heap_count++;
     return true;
@@ -152,7 +164,7 @@ bool gpu_tiles_alloc(u32 count, u32* tiles) {
     // The lowest heap with room: tiles gather in few heaps, and the others can empty.
     u32 slot = MAX_TILE_HEAPS, empty_slot = MAX_TILE_HEAPS;
     for (u32 i = 0; i < MAX_TILE_HEAPS && slot == MAX_TILE_HEAPS; i++) {
-        if (g_pool.heaps[i].heap && g_pool.heaps[i].free >= count)
+        if (g_pool.heaps[i].heap && !g_pool.heaps[i].retiring && g_pool.heaps[i].free >= count)
             slot = i;
         else if (!g_pool.heaps[i].heap && empty_slot == MAX_TILE_HEAPS)
             empty_slot = i;
@@ -216,6 +228,28 @@ ID3D12Heap* gpu_tile_heap(u32 tile) {
 u32 gpu_tile_heap_serial(u32 tile) {
     const TileHeap& h = g_pool.heaps[tile / GPU_TILE_HEAP_TILES];
     return h.heap ? h.serial : 0;
+}
+
+void gpu_tile_heap_viewed(u32 heap) {
+    AcquireSRWLockExclusive(&g_pool.lock);
+    g_pool.heaps[heap].viewed = g_pool.heaps[heap].heap != nullptr;
+    ReleaseSRWLockExclusive(&g_pool.lock);
+}
+
+bool gpu_tile_heap_retiring(u32 heap) {
+    AcquireSRWLockShared(&g_pool.lock);
+    bool retiring = g_pool.heaps[heap].retiring;
+    ReleaseSRWLockShared(&g_pool.lock);
+    return retiring;
+}
+
+void gpu_tile_heap_unviewed(u32 heap) {
+    AcquireSRWLockExclusive(&g_pool.lock);
+    TileHeap& h = g_pool.heaps[heap];
+    h.viewed = false;
+    if (h.heap && h.retiring)
+        release_heap_locked(h);
+    ReleaseSRWLockExclusive(&g_pool.lock);
 }
 
 // --- slots ---------------------------------------------------------------------------------------------
