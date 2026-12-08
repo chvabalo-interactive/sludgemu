@@ -2824,8 +2824,11 @@ static void pipeline_created(ConsolePipelineState* pso) {
     // Compute pipelines have one variant (no outputs): queued at creation, as larp queues every pipeline,
     // so the first dispatch, which waits until its pipeline is made, doesn't also wait for the driver's
     // compile. A dispatch asking for one requests it (request_variant), and one a queue holds back for
-    // gets a compile of its own (console_pipeline_front).
-    if (!found.count && pso->compute) {
+    // gets a compile of its own (console_pipeline_front). Not those the book knows no dispatch of: titles
+    // create far more compute pipelines than they use (well over half never run), and each desktop
+    // pipeline holds the driver's compiled code in memory (most of a MiB). Such a pipeline is in the
+    // pipeline store already, so making it at its first dispatch is a quick load, not a compile.
+    if (!found.count && pso->compute && !pipeline_book_never_dispatched(pso->identity)) {
         found.outputs[0] = variant_key(pso, nullptr);
         found.count = 1;
     }
