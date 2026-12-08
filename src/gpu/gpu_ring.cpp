@@ -70,6 +70,20 @@ static void retire_buffer(GpuRing* r) {
     gpu_retire(r->buffer);
 }
 
+static bool ring_is_uma() {
+    static volatile long s_uma_state = 0; // 1 = non-UMA, 2 = UMA
+    long st = s_uma_state;
+    if (!st) {
+        D3D12_FEATURE_DATA_ARCHITECTURE1 arch = {};
+        bool uma = SUCCEEDED(gpu_device()->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE1, &arch,
+                                                               sizeof(arch))) &&
+                   arch.UMA != FALSE;
+        st = uma ? 2 : 1;
+        InterlockedExchange(&s_uma_state, st);
+    }
+    return st == 2;
+}
+
 static bool create(GpuRing* r, u64 size) {
     D3D12_HEAP_PROPERTIES heap = {r->upload ? D3D12_HEAP_TYPE_UPLOAD : D3D12_HEAP_TYPE_DEFAULT};
     D3D12_RESOURCE_DESC1 desc = {};
@@ -83,9 +97,19 @@ static bool create(GpuRing* r, u64 size) {
     desc.Flags = r->upload ? D3D12_RESOURCE_FLAG_NONE : D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     ID3D12Resource* buffer = nullptr;
     u8* mapped = nullptr;
-    HRESULT hr = gpu_device()->CreateCommittedResource3(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-                                                        D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, nullptr, 0,
-                                                        nullptr, IID_PPV_ARGS(&buffer));
+    HRESULT hr = E_FAIL;
+    if (r->upload && !ring_is_uma()) {
+        D3D12_HEAP_PROPERTIES wc_l0 = {D3D12_HEAP_TYPE_CUSTOM, D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE,
+                                       D3D12_MEMORY_POOL_L0, 0, 0};
+        hr = gpu_device()->CreateCommittedResource3(&wc_l0, D3D12_HEAP_FLAG_NONE, &desc,
+                                                    D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, nullptr, 0,
+                                                    nullptr, IID_PPV_ARGS(&buffer));
+    }
+    if (FAILED(hr)) {
+        hr = gpu_device()->CreateCommittedResource3(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                    D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, nullptr, 0,
+                                                    nullptr, IID_PPV_ARGS(&buffer));
+    }
     if (SUCCEEDED(hr) && r->upload) {
         hr = buffer->Map(0, nullptr, (void**)&mapped);
         if (FAILED(hr))

@@ -351,7 +351,8 @@ void list_build_user_data(ConsoleCommandList* self, bool graphics, UserData* out
             u32 extent = table_reach(self->state.pipeline, i, rs->table_extent[i]);
             u32 desktop_first = heap ? list_place_table(self, heap, (u32)v, extent) : ~0u;
             if (desktop_first != ~0u) {
-                if (list_note_table(self, heap, (u32)v, extent, desktop_first))
+                if (list_note_table(self, heap, (u32)v, extent, desktop_first) &&
+                    (desktop_first != (u32)v || !heap->written))
                     console_descriptor_mirror(heap, (u32)v, extent, desktop_first);
                 if (!p.sampler_table && frame_dump_armed())
                     note_dump_table(self, heap, (u32)v, extent);
@@ -519,7 +520,8 @@ void list_flush_user_data(ConsoleCommandList* self, bool graphics) {
                 u32 extent = table_reach(s.pipeline, i, rs->table_extent[i]);
                 u32 desktop_first = heap ? list_place_table(self, heap, (u32)v, extent) : ~0u;
                 if (desktop_first != ~0u) {
-                    if (list_note_table(self, heap, (u32)v, extent, desktop_first))
+                    if (list_note_table(self, heap, (u32)v, extent, desktop_first) &&
+                        (desktop_first != (u32)v || !heap->written))
                         console_descriptor_mirror(heap, (u32)v, extent, desktop_first);
                 } else {
                     LOG_W_ONCE("d3d12", "descriptor table at slot %llu has no shader-visible place", v);
