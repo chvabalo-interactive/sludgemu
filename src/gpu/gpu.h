@@ -129,6 +129,9 @@ void gpu_queue_follow_tiles(u32 slot);
 
 // Fence waits and signals on a queue, in order with its submissions.
 void gpu_queue_wait_on(ID3D12CommandQueue* queue, ID3D12Fence* fence, u64 value);
+// Monotonic fence wait for the page tables' queue: skips the Wait if the fence already passed `value`
+// or if this desktop queue already queued a Wait for >= `value` on `fence`.
+void gpu_queue_wait_pt(ID3D12CommandQueue* queue, ID3D12Fence* fence, u64 value);
 void gpu_queue_signal_on(ID3D12CommandQueue* queue, ID3D12Fence* fence, u64 value);
 
 // Whether a wait for `fence` to reach `value` ends without work not submitted yet: the fence is there,

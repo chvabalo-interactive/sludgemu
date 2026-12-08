@@ -270,7 +270,7 @@ u64 view_records_insert(ViewRecords* t, u32 index, const ViewKey& key, u32 hash,
         *fresh = false;
         return id;
     }
-    if ((t->live + 1 > (t->buckets ? t->bucket_mask + 1 : 0)) && !grow_buckets(t) && !t->buckets) {
+    if (((t->live + 1) * 2 > (t->buckets ? t->bucket_mask + 1 : 0)) && !grow_buckets(t) && !t->buckets) {
         unreserve_locked(t, index); // no buckets at all: the record can't be found, so it can't be made
         ReleaseSRWLockExclusive(&t->lock);
         *fresh = false;

@@ -1176,16 +1176,20 @@ void mem_watch_and_take_batch(const MemWatchTakeOp* ops, u32 count, u32 watch_cl
             prep[i].span_count = 1;
             continue;
         }
-        if (op.size == MEM_PAGE_SIZE && (start & (MEM_PAGE_SIZE - 1)) == 0) {
+        u64 aligned_start = start & ~(u64)(HOST_PAGE - 1);
+        u64 aligned_end = ALIGN_UP(end, (u64)HOST_PAGE);
+        if ((aligned_start >> MEM_PAGE_SHIFT) == ((aligned_end - 1) >> MEM_PAGE_SHIFT)) {
             if (!phys_held) {
                 AcquireSRWLockShared(&g_mem.phys_lock);
                 phys_held = true;
             }
-            u32 page = (u32)((start - (u64)s->info.base) >> MEM_PAGE_SHIFT);
+            u32 page = (u32)((aligned_start - (u64)s->info.base) >> MEM_PAGE_SHIFT);
             u32 id = frame_at_locked(s, page);
             if (id != MEM_INVALID_PFN) {
-                u64 key = CANON_FRAME | ((u64)id << MEM_PAGE_SHIFT);
-                append_batch_span(&spans, &span_total, &span_cap, stack_spans, {key, key + MEM_PAGE_SIZE});
+                u64 off = aligned_start & (MEM_PAGE_SIZE - 1);
+                u64 key = CANON_FRAME | ((u64)id << MEM_PAGE_SHIFT) | off;
+                append_batch_span(&spans, &span_total, &span_cap, stack_spans,
+                                  {key, key + (aligned_end - aligned_start)});
                 prep[i].span_count = 1;
             }
             continue;

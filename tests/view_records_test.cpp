@@ -242,6 +242,7 @@ static void test_many() {
     for (u32 i = 0; i < count; i++)
         ids[i] = make(&t, key_of(i));
     bool all = t.live == count;
+    CHECK(t.bucket_mask + 1 >= count * 2);
     for (u32 i = 0; i < count && all; i++) {
         u32 reserved = 0;
         ViewKey k = key_of(i);

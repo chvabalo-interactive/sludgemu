@@ -167,7 +167,7 @@ static void register_heap(ConsoleDescriptorHeap* heap) {
 // shader-visible resource heap is write-watched in chunks: a write ends a chunk's watch, and the next
 // submission arms it again and mirrors its slots (unchanged ones cost a compare, see mirror_slot). The
 // relocation ring needs none: its tables are mirrored from their slots when used.
-#define HEAP_WATCH_CHUNK  KiB(4)
+#define HEAP_WATCH_CHUNK  KiB(16)
 #define HEAP_WATCH_CLIENT 0x48454150u // "HEAP": the watches' owner (see mem_watch_writes)
 
 static struct {

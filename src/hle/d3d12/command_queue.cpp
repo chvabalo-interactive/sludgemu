@@ -148,7 +148,7 @@ static struct {
 
 // Uploads what texture_sync holds on the tile queue. False if there is no tile queue (the caller uploads on
 // its own queue then).
-static bool run_uploads_on_tile_queue() {
+static bool run_uploads_on_tile_queue(bool try_only = false) {
     ID3D12CommandQueue* queue = gpu_tile_queue();
     u32 slot = gpu_tile_queue_slot();
     if (!queue || slot == GPU_NO_QUEUE)
@@ -162,9 +162,14 @@ static bool run_uploads_on_tile_queue() {
     TextureUploadSources sources;
     sources.count = 0;
     u64 ul0 = tu0 ? prof_now_qpc() : 0;
-    AcquireSRWLockExclusive(&g_uploads.lock);
+    if (try_only) {
+        if (!TryAcquireSRWLockExclusive(&g_uploads.lock))
+            return true;
+    } else {
+        AcquireSRWLockExclusive(&g_uploads.lock);
+    }
     u64 ul1 = tu0 ? prof_now_qpc() : 0;
-    if (tu0)
+    if (tu0 && !try_only)
         prof_record(PROF_UPLOADS_LOCK_WAIT, prof_qpc_to_us(ul1 - ul0), 0, "d3d12", "UploadsLockWait");
     // A preceding thread may have drained all pending uploads while we waited for g_uploads.lock.
     if (!texture_sync_pending()) {
@@ -356,6 +361,9 @@ static void backlog_run(ConsoleCommandQueue* self) {
 // The run the first held-back op waits for finished (or an older one the event followed).
 static void CALLBACK backlog_wakeup(void* context, BOOLEAN) {
     ConsoleCommandQueue* self = (ConsoleCommandQueue*)context;
+    if (self->type != D3D12_COMMAND_LIST_TYPE_COPY && *(volatile u32*)&self->backlog.count != 0 &&
+        texture_sync_pending())
+        run_uploads_on_tile_queue(true);
     AcquireSRWLockExclusive(&self->lock);
     disarm_if_fired(self->backlog);
     backlog_run(self);
@@ -687,11 +695,16 @@ static void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT c
         console_descriptor_sync_written();
         u64 dt2 = prof_now_qpc();
         prof_record(PROF_DESC_SYNC_WRITTEN, prof_qpc_to_us(dt2 - dt1), 0, "d3d12", "DescSyncWritten");
+        if (self->type != D3D12_COMMAND_LIST_TYPE_COPY && texture_sync_pending())
+            run_uploads_on_tile_queue();
+        u64 ql0 = prof_now_qpc();
         AcquireSRWLockExclusive(&self->lock);
-        prof_record(PROF_QUEUE_LOCK, prof_qpc_to_us(prof_now_qpc() - dt2), 0, "d3d12", "QueueLock");
+        prof_record(PROF_QUEUE_LOCK, prof_qpc_to_us(prof_now_qpc() - ql0), 0, "d3d12", "QueueLock");
     } else {
         console_descriptor_tick(); // views no table used for a while go (no lock held: it releases textures)
         console_descriptor_sync_written();
+        if (self->type != D3D12_COMMAND_LIST_TYPE_COPY && texture_sync_pending())
+            run_uploads_on_tile_queue();
         AcquireSRWLockExclusive(&self->lock);
     }
     backlog_run(self); // what can go now goes first

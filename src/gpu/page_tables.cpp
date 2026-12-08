@@ -841,6 +841,7 @@ bool gpu_translate(u64 address, u64 size, GpuAccess access, GpuAddress* out) {
         // Not one block of memory (frames mapped out of order, aliases): the page tables serve it.
     }
     u32 route_reason = any_tiled ? ROUTE_ANY_TILED : (any_window || prefer) ? ROUTE_NONCONTIG : miss_reason;
+    u64 bad_va = 0;
     // Pre-validate that every unresolved page in [first, last] is valid graphics memory before mutating
     // any page (so an invalid/oversized access never demotes earlier PT_ENTRY_WINDOW pages into tiles).
     for (u32 p = first; ok && p <= last; p++) {
@@ -849,7 +850,7 @@ bool gpu_translate(u64 address, u64 size, GpuAccess access, GpuAddress* out) {
         u64 va = segment_base + ((u64)p << MEM_PAGE_SHIFT);
         MemRange mr;
         if (!mem_query_range((const void*)va, &mr) || !(mr.flags & MEM_RANGE_GPU)) {
-            LOG_E("gpu", "GPU access 0x%llx+0x%llx reaches 0x%llx, which isn't graphics memory", address, size, va);
+            bad_va = va;
             ok = false;
         }
     }
@@ -866,12 +867,18 @@ bool gpu_translate(u64 address, u64 size, GpuAccess access, GpuAddress* out) {
             continue;
         ok = resolve_page((u32)index, p, access == GPU_WRITE, route_reason);
         if (!ok)
-            LOG_E("gpu", "GPU access 0x%llx+0x%llx reaches 0x%llx, which isn't graphics memory", address, size,
-                  segment_base + ((u64)p << MEM_PAGE_SHIFT));
+            bad_va = segment_base + ((u64)p << MEM_PAGE_SHIFT);
     }
     if (ok)
         fill_address((u32)index, address, out);
     ReleaseSRWLockExclusive(&g_pt.lock);
+    if (!ok && bad_va) {
+        static volatile long s_invalid_gpu_logs = 0;
+        long n = InterlockedIncrement(&s_invalid_gpu_logs);
+        if (n <= 16 || (n & (n - 1)) == 0)
+            LOG_E("gpu", "GPU access 0x%llx+0x%llx reaches 0x%llx, which isn't graphics memory (count=%ld)",
+                  address, size, bad_va, n);
+    }
     return ok;
 }
 
@@ -2046,8 +2053,23 @@ static u64 flush(bool poll = true) {
     u64 ms = 0;
     u32 snapshots = 0;
     u64 lock_t0 = prof_enabled() ? prof_now_qpc() : 0;
-    AcquireSRWLockExclusive(&g_pt.lock);
+    // Fast path: most submissions have no new page-table work and don't need an exclusive lock.
+    // Taking g_pt.lock shared still serializes behind any in-flight flush_locked() so callers never
+    // read a stale last_submission before a concurrent flush finishes submitting.
+    AcquireSRWLockShared(&g_pt.lock);
     u64 lock_ticks = lock_t0 ? (prof_now_qpc() - lock_t0) : 0;
+    if (!g_pt_watch_inbox.pending && !work_pending() && (now_ms - g_pt.report_ms < REPORT_MS)) {
+        u64 last = g_pt.last_submission;
+        ReleaseSRWLockShared(&g_pt.lock);
+        if (lock_t0)
+            prof_record(PROF_PT_LOCK_WAIT, prof_qpc_to_us(lock_ticks), 0, "gpu", "PTLockWait");
+        return last;
+    }
+    ReleaseSRWLockShared(&g_pt.lock);
+    u64 lock_t1 = lock_t0 ? prof_now_qpc() : 0;
+    AcquireSRWLockExclusive(&g_pt.lock);
+    if (lock_t0)
+        lock_ticks += prof_now_qpc() - lock_t1;
     drain_pt_watch_inbox_locked();
     if (work_pending())
         flush_locked();
@@ -2078,7 +2100,7 @@ static void submit_queue(ID3D12CommandQueue* queue, bool poll) {
     u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
     u64 last = flush(poll);
     if (last)
-        gpu_queue_wait_on(queue, g_pt.fence, last);
+        gpu_queue_wait_pt(queue, g_pt.fence, last);
     if (t0)
         prof_record(PROF_PT_SUBMIT, prof_qpc_to_us(prof_now_qpc() - t0), 0, "gpu", "PageTablesSubmit");
 }

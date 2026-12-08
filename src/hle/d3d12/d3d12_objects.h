@@ -202,11 +202,30 @@ enum RootArgKind : u8 {
     ROOT_ARG_UAV,
 };
 
+// Root signatures have at most 64 DWORDs of arguments, so at most 64 parameters.
+#define ROOT_MAX_PARAMETERS 64
+
 struct RootArgs {
     ConsoleRootSignature* signature;
-    RootArgKind kind[64];
-    u64 value[64];     // table handle or GPU address
-    u32 constants[64]; // root constants, at each parameter's constant_offset
+    RootArgKind kind[ROOT_MAX_PARAMETERS];
+    u64 value[ROOT_MAX_PARAMETERS];     // table handle or GPU address
+    u32 constants[ROOT_MAX_PARAMETERS]; // root constants, at each parameter's constant_offset
+};
+
+// Root arguments as the desktop list gets them before a draw or dispatch: the user data image translated
+// shaders read (root constants: root arguments where the console puts them in user SGPRs, descriptor
+// tables as byte offsets into the desktop heaps) and root views (root descriptors, the descriptor
+// shadow, the address directory and its miss record).
+struct UserData {
+    bool valid; // the root signature has a desktop one; nothing is set otherwise
+    u8 image_dwords;
+    u8 view_count;
+    u32 image[64];
+    struct View {
+        u8 parameter; // desktop root parameter
+        bool unordered;
+        u64 address;
+    } views[ROOT_MAX_PARAMETERS + 3];
 };
 
 // Everything a command list has set that later commands depend on. When a list is split, the new
@@ -216,6 +235,7 @@ struct ListState {
     RootArgs graphics;
     RootArgs compute;
     bool user_data_dirty[2];                 // graphics, compute: root arguments changed since the last flush
+    UserData emitted_user_data[2];           // graphics, compute: last user data emitted on desktop list
     ConsolePipelineState* pipeline;          // set by the title (not referenced: the title keeps it alive)
     ID3D12PipelineState* bound;              // the desktop pipeline set on the desktop list
     ID3D12RootSignature* bound_signature[2]; // graphics, compute: set on the desktop list
@@ -792,9 +812,6 @@ HRESULT console_create_query_heap(ConsoleDevice* device, const D3D12_QUERY_HEAP_
 HRESULT console_create_command_signature(ConsoleDevice* device, const D3D12_COMMAND_SIGNATURE_DESC* desc,
                                          void* root_signature, REFIID iid, void** out);
 
-// Root signatures have at most 64 DWORDs of arguments, so at most 64 parameters.
-#define ROOT_MAX_PARAMETERS 64
-
 // A root signature. Translated shaders read the console's user data (the root arguments as they lie
 // in user SGPRs) from root constants, and root descriptors from root SRVs/UAVs; the desktop
 // signature has that layout (see shader/translate.h).
@@ -815,6 +832,7 @@ struct ConsoleRootSignature {
     u8 user_dwords;                            // user data dwords in the desktop root constants
     u8 user_sgpr[ROOT_MAX_PARAMETERS];         // each parameter's first user SGPR
     s8 desktop_parameter[ROOT_MAX_PARAMETERS]; // root descriptors: their desktop root parameter
+    u32 table_extent[ROOT_MAX_PARAMETERS];     // declared descriptor count for each table parameter
     s8 shadow_parameter;                       // the descriptor shadow's root SRV, or -1 (no room)
     s8 directory_parameter;                    // the address directory's root SRV, or -1
     s8 misses_parameter;                       // the directory's miss record's root UAV, or -1
