@@ -405,6 +405,7 @@ struct ConsoleCommandList {
         u32 first;
         u32 count;
         u32 desktop_first;
+        u32 gen;
     } relocations[256];
 
     // Writes of target textures the recording noted (target_writes.h), in recording order, and what it
@@ -427,6 +428,7 @@ struct ConsoleCommandList {
         u32 gen;
     } table_seen[LIST_TABLE_SEEN_CAP];
     u32 table_seen_gen;
+    u32 relocation_gen;
     u32 target_layout_capacity;
 };
 
@@ -740,6 +742,9 @@ bool console_descriptor_target(const ConsoleDescriptorHeap* heap, u32 slot, u64*
 // Finds where `count` descriptors starting at a console CPU or GPU handle live. False (logged) if
 // they are not all inside one live heap and within what its desktop mirror holds.
 bool console_descriptor_slots(u64 handle, u32 count, DescriptorSlot* out);
+// Same as console_descriptor_slots, checking a caller-cached live `hint` heap first (valid within one
+// API call such as CopyDescriptors) to avoid repeated snapshot atomic barriers and binary searches.
+bool console_descriptor_slots_hint(u64 handle, u32 count, ConsoleDescriptorHeap* hint, DescriptorSlot* out);
 
 // Resolves a CPU-only desktop descriptor handle for a single slot: RTV/DSV use slot.cpu; CBV_SRV_UAV and
 // SAMPLER resolve their live view record's CPU descriptor (for ClearUnorderedAccessView* without keeping

@@ -28,6 +28,10 @@
 
 #define VIEW_KEY_DESC_BYTES 64
 
+// Set in ViewKey::view when `resource` is permanent for the process lifetime (page-table segment buffer)
+// and `keeper == 0`: skips AddRef/Release/gpu_retire_batch refcount bouncing across cores.
+#define VIEW_KEY_PERMANENT_RES 0x80000000u
+
 // What a key's description is.
 enum ViewKeyKind : u32 {
     VIEW_KEY_SRV = 1,  // D3D12_SHADER_RESOURCE_VIEW_DESC
@@ -86,7 +90,8 @@ struct ViewRecords {
     u32 bucket_mask;
     volatile u32 count; // indices handed out so far (all inside chunks)
     u32 live;
-    u32 free_head; // free list through `next`
+    u32 free_head;  // free list through `next`
+    u32 insert_seq; // bumped on every fresh insert under `lock`; lets insert skip redundant find()
     // Records whose last reference was dropped since the last tick: a lock-free stack through orphan_next
     // (VIEW_RECORD_NONE: empty), which the tick moves to `orphans`.
     alignas(64) volatile long pending;

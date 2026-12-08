@@ -199,6 +199,10 @@ u64 mem_mapped_pages(const void* addr, u64 size, u64* bitmap);
 // otherwise), and memory locks are never held across faults or title-address reads.
 void mem_copy_mapped(u8* dst, const void* src, u64 size, bool zero_unmapped);
 
+// 2D strided variant of mem_copy_mapped: resolves source runs across all rows in batched lock acquisitions.
+void mem_copy_mapped_2d(u8* dst, u64 dst_pitch, const void* src, u64 src_pitch, u64 row_bytes, u32 rows,
+                        bool zero_unmapped);
+
 // Whether any page of [addr, addr + size) shows a frame that isn't bound to memory yet (see
 // mem_map_physical): nothing has written it through any address, so it reads as zero. Readers that only need its contents (texture uploads)
 // take zeros instead of touching it, which would back the frames of its whole slice.

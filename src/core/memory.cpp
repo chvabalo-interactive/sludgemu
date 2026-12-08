@@ -914,6 +914,115 @@ static bool push_copy_run(CopyRun* runs, u32* count, u32 cap, u64 offset, u64 le
     return true;
 }
 
+static u32 collect_copy_runs(const u8* start_ptr, const u8** at_io, const u8* end,
+                             CopyRunKind unmapped_kind, CopyRun* runs, u32 cap) {
+    const u8* at = *at_io;
+    u32 run_count = 0;
+    u64 direct_bytes = 0;
+    AcquireSRWLockShared(&g_mem.range_lock);
+    AcquireSRWLockShared(&g_mem.phys_lock);
+    while (at < end) {
+        RangeSlot* s = find_range_locked(at);
+        if (!s) {
+            const u8* stop = next_range_base_locked(at, end);
+            if (!push_copy_run(runs, &run_count, cap, (u64)(at - start_ptr), (u64)(stop - at),
+                               unmapped_kind, false))
+                break;
+            at = stop;
+            continue;
+        }
+        const u8* range_end = s->info.base + s->info.size;
+        const u8* stop = end < range_end ? end : range_end;
+        if (!(s->info.flags & MEM_RANGE_PLACEHOLDER)) {
+            bool lazy = (s->info.flags & MEM_RANGE_LAZY) != 0;
+            if (!push_copy_run(runs, &run_count, cap, (u64)(at - start_ptr), (u64)(stop - at),
+                               COPY_RUN_COPY, lazy))
+                break;
+            at = stop;
+            continue;
+        }
+        u32 first = (u32)((u64)(at - s->info.base) >> MEM_PAGE_SHIFT);
+        u32 last = (u32)(((u64)(stop - s->info.base) + MEM_PAGE_SIZE - 1) >> MEM_PAGE_SHIFT);
+        bool full = false;
+        u32 page = first;
+        for (u32 r = region_find(s, first); at < stop && page < last && !full; r++) {
+            u32 reg_end = region_end(s, r);
+            u32 seg_end = reg_end < last ? reg_end : last;
+            const u8* seg_stop = s->info.base + ((u64)seg_end << MEM_PAGE_SHIFT);
+            if (seg_stop > stop)
+                seg_stop = stop;
+            if (s->regions[r].pfn != REGION_PLACEHOLDER) {
+                if (!push_copy_run(runs, &run_count, cap, (u64)(at - start_ptr), (u64)(seg_stop - at),
+                                   COPY_RUN_COPY, false)) {
+                    full = true;
+                    break;
+                }
+                at = seg_stop;
+                page = seg_end;
+                continue;
+            }
+            if (!s->pending) {
+                if (!push_copy_run(runs, &run_count, cap, (u64)(at - start_ptr), (u64)(seg_stop - at),
+                                   unmapped_kind, false)) {
+                    full = true;
+                    break;
+                }
+                at = seg_stop;
+                page = seg_end;
+                continue;
+            }
+            for (u32 pg = page; pg < seg_end && at < stop; pg++) {
+                const u8* p_stop = s->info.base + ((u64)(pg + 1) << MEM_PAGE_SHIFT);
+                if (p_stop > stop)
+                    p_stop = stop;
+                u32 id = s->pending[pg];
+                CopyRunKind kind;
+                bool need_prep = false;
+                if (id == MEM_INVALID_PFN) {
+                    kind = unmapped_kind;
+                } else if (g_mem.id_to_real[id] == MEM_INVALID_PFN) {
+                    kind = COPY_RUN_ZERO;
+                } else {
+                    u32 real = g_mem.id_to_real[id];
+                    if (!tracking_frame_taken(id)) {
+                        // Copied once the locks are released (frame memory stays mapped for the
+                        // process: a frame freed meanwhile only reads stale).
+                        u64 page_off = (u64)(at - s->info.base) & (MEM_PAGE_SIZE - 1);
+                        u64 chunk = (u64)(p_stop - at);
+                        if (!push_copy_run(runs, &run_count, cap, (u64)(at - start_ptr), chunk,
+                                           COPY_RUN_FRAME, false, real_ptr(real) + page_off)) {
+                            full = true;
+                            break;
+                        }
+                        at = p_stop;
+                        direct_bytes += chunk;
+                        if (direct_bytes >= MiB(1)) {
+                            full = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    kind = COPY_RUN_COPY;
+                    need_prep = true;
+                }
+                if (!push_copy_run(runs, &run_count, cap, (u64)(at - start_ptr), (u64)(p_stop - at), kind,
+                                   need_prep)) {
+                    full = true;
+                    break;
+                }
+                at = p_stop;
+            }
+            page = seg_end;
+        }
+        if (full)
+            break;
+    }
+    ReleaseSRWLockShared(&g_mem.phys_lock);
+    ReleaseSRWLockShared(&g_mem.range_lock);
+    *at_io = at;
+    return run_count;
+}
+
 void mem_copy_mapped(u8* dst, const void* src, u64 size, bool zero_unmapped) {
     if (!size)
         return;
@@ -924,109 +1033,7 @@ void mem_copy_mapped(u8* dst, const void* src, u64 size, bool zero_unmapped) {
     CopyRun runs[64];
 
     while (at < end) {
-        u32 run_count = 0;
-        u64 direct_bytes = 0;
-        AcquireSRWLockShared(&g_mem.range_lock);
-        AcquireSRWLockShared(&g_mem.phys_lock);
-        while (at < end) {
-            RangeSlot* s = find_range_locked(at);
-            if (!s) {
-                const u8* stop = next_range_base_locked(at, end);
-                if (!push_copy_run(runs, &run_count, ARRAY_COUNT(runs), (u64)(at - start_ptr),
-                                   (u64)(stop - at), unmapped_kind, false))
-                    break;
-                at = stop;
-                continue;
-            }
-            const u8* range_end = s->info.base + s->info.size;
-            const u8* stop = end < range_end ? end : range_end;
-            if (!(s->info.flags & MEM_RANGE_PLACEHOLDER)) {
-                bool lazy = (s->info.flags & MEM_RANGE_LAZY) != 0;
-                if (!push_copy_run(runs, &run_count, ARRAY_COUNT(runs), (u64)(at - start_ptr),
-                                   (u64)(stop - at), COPY_RUN_COPY, lazy))
-                    break;
-                at = stop;
-                continue;
-            }
-            u32 first = (u32)((u64)(at - s->info.base) >> MEM_PAGE_SHIFT);
-            u32 last = (u32)(((u64)(stop - s->info.base) + MEM_PAGE_SIZE - 1) >> MEM_PAGE_SHIFT);
-            bool full = false;
-            u32 page = first;
-            for (u32 r = region_find(s, first); at < stop && page < last && !full; r++) {
-                u32 reg_end = region_end(s, r);
-                u32 seg_end = reg_end < last ? reg_end : last;
-                const u8* seg_stop = s->info.base + ((u64)seg_end << MEM_PAGE_SHIFT);
-                if (seg_stop > stop)
-                    seg_stop = stop;
-                if (s->regions[r].pfn != REGION_PLACEHOLDER) {
-                    if (!push_copy_run(runs, &run_count, ARRAY_COUNT(runs), (u64)(at - start_ptr),
-                                       (u64)(seg_stop - at), COPY_RUN_COPY, false)) {
-                        full = true;
-                        break;
-                    }
-                    at = seg_stop;
-                    page = seg_end;
-                    continue;
-                }
-                if (!s->pending) {
-                    if (!push_copy_run(runs, &run_count, ARRAY_COUNT(runs), (u64)(at - start_ptr),
-                                       (u64)(seg_stop - at), unmapped_kind, false)) {
-                        full = true;
-                        break;
-                    }
-                    at = seg_stop;
-                    page = seg_end;
-                    continue;
-                }
-                for (u32 pg = page; pg < seg_end && at < stop; pg++) {
-                    const u8* p_stop = s->info.base + ((u64)(pg + 1) << MEM_PAGE_SHIFT);
-                    if (p_stop > stop)
-                        p_stop = stop;
-                    u32 id = s->pending[pg];
-                    CopyRunKind kind;
-                    bool need_prep = false;
-                    if (id == MEM_INVALID_PFN) {
-                        kind = unmapped_kind;
-                    } else if (g_mem.id_to_real[id] == MEM_INVALID_PFN) {
-                        kind = COPY_RUN_ZERO;
-                    } else {
-                        u32 real = g_mem.id_to_real[id];
-                        if (!tracking_frame_taken(id)) {
-                            // Copied once the locks are released (frame memory stays mapped for the
-                            // process: a frame freed meanwhile only reads stale).
-                            u64 page_off = (u64)(at - s->info.base) & (MEM_PAGE_SIZE - 1);
-                            u64 chunk = (u64)(p_stop - at);
-                            if (!push_copy_run(runs, &run_count, ARRAY_COUNT(runs), (u64)(at - start_ptr),
-                                               chunk, COPY_RUN_FRAME, false, real_ptr(real) + page_off)) {
-                                full = true;
-                                break;
-                            }
-                            at = p_stop;
-                            direct_bytes += chunk;
-                            if (direct_bytes >= MiB(1)) {
-                                full = true;
-                                break;
-                            }
-                            continue;
-                        }
-                        kind = COPY_RUN_COPY;
-                        need_prep = true;
-                    }
-                    if (!push_copy_run(runs, &run_count, ARRAY_COUNT(runs), (u64)(at - start_ptr),
-                                       (u64)(p_stop - at), kind, need_prep)) {
-                        full = true;
-                        break;
-                    }
-                    at = p_stop;
-                }
-                page = seg_end;
-            }
-            if (full)
-                break;
-        }
-        ReleaseSRWLockShared(&g_mem.phys_lock);
-        ReleaseSRWLockShared(&g_mem.range_lock);
-
+        u32 run_count = collect_copy_runs(start_ptr, &at, end, unmapped_kind, runs, ARRAY_COUNT(runs));
         for (u32 i = 0; i < run_count; i++) {
             const CopyRun& r = runs[i];
             if (r.kind == COPY_RUN_COPY) {
@@ -1037,6 +1044,63 @@ void mem_copy_mapped(u8* dst, const void* src, u64 size, bool zero_unmapped) {
                 memset(dst + r.offset, 0, r.len);
             } else if (r.kind == COPY_RUN_FRAME) {
                 memcpy(dst + r.offset, r.frame, r.len);
+            }
+        }
+    }
+}
+
+void mem_copy_mapped_2d(u8* dst, u64 dst_pitch, const void* src, u64 src_pitch, u64 row_bytes, u32 rows,
+                        bool zero_unmapped) {
+    if (!rows || !row_bytes || !src_pitch)
+        return;
+    if (row_bytes > src_pitch)
+        row_bytes = src_pitch;
+    if (src_pitch == dst_pitch && row_bytes == src_pitch) {
+        mem_copy_mapped(dst, src, (u64)rows * src_pitch, zero_unmapped);
+        return;
+    }
+    const u8* start_ptr = (const u8*)src;
+    const u8* at = start_ptr;
+    const u8* end = start_ptr + (u64)(rows - 1) * src_pitch + row_bytes;
+    CopyRunKind unmapped_kind = zero_unmapped ? COPY_RUN_ZERO : COPY_RUN_SKIP;
+    CopyRun runs[64];
+
+    while (at < end) {
+        u32 run_count = collect_copy_runs(start_ptr, &at, end, unmapped_kind, runs, ARRAY_COUNT(runs));
+        for (u32 i = 0; i < run_count; i++) {
+            const CopyRun& r = runs[i];
+            if (r.kind == COPY_RUN_SKIP)
+                continue;
+            if (r.kind == COPY_RUN_COPY && r.need_prepare)
+                mem_prepare(start_ptr + r.offset, r.len);
+            u64 off = r.offset;
+            u64 run_end = r.offset + r.len;
+            u64 row = off / src_pitch;
+            u64 col = off % src_pitch;
+            while (off < run_end && row < rows) {
+                if (col >= row_bytes) {
+                    u64 skip = src_pitch - col;
+                    off += skip;
+                    row++;
+                    col = 0;
+                    continue;
+                }
+                u64 row_rem = row_bytes - col;
+                u64 run_rem = run_end - off;
+                u64 take = row_rem < run_rem ? row_rem : run_rem;
+                u8* d = dst + row * dst_pitch + col;
+                if (r.kind == COPY_RUN_COPY)
+                    memcpy(d, start_ptr + off, take);
+                else if (r.kind == COPY_RUN_ZERO)
+                    memset(d, 0, take);
+                else
+                    memcpy(d, r.frame + (off - r.offset), take);
+                off += take;
+                col += take;
+                if (col >= src_pitch) {
+                    row++;
+                    col = 0;
+                }
             }
         }
     }

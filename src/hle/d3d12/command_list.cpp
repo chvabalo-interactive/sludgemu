@@ -268,12 +268,14 @@ static bool list_note_table(ConsoleCommandList* self, ConsoleDescriptorHeap* hea
 static u32 list_place_table(ConsoleCommandList* self, ConsoleDescriptorHeap* heap, u32 first, u32 count) {
     if (first + count <= heap->identity_count)
         return first;
+    if (!self->relocation_gen)
+        self->relocation_gen = 1;
     ConsoleCommandList::Relocation& r = self->relocations[first % ARRAY_COUNT(self->relocations)];
-    if (r.heap == heap && r.first == first && r.count == count)
+    if (r.gen == self->relocation_gen && r.heap == heap && r.first == first && r.count == count)
         return r.desktop_first;
     u32 desktop_first = console_descriptor_place(heap, self->allocator, first, count);
     if (desktop_first != ~0u)
-        r = {heap, first, count, desktop_first};
+        r = {heap, first, count, desktop_first, self->relocation_gen};
     return desktop_first;
 }
 
@@ -866,7 +868,10 @@ static HRESULT WINAPI list_reset_x(ConsoleCommandList* self, ConsoleCommandAlloc
         memset(self->table_seen, 0, sizeof(self->table_seen));
         self->table_seen_gen = 1;
     }
-    memset(self->relocations, 0, sizeof(self->relocations));
+    if (++self->relocation_gen == 0) {
+        memset(self->relocations, 0, sizeof(self->relocations));
+        self->relocation_gen = 1;
+    }
     list_targets_reset(self);
     list_end_indirect_batch(self); // its table was in the last recording's allocator memory
     self->allocator = allocator;

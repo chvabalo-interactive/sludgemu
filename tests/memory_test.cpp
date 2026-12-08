@@ -968,6 +968,38 @@ static void test_mapped_copy_and_bound_ptr() {
         CHECK(dst[2 * PAGE - off0] == 0x00 && dst[span0 - 1] == 0x00);
         CHECK(dst[span0] == 0xDD && !mem_physical_bound(f[1]));
 
+        // 2D strided copy over pages 0..2 BEFORE touching page 3: verifies pending unbound page 2 stays unbound,
+        // unmapped hole page 1 is preserved when zero_unmapped=false and zeroed when true, and row padding stays intact.
+        {
+            const u64 src_pitch = 1920, dst_pitch = 2048, row_bytes = 1920;
+            const u32 rows2 = 100; // 192,000 bytes <= 3 * PAGE (196,608)
+            u8* dst2 = (u8*)malloc(rows2 * dst_pitch);
+            CHECK(dst2 != nullptr);
+            if (dst2) {
+                memset(dst2, 0xEE, rows2 * dst_pitch);
+                mem_copy_mapped_2d(dst2, dst_pitch, a, src_pitch, row_bytes, rows2, false);
+                CHECK(!mem_physical_bound(f[1]));
+                // Row 0 is entirely in page 0 (0x11), padding untouched (0xEE).
+                CHECK(dst2[0] == 0x11 && dst2[row_bytes - 1] == 0x11 && dst2[row_bytes] == 0xEE &&
+                      dst2[dst_pitch - 1] == 0xEE);
+                // Row 34 starts at 34*1920=65280: bytes 0..255 in page 0 (0x11), bytes 256..1919 in unmapped page 1 (0xEE).
+                u8* r34 = dst2 + 34 * dst_pitch;
+                CHECK(r34[0] == 0x11 && r34[255] == 0x11 && r34[256] == 0xEE && r34[row_bytes - 1] == 0xEE &&
+                      r34[row_bytes] == 0xEE);
+                // Row 70 starts at 70*1920=134400 (page 2, pending unbound -> zeroed), padding stays 0xEE.
+                u8* r70 = dst2 + 70 * dst_pitch;
+                CHECK(r70[0] == 0x00 && r70[row_bytes - 1] == 0x00 && r70[row_bytes] == 0xEE);
+
+                memset(dst2, 0xDD, rows2 * dst_pitch);
+                mem_copy_mapped_2d(dst2, dst_pitch, a, src_pitch, row_bytes, rows2, true);
+                CHECK(!mem_physical_bound(f[1]));
+                CHECK(r34[0] == 0x11 && r34[255] == 0x11 && r34[256] == 0x00 && r34[row_bytes - 1] == 0x00 &&
+                      r34[row_bytes] == 0xDD);
+                CHECK(r70[0] == 0x00 && r70[row_bytes - 1] == 0x00 && r70[row_bytes] == 0xDD);
+                free(dst2);
+            }
+        }
+
         // Full 6-page copy (zero_unmapped = false): exercises pending-bound page 3, taken page 4 VEH fault,
         // and watched page 5.
         memset(dst, 0xEE, pages * PAGE);
@@ -993,6 +1025,45 @@ static void test_mapped_copy_and_bound_ptr() {
         CHECK(dst[span - 1] == 0x33);                        // a + 3*PAGE + 455
         CHECK(dst[span] == 0xCC);                            // untouched past end
         free(dst);
+    }
+
+    // 2D strided copy spanning all 6 pages (backed, unmapped, pending unbound, pending bound alias, taken VEH,
+    // watched) with both row_bytes == src_pitch < dst_pitch and row_bytes < src_pitch == dst_pitch.
+    g_taken_calls = 0;
+    g_taken_value = 0x44;
+    CHECK(mem_take_pages(a + 4 * PAGE, PAGE));
+    {
+        const u64 src_pitch = 1920, dst_pitch = 2048, row_bytes = 1920;
+        const u32 rows6 = 200; // 384,000 bytes <= 6 * PAGE (393,216)
+        u8* dst6 = (u8*)malloc(rows6 * dst_pitch);
+        CHECK(dst6 != nullptr);
+        if (dst6) {
+            memset(dst6, 0xAB, rows6 * dst_pitch);
+            mem_copy_mapped_2d(dst6, dst_pitch, a, src_pitch, row_bytes, rows6, true);
+            CHECK(g_taken_calls == 1);
+            // Row 0 -> page 0 (0x11); row 40 -> page 1 (unmapped -> 0x00); row 70 -> page 2 (0x00);
+            // row 110 -> page 3 (0x33); row 140 -> page 4 (taken -> 0x44); row 180 -> page 5 (0x55).
+            CHECK(dst6[0 * dst_pitch + 5] == 0x11 && dst6[0 * dst_pitch + row_bytes] == 0xAB);
+            CHECK(dst6[40 * dst_pitch + 5] == 0x00 && dst6[40 * dst_pitch + row_bytes] == 0xAB);
+            CHECK(dst6[70 * dst_pitch + 5] == 0x00 && dst6[70 * dst_pitch + row_bytes] == 0xAB);
+            CHECK(dst6[110 * dst_pitch + 5] == 0x33 && dst6[110 * dst_pitch + row_bytes] == 0xAB);
+            CHECK(dst6[140 * dst_pitch + 5] == 0x44 && dst6[140 * dst_pitch + row_bytes] == 0xAB);
+            CHECK(dst6[180 * dst_pitch + 5] == 0x55 && dst6[180 * dst_pitch + row_bytes] == 0xAB);
+            // Row 136 starts at 136*1920=261120 (page 3: 1024 bytes 0x33, then page 4: 896 bytes 0x44).
+            u8* r136 = dst6 + 136 * dst_pitch;
+            CHECK(r136[0] == 0x33 && r136[1023] == 0x33 && r136[1024] == 0x44 &&
+                  r136[row_bytes - 1] == 0x44 && r136[row_bytes] == 0xAB);
+
+            // Also verify row_bytes < src_pitch (source row padding skipped cleanly).
+            const u32 rows_pad = 160; // 160 * 2048 = 327,680 (pages 0..5)
+            memset(dst6, 0xCD, rows_pad * dst_pitch);
+            mem_copy_mapped_2d(dst6, dst_pitch, a, 2048, 1920, rows_pad, true);
+            CHECK(dst6[0 * dst_pitch + 1919] == 0x11 && dst6[0 * dst_pitch + 1920] == 0xCD);
+            CHECK(dst6[32 * dst_pitch + 0] == 0x00 && dst6[32 * dst_pitch + 1920] == 0xCD);
+            CHECK(dst6[96 * dst_pitch + 0] == 0x33 && dst6[96 * dst_pitch + 1920] == 0xCD);
+            CHECK(dst6[128 * dst_pitch + 0] == 0x44 && dst6[128 * dst_pitch + 1920] == 0xCD);
+            free(dst6);
+        }
     }
 
     CHECK(mem_release(b));

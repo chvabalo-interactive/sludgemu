@@ -34,7 +34,7 @@ void gpu_page_tables_init();
 // Translates title GPU addresses [address, address + size). Fails (logged) if the range isn't graphics
 // memory or reaches past a segment (accesses of up to 2 GiB always fit). Pages of the range not mapped
 // in the title read as zero, as for the console's GPU.
-bool gpu_translate(u64 address, u64 size, GpuAccess access, GpuAddress* out);
+bool gpu_translate(u64 address, u64 size, GpuAccess access, GpuAddress* out, bool* out_page_table = nullptr);
 
 // Translates an address whose access has no stated size (root descriptors): windows reach the rest of
 // their block anyway; through the page tables, the pages up to `reach` bytes on are mapped too, as far as
@@ -62,6 +62,13 @@ bool gpu_translate_current(u64 address, u64 size, GpuAddress* out, bool* out_pag
 // Whether any page of [address, address + size) could have been written by GPU work via page tables
 // (PT_ENTRY_WRITABLE / UNIT_WRITABLE) or a GPU window (on this address or an alias of its frames).
 bool gpu_page_tables_any_gpu_written(u64 address, u64 size);
+
+// Read-only check whether any page of [address, address + size) has a writable or taken page-table tile
+// (without mutating page tables or counting PT_ENTRY_WINDOW).
+bool gpu_page_tables_any_writable_tile(u64 address, u64 size);
+
+// Lock-free check whether every page of [address, address + size) is already routed to PT_ENTRY_WINDOW.
+bool gpu_page_tables_is_window(u64 address, u64 size);
 
 // Routes title page `address` (window or tiles, as for any access) so that the address directory has it
 // from the next submission on: for pages only translated programs reach (gpu/address_directory.h). False if

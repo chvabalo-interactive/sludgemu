@@ -18,9 +18,14 @@ bool view_target_info(u64 console_handle, TargetViewInfo* out);
 
 // Device entries that write descriptors (views.cpp). Resources arrive as console objects.
 
+struct GpuAddress;
+
 // Writes the desktop view of a console constant buffer at a desktop CPU handle (a raw unordered access view,
 // see BufferViewPlan).
 void write_constant_buffer_view(u64 address, u64 size, D3D12_CPU_DESCRIPTOR_HANDLE dest);
+// Same as write_constant_buffer_view, using a live translated GpuAddress covering [address, address + size).
+void write_constant_buffer_view_translated(u64 address, u64 size, const GpuAddress& translated,
+                                           D3D12_CPU_DESCRIPTOR_HANDLE dest);
 // Writes the desktop view a view key describes (see view_records.h) at a desktop CPU handle.
 void write_record_view(const ViewKey& key, D3D12_CPU_DESCRIPTOR_HANDLE dest);
 // Writes a null view for a desktop heap of `type` at a desktop CPU handle: in resource heaps of `kind` (a

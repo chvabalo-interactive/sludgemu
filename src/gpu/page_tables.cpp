@@ -483,6 +483,62 @@ static bool range_tiled(u64 address, u64 size) {
     return false;
 }
 
+// Whether what backs any page of [address, address + size) has a writable or taken tile. Read-only: safe
+// under shared g_pt.lock.
+static bool range_tiled_writable(u64 address, u64 size) {
+    u64 va = ALIGN_DOWN(address, MEM_PAGE_SIZE);
+    u64 end = address + size;
+    u64 pfns[256];
+    while (va < end) {
+        MemRange range;
+        if (!mem_query_range((const void*)va, &range)) {
+            va += MEM_PAGE_SIZE;
+            continue;
+        }
+        u64 range_end = (u64)range.base + range.size;
+        u64 stop = end < range_end ? end : range_end;
+        if (!(range.flags & (MEM_RANGE_GPU | MEM_RANGE_PLACEHOLDER))) {
+            va = ALIGN_UP(stop, MEM_PAGE_SIZE);
+            continue;
+        }
+        if (range.flags & MEM_RANGE_PLACEHOLDER) {
+            while (va < stop) {
+                u64 rem_pages = ((stop - va) + MEM_PAGE_SIZE - 1) >> MEM_PAGE_SHIFT;
+                u64 batch = rem_pages < ARRAY_COUNT(pfns) ? rem_pages : ARRAY_COUNT(pfns);
+                if (!mem_frames_at((const void*)va, batch, pfns)) {
+                    va = ALIGN_UP(stop, MEM_PAGE_SIZE);
+                    break;
+                }
+                for (u64 i = 0; i < batch; i++) {
+                    if (pfns[i] == MEM_INVALID_PFN)
+                        continue;
+                    u64 id = pfns[i] >> MEM_PAGE_NUMBER_SHIFT;
+                    if (id < g_pt.frame_count && g_pt.frames[id].tile != GPU_NO_TILE &&
+                        (g_pt.frames[id].flags & (UNIT_WRITABLE | UNIT_TAKEN)))
+                        return true;
+                }
+                va += batch << MEM_PAGE_SHIFT;
+            }
+        } else {
+            SectionUnits* s = find_section(va);
+            if (s) {
+                u64 first_p = (va - s->base) >> MEM_PAGE_SHIFT;
+                u64 last_p = ((stop - s->base) + MEM_PAGE_SIZE - 1) >> MEM_PAGE_SHIFT;
+                u64 sec_pages = s->size >> MEM_PAGE_SHIFT;
+                if (last_p > sec_pages)
+                    last_p = sec_pages;
+                for (u64 p = first_p; p < last_p; p++) {
+                    if (s->units[p].tile != GPU_NO_TILE &&
+                        (s->units[p].flags & (UNIT_WRITABLE | UNIT_TAKEN)))
+                        return true;
+                }
+            }
+            va = ALIGN_UP(stop, MEM_PAGE_SIZE);
+        }
+    }
+    return false;
+}
+
 static void drop_tile_entries(u32 tile);
 
 // The unit's snapshot, given one if it has none; nullptr past SNAPSHOT_MAX (or without memory). Page
@@ -774,7 +830,9 @@ static bool prefers_window(u64 address, u64 size) {
     return prefers_window_ex(address, size, nullptr);
 }
 
-bool gpu_translate(u64 address, u64 size, GpuAccess access, GpuAddress* out) {
+bool gpu_translate(u64 address, u64 size, GpuAccess access, GpuAddress* out, bool* out_page_table) {
+    if (out_page_table)
+        *out_page_table = false;
     size = size ? size : 1;
     u64 index = address >> PT_SEGMENT_SHIFT;
     u64 segment_base = index << PT_SEGMENT_SHIFT;
@@ -802,11 +860,16 @@ bool gpu_translate(u64 address, u64 size, GpuAccess access, GpuAddress* out) {
         out->offset = offset;
         out->desktop_address = s.desktop_address + offset;
         out->available = PT_SEGMENT_SIZE - offset;
+        if (out_page_table)
+            *out_page_table = true;
         return true;
     }
     if (windowed && (gpu_translate_contiguous(address, size, false, out) ||
-                     gpu_translate_bound_physical(address, size, false, out)))
+                     gpu_translate_bound_physical(address, size, false, out))) {
+        if (out_page_table)
+            *out_page_table = false;
         return true;
+    }
 
     // Routed once per page, and for good: views made of either kind of address stay valid.
     AcquireSRWLockExclusive(&g_pt.lock);
@@ -836,6 +899,8 @@ bool gpu_translate(u64 address, u64 size, GpuAccess access, GpuAddress* out) {
             }
             ReleaseSRWLockExclusive(&g_pt.lock);
             *out = w;
+            if (out_page_table)
+                *out_page_table = false;
             return true;
         }
         // Not one block of memory (frames mapped out of order, aliases): the page tables serve it.
@@ -875,8 +940,11 @@ bool gpu_translate(u64 address, u64 size, GpuAccess access, GpuAddress* out) {
         if (!ok)
             bad_va = segment_base + ((u64)p << MEM_PAGE_SHIFT);
     }
-    if (ok)
+    if (ok) {
         fill_address((u32)index, address, out);
+        if (out_page_table)
+            *out_page_table = true;
+    }
     ReleaseSRWLockExclusive(&g_pt.lock);
     if (!ok && bad_va) {
         static volatile long s_invalid_gpu_logs = 0;
@@ -928,7 +996,8 @@ bool gpu_translate_current(u64 address, u64 size, GpuAddress* out, bool* out_pag
         *out_page_table = false;
     size = size ? size : 1;
     u64 index = address >> PT_SEGMENT_SHIFT;
-    bool tiled = false;
+    bool any_writable = false;
+    bool all_mapped = false;
     if (g_pt.live && index < PT_MAX_SEGMENTS &&
         address + size <= (index << PT_SEGMENT_SHIFT) + PT_SEGMENT_SIZE) {
         u64 segment_base = index << PT_SEGMENT_SHIFT;
@@ -936,25 +1005,74 @@ bool gpu_translate_current(u64 address, u64 size, GpuAddress* out, bool* out_pag
         u32 last = (u32)((address + size - 1 - segment_base) >> MEM_PAGE_SHIFT);
         AcquireSRWLockShared(&g_pt.lock);
         const Segment& s = g_pt.segments[index];
-        for (u32 p = first; s.buffer && !tiled && p <= last; p++) {
+        all_mapped = s.buffer != nullptr;
+        for (u32 p = first; s.buffer && p <= last; p++) {
             u32 entry = page_entry(&g_pt.entries, (u32)index, p);
-            tiled = pt_entry_mapped(entry) || (entry & PT_ENTRY_VALUE) == PT_ENTRY_STALE;
+            if ((entry & PT_ENTRY_WRITABLE) &&
+                (pt_entry_mapped(entry) || (entry & PT_ENTRY_VALUE) == PT_ENTRY_STALE)) {
+                any_writable = true;
+                break;
+            }
+            if (!page_ready(entry, GPU_READ))
+                all_mapped = false;
         }
-        tiled = tiled || range_tiled(address, size);
+        if (!any_writable && !all_mapped)
+            any_writable = range_tiled_writable(address, size);
         ReleaseSRWLockShared(&g_pt.lock);
     }
-    if (tiled) {
-        bool ok = gpu_translate(address, size, GPU_READ, out);
-        if (ok && out_page_table && index < PT_MAX_SEGMENTS)
-            *out_page_table = out->buffer == g_pt.segments[index].buffer;
-        return ok;
-    }
+    if (any_writable || all_mapped)
+        return gpu_translate(address, size, GPU_READ, out, out_page_table);
     // A window would back frames nothing has written (and pin them for the GPU) only to read zeros: the
     // caller reads title memory itself, taking zeros for them (see mem_any_pending). Nor does it open a
     // physical memory chunk's window, which would pin the whole chunk for good.
     if (mem_any_pending((const void*)address, size))
         return false;
     return gpu_translate_open(address, size, out);
+}
+
+bool gpu_page_tables_any_writable_tile(u64 address, u64 size) {
+    if (!g_pt.live || !size)
+        return false;
+    if (address + size < address)
+        return true;
+    u64 index = address >> PT_SEGMENT_SHIFT;
+    if (index >= PT_MAX_SEGMENTS || address + size > (index << PT_SEGMENT_SHIFT) + PT_SEGMENT_SIZE)
+        return false;
+    u64 segment_base = index << PT_SEGMENT_SHIFT;
+    u32 first = (u32)((address - segment_base) >> MEM_PAGE_SHIFT);
+    u32 last = (u32)((address + size - 1 - segment_base) >> MEM_PAGE_SHIFT);
+    bool any_writable = false;
+    AcquireSRWLockShared(&g_pt.lock);
+    const Segment& s = g_pt.segments[index];
+    for (u32 p = first; s.buffer && !any_writable && p <= last; p++) {
+        u32 entry = page_entry(&g_pt.entries, (u32)index, p);
+        any_writable = (entry & PT_ENTRY_WRITABLE) &&
+                       (pt_entry_mapped(entry) || (entry & PT_ENTRY_VALUE) == PT_ENTRY_STALE);
+    }
+    if (!any_writable)
+        any_writable = range_tiled_writable(address, size);
+    ReleaseSRWLockShared(&g_pt.lock);
+    return any_writable;
+}
+
+bool gpu_page_tables_is_window(u64 address, u64 size) {
+    if (!g_pt.live || !size)
+        return false;
+    u64 index = address >> PT_SEGMENT_SHIFT;
+    u64 segment_base = index << PT_SEGMENT_SHIFT;
+    if (index >= PT_MAX_SEGMENTS || address + size < address || address + size > segment_base + PT_SEGMENT_SIZE)
+        return false;
+    ID3D12Resource* seg_buf = *(ID3D12Resource* const volatile*)&g_pt.segments[index].buffer;
+    if (!seg_buf)
+        return false;
+    const volatile u32* entries = g_pt.entries.segments[index];
+    u32 first = (u32)((address - segment_base) >> MEM_PAGE_SHIFT);
+    u32 last = (u32)((address + size - 1 - segment_base) >> MEM_PAGE_SHIFT);
+    for (u32 p = first; p <= last; p++) {
+        if ((entries[p] & PT_ENTRY_VALUE) != PT_ENTRY_WINDOW)
+            return false;
+    }
+    return true;
 }
 
 bool gpu_page_tables_any_gpu_written(u64 address, u64 size) {
@@ -1015,14 +1133,19 @@ bool gpu_page_tables_any_gpu_written(u64 address, u64 size) {
                         (*(const volatile u32*)&g_pt.frames[id].flags & UNIT_WRITABLE))
                         return true;
                     // Check whether this bound physical frame has another virtual alias covered by a GPU window.
-                    if (mem_physical_bound(pfn)) {
-                        u64 vas[8];
-                        u32 n = mem_frame_addresses(pfn, vas, ARRAY_COUNT(vas));
-                        if (n > 1) {
-                            u64 page_va = va + (i << MEM_PAGE_SHIFT);
-                            for (u32 k = 0; k < n && k < ARRAY_COUNT(vas); k++) {
-                                if (vas[k] != page_va && gpu_window_overlaps(vas[k], MEM_PAGE_SIZE))
-                                    return true;
+                    // If its physical chunk has no open GPU window, no alias of the frame can overlap one.
+                    if (u8* host_ptr = mem_physical_bound_ptr(pfn)) {
+                        u32 ch = 0;
+                        u64 ch_off = 0;
+                        if (mem_linear_location(host_ptr, &ch, &ch_off) && gpu_window_chunk_open(ch)) {
+                            u64 vas[8];
+                            u32 n = mem_frame_addresses(pfn, vas, ARRAY_COUNT(vas));
+                            if (n > 1) {
+                                u64 page_va = va + (i << MEM_PAGE_SHIFT);
+                                for (u32 k = 0; k < n && k < ARRAY_COUNT(vas); k++) {
+                                    if (vas[k] != page_va && gpu_window_overlaps(vas[k], MEM_PAGE_SIZE))
+                                        return true;
+                                }
                             }
                         }
                     }

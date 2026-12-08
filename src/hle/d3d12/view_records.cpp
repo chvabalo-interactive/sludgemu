@@ -164,7 +164,8 @@ static u32 find(ViewRecords* t, const ViewKey& key, u32 hash) {
         return VIEW_RECORD_NONE;
     for (u32 i = t->buckets[hash & t->bucket_mask]; i != VIEW_RECORD_NONE;) {
         ViewRecord* r = view_record_at(t, i);
-        if (r->hash == hash && same_key(r->key, key))
+        if (r->hash == hash && r->key.bits[0] == key.bits[0] && r->key.resource == key.resource &&
+            same_key(r->key, key))
             return i;
         i = r->next;
     }
@@ -248,7 +249,10 @@ static void unreserve_locked(ViewRecords* t, u32 index) {
 u64 view_records_acquire(ViewRecords* t, const ViewKey& key, u32 hash, u32* reserved) {
     *reserved = VIEW_RECORD_NONE;
     // Found records take their reference under the shared lock: records die under the exclusive one.
+    // Reading insert_seq under the shared lock before find() lets view_records_insert() skip its
+    // second find() whenever no record was inserted into this shard in the meantime.
     AcquireSRWLockShared(&t->lock);
+    u32 seq_before = t->insert_seq;
     u32 index = find(t, key, hash);
     u64 id = 0;
     if (index != VIEW_RECORD_NONE) {
@@ -263,19 +267,23 @@ u64 view_records_acquire(ViewRecords* t, const ViewKey& key, u32 hash, u32* rese
     if (id)
         return id;
     AcquireSRWLockExclusive(&t->lock);
-    *reserved = reserve(t);
+    u32 idx = reserve(t);
+    if (idx != VIEW_RECORD_NONE)
+        view_record_at(t, idx)->died = seq_before;
+    *reserved = idx;
     ReleaseSRWLockExclusive(&t->lock);
     return 0;
 }
 
 u64 view_records_insert(ViewRecords* t, u32 index, const ViewKey& key, u32 hash, bool* fresh) {
     AcquireSRWLockExclusive(&t->lock);
-    u32 other = find(t, key, hash);
+    ViewRecord* r = view_record_at(t, index);
+    u32 other = (r->died != t->insert_seq) ? find(t, key, hash) : VIEW_RECORD_NONE;
     if (other != VIEW_RECORD_NONE) {
-        ViewRecord* r = view_record_at(t, other);
-        InterlockedIncrement(&r->refs);
-        touch(t, r);
-        u64 id = record_id(other, r->generation);
+        ViewRecord* o = view_record_at(t, other);
+        InterlockedIncrement(&o->refs);
+        touch(t, o);
+        u64 id = record_id(other, o->generation);
         unreserve_locked(t, index);
         ReleaseSRWLockExclusive(&t->lock);
         *fresh = false;
@@ -287,7 +295,6 @@ u64 view_records_insert(ViewRecords* t, u32 index, const ViewKey& key, u32 hash,
         *fresh = false;
         return 0;
     }
-    ViewRecord* r = view_record_at(t, index);
     r->key = key;
     r->hash = hash;
     r->refs = 1;
@@ -296,6 +303,7 @@ u64 view_records_insert(ViewRecords* t, u32 index, const ViewKey& key, u32 hash,
     r->next = t->buckets[hash & t->bucket_mask];
     t->buckets[hash & t->bucket_mask] = index;
     t->live++;
+    t->insert_seq++;
     r->state = VIEW_RECORD_LIVE;
     u64 id = record_id(index, r->generation);
     ReleaseSRWLockExclusive(&t->lock);

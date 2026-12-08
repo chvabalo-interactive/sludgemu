@@ -284,16 +284,22 @@ struct ChunkWindow {
     u64 desktop_address;
 };
 
-static ChunkWindow* g_chunk_windows = nullptr;
+static ChunkWindow* volatile g_chunk_windows = nullptr;
+static u32 g_chunk_window_cap = 0;
 static volatile long g_chunk_window_count = 0;
 static SRWLOCK g_chunk_lock = SRWLOCK_INIT;
 
 // Opens the chunk's window if it isn't open yet and `open` is set.
 static const ChunkWindow* chunk_window(u32 chunk, void* chunk_view, bool open) {
     AcquireSRWLockExclusive(&g_chunk_lock);
-    if (!g_chunk_windows)
-        g_chunk_windows = (ChunkWindow*)calloc(mem_physical_chunk_count(), sizeof(ChunkWindow));
-    ChunkWindow* w = g_chunk_windows ? &g_chunk_windows[chunk] : nullptr;
+    ChunkWindow* arr = g_chunk_windows;
+    if (!arr) {
+        u32 cap = mem_physical_chunk_count();
+        arr = (ChunkWindow*)calloc(cap, sizeof(ChunkWindow));
+        g_chunk_window_cap = cap;
+        InterlockedExchangePointer((void* volatile*)&g_chunk_windows, arr);
+    }
+    ChunkWindow* w = arr ? &arr[chunk] : nullptr;
     if (w && !w->buffer && open) {
         ID3D12Heap* heap = nullptr;
         HRESULT hr =
@@ -301,10 +307,11 @@ static const ChunkWindow* chunk_window(u32 chunk, void* chunk_view, bool open) {
         if (SUCCEEDED(hr)) {
             // Named as well as the buffer: debug layer messages may name the heap.
             gpu_set_name(heap, "window heap over physical memory chunk %u", chunk);
-            w->buffer = place_window(heap, 0, MEM_CHUNK_SIZE);
-            if (w->buffer) {
-                w->desktop_address = w->buffer->GetGPUVirtualAddress();
-                gpu_set_name(w->buffer, "window over physical memory chunk %u", chunk);
+            ID3D12Resource* buf = place_window(heap, 0, MEM_CHUNK_SIZE);
+            if (buf) {
+                w->desktop_address = buf->GetGPUVirtualAddress();
+                gpu_set_name(buf, "window over physical memory chunk %u", chunk);
+                InterlockedExchangePointer((void* volatile*)&w->buffer, buf);
                 InterlockedIncrement(&g_chunk_window_count);
             }
         } else if (!heap_open_failed(hr)) {
@@ -467,8 +474,9 @@ bool gpu_window_overlaps(u64 address, u64 size) {
 void gpu_window_usage(u64* chunks, u64* blocks, u64* replaced) {
     *chunks = *blocks = *replaced = 0;
     AcquireSRWLockShared(&g_chunk_lock);
-    for (u32 i = 0; g_chunk_windows && i < mem_physical_chunk_count(); i++)
-        *chunks += g_chunk_windows[i].buffer ? MEM_CHUNK_SIZE : 0;
+    ChunkWindow* arr = g_chunk_windows;
+    for (u32 i = 0; arr && i < g_chunk_window_cap; i++)
+        *chunks += arr[i].buffer ? MEM_CHUNK_SIZE : 0;
     ReleaseSRWLockShared(&g_chunk_lock);
     AcquireSRWLockShared(&g_windows.lock);
     for (u32 i = 0; i < g_windows.list.count; i++)
@@ -666,11 +674,10 @@ bool gpu_translate_open(u64 address, u64 size, GpuAddress* out) {
 }
 
 bool gpu_window_chunk_open(u32 chunk) {
-    AcquireSRWLockShared(&g_chunk_lock);
-    bool is_open =
-        g_chunk_windows && chunk < mem_physical_chunk_count() && g_chunk_windows[chunk].buffer != nullptr;
-    ReleaseSRWLockShared(&g_chunk_lock);
-    return is_open;
+    ChunkWindow* arr = *(ChunkWindow* const volatile*)&g_chunk_windows;
+    if (!arr || chunk >= g_chunk_window_cap)
+        return false;
+    return *(ID3D12Resource* const volatile*)&arr[chunk].buffer != nullptr;
 }
 
 u32 gpu_window_chunk_count() {

@@ -31,14 +31,16 @@ static void ensure_bootstrapped() {
 }
 
 u64 prof_now_qpc() {
-    ensure_bootstrapped();
+    if (!g_prof_freq.QuadPart)
+        ensure_bootstrapped();
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
     return (u64)now.QuadPart;
 }
 
 u64 prof_qpc_to_us(u64 ticks) {
-    ensure_bootstrapped();
+    if (!g_prof_freq.QuadPart)
+        ensure_bootstrapped();
     u64 f = (u64)g_prof_freq.QuadPart;
     if (!f)
         return 0;
@@ -273,11 +275,14 @@ static const char* const k_stat_names[PROF_STAT_COUNT] = {
     "view_buf_trans",
     "view_rec_acq",
     "view_rec_copy",
+    "view_rec_hit",
+    "view_rec_miss",
     "veh_write_fault",
     "veh_access_fault",
     "worker_os_wait",
     "worker_sleep",
 };
+static_assert(ARRAY_COUNT(k_stat_names) == PROF_STAT_COUNT, "k_stat_names must match ProfStat");
 
 #define PROF_TRACE_CAP 65536 // power of two
 
@@ -332,7 +337,13 @@ void prof_record(ProfStat stat, u64 dur_us, u64 key, const char* trace_cat, cons
             break;
         }
     }
-    if (!g_prof_enabled || !g_trace_events)
+    if (!g_prof_enabled)
+        return;
+    if (ThreadActivity* slot = prof_current_activity()) {
+        slot->stage_us[stat] += dur_us;
+        slot->stage_counts[stat]++;
+    }
+    if (!g_trace_events)
         return;
     if (dur_us < 100 && !always_trace_stat(stat))
         return;
@@ -362,6 +373,12 @@ void prof_add_batch(ProfStat stat, u64 count, u64 total_us) {
         if (InterlockedCompareExchange64(&b.max_us, (LONG64)total_us, prev) == prev)
             break;
     }
+    if (g_prof_enabled) {
+        if (ThreadActivity* slot = prof_current_activity()) {
+            slot->stage_us[stat] += total_us;
+            slot->stage_counts[stat] += count;
+        }
+    }
 }
 
 void prof_add_view_sample(bool is_copy, u64 ticks) {
@@ -388,7 +405,7 @@ void prof_add_view_sample(bool is_copy, u64 ticks) {
 }
 
 void prof_add_view_sub(u32 sub, u64 ticks) {
-    if (sub >= 4)
+    if (sub >= 6)
         return;
     ProfStat stat = (ProfStat)(PROF_VIEW_PLACED_TEX + sub);
     ThreadActivity* slot = prof_current_activity();
@@ -763,6 +780,97 @@ void prof_dump_summary(const char* reason) {
         else
             LOG_I("prof", "  %-20s count=%6lld total=%8.1f ms avg=%6.2f ms max=%7.1f ms", k_stat_names[i],
                   (long long)c, tot_ms, avg_ms, mx_ms);
+    }
+    if (g_prof_enabled) {
+        static const ProfStat k_top_active[] = {
+            PROF_EXECUTE_LISTS, PROF_CL_RESET,        PROF_CL_USER_DATA,     PROF_CL_PIPELINE,
+            PROF_CL_BARRIER,    PROF_CL_INDIRECT,     PROF_CL_DRAW_CALL,     PROF_CL_ROOT_ADDR,
+            PROF_CL_OTHER_CMD,  PROF_CL_CLOSE,        PROF_VIEW_CREATE,      PROF_VIEW_COPY,
+            PROF_PLACED_RESOURCE, PROF_VEH_WRITE_FAULT, PROF_VEH_ACCESS_FAULT,
+        };
+        auto is_wait_stat = [](u32 s) -> bool {
+            return s == PROF_WORKER_OS_WAIT || s == PROF_WORKER_SLEEP || s == PROF_WAIT_OS_EVENT ||
+                   s == PROF_WAIT_FRAME_EVENT || s == PROF_SLEEP_PRESENT || s == PROF_WAIT_GPU_FENCE ||
+                   s == PROF_FENCE_WAIT || s == PROF_WAIT_PROGRAM || s == PROF_WAIT_PIPELINE ||
+                   s == PROF_QUEUE_HOLD;
+        };
+        struct ThreadTop {
+            DWORD tid;
+            char name[32];
+            u64 active_us;
+            u32 top_stat[6];
+            u64 top_us[6];
+            u64 top_cnt[6];
+            u32 top_n;
+        };
+        ThreadTop tops[12] = {};
+        u32 top_count = 0;
+        AcquireSRWLockShared(&g_thread_lock);
+        u32 tn = g_thread_count;
+        for (u32 i = 0; i < tn; i++) {
+            const ThreadActivity& ta = g_threads[i];
+            if (!ta.tid)
+                continue;
+            u64 active_us = 0;
+            for (u32 k = 0; k < ARRAY_COUNT(k_top_active); k++)
+                active_us += ta.stage_us[k_top_active[k]];
+            if (active_us < 10000)
+                continue; // < 10 ms cumulative active sludgemu work
+            u32 insert_at = top_count;
+            if (top_count == ARRAY_COUNT(tops)) {
+                if (active_us <= tops[top_count - 1].active_us)
+                    continue;
+                insert_at = top_count - 1;
+            } else {
+                top_count++;
+            }
+            while (insert_at > 0 && active_us > tops[insert_at - 1].active_us) {
+                tops[insert_at] = tops[insert_at - 1];
+                insert_at--;
+            }
+            ThreadTop& dst = tops[insert_at];
+            memset(&dst, 0, sizeof(dst));
+            dst.tid = ta.tid;
+            str_copy(dst.name, sizeof(dst.name), ta.name);
+            dst.active_us = active_us;
+            for (u32 s = 0; s < PROF_STAT_COUNT; s++) {
+                if (is_wait_stat(s) || ta.stage_us[s] < 1000)
+                    continue;
+                u64 us = ta.stage_us[s];
+                u32 pos = dst.top_n;
+                if (dst.top_n == ARRAY_COUNT(dst.top_stat)) {
+                    if (us <= dst.top_us[dst.top_n - 1])
+                        continue;
+                    pos = dst.top_n - 1;
+                } else {
+                    dst.top_n++;
+                }
+                while (pos > 0 && us > dst.top_us[pos - 1]) {
+                    dst.top_stat[pos] = dst.top_stat[pos - 1];
+                    dst.top_us[pos] = dst.top_us[pos - 1];
+                    dst.top_cnt[pos] = dst.top_cnt[pos - 1];
+                    pos--;
+                }
+                dst.top_stat[pos] = s;
+                dst.top_us[pos] = us;
+                dst.top_cnt[pos] = ta.stage_counts[s];
+            }
+        }
+        ReleaseSRWLockShared(&g_thread_lock);
+        for (u32 i = 0; i < top_count; i++) {
+            const ThreadTop& tt = tops[i];
+            char buf[384];
+            int off = snprintf(buf, sizeof(buf), "tid=%5lu (%-14s) active=%8.1fms:", (unsigned long)tt.tid,
+                               tt.name[0] ? tt.name : "-", (f64)tt.active_us / 1000.0);
+            for (u32 k = 0; k < tt.top_n && off > 0 && off < (int)sizeof(buf) - 1; k++) {
+                int w = snprintf(buf + off, sizeof(buf) - (usize)off, " %s=%.1fms(%llu)",
+                                 k_stat_names[tt.top_stat[k]], (f64)tt.top_us[k] / 1000.0,
+                                 (unsigned long long)tt.top_cnt[k]);
+                if (w > 0)
+                    off += w < (int)sizeof(buf) - off ? w : (int)sizeof(buf) - off - 1;
+            }
+            LOG_I("prof", "  thread %s", buf);
+        }
     }
     write_trace_json();
     LOG_I("prof", "==== end profiler summary ====");

@@ -225,7 +225,17 @@ static void test_insert_race() {
     u32 next = VIEW_RECORD_NONE;
     ViewKey b = key_of(8);
     CHECK(view_records_acquire(&t, b, view_key_hash(b), &next) == 0 && next == second);
-    view_records_unreserve(&t, next);
+    // An unrelated key inserted in between bumps insert_seq; `b` falls back to find() and still inserts fresh.
+    ViewKey c = key_of(9);
+    u32 third = VIEW_RECORD_NONE;
+    CHECK(view_records_acquire(&t, c, view_key_hash(c), &third) == 0 && third != VIEW_RECORD_NONE);
+    u64 ic = view_records_insert(&t, third, c, view_key_hash(c), &fresh);
+    CHECK(fresh && ic != 0);
+    u64 ib = view_records_insert(&t, next, b, view_key_hash(b), &fresh);
+    CHECK(fresh && ib != 0 && ib != ic && ib != id);
+    CHECK(view_records_use(&t, ib) != nullptr && view_records_use(&t, ic) != nullptr);
+    u32 unused = VIEW_RECORD_NONE;
+    CHECK(view_records_acquire(&t, b, view_key_hash(b), &unused) == ib && unused == VIEW_RECORD_NONE);
     // Ids that never named a record find nothing.
     CHECK(view_records_use(&t, 0) == nullptr);
     CHECK(view_records_use(&t, (u64)1 << 32 | 999999) == nullptr);
