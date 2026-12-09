@@ -25,15 +25,19 @@
 // Files are written whole under a temporary name and renamed: readers see a whole blob or none. Thread
 // safe.
 
-// Opens the store of the open shader cache generation for the driver `driver` (gpu_driver_fingerprint).
-// Stores of other drivers in the generation are deleted (a driver update throws compiled pipelines away).
-// Without a shader cache folder the store stays closed: pipelines are made as without it.
+// Opens the shared, generation-independent store under <shader_cache_root>\pipelines\<driver>\ for
+// `driver` (gpu_driver_fingerprint). Stores of other drivers are deleted (a driver update throws
+// compiled pipelines away). Legacy per-generation <generation>\pipelines\<driver>\ blobs are migrated
+// automatically on open. Without a shader cache root the store stays closed: pipelines are made as without it.
 void pipeline_store_open(u64 driver);
 // Closes it: pipelines are made without it afterwards (tests; processes leave it open).
 void pipeline_store_close();
 
 // Whether the store holds a pipeline (false while closed).
 bool pipeline_store_has(u64 key);
+// Reads the stored PipelineDigest::parts of a kept pipeline (header + digest parts only, without reading
+// the full PSO blob). Returns false if absent, closed, damaged, or written without digest parts.
+bool pipeline_store_read_digest(u64 key, u64 out_parts[7]);
 // Notes a pipeline kept by another process (e.g. a warm-up helper) so this process finds it in the store.
 void pipeline_store_note(u64 key);
 // Deletes a kept pipeline from the store (no-op while closed or absent).
@@ -55,6 +59,8 @@ struct PipelineDigest {
 
 // A hash of bytes, for digests.
 u64 pipeline_digest_bytes(const void* data, usize size, u64 h);
+// Convenience FNV-1a hash seeded with HASH_BASIS (used for compute DXIL and root signatures).
+u64 pipeline_digest_hash(const void* data, usize size);
 
 // Notes on desktop root signature `signature` what it was made from (its serialized form), for the digests
 // of pipelines made with it (pipeline_digest_signature). Every root signature pipelines are made with goes

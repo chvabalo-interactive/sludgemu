@@ -54,6 +54,10 @@ static u64 hash_bytes(const void* data, usize size) {
     return pipeline_digest_bytes(data, size, HASH_BASIS);
 }
 
+u64 pipeline_digest_hash(const void* data, usize size) {
+    return hash_bytes(data, size);
+}
+
 // --- the key set (under g_store.lock) ------------------------------------------------------------------
 
 static u32 slot_of(u64 key, u32 slots) {
@@ -143,12 +147,51 @@ static void delete_tree(const wchar_t* folder) {
     RemoveDirectoryW(folder);
 }
 
+static u32 migrate_legacy_generation_store(const wchar_t* gen_folder, const wchar_t* driver_name,
+                                           const wchar_t* dest_folder) {
+    if (!gen_folder || !gen_folder[0])
+        return 0;
+    wchar_t legacy_root[MAX_PATH], legacy_dir[MAX_PATH], pattern[MAX_PATH];
+    _snwprintf(legacy_root, MAX_PATH, L"%spipelines", gen_folder);
+    legacy_root[MAX_PATH - 1] = 0;
+    _snwprintf(legacy_dir, MAX_PATH, L"%s\\%s", legacy_root, driver_name);
+    legacy_dir[MAX_PATH - 1] = 0;
+    DWORD attr = GetFileAttributesW(legacy_dir);
+    if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY))
+        return 0;
+    _snwprintf(pattern, MAX_PATH, L"%s\\*.pso", legacy_dir);
+    pattern[MAX_PATH - 1] = 0;
+    WIN32_FIND_DATAW f;
+    HANDLE h = FindFirstFileW(pattern, &f);
+    u32 migrated = 0;
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (f.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+                continue;
+            wchar_t src[MAX_PATH], dst[MAX_PATH];
+            _snwprintf(src, MAX_PATH, L"%s\\%s", legacy_dir, f.cFileName);
+            src[MAX_PATH - 1] = 0;
+            _snwprintf(dst, MAX_PATH, L"%s%s", dest_folder, f.cFileName);
+            dst[MAX_PATH - 1] = 0;
+            if (MoveFileExW(src, dst, 0)) {
+                migrated++;
+            } else if (GetLastError() == ERROR_ALREADY_EXISTS) {
+                DeleteFileW(src); // shared store already has a newer entry for this key
+            }
+        } while (FindNextFileW(h, &f));
+        FindClose(h);
+    }
+    RemoveDirectoryW(legacy_dir);
+    RemoveDirectoryW(legacy_root);
+    return migrated;
+}
+
 void pipeline_store_open(u64 driver) {
-    const wchar_t* generation = shader_cache_folder();
-    if (g_store.open || !generation || !generation[0] || !driver)
+    const wchar_t* cache_root = shader_cache_root();
+    if (g_store.open || !cache_root || !cache_root[0] || !driver)
         return;
     wchar_t root[MAX_PATH];
-    _snwprintf(root, MAX_PATH, L"%spipelines", generation);
+    _snwprintf(root, MAX_PATH, L"%spipelines", cache_root);
     root[MAX_PATH - 1] = 0;
     CreateDirectoryW(root, nullptr);
     // Stores of other drivers: their blobs fit no driver this machine runs any more.
@@ -177,6 +220,14 @@ void pipeline_store_open(u64 driver) {
         LOG_W("gpu", "pipeline store: cannot make its folder (error %lu); pipelines are compiled every run",
               GetLastError());
         return;
+    }
+    // Migrate any legacy per-generation <generation>\pipelines\<driver>\*.pso into the shared store.
+    const wchar_t* gen_folder = shader_cache_folder();
+    if (gen_folder && gen_folder[0] && _wcsicmp(gen_folder, cache_root) != 0) {
+        u32 migrated = migrate_legacy_generation_store(gen_folder, name, g_store.folder);
+        if (migrated)
+            LOG_I("gpu", "pipeline store: migrated %u compiled pipelines from legacy generation folder",
+                  migrated);
     }
     // The keys held, from the file names; files left half written by a process that died are removed.
     _snwprintf(pattern, MAX_PATH, L"%s*", g_store.folder);
@@ -226,6 +277,39 @@ bool pipeline_store_has(u64 key) {
     bool has = g_store.open && keys_has(key);
     ReleaseSRWLockShared(&g_store.lock);
     return has;
+}
+
+bool pipeline_store_read_digest(u64 key, u64 out_parts[PIPELINE_DIGEST_PARTS]) {
+    if (!key || !out_parts)
+        return false;
+    wchar_t path[MAX_PATH];
+    u64 driver = 0;
+    AcquireSRWLockShared(&g_store.lock);
+    bool has = g_store.open && keys_has(key);
+    if (has) {
+        driver = g_store.driver;
+        blob_path(path, key, L".pso");
+    }
+    ReleaseSRWLockShared(&g_store.lock);
+    if (!has)
+        return false;
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                           FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (f == INVALID_HANDLE_VALUE)
+        return false;
+    u8 buf[sizeof(StoreHeader) + PIPELINE_DIGEST_PARTS * sizeof(u64)];
+    DWORD read = 0;
+    bool ok = ReadFile(f, buf, sizeof(buf), &read, nullptr) && read == sizeof(buf);
+    CloseHandle(f);
+    if (!ok)
+        return false;
+    StoreHeader h;
+    memcpy(&h, buf, sizeof(h));
+    if (h.magic != STORE_MAGIC || h.format != STORE_FORMAT || h.driver != driver || h.key != key ||
+        !h.blob_size || h.part_count != PIPELINE_DIGEST_PARTS)
+        return false;
+    memcpy(out_parts, buf + sizeof(h), PIPELINE_DIGEST_PARTS * sizeof(u64));
+    return true;
 }
 
 void pipeline_store_note(u64 key) {
