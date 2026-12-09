@@ -90,7 +90,7 @@ sludgemu.exe [options] <package directory | title exe> [-- title arguments]
 - `SLUDGE_SHADER_CACHE=0` — Disable the persistent shader disk cache
 - `SLUDGE_TARGET_TILES=0` — Disable shared tile backing for render targets/UAVs
 - `SLUDGE_CAPTURE_FRAMES=<first>[,<count>]` / `SLUDGE_CAPTURE_DIR=<dir>` — Save presented frames
-- `SLUDGE_RENDERDOC_FRAME=<n>[,<n>...]` — Trigger RenderDoc captures on specific frames
+- `SLUDGE_RENDERDOC_FRAME=<n>[,<n>...]` — Capture specific frames under RenderDoc or PIX (`F12` captures the next frame; PIX writes `sludgemu_frame<n>.wpix` next to `sludgemu.exe`)
 - `SLUDGE_TRACE_TEXTURES=<W>x<H>` / `SLUDGE_TRACE_TEXTURES_DUMP=<dir>` — Trace/dump textures of a given size
 - `SLUDGE_TRACE_SKIP=N` / `SLUDGE_TRACE_DUMP=BYTES` — Modifiers for `--trace-exec`
 

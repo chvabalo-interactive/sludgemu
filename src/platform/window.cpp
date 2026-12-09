@@ -63,6 +63,13 @@ void window_toggle_fullscreen() {
     }
 }
 
+static volatile long g_capture_requests; // F12 presses not taken yet
+
+bool window_take_capture_request() {
+    long n = g_capture_requests;
+    return n > 0 && InterlockedCompareExchange(&g_capture_requests, n - 1, n) == n;
+}
+
 static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_KEYDOWN:
@@ -71,6 +78,10 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         bool alt = (lp & (1 << 29)) != 0;
         if (!repeat && (wp == VK_F11 || (wp == VK_RETURN && alt && msg == WM_SYSKEYDOWN))) {
             window_toggle_fullscreen();
+            return 0;
+        }
+        if (!repeat && wp == VK_F12) {
+            InterlockedIncrement(&g_capture_requests);
             return 0;
         }
         break;
