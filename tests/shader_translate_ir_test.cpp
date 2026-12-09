@@ -1242,6 +1242,85 @@ static const u32 k_export_32_r[] = {
     END,
 };
 
+static void test_lane_analysis(IrModule* ir, IrShaderDesc* desc, TranslatedShader* out, Text* dump) {
+    ShaderInfo w32 = wave64_info();
+    w32.threads[0] = 32;
+    w32.wave_size = 32;
+
+    // 1. s_wqm_b32 exec_lo, exec_lo on a whole-wave compute shader preserves ALL_VERSION (no EXEC select).
+    static const u32 k_wqm_all[] = {
+        0xbefe097e, // s_wqm_b32 exec_lo, exec_lo
+        0x4a080081, // v_add_nc_u32 v4, 1, v0
+        STORE_V4,   END,
+    };
+    CHECK(translate_with(ir, k_wqm_all, sizeof(k_wqm_all), w32, true, desc, out, dump));
+    CHECK(strstr(dump->data, "select") == nullptr);
+
+    // 2. 32-bit full-overwrite ops with "mix"/"16" in name (v_fma_mix_f32, v_cvt_f32_f16) are WRITE_REPLACE:
+    // the pre-branch value (0x12345) dies completely instead of staying live through a WRITE_KEEP read.
+    static const u32 k_mix_cvt[] = {
+        0x7e0802ff, 0x00012345, // v_mov_b32 v4, 0x12345
+        0xbe8a037e,             // s_mov_b32 s10, exec_lo
+        0x7da80090,             // v_cmpx_gt_u32 16, v0
+        0xcc200004, 0x02020100, // v_fma_mix_f32 v4, v0, v0, 0
+        0x7e081704,             // v_cvt_f32_f16 v4, v4
+        STORE_V4,
+        0xbefe030a,             // s_mov_b32 exec_lo, s10
+        END,
+    };
+    CHECK(translate_with(ir, k_mix_cvt, sizeof(k_mix_cvt), w32, true, desc, out, dump));
+    CHECK(strstr(dump->data, "0x12345") == nullptr && strstr(dump->data, "74565") == nullptr);
+    CHECK(strstr(dump->data, "select") == nullptr);
+
+    // 3. Nested scalar loop inside an EXEC-narrowing outer loop: RPO + natural-loop reset keeps the outer
+    // loop's JOIN version intact across the inner loop so s_mov exec_lo, s12 restores JOIN cleanly and v4's
+    // pre-loop value (0x12345) dies (no loop-carried PHI / EXEC select on v4).
+    static const u32 k_nested_loop[] = {
+        0x7e0802ff, 0x00012345, // v_mov_b32 v4, 0x12345
+        0xbe8203c1,             // s_mov_b32 s2, -1
+        0xbe830380,             // s_mov_b32 s3, 0
+        0x34040082,             // v_lshlrev_b32 v2, 2, v0
+        0xbe8a037e,             // s_mov_b32 s10, exec_lo
+        0xbe8b037e,             // s_mov_b32 s11, exec_lo
+        0xbe8e0380,             // s_mov_b32 s14, 0
+        0xbf820001,             // s_branch +1 (loop header)
+        0x877e0b01,             // s_and_b32 exec_lo, s1, s11 (backedge)
+        0x4a080081,             // v_add_nc_u32 v4, 1, v0
+        0xbe8c037e,             // s_mov_b32 s12, exec_lo
+        0x7da80090,             // v_cmpx_gt_u32 16, v0
+        0xbf880004,             // s_cbranch_execz +4 (skip inner loop)
+        0xbe8d0380,             // s_mov_b32 s13, 0
+        0x810d810d,             // s_add_i32 s13, s13, 1
+        0xbf0a840d,             // s_cmp_lt_u32 s13, 4
+        0xbf85fffd,             // s_cbranch_scc1 -3
+        0xbefe030c,             // s_mov_b32 exec_lo, s12
+        STORE_V4,
+        0x810e810e,             // s_add_i32 s14, s14, 1
+        0x7d8c000e,             // v_cmp_ge_u32 vcc_lo, s14, v0
+        0xbe813c6a,             // s_and_saveexec_b32 s1, vcc_lo
+        0x8a0b7e0b,             // s_andn2_b32 s11, s11, exec_lo
+        0xbf85ffef,             // s_cbranch_scc1 -17 (to backedge)
+        0xbefe030a,             // s_mov_b32 exec_lo, s10
+        END,
+    };
+    CHECK(translate_with(ir, k_nested_loop, sizeof(k_nested_loop), w32, true, desc, out, dump));
+    CHECK(strstr(dump->data, "0x12345") == nullptr && strstr(dump->data, "74565") == nullptr);
+
+    // 4. Deep (>16) chained v_cmpx narrowings must not evict the outer saved EXEC version (CHAIN_MAX >= 64).
+    u32 deep[32];
+    u32 n = 0;
+    deep[n++] = 0xbe8a037e; // s_mov_b32 s10, exec_lo
+    for (u32 k = 0; k < 20; k++)
+        deep[n++] = 0x7dac0080u + k; // v_cmpx_ne_u32 k, v0
+    deep[n++] = 0xbefe030a; // s_mov_b32 exec_lo, s10
+    deep[n++] = 0x4a080081; // v_add_nc_u32 v4, 1, v0
+    deep[n++] = 0xe0701000; // buffer_store_dword v4, v2, s[0:3], 0 offen
+    deep[n++] = 0x80000402;
+    deep[n++] = END;
+    CHECK(translate_with(ir, deep, n * sizeof(u32), w32, true, desc, out, dump));
+    CHECK(strstr(dump->data, "select") == nullptr);
+}
+
 static void test_integer_targets(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out, Text& dump) {
     ShaderInfo pixel = {};
     pixel.stage = SHADER_PIXEL;
@@ -1309,6 +1388,7 @@ void test_shader_translate_ir() {
     test_loop_caps(ir, &desc, &out, &dump);
     test_pack_f16(ir, &desc, &out, &dump);
     test_native_wave64(ir, &desc, &out, &dump);
+    test_lane_analysis(ir, &desc, &out, &dump);
     const u32 relative[] = {0x7e088705, STORE_V4, END}; // v_movrels_b32 v4, v5
     CHECK(!translate(ir, relative, sizeof(relative), true, &desc, &out, &dump));
     CHECK(strstr(out.error, "VGPR allocation is unknown or unsupported") != nullptr);

@@ -39,7 +39,7 @@
 
 #include "shader/translate_internal.h"
 
-#define CHAIN_MAX 16
+#define CHAIN_MAX 64
 
 // Version names: the start of the program, every lane of the wave, instructions (FIRST_MADE + index)
 // and joins (JOIN_VERSION | block). Compute waves start with every lane (in whole waves).
@@ -71,7 +71,7 @@ enum : u32 {
 
 // SGPRs parked in lanes of spill VGPRs (v_writelane/v_readlane at constant lanes) keep what they hold,
 // in the first SPILL_HELD lanes used.
-#define SPILL_HELD 32
+#define SPILL_HELD 256
 #define HELD_SLOTS (128 + SPILL_HELD)
 
 struct ExecState {
@@ -103,21 +103,21 @@ static u32 current(const ExecChain& c) {
 }
 
 // Forgets the previous instance of `v`, about to be made again.
-static void drop_version(ExecState& s, u32 v) {
+static void drop_version(ExecState& s, u32 v, u32 held_slots) {
     u32 at;
     if (chain_has(s.chain, v, &at)) {
         memmove(&s.chain.version[at], &s.chain.version[at + 1], (s.chain.depth - at - 1) * sizeof(u32));
         s.chain.depth--;
     }
-    for (u32 r = 0; r < HELD_SLOTS; r++)
+    for (u32 r = 0; r < held_slots; r++)
         if (s.held[r] != NO_VERSION && held_version(s.held[r]) == v)
             s.held[r] = NO_VERSION;
 }
 
 // EXEC becomes version `v`, a subset of the current one (in whole-wave code: of every lane).
-static void narrow(ExecState& s, u32 v) {
+static void narrow(ExecState& s, u32 v, u32 held_slots) {
     bool inside = !s.chain.all;
-    drop_version(s, v);
+    drop_version(s, v, held_slots);
     if (!inside)
         s.chain.depth = s.chain.depth && s.chain.version[0] == ALL_VERSION ? 1 : 0;
     s.chain.all = false;
@@ -129,8 +129,8 @@ static void narrow(ExecState& s, u32 v) {
 }
 
 // EXEC becomes version `v`, related to none before (but inside every lane).
-static void restart(ExecState& s, u32 v) {
-    drop_version(s, v);
+static void restart(ExecState& s, u32 v, u32 held_slots) {
+    drop_version(s, v, held_slots);
     s.chain.all = false;
     s.chain.depth = s.chain.depth && s.chain.version[0] == ALL_VERSION ? 1 : 0;
     s.chain.version[s.chain.depth++] = v;
@@ -262,27 +262,34 @@ static u32 spill_held_slot(const Translator& t, const RdnaInst& in, u32 at) {
     return index < SPILL_HELD ? 128 + index : ~0u;
 }
 
+static u32 active_held_slots(const Translator& t) {
+    u32 spill = 0;
+    for (u32 k = 0; k < t.spill_vgpr_count; k++)
+        spill += count_bits(t.spill_lanes[k]);
+    return 128u + (spill < SPILL_HELD ? spill : SPILL_HELD);
+}
+
 // EXEC becomes what `held` says: a version of the chain again, or a mask inside one. False if it names
 // none of the chain.
-static bool set_exec_from(ExecState& s, u32 held, u32 made) {
+static bool set_exec_from(ExecState& s, u32 held, u32 made, u32 held_slots) {
     u32 at;
     if (held == NO_VERSION || !chain_has(s.chain, held_version(held), &at))
         return false;
     return_to(s, at);
     if (held & HELD_INSIDE)
-        narrow(s, made);
+        narrow(s, made, held_slots);
     return true;
 }
 
 // Moves the EXEC state over one instruction (which is instruction `index`).
-static void exec_transfer(const Translator& t, ExecState& s, const RdnaInst& in, u32 index) {
+static void exec_transfer(const Translator& t, ExecState& s, const RdnaInst& in, u32 index, u32 held_slots) {
     u32 made = FIRST_MADE + index;
     u32 cur = current(s.chain);
     // A call: nothing is known about what it leaves.
     if (in.op == OP_S_SWAPPC_B64 || in.op == OP_S_CALL_B64) {
-        for (u32 r = 0; r < HELD_SLOTS; r++)
+        for (u32 r = 0; r < held_slots; r++)
             s.held[r] = NO_VERSION;
-        restart(s, made);
+        restart(s, made, held_slots);
         return;
     }
     // What EXEC's sources hold, before the destinations are written.
@@ -339,37 +346,40 @@ static void exec_transfer(const Translator& t, ExecState& s, const RdnaInst& in,
         is_saveexec(in.op) || is_cmpx(in) || (is_exec_operand(d) && (t.wave32 ? d.count <= 1 : d.count == 2));
     bool exec_a = is_exec_operand(a), exec_b = in.num_src > 1 && is_exec_operand(b);
     if (!whole) {
-        restart(s, made);
+        restart(s, made, held_slots);
     } else if (mask_op(t, in.op, OP_S_AND_SAVEEXEC_B64, OP_S_AND_SAVEEXEC_B32) || is_cmpx(in) ||
                mask_op(t, in.op, OP_S_ANDN1_WREXEC_B64, OP_S_ANDN1_WREXEC_B32)) {
-        narrow(s, made); // EXEC & source, EXEC & ~source
+        narrow(s, made, held_slots); // EXEC & source, EXEC & ~source
     } else if (mask_op(t, in.op, OP_S_ANDN2_WREXEC_B64, OP_S_ANDN2_WREXEC_B32)) {
-        if (!set_exec_from(s, inside(held_a), made)) // source & ~EXEC
-            restart(s, made);
+        if (!set_exec_from(s, inside(held_a), made, held_slots)) // source & ~EXEC
+            restart(s, made, held_slots);
     } else if (mask_op(t, in.op, OP_S_OR_SAVEEXEC_B64, OP_S_OR_SAVEEXEC_B32) && is_minus_one(a)) {
         s.chain.all = true;
     } else if (mask_op(t, in.op, OP_S_MOV_B64, OP_S_MOV_B32)) {
         if (is_minus_one(a))
             s.chain.all = true;
-        else if (!set_exec_from(s, held_a, made))
-            restart(s, made);
+        else if (!set_exec_from(s, held_a, made, held_slots))
+            restart(s, made, held_slots);
     } else if (mask_op(t, in.op, OP_S_OR_B64, OP_S_OR_B32) && (exec_a || exec_b)) {
         // EXEC | (a mask inside a version EXEC is inside of) is inside that version; | a copy is it.
-        if (!s.chain.all && !set_exec_from(s, exec_a ? held_b : held_a, made))
-            restart(s, made);
+        if (!s.chain.all && !set_exec_from(s, exec_a ? held_b : held_a, made, held_slots))
+            restart(s, made, held_slots);
     } else if (mask_op(t, in.op, OP_S_AND_B64, OP_S_AND_B32)) {
         if (exec_a || exec_b)
-            narrow(s, made);
-        else if (!set_exec_from(s, inside(held_a != NO_VERSION ? held_a : held_b), made))
-            restart(s, made);
+            narrow(s, made, held_slots);
+        else if (!set_exec_from(s, inside(held_a != NO_VERSION ? held_a : held_b), made, held_slots))
+            restart(s, made, held_slots);
     } else if (mask_op(t, in.op, OP_S_ANDN2_B64, OP_S_ANDN2_B32)) {
         // EXEC & ~x is inside EXEC; saved & ~EXEC is inside the saved version (the other side of an if).
         if (exec_a)
-            narrow(s, made);
-        else if (!set_exec_from(s, inside(held_a), made))
-            restart(s, made);
+            narrow(s, made, held_slots);
+        else if (!set_exec_from(s, inside(held_a), made, held_slots))
+            restart(s, made, held_slots);
+    } else if (mask_op(t, in.op, OP_S_WQM_B64, OP_S_WQM_B32) && exec_a &&
+               (s.chain.all || cur == ALL_VERSION)) {
+        // Every lane is already active, so whole-quad mode leaves EXEC unchanged.
     } else {
-        restart(s, made);
+        restart(s, made, held_slots);
     }
     // WREXEC writes the new EXEC to its destination as well.
     if ((mask_op(t, in.op, OP_S_ANDN1_WREXEC_B64, OP_S_ANDN1_WREXEC_B32) ||
@@ -412,7 +422,7 @@ static u32 merged_held(const ExecChain& c, const ExecChain& own_a, u32 a, const 
 }
 
 // Joins the EXEC state of another path into a block's entry state. Returns whether it changed.
-static bool exec_merge(ExecState& into, const ExecState& from, u32 block) {
+static bool exec_merge(ExecState& into, const ExecState& from, u32 block, u32 held_slots) {
     ExecState old = into;
     u32 joined = JOIN_VERSION | block;
     bool same_exec = into.chain.all == from.chain.all && current(into.chain) == current(from.chain) &&
@@ -453,9 +463,10 @@ static bool exec_merge(ExecState& into, const ExecState& from, u32 block) {
         into.chain.version[n] = joined;
         into.chain.depth = (u8)(n + 1);
     }
-    for (u32 r = 0; r < HELD_SLOTS; r++)
+    for (u32 r = 0; r < held_slots; r++)
         into.held[r] = merged_held(into.chain, old.chain, into.held[r], from.chain, from.held[r], joined);
-    return !same_chain(old.chain, into.chain) || memcmp(old.held, into.held, sizeof(old.held)) != 0;
+    return !same_chain(old.chain, into.chain) ||
+           memcmp(old.held, into.held, held_slots * sizeof(u32)) != 0;
 }
 
 // --- what instructions read and write ----------------------------------------------------------------
@@ -517,13 +528,27 @@ static VectorWrite destination_write(const RdnaInst& in) {
     default:
         break;
     }
-    // Accumulators, 16-bit results (half writes, keeping the other half) and mixed precision FMAs.
-    const char* name = rdna_op_name(in.op);
-    if (strstr(name, "mac") || strstr(name, "mix") || strstr(name, "16"))
-        return WRITE_KEEP;
     if (in.enc == ENC_VOP3 && (in.op_sel & 8))
         return WRITE_KEEP;
     if (in.has_sdwa && in.sdwa.dst_sel != SDWA_DWORD && in.sdwa.dst_unused == 2)
+        return WRITE_KEEP;
+    // 32-bit full-overwrite ops whose names contain "mix" or "16" (never read the old destination).
+    switch (in.op) {
+    case OP_V_FMA_MIX_F32:
+    case OP_V_CVT_F32_F16:
+    case OP_V_PACK_B32_F16:
+    case OP_V_PK_FMA_F16:
+    case OP_V_PK_ADD_F16:
+    case OP_V_PK_MUL_F16:
+    case OP_V_PK_MIN_F16:
+    case OP_V_PK_MAX_F16:
+        return WRITE_REPLACE;
+    default:
+        break;
+    }
+    // Accumulators, 16-bit results (half writes, keeping the other half) and mixed precision FMAs.
+    const char* name = rdna_op_name(in.op);
+    if (strstr(name, "mac") || strstr(name, "mix") || strstr(name, "16"))
         return WRITE_KEEP;
     return WRITE_REPLACE;
 }
@@ -689,28 +714,86 @@ static u32 add_chain(LaneAnalysis& a, const ExecChain& c) {
     return a.chain_count++;
 }
 
-static bool same_state(const ExecState& a, const ExecState& b) {
-    return same_chain(a.chain, b.chain) && memcmp(a.held, b.held, sizeof(a.held)) == 0;
+static bool same_state(const ExecState& a, const ExecState& b, u32 held_slots) {
+    return same_chain(a.chain, b.chain) && memcmp(a.held, b.held, held_slots * sizeof(u32)) == 0;
 }
 
 // EXEC states where blocks start: recomputed each round from what the paths into each block bring now
 // (keeping earlier rounds' states would mix in the versions of loop iterations before the join's own
-// version was known). False if it doesn't settle.
+// version was known). Blocks are visited in reverse postorder; when a loop header first acquires its
+// JOIN_VERSION, the blocks strictly inside its natural loop are marked unreached so inner loops don't
+// intersect with stale pre-join backedges. False if it doesn't settle.
 static bool forward(const Translator& t, LaneAnalysis& a) {
     const Program& p = t.program;
+    u32 held_slots = active_held_slots(t);
     ExecState start = {};
     bool whole_waves = t.exact && t.wave_threads % (t.wave32 ? 32u : 64u) == 0;
     start.chain.version[0] = whole_waves ? ALL_VERSION : START_VERSION;
     start.chain.depth = 1;
     ExecState* s = (ExecState*)malloc(sizeof(ExecState) * 2);
-    if (!s)
+    u32* rpo = (u32*)malloc(p.block_count * sizeof(u32));
+    u32* rpo_pos = (u32*)malloc(p.block_count * sizeof(u32));
+    u32* dfs_blk = (u32*)malloc(p.block_count * sizeof(u32));
+    u8* dfs_ci = (u8*)malloc(p.block_count);
+    u8* vis = (u8*)calloc(p.block_count, 1);
+    u8* reset_done = (u8*)calloc(p.block_count, 1);
+    u32* body_mark = (u32*)calloc(p.block_count, sizeof(u32));
+    u32* body_stk = (u32*)malloc(p.block_count * sizeof(u32));
+    if (!s || !rpo || !rpo_pos || !dfs_blk || !dfs_ci || !vis || !reset_done || !body_mark || !body_stk) {
+        free(s);
+        free(rpo);
+        free(rpo_pos);
+        free(dfs_blk);
+        free(dfs_ci);
+        free(vis);
+        free(reset_done);
+        free(body_mark);
+        free(body_stk);
         return false;
+    }
+    // Iterative DFS to build reverse postorder of blocks reachable from block 0.
+    for (u32 b = 0; b < p.block_count; b++)
+        rpo_pos[b] = ~0u;
+    u32 rpo_count = 0;
+    if (p.block_count > 0) {
+        u32 sp = 0;
+        vis[0] = 1;
+        dfs_blk[sp] = 0;
+        dfs_ci[sp] = 0;
+        sp++;
+        while (sp > 0) {
+            u32 b = dfs_blk[sp - 1];
+            u8 ci = dfs_ci[sp - 1];
+            if (ci < 2) {
+                dfs_ci[sp - 1] = (u8)(ci + 1);
+                s32 n = p.blocks[b].next[ci];
+                if (n >= 0 && !vis[n]) {
+                    vis[n] = 1;
+                    dfs_blk[sp] = (u32)n;
+                    dfs_ci[sp] = 0;
+                    sp++;
+                }
+            } else {
+                sp--;
+                rpo[rpo_count++] = b;
+            }
+        }
+        for (u32 i = 0; i < rpo_count / 2; i++) {
+            u32 tmp = rpo[i];
+            rpo[i] = rpo[rpo_count - 1 - i];
+            rpo[rpo_count - 1 - i] = tmp;
+        }
+        for (u32 i = 0; i < rpo_count; i++)
+            rpo_pos[rpo[i]] = i;
+    }
     ExecState& in = s[0];
     ExecState& state = s[1];
+    u32 mark_id = 0;
     bool settled = false;
     for (u32 round = 0; round < 100 && !settled; round++) {
         settled = true;
-        for (u32 b = 0; b < p.block_count; b++) {
+        for (u32 oi = 0; oi < rpo_count; oi++) {
+            u32 b = rpo[oi];
             bool any = b == 0;
             if (any)
                 in = start;
@@ -721,22 +804,62 @@ static bool forward(const Translator& t, LaneAnalysis& a) {
                 if (!any)
                     in = a.exit[from];
                 else
-                    exec_merge(in, a.exit[from], b);
+                    exec_merge(in, a.exit[from], b, held_slots);
                 any = true;
             }
-            if (!any || (a.reached[b] && same_state(in, a.entry[b])))
+            if (!any || (a.reached[b] && same_state(in, a.entry[b], held_slots)))
                 continue;
+            bool was_reached = a.reached[b];
+            bool had_join = was_reached && !a.entry[b].chain.all && current(a.entry[b].chain) == (JOIN_VERSION | b);
+            bool has_join = !in.chain.all && current(in.chain) == (JOIN_VERSION | b);
             a.entry[b] = in;
             a.reached[b] = true;
             settled = false;
             state = in;
             for (u32 i = p.blocks[b].first; i < p.blocks[b].end; i++)
-                exec_transfer(t, state, p.insts[i], i);
+                exec_transfer(t, state, p.insts[i], i, held_slots);
             a.exit[b] = state;
+            if (was_reached && has_join && !had_join && !reset_done[b]) {
+                u32 bsp = 0;
+                bool has_back = false;
+                mark_id++;
+                for (u32 k = a.pred_first[b]; k < a.pred_first[b + 1]; k++) {
+                    u32 pred = a.preds[k];
+                    if (rpo_pos[pred] != ~0u && rpo_pos[pred] >= oi) {
+                        has_back = true;
+                        if (pred != b && body_mark[pred] != mark_id) {
+                            body_mark[pred] = mark_id;
+                            body_stk[bsp++] = pred;
+                        }
+                    }
+                }
+                if (has_back) {
+                    reset_done[b] = 1;
+                    while (bsp > 0) {
+                        u32 u = body_stk[--bsp];
+                        a.reached[u] = false;
+                        for (u32 k = a.pred_first[u]; k < a.pred_first[u + 1]; k++) {
+                            u32 pu = a.preds[k];
+                            if (pu != b && rpo_pos[pu] != ~0u && rpo_pos[pu] > oi && body_mark[pu] != mark_id) {
+                                body_mark[pu] = mark_id;
+                                body_stk[bsp++] = pu;
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     if (!settled) {
         free(s);
+        free(rpo);
+        free(rpo_pos);
+        free(dfs_blk);
+        free(dfs_ci);
+        free(vis);
+        free(reset_done);
+        free(body_mark);
+        free(body_stk);
         return false;
     }
     // Snapshots of the chain around every instruction.
@@ -747,13 +870,21 @@ static bool forward(const Translator& t, LaneAnalysis& a) {
         u32 at = add_chain(a, state.chain);
         for (u32 i = p.blocks[b].first; i < p.blocks[b].end; i++) {
             a.chain_before[i] = at;
-            exec_transfer(t, state, p.insts[i], i);
+            exec_transfer(t, state, p.insts[i], i, held_slots);
             if (changes_exec(p.insts[i]))
                 at = add_chain(a, state.chain);
             a.chain_after[i] = at;
         }
     }
     free(s);
+    free(rpo);
+    free(rpo_pos);
+    free(dfs_blk);
+    free(dfs_ci);
+    free(vis);
+    free(reset_done);
+    free(body_mark);
+    free(body_stk);
     return true;
 }
 
