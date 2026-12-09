@@ -192,6 +192,7 @@ struct HotRegion {
     u32 alias_flags;
     u32 alias_count;
     bool is_frame;
+    bool chunk_open;
 };
 
 static struct {
@@ -273,9 +274,17 @@ static void hot_note(HotRegion* tbl, u64 va, u64 key, u32 route, u32 wait_ms) {
         u64 alias_va = 0;
         u32 alias_flags = 0;
         u32 alias_count = 0;
+        bool chunk_open = false;
         if (key & FRAME_KEY) {
+            u64 pfn = (key & ~FRAME_KEY) << MEM_PAGE_NUMBER_SHIFT;
+            if (u8* host_ptr = mem_physical_bound_ptr(pfn)) {
+                u32 ch = 0;
+                u64 ch_off = 0;
+                if (mem_linear_location(host_ptr, &ch, &ch_off))
+                    chunk_open = gpu_window_chunk_open(ch);
+            }
             u64 vas[8];
-            alias_count = mem_frame_addresses((key & ~FRAME_KEY) << MEM_PAGE_NUMBER_SHIFT, vas, ARRAY_COUNT(vas));
+            alias_count = mem_frame_addresses(pfn, vas, ARRAY_COUNT(vas));
             for (u32 k = 0; k < alias_count && k < ARRAY_COUNT(vas); k++) {
                 if (vas[k] == va)
                     continue;
@@ -289,7 +298,8 @@ static void hot_note(HotRegion* tbl, u64 va, u64 key, u32 route, u32 wait_ms) {
                 }
             }
         }
-        tbl[empty] = {reg, va, alias_va, 1, wait_ms, route, flags, alias_flags, alias_count, (key & FRAME_KEY) != 0};
+        tbl[empty] = {reg, va, alias_va, 1, wait_ms, route, flags, alias_flags, alias_count,
+                      (key & FRAME_KEY) != 0, chunk_open};
     }
 }
 
@@ -1768,11 +1778,21 @@ static bool record_upload_slice(ID3D12GraphicsCommandList* list, u32 start, u32 
     if (alloc_ticks)
         *alloc_ticks += pt3 - pt2;
     bool recorded = false;
+    ID3D12Resource* run_pool = nullptr;
+    u64 run_dst = 0, run_src = 0, run_bytes = 0;
+    auto flush_whole_run = [&]() {
+        if (run_bytes) {
+            list->CopyBufferRegion(run_pool, run_dst, g_pt.staging.buffer, run_src, run_bytes);
+            run_pool = nullptr;
+            run_bytes = 0;
+        }
+    };
     for (u32 i = start; i < end; i++) {
         const Upload& up = s_uploads.items[i];
         u64 dst = 0;
         ID3D12Resource* pool = pool_tile(up.tile, &dst);
         if (up.host && staged && up.changed) {
+            flush_whole_run();
             // The staged dwords are the snapshot's from now on: read once, so both hold the same values.
             u32* snapshot = unit_of(up.key)->snapshot;
             for (u32 r = up.first_run; r < up.first_run + up.run_count; r++) {
@@ -1792,7 +1812,15 @@ static bool record_upload_slice(ID3D12GraphicsCommandList* list, u32 start, u32 
         }
         if (up.host && staged) {
             memcpy(g_pt.staging.mapped + at, up.host, GPU_TILE_SIZE);
-            list->CopyBufferRegion(pool, dst, g_pt.staging.buffer, at, GPU_TILE_SIZE);
+            if (run_bytes && run_pool == pool && run_dst + run_bytes == dst && run_src + run_bytes == at) {
+                run_bytes += GPU_TILE_SIZE;
+            } else {
+                flush_whole_run();
+                run_pool = pool;
+                run_dst = dst;
+                run_src = at;
+                run_bytes = GPU_TILE_SIZE;
+            }
             at += GPU_TILE_SIZE;
             g_pt.counters.whole_pages++;
             Unit* up_u = unit_of(up.key);
@@ -1806,6 +1834,7 @@ static bool record_upload_slice(ID3D12GraphicsCommandList* list, u32 start, u32 
             recorded = true;
             continue;
         }
+        flush_whole_run();
         // Defined meanwhile: a tile without data yet reads zeros (as does title memory without any). One
         // holding data keeps it until its upload, which may hold GPU writes zeros would lose.
         if (list && (!up.host || up.fresh)) {
@@ -1823,6 +1852,7 @@ static bool record_upload_slice(ID3D12GraphicsCommandList* list, u32 start, u32 
             list_unit(u, up.key);
         }
     }
+    flush_whole_run();
     if (copy_ticks)
         *copy_ticks += prof_now_qpc() - pt3;
     return recorded;
@@ -2143,25 +2173,31 @@ static void report_hot(const char* label, const HotRegion* tbl, bool show_wait) 
     }
     if (!n)
         return;
-    char buf[768];
+    char buf[1024];
     int off = 0;
     for (u32 k = 0; k < n && off < (int)sizeof(buf) - 1; k++) {
         const HotRegion& h = tbl[top[k]];
         int w;
         if (show_wait && h.alias_va) {
             w = snprintf(buf + off, sizeof(buf) - (usize)off,
-                         "%s0x%llx(cnt=%u wait=%ums r=%u fl=0x%x f=%u ali=0x%llx(fl=0x%x,n=%u))", k ? " " : "",
-                         (unsigned long long)h.sample_va, h.count, h.wait_ms, h.route, h.flags,
-                         (u32)h.is_frame, (unsigned long long)h.alias_va, h.alias_flags, h.alias_count);
+                         "%s0x%llx(cnt=%u wait=%ums r=%u fl=0x%x f=%u ali=0x%llx(fl=0x%x,n=%u,ch=%u))",
+                         k ? " " : "", (unsigned long long)h.sample_va, h.count, h.wait_ms, h.route, h.flags,
+                         (u32)h.is_frame, (unsigned long long)h.alias_va, h.alias_flags, h.alias_count,
+                         (u32)h.chunk_open);
         } else if (show_wait) {
             w = snprintf(buf + off, sizeof(buf) - (usize)off,
-                         "%s0x%llx(cnt=%u wait=%ums r=%u fl=0x%x f=%u)", k ? " " : "",
+                         "%s0x%llx(cnt=%u wait=%ums r=%u fl=0x%x f=%u ch=%u)", k ? " " : "",
                          (unsigned long long)h.sample_va, h.count, h.wait_ms, h.route, h.flags,
-                         (u32)h.is_frame);
+                         (u32)h.is_frame, (u32)h.chunk_open);
+        } else if (h.alias_va) {
+            w = snprintf(buf + off, sizeof(buf) - (usize)off,
+                         "%s0x%llx(cnt=%u r=%u fl=0x%x f=%u ali=0x%llx(fl=0x%x,n=%u,ch=%u))", k ? " " : "",
+                         (unsigned long long)h.sample_va, h.count, h.route, h.flags, (u32)h.is_frame,
+                         (unsigned long long)h.alias_va, h.alias_flags, h.alias_count, (u32)h.chunk_open);
         } else {
-            w = snprintf(buf + off, sizeof(buf) - (usize)off, "%s0x%llx(cnt=%u r=%u fl=0x%x f=%u)",
+            w = snprintf(buf + off, sizeof(buf) - (usize)off, "%s0x%llx(cnt=%u r=%u fl=0x%x f=%u ch=%u)",
                          k ? " " : "", (unsigned long long)h.sample_va, h.count, h.route, h.flags,
-                         (u32)h.is_frame);
+                         (u32)h.is_frame, (u32)h.chunk_open);
         }
         if (w > 0)
             off += w < (int)sizeof(buf) - off ? w : (int)sizeof(buf) - off - 1;

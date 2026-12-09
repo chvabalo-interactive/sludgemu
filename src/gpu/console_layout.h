@@ -107,6 +107,8 @@ struct ConsoleTextureDesc {
 
 // Sets up layout computation for a console model. Call once, before any layout is computed.
 bool console_layout_init(ConsoleModel model);
+// Monotonically incremented on each console_layout_init(); used to version layout-derived caches.
+u32 console_layout_generation();
 
 // The swizzle mode the console runtime picks for a texture (a CONSOLE_LAYOUT_SWIZZLE value), or 0.
 u32 console_suggest_layout(const ConsoleTextureDesc& desc);

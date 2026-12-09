@@ -100,7 +100,7 @@ bool texture_sync_has_dirty();
 // scratch ring, each with a reference to retire (gpu_retire) once the list is submitted. Textures and
 // windows can be retired by other threads (a texture's last view rewritten, a mapping change) before
 // the list is submitted; the references here keep them until the GPU is done.
-#define TEXTURE_UPLOAD_SOURCES 256
+#define TEXTURE_UPLOAD_SOURCES 1024
 struct TextureUploadSources {
     ID3D12Resource* resources[TEXTURE_UPLOAD_SOURCES];
     u32 count; // 0 before texture_sync_record

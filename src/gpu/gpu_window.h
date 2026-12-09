@@ -47,6 +47,10 @@ bool gpu_translate_bound_physical(u64 address, u64 size, bool allow_open_chunk, 
 // The window translation already made for `address`, without making one: false if there is none.
 bool gpu_window_find(u64 address, GpuAddress* out);
 
+// Like gpu_window_find, also returning the window's [base, end) span and AddRef'ing out->buffer so
+// callers can cache the span across slots until gpu_window_generation() changes (caller must Release).
+bool gpu_window_find_span(u64 address, GpuAddress* out, u64* base_out, u64* end_out);
+
 // Whether any existing window translation overlaps [address, address + size).
 bool gpu_window_overlaps(u64 address, u64 size);
 

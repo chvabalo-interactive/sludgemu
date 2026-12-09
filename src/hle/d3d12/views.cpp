@@ -377,13 +377,31 @@ static ID3D12Resource* buffer_view_key(const BufferView& v, ShadowViewKind kind,
     return v.buffer;
 }
 
-// Writes the desktop view of a title buffer view at `dest` (see buffer_view_key).
+// Writes the desktop view of a title buffer view at `dest` directly without a ViewKey roundtrip.
 static ID3D12Resource* write_buffer_view(const BufferView& v, ShadowViewKind kind,
                                          D3D12_CPU_DESCRIPTOR_HANDLE dest) {
-    ViewKey key;
-    ID3D12Resource* buffer = buffer_view_key(v, kind, &key);
-    write_record_view(key, dest);
-    return buffer;
+    DXGI_FORMAT format = v.buffer ? v.format : v.raw ? DXGI_FORMAT_R32_TYPELESS : NULL_VIEW_FORMAT;
+    u64 first = v.buffer ? v.first_element : 0;
+    u32 count = v.buffer ? v.element_count : 0;
+    if (kind == SHADOW_VIEW_SRV) {
+        D3D12_SHADER_RESOURCE_VIEW_DESC d = {};
+        d.Format = format;
+        d.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        d.Buffer.FirstElement = first;
+        d.Buffer.NumElements = count;
+        d.Buffer.Flags = v.raw ? D3D12_BUFFER_SRV_FLAG_RAW : D3D12_BUFFER_SRV_FLAG_NONE;
+        gpu_device()->CreateShaderResourceView(v.buffer, &d, dest);
+        return v.buffer;
+    }
+    D3D12_UNORDERED_ACCESS_VIEW_DESC d = {};
+    d.Format = format;
+    d.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    d.Buffer.FirstElement = first;
+    d.Buffer.NumElements = count;
+    d.Buffer.Flags = v.raw ? D3D12_BUFFER_UAV_FLAG_RAW : D3D12_BUFFER_UAV_FLAG_NONE;
+    gpu_device()->CreateUnorderedAccessView(v.buffer, nullptr, &d, dest);
+    return v.buffer;
 }
 
 // The plan for a buffer view the title made as `made` (see BufferViewPlan): typed views are those neither

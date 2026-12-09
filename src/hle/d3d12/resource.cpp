@@ -133,6 +133,53 @@ static bool reserved_texture_supported(const D3D12_RESOURCE_DESC1& desc) {
     return tiled_formats[desc.Format] == 1;
 }
 
+// Profiling-only breakdown counters for console_placed_texture() and placed texture creation.
+static struct {
+    volatile s64 calls;
+    volatile s64 target_hits;
+    volatile s64 host_hits;
+    volatile s64 cache_hits;
+    volatile s64 misses;
+    volatile s64 miss_diff_mip_up;
+    volatile s64 miss_diff_mip_dn;
+    volatile s64 miss_same_addr_diff_desc;
+    volatile s64 create_small;
+    volatile s64 create_reserved;
+    volatile s64 create_committed;
+    volatile s64 lookup_us;
+    volatile s64 create_us;
+    volatile s64 slots_us;
+    volatile s64 d3d_small_us;
+    volatile s64 d3d_res_us;
+    volatile s64 next_report_ms;
+} g_placed_stats;
+
+static void log_placed_stats() {
+    LOG_I("d3d12",
+          "placed texture stats: calls=%lld target=%lld host=%lld hit=%lld miss=%lld "
+          "(diff_mip_up=%lld diff_mip_dn=%lld diff_desc=%lld) create(small=%lld res=%lld comm=%lld) "
+          "lookup=%.1fms create=%.1fms slots=%.1fms d3d_small=%.1fms d3d_res=%.1fms",
+          (long long)g_placed_stats.calls, (long long)g_placed_stats.target_hits,
+          (long long)g_placed_stats.host_hits, (long long)g_placed_stats.cache_hits,
+          (long long)g_placed_stats.misses, (long long)g_placed_stats.miss_diff_mip_up,
+          (long long)g_placed_stats.miss_diff_mip_dn, (long long)g_placed_stats.miss_same_addr_diff_desc,
+          (long long)g_placed_stats.create_small, (long long)g_placed_stats.create_reserved,
+          (long long)g_placed_stats.create_committed, (double)g_placed_stats.lookup_us / 1000.0,
+          (double)g_placed_stats.create_us / 1000.0, (double)g_placed_stats.slots_us / 1000.0,
+          (double)g_placed_stats.d3d_small_us / 1000.0, (double)g_placed_stats.d3d_res_us / 1000.0);
+}
+
+static void maybe_report_placed_stats() {
+    s64 now_ms = (s64)GetTickCount64();
+    s64 next = g_placed_stats.next_report_ms;
+    if (next == 0) {
+        InterlockedCompareExchange64(&g_placed_stats.next_report_ms, now_ms + 10000, 0);
+    } else if (now_ms >= next &&
+               InterlockedCompareExchange64(&g_placed_stats.next_report_ms, now_ms + 10000, next) == next) {
+        log_placed_stats();
+    }
+}
+
 // Textures following the title's mappings get reserved desktop textures (see texture_sync): their
 // tiles get VRAM only where the title mapped memory. nullptr where that can't be.
 static ID3D12Resource* create_reserved_texture(ConsoleResource* r, const D3D12_RESOURCE_DESC1& desc,
@@ -142,8 +189,11 @@ static ID3D12Resource* create_reserved_texture(ConsoleResource* r, const D3D12_R
     D3D12_RESOURCE_DESC reserved = desc0_from_desc1(desc);
     reserved.Layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
     ID3D12Resource* texture = nullptr;
+    u64 t0 = (r->placed_view && prof_enabled()) ? prof_now_qpc() : 0;
     HRESULT hr = gpu_device()->CreateReservedResource2(&reserved, layout, nullptr, nullptr, 0, nullptr,
                                                        IID_PPV_ARGS(&texture));
+    if (t0)
+        InterlockedAdd64(&g_placed_stats.d3d_res_us, (s64)prof_qpc_to_us(prof_now_qpc() - t0));
     if (FAILED(hr)) {
         if (!gpu_device_lost(hr))
             LOG_W("d3d12",
@@ -202,6 +252,116 @@ static bool small_placement_possible(const D3D12_RESOURCE_DESC1& desc) {
     return tiles <= 16;
 }
 
+// --- desktop allocation info cache -------------------------------------------------------------------
+//
+// Placed views frequently share a few hundred unique desktop texture shapes. Caching GetResourceAllocationInfo2
+// avoids repeated D3D12 runtime/driver calls on create_small_texture() and count_texture().
+#define ALLOC_CACHE_SHARDS 16u
+#define ALLOC_CACHE_SETS   16u
+#define ALLOC_CACHE_WAYS   4u
+
+struct AllocInfoKey {
+    u64 alignment;
+    u64 width;
+    u32 dimension;
+    u32 height;
+    u32 format;
+    u32 sample_count;
+    u32 sample_quality;
+    u32 layout;
+    u32 flags;
+    u16 depth_or_array;
+    u16 mip_levels;
+};
+
+struct AllocInfoEntry {
+    AllocInfoKey key;
+    D3D12_RESOURCE_ALLOCATION_INFO info;
+    bool valid;
+};
+
+struct alignas(64) AllocInfoShard {
+    SRWLOCK lock;
+    AllocInfoEntry entries[ALLOC_CACHE_SETS][ALLOC_CACHE_WAYS];
+    u8 evict[ALLOC_CACHE_SETS];
+};
+
+static AllocInfoShard g_alloc_cache[ALLOC_CACHE_SHARDS];
+
+static bool alloc_key_equal(const AllocInfoKey& a, const AllocInfoKey& b) {
+    return a.alignment == b.alignment && a.width == b.width && a.dimension == b.dimension &&
+           a.height == b.height && a.format == b.format && a.sample_count == b.sample_count &&
+           a.sample_quality == b.sample_quality && a.layout == b.layout && a.flags == b.flags &&
+           a.depth_or_array == b.depth_or_array && a.mip_levels == b.mip_levels;
+}
+
+static u64 alloc_key_hash(const AllocInfoKey& k) {
+    u64 h = 0x9E3779B97F4A7C15ull;
+    auto mix = [&](u64 v) {
+        h ^= v;
+        h *= 0xBF58476D1CE4E5B9ull;
+        h ^= h >> 31;
+    };
+    mix(k.alignment);
+    mix(k.width);
+    mix(((u64)k.dimension << 32) | k.height);
+    mix(((u64)k.format << 32) | ((u64)k.depth_or_array << 16) | k.mip_levels);
+    mix(((u64)k.sample_count << 32) | k.sample_quality);
+    mix(((u64)k.layout << 32) | k.flags);
+    return h;
+}
+
+static D3D12_RESOURCE_ALLOCATION_INFO cached_allocation_info(const D3D12_RESOURCE_DESC1& desc) {
+    if (desc.SamplerFeedbackMipRegion.Width || desc.SamplerFeedbackMipRegion.Height ||
+        desc.SamplerFeedbackMipRegion.Depth)
+        return gpu_device()->GetResourceAllocationInfo2(0, 1, &desc, nullptr);
+    AllocInfoKey key = {};
+    key.alignment = desc.Alignment;
+    key.width = desc.Width;
+    key.dimension = (u32)desc.Dimension;
+    key.height = desc.Height;
+    key.format = (u32)desc.Format;
+    key.sample_count = desc.SampleDesc.Count;
+    key.sample_quality = desc.SampleDesc.Quality;
+    key.layout = (u32)desc.Layout;
+    key.flags = (u32)desc.Flags;
+    key.depth_or_array = desc.DepthOrArraySize;
+    key.mip_levels = desc.MipLevels;
+
+    u64 h = alloc_key_hash(key);
+    AllocInfoShard& shard = g_alloc_cache[h & (ALLOC_CACHE_SHARDS - 1)];
+    u32 set = (u32)((h >> 4) & (ALLOC_CACHE_SETS - 1));
+
+    AcquireSRWLockShared(&shard.lock);
+    for (u32 w = 0; w < ALLOC_CACHE_WAYS; w++) {
+        const AllocInfoEntry& e = shard.entries[set][w];
+        if (e.valid && alloc_key_equal(e.key, key)) {
+            D3D12_RESOURCE_ALLOCATION_INFO out = e.info;
+            ReleaseSRWLockShared(&shard.lock);
+            return out;
+        }
+    }
+    ReleaseSRWLockShared(&shard.lock);
+
+    D3D12_RESOURCE_ALLOCATION_INFO info = gpu_device()->GetResourceAllocationInfo2(0, 1, &desc, nullptr);
+    AcquireSRWLockExclusive(&shard.lock);
+    u32 slot = ALLOC_CACHE_WAYS;
+    for (u32 w = 0; w < ALLOC_CACHE_WAYS; w++) {
+        const AllocInfoEntry& e = shard.entries[set][w];
+        if (e.valid && alloc_key_equal(e.key, key)) {
+            slot = w;
+            break;
+        }
+        if (!e.valid && slot == ALLOC_CACHE_WAYS)
+            slot = w;
+    }
+    if (slot == ALLOC_CACHE_WAYS)
+        slot = shard.evict[set]++ & (ALLOC_CACHE_WAYS - 1);
+    shard.entries[set][slot] = {key, info, true};
+    ReleaseSRWLockExclusive(&shard.lock);
+    return info;
+}
+
 // Textures the GPU only reads whose most detailed mip is small take 4 KiB slots of the tile pool, not a
 // 64 KiB tile or more. nullptr where that can't be.
 static ID3D12Resource* create_small_texture(ConsoleResource* r, const D3D12_RESOURCE_DESC1& desc,
@@ -210,15 +370,23 @@ static ID3D12Resource* create_small_texture(ConsoleResource* r, const D3D12_RESO
         return nullptr;
     D3D12_RESOURCE_DESC1 placed = desc;
     placed.Alignment = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
-    D3D12_RESOURCE_ALLOCATION_INFO info = gpu_device()->GetResourceAllocationInfo2(0, 1, &placed, nullptr);
+    D3D12_RESOURCE_ALLOCATION_INFO info = cached_allocation_info(placed);
     if (info.Alignment != D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT || info.SizeInBytes > GPU_TILE_SIZE)
         return nullptr;
+    bool prof = r->placed_view && prof_enabled();
     GpuSlots slots;
-    if (!gpu_slots_alloc(info.SizeInBytes, &slots))
+    u64 ts0 = prof ? prof_now_qpc() : 0;
+    bool got_slots = gpu_slots_alloc(info.SizeInBytes, &slots);
+    if (prof)
+        InterlockedAdd64(&g_placed_stats.slots_us, (s64)prof_qpc_to_us(prof_now_qpc() - ts0));
+    if (!got_slots)
         return nullptr;
     ID3D12Resource* texture = nullptr;
+    u64 td0 = prof ? prof_now_qpc() : 0;
     HRESULT hr = gpu_device()->CreatePlacedResource2(gpu_tile_heap(slots.tile), gpu_slots_offset(slots), &placed,
                                                      layout, nullptr, 0, nullptr, IID_PPV_ARGS(&texture));
+    if (prof)
+        InterlockedAdd64(&g_placed_stats.d3d_small_us, (s64)prof_qpc_to_us(prof_now_qpc() - td0));
     if (FAILED(hr)) {
         gpu_slots_free(slots);
         if (!gpu_device_lost(hr))
@@ -432,8 +600,13 @@ static ID3D12Resource* create_texture(ConsoleResource* r) {
         r, r->initial_layout == D3D12_BARRIER_LAYOUT_UNDEFINED ? D3D12_BARRIER_LAYOUT_COMMON
                                                                : r->initial_layout);
     texture = create_small_texture(r, desc, layout);
-    if (!texture)
+    if (texture && r->placed_view && prof_enabled())
+        InterlockedIncrement64(&g_placed_stats.create_small);
+    if (!texture) {
         texture = create_reserved_texture(r, desc, layout);
+        if (texture && r->placed_view && prof_enabled())
+            InterlockedIncrement64(&g_placed_stats.create_reserved);
+    }
     if (!texture)
         texture = create_target_texture(r, desc, layout, clear);
     if (texture) {
@@ -460,6 +633,8 @@ static ID3D12Resource* create_texture(ConsoleResource* r) {
             a.casts ? cast_count : 0, a.casts ? casts : nullptr, IID_PPV_ARGS(&texture));
         made = a;
     }
+    if (SUCCEEDED(hr) && r->placed_view && prof_enabled())
+        InterlockedIncrement64(&g_placed_stats.create_committed);
     if (SUCCEEDED(hr) && clear && !made.clear)
         LOG_W_ONCE("d3d12", "texture clear value format %d refused; creating textures without it",
                    r->clear_value.Format);
@@ -1308,17 +1483,36 @@ ConsoleResource* console_placed_texture(u64 gpu_address, const D3D12_RESOURCE_DE
                                         DXGI_FORMAT view_format) {
     if (!gpu_address)
         return nullptr;
+    bool prof = prof_enabled();
+    u64 t0 = prof ? prof_now_qpc() : 0;
+    if (prof)
+        InterlockedIncrement64(&g_placed_stats.calls);
     // The GPU writes the contents of render target memory into the render target's desktop texture only.
     ConsoleResource* target = placed_target(gpu_address, desc, view_format);
-    if (target)
+    if (target) {
+        if (prof) {
+            InterlockedIncrement64(&g_placed_stats.target_hits);
+            InterlockedAdd64(&g_placed_stats.lookup_us, (s64)prof_qpc_to_us(prof_now_qpc() - t0));
+            maybe_report_placed_stats();
+        }
         return target;
+    }
     // Likewise a texture of the title's GPU copies wrote: its memory never saw what they wrote.
     target = texture_sync_host_written_at(gpu_address, desc, view_format);
-    if (target)
+    if (target) {
+        if (prof) {
+            InterlockedIncrement64(&g_placed_stats.host_hits);
+            InterlockedAdd64(&g_placed_stats.lookup_us, (s64)prof_qpc_to_us(prof_now_qpc() - t0));
+            maybe_report_placed_stats();
+        }
         return target;
+    }
     u32 first_mip = placed_first_mip(desc, wanted_first_mip);
     u32 desc_swizzle = 0;
     bool have_swizzle = false;
+    bool saw_diff_mip_up = false;
+    bool saw_diff_mip_dn = false;
+    bool saw_same_addr_diff_desc = false;
     AcquireSRWLockShared(&g_placed.lock);
     if (g_placed.buckets) {
         for (ConsoleResource* r = g_placed.buckets[placed_hash(gpu_address, g_placed.bucket_mask)]; r;
@@ -1330,21 +1524,53 @@ ConsoleResource* console_placed_texture(u64 gpu_address, const D3D12_RESOURCE_DE
                 have_swizzle = true;
             }
             // One being destroyed (its last slot was just rewritten) is left to go.
-            if (same_texture(r, desc, desc_swizzle) && r->first_mip == first_mip && console_try_add_ref(r)) {
-                ReleaseSRWLockShared(&g_placed.lock);
-                // A new view may follow new contents in the memory, unless GPU copies wrote the texture: its
-                // memory holds what was there before them (texture_sync_host_written).
-                if (!r->host_written)
-                    texture_sync_mark_resource(r, TEX_MARK_PLACED, true);
-                return r;
+            if (same_texture(r, desc, desc_swizzle)) {
+                if (r->first_mip == first_mip && console_try_add_ref(r)) {
+                    ReleaseSRWLockShared(&g_placed.lock);
+                    // A new view may follow new contents in the memory, unless GPU copies wrote the texture: its
+                    // memory holds what was there before them (texture_sync_host_written).
+                    if (!r->host_written)
+                        texture_sync_mark_resource(r, TEX_MARK_PLACED, true);
+                    if (prof) {
+                        InterlockedIncrement64(&g_placed_stats.cache_hits);
+                        InterlockedAdd64(&g_placed_stats.lookup_us, (s64)prof_qpc_to_us(prof_now_qpc() - t0));
+                        maybe_report_placed_stats();
+                    }
+                    return r;
+                }
+                if (prof) {
+                    if (first_mip < r->first_mip)
+                        saw_diff_mip_up = true;
+                    else if (first_mip > r->first_mip)
+                        saw_diff_mip_dn = true;
+                }
+            } else if (prof) {
+                saw_same_addr_diff_desc = true;
             }
         }
     }
     ReleaseSRWLockShared(&g_placed.lock);
 
+    u64 t1 = prof ? prof_now_qpc() : 0;
+    if (prof) {
+        InterlockedAdd64(&g_placed_stats.lookup_us, (s64)prof_qpc_to_us(t1 - t0));
+        InterlockedIncrement64(&g_placed_stats.misses);
+        if (saw_diff_mip_dn)
+            InterlockedIncrement64(&g_placed_stats.miss_diff_mip_dn);
+        else if (saw_diff_mip_up)
+            InterlockedIncrement64(&g_placed_stats.miss_diff_mip_up);
+        else if (saw_same_addr_diff_desc)
+            InterlockedIncrement64(&g_placed_stats.miss_same_addr_diff_desc);
+    }
+
     D3D12_RESOURCE_ALLOCATION_INFO info = console_resource_allocation_info(desc);
-    if (info.SizeInBytes == UINT64_MAX)
+    if (info.SizeInBytes == UINT64_MAX) {
+        if (prof) {
+            InterlockedAdd64(&g_placed_stats.create_us, (s64)prof_qpc_to_us(prof_now_qpc() - t1));
+            maybe_report_placed_stats();
+        }
         return nullptr;
+    }
     if (!have_swizzle) {
         desc_swizzle = placed_target_swizzle(desc);
         have_swizzle = true;
@@ -1368,6 +1594,10 @@ ConsoleResource* console_placed_texture(u64 gpu_address, const D3D12_RESOURCE_DE
                 console_release(fresh);
                 if (!r->host_written)
                     texture_sync_mark_resource(r, TEX_MARK_PLACED, true);
+                if (prof) {
+                    InterlockedAdd64(&g_placed_stats.create_us, (s64)prof_qpc_to_us(prof_now_qpc() - t1));
+                    maybe_report_placed_stats();
+                }
                 return r;
             }
         }
@@ -1377,6 +1607,10 @@ ConsoleResource* console_placed_texture(u64 gpu_address, const D3D12_RESOURCE_DE
         ReleaseSRWLockExclusive(&g_placed.lock);
         console_release(fresh);
         LOG_E("d3d12", "out of memory tracking textures of placed memory");
+        if (prof) {
+            InterlockedAdd64(&g_placed_stats.create_us, (s64)prof_qpc_to_us(prof_now_qpc() - t1));
+            maybe_report_placed_stats();
+        }
         return nullptr;
     }
     u32 b = placed_hash(gpu_address, g_placed.bucket_mask);
@@ -1384,6 +1618,10 @@ ConsoleResource* console_placed_texture(u64 gpu_address, const D3D12_RESOURCE_DE
     g_placed.buckets[b] = fresh;
     g_placed.count++;
     ReleaseSRWLockExclusive(&g_placed.lock);
+    if (prof) {
+        InterlockedAdd64(&g_placed_stats.create_us, (s64)prof_qpc_to_us(prof_now_qpc() - t1));
+        maybe_report_placed_stats();
+    }
     return fresh;
 }
 
@@ -1454,7 +1692,7 @@ static void count_texture(ConsoleResource* r, const D3D12_RESOURCE_DESC1& deskto
     if (r->slots.count)
         desktop.SizeInBytes = (u64)r->slots.count * GPU_SLOT_SIZE;
     else if (!r->reserved && !r->target)
-        desktop = gpu_device()->GetResourceAllocationInfo2(0, 1, &desktop_desc, nullptr);
+        desktop = cached_allocation_info(desktop_desc);
     u64 console_bytes = r->console_bytes;
     if (!console_bytes)
         console_bytes = console_resource_allocation_info(r->desc).SizeInBytes;
@@ -1650,6 +1888,8 @@ void console_memory_report(const char* why) {
           g_placed_targets.other_format, g_placed_targets.other_shape, g_placed_targets.stencil,
           g_placed_targets.inside, g_placed_targets.shadowed, g_casts.textures, g_casts.refused,
           g_casts.views_refused, g_casts.srgb_typeless);
+    if (prof_enabled())
+        log_placed_stats();
     if (!spans)
         return;
 

@@ -446,6 +446,19 @@ bool gpu_window_find(u64 address, GpuAddress* out) {
     return w != nullptr;
 }
 
+bool gpu_window_find_span(u64 address, GpuAddress* out, u64* base_out, u64* end_out) {
+    AcquireSRWLockShared(&g_windows.lock);
+    const Window* w = find_window(address);
+    if (w) {
+        w->buffer->AddRef();
+        fill(w, address, out);
+        *base_out = w->base;
+        *end_out = w->end;
+    }
+    ReleaseSRWLockShared(&g_windows.lock);
+    return w != nullptr;
+}
+
 bool gpu_window_overlaps(u64 address, u64 size) {
     if (!size)
         size = 1;
