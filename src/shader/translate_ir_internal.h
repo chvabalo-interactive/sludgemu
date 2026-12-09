@@ -139,8 +139,8 @@ struct IrTranslator {
     IrVar capped_hit;        // multi-wave groups with s_barrier: wave hit a cap and breaks enclosing loops
     bool break_at_cap;       // multi-wave groups with s_barrier: break out of capped loops instead of returning
     IrVar float_mode; // MODE bits 7:0; scalar writes follow the shader's control flow
-    u8 float_mode_init; // initial MODE bits 7:0
-    bool float_mode_const; // no instruction in the program modifies MODE bits 7:0
+    u8 float_mode_init;      // initial MODE bits 7:0
+    bool float_mode_const;   // no instruction in the program modifies MODE bits 7:0
     bool capped_compares;    // some latch has one (the capped block notes them)
     // The program's ends jump to the exit block rather than return where they are: graphics stages that
     // store their outputs there, and mesh shaders with a capped loop (see emit_capped).
@@ -405,6 +405,7 @@ bool ti_sgpr_is_mask(IrTranslator& x, u32 reg);  // sgpr_is_mask
 // SDWA destination selects and DPP lane enables; plain inside a guard.
 void ti_write_vgpr(IrTranslator& x, const RdnaInst& in, u32 reg, IrVal value);
 // Commits any pending lazy EXEC-masked VGPR writes into vgpr_var.
+void ti_flush_lazy_vgpr(IrTranslator& x, u32 r, u32 h);
 void ti_flush_lazy_vgprs(IrTranslator& x);
 // A scalar destination dword (write_sgpr); writes to null are dropped, data written to EXEC under
 // t.exec_bits becomes the mask form.

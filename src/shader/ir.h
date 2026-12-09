@@ -195,11 +195,11 @@ u32 ir_const_fields(const IrModule* m, IrVal v, u32* fields, u32 max);
 
 // Bit-exact f32 value properties proven statically from constants and producing instructions.
 enum IrF32Prop : u32 {
-    IR_F32_NEVER_NAN      = 1u << 0,
-    IR_F32_NEVER_INF      = 1u << 1,
+    IR_F32_NEVER_NAN = 1u << 0,
+    IR_F32_NEVER_INF = 1u << 1,
     IR_F32_NEVER_NEG_ZERO = 1u << 2, // bit pattern is never 0x80000000
-    IR_F32_NEVER_ZERO     = 1u << 3, // bit pattern is neither +0.0 nor -0.0
-    IR_F32_NONNEG         = 1u << 4, // sign bit 0 whenever non-NaN (implies IR_F32_NEVER_NEG_ZERO)
+    IR_F32_NEVER_ZERO = 1u << 3,     // bit pattern is neither +0.0 nor -0.0
+    IR_F32_NONNEG = 1u << 4,         // sign bit 0 whenever non-NaN (implies IR_F32_NEVER_NEG_ZERO)
 };
 u32 ir_f32_props(const IrModule* m, IrVal v);
 

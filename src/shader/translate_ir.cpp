@@ -17,7 +17,7 @@ static u32 exec_part_for_half(const Translator& t, u32 h) {
     return t.lanes == 2 ? (h & 1u) : lane_mask_part(t);
 }
 
-static void flush_one_lazy_vgpr(IrTranslator& x, u32 r, u32 h) {
+void ti_flush_lazy_vgpr(IrTranslator& x, u32 r, u32 h) {
     TiLazyVgpr& l = x.lazy_vgpr[r][h];
     if (!l.active)
         return;
@@ -30,7 +30,7 @@ void ti_flush_lazy_vgprs(IrTranslator& x) {
     for (u32 i = 0; i < x.lazy_count; i++) {
         u32 entry = x.lazy_list[i];
         u32 r = entry >> 1, h = entry & 1;
-        flush_one_lazy_vgpr(x, r, h);
+        ti_flush_lazy_vgpr(x, r, h);
         x.lazy_vgpr[r][h].in_list = false;
     }
     x.lazy_count = 0;
@@ -48,7 +48,7 @@ IrVal ti_vgpr_half(IrTranslator& x, u32 reg, u32 half) {
         IrVal cur_exec = ti_sgpr(x, SRC_EXEC_LO + exec_part_for_half(x.t, h));
         if (x.lazy_vgpr_ok && l.exec_val == cur_exec)
             return l.new_val;
-        flush_one_lazy_vgpr(x, r, h);
+        ti_flush_lazy_vgpr(x, r, h);
     }
     return ir_var_read(x.m, x.vgpr_var[r][h]);
 }
@@ -467,7 +467,7 @@ void ti_write_vgpr(IrTranslator& x, const RdnaInst& in, u32 reg, IrVal value) {
         t.lane_written |= 1u << at;
     if (in.has_sdwa && in.sdwa.dst_sel != SDWA_DWORD) {
         if (l.active)
-            flush_one_lazy_vgpr(x, r, h);
+            ti_flush_lazy_vgpr(x, r, h);
         IrVal old = ir_var_read(x.m, var);
         u32 sel = in.sdwa.dst_sel;
         u32 shift = sel <= SDWA_BYTE_3 ? sel * 8 : (sel - SDWA_WORD_0) * 16;
@@ -514,7 +514,7 @@ void ti_write_vgpr(IrTranslator& x, const RdnaInst& in, u32 reg, IrVal value) {
                 return;
             }
             if (l.active)
-                flush_one_lazy_vgpr(x, r, h);
+                ti_flush_lazy_vgpr(x, r, h);
             IrVal old = ir_var_read(x.m, var);
             if (value == old)
                 return;
@@ -531,7 +531,7 @@ void ti_write_vgpr(IrTranslator& x, const RdnaInst& in, u32 reg, IrVal value) {
         }
     }
     if (l.active)
-        flush_one_lazy_vgpr(x, r, h);
+        ti_flush_lazy_vgpr(x, r, h);
     IrVal old = ir_var_read(x.m, var);
     if (value == old)
         return; // a move onto itself
@@ -1104,8 +1104,6 @@ static bool is_pure_lane_local_valu(const RdnaInst& in) {
     default:
         break;
     }
-    if (base == ENC_VOPC && strstr(rdna_op_name(in.op), "_cmpx_") != nullptr)
-        return false;
     return true;
 }
 
@@ -1124,9 +1122,8 @@ static bool is_lazy_safe_mem_read(const RdnaInst& in) {
         if (in.mem.tfe || in.mem.lwe || is_image_atomic(in.op))
             return false;
         ImageForm form = image_form(in.op);
-        return !form.store &&
-               (form.load || form.gather || in.op == OP_IMAGE_GET_RESINFO ||
-                (form.sample && (form.lod || form.lod_zero || form.grad)));
+        return !form.store && (form.load || form.gather || in.op == OP_IMAGE_GET_RESINFO ||
+                               (form.sample && (form.lod || form.lod_zero || form.grad)));
     }
     return false;
 }
@@ -2011,7 +2008,6 @@ static bool build(IrTranslator& x) {
         x.capped_compare[i] = ir_var(m, IR_I32);
     x.break_at_cap = has_groups(t) && t.group_waves > 1 && program_has_barrier(t);
     x.capped_hit = ir_var(m, IR_I1);
-    x.float_mode = ir_var(m, IR_I32);
     x.float_mode_init = t.info->has_initial_float_mode ? t.info->initial_float_mode : 0xC0u;
     x.float_mode_const = true;
     for (u32 i = 0; i < p.count; i++) {
@@ -2028,6 +2024,8 @@ static bool build(IrTranslator& x) {
             }
         }
     }
+    if (!x.float_mode_const)
+        x.float_mode = ir_var(m, IR_I32);
     if (t.info->stage == SHADER_MESH)
         ti_mesh_outputs(x);
     IrBlock prologue = ir_block(m);
@@ -2046,7 +2044,8 @@ static bool build(IrTranslator& x) {
 
     ir_set_block(m, prologue);
     ir_seal(m, prologue);
-    ir_var_write(m, x.float_mode, x.k(t.info->has_initial_float_mode ? t.info->initial_float_mode : 0xC0u));
+    if (!x.float_mode_const)
+        ir_var_write(m, x.float_mode, x.k(x.float_mode_init));
     emit_prologue(x);
     // (The prologue decides store_outputs.) Mesh shaders whose waves may leave a loop at its cap end in one
     // place, which that way out reaches too (see emit_capped).

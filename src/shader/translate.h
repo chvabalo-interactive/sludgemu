@@ -421,7 +421,7 @@ struct ShaderTarget {
     // lanes do (see ti_graphics_describe). Without it they run as shader model 6.6, helper lanes left out.
     bool helper_lane_waves;
     // Native 16-bit shader ops (D3D12_OPTIONS4::Native16BitShaderOpsSupported, SM 6.2+): enables
-    // hardware IEEE RNE fptrunc float -> half instead of 44-op software bit manipulation.
+    // native half-precision ALU ops (fadd/fsub/fmul/FMad/FMin/FMax) on IR_F16 in RNE float mode.
     bool native_16bit;
 };
 

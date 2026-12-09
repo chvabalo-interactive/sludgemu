@@ -1098,17 +1098,11 @@ IrVal ti_f16_bits(IrTranslator& x, IrVal f, bool rtz) {
     IrVal bits = x.as_u(f);
     IrVal sign = x.band(x.lshri(bits, 16u), x.k(0x8000u));
     IrVal a = x.band(bits, x.k(0x7FFFFFFFu));
-    // Normal halves: the exponent rebased, the mantissa rounded.
+    // Normal halves: the exponent rebased, the mantissa rounded to nearest even.
     IrVal rebased = x.sub(a, x.k(0x38000000u));
-    IrVal normal;
-    if (rtz) {
-        normal = x.lshri(rebased, 13u);
-    } else {
-        IrVal lsb = x.band(x.lshri(rebased, 13u), x.k(1));
-        normal = x.lshri(x.add(x.add(rebased, x.k(0xFFFu)), lsb), 13u);
-    }
-    normal = x.sel(x.icmp(IR_ICMP_UGE, normal, x.k(0x7C00u)), x.k(rtz ? 0x7BFFu : 0x7C00u), normal);
-    normal = x.sel(x.eq(a, x.k(0x7F800000u)), x.k(0x7C00u), normal);
+    IrVal lsb = x.band(x.lshri(rebased, 13u), x.k(1));
+    IrVal normal = x.lshri(x.add(x.add(rebased, x.k(0xFFFu)), lsb), 13u);
+    normal = x.sel(x.icmp(IR_ICMP_UGE, normal, x.k(0x7C00u)), x.k(0x7C00u), normal);
     // Denormal halves: the mantissa shifted into units of 2^-24.
     IrVal e = x.lshri(a, 23u);
     IrVal s = x.sub(x.k(126), e);
@@ -1116,14 +1110,11 @@ IrVal ti_f16_bits(IrTranslator& x, IrVal f, bool rtz) {
     IrVal mant = x.bor(x.band(a, x.k(0x7FFFFFu)), x.k(0x800000u));
     mant = x.sel(x.eq(e, x.k(0)), x.k(0), mant);
     IrVal q = x.lshr(mant, s);
-    IrVal denormal = q;
-    if (!rtz) {
-        IrVal s1 = x.sub(s, x.k(1));
-        IrVal half = x.band(x.lshr(mant, s1), x.k(1));
-        IrVal rest = x.bool32(x.ne(x.band(mant, x.sub(x.shl(x.k(1), s1), x.k(1))), x.k(0)));
-        IrVal up = x.band(half, x.bor(rest, x.band(q, x.k(1))));
-        denormal = x.add(q, up);
-    }
+    IrVal s1 = x.sub(s, x.k(1));
+    IrVal half = x.band(x.lshr(mant, s1), x.k(1));
+    IrVal rest = x.bool32(x.ne(x.band(mant, x.sub(x.shl(x.k(1), s1), x.k(1))), x.k(0)));
+    IrVal up = x.band(half, x.bor(rest, x.band(q, x.k(1))));
+    IrVal denormal = x.add(q, up);
     IrVal r = x.sel(x.icmp(IR_ICMP_ULT, a, x.k(0x38800000u)), denormal, normal);
     IrVal nan = x.bor(x.band(x.lshri(a, 13u), x.k(0x3FFu)), x.k(0x7E00u));
     r = x.sel(x.icmp(IR_ICMP_UGT, a, x.k(0x7F800000u)), nan, r);
@@ -1188,14 +1179,17 @@ static IrVal packed_half16(IrTranslator& x, const RdnaInst& in, u32 i, bool high
     return neg ? ir_binop(x.m, IR_FSUB, ir_const_f16(x.m, 0x8000u), v) : v;
 }
 
-static void vhalf16(IrTranslator& x, const RdnaInst& in, IrVal value) {
-    IrVal v = in.clamp ? x.dx(DXOP_Saturate, IR_F16, value) : value;
+static void vwrite_half(IrTranslator& x, const RdnaInst& in, IrVal bits) {
     IrVal dst = dst_value(x, in);
-    IrVal bits = f16_to_u32_lo(x, v);
     if (in.op_sel & 8)
         vwrite(x, in, x.bor(x.band(dst, x.k(0xFFFFu)), x.shli(bits, 16u)));
     else
         vwrite(x, in, x.bor(x.band(dst, x.k(0xFFFF0000u)), bits));
+}
+
+static void vhalf16(IrTranslator& x, const RdnaInst& in, IrVal value) {
+    IrVal v = in.clamp ? x.dx(DXOP_Saturate, IR_F16, value) : value;
+    vwrite_half(x, in, f16_to_u32_lo(x, v));
 }
 
 // A 16-bit float result: low half, or the high half with op_sel bit 3; the other half is kept. The output
@@ -1204,22 +1198,12 @@ static void vhalf(IrTranslator& x, const RdnaInst& in, IrVal value) {
     static const f32 k_omod[4] = {1.0f, 2.0f, 4.0f, 0.5f};
     IrVal v = in.omod ? x.fmul(value, x.kf(k_omod[in.omod & 3])) : value;
     v = in.clamp ? x.saturate(v) : v;
-    IrVal dst = dst_value(x, in);
-    IrVal bits = ti_f16_narrow(x, v);
-    if (in.op_sel & 8)
-        vwrite(x, in, x.bor(x.band(dst, x.k(0xFFFFu)), x.shli(bits, 16u)));
-    else
-        vwrite(x, in, x.bor(x.band(dst, x.k(0xFFFF0000u)), bits));
+    vwrite_half(x, in, ti_f16_narrow(x, v));
 }
 
 // A 16-bit integer result: low half, or the high half with op_sel bit 3; the other half is kept.
 static void vhalf_u16(IrTranslator& x, const RdnaInst& in, IrVal value) {
-    IrVal dst = dst_value(x, in);
-    IrVal v = x.band(value, x.k(0xFFFFu));
-    if (in.op_sel & 8)
-        vwrite(x, in, x.bor(x.band(dst, x.k(0xFFFFu)), x.shli(v, 16u)));
-    else
-        vwrite(x, in, x.bor(x.band(dst, x.k(0xFFFF0000u)), v));
+    vwrite_half(x, in, x.band(value, x.k(0xFFFFu)));
 }
 
 // For |h| <= 1, the scaled significand fits in 27 bits. Round that exact product once (AMD ISA §6.4).
@@ -1353,6 +1337,9 @@ static IrVal uitofp(IrTranslator& x, IrVal v) {
     return ir_cast(x.m, IR_UITOFP, IR_F32, v);
 }
 
+static constexpr u32 k_f32_fin = IR_F32_NEVER_NAN | IR_F32_NEVER_INF;
+static constexpr u32 k_f32_fin_nz = k_f32_fin | IR_F32_NEVER_ZERO;
+
 // mul_legacy: zero if either operand is, whatever the other (infinity, NaN).
 static IrVal mul_legacy(IrTranslator& x, IrVal a, IrVal b) {
     if (a == b)
@@ -1363,21 +1350,19 @@ static IrVal mul_legacy(IrTranslator& x, IrVal a, IrVal b) {
     if ((ca && (ka & 0x7FFFFFFFu) == 0) || (cb && (kb & 0x7FFFFFFFu) == 0))
         return x.kf(0.0f);
     u32 pa = ir_f32_props(x.m, a), pb = ir_f32_props(x.m, b);
-    constexpr u32 k_fin = IR_F32_NEVER_NAN | IR_F32_NEVER_INF;
-    constexpr u32 k_fin_nn = k_fin | IR_F32_NONNEG;
+    constexpr u32 k_fin_nn = k_f32_fin | IR_F32_NONNEG;
     constexpr u32 k_fin_pos = k_fin_nn | IR_F32_NEVER_ZERO;
-    constexpr u32 k_fin_nz = k_fin | IR_F32_NEVER_ZERO;
     if (((pa & k_fin_nn) == k_fin_nn && (pb & k_fin_nn) == k_fin_nn) ||
         ((pa & k_fin_pos) == k_fin_pos && (pb & IR_F32_NEVER_NEG_ZERO)) ||
         ((pb & k_fin_pos) == k_fin_pos && (pa & IR_F32_NEVER_NEG_ZERO)) ||
-        ((pa & k_fin_nz) == k_fin_nz && (pb & IR_F32_NEVER_ZERO)) ||
-        ((pb & k_fin_nz) == k_fin_nz && (pa & IR_F32_NEVER_ZERO)))
+        ((pa & k_f32_fin_nz) == k_f32_fin_nz && (pb & IR_F32_NEVER_ZERO)) ||
+        ((pb & k_f32_fin_nz) == k_f32_fin_nz && (pa & IR_F32_NEVER_ZERO)))
         return x.fmul(a, b);
     IrVal zero = x.kf(0.0f);
     IrVal is_z;
-    if (pa & IR_F32_NEVER_ZERO)
+    if ((pa & IR_F32_NEVER_ZERO) || ((pb & k_fin_nn) == k_fin_nn && (pa & IR_F32_NEVER_NEG_ZERO)))
         is_z = x.fcmp(IR_FCMP_OEQ, b, zero);
-    else if (pb & IR_F32_NEVER_ZERO)
+    else if ((pb & IR_F32_NEVER_ZERO) || ((pa & k_fin_nn) == k_fin_nn && (pb & IR_F32_NEVER_NEG_ZERO)))
         is_z = x.fcmp(IR_FCMP_OEQ, a, zero);
     else
         is_z = x.lor(x.fcmp(IR_FCMP_OEQ, a, zero), x.fcmp(IR_FCMP_OEQ, b, zero));
@@ -1389,11 +1374,9 @@ static IrVal mul_legacy(IrTranslator& x, IrVal a, IrVal b) {
 // IEEE round-to-nearest-even, so plain fadd(fmul(a, b), c) is bit-exact and fuses on the host GPU.
 static IrVal mad_legacy(IrTranslator& x, IrVal a, IrVal b, IrVal c) {
     u32 pa = ir_f32_props(x.m, a), pb = ir_f32_props(x.m, b), pc = ir_f32_props(x.m, c);
-    constexpr u32 k_fin = IR_F32_NEVER_NAN | IR_F32_NEVER_INF;
-    constexpr u32 k_fin_nz = k_fin | IR_F32_NEVER_ZERO;
     if ((pc & IR_F32_NEVER_NEG_ZERO) &&
-        (((pa & k_fin) == k_fin && (pb & k_fin) == k_fin) || (pa & k_fin_nz) == k_fin_nz ||
-         (pb & k_fin_nz) == k_fin_nz))
+        (((pa & k_f32_fin) == k_f32_fin && (pb & k_f32_fin) == k_f32_fin) ||
+         (pa & k_f32_fin_nz) == k_f32_fin_nz || (pb & k_f32_fin_nz) == k_f32_fin_nz))
         return x.fadd(x.fmul(a, b), c);
     return x.fadd(mul_legacy(x, a, b), c);
 }
@@ -1413,6 +1396,12 @@ static IrVal min_max(IrTranslator& x, bool max, IrVal a, IrVal b) {
     return x.sel(zeros, x.as_f(max ? x.band(ia, ib) : x.bor(ia, ib)), r);
 }
 
+static f32 f32_from_bits(u32 bits) {
+    f32 f;
+    memcpy(&f, &bits, 4);
+    return f;
+}
+
 static bool non_nan_f32_const(const IrModule* m, IrVal v, f32* out_f, u32* out_bits) {
     u64 bits = 0;
     if (ir_type(m, v) != IR_F32 || !ir_const_value(m, v, &bits))
@@ -1420,7 +1409,7 @@ static bool non_nan_f32_const(const IrModule* m, IrVal v, f32* out_f, u32* out_b
     u32 b32 = (u32)bits;
     if (((b32 >> 23) & 0xFFu) == 0xFFu && (b32 & 0x7FFFFFu) != 0)
         return false;
-    memcpy(out_f, &b32, 4);
+    *out_f = f32_from_bits(b32);
     *out_bits = b32;
     return true;
 }
@@ -1431,8 +1420,8 @@ static IrVal med3_f32(IrTranslator& x, IrVal a, IrVal b, IrVal c) {
     u32 kb[3] = {};
     bool kc[3] = {non_nan_f32_const(x.m, a, &kf[0], &kb[0]), non_nan_f32_const(x.m, b, &kf[1], &kb[1]),
                   non_nan_f32_const(x.m, c, &kf[2], &kb[2])};
-    // Any two non-NaN constants (not opposite-signed zeros) collapse med3(v, lo, hi) to fmin(hi, fmax(v, lo)),
-    // which is bit-exact for all v including NaN (fmax(NaN, lo) = lo, fmin(hi, lo) = lo = min(lo, hi)).
+    // Any two non-NaN constants (not opposite-signed zeros) collapse med3(v, lo, hi) to fmin(hi, fmax(v,
+    // lo)), which is bit-exact for all v including NaN (fmax(NaN, lo) = lo, fmin(hi, lo) = lo = min(lo, hi)).
     static const u32 k_pairs[3][3] = {{0, 1, 2}, {0, 2, 1}, {1, 2, 0}};
     for (u32 p = 0; p < 3; p++) {
         u32 i = k_pairs[p][0], j = k_pairs[p][1], k = k_pairs[p][2];
@@ -1459,12 +1448,6 @@ static IrVal med3_f32(IrTranslator& x, IrVal a, IrVal b, IrVal c) {
 static IrVal fract(IrTranslator& x, IrVal v, f32 threshold, f32 below_one) {
     IrVal r = x.funary(DXOP_Frc, v);
     return x.sel(x.fcmp(IR_FCMP_OGE, r, x.kf(threshold)), x.kf(below_one), r);
-}
-
-static f32 f32_from_bits(u32 bits) {
-    f32 f;
-    memcpy(&f, &bits, 4);
-    return f;
 }
 
 // 2^e for e in [-126, 127], made from its bits (exact, unlike exp2 on some hosts).
@@ -2460,33 +2443,17 @@ static bool emit_vector(IrTranslator& x, const RdnaInst& in) {
     }
     // 16-bit floats.
     case OP_V_ADD_F16:
-        if (native_f16_rne(x) && !in.omod) {
-            vhalf16(x, in, ir_binop(x.m, IR_FADD, h16(x, in, 0), h16(x, in, 1)));
-            return true;
-        }
-        vhalf(x, in, x.fadd(h(x, in, 0), h(x, in, 1)));
-        return true;
     case OP_V_SUB_F16:
-        if (native_f16_rne(x) && !in.omod) {
-            vhalf16(x, in, ir_binop(x.m, IR_FSUB, h16(x, in, 0), h16(x, in, 1)));
-            return true;
-        }
-        vhalf(x, in, x.fsub(h(x, in, 0), h(x, in, 1)));
-        return true;
     case OP_V_SUBREV_F16:
-        if (native_f16_rne(x) && !in.omod) {
-            vhalf16(x, in, ir_binop(x.m, IR_FSUB, h16(x, in, 1), h16(x, in, 0)));
-            return true;
-        }
-        vhalf(x, in, x.fsub(h(x, in, 1), h(x, in, 0)));
+    case OP_V_MUL_F16: {
+        u32 i0 = in.op == OP_V_SUBREV_F16 ? 1u : 0u, i1 = 1u - i0;
+        IrBinOp op = in.op == OP_V_ADD_F16 ? IR_FADD : in.op == OP_V_MUL_F16 ? IR_FMUL : IR_FSUB;
+        if (native_f16_rne(x) && !in.omod)
+            vhalf16(x, in, ir_binop(x.m, op, h16(x, in, i0), h16(x, in, i1)));
+        else
+            vhalf(x, in, ir_binop(x.m, op, h(x, in, i0), h(x, in, i1)));
         return true;
-    case OP_V_MUL_F16:
-        if (native_f16_rne(x) && !in.omod) {
-            vhalf16(x, in, ir_binop(x.m, IR_FMUL, h16(x, in, 0), h16(x, in, 1)));
-            return true;
-        }
-        vhalf(x, in, x.fmul(h(x, in, 0), h(x, in, 1)));
-        return true;
+    }
     case OP_V_MAX_F16:
         vhalf(x, in, min_max(x, true, h(x, in, 0), h(x, in, 1)));
         return true;
@@ -2494,21 +2461,20 @@ static bool emit_vector(IrTranslator& x, const RdnaInst& in) {
         vhalf(x, in, min_max(x, false, h(x, in, 0), h(x, in, 1)));
         return true;
     case OP_V_FMA_F16:
-        if (native_f16_rne(x) && !in.omod) {
-            vhalf16(x, in, x.dx(DXOP_FMad, IR_F16, h16(x, in, 0), h16(x, in, 1), h16(x, in, 2)));
-            return true;
-        }
-        vhalf(x, in, x.fmad(h(x, in, 0), h(x, in, 1), h(x, in, 2)));
-        return true;
     case OP_V_FMAC_F16: {
-        IrVal d = dst_value(x, in);
-        if (native_f16_rne(x) && !in.omod) {
-            IrVal acc = u32_lo_to_f16(x, (in.op_sel & 8) ? x.lshri(d, 16u) : d);
-            vhalf16(x, in, x.dx(DXOP_FMad, IR_F16, h16(x, in, 0), h16(x, in, 1), acc));
-            return true;
+        bool f16 = native_f16_rne(x) && !in.omod;
+        IrVal c;
+        if (in.op == OP_V_FMA_F16) {
+            c = f16 ? h16(x, in, 2) : h(x, in, 2);
+        } else {
+            IrVal d = dst_value(x, in);
+            IrVal half_d = (in.op_sel & 8) ? x.lshri(d, 16u) : d; // the half op_sel bit 3 names
+            c = f16 ? u32_lo_to_f16(x, half_d) : x.f16tof32(half_d);
         }
-        IrVal acc = x.f16tof32((in.op_sel & 8) ? x.lshri(d, 16u) : d); // the half op_sel bit 3 names
-        vhalf(x, in, x.fmad(h(x, in, 0), h(x, in, 1), acc));
+        if (f16)
+            vhalf16(x, in, x.dx(DXOP_FMad, IR_F16, h16(x, in, 0), h16(x, in, 1), c));
+        else
+            vhalf(x, in, x.fmad(h(x, in, 0), h(x, in, 1), c));
         return true;
     }
     case OP_V_CVT_F16_U16:
@@ -2690,18 +2656,17 @@ static bool emit_vector(IrTranslator& x, const RdnaInst& in) {
         return true;
     case OP_V_PK_FMAC_F16: {
         IrVal a = pk_f16_pair(x, in, 0), b = pk_f16_pair(x, in, 1), d = dst_value(x, in);
-        if (native_f16_rne(x)) {
-            IrVal lo = f16_to_u32_lo(
-                x, x.dx(DXOP_FMad, IR_F16, u32_lo_to_f16(x, a), u32_lo_to_f16(x, b), u32_lo_to_f16(x, d)));
-            IrVal hi = f16_to_u32_lo(x, x.dx(DXOP_FMad, IR_F16, u32_lo_to_f16(x, x.lshri(a, 16u)),
-                                             u32_lo_to_f16(x, x.lshri(b, 16u)), u32_lo_to_f16(x, x.lshri(d, 16u))));
-            vwrite(x, in, x.bor(lo, x.shli(hi, 16u)));
-            return true;
+        bool f16 = native_f16_rne(x);
+        IrVal r[2];
+        for (u32 hi = 0; hi < 2; hi++) {
+            IrVal la = hi ? x.lshri(a, 16u) : a;
+            IrVal lb = hi ? x.lshri(b, 16u) : b;
+            IrVal ld = hi ? x.lshri(d, 16u) : d;
+            r[hi] = f16 ? f16_to_u32_lo(x, x.dx(DXOP_FMad, IR_F16, u32_lo_to_f16(x, la), u32_lo_to_f16(x, lb),
+                                                u32_lo_to_f16(x, ld)))
+                        : ti_f16_narrow(x, x.fmad(x.f16tof32(la), x.f16tof32(lb), x.f16tof32(ld)));
         }
-        IrVal lo = ti_f16_narrow(x, x.fmad(x.f16tof32(a), x.f16tof32(b), x.f16tof32(d)));
-        IrVal hi = ti_f16_narrow(x, 
-            x.fmad(x.f16tof32(x.lshri(a, 16u)), x.f16tof32(x.lshri(b, 16u)), x.f16tof32(x.lshri(d, 16u))));
-        vwrite(x, in, x.bor(lo, x.shli(hi, 16u)));
+        vwrite(x, in, x.bor(r[0], x.shli(r[1], 16u)));
         return true;
     }
     case OP_V_SWAP_B32: {
@@ -2772,58 +2737,35 @@ static bool emit_vop3p(IrTranslator& x, const RdnaInst& in) {
     case OP_V_PK_MAX_F16:
     case OP_V_PK_MIN_F16:
     case OP_V_PK_FMA_F16: {
-        if (native_f16_rne(x)) {
-            IrVal r[2];
-            for (u32 hi = 0; hi < 2; hi++) {
-                IrVal a = packed_half16(x, in, 0, hi), b = packed_half16(x, in, 1, hi);
-                switch (in.op) {
-                case OP_V_PK_ADD_F16:
-                    r[hi] = ir_binop(x.m, IR_FADD, a, b);
-                    break;
-                case OP_V_PK_MUL_F16:
-                    r[hi] = ir_binop(x.m, IR_FMUL, a, b);
-                    break;
-                case OP_V_PK_MAX_F16:
-                    r[hi] = x.dx(DXOP_FMax, IR_F16, a, b);
-                    break;
-                case OP_V_PK_MIN_F16:
-                    r[hi] = x.dx(DXOP_FMin, IR_F16, a, b);
-                    break;
-                default:
-                    r[hi] = x.dx(DXOP_FMad, IR_F16, a, b, packed_half16(x, in, 2, hi));
-                    break;
-                }
-                if (in.clamp)
-                    r[hi] = x.dx(DXOP_Saturate, IR_F16, r[hi]);
-                r[hi] = f16_to_u32_lo(x, r[hi]);
-            }
-            vwrite(x, in, x.bor(r[0], x.shli(r[1], 16u)));
-            return true;
-        }
+        bool f16 = native_f16_rne(x);
+        IrType ft = f16 ? IR_F16 : IR_F32;
         IrVal r[2];
         for (u32 hi = 0; hi < 2; hi++) {
-            IrVal a = packed_half(x, in, 0, hi), b = packed_half(x, in, 1, hi);
+            IrVal a = f16 ? packed_half16(x, in, 0, hi) : packed_half(x, in, 0, hi);
+            IrVal b = f16 ? packed_half16(x, in, 1, hi) : packed_half(x, in, 1, hi);
             switch (in.op) {
             case OP_V_PK_ADD_F16:
-                r[hi] = x.fadd(a, b);
+                r[hi] = ir_binop(x.m, IR_FADD, a, b);
                 break;
             case OP_V_PK_MUL_F16:
-                r[hi] = x.fmul(a, b);
+                r[hi] = ir_binop(x.m, IR_FMUL, a, b);
                 break;
             case OP_V_PK_MAX_F16:
-                r[hi] = x.fmax(a, b);
+                r[hi] = x.dx(DXOP_FMax, ft, a, b);
                 break;
             case OP_V_PK_MIN_F16:
-                r[hi] = x.fmin(a, b);
+                r[hi] = x.dx(DXOP_FMin, ft, a, b);
                 break;
             default:
-                r[hi] = x.fmad(a, b, packed_half(x, in, 2, hi));
+                r[hi] =
+                    x.dx(DXOP_FMad, ft, a, b, f16 ? packed_half16(x, in, 2, hi) : packed_half(x, in, 2, hi));
                 break;
             }
             if (in.clamp)
-                r[hi] = x.saturate(r[hi]);
+                r[hi] = x.dx(DXOP_Saturate, ft, r[hi]);
+            r[hi] = f16 ? f16_to_u32_lo(x, r[hi]) : ti_f16_narrow(x, r[hi]);
         }
-        vwrite(x, in, x.bor(ti_f16_narrow(x, r[0]), x.shli(ti_f16_narrow(x, r[1]), 16u)));
+        vwrite(x, in, x.bor(r[0], x.shli(r[1], 16u)));
         return true;
     }
     case OP_V_PK_LSHLREV_B16:

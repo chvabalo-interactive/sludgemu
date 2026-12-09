@@ -1024,10 +1024,7 @@ void test_shader_graphics() {
         gpu_release(p.gpu);
         return;
     }
-    D3D12_FEATURE_DATA_D3D12_OPTIONS4 o4 = {};
-    p.target.native_16bit =
-        SUCCEEDED(p.gpu.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, &o4, sizeof(o4))) &&
-        o4.Native16BitShaderOpsSupported != FALSE;
+    p.target.native_16bit = p.gpu.native16;
     DxcCreateInstanceProc create_compiler = dxc_entry(L"dxcompiler.dll");
     DxcCreateInstanceProc create_validator = dxc_entry(L"dxil.dll");
     if (!create_compiler || !create_validator ||

@@ -1799,7 +1799,8 @@ static void test_cfg_cleanup() {
     IrVal ops[1] = {i32c(0)};
     CHECK(!ir_dxop_invariant(m, DXOP_ThreadId, IR_VOID, ops, 1) && ir_error(m)); // not a memory read
 
-    // Bit-exact float properties, extreme icmp folds, (x | K) & M non-zero range, is_nan fold, UMin/select fold.
+    // Bit-exact float properties, extreme icmp folds, (x | K) & M non-zero range, is_nan fold, UMin/select
+    // fold.
     begin(m);
     IrVal tid = thread_id(m, 0);
     // Unsigned and signed extreme compares fold without a value range.
@@ -1840,7 +1841,8 @@ static void test_cfg_cleanup() {
     IrVal neg0_f = ir_const_f32(m, 0x80000000u);
     CHECK((ir_f32_props(m, neg0_f) & IR_F32_NEVER_NEG_ZERO) == 0);
     IrVal pos_f = ir_const_f32(m, 0x3F800000u);
-    CHECK((ir_f32_props(m, pos_f) & (IR_F32_NEVER_NAN | IR_F32_NEVER_INF | IR_F32_NONNEG | IR_F32_NEVER_ZERO)) ==
+    CHECK((ir_f32_props(m, pos_f) &
+           (IR_F32_NEVER_NAN | IR_F32_NEVER_INF | IR_F32_NONNEG | IR_F32_NEVER_ZERO)) ==
           (IR_F32_NEVER_NAN | IR_F32_NEVER_INF | IR_F32_NONNEG | IR_F32_NEVER_ZERO));
     IrVal abs_uf_bits = ir_binop(m, IR_AND, ir_cast(m, IR_BITCAST, IR_I32, uf), i32c(0x7FFFFFFFu));
     CHECK(ir_icmp(m, IR_ICMP_UGT, abs_uf_bits, i32c(0x7F800000u)) == ir_const_bool(m, false));

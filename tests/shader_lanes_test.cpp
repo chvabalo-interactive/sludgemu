@@ -1273,6 +1273,7 @@ static const u32 k_raw_view_bias_program[] = {
     0xf4200406, 0xfa000000, // s_buffer_load_dword s16, s[12:15], 0x0
     0xf4200446, 0xfa000010, // s_buffer_load_dword s17, s[12:15], 0x10
     0xf42004c6, 0x24000000, // s_buffer_load_dword s19, s[12:15], s18
+    0xf4280506, 0xfa000008, // s_buffer_load_dwordx4 s[20:23], s[12:15], 0x8 (straddles 16-byte end)
     0xbf8c0070,             // s_waitcnt vmcnt(0) lgkmcnt(0)
     0xe0701000, 0x80020402, // buffer_store_dword v4, v2, s[8:11], 0 offen
     0xe0701100, 0x80020502, // buffer_store_dword v5, v2, s[8:11], 0 offen offset:256
@@ -1288,6 +1289,14 @@ static const u32 k_raw_view_bias_program[] = {
     0xe0701900, 0x80020e02, // buffer_store_dword v14, v2, s[8:11], 0 offen offset:2304
     0x7e1c0213,             // v_mov_b32_e32 v14, s19
     0xe0701a00, 0x80020e02, // buffer_store_dword v14, v2, s[8:11], 0 offen offset:2560
+    0x7e1c0214,             // v_mov_b32_e32 v14, s20
+    0xe0701b00, 0x80020e02, // buffer_store_dword v14, v2, s[8:11], 0 offen offset:2816
+    0x7e1c0215,             // v_mov_b32_e32 v14, s21
+    0xe0701c00, 0x80020e02, // buffer_store_dword v14, v2, s[8:11], 0 offen offset:3072
+    0x7e1c0216,             // v_mov_b32_e32 v14, s22
+    0xe0701d00, 0x80020e02, // buffer_store_dword v14, v2, s[8:11], 0 offen offset:3328
+    0x7e1c0217,             // v_mov_b32_e32 v14, s23
+    0xe0701e00, 0x80020e02, // buffer_store_dword v14, v2, s[8:11], 0 offen offset:3584
     0x7e1e02ff, 0x00000077, // v_mov_b32_e32 v15, 0x77
     0xe0701000, 0x80030f03, // buffer_store_dword v15, v3, s[12:15], 0 offen
     0xe0701010, 0x80030f03, // buffer_store_dword v15, v3, s[12:15], 0 offen offset:16
@@ -1759,8 +1768,8 @@ static u32 loop_descriptor_expected(u32 r) {
 static u32 raw_view_bias_expected(u32 r, u32 i) {
     // The base's dword in region 15, and per region the dword after it read (-1: none, a zero).
     const u32 at = BIAS_VIEW_BIAS / 4;
-    static const s8 k_dword[11] = {0, 1, 3, -1, -1, 1, 2, 1, 0, -1, -1};
-    if (r < 11)
+    static const s8 k_dword[15] = {0, 1, 3, -1, -1, 1, 2, 1, 0, -1, -1, 2, 3, -1, -1};
+    if (r < 15)
         return k_dword[r] < 0 ? 0 : BIAS_PATTERN + at + (u32)k_dword[r];
     if (r == BIAS_VIEW_REGION)
         return i == at ? 0x77u : BIAS_PATTERN + i;

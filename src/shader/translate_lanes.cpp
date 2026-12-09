@@ -465,8 +465,7 @@ static bool exec_merge(ExecState& into, const ExecState& from, u32 block, u32 he
     }
     for (u32 r = 0; r < held_slots; r++)
         into.held[r] = merged_held(into.chain, old.chain, into.held[r], from.chain, from.held[r], joined);
-    return !same_chain(old.chain, into.chain) ||
-           memcmp(old.held, into.held, held_slots * sizeof(u32)) != 0;
+    return !same_chain(old.chain, into.chain) || memcmp(old.held, into.held, held_slots * sizeof(u32)) != 0;
 }
 
 // --- what instructions read and write ----------------------------------------------------------------
@@ -733,22 +732,21 @@ static bool forward(const Translator& t, LaneAnalysis& a) {
     ExecState* s = (ExecState*)malloc(sizeof(ExecState) * 2);
     u32* rpo = (u32*)malloc(p.block_count * sizeof(u32));
     u32* rpo_pos = (u32*)malloc(p.block_count * sizeof(u32));
-    u32* dfs_blk = (u32*)malloc(p.block_count * sizeof(u32));
+    u32* stk = (u32*)malloc(p.block_count * sizeof(u32)); // DFS stack, then loop-body reset stack
     u8* dfs_ci = (u8*)malloc(p.block_count);
-    u8* vis = (u8*)calloc(p.block_count, 1);
-    u8* reset_done = (u8*)calloc(p.block_count, 1);
+    u8* flags = (u8*)calloc(p.block_count, 1); // DFS visited, then loop-header reset_done
     u32* body_mark = (u32*)calloc(p.block_count, sizeof(u32));
-    u32* body_stk = (u32*)malloc(p.block_count * sizeof(u32));
-    if (!s || !rpo || !rpo_pos || !dfs_blk || !dfs_ci || !vis || !reset_done || !body_mark || !body_stk) {
+    auto cleanup = [&]() {
         free(s);
         free(rpo);
         free(rpo_pos);
-        free(dfs_blk);
+        free(stk);
         free(dfs_ci);
-        free(vis);
-        free(reset_done);
+        free(flags);
         free(body_mark);
-        free(body_stk);
+    };
+    if (!s || !rpo || !rpo_pos || !stk || !dfs_ci || !flags || !body_mark) {
+        cleanup();
         return false;
     }
     // Iterative DFS to build reverse postorder of blocks reachable from block 0.
@@ -757,19 +755,19 @@ static bool forward(const Translator& t, LaneAnalysis& a) {
     u32 rpo_count = 0;
     if (p.block_count > 0) {
         u32 sp = 0;
-        vis[0] = 1;
-        dfs_blk[sp] = 0;
+        flags[0] = 1;
+        stk[sp] = 0;
         dfs_ci[sp] = 0;
         sp++;
         while (sp > 0) {
-            u32 b = dfs_blk[sp - 1];
+            u32 b = stk[sp - 1];
             u8 ci = dfs_ci[sp - 1];
             if (ci < 2) {
                 dfs_ci[sp - 1] = (u8)(ci + 1);
                 s32 n = p.blocks[b].next[ci];
-                if (n >= 0 && !vis[n]) {
-                    vis[n] = 1;
-                    dfs_blk[sp] = (u32)n;
+                if (n >= 0 && !flags[n]) {
+                    flags[n] = 1;
+                    stk[sp] = (u32)n;
                     dfs_ci[sp] = 0;
                     sp++;
                 }
@@ -785,6 +783,7 @@ static bool forward(const Translator& t, LaneAnalysis& a) {
         }
         for (u32 i = 0; i < rpo_count; i++)
             rpo_pos[rpo[i]] = i;
+        memset(flags, 0, p.block_count);
     }
     ExecState& in = s[0];
     ExecState& state = s[1];
@@ -810,8 +809,8 @@ static bool forward(const Translator& t, LaneAnalysis& a) {
             if (!any || (a.reached[b] && same_state(in, a.entry[b], held_slots)))
                 continue;
             bool was_reached = a.reached[b];
-            bool had_join = was_reached && !a.entry[b].chain.all && current(a.entry[b].chain) == (JOIN_VERSION | b);
-            bool has_join = !in.chain.all && current(in.chain) == (JOIN_VERSION | b);
+            bool had_join = was_reached && current(a.entry[b].chain) == (JOIN_VERSION | b);
+            bool has_join = current(in.chain) == (JOIN_VERSION | b);
             a.entry[b] = in;
             a.reached[b] = true;
             settled = false;
@@ -819,7 +818,7 @@ static bool forward(const Translator& t, LaneAnalysis& a) {
             for (u32 i = p.blocks[b].first; i < p.blocks[b].end; i++)
                 exec_transfer(t, state, p.insts[i], i, held_slots);
             a.exit[b] = state;
-            if (was_reached && has_join && !had_join && !reset_done[b]) {
+            if (was_reached && has_join && !had_join && !flags[b]) {
                 u32 bsp = 0;
                 bool has_back = false;
                 mark_id++;
@@ -829,20 +828,21 @@ static bool forward(const Translator& t, LaneAnalysis& a) {
                         has_back = true;
                         if (pred != b && body_mark[pred] != mark_id) {
                             body_mark[pred] = mark_id;
-                            body_stk[bsp++] = pred;
+                            stk[bsp++] = pred;
                         }
                     }
                 }
                 if (has_back) {
-                    reset_done[b] = 1;
+                    flags[b] = 1;
                     while (bsp > 0) {
-                        u32 u = body_stk[--bsp];
+                        u32 u = stk[--bsp];
                         a.reached[u] = false;
                         for (u32 k = a.pred_first[u]; k < a.pred_first[u + 1]; k++) {
                             u32 pu = a.preds[k];
-                            if (pu != b && rpo_pos[pu] != ~0u && rpo_pos[pu] > oi && body_mark[pu] != mark_id) {
+                            if (pu != b && rpo_pos[pu] != ~0u && rpo_pos[pu] > oi &&
+                                body_mark[pu] != mark_id) {
                                 body_mark[pu] = mark_id;
-                                body_stk[bsp++] = pu;
+                                stk[bsp++] = pu;
                             }
                         }
                     }
@@ -851,15 +851,7 @@ static bool forward(const Translator& t, LaneAnalysis& a) {
         }
     }
     if (!settled) {
-        free(s);
-        free(rpo);
-        free(rpo_pos);
-        free(dfs_blk);
-        free(dfs_ci);
-        free(vis);
-        free(reset_done);
-        free(body_mark);
-        free(body_stk);
+        cleanup();
         return false;
     }
     // Snapshots of the chain around every instruction.
@@ -876,15 +868,7 @@ static bool forward(const Translator& t, LaneAnalysis& a) {
             a.chain_after[i] = at;
         }
     }
-    free(s);
-    free(rpo);
-    free(rpo_pos);
-    free(dfs_blk);
-    free(dfs_ci);
-    free(vis);
-    free(reset_done);
-    free(body_mark);
-    free(body_stk);
+    cleanup();
     return true;
 }
 
