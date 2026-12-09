@@ -228,6 +228,15 @@ void test_warm_pool() {
     CHECK(stopped.calls >= 1 && stopped.status[0] == WARM_MADE);
     CHECK(stopped.unflushed_calls >= 1 && stopped.unflushed_seen[0] == 1);
 
+    // Stopping early with stop_drain_ms > 0 drains the in-flight pipeline and closes cleanly (0 unflushed).
+    Outcomes drained = {};
+    WarmPool drain_pool = stop_pool;
+    drain_pool.stop_drain_ms = 10000;
+    drain_pool.context = &drained;
+    CHECK(warm_pool_run(drain_pool));
+    CHECK(drained.calls >= 1 && drained.status[0] == WARM_MADE);
+    CHECK(drained.unflushed_calls == 0);
+
     // Graphics pipelines (gpu/graphics_pipeline.h): made from their vertex and pixel programs and the
     // recipe's fixed state and formats; a missing pixel program is reported as such.
     IDxcBlob* vs = compile("float4 main(uint i : SV_VertexID) : SV_Position {\n"

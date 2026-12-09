@@ -91,6 +91,10 @@ struct WarmPool {
     void* context;
     u64 compile_commit_limit; // 0: no per-helper compile commit cap
     u32 recycle_ms; // 0: only recycle after `batch` pipelines; otherwise also recycle cleanly after this many ms of work
+    // 0: terminate active helpers immediately when `tick` returns false; > 0: stop handing out new entries
+    // and let in-flight compiles finish up to `stop_drain_ms` ms so helpers release their D3D12 device and
+    // flush driver disk caches cleanly before exit.
+    u32 stop_drain_ms;
     // On the calling thread: an entry previously reported WARM_MADE by a helper that later exited
     // uncleanly (terminated or crashed before a clean device release, so driver disk-cache entries may
     // not have flushed). Optional (nullptr: ignored).

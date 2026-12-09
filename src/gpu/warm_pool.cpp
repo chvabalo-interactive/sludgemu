@@ -271,6 +271,7 @@ struct Pool {
     bool any_ready; // a helper said hello
     bool broken;    // a helper couldn't start: no more are started
     bool stopping;  // stopped early (`tick`): helpers are ended, their entries left without an outcome
+    u64 stopping_at; // GetTickCount64 when `stopping` was entered
     HANDLE job;
     HANDLE write_event;
     // The most commit a helper took beyond its commit at hello (its peak): a helper makes one pipeline at
@@ -475,7 +476,7 @@ static void helper_gone(Pool* pool, Helper* h) {
 static void hand_next(Pool* pool, Helper* h) {
     const WarmPool& d = *pool->desc;
     bool time_up = h->given > 0 && d.recycle_ms && (GetTickCount64() - h->started_at >= d.recycle_ms);
-    if (!time_up && h->given < d.batch && pool->next < d.count) {
+    if (!pool->stopping && !time_up && h->given < d.batch && pool->next < d.count) {
         if (give(pool, h, pool->next)) {
             pool->next++;
             return;
@@ -546,7 +547,7 @@ static void on_reply(Pool* pool, Helper* h) {
 static void look_at(Pool* pool, Helper* h) {
     const WarmPool& d = *pool->desc;
     if (h->closing) {
-        u32 close_timeout = pool->stopping ? 5000 : d.silence_ms;
+        u32 close_timeout = pool->stopping ? (d.stop_drain_ms ? 10000u : 5000u) : d.silence_ms;
         if (WaitForSingleObject(h->process, 0) == WAIT_OBJECT_0 ||
             GetTickCount64() - h->since > close_timeout)
             end_helper(pool, h);
@@ -578,6 +579,14 @@ static void look_at(Pool* pool, Helper* h) {
                 return;
             }
         }
+    }
+    if (pool->stopping && d.stop_drain_ms && !h->stopped &&
+        GetTickCount64() - pool->stopping_at >= d.stop_drain_ms) {
+        // Draining helper still busy past stop_drain_ms: stop it now so startup stays bounded.
+        h->stopped = true;
+        h->terminated = true;
+        TerminateProcess(h->process, 1);
+        return;
     }
     if (GetTickCount64() - h->since > d.silence_ms && !h->stopped) {
         // Hung in the driver (or starting): stopped, which breaks the pipe; the next look reports it.
@@ -643,15 +652,28 @@ bool warm_pool_run(const WarmPool& desc) {
             if (pool->helpers[i].process)
                 events[count++] =
                     pool->helpers[i].closing ? pool->helpers[i].process : pool->helpers[i].read_event;
-        MsgWaitForMultipleObjects(count, events, FALSE, 100, QS_ALLINPUT);
+        DWORD wait_ms = (desc.silence_ms && desc.silence_ms < 100) ? desc.silence_ms : 100;
+        MsgWaitForMultipleObjects(count, events, FALSE, wait_ms, QS_ALLINPUT);
         for (u32 i = 0; i < processes; i++)
             if (pool->helpers[i].process)
                 look_at(pool, &pool->helpers[i]);
         if (!pool->stopping && desc.tick && !desc.tick(desc.context)) {
             pool->stopping = true;
+            pool->stopping_at = GetTickCount64();
             for (u32 i = 0; i < processes; i++) {
                 Helper* h = &pool->helpers[i];
-                if (h->process && !h->closing) {
+                if (!h->process || h->closing)
+                    continue;
+                if (desc.stop_drain_ms) {
+                    // Idle helpers close their pipes at once; busy ones finish their in-flight compile (up
+                    // to stop_drain_ms) and release their D3D12 device cleanly so driver caches flush.
+                    if (h->ready && h->current == NO_ENTRY) {
+                        CancelIoEx(h->pipe, &h->read);
+                        close_handle(&h->pipe);
+                        h->closing = true;
+                        h->since = pool->stopping_at;
+                    }
+                } else {
                     h->terminated = true;
                     TerminateProcess(h->process, 1);
                 }

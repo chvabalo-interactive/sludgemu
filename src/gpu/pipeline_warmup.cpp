@@ -17,21 +17,24 @@
 #include "gpu/static_samplers.h"
 #include "gpu/warm_pool.h"
 
-#define WARM_BATCH           40 // pipelines per helper: then it ends, giving back the compiler's memory
-#define WARM_SILENCE_MS      (120 * 1000) // a helper this long on one pipeline is taken for hung
-#define WARM_RECYCLE_MS      (20 * 1000) // cleanly recycle helpers periodically so driver caches flush
-#define WARM_STUB_MAX_BYTES  4096u       // small cache-key stubs dropped if a helper dies before flushing
-#define WARM_SHOW_AFTER_MS   1000
+#define WARM_BATCH                40          // pipelines per helper: then it ends, giving back the compiler's memory
+#define WARM_SILENCE_MS           (120 * 1000) // a helper this long on one pipeline is taken for hung
+#define WARM_RECYCLE_MS           (30 * 1000) // cleanly recycle helpers periodically so driver caches flush
+#define WARM_STOP_DRAIN_MS        (25 * 1000) // let in-flight helpers finish and flush caches on timeout stop
+#define WARM_STUB_MAX_BYTES       4096u       // small cache-key stubs dropped if a helper dies before flushing
+#define WARM_SHOW_AFTER_MS        1000
 // The longest the title waits for the warm-up. After a translator change every pipeline is new to the driver,
 // which takes about an hour on a laptop to make them all: past this the title starts, making what it needs
 // itself, and the next run's warm-up goes on with the rest. Pipelines earlier runs dispatched go first
 // (book_warm_order), so the wait is spent on those the title is known to need.
-#define WARM_TITLE_WAIT_MS (180 * 1000)
-#define WARM_COMMIT_HEADROOM GiB(4) // the largest pipelines take the driver about a gigabyte each
+#define WARM_TITLE_WAIT_MS        (180 * 1000)
+#define WARM_COMMIT_HEADROOM      GiB(3) // keep 3 GiB RAM & commit free before starting another helper
 #define WARM_COMPILE_COMMIT_LIMIT GiB(3) // cap runaway driver shader compiles in a helper process
-// RAM per helper: as much as its compile may grow to (WARM_COMPILE_COMMIT_LIMIT), as driver compiles of
-// large pipelines take gigabytes each.
-#define WARM_MEMORY_PER_HELPER WARM_COMPILE_COMMIT_LIMIT
+// Estimated steady-state RAM per helper: compute helpers average ~0.75-1.15 GiB WS (capped at 3 GiB by
+// WARM_COMPILE_COMMIT_LIMIT and gated live by WARM_COMMIT_HEADROOM); 2 GiB caps compute warm-up at ~3 helpers
+// on 16 GiB hosts to avoid AMD driver contention; graphics helpers use less (~0.4-0.6 GiB).
+#define WARM_MEMORY_PER_HELPER_COMPUTE  GiB(2)
+#define WARM_MEMORY_PER_HELPER_GRAPHICS GiB(1)
 
 // What became of one phase's pipelines.
 struct WarmCounts {
@@ -200,8 +203,10 @@ static void on_done(void* context, u32 index, WarmStatus status, u32 ms) {
         // The helper's device was lost or out of memory: nothing known about the pipeline, tried again
         // next run (a new helper goes on with the rest).
         if (c.later++ == 0)
-            LOG_W("gpu", "pipeline warm-up: a helper process lost its device or ran out of memory; its "
-                         "pipeline is tried again next run");
+            LOG_W("gpu",
+                  "pipeline warm-up: a helper process lost its device or ran out of memory on %016llx "
+                  "(program %016llx); its pipeline is tried again next run",
+                  (unsigned long long)id, (unsigned long long)program);
     } else if (status == WARM_NO_PROGRAM) {
         // Not in the shader cache (deleted, or never stored): the title translates it again, and later
         // runs try again.
@@ -597,6 +602,7 @@ static void run_pool(Warmup* w, const wchar_t* exe_path, u32 count, u32 processe
     pool.commit_headroom = WARM_COMMIT_HEADROOM;
     pool.compile_commit_limit = commit_limit;
     pool.recycle_ms = WARM_RECYCLE_MS;
+    pool.stop_drain_ms = WARM_STOP_DRAIN_MS;
     pool.done = on_done;
     pool.tick = on_tick;
     pool.unflushed = on_unflushed;
@@ -643,18 +649,18 @@ static bool run_phase(Warmup* w, ID3D12Device* device, const wchar_t* exe_path, 
     if (!listed)
         return !w->closed;
 
-    // As many helpers as shader workers: nothing else runs before the title. At most one per
-    // WARM_MEMORY_PER_HELPER of the RAM available now, less a quarter of all RAM kept for the system and
-    // other programs: the longest go first, so the first helpers all start on the largest pipelines together,
-    // and the memory check only holds back helpers not started yet.
+    // As many helpers as shader workers: nothing else runs before the title. Bounded by per-phase
+    // steady-state RAM per helper over available RAM less a quarter kept for the system, with live
+    // WARM_COMMIT_HEADROOM gating in warm_pool_run() before each helper starts.
     ShaderSchedule schedule = shader_programs_schedule();
     u32 processes = schedule.workers;
     MEMORYSTATUSEX memory = {sizeof(memory)};
     if (GlobalMemoryStatusEx(&memory)) {
         u64 reserve = memory.ullTotalPhys / 4;
         u64 spare = memory.ullAvailPhys > reserve ? memory.ullAvailPhys - reserve : 0;
-        if (spare / WARM_MEMORY_PER_HELPER < processes)
-            processes = (u32)(spare / WARM_MEMORY_PER_HELPER);
+        u64 per_helper = w->graphics ? WARM_MEMORY_PER_HELPER_GRAPHICS : WARM_MEMORY_PER_HELPER_COMPUTE;
+        if (spare / per_helper < processes)
+            processes = (u32)(spare / per_helper);
     }
     if (processes > count)
         processes = count;

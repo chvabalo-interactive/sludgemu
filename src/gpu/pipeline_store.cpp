@@ -438,8 +438,10 @@ HRESULT pipeline_store_make(u64 key, const PipelineDigest& digest,
                 *origin = PIPELINE_FROM_STORE;
                 return hr;
             }
-            // Out of memory says nothing about the blob; the caller tries again later.
-            if (hr == E_OUTOFMEMORY)
+            // Out of memory or a lost/reset device says nothing about the blob: never delete valid cached
+            // pipelines or try to recompile on a dead device.
+            if (hr == E_OUTOFMEMORY || hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_HUNG ||
+                hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR)
                 return hr;
             // The driver changed in a way its fingerprint missed, or the description doesn't match what
             // the blob was made from: compiled again, and kept anew.
