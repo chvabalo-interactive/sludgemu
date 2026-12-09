@@ -251,21 +251,24 @@ static struct {
 
 static u32 s_download_before[GPU_TILE_SIZE / 4]; // under g_pt.download_lock
 
-// Busiest regions, a profiling report (scans and queries per note: only while profiling).
+// Busiest regions, a profiling report (hashed open addressing: only while profiling).
 static void hot_note(HotRegion* tbl, u64 va, u64 key, u32 route, u32 wait_ms) {
     if (!prof_enabled())
         return;
     u64 reg = va & ~0xFFFFFull;
+    u32 start = (u32)((reg >> 20) * 0x9e3779b9u) & (HOT_BUCKETS - 1);
     u32 empty = HOT_BUCKETS;
-    for (u32 i = 0; i < HOT_BUCKETS; i++) {
+    for (u32 k = 0; k < HOT_BUCKETS; k++) {
+        u32 i = (start + k) & (HOT_BUCKETS - 1);
         if (tbl[i].count) {
             if (tbl[i].region == reg) {
                 tbl[i].count++;
                 tbl[i].wait_ms += wait_ms;
                 return;
             }
-        } else if (empty == HOT_BUCKETS) {
+        } else {
             empty = i;
+            break;
         }
     }
     if (empty < HOT_BUCKETS) {
@@ -1008,13 +1011,14 @@ bool gpu_translate_reach(u64 address, u64 reach, GpuAccess access, GpuAddress* o
     return true;
 }
 
-bool gpu_translate_current(u64 address, u64 size, GpuAddress* out, bool* out_page_table) {
+bool gpu_translate_current(u64 address, u64 size, GpuAddress* out, bool* out_page_table, bool allow_ro_pt) {
     if (out_page_table)
         *out_page_table = false;
     size = size ? size : 1;
     u64 index = address >> PT_SEGMENT_SHIFT;
     bool any_writable = false;
     bool all_mapped = false;
+    bool any_dirty = false;
     if (g_pt.live && index < PT_MAX_SEGMENTS &&
         address + size <= (index << PT_SEGMENT_SHIFT) + PT_SEGMENT_SIZE) {
         u64 segment_base = index << PT_SEGMENT_SHIFT;
@@ -1030,14 +1034,29 @@ bool gpu_translate_current(u64 address, u64 size, GpuAddress* out, bool* out_pag
                 any_writable = true;
                 break;
             }
-            if (!page_ready(entry, GPU_READ))
+            if (!page_ready(entry, GPU_READ)) {
                 all_mapped = false;
+            } else {
+                u32 tile = pt_entry_tile(entry);
+                if (tile != GPU_NO_TILE) {
+                    u64 key = g_pt.tile_owner[tile];
+                    const Unit* u = key ? unit_of(key) : nullptr;
+                    if (u) {
+                        if (u->flags & (UNIT_WRITABLE | UNIT_TAKEN)) {
+                            any_writable = true;
+                            break;
+                        }
+                        if (u->flags & (UNIT_DIRTY | UNIT_FRESH | UNIT_LISTED))
+                            any_dirty = true;
+                    }
+                }
+            }
         }
         if (!any_writable && !all_mapped)
             any_writable = range_tiled_writable(address, size);
         ReleaseSRWLockShared(&g_pt.lock);
     }
-    if (any_writable || all_mapped)
+    if (any_writable || (allow_ro_pt && all_mapped && !any_dirty))
         return gpu_translate(address, size, GPU_READ, out, out_page_table);
     // A window would back frames nothing has written (and pin them for the GPU) only to read zeros: the
     // caller reads title memory itself, taking zeros for them (see mem_any_pending). Nor does it open a
@@ -1762,6 +1781,31 @@ static u64 prepare_units(u64* work_ticks, u64* diff_ticks) {
     return bytes;
 }
 
+static int compare_uploads_by_tile(const void* a, const void* b) {
+    u32 ta = ((const Upload*)a)->tile;
+    u32 tb = ((const Upload*)b)->tile;
+    return ta < tb ? -1 : ta > tb ? 1 : 0;
+}
+
+static void sort_uploads_by_tile() {
+    u32 n = s_uploads.count;
+    if (n <= 1)
+        return;
+    if (n <= 32) {
+        for (u32 i = 1; i < n; i++) {
+            Upload key = s_uploads.items[i];
+            u32 j = i;
+            while (j > 0 && s_uploads.items[j - 1].tile > key.tile) {
+                s_uploads.items[j] = s_uploads.items[j - 1];
+                j--;
+            }
+            s_uploads.items[j] = key;
+        }
+    } else {
+        qsort(s_uploads.items, n, sizeof(Upload), compare_uploads_by_tile);
+    }
+}
+
 static bool record_upload_slice(ID3D12GraphicsCommandList* list, u32 start, u32 end, u64 slice_bytes,
                                 u64* alloc_ticks, u64* copy_ticks) {
     if (start >= end)
@@ -2042,6 +2086,7 @@ static void flush_locked() {
     u64 work_ticks = 0, diff_ticks = 0, alloc_ticks = 0, copy_ticks = 0, begin_ticks = 0, exec_ticks = 0;
     u64 rec_t0 = prof ? prof_now_qpc() : 0;
     u64 total_bytes = prepare_units(prof ? &work_ticks : nullptr, prof ? &diff_ticks : nullptr);
+    sort_uploads_by_tile();
     u32 upload_pos = 0;
     if (total_bytes > PT_STAGING_CHUNK) {
         // Large upload bursts stream through <= 32 MiB copy lists so g_pt.staging stays within soft_cap

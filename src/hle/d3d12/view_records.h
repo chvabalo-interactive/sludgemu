@@ -149,6 +149,9 @@ void view_records_unreserve(ViewRecords* t, u32 index);
 // references any more (a slot the title copied a marker into, then copied through the API); false if the
 // record is gone. Lock-free unless the record is unreferenced.
 bool view_records_add_ref(ViewRecords* t, u64 id);
+// Takes `count` references to the live record `id` names in one atomic op; false if the record is gone.
+// Lock-free unless the record is unreferenced.
+bool view_records_add_ref_n(ViewRecords* t, u64 id, u32 count);
 
 // Drops a reference (0: none). The last one starts the record's grace period. Lock-free.
 void view_records_release(ViewRecords* t, u64 id);

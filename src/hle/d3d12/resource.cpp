@@ -139,6 +139,7 @@ static struct {
     volatile s64 target_hits;
     volatile s64 host_hits;
     volatile s64 cache_hits;
+    volatile s64 hit_mip_dn;
     volatile s64 misses;
     volatile s64 miss_diff_mip_up;
     volatile s64 miss_diff_mip_dn;
@@ -156,17 +157,18 @@ static struct {
 
 static void log_placed_stats() {
     LOG_I("d3d12",
-          "placed texture stats: calls=%lld target=%lld host=%lld hit=%lld miss=%lld "
+          "placed texture stats: calls=%lld target=%lld host=%lld hit=%lld(dn=%lld) miss=%lld "
           "(diff_mip_up=%lld diff_mip_dn=%lld diff_desc=%lld) create(small=%lld res=%lld comm=%lld) "
           "lookup=%.1fms create=%.1fms slots=%.1fms d3d_small=%.1fms d3d_res=%.1fms",
           (long long)g_placed_stats.calls, (long long)g_placed_stats.target_hits,
           (long long)g_placed_stats.host_hits, (long long)g_placed_stats.cache_hits,
-          (long long)g_placed_stats.misses, (long long)g_placed_stats.miss_diff_mip_up,
-          (long long)g_placed_stats.miss_diff_mip_dn, (long long)g_placed_stats.miss_same_addr_diff_desc,
-          (long long)g_placed_stats.create_small, (long long)g_placed_stats.create_reserved,
-          (long long)g_placed_stats.create_committed, (double)g_placed_stats.lookup_us / 1000.0,
-          (double)g_placed_stats.create_us / 1000.0, (double)g_placed_stats.slots_us / 1000.0,
-          (double)g_placed_stats.d3d_small_us / 1000.0, (double)g_placed_stats.d3d_res_us / 1000.0);
+          (long long)g_placed_stats.hit_mip_dn, (long long)g_placed_stats.misses,
+          (long long)g_placed_stats.miss_diff_mip_up, (long long)g_placed_stats.miss_diff_mip_dn,
+          (long long)g_placed_stats.miss_same_addr_diff_desc, (long long)g_placed_stats.create_small,
+          (long long)g_placed_stats.create_reserved, (long long)g_placed_stats.create_committed,
+          (double)g_placed_stats.lookup_us / 1000.0, (double)g_placed_stats.create_us / 1000.0,
+          (double)g_placed_stats.slots_us / 1000.0, (double)g_placed_stats.d3d_small_us / 1000.0,
+          (double)g_placed_stats.d3d_res_us / 1000.0);
 }
 
 static void maybe_report_placed_stats() {
@@ -1479,6 +1481,21 @@ static u32 placed_first_mip(const D3D12_RESOURCE_DESC1& desc, u32 wanted) {
     return k;
 }
 
+// Only reuse a finer-mip placed texture for a coarser view when it is already materialized as a
+// small (<= 64 KiB tile-pool-slotted), single-slice texture confined to a single 64 KiB physical page.
+// Reusing a reserved texture for a coarser mip pins its multi-MiB fine-mip VRAM tiles and write
+// watches after the title demotes and recycles those fine-mip pages.
+static bool small_reusable_for_coarser_mip(const ConsoleResource* r) {
+    if (!*(ID3D12Resource* const volatile*)&r->texture)
+        return false;
+    if (r->reserved || r->target || !r->slots.count || r->desc.DepthOrArraySize > 1)
+        return false;
+    u64 sz = r->sync_size;
+    if (!sz || sz > GPU_TILE_SIZE)
+        return false;
+    return ((r->gpu_address ^ (r->gpu_address + sz - 1)) >> 16) == 0;
+}
+
 ConsoleResource* console_placed_texture(u64 gpu_address, const D3D12_RESOURCE_DESC1& desc, u32 wanted_first_mip,
                                         DXGI_FORMAT view_format) {
     if (!gpu_address)
@@ -1513,6 +1530,10 @@ ConsoleResource* console_placed_texture(u64 gpu_address, const D3D12_RESOURCE_DE
     bool saw_diff_mip_up = false;
     bool saw_diff_mip_dn = false;
     bool saw_same_addr_diff_desc = false;
+    ConsoleResource* best = nullptr;
+    bool exact = false;
+    ConsoleResource* to_release[8];
+    u32 rel_n = 0;
     AcquireSRWLockShared(&g_placed.lock);
     if (g_placed.buckets) {
         for (ConsoleResource* r = g_placed.buckets[placed_hash(gpu_address, g_placed.bucket_mask)]; r;
@@ -1525,24 +1546,27 @@ ConsoleResource* console_placed_texture(u64 gpu_address, const D3D12_RESOURCE_DE
             }
             // One being destroyed (its last slot was just rewritten) is left to go.
             if (same_texture(r, desc, desc_swizzle)) {
-                if (r->first_mip == first_mip && console_try_add_ref(r)) {
-                    ReleaseSRWLockShared(&g_placed.lock);
-                    // A new view may follow new contents in the memory, unless GPU copies wrote the texture: its
-                    // memory holds what was there before them (texture_sync_host_written).
-                    if (!r->host_written)
-                        texture_sync_mark_resource(r, TEX_MARK_PLACED, true);
-                    if (prof) {
-                        InterlockedIncrement64(&g_placed_stats.cache_hits);
-                        InterlockedAdd64(&g_placed_stats.lookup_us, (s64)prof_qpc_to_us(prof_now_qpc() - t0));
-                        maybe_report_placed_stats();
+                if (r->first_mip == first_mip) {
+                    if ((!best || rel_n < ARRAY_COUNT(to_release)) && console_try_add_ref(r)) {
+                        if (best)
+                            to_release[rel_n++] = best;
+                        best = r;
+                        exact = true;
+                        break;
                     }
-                    return r;
-                }
-                if (prof) {
-                    if (first_mip < r->first_mip)
-                        saw_diff_mip_up = true;
-                    else if (first_mip > r->first_mip)
+                } else if (r->first_mip < first_mip) {
+                    if (small_reusable_for_coarser_mip(r)) {
+                        if ((!best || r->first_mip > best->first_mip) &&
+                            (!best || rel_n < ARRAY_COUNT(to_release)) && console_try_add_ref(r)) {
+                            if (best)
+                                to_release[rel_n++] = best;
+                            best = r;
+                        }
+                    } else if (prof) {
                         saw_diff_mip_dn = true;
+                    }
+                } else if (prof) {
+                    saw_diff_mip_up = true;
                 }
             } else if (prof) {
                 saw_same_addr_diff_desc = true;
@@ -1550,15 +1574,32 @@ ConsoleResource* console_placed_texture(u64 gpu_address, const D3D12_RESOURCE_DE
         }
     }
     ReleaseSRWLockShared(&g_placed.lock);
+    for (u32 i = 0; i < rel_n; i++)
+        console_release(to_release[i]);
+    if (best) {
+        // A new view may follow new contents in the memory, unless GPU copies wrote the texture: its
+        // memory holds what was there before them (texture_sync_host_written).
+        if (!best->host_written)
+            texture_sync_mark_resource(best, TEX_MARK_PLACED, true);
+        if (prof) {
+            if (exact)
+                InterlockedIncrement64(&g_placed_stats.cache_hits);
+            else
+                InterlockedIncrement64(&g_placed_stats.hit_mip_dn);
+            InterlockedAdd64(&g_placed_stats.lookup_us, (s64)prof_qpc_to_us(prof_now_qpc() - t0));
+            maybe_report_placed_stats();
+        }
+        return best;
+    }
 
     u64 t1 = prof ? prof_now_qpc() : 0;
     if (prof) {
         InterlockedAdd64(&g_placed_stats.lookup_us, (s64)prof_qpc_to_us(t1 - t0));
         InterlockedIncrement64(&g_placed_stats.misses);
-        if (saw_diff_mip_dn)
-            InterlockedIncrement64(&g_placed_stats.miss_diff_mip_dn);
-        else if (saw_diff_mip_up)
+        if (saw_diff_mip_up)
             InterlockedIncrement64(&g_placed_stats.miss_diff_mip_up);
+        else if (saw_diff_mip_dn)
+            InterlockedIncrement64(&g_placed_stats.miss_diff_mip_dn);
         else if (saw_same_addr_diff_desc)
             InterlockedIncrement64(&g_placed_stats.miss_same_addr_diff_desc);
     }
@@ -1584,23 +1625,43 @@ ConsoleResource* console_placed_texture(u64 gpu_address, const D3D12_RESOURCE_DE
                                           D3D12_BARRIER_LAYOUT_COMMON, nullptr, first_mip, true,
                                           info.SizeInBytes, desc_swizzle);
 
+    best = nullptr;
+    rel_n = 0;
     AcquireSRWLockExclusive(&g_placed.lock);
     if (g_placed.buckets) {
         for (ConsoleResource* r = g_placed.buckets[placed_hash(gpu_address, g_placed.bucket_mask)]; r;
              r = r->placed_next) {
-            if (r->gpu_address == gpu_address && same_texture(r, desc, desc_swizzle) &&
-                r->first_mip == first_mip && console_try_add_ref(r)) {
-                ReleaseSRWLockExclusive(&g_placed.lock);
-                console_release(fresh);
-                if (!r->host_written)
-                    texture_sync_mark_resource(r, TEX_MARK_PLACED, true);
-                if (prof) {
-                    InterlockedAdd64(&g_placed_stats.create_us, (s64)prof_qpc_to_us(prof_now_qpc() - t1));
-                    maybe_report_placed_stats();
+            if (r->gpu_address == gpu_address && same_texture(r, desc, desc_swizzle)) {
+                if (r->first_mip == first_mip) {
+                    if ((!best || rel_n < ARRAY_COUNT(to_release)) && console_try_add_ref(r)) {
+                        if (best)
+                            to_release[rel_n++] = best;
+                        best = r;
+                        break;
+                    }
+                } else if (r->first_mip < first_mip && small_reusable_for_coarser_mip(r)) {
+                    if ((!best || r->first_mip > best->first_mip) &&
+                        (!best || rel_n < ARRAY_COUNT(to_release)) && console_try_add_ref(r)) {
+                        if (best)
+                            to_release[rel_n++] = best;
+                        best = r;
+                    }
                 }
-                return r;
             }
         }
+    }
+    if (best) {
+        ReleaseSRWLockExclusive(&g_placed.lock);
+        for (u32 i = 0; i < rel_n; i++)
+            console_release(to_release[i]);
+        console_release(fresh);
+        if (!best->host_written)
+            texture_sync_mark_resource(best, TEX_MARK_PLACED, true);
+        if (prof) {
+            InterlockedAdd64(&g_placed_stats.create_us, (s64)prof_qpc_to_us(prof_now_qpc() - t1));
+            maybe_report_placed_stats();
+        }
+        return best;
     }
     if ((!g_placed.buckets || g_placed.count >= g_placed.bucket_mask + 1) && !placed_grow_locked() &&
         !g_placed.buckets) {

@@ -56,8 +56,11 @@ void gpu_page_tables_release();
 // Where the GPU reads [address, address + size) as it is now: through the page tables if they hold any
 // of it (GPU work may have written their copy), else through a window over title memory if it is one
 // block of it, nothing in it is pending (mem_any_pending) and, for physical memory, its chunk's window
-// is already open. False otherwise (the caller reads title memory itself). For texture uploads.
-bool gpu_translate_current(u64 address, u64 size, GpuAddress* out, bool* out_page_table = nullptr);
+// is already open. False otherwise (the caller reads title memory itself). When `allow_ro_pt` is false,
+// read-only (never GPU-written) page-table tiles are skipped in favour of open windows or caller staging.
+// For texture uploads.
+bool gpu_translate_current(u64 address, u64 size, GpuAddress* out, bool* out_page_table = nullptr,
+                           bool allow_ro_pt = true);
 
 // Whether any page of [address, address + size) could have been written by GPU work via page tables
 // (PT_ENTRY_WRITABLE / UNIT_WRITABLE) or a GPU window (on this address or an alias of its frames).

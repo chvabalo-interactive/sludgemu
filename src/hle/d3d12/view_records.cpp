@@ -330,7 +330,9 @@ static ViewRecord* named(ViewRecords* t, u64 id) {
     return r->generation == generation && r->state == VIEW_RECORD_LIVE ? r : nullptr;
 }
 
-bool view_records_add_ref(ViewRecords* t, u64 id) {
+bool view_records_add_ref_n(ViewRecords* t, u64 id, u32 count) {
+    if (!count)
+        return true;
     ViewRecord* r = named(t, id);
     if (!r)
         return false;
@@ -339,7 +341,7 @@ bool view_records_add_ref(ViewRecords* t, u64 id) {
         long refs = r->refs;
         if (refs <= 0)
             break;
-        if (InterlockedCompareExchange(&r->refs, refs + 1, refs) == refs) {
+        if (InterlockedCompareExchange(&r->refs, refs + (long)count, refs) == refs) {
             touch(t, r);
             return true;
         }
@@ -348,11 +350,15 @@ bool view_records_add_ref(ViewRecords* t, u64 id) {
     AcquireSRWLockShared(&t->lock);
     r = named(t, id);
     if (r) {
-        InterlockedIncrement(&r->refs);
+        InterlockedExchangeAdd(&r->refs, (long)count);
         touch(t, r);
     }
     ReleaseSRWLockShared(&t->lock);
     return r != nullptr;
+}
+
+bool view_records_add_ref(ViewRecords* t, u64 id) {
+    return view_records_add_ref_n(t, id, 1);
 }
 
 void view_records_release_n(ViewRecords* t, u64 id, u32 count) {

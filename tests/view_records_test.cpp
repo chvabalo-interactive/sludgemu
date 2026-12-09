@@ -346,9 +346,57 @@ static void test_key_descriptions() {
     CHECK(!same_uav_key(u, v));
 }
 
+static void test_add_ref_n() {
+    ViewRecords t;
+    view_records_init(&t);
+    u64 now = 1000;
+    CHECK(view_records_tick(&t, now));
+
+    ViewKey a = key_of(101);
+    u64 id = make(&t, a);
+    const ViewRecord* r = view_records_use(&t, id);
+    CHECK(r && r->refs == 1);
+
+    // Zero count is a no-op returning true.
+    CHECK(view_records_add_ref_n(&t, id, 0) && r->refs == 1);
+
+    // Multi-ref add on live record (lock-free path), then full release via release_n.
+    CHECK(view_records_add_ref_n(&t, id, 5) && r->refs == 6);
+    view_records_release_n(&t, id, 6);
+    CHECK(r->refs == 0 && r->listed == 1);
+
+    // Resurrection from refs == 0 during grace period via add_ref_n.
+    for (u32 e = 1; e < VIEW_RECORD_GRACE_EPOCHS; e++) {
+        now += VIEW_RECORD_EPOCH_MS;
+        CHECK(view_records_tick(&t, now));
+    }
+    CHECK(view_records_add_ref_n(&t, id, 3) && r->refs == 3);
+
+    // Stays alive past grace epochs while referenced.
+    for (u32 e = 0; e <= VIEW_RECORD_GRACE_EPOCHS + 2; e++) {
+        now += VIEW_RECORD_EPOCH_MS;
+        CHECK(view_records_tick(&t, now));
+    }
+    CHECK(view_records_use(&t, id) == r && r->refs == 3);
+
+    // Release all 3 refs and let grace period expire -> record dies.
+    view_records_release_n(&t, id, 3);
+    CHECK(r->refs == 0);
+    for (u32 e = 0; e < VIEW_RECORD_GRACE_EPOCHS; e++) {
+        now += VIEW_RECORD_EPOCH_MS;
+        CHECK(view_records_tick(&t, now));
+    }
+    CHECK(view_records_use(&t, id) == nullptr);
+    CHECK(!view_records_add_ref_n(&t, id, 2));
+    CHECK(!view_records_add_ref_n(&t, 0, 2));
+
+    view_records_free(&t);
+}
+
 void test_view_records() {
     test_key_descriptions();
     test_dedup_and_references();
+    test_add_ref_n();
     test_grace_and_recycling();
     test_taken_again_restarts_grace();
     test_listing();

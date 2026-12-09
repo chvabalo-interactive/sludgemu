@@ -69,6 +69,8 @@ struct SyncStats {
     u64 subresources;
     u64 staged_bytes;
     u64 direct_bytes;
+    u64 direct_pt_loads;
+    u64 direct_win_loads;
     u64 placed_skipped;
 };
 
@@ -579,16 +581,18 @@ static void log_sync_stats(const SyncReportSnapshot& s) {
     u64 d_subs = a.subresources - b.subresources;
     u64 d_staged = (a.staged_bytes - b.staged_bytes) >> 20;
     u64 d_direct = (a.direct_bytes - b.direct_bytes) >> 20;
+    u64 d_dir_pt = a.direct_pt_loads - b.direct_pt_loads;
+    u64 d_dir_win = a.direct_win_loads - b.direct_win_loads;
     u64 d_plc_skip = a.placed_skipped - b.placed_skipped;
     LOG_I("d3d12",
           "texture sync, last %.0f s: batches=%llu (cap64=%llu), loads=%llu (res=%llu lin=%llu subs=%llu), "
-          "staged=%llu MiB direct=%llu MiB, plc_skip=%llu; "
+          "staged=%llu MiB direct=%llu MiB (dir_pt=%llu dir_win=%llu), plc_skip=%llu; "
           "marks_new(add/map/dev/wat/plc/mip/cpu=%llu/%llu/%llu/%llu/%llu/%llu/%llu); "
           "up_rsn(add/map/dev/wat/plc/mip/cpu=%llu/%llu/%llu/%llu/%llu/%llu/%llu)",
           (double)s.ms / 1000.0, (unsigned long long)d_batches, (unsigned long long)d_cap64,
           (unsigned long long)(d_loads + d_lin), (unsigned long long)d_res, (unsigned long long)d_lin,
           (unsigned long long)d_subs, (unsigned long long)d_staged, (unsigned long long)d_direct,
-          (unsigned long long)d_plc_skip,
+          (unsigned long long)d_dir_pt, (unsigned long long)d_dir_win, (unsigned long long)d_plc_skip,
           (unsigned long long)(a.marks_new[TEX_MARK_ADD] - b.marks_new[TEX_MARK_ADD]),
           (unsigned long long)(a.marks_new[TEX_MARK_MAP] - b.marks_new[TEX_MARK_MAP]),
           (unsigned long long)(a.marks_new[TEX_MARK_DEV] - b.marks_new[TEX_MARK_DEV]),
@@ -1683,7 +1687,7 @@ static bool plan_copy_from_title_memory(ConsoleResource* r, u64 size, TextureUpl
     bool unrestricted = unrestricted_copy_pitch();
     GpuAddress window;
     bool is_pt = false;
-    if (!gpu_translate_current(r->gpu_address, size, &window, &is_pt))
+    if (!gpu_translate_current(r->gpu_address, size, &window, &is_pt, false))
         return false; // not one block of memory for the GPU
     for (u32 m = r->first_mip; m < layout.mip_levels; m++) {
         u64 at = window.offset + p.base_offset + p.mips[m].offset;
@@ -1696,8 +1700,13 @@ static bool plan_copy_from_title_memory(ConsoleResource* r, u64 size, TextureUpl
     ID3D12Resource* texture = console_resource_desktop(r, &unused, GPU_READ);
     if (!texture || sources->count + 2 >= TEXTURE_UPLOAD_SOURCES)
         return false;
-    if (used_pt && is_pt)
-        *used_pt = true;
+    if (is_pt) {
+        if (used_pt)
+            *used_pt = true;
+        g_sync.stats.direct_pt_loads++;
+    } else {
+        g_sync.stats.direct_win_loads++;
+    }
     keep_source(sources, window.buffer);
     keep_source(sources, texture);
     u32 first = *mips_count;
@@ -2980,8 +2989,13 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
         if (prof)
             scan_trans += prof_now_qpc() - t_tr;
         if (has_window) {
-            if (used_pt && is_pt)
-                *used_pt = true;
+            if (is_pt) {
+                if (used_pt)
+                    *used_pt = true;
+                g_sync.stats.direct_pt_loads++;
+            } else {
+                g_sync.stats.direct_win_loads++;
+            }
             keep_source(sources, window.buffer);
             loads[load_count++] = {&e,          texture, window.desktop_address, NOT_STAGED, 0,
                                    e.end - e.start, copy_count, count, false, mapped, entry_dirty_strips};
