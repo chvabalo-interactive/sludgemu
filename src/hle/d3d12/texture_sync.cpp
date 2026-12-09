@@ -2336,9 +2336,9 @@ static void count_mapped(TextureTiles* t, const TileGroup& g, s32 change);
 
 // Unmaps mapped tile groups of cold entries under local VRAM pressure, through the same deferral as
 // groups whose title memory went away: they stay mapped until the work counted until now finished
-// (issue_unmaps), and the next sync of the texture maps and uploads them again. Entries being
-// uploaded now (dirty) and textures GPU copies wrote (their tiles hold the only current copy) are
-// skipped. Rotating scan over entries, bounded per call. Sync lock held.
+// (issue_unmaps), and the entry is marked dirty below, so the next sync maps and uploads it again
+// from title memory. Entries being uploaded now (dirty) and textures GPU copies wrote (their tiles
+// hold the only current copy) are skipped. Rotating scan over entries, bounded per call. Sync lock held.
 static u32 evict_cold_textures() {
     u64 pool_used = 0, pool_reserved = 0;
     gpu_tile_usage(&pool_used, &pool_reserved);
@@ -2348,21 +2348,29 @@ static u32 evict_cold_textures() {
     if (!gpu_video_memory(&video) || !video.local_budget ||
         video.local_budget * 80 / 100 >= video.local_usage)
         return 0;
-    static u32 cursor = 0; // rotation across calls, under the sync lock
+    static u32 skip = 0; // rotation across calls, under the sync lock: entries the last scan reached
     GpuRetirePoint point;
     bool point_taken = false;
     TileBatch* b = &s_unmap_batch;
     ID3D12Resource* batched = nullptr;
-    u32 evicted = 0, scanned = 0;
-    while (4096 > evicted && 8192 > scanned && g_sync.count) {
-        u32 idx = cursor;
-        cursor = (cursor + 1) % g_sync.count;
+    u32 evicted = 0, scanned = 0, visited = 0;
+    bool capped = false;
+    sync_span_index_for_each(&g_sync.span_index, [&](const SyncSpanItem& it) {
+        if (capped)
+            return;
+        if (skip > visited++)
+            return;
+        if (scanned >= 8192u || evicted >= 4096u) {
+            capped = true;
+            return;
+        }
         scanned++;
-        SyncEntry& e = g_sync.entries[idx];
-        if (!e.tiles || e.dirty || e.superseded || e.resource->host_written)
-            continue;
+        SyncEntry& e = *(SyncEntry*)it.payload;
+        if (!e.tiles || e.dirty || e.resource->host_written)
+            return;
         TextureTiles* t = e.tiles;
         ID3D12Resource* texture = e.resource->texture;
+        u32 entry_evicted = 0;
         for (u32 i = 0; t->group_count > i; i++) {
             TileGroup& g = t->groups[i];
             if (!g.mapped)
@@ -2388,10 +2396,17 @@ static u32 evict_cold_textures() {
             g.mapped = false;
             count_mapped(t, g, -1);
             evicted += g.count;
+            entry_evicted += g.count;
             if (evicted >= 4096)
                 break;
         }
-    }
+        if (entry_evicted)
+            mark_entry_dirty_locked(e);
+    });
+    if (capped)
+        skip += scanned;
+    else
+        skip = 0;
     if (batched)
         flush_tiles(batched, b);
     if (evicted)
@@ -2639,8 +2654,8 @@ bool texture_sync_record(u32 slot, u64* number, ID3D12GraphicsCommandList8* list
     bool refused_cpu = drain_inboxes_locked(&ref_base, &ref_size);
     issue_unmaps(); // before the uploads, whose mappings may map such a group again
     unmap_removed();
-    evict_cold_textures(); // under VRAM pressure: cold sampled tiles go back to the pool
     bool recorded = g_sync.dirty && record_uploads(list, sources, scratch, staging, nullptr, nullptr);
+    evict_cold_textures(); // after the uploads: entries dropped here are dirty for the next sync
     submit_tile_changes();
     drop_unmaps();
     // Numbered before other threads go on: memory of a texture let go of meanwhile (texture_sync_remove
@@ -2685,11 +2700,11 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, ID3D1
     bool refused_cpu = drain_inboxes_locked(&ref_base, &ref_size);
     issue_unmaps(); // before the uploads, whose mappings may map such a group again
     unmap_removed();
-    evict_cold_textures(); // under VRAM pressure: cold sampled tiles go back to the pool
     u64 ts3 = prof ? prof_now_qpc() : 0;
     bool used_pt = false;
     bool hit_limit = false;
     bool recorded = g_sync.dirty && record_uploads(list, sources, scratch, staging, &used_pt, &hit_limit);
+    evict_cold_textures(); // after the uploads: entries dropped here are dirty for the next sync
     u64 ts4 = prof ? prof_now_qpc() : 0;
     submit_tile_changes(); // on the same queue: the mappings run before the uploads
     drop_unmaps();

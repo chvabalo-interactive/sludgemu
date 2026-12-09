@@ -2022,8 +2022,13 @@ struct EvictTile {
 static void evict_tile_visit(void* context, u32 index, u32 page) {
     EvictTile* e = (EvictTile*)context;
     u32 entry = page_entry(&g_pt.entries, index, page);
-    if (pt_entry_mapped(entry) && pt_entry_tile(entry) == e->tile)
-        set_entry(index, page, PT_ENTRY_EMPTY | (entry & PT_ENTRY_WRITABLE));
+    if (pt_entry_mapped(entry) && pt_entry_tile(entry) == e->tile) {
+        // Stale, not empty: empty counts ready and would read zeros for good. The flush unmaps the
+        // tile here; the next flush (or reaching the page again) resolves it from title memory.
+        page_entries_set(&g_pt.entries, index, page, PT_ENTRY_STALE | (entry & PT_ENTRY_WRITABLE));
+        g_pt.maps.push({index, page, GPU_NO_TILE});
+        g_pt.stale.push({index, page});
+    }
 }
 
 // Drops entries of cold tiles while local VRAM is past the fraction of budget the driver still serves
