@@ -110,6 +110,7 @@ struct Counters {
     u64 changed_dwords;
     u64 changed_runs;
     u64 clipped; // pages GPU write views reach that the title made GPU read-only (resolved for reading)
+    u64 evicted; // tiles dropped under VRAM pressure (re-resolved on next access)
 };
 
 // The units of a range of graphics memory outside physical memory, one per page.
@@ -134,7 +135,7 @@ struct StalePage {
 // to title memory (the frame outlives its mappings, as on console) before it goes back to the pool. Once
 // the work submitted when it was unmapped is done, a flush copies it to the readback buffer; once that copy
 // is done, the next flush writes it into title memory and frees the tile. Mapped again meanwhile, it stays.
-#define RETURN_TILES   64 // tiles copied back per batch (the readback buffer's size)
+#define RETURN_TILES   256 // tiles copied back per batch (the readback buffer's size)
 #define RETURN_NO_SLOT 0xFFFFFFFFu
 
 struct Return {
@@ -2012,6 +2013,61 @@ static void directory_update(u64 va) {
     else
         gpu_directory_set(va, nullptr, 0);
 }
+// --- VRAM pressure: drop cold tiles -----------------------------------------------------------------
+
+struct EvictTile {
+    u32 tile;
+};
+
+static void evict_tile_visit(void* context, u32 index, u32 page) {
+    EvictTile* e = (EvictTile*)context;
+    u32 entry = page_entry(&g_pt.entries, index, page);
+    if (pt_entry_mapped(entry) && pt_entry_tile(entry) == e->tile)
+        set_entry(index, page, PT_ENTRY_EMPTY | (entry & PT_ENTRY_WRITABLE));
+}
+
+// Drops entries of cold tiles while local VRAM is past the fraction of budget the driver still serves
+// allocations at (past it, allocations hang the device instead of failing): release_unmapped below
+// frees what is dropped later in this same flush (copying taken tiles back first, as for tiles the
+// title unmapped), and a page reached again is re-resolved then, its CPU copy holding the data.
+// Work already in flight reads zeros at dropped entries for one frame instead of the memory.
+// Rotating scan over frames, bounded per flush. Lock held.
+static u32 evict_under_pressure() {
+    u64 pool_used = 0, pool_reserved = 0;
+    gpu_tile_usage(&pool_used, &pool_reserved);
+    if (GiB(2) > pool_used)
+        return 0;
+    GpuVideoMemory video = {};
+    if (!gpu_video_memory(&video) || !video.local_budget ||
+        video.local_budget * 80 / 100 >= video.local_usage)
+        return 0;
+    static u32 cursor = 0; // rotation across flushes, under the page tables lock
+    u32 evicted = 0, checked = 0;
+    while (4096 > evicted && 65536 > checked && g_pt.frame_count) {
+        u32 id = cursor;
+        cursor = (cursor + 1) % g_pt.frame_count;
+        checked++;
+        Unit* u = &g_pt.frames[id];
+        if (u->tile == GPU_NO_TILE || (u->flags & (UNIT_CPU | UNIT_RETURNING | UNIT_LISTED)) != UNIT_CPU)
+            continue;
+        EvictTile ctx = {u->tile};
+        u64 vas[8];
+        u32 n = mem_frame_addresses((u64)id * (MEM_PAGE_SIZE / KiB(4)), vas, ARRAY_COUNT(vas)); // id to pfn
+        for (u32 i = 0; n > i; i++)
+            page_entries_visit(&g_pt.entries, vas[i], MEM_PAGE_SIZE, evict_tile_visit, &ctx);
+        if (page_entries_refs(&g_pt.entries, ctx.tile))
+            continue; // shown somewhere the frame list did not name: dropped entries stay dropped
+        evicted++;
+    }
+    if (evicted) {
+        g_pt.counters.evicted += evicted;
+        LOG_W_ONCE("gpu", "local VRAM over budget (%llu of %llu MiB): dropped %u cold tiles",
+                   (unsigned long long)(video.local_usage >> 20),
+                   (unsigned long long)(video.local_budget >> 20), evicted);
+    }
+    return evicted;
+}
+
 
 static void flush_locked() {
     gpu_ring_trim(&g_pt.staging); // what a burst of uploads grew it to goes back (nothing taken yet)
@@ -2026,6 +2082,7 @@ static void flush_locked() {
     // With stale pages resolved again, what nothing maps any more is known: a frame the title moved since
     // the last flush shows where it went and keeps its tile.
     review_returns();
+    evict_under_pressure(); // under VRAM pressure: dropped entries are freed just below
     release_unmapped();
     // Entries change on the CPU now and go up with this flush's list, after its mappings and uploads.
     for (u32 i = 0; i < g_pt.directory_pages.count; i++)
