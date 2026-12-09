@@ -97,6 +97,7 @@ struct Counters {
     u64 downloads;     // tiles copied back because the CPU reached a taken page
     u64 taken_faults;  // CPU accesses of taken pages
     u64 watch_faults;  // CPU writes that ended a unit's watch
+    u64 unreported_writes; // units taken whose watch a write had ended before its report arrived
     u64 waited;        // copies back that waited for GPU work that may have written the page
     u64 wait_us;       // how long they waited
     u64 wait_timeouts; // waits that gave up
@@ -1485,6 +1486,7 @@ static Array<PageRun> s_runs;   // of changed-dword uploads
 static Array<WorkCandidate> s_candidates;
 static Array<MemWatchTakeOp> s_mem_ops;
 static Array<bool> s_taken_out;
+static Array<bool> s_watched_out; // whether a unit's watch was still armed when the batch took its page
 static PageRun s_page_runs[PT_PAGE_MAX_RUNS];
 
 // A take point for units taken by this flush: the work handed to the queues so far (see take points).
@@ -1503,6 +1505,7 @@ static u64 prepare_units(u64* work_ticks, u64* diff_ticks) {
     s_candidates.count = 0;
     s_mem_ops.count = 0;
     s_taken_out.count = 0;
+    s_watched_out.count = 0;
     u32 take = 0; // this flush's take point, once a unit is taken
     for (u32 i = 0; i < g_pt.work.count; i++) {
         u64 key = g_pt.work.items[i];
@@ -1534,17 +1537,30 @@ static u64 prepare_units(u64* work_ticks, u64* diff_ticks) {
                          !(u->flags & UNIT_TAKEN);
         u32 op_index = 0xFFFFFFFFu;
         if (need_watch || need_take) {
+            // A unit taken is watched in the same batch too (arming a watch that exists does nothing), which
+            // tells whether its watch is still armed: see below.
             op_index = s_mem_ops.count;
-            s_mem_ops.push({(const void*)u->va, MEM_PAGE_SIZE, need_watch, need_take});
+            s_mem_ops.push({(const void*)u->va, MEM_PAGE_SIZE, true, need_take});
             s_taken_out.push(false);
+            s_watched_out.push(false);
         }
         s_candidates.push({u, key, op_index, fresh, need_watch, need_take});
     }
     if (s_mem_ops.count)
-        mem_watch_and_take_batch(s_mem_ops.items, s_mem_ops.count, WATCH_CLIENT, s_taken_out.items);
+        mem_watch_and_take_batch(s_mem_ops.items, s_mem_ops.count, WATCH_CLIENT, s_taken_out.items,
+                                 s_watched_out.items);
     for (u32 i = 0; i < s_candidates.count; i++) {
         const WorkCandidate& c = s_candidates.items[i];
         Unit* u = c.u;
+        // A write ends a watch and makes the page writable at once, but its report comes after: a unit
+        // whose watch is gone though no report said so was written meanwhile, and is taken now with that
+        // write in title memory only. It goes up with this flush (title memory is read after the take),
+        // or a later copy back would put the tile's older contents over the write. The batch armed the
+        // watch again.
+        if (c.need_take && !c.need_watch && !s_watched_out.items[c.op_index]) {
+            u->flags |= UNIT_DIRTY;
+            g_pt.counters.unreported_writes++;
+        }
         if (c.need_watch) {
             // Armed before title memory is read: what the CPU wrote while nothing watched goes up with it.
             watched_put(u->va, c.key);
@@ -2040,7 +2056,8 @@ static void report(const Counters& now, const Counters& then, u64 ms, u32 snapsh
     double seconds = (double)ms / 1000.0;
     LOG_I("gpu",
           "page tables, last %.0f s: %llu pages copied back (%.1f/s) after %llu CPU faults on taken pages, "
-          "%llu of them waited for GPU work (%llu ms, %llu gave up); %llu CPU writes ended watches; "
+          "%llu of them waited for GPU work (%llu ms, %llu gave up); %llu CPU writes ended watches (%llu "
+          "found by a take before their report); "
           "uploads: %llu whole pages (gpu_local %llu, frames %llu), %llu pages as changed dwords (%llu dwords in %llu runs); %llu pages "
           "GPU write views reach are GPU read-only; snapshots %llu MiB; "
           "route_up(nocpu/gloc/unbnd/nonctg/tiled/stale=%llu/%llu/%llu/%llu/%llu/%llu) "
@@ -2048,6 +2065,7 @@ static void report(const Counters& now, const Counters& then, u64 ms, u32 snapsh
           seconds, now.downloads - then.downloads, (double)(now.downloads - then.downloads) / seconds,
           now.taken_faults - then.taken_faults, now.waited - then.waited, (now.wait_us - then.wait_us) / 1000,
           now.wait_timeouts - then.wait_timeouts, now.watch_faults - then.watch_faults,
+          now.unreported_writes - then.unreported_writes,
           now.whole_pages - then.whole_pages, now.whole_gpu_local - then.whole_gpu_local,
           now.whole_frame - then.whole_frame, now.changed_pages - then.changed_pages,
           now.changed_dwords - then.changed_dwords, now.changed_runs - then.changed_runs,

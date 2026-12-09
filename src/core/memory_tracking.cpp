@@ -1103,11 +1103,14 @@ static void append_batch_span(Span** spans, u32* total, u32* cap, const Span* st
     (*spans)[(*total)++] = sp;
 }
 
-void mem_watch_and_take_batch(const MemWatchTakeOp* ops, u32 count, u32 watch_client, bool* taken_out) {
+void mem_watch_and_take_batch(const MemWatchTakeOp* ops, u32 count, u32 watch_client, bool* taken_out,
+                              bool* watched_out) {
     if (!ops || !count)
         return;
     if (taken_out)
         memset(taken_out, 0, (usize)count * sizeof(bool));
+    if (watched_out)
+        memset(watched_out, 0, (usize)count * sizeof(bool));
 
     bool prof = prof_enabled();
     u64 t0 = prof ? prof_now_qpc() : 0;
@@ -1239,8 +1242,11 @@ void mem_watch_and_take_batch(const MemWatchTakeOp* ops, u32 count, u32 watch_cl
                 const PreparedOp& p = prep[i];
                 if (!p.valid || !p.watch || !p.span_count)
                     continue;
-                if (find_watch(p.start, p.size, false, watch_client) != NO_NODE)
+                if (find_watch(p.start, p.size, false, watch_client) != NO_NODE) {
+                    if (watched_out)
+                        watched_out[i] = true;
                     continue;
+                }
                 Span* owned = (Span*)malloc((usize)p.span_count * sizeof(Span));
                 if (!owned)
                     FATAL("out of memory for write tracking");
