@@ -13,6 +13,7 @@
 #include "gpu/pipeline_store.h"
 #include "gpu/shader_programs.h"
 #include "gpu/static_samplers.h"
+#include "gpu/streamline.h"
 
 static GpuOptions g_options;
 // Objects get names (gpu_set_name) for the debug layer, or for a graphics debugger loaded into the
@@ -713,6 +714,10 @@ IDXGIFactory6* gpu_factory() {
 bool gpu_reopen_device() {
     if (!g_device || !g_adapter || g_options.device_only)
         return false;
+    if (streamline_active()) {
+        LOG_E("gpu", "cannot make the device again under Streamline (its proxies hold the device)");
+        return false;
+    }
     if (g_removal_wait) {
         UnregisterWaitEx(g_removal_wait, INVALID_HANDLE_VALUE);
         g_removal_wait = nullptr;
