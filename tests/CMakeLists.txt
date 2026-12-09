@@ -38,6 +38,7 @@ add_executable(sludgemu_tests
     srgb_uav_test.cpp
     pipeline_admission_test.cpp
     static_samplers_test.cpp
+    dlss_params_test.cpp
     command_fixups_test.cpp
     root_deserializer_test.cpp
     pixel_link_test.cpp

@@ -2112,6 +2112,7 @@ void test_depth_twins();
 void test_srgb_uav();
 void test_pipeline_admission();
 void test_static_samplers();
+void test_dlss_params();
 void test_command_fixups();
 void test_profile();
 void test_root_deserializer();
@@ -2200,6 +2201,7 @@ int main(int argc, char** argv) {
     }
     test_pipeline_admission();
     test_static_samplers();
+    test_dlss_params();
     test_command_fixups();
     test_root_deserializer();
     test_pixel_link();

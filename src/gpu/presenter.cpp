@@ -8,6 +8,7 @@
 #include "common/str.h"
 #include "gpu/gpu.h"
 #include "gpu/shader_programs.h"
+#include "gpu/streamline.h"
 #include "platform/window.h"
 #include "shaders/present_ps.h"
 #include "shaders/present_vs.h"
@@ -22,6 +23,7 @@ struct Presenter {
 
     ID3D12CommandQueue* queue;
     IDXGISwapChain4* swap_chain;
+    IDXGISwapChain4* native_swap_chain; // aliases swap_chain unless Streamline supplies a proxy
     UINT swap_flags;
     bool tearing;
     u32 width;
@@ -108,21 +110,67 @@ static bool setup(Presenter* p, ID3D12CommandQueue* queue) {
     sd.Scaling = DXGI_SCALING_NONE;
     sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     sd.Flags = p->swap_flags;
+    IDXGIFactory6* create_factory = factory;
+    if (streamline_active()) {
+        // The shared factory has already been used. Upgrade a fresh reference immediately after
+        // creation, without replacing the native factory used by the rest of the GPU layer.
+        IDXGIFactory6* native_factory = nullptr;
+        HRESULT hr = CreateDXGIFactory2(factory->GetCreationFlags(), IID_PPV_ARGS(&native_factory));
+        if (FAILED(hr)) {
+            LOG_E("present", "cannot create the Streamline factory (0x%08lx)", (unsigned long)hr);
+            return false;
+        }
+        create_factory = native_factory;
+        bool upgraded = streamline_upgrade_interface((void**)&create_factory);
+        if (!upgraded || create_factory == native_factory) {
+            LOG_E("present", "cannot upgrade the Streamline factory");
+            native_factory->Release();
+            return false;
+        }
+        // slUpgradeInterface's proxy holds its own native reference.
+        native_factory->Release();
+    }
     IDXGISwapChain1* sc1 = nullptr;
-    HRESULT hr = factory->CreateSwapChainForHwnd(queue, hwnd, &sd, nullptr, nullptr, &sc1);
+    HRESULT hr = create_factory->CreateSwapChainForHwnd(queue, hwnd, &sd, nullptr, nullptr, &sc1);
+    if (create_factory != factory)
+        create_factory->Release();
     if (FAILED(hr)) {
         LOG_E("present", "cannot create the swap chain (0x%08lx)", (unsigned long)hr);
         return false;
     }
+    IDXGISwapChain* native_sc = nullptr;
+    if (streamline_active()) {
+        // Do not silently present through a native swap chain if the factory did not supply a proxy.
+        if (!streamline_native_interface(sc1, (void**)&native_sc) || !native_sc || native_sc == sc1) {
+            LOG_E("present", "Streamline factory did not return a swap chain proxy");
+            if (native_sc)
+                native_sc->Release();
+            sc1->Release();
+            return false;
+        }
+        hr = native_sc->QueryInterface(IID_PPV_ARGS(&p->native_swap_chain));
+        native_sc->Release();
+        if (FAILED(hr)) {
+            sc1->Release();
+            return false;
+        }
+    }
     hr = sc1->QueryInterface(IID_PPV_ARGS(&p->swap_chain));
     sc1->Release();
-    if (FAILED(hr))
+    if (FAILED(hr)) {
+        if (p->native_swap_chain) {
+            p->native_swap_chain->Release();
+            p->native_swap_chain = nullptr;
+        }
         return false;
+    }
+    if (!p->native_swap_chain)
+        p->native_swap_chain = p->swap_chain;
     // The window handles Alt+Enter itself (borderless fullscreen).
     factory->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
 
     DXGI_SWAP_CHAIN_DESC1 actual;
-    p->swap_chain->GetDesc1(&actual);
+    p->native_swap_chain->GetDesc1(&actual);
     p->width = actual.Width;
     p->height = actual.Height;
 
@@ -265,7 +313,7 @@ static bool fit_window(Presenter* p) {
     if (FAILED(hr))
         LOG_E("present", "cannot resize the swap chain to %ux%u (0x%08lx)", w, h, (unsigned long)hr);
     DXGI_SWAP_CHAIN_DESC1 actual;
-    p->swap_chain->GetDesc1(&actual);
+    p->native_swap_chain->GetDesc1(&actual);
     p->width = actual.Width;
     p->height = actual.Height;
     acquire_buffers(p);
