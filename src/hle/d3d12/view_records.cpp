@@ -2,6 +2,7 @@
 
 #include "hle/d3d12/view_records.h"
 
+#include <malloc.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -17,7 +18,7 @@ void view_records_init(ViewRecords* t) {
 
 void view_records_free(ViewRecords* t) {
     for (u32 c = 0; c < VIEW_RECORD_MAX_CHUNKS; c++)
-        free(t->chunks[c]);
+        _aligned_free(t->chunks[c]);
     free(t->buckets);
     free(t->orphans);
     free(t->dead);
@@ -220,9 +221,11 @@ static u32 reserve(ViewRecords* t) {
     if (chunk >= VIEW_RECORD_MAX_CHUNKS)
         return VIEW_RECORD_NONE;
     if (!t->chunks[chunk]) {
-        ViewRecord* records = (ViewRecord*)calloc(VIEW_RECORD_CHUNK, sizeof(ViewRecord));
+        ViewRecord* records =
+            (ViewRecord*)_aligned_malloc((usize)VIEW_RECORD_CHUNK * sizeof(ViewRecord), 64);
         if (!records)
             return VIEW_RECORD_NONE;
+        memset(records, 0, (usize)VIEW_RECORD_CHUNK * sizeof(ViewRecord));
         t->chunks[chunk] = records;
     }
     ViewRecord* r = view_record_at(t, index);
@@ -352,14 +355,14 @@ bool view_records_add_ref(ViewRecords* t, u64 id) {
     return r != nullptr;
 }
 
-void view_records_release(ViewRecords* t, u64 id) {
-    if (!id)
+void view_records_release_n(ViewRecords* t, u64 id, u32 count) {
+    if (!id || !count)
         return;
     u32 index = view_record_index(id);
     ViewRecord* r = view_record_at(t, index);
     // The grace period starts at the last release: noted before the count can read 0 (ticks read both).
     touch(t, r);
-    if (InterlockedDecrement(&r->refs) != 0)
+    if (InterlockedExchangeAdd(&r->refs, -(long)count) != (long)count)
         return;
     // Onto the pending stack, once while listed (a tick unlists records referenced again). Lock-free: titles
     // make views in the same staging slots all the time, each dropping the slot's last view.
@@ -371,6 +374,10 @@ void view_records_release(ViewRecords* t, u64 id) {
         if (InterlockedCompareExchange(&t->pending, (long)index, head) == head)
             return;
     }
+}
+
+void view_records_release(ViewRecords* t, u64 id) {
+    view_records_release_n(t, id, 1);
 }
 
 const ViewRecord* view_records_use(ViewRecords* t, u64 id) {

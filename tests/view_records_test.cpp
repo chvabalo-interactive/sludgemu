@@ -60,7 +60,19 @@ static void test_dedup_and_references() {
     CHECK(t.orphan_count == 0 && t.pending == (long)VIEW_RECORD_NONE && r->listed == 0);
     view_records_release(&t, ia);
     CHECK(t.pending == (long)view_record_index(ia)); // listed again
-    view_records_release(&t, ib);
+    // Cacheline alignment & coalesced multi-ref release (view_records_release_n).
+    CHECK(sizeof(ViewRecord) % 64 == 0);
+    CHECK(((uintptr_t)view_record_at(&t, 0) & 63) == 0 && ((uintptr_t)view_record_at(&t, 1) & 63) == 0);
+    const ViewRecord* rb = view_records_use(&t, ib);
+    CHECK(rb && rb->refs == 1 && rb->listed == 0);
+    CHECK(view_records_add_ref(&t, ib) && view_records_add_ref(&t, ib) && rb->refs == 3);
+    view_records_release_n(&t, ib, 2);
+    CHECK(rb->refs == 1 && rb->listed == 0);
+    CHECK(view_records_add_ref(&t, ib) && view_records_add_ref(&t, ib) && rb->refs == 3);
+    view_records_release_n(&t, ib, 3);
+    CHECK(rb->refs == 0 && rb->listed == 1 && t.pending == (long)view_record_index(ib));
+    view_records_release_n(&t, 0, 5); // no record: nothing
+    view_records_release_n(&t, ib, 0); // zero count: nothing
     view_records_release(&t, 0); // no record: nothing
     view_records_free(&t);
 }

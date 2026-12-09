@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stddef.h>
 #include <windows.h>
 #include <d3d12.h>
 
@@ -71,7 +72,7 @@ enum ViewRecordState : u8 {
     VIEW_RECORD_DEAD, // freed: no id finds it; its payload goes an epoch later (view_records_take_dead)
 };
 
-struct ViewRecord {
+struct alignas(64) ViewRecord {
     ViewKey key; // read-only while live
     u32 hash;
     u32 next;           // hash chain while live, free list or nothing otherwise
@@ -83,6 +84,8 @@ struct ViewRecord {
     u32 orphan_next;      // the pending stack's next record
     volatile u8 state;    // ViewRecordState
 };
+static_assert(sizeof(ViewRecord) == 192 && offsetof(ViewRecord, refs) == 128,
+              "ViewRecord splits read-only key/hash/next from mutable refs/state across 64-byte cachelines");
 
 struct ViewRecords {
     alignas(64) SRWLOCK lock;
@@ -149,6 +152,8 @@ bool view_records_add_ref(ViewRecords* t, u64 id);
 
 // Drops a reference (0: none). The last one starts the record's grace period. Lock-free.
 void view_records_release(ViewRecords* t, u64 id);
+// Drops `count` references in one atomic op (0: none). The last one starts the grace period. Lock-free.
+void view_records_release_n(ViewRecords* t, u64 id, u32 count);
 
 // The live record `id` names, marked used this epoch; nullptr if it is gone (or `id` names none). Lock-free.
 // The record stays readable for at least an epoch after it dies, so a reader done within that is safe.
