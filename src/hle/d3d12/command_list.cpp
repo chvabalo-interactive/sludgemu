@@ -26,6 +26,7 @@
 #include "gpu/address_directory.h"
 #include "gpu/frame_dump.h"
 #include "gpu/gpu.h"
+#include "gpu/gpu_timings.h"
 #include "gpu/shader_programs.h"
 #include "hle/d3d12/barriers.h"
 #include "hle/d3d12/command_fixups.h"
@@ -704,6 +705,8 @@ static HRESULT begin_segment(ConsoleCommandList* self, u32 index) {
     seg.closed = false;
     self->desktop = seg.list;
     self->segment_count = index + 1;
+    self->gt_list_span =
+        gpu_timings_armed() ? gpu_timings_begin(self->desktop, self->type, GT_LIST, 0, 0, index, 0, 0) : GPU_TIMING_INVALID;
     return S_OK;
 }
 
@@ -728,6 +731,10 @@ static void close_segment(ConsoleCommandList* self) {
     if (self->type != D3D12_COMMAND_LIST_TYPE_COPY)
         gpu_directory_report(self->desktop, false);
     gpu_dred_close_list(self->desktop);
+    if (self->gt_list_span) {
+        gpu_timings_end(self->desktop, self->gt_list_span);
+        self->gt_list_span = GPU_TIMING_INVALID;
+    }
     HRESULT hr = self->desktop->Close();
     seg.closed = SUCCEEDED(hr);
     if (FAILED(hr) && !gpu_device_lost(hr)) {
@@ -841,8 +848,13 @@ static HRESULT WINAPI list_reset_x(ConsoleCommandList* self, ConsoleCommandAlloc
     memset(self->prof_counts, 0, sizeof(self->prof_counts));
     // Lists are created recording. Titles may reset one straight away, which desktop D3D12 only
     // allows once it's closed.
-    if (self->recording)
+    if (self->recording) {
+        if (self->gt_list_span) {
+            gpu_timings_end(self->desktop, self->gt_list_span);
+            self->gt_list_span = GPU_TIMING_INVALID;
+        }
         self->desktop->Close();
+    }
     release_segment_refs(self);
     // A queue may still hold the last recording back (it references the desktop lists itself); the new
     // recording goes to new desktop lists. Resetting the old ones while they run is fine otherwise.

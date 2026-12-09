@@ -16,6 +16,7 @@
 #include "common/profile.h"
 #include "gpu/frame_dump.h"
 #include "gpu/gpu.h"
+#include "gpu/gpu_timings.h"
 #include "gpu/page_tables.h"
 #include "gpu/presenter.h"
 #include "gpu/shader_programs.h"
@@ -1078,6 +1079,7 @@ static HRESULT WINAPI queue_present_x(ConsoleCommandQueue* self, UINT plane_coun
     if (gpu_options().frame_stats)
         count_frame();
     frame_dump_present();
+    gpu_timings_present();
     if (plane_count > PRESENT_MAX_PLANES || (plane_count && !planes))
         return E_INVALIDARG;
     PresentPlane out[PRESENT_MAX_PLANES] = {};
