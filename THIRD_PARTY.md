@@ -44,3 +44,11 @@ Illinois at Urbana-Champaign. Distributed under the University of Illinois/NCSA 
 | Microsoft.Direct3D.D3D12 (Agility SDK) | Direct3D 12 runtime | Microsoft redistributable license |
 | Microsoft.Direct3D.DirectStorage | DirectStorage runtime | Microsoft redistributable license |
 | Microsoft.Direct3D.DXC | Shader compiler | Microsoft redistributable license / University of Illinois NCSA |
+| [NVIDIA Streamline SDK](https://github.com/NVIDIA-RTX/Streamline/releases/tag/v2.14.16) | Headers for optional DLSS capability probing | Streamline SDK license; NVIDIA RTX SDK terms apply to DLSS binaries |
+
+Streamline runtime DLLs are not packaged by this build. To use the optional capability probe, obtain
+the [official SDK release](https://github.com/NVIDIA-RTX/Streamline/releases/tag/v2.14.16), review
+the applicable licenses, and place the production `bin/x64/sl.interposer.dll`, `sl.common.dll`,
+`sl.dlss.dll`, and `nvngx_dlss.dll` next to `sludgemu.exe`. Do not use the `development` binaries.
+DLSS dispatch remains unavailable. The release's `bin/x64/nvngx_dlss.license.txt` has distribution
+and application requirements distinct from the Streamline source license.

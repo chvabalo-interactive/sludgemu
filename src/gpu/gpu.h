@@ -126,6 +126,14 @@ ID3D12Fence* gpu_queue_fence(u32 slot);
 ID3D12CommandQueue* gpu_tile_queue();
 u32 gpu_tile_queue_slot();
 void gpu_queue_follow_tiles(u32 slot);
+// UpdateTileMappings on one of our queues, noted under the submission lock as work issued directly on
+// `slot` until a counted submission signals after it (gpu_quiesce looks for that). Use it for every
+// mapping change instead of calling the queue, so a quiescence snapshot can't miss one.
+void gpu_queue_update_tile_mappings(ID3D12CommandQueue* queue, u32 slot, ID3D12Resource* resource, UINT regions,
+                                    const D3D12_TILED_RESOURCE_COORDINATE* at,
+                                    const D3D12_TILE_REGION_SIZE* sizes, ID3D12Heap* heap, UINT ranges,
+                                    const D3D12_TILE_RANGE_FLAGS* range_flags, const UINT* offsets,
+                                    const UINT* counts);
 
 // Fence waits and signals on a queue, in order with its submissions.
 void gpu_queue_wait_on(ID3D12CommandQueue* queue, ID3D12Fence* fence, u64 value);
@@ -158,11 +166,23 @@ bool gpu_retire_point_reached(const GpuRetirePoint& point);
 // back (see the console queue backlog) aren't in it. Handed work only waits for other handed work (see
 // gpu_fence_wait_covered), so a thread may wait for this point without waiting for anything it would do.
 void gpu_handed_point(GpuRetirePoint* out);
-// Waits until `point` is reached, at most `timeout_ms`; true if it was.
+// Waits until `point` is reached, at most `timeout_ms`; false on timeout or device removal.
 bool gpu_retire_point_wait(const GpuRetirePoint& point, u32 timeout_ms);
 
 // Waits until every queue finished all submitted work.
 void gpu_wait_idle();
+
+// Waits, at most `timeout_ms`, until every registered queue finished everything handed to it, counting
+// direct mapping changes. For shutdown or device recreation after the title's producers and the console
+// queue backlogs stopped: it adds no fence behind held-back work and never executes it for them.
+// IDLE: nothing outstanding and nothing new arrived. RESERVED: a number reserved for held-back work was
+// never executed (a producer is still running or its backlog is stuck). TIMEOUT: handed work didn't finish
+// or kept arriving. REMOVED: the device was removed, so nothing can be said to have completed.
+enum GpuQuiesce { GPU_QUIESCE_IDLE, GPU_QUIESCE_RESERVED, GPU_QUIESCE_TIMEOUT, GPU_QUIESCE_REMOVED };
+GpuQuiesce gpu_quiesce(u32 timeout_ms);
+// A bounded gpu_quiesce before the process exits, logging the result. The title's threads still run, so
+// IDLE says only that the queues were idle at that moment; nothing is torn down afterwards.
+void gpu_quiesce_for_exit(const char* why);
 
 // Non-blocking diagnostic dump of all registered GPU queues and fence progress (for fatal crash logs).
 void gpu_dump_queues();

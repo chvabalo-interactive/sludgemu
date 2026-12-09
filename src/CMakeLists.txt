@@ -174,6 +174,8 @@ add_executable(sludgemu WIN32
     hle/dstorage/dstorage.cpp
 
     gpu/agility.cpp
+    gpu/streamline_probe.h
+    gpu/streamline_probe.cpp
     gpu/presenter.h
     gpu/presenter.cpp
     gpu/gpu.h
@@ -261,6 +263,17 @@ add_executable(sludgemu WIN32
 )
 target_include_directories(sludgemu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 
+# The repository has no numbered engine release yet; identify this build by its Git revision.
+execute_process(COMMAND git describe --always --dirty
+    WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+    OUTPUT_VARIABLE SLUDGE_ENGINE_VERSION OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET)
+if(NOT SLUDGE_ENGINE_VERSION)
+    set(SLUDGE_ENGINE_VERSION "unversioned")
+endif()
+set_source_files_properties(gpu/streamline_probe.cpp PROPERTIES
+    COMPILE_DEFINITIONS "SLUDGE_ENGINE_VERSION=\"${SLUDGE_ENGINE_VERSION}\"")
+
 # Our own shaders, compiled at build time into headers holding the bytecode as `k_<name>`.
 # Extra arguments are preprocessor definitions (NAME or NAME=VALUE).
 function(sludge_shader target hlsl entry profile name)
@@ -311,7 +324,7 @@ add_custom_command(OUTPUT ${translator_hash}
     COMMENT "Hashing the shader translator sources")
 target_sources(sludgemu PRIVATE ${translator_hash})
 target_link_libraries(sludgemu PRIVATE sludge_shader agility sludge_options shell32 user32 winmm synchronization delayimp
-    dstorage libdeflate::libdeflate_static opus addrlib d3d12 dxgi dxc fidelityfx)
+    dstorage libdeflate::libdeflate_static opus addrlib d3d12 dxgi dxc fidelityfx streamline_headers)
 
 # Loaded only when a title uses DirectStorage.
 target_link_options(sludgemu PRIVATE /DELAYLOAD:dstorage.dll)

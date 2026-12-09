@@ -6,6 +6,8 @@
 #include "common/log.h"
 #include "common/str.h"
 #include "common/thread_slot.h"
+#include "gpu/gpu.h"
+#include "gpu/streamline_probe.h"
 #include "hle/hle.h"
 #include "loader/crash.h"
 #include "loader/stubs.h"
@@ -461,6 +463,8 @@ void Loader::run_main() {
     typedef int(__cdecl * ExeEntryFn)(void* peb);
     int rc = ((ExeEntryFn)entry)((void*)__readgsqword(0x60));
     LOG_I("loader", "title entry point returned %d", rc);
+    gpu_quiesce_for_exit("title returned");
+    streamline_shutdown_for_exit("title returned");
     log_shutdown();
     ExitProcess((UINT)rc);
 }

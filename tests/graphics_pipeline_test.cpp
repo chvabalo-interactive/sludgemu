@@ -107,7 +107,7 @@ static bool same_description(const GraphicsPipelineDesc& a, const GraphicsPipeli
 static bool helper_description(const wchar_t* list_path, const PipelineFixedState& title_fixed,
                                const PipelineOutputs& o, bool mesh, ID3D12RootSignature* signature,
                                const ShaderBinary& first, const ShaderBinary& pixel, const u8* gs,
-                               u32 gs_size, GraphicsPipelineDesc* out) {
+                               u32 gs_size, GraphicsPipelineDesc* out, WarmList* list) {
     BookRecipe r;
     memset(&r, 0, sizeof(r));
     r.identity = 0x1D;
@@ -146,18 +146,16 @@ static bool helper_description(const wchar_t* list_path, const PipelineFixedStat
     ok &= back && warm_list_write(list_path, L"C:\\cache\\", gen, adapter, entries, 2);
     book_free(&book);
     free(record);
-    WarmList list;
-    if (!ok || !warm_list_read(list_path, &list))
+    if (!ok || !warm_list_read(list_path, list))
         return false;
     WarmListEntry read;
-    warm_list_entry(list, 1, &read);
+    warm_list_entry(*list, 1, &read);
     ok = read.fixed && read.program == 0xA1 && read.pixel_program == 0xB2 && read.mesh == mesh &&
          read.signature_size == sizeof(blob) && memcmp(read.signature, blob, sizeof(blob)) == 0;
     D3D12_SHADER_BYTECODE geometry = {read.geometry, read.geometry_size};
     ok &= ok && graphics_pipeline_describe(*read.fixed, read.outputs, read.mesh, signature, first,
                                            read.pixel_program ? &pixel : nullptr,
                                            read.geometry_size ? &geometry : nullptr, out);
-    warm_list_free(&list);
     DeleteFileW(list_path);
     return ok;
 }
@@ -196,9 +194,14 @@ void test_graphics_pipeline() {
         memset(title, 0xCC, sizeof(*title)); // whatever the stack held
         CHECK(graphics_pipeline_describe(fixed, o, mesh, signature, vs, &ps, rect ? &gs : nullptr, title));
         memset(helper, 0x33, sizeof(*helper));
-        CHECK(helper_description(list_path, fixed, o, mesh, signature, vs, ps, rect ? gs_code : nullptr,
-                                 rect ? (u32)sizeof(gs_code) : 0, helper));
-        CHECK(same_description(*title, *helper));
+        WarmList list = {};
+        bool described = helper_description(list_path, fixed, o, mesh, signature, vs, ps,
+                                            rect ? gs_code : nullptr, rect ? (u32)sizeof(gs_code) : 0,
+                                            helper, &list);
+        CHECK(described);
+        if (described)
+            CHECK(same_description(*title, *helper));
+        warm_list_free(&list);
         if (!mesh) {
             CHECK(title->vertex.InputLayout.NumElements == 2 && title->elements[1].SemanticIndex == 2 &&
                   title->elements[1].InstanceDataStepRate == 0 &&

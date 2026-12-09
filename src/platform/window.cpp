@@ -2,6 +2,8 @@
 
 #include "common/log.h"
 #include "common/str.h"
+#include "gpu/gpu.h"
+#include "gpu/streamline_probe.h"
 #include "hle/kernel/overrides.h"
 
 #define MIN_CLIENT_WIDTH 320
@@ -107,6 +109,8 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             // Console titles never expect their window to go away; treat it as quitting the game.
             LOG_I("window", "main window destroyed, exiting");
             CallWindowProcA(g_window.title_proc, hwnd, msg, wp, lp);
+            gpu_quiesce_for_exit("window closed");
+            streamline_shutdown_for_exit("window closed");
             log_shutdown();
             ExitProcess(0);
         }
