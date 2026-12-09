@@ -653,7 +653,8 @@ static void flush_enhanced_batch(ConsoleCommandList* self, EnhancedBarrierBatch*
 
 void console_record_barrier_groups(ConsoleCommandList* self, u32 count, const D3D12_BARRIER_GROUP* groups) {
     depth_twins_report();
-    EnhancedBarrierBatch eb = {};
+    EnhancedBarrierBatch eb;
+    eb.gn = eb.bn = eb.tn = 0;
     bool snapped = false;
     for (u32 gi = 0; gi < count; gi++) {
         const D3D12_BARRIER_GROUP& g = groups[gi];
@@ -744,7 +745,8 @@ void console_record_barrier_groups(ConsoleCommandList* self, u32 count, const D3
                 if (eb.tn + 3 > BARRIER_BATCH)
                     flush_enhanced_batch(self, &eb);
                 TwinCopy copy;
-                D3D12_BARRIER_LAYOUT title_before = console_desktop_layout(g.pTextureBarriers[i].LayoutBefore);
+                D3D12_BARRIER_LAYOUT title_before =
+                    console_desktop_layout(g.pTextureBarriers[i].LayoutBefore);
                 D3D12_BARRIER_LAYOUT title_after = console_desktop_layout(g.pTextureBarriers[i].LayoutAfter);
                 bool snapshot =
                     needs_snapshot(self, r, b.LayoutAfter, title_before, title_after, b.Subresources);

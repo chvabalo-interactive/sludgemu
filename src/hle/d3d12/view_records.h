@@ -101,7 +101,7 @@ struct ViewRecords {
     alignas(64) volatile u32 epoch;
     u64 epoch_ms;                  // when the epoch began
     volatile u32 dead_ready_epoch; // `died` epoch of `dead[dead_head]`, or 0 when empty
-    u32* orphans;                  // live records that had their last reference dropped (some were taken again since)
+    u32* orphans; // live records that had their last reference dropped (some were taken again since)
     u32 orphan_count;
     u32 orphan_capacity;
     u32* dead; // dead records, oldest first

@@ -75,9 +75,9 @@ static bool ring_is_uma() {
     long st = s_uma_state;
     if (!st) {
         D3D12_FEATURE_DATA_ARCHITECTURE1 arch = {};
-        bool uma = SUCCEEDED(gpu_device()->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE1, &arch,
-                                                               sizeof(arch))) &&
-                   arch.UMA != FALSE;
+        bool uma =
+            SUCCEEDED(gpu_device()->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE1, &arch, sizeof(arch))) &&
+            arch.UMA != FALSE;
         st = uma ? 2 : 1;
         InterlockedExchange(&s_uma_state, st);
     }

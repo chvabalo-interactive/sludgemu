@@ -836,8 +836,8 @@ struct GpuQueueSlot {
     u64 executed;       // the last number signaled on the queue
     u64 completed;      // cached monotonic GetCompletedValue() under g_submit_lock
     u32 generation;     // counts the queues that held the slot
-    bool follows_tiles;    // waits for the tile queue before running lists (gpu_queue_follow_tiles)
-    u64 tiles_waited;      // the tile queue submission it last waited for
+    bool follows_tiles; // waits for the tile queue before running lists (gpu_queue_follow_tiles)
+    u64 tiles_waited;   // the tile queue submission it last waited for
     ID3D12Fence* pt_fence; // monotonic page-table fence last waited for (identity check only)
     u64 pt_waited;         // highest value already waited for on `pt_fence`
     QueueFenceOp fence_hist[QUEUE_FENCE_HISTORY];
@@ -1459,7 +1459,8 @@ void gpu_queue_wait_pt(ID3D12CommandQueue* queue, ID3D12Fence* fence, u64 value)
         return;
     AcquireSRWLockShared(&g_submit_lock);
     u32 slot = slot_of(queue);
-    bool covered = slot != GPU_NO_QUEUE && g_queues[slot].pt_fence == fence && value <= g_queues[slot].pt_waited;
+    bool covered =
+        slot != GPU_NO_QUEUE && g_queues[slot].pt_fence == fence && value <= g_queues[slot].pt_waited;
     ReleaseSRWLockShared(&g_submit_lock);
     if (covered)
         return;

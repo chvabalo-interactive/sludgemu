@@ -208,7 +208,6 @@ void warm_list_entry(const WarmList& list, u32 i, WarmListEntry* out) {
 // before it takes any, says whether it can make pipelines at all.
 
 #define HELLO_ENTRY 0xFFFFFFFFu
-#define NO_ENTRY    0xFFFFFFFFu
 
 enum HelloStatus : u32 {
     HELLO_READY,
@@ -284,8 +283,7 @@ struct Pool {
     u64 stopping_at; // GetTickCount64 when `stopping` was entered
     HANDLE job;
     HANDLE write_event;
-    // The most commit a helper took beyond its commit at hello (its peak): a helper makes one pipeline at
-    // a time, so this bounds what one of the driver's compiles takes.
+    // The largest peak commit rise of any helper beyond its commit at hello.
     u64 compile_commit_peak;
     u32 measured; // helpers that peak was read from
 };
@@ -375,18 +373,12 @@ static bool start_helper(Pool* pool, Helper* h) {
         si.lpAttributeList = attributes;
         wchar_t command[2 * MAX_PATH + 112];
         u32 threads = clamped_helper_threads(d.helper_threads);
-        if (threads > 1 && d.dred)
-            _snwprintf(command, ARRAY_COUNT(command), L"\"%s\" --warm-pipelines \"%s\" %llu --gpu-dred --threads=%u",
-                       d.exe, d.list, (unsigned long long)(uintptr_t)theirs, threads);
-        else if (threads > 1)
-            _snwprintf(command, ARRAY_COUNT(command), L"\"%s\" --warm-pipelines \"%s\" %llu --threads=%u",
-                       d.exe, d.list, (unsigned long long)(uintptr_t)theirs, threads);
-        else if (d.dred)
-            _snwprintf(command, ARRAY_COUNT(command), L"\"%s\" --warm-pipelines \"%s\" %llu --gpu-dred", d.exe,
-                       d.list, (unsigned long long)(uintptr_t)theirs);
-        else
-            _snwprintf(command, ARRAY_COUNT(command), L"\"%s\" --warm-pipelines \"%s\" %llu", d.exe, d.list,
-                       (unsigned long long)(uintptr_t)theirs);
+        int pos = _snwprintf(command, ARRAY_COUNT(command), L"\"%s\" --warm-pipelines \"%s\" %llu", d.exe,
+                             d.list, (unsigned long long)(uintptr_t)theirs);
+        if (pos > 0 && d.dred && (usize)pos < ARRAY_COUNT(command))
+            pos += _snwprintf(command + pos, ARRAY_COUNT(command) - (usize)pos, L" --gpu-dred");
+        if (pos > 0 && threads > 1 && (usize)pos < ARRAY_COUNT(command))
+            _snwprintf(command + pos, ARRAY_COUNT(command) - (usize)pos, L" --threads=%u", threads);
         command[ARRAY_COUNT(command) - 1] = 0;
         // Suspended until it is in the job: a helper must never outlive us.
         ok = CreateProcessW(d.exe, command, nullptr, nullptr, TRUE,
@@ -492,9 +484,10 @@ static void helper_gone(Pool* pool, Helper* h) {
     if (h->inflight_count > 0 && !pool->stopping) {
         // When a single entry was in flight, blame it accurately; when multiple entries shared a
         // multi-threaded small-PSO helper, report WARM_LATER so innocent shaders are never blacklisted.
-        WarmStatus st = h->inflight_count == 1
-                            ? (h->mem_stopped ? WARM_TOO_MUCH_MEMORY : h->stopped ? WARM_HUNG : WARM_LOST)
-                            : WARM_LATER;
+        WarmStatus st = h->inflight_count == 1 ? (h->mem_stopped ? WARM_TOO_MUCH_MEMORY
+                                                  : h->stopped   ? WARM_HUNG
+                                                                 : WARM_LOST)
+                                               : WARM_LATER;
         for (u32 k = 0; k < h->inflight_count; k++)
             pool->desc->done(pool->desc->context, h->inflight[k], st, 0);
     }
@@ -1046,7 +1039,29 @@ int warm_helper_main(const wchar_t* list_path, const wchar_t* pipe, ID3D12Device
     RootSigCache rs_cache = {SRWLOCK_INIT};
     u32 worker_count = clamped_helper_threads(threads);
     int exit_code = 0;
-    if (worker_count <= 1) {
+    HelperWorkerCtx ctx = {};
+    HANDLE workers[WARM_MAX_HELPER_THREADS] = {};
+    u32 started = 0;
+    bool cs_init = false;
+    if (worker_count > 1) {
+        ctx.device = device;
+        ctx.list = &list;
+        ctx.rs_cache = &rs_cache;
+        ctx.out = out;
+        ctx.write_ev = write_ev;
+        InitializeSRWLock(&ctx.q_lock);
+        InitializeConditionVariable(&ctx.cv_nonempty);
+        InitializeConditionVariable(&ctx.cv_nonfull);
+        InitializeCriticalSection(&ctx.send_cs);
+        cs_init = true;
+        for (u32 i = 0; i < worker_count; i++) {
+            HANDLE th = CreateThread(nullptr, 0, helper_worker_proc, &ctx, 0, nullptr);
+            if (!th)
+                break;
+            workers[started++] = th;
+        }
+    }
+    if (started == 0) {
         u32 entry;
         while (read_exact(in, read_ev, &entry, sizeof(entry))) {
             if (entry >= list.count) {
@@ -1065,75 +1080,36 @@ int warm_helper_main(const wchar_t* list_path, const wchar_t* pipe, ID3D12Device
             }
         }
     } else {
-        HelperWorkerCtx ctx = {};
-        ctx.device = device;
-        ctx.list = &list;
-        ctx.rs_cache = &rs_cache;
-        ctx.out = out;
-        ctx.write_ev = write_ev;
-        InitializeSRWLock(&ctx.q_lock);
-        InitializeConditionVariable(&ctx.cv_nonempty);
-        InitializeConditionVariable(&ctx.cv_nonfull);
-        InitializeCriticalSection(&ctx.send_cs);
-
-        HANDLE workers[WARM_MAX_HELPER_THREADS] = {};
-        u32 started = 0;
-        for (u32 i = 0; i < worker_count; i++) {
-            HANDLE th = CreateThread(nullptr, 0, helper_worker_proc, &ctx, 0, nullptr);
-            if (!th)
+        u32 entry;
+        while (!ctx.fatal_code && read_exact(in, read_ev, &entry, sizeof(entry))) {
+            if (entry >= list.count) {
+                exit_code = 4;
                 break;
-            workers[started++] = th;
-        }
-        if (started == 0) {
-            // Fallback to single-threaded if thread creation failed.
-            u32 entry;
-            while (read_exact(in, read_ev, &entry, sizeof(entry))) {
-                if (entry >= list.count) {
-                    exit_code = 4;
-                    break;
-                }
-                u32 ms = 0;
-                WarmStatus status = make(device, list, entry, &rs_cache, &ms);
-                if (!send(out, write_ev, entry, status, ms)) {
-                    exit_code = 5;
-                    break;
-                }
-                if (status == WARM_LATER) {
-                    exit_code = 6;
-                    break;
-                }
-            }
-        } else {
-            u32 entry;
-            while (!ctx.fatal_code && read_exact(in, read_ev, &entry, sizeof(entry))) {
-                if (entry >= list.count) {
-                    exit_code = 4;
-                    break;
-                }
-                AcquireSRWLockExclusive(&ctx.q_lock);
-                while (ctx.q_count == HELPER_QUEUE_CAP && !ctx.eof && !ctx.fatal_code)
-                    SleepConditionVariableSRW(&ctx.cv_nonfull, &ctx.q_lock, INFINITE, 0);
-                if (ctx.eof || ctx.fatal_code) {
-                    ReleaseSRWLockExclusive(&ctx.q_lock);
-                    break;
-                }
-                ctx.queue[(ctx.q_head + ctx.q_count) % HELPER_QUEUE_CAP] = entry;
-                ctx.q_count++;
-                WakeConditionVariable(&ctx.cv_nonempty);
-                ReleaseSRWLockExclusive(&ctx.q_lock);
             }
             AcquireSRWLockExclusive(&ctx.q_lock);
-            ctx.eof = true;
-            WakeAllConditionVariable(&ctx.cv_nonempty);
+            while (ctx.q_count == HELPER_QUEUE_CAP && !ctx.eof && !ctx.fatal_code)
+                SleepConditionVariableSRW(&ctx.cv_nonfull, &ctx.q_lock, INFINITE, 0);
+            if (ctx.eof || ctx.fatal_code) {
+                ReleaseSRWLockExclusive(&ctx.q_lock);
+                break;
+            }
+            ctx.queue[(ctx.q_head + ctx.q_count) % HELPER_QUEUE_CAP] = entry;
+            ctx.q_count++;
+            WakeConditionVariable(&ctx.cv_nonempty);
             ReleaseSRWLockExclusive(&ctx.q_lock);
-            WaitForMultipleObjects(started, workers, TRUE, INFINITE);
-            for (u32 i = 0; i < started; i++)
-                CloseHandle(workers[i]);
-            if (!exit_code && ctx.fatal_code)
-                exit_code = (int)ctx.fatal_code;
         }
-        DeleteCriticalSection(&ctx.send_cs);
+        AcquireSRWLockExclusive(&ctx.q_lock);
+        ctx.eof = true;
+        WakeAllConditionVariable(&ctx.cv_nonempty);
+        ReleaseSRWLockExclusive(&ctx.q_lock);
+        WaitForMultipleObjects(started, workers, TRUE, INFINITE);
+        for (u32 i = 0; i < started; i++)
+            CloseHandle(workers[i]);
+        if (!exit_code && ctx.fatal_code)
+            exit_code = (int)ctx.fatal_code;
     }
+    if (cs_init)
+        DeleteCriticalSection(&ctx.send_cs);
     root_sig_cache_free(&rs_cache);
     graphics_pipeline_init(nullptr);
     static_samplers_rebind(nullptr);

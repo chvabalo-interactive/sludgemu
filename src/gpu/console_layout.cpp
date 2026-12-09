@@ -476,20 +476,8 @@ static bool compute_texture_layout(const ConsoleTextureDesc& d, ConsoleTextureLa
 #define LAYOUT_CACHE_SETS   8u
 #define LAYOUT_CACHE_WAYS   4u
 
-struct LayoutCacheKey {
-    u32 dimension;
-    u64 width;
-    u32 height;
-    u32 depth_or_array_size;
-    u32 mip_levels;
-    DXGI_FORMAT format;
-    u32 sample_count;
-    u32 layout;
-    u32 flags;
-};
-
 struct LayoutCacheWay {
-    LayoutCacheKey key;
+    ConsoleTextureDesc key;
     ConsoleTextureLayout value;
     bool occupied;
     bool ok;
@@ -514,7 +502,7 @@ static u64 layout_key_mix(u64 h, u64 v) {
     return h;
 }
 
-static u64 layout_key_hash(const LayoutCacheKey& k) {
+static u64 layout_key_hash(const ConsoleTextureDesc& k) {
     u64 h = 0xcbf29ce484222325ull;
     h = layout_key_mix(h, k.dimension);
     h = layout_key_mix(h, k.width);
@@ -528,7 +516,7 @@ static u64 layout_key_hash(const LayoutCacheKey& k) {
     return h;
 }
 
-static bool layout_key_equal(const LayoutCacheKey& a, const LayoutCacheKey& b) {
+static bool layout_key_equal(const ConsoleTextureDesc& a, const ConsoleTextureDesc& b) {
     return a.dimension == b.dimension && a.width == b.width && a.height == b.height &&
            a.depth_or_array_size == b.depth_or_array_size && a.mip_levels == b.mip_levels &&
            a.format == b.format && a.sample_count == b.sample_count && a.layout == b.layout &&
@@ -540,19 +528,9 @@ bool console_texture_layout(const ConsoleTextureDesc& d, ConsoleTextureLayout* o
         memset(out, 0, sizeof(*out));
         return false;
     }
-    LayoutCacheKey key = {};
-    key.dimension = d.dimension;
-    key.width = d.width;
-    key.height = d.height;
-    key.depth_or_array_size = d.depth_or_array_size;
-    key.mip_levels = d.mip_levels;
-    key.format = d.format;
-    key.sample_count = d.sample_count;
-    key.layout = d.layout;
-    key.flags = d.flags;
 
     u32 gen = (u32)g_layout_gen;
-    u64 h = layout_key_hash(key);
+    u64 h = layout_key_hash(d);
     LayoutCacheShard& shard = g_layout_cache[(h >> 24) & (LAYOUT_CACHE_SHARDS - 1)];
     u32 set_idx = (u32)h & (LAYOUT_CACHE_SETS - 1);
 
@@ -561,7 +539,7 @@ bool console_texture_layout(const ConsoleTextureDesc& d, ConsoleTextureLayout* o
         const LayoutCacheSet& set = shard.sets[set_idx];
         for (u32 w = 0; w < LAYOUT_CACHE_WAYS; w++) {
             const LayoutCacheWay& way = set.ways[w];
-            if (way.occupied && layout_key_equal(way.key, key)) {
+            if (way.occupied && layout_key_equal(way.key, d)) {
                 bool ok = way.ok;
                 if (ok)
                     *out = way.value;
@@ -589,7 +567,7 @@ bool console_texture_layout(const ConsoleTextureDesc& d, ConsoleTextureLayout* o
         bool exists = false;
         for (u32 w = 0; w < LAYOUT_CACHE_WAYS; w++) {
             if (set.ways[w].occupied) {
-                if (layout_key_equal(set.ways[w].key, key)) {
+                if (layout_key_equal(set.ways[w].key, d)) {
                     exists = true;
                     break;
                 }
@@ -600,7 +578,7 @@ bool console_texture_layout(const ConsoleTextureDesc& d, ConsoleTextureLayout* o
         if (!exists) {
             if (slot == LAYOUT_CACHE_WAYS)
                 slot = (set.rr++) & (LAYOUT_CACHE_WAYS - 1);
-            set.ways[slot].key = key;
+            set.ways[slot].key = d;
             if (ok)
                 set.ways[slot].value = *out;
             else

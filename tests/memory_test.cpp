@@ -977,8 +977,9 @@ static void test_mapped_copy_and_bound_ptr() {
         CHECK(dst[2 * PAGE - off0] == 0x00 && dst[span0 - 1] == 0x00);
         CHECK(dst[span0] == 0xDD && !mem_physical_bound(f[1]));
 
-        // 2D strided copy over pages 0..2 BEFORE touching page 3: verifies pending unbound page 2 stays unbound,
-        // unmapped hole page 1 is preserved when zero_unmapped=false and zeroed when true, and row padding stays intact.
+        // 2D strided copy over pages 0..2 BEFORE touching page 3: verifies pending unbound page 2 stays
+        // unbound, unmapped hole page 1 is preserved when zero_unmapped=false and zeroed when true, and row
+        // padding stays intact.
         {
             const u64 src_pitch = 1920, dst_pitch = 2048, row_bytes = 1920;
             const u32 rows2 = 100; // 192,000 bytes <= 3 * PAGE (196,608)
@@ -991,7 +992,8 @@ static void test_mapped_copy_and_bound_ptr() {
                 // Row 0 is entirely in page 0 (0x11), padding untouched (0xEE).
                 CHECK(dst2[0] == 0x11 && dst2[row_bytes - 1] == 0x11 && dst2[row_bytes] == 0xEE &&
                       dst2[dst_pitch - 1] == 0xEE);
-                // Row 34 starts at 34*1920=65280: bytes 0..255 in page 0 (0x11), bytes 256..1919 in unmapped page 1 (0xEE).
+                // Row 34 starts at 34*1920=65280: bytes 0..255 in page 0 (0x11), bytes 256..1919 in unmapped
+                // page 1 (0xEE).
                 u8* r34 = dst2 + 34 * dst_pitch;
                 CHECK(r34[0] == 0x11 && r34[255] == 0x11 && r34[256] == 0xEE && r34[row_bytes - 1] == 0xEE &&
                       r34[row_bytes] == 0xEE);
@@ -1036,8 +1038,8 @@ static void test_mapped_copy_and_bound_ptr() {
         free(dst);
     }
 
-    // 2D strided copy spanning all 6 pages (backed, unmapped, pending unbound, pending bound alias, taken VEH,
-    // watched) with both row_bytes == src_pitch < dst_pitch and row_bytes < src_pitch == dst_pitch.
+    // 2D strided copy spanning all 6 pages (backed, unmapped, pending unbound, pending bound alias, taken
+    // VEH, watched) with both row_bytes == src_pitch < dst_pitch and row_bytes < src_pitch == dst_pitch.
     g_taken_calls = 0;
     g_taken_value = 0x44;
     CHECK(mem_take_pages(a + 4 * PAGE, PAGE));
@@ -1897,9 +1899,10 @@ struct ConcurrentWatchStress {
     u32 writer_id;
     u32 iters;
     volatile long* stop;
-    volatile long* watch_reports;
 };
 
+static const u32 kStressClient = 0x53545253u;
+static const u32 kStressClient2 = 0x53545232u;
 static volatile long g_stress_watch_reports = 0;
 
 static void on_stress_write(u64, u64, MemWriteKind kind) {
@@ -1935,11 +1938,9 @@ static DWORD WINAPI concurrent_writer_thread(void* arg) {
 
 static DWORD WINAPI concurrent_rearm_thread(void* arg) {
     ConcurrentWatchStress* st = (ConcurrentWatchStress*)arg;
-    const u32 kStressClient = 0x53545253u;
     u32 round = 0;
     while (!InterlockedCompareExchange(st->stop, 0, 0)) {
         MemWatchTakeOp ops[40];
-        bool taken_out[40];
         u32 n = 0;
         for (u32 i = 0; i < 16 && n < ARRAY_COUNT(ops); i++) {
             u32 c = (round + i) % st->sec_chunks;
@@ -1951,7 +1952,7 @@ static DWORD WINAPI concurrent_rearm_thread(void* arg) {
             bool do_take = ((round + p) & 7) == 0;
             ops[n++] = {st->ph_a + (u64)p * PAGE, PAGE, true, do_take};
         }
-        mem_watch_and_take_batch(ops, n, kStressClient, taken_out);
+        mem_watch_and_take_batch(ops, n, kStressClient, nullptr);
         if ((round & 3) == 0) {
             u32 p = round % st->ph_pages;
             mem_take_pages(st->ph_b + (u64)p * PAGE, PAGE);
@@ -1964,7 +1965,6 @@ static DWORD WINAPI concurrent_rearm_thread(void* arg) {
 
 static DWORD WINAPI concurrent_rearm2_thread(void* arg) {
     ConcurrentWatchStress* st = (ConcurrentWatchStress*)arg;
-    const u32 kStressClient2 = 0x53545232u;
     u32 round = 0;
     while (!InterlockedCompareExchange(st->stop, 0, 0)) {
         // Overlap with rearm_thread on identical chunks/frames to exercise 1->2 count and in_flight sync,
@@ -1984,18 +1984,16 @@ static DWORD WINAPI concurrent_rearm2_thread(void* arg) {
 // Stress-tests concurrent VEH write faults, batched re-arming across 512 KiB stripes, aliased
 // placeholder frames, overlapping multi-client watches (1->2 / in_flight), and take/give races.
 static void test_concurrent_write_watches() {
-    const u32 kStressClient = 0x53545253u;
-    const u32 kStressClient2 = 0x53545232u;
     const u32 sec_chunks = 64; // 1 MiB (spans two 512 KiB stripes)
     const u32 ph_pages = 8;    // 512 KiB of aliased 64 KiB frames
     MemAddressLimits limits = {};
 
     u8* sec = (u8*)mem_alloc_virtual(nullptr, (u64)sec_chunks * KiB(16), MEM_RESERVE | MEM_COMMIT,
                                      PAGE_READWRITE, limits, MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS, 0);
-    u8* ph_a = (u8*)mem_reserve_placeholder((u64)ph_pages * PAGE, limits, MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS,
-                                            PAGE_READWRITE, 0);
-    u8* ph_b = (u8*)mem_reserve_placeholder((u64)ph_pages * PAGE, limits, MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS,
-                                            PAGE_READWRITE, 0);
+    u8* ph_a = (u8*)mem_reserve_placeholder((u64)ph_pages * PAGE, limits,
+                                            MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS, PAGE_READWRITE, 0);
+    u8* ph_b = (u8*)mem_reserve_placeholder((u64)ph_pages * PAGE, limits,
+                                            MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS, PAGE_READWRITE, 0);
     u64 frames[ph_pages];
     CHECK(sec && ph_a && ph_b && mem_physical_alloc(ph_pages, frames));
     if (!sec || !ph_a || !ph_b)
@@ -2016,8 +2014,7 @@ static void test_concurrent_write_watches() {
     mem_set_taken_listener(on_stress_taken);
 
     volatile long stop = 0;
-    ConcurrentWatchStress rearm_arg = {sec, ph_a, ph_b, sec_chunks, ph_pages, 0, 0, &stop,
-                                       &g_stress_watch_reports};
+    ConcurrentWatchStress rearm_arg = {sec, ph_a, ph_b, sec_chunks, ph_pages, 0, 0, &stop};
     HANDLE rearm_h = CreateThread(nullptr, 0, concurrent_rearm_thread, &rearm_arg, 0, nullptr);
     HANDLE rearm2_h = CreateThread(nullptr, 0, concurrent_rearm2_thread, &rearm_arg, 0, nullptr);
     CHECK(rearm_h != nullptr && rearm2_h != nullptr);
@@ -2027,7 +2024,7 @@ static void test_concurrent_write_watches() {
     ConcurrentWatchStress w_args[kWriters];
     HANDLE w_handles[kWriters];
     for (u32 i = 0; i < kWriters; i++) {
-        w_args[i] = {sec, ph_a, ph_b, sec_chunks, ph_pages, i, kIters, &stop, &g_stress_watch_reports};
+        w_args[i] = {sec, ph_a, ph_b, sec_chunks, ph_pages, i, kIters, &stop};
         w_handles[i] = CreateThread(nullptr, 0, concurrent_writer_thread, &w_args[i], 0, nullptr);
         CHECK(w_handles[i] != nullptr);
     }

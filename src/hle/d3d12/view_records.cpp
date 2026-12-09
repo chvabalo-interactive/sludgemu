@@ -221,8 +221,7 @@ static u32 reserve(ViewRecords* t) {
     if (chunk >= VIEW_RECORD_MAX_CHUNKS)
         return VIEW_RECORD_NONE;
     if (!t->chunks[chunk]) {
-        ViewRecord* records =
-            (ViewRecord*)_aligned_malloc((usize)VIEW_RECORD_CHUNK * sizeof(ViewRecord), 64);
+        ViewRecord* records = (ViewRecord*)_aligned_malloc((usize)VIEW_RECORD_CHUNK * sizeof(ViewRecord), 64);
         if (!records)
             return VIEW_RECORD_NONE;
         memset(records, 0, (usize)VIEW_RECORD_CHUNK * sizeof(ViewRecord));

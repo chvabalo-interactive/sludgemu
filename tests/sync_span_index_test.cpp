@@ -1,7 +1,6 @@
 #include "test.h"
 
 #include <stdlib.h>
-#include <string.h>
 
 #include "hle/d3d12/sync_span_index.h"
 

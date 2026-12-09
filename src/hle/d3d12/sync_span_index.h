@@ -5,9 +5,8 @@
 
 #include "common/types.h"
 
-// 2-level sorted interval block index (B-tree leaf size 256) for tracked texture spans.
-// Replaces a single flat 40,000-entry array (1.6 MiB memmove per insert/remove) with L1-sized
-// 6 KiB blocks, per-block min_start and max_end for interval pruning, and O(log B) search.
+// 2-level sorted interval block index (leaf size 256) for tracked texture spans:
+// L1-sized 6 KiB blocks with per-block min_start/max_end for interval pruning and O(log B) search.
 
 #define SYNC_SPAN_BLOCK_CAP 256u
 
@@ -161,8 +160,8 @@ static inline bool sync_span_index_remove(SyncSpanIndex* idx, u64 start, void* p
     for (u32 bi = sync_span_first_block_for_start(idx, start);
          bi < idx->block_count && idx->blocks[bi]->min_start <= start; bi++) {
         SyncSpanBlock* b = idx->blocks[bi];
-        for (u32 pos = sync_span_block_lower_bound(b, start);
-             pos < b->count && b->items[pos].start == start; pos++) {
+        for (u32 pos = sync_span_block_lower_bound(b, start); pos < b->count && b->items[pos].start == start;
+             pos++) {
             if (b->items[pos].payload != payload)
                 continue;
             u64 removed_end = b->items[pos].end;
@@ -193,8 +192,8 @@ static inline void sync_span_index_for_each_at_start(const SyncSpanIndex* idx, u
     for (u32 bi = sync_span_first_block_for_start(idx, start);
          bi < idx->block_count && idx->blocks[bi]->min_start <= start; bi++) {
         const SyncSpanBlock* b = idx->blocks[bi];
-        for (u32 pos = sync_span_block_lower_bound(b, start);
-             pos < b->count && b->items[pos].start == start; pos++) {
+        for (u32 pos = sync_span_block_lower_bound(b, start); pos < b->count && b->items[pos].start == start;
+             pos++) {
             fn(b->items[pos]);
         }
     }
@@ -229,8 +228,7 @@ static inline void sync_span_index_for_each_overlap(const SyncSpanIndex* idx, u6
     }
 }
 
-template <typename Fn>
-static inline void sync_span_index_for_each(const SyncSpanIndex* idx, Fn&& fn) {
+template <typename Fn> static inline void sync_span_index_for_each(const SyncSpanIndex* idx, Fn&& fn) {
     for (u32 bi = 0; bi < idx->block_count; bi++) {
         const SyncSpanBlock* b = idx->blocks[bi];
         for (u32 i = 0; i < b->count; i++)

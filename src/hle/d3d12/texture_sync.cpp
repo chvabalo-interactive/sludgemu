@@ -41,9 +41,9 @@ struct SyncEntry {
     TextureTiles* tiles; // reserved desktop textures: their tiles (made at the first upload)
     bool loaded;         // a load from title memory was recorded (zeros included)
     u8 last_mark_reason;
-    u8 strip_count;  // > 0: watched in (1 << strip_shift)-byte strips under TEX_STRIP_WATCH_CLIENT
-    u8 strip_shift;  // power-of-two strip size shift when strip_count > 0
-    u64 dirty_strips; // bitmask of dirty strips (~0ull = full texture)
+    u8 strip_count;       // > 0: watched in (1 << strip_shift)-byte strips under TEX_STRIP_WATCH_CLIENT
+    u8 strip_shift;       // power-of-two strip size shift when strip_count > 0
+    u64 dirty_strips;     // bitmask of dirty strips (~0ull = full texture)
     SyncEntry* pool_next; // freelist link when pooled
 };
 
@@ -118,6 +118,56 @@ struct PendingUnmap {
 #define TEX_SYNC_STATE_DIRTY  1u
 #define TEX_SYNC_STATE_LOADED 2u
 
+template <typename T> struct SyncInbox {
+    SRWLOCK lock; // leaf lock; strictly ordered after g_sync.lock when both are held
+    T* items;
+    u32 count;
+    u32 capacity;
+    volatile long pending;
+    T* drain_buf; // owned exclusively by g_sync.lock
+    u32 drain_cap;
+
+    bool push(const T& item) {
+        AcquireSRWLockExclusive(&lock);
+        if (count == capacity) {
+            u32 cap = capacity ? capacity * 2 : 256;
+            T* grown = (T*)realloc(items, (usize)cap * sizeof(T));
+            if (!grown) {
+                ReleaseSRWLockExclusive(&lock);
+                return false;
+            }
+            items = grown;
+            capacity = cap;
+        }
+        items[count++] = item;
+        InterlockedExchange(&pending, 1);
+        ReleaseSRWLockExclusive(&lock);
+        return true;
+    }
+
+    u32 drain_locked(T** out) {
+        *out = nullptr;
+        if (!pending)
+            return 0;
+        u32 n = 0;
+        AcquireSRWLockExclusive(&lock);
+        if (count) {
+            T* batch = items;
+            n = count;
+            u32 cap = capacity;
+            items = drain_buf;
+            capacity = drain_cap;
+            count = 0;
+            drain_buf = batch;
+            drain_cap = cap;
+            *out = batch;
+        }
+        InterlockedExchange(&pending, 0);
+        ReleaseSRWLockExclusive(&lock);
+        return n;
+    }
+};
+
 struct AddInboxItem {
     ConsoleResource* resource;
     u64 start;
@@ -125,34 +175,10 @@ struct AddInboxItem {
     bool linear;
 };
 
-static struct {
-    SRWLOCK lock; // leaf lock; strictly ordered after g_sync.lock when both are held
-    AddInboxItem* items;
-    u32 count;
-    u32 capacity;
-    volatile long pending;
-} g_add_inbox = {SRWLOCK_INIT};
-
 struct WatchInboxItem {
     u64 base;
     u64 size;
 };
-
-static struct {
-    SRWLOCK lock; // leaf lock; strictly ordered after g_sync.lock when both are held
-    WatchInboxItem* items;
-    u32 count;
-    u32 capacity;
-    volatile long pending;
-} g_watch_inbox = {SRWLOCK_INIT};
-
-static struct {
-    SRWLOCK lock; // leaf lock; strictly ordered after g_sync.lock when both are held
-    WatchInboxItem* items;
-    u32 count;
-    u32 capacity;
-    volatile long pending;
-} g_strip_watch_inbox = {SRWLOCK_INIT};
 
 struct MarkResInboxItem {
     ConsoleResource* resource;
@@ -160,22 +186,10 @@ struct MarkResInboxItem {
     bool only_if_gpu_written;
 };
 
-static struct {
-    SRWLOCK lock; // leaf lock; strictly ordered after g_sync.lock when both are held
-    MarkResInboxItem* items;
-    u32 count;
-    u32 capacity;
-    volatile long pending;
-} g_mark_res_inbox = {SRWLOCK_INIT};
-
-static AddInboxItem* s_add_drain; // owned exclusively by g_sync.lock
-static u32 s_add_drain_cap;
-static MarkResInboxItem* s_mark_res_drain; // owned exclusively by g_sync.lock
-static u32 s_mark_res_drain_cap;
-static WatchInboxItem* s_watch_drain; // owned exclusively by g_sync.lock
-static u32 s_watch_drain_cap;
-static WatchInboxItem* s_strip_watch_drain; // owned exclusively by g_sync.lock
-static u32 s_strip_watch_drain_cap;
+static SyncInbox<AddInboxItem> g_add_inbox = {SRWLOCK_INIT};
+static SyncInbox<WatchInboxItem> g_watch_inbox = {SRWLOCK_INIT};
+static SyncInbox<WatchInboxItem> g_strip_watch_inbox = {SRWLOCK_INIT};
+static SyncInbox<MarkResInboxItem> g_mark_res_inbox = {SRWLOCK_INIT};
 
 struct HostWrittenEntry {
     u64 start;
@@ -302,7 +316,8 @@ static struct {
     HotTex hot_up[HOT_TEX_BUCKETS];   // under g_sync.lock
     HotMark hot_mark[HOT_MARK_BUCKETS]; // under g_sync.lock
     u64 stats_report_ms;              // under g_sync.lock
-    StripEntryRef* strip_entries;     // sorted by start; subset of entries with strip_count > 0 (under g_sync.lock)
+    StripEntryRef*
+        strip_entries; // sorted by start; subset of entries with strip_count > 0 (under g_sync.lock)
     u32 strip_entry_count;
     u32 strip_entry_capacity;
     u64 max_strip_span;
@@ -785,36 +800,23 @@ static void dirty_list_remove(ConsoleResource* r) {
     }
 }
 
-static void push_watch_op(u32* count, u64 start, u64 size) {
-    if (*count == s_watch_ops_cap) {
-        u32 cap = s_watch_ops_cap ? s_watch_ops_cap * 2 : 64;
-        MemWatchTakeOp* grown = (MemWatchTakeOp*)realloc(s_watch_ops, cap * sizeof(MemWatchTakeOp));
+static void push_watch_op(MemWatchTakeOp** ops, u32* cap_p, u32* count, u64 start, u64 size) {
+    if (*count == *cap_p) {
+        u32 cap = *cap_p ? *cap_p * 2 : 64;
+        MemWatchTakeOp* grown = (MemWatchTakeOp*)realloc(*ops, cap * sizeof(MemWatchTakeOp));
         if (!grown)
             FATAL("out of memory batching texture watches");
-        s_watch_ops = grown;
-        s_watch_ops_cap = cap;
+        *ops = grown;
+        *cap_p = cap;
     }
-    s_watch_ops[(*count)++] = {(const void*)start, size, true, false};
-}
-
-static void push_strip_watch_op(u32* count, u64 start, u64 size) {
-    if (*count == s_strip_watch_ops_cap) {
-        u32 cap = s_strip_watch_ops_cap ? s_strip_watch_ops_cap * 2 : 64;
-        MemWatchTakeOp* grown =
-            (MemWatchTakeOp*)realloc(s_strip_watch_ops, cap * sizeof(MemWatchTakeOp));
-        if (!grown)
-            FATAL("out of memory batching strip texture watches");
-        s_strip_watch_ops = grown;
-        s_strip_watch_ops_cap = cap;
-    }
-    s_strip_watch_ops[(*count)++] = {(const void*)start, size, true, false};
+    (*ops)[(*count)++] = {(const void*)start, size, true, false};
 }
 
 static void push_entry_watches(const SyncEntry& e, u64 dirty_strips, u32* watch_count,
                                u32* strip_watch_count) {
     u64 size = e.end - e.start;
     if (!e.strip_count) {
-        push_watch_op(watch_count, e.start, size);
+        push_watch_op(&s_watch_ops, &s_watch_ops_cap, watch_count, e.start, size);
         return;
     }
     u64 all_mask = e.strip_count >= 64 ? ~0ull : ((1ull << e.strip_count) - 1ull);
@@ -830,201 +832,131 @@ static void push_entry_watches(const SyncEntry& e, u64 dirty_strips, u32* watch_
         u64 len = size - off;
         if (len > strip_size)
             len = strip_size;
-        push_strip_watch_op(strip_watch_count, e.start + off, len);
+        push_watch_op(&s_strip_watch_ops, &s_strip_watch_ops_cap, strip_watch_count, e.start + off, len);
     }
 }
 
 static void report_refused();
 
 static bool drain_inboxes_locked(u64* refused_base_out = nullptr, u64* refused_size_out = nullptr) {
-    if (g_add_inbox.pending) {
-        AddInboxItem* batch = nullptr;
-        u32 n = 0;
-        AcquireSRWLockExclusive(&g_add_inbox.lock);
-        if (g_add_inbox.count) {
-            batch = g_add_inbox.items;
-            n = g_add_inbox.count;
-            u32 cap = g_add_inbox.capacity;
-            g_add_inbox.items = s_add_drain;
-            g_add_inbox.capacity = s_add_drain_cap;
-            g_add_inbox.count = 0;
-            s_add_drain = batch;
-            s_add_drain_cap = cap;
+    AddInboxItem* add_batch = nullptr;
+    u32 add_n = g_add_inbox.drain_locked(&add_batch);
+    for (u32 i = 0; i < add_n; i++) {
+        const AddInboxItem& item = add_batch[i];
+        SyncEntry* e = alloc_sync_entry_locked();
+        if (!e) {
+            LOG_E("d3d12", "out of memory tracking textures; texture at 0x%llx won't get its contents",
+                  item.start);
+            continue;
         }
-        InterlockedExchange(&g_add_inbox.pending, 0);
-        ReleaseSRWLockExclusive(&g_add_inbox.lock);
-
-        for (u32 i = 0; i < n; i++) {
-            const AddInboxItem& item = batch[i];
-            SyncEntry* e = alloc_sync_entry_locked();
-            if (!e) {
-                LOG_E("d3d12", "out of memory tracking textures; texture at 0x%llx won't get its contents",
-                      item.start);
-                continue;
-            }
-            u64 span = item.end - item.start;
-            u8 strip_shift = 0;
-            u8 strips = compute_strip_layout(item.resource, span, item.linear, &strip_shift);
-            *e = {item.start,         item.end,    item.resource, false,   item.linear,
-                  nullptr,            nullptr,     false,         nullptr, false,
-                  (u8)TEX_MARK_ADD,   strips,      strip_shift,   ~0ull,   nullptr};
-            if (!sync_span_index_insert(&g_sync.span_index, item.start, item.end, e)) {
-                free_sync_entry_locked(e);
-                LOG_E("d3d12", "out of memory tracking textures; texture at 0x%llx won't get its contents",
-                      item.start);
-                continue;
-            }
-            item.resource->sync_entry = e;
-            if (strips > 0)
-                strip_entries_add(item.start, item.end, item.resource);
-            mark_entry_dirty_locked(*e, TEX_MARK_ADD);
+        u64 span = item.end - item.start;
+        u8 strip_shift = 0;
+        u8 strips = compute_strip_layout(item.resource, span, item.linear, &strip_shift);
+        *e = {item.start, item.end, item.resource,    false,  item.linear, nullptr, nullptr, false,
+              nullptr,    false,    (u8)TEX_MARK_ADD, strips, strip_shift, ~0ull,   nullptr};
+        if (!sync_span_index_insert(&g_sync.span_index, item.start, item.end, e)) {
+            free_sync_entry_locked(e);
+            LOG_E("d3d12", "out of memory tracking textures; texture at 0x%llx won't get its contents",
+                  item.start);
+            continue;
         }
+        item.resource->sync_entry = e;
+        if (strips > 0)
+            strip_entries_add(item.start, item.end, item.resource);
+        mark_entry_dirty_locked(*e, TEX_MARK_ADD);
     }
 
-    if (g_mark_res_inbox.pending) {
-        MarkResInboxItem* batch = nullptr;
-        u32 n = 0;
-        AcquireSRWLockExclusive(&g_mark_res_inbox.lock);
-        if (g_mark_res_inbox.count) {
-            batch = g_mark_res_inbox.items;
-            n = g_mark_res_inbox.count;
-            u32 cap = g_mark_res_inbox.capacity;
-            g_mark_res_inbox.items = s_mark_res_drain;
-            g_mark_res_inbox.capacity = s_mark_res_drain_cap;
-            g_mark_res_inbox.count = 0;
-            s_mark_res_drain = batch;
-            s_mark_res_drain_cap = cap;
-        }
-        InterlockedExchange(&g_mark_res_inbox.pending, 0);
-        ReleaseSRWLockExclusive(&g_mark_res_inbox.lock);
-
-        for (u32 k = 0; k < n; k++) {
-            const MarkResInboxItem& item = batch[k];
-            ConsoleResource* r = item.resource;
-            if (!r || r->host_written)
-                continue;
-            SyncEntry* e = find_entry_locked(r);
-            if (e && !e->dirty) {
-                if (item.only_if_gpu_written && e->loaded &&
-                    !gpu_page_tables_any_gpu_written(e->start, e->end - e->start)) {
-                    g_sync.stats.placed_skipped++;
-                } else {
-                    mark_entry_dirty_locked(*e, item.reason);
-                }
+    MarkResInboxItem* mark_batch = nullptr;
+    u32 mark_n = g_mark_res_inbox.drain_locked(&mark_batch);
+    for (u32 k = 0; k < mark_n; k++) {
+        const MarkResInboxItem& item = mark_batch[k];
+        ConsoleResource* r = item.resource;
+        if (!r || r->host_written)
+            continue;
+        SyncEntry* e = find_entry_locked(r);
+        if (e && !e->dirty) {
+            if (item.only_if_gpu_written && e->loaded &&
+                !gpu_page_tables_any_gpu_written(e->start, e->end - e->start)) {
+                g_sync.stats.placed_skipped++;
+            } else {
+                mark_entry_dirty_locked(*e, item.reason);
             }
         }
     }
 
     bool refused_cpu = false;
-    if (g_watch_inbox.pending) {
-        WatchInboxItem* batch = nullptr;
-        u32 n = 0;
-        AcquireSRWLockExclusive(&g_watch_inbox.lock);
-        if (g_watch_inbox.count) {
-            batch = g_watch_inbox.items;
-            n = g_watch_inbox.count;
-            u32 cap = g_watch_inbox.capacity;
-            g_watch_inbox.items = s_watch_drain;
-            g_watch_inbox.capacity = s_watch_drain_cap;
-            g_watch_inbox.count = 0;
-            s_watch_drain = batch;
-            s_watch_drain_cap = cap;
+    auto note_refused_cpu = [&](u64 base, u64 size) {
+        InterlockedIncrement(&g_sync.refused);
+        InterlockedIncrement(&g_sync.refused_cpu);
+        if (!refused_cpu) {
+            refused_cpu = true;
+            if (refused_base_out)
+                *refused_base_out = base;
+            if (refused_size_out)
+                *refused_size_out = size;
         }
-        InterlockedExchange(&g_watch_inbox.pending, 0);
-        ReleaseSRWLockExclusive(&g_watch_inbox.lock);
+    };
 
-        for (u32 k = 0; k < n; k++) {
-            u64 base = batch[k].base;
-            u64 size = batch[k].size;
-            sync_span_index_for_each_at_start(&g_sync.span_index, base, [&](const SyncSpanItem& it) {
-                SyncEntry& e = *(SyncEntry*)it.payload;
-                if (e.end != base + size)
-                    return;
-                // On console this write reaches the memory a GPU copy wrote, and the texture shows both. Desktop
-                // has the copy's result in the texture only and can't merge the write into it: the GPU's contents
-                // stay (texture_sync_host_written).
-                bool refused = e.resource->host_written;
-                if (texture_sync_traced(e.resource->desc))
-                    LOG_I("d3d12", "texture trace: %p marked by its write watch%s", (void*)e.resource,
-                          refused ? " (refused: GPU copies wrote it)" : "");
-                if (refused) {
-                    InterlockedIncrement(&g_sync.refused);
-                    InterlockedIncrement(&g_sync.refused_cpu);
-                    if (!refused_cpu) {
-                        refused_cpu = true;
-                        if (refused_base_out)
-                            *refused_base_out = base;
-                        if (refused_size_out)
-                            *refused_size_out = size;
-                    }
-                } else {
-                    mark_entry_dirty_locked(e, TEX_MARK_WATCH);
-                }
-            });
-        }
+    WatchInboxItem* watch_batch = nullptr;
+    u32 watch_n = g_watch_inbox.drain_locked(&watch_batch);
+    for (u32 k = 0; k < watch_n; k++) {
+        u64 base = watch_batch[k].base;
+        u64 size = watch_batch[k].size;
+        sync_span_index_for_each_at_start(&g_sync.span_index, base, [&](const SyncSpanItem& it) {
+            SyncEntry& e = *(SyncEntry*)it.payload;
+            if (e.end != base + size)
+                return;
+            // On console this write reaches the memory a GPU copy wrote, and the texture shows both. Desktop
+            // has the copy's result in the texture only and can't merge the write into it: the GPU's contents
+            // stay (texture_sync_host_written).
+            bool refused = e.resource->host_written;
+            if (texture_sync_traced(e.resource->desc))
+                LOG_I("d3d12", "texture trace: %p marked by its write watch%s", (void*)e.resource,
+                      refused ? " (refused: GPU copies wrote it)" : "");
+            if (refused)
+                note_refused_cpu(base, size);
+            else
+                mark_entry_dirty_locked(e, TEX_MARK_WATCH);
+        });
     }
-    if (g_strip_watch_inbox.pending) {
-        WatchInboxItem* batch = nullptr;
-        u32 n = 0;
-        AcquireSRWLockExclusive(&g_strip_watch_inbox.lock);
-        if (g_strip_watch_inbox.count) {
-            batch = g_strip_watch_inbox.items;
-            n = g_strip_watch_inbox.count;
-            u32 cap = g_strip_watch_inbox.capacity;
-            g_strip_watch_inbox.items = s_strip_watch_drain;
-            g_strip_watch_inbox.capacity = s_strip_watch_drain_cap;
-            g_strip_watch_inbox.count = 0;
-            s_strip_watch_drain = batch;
-            s_strip_watch_drain_cap = cap;
-        }
-        InterlockedExchange(&g_strip_watch_inbox.pending, 0);
-        ReleaseSRWLockExclusive(&g_strip_watch_inbox.lock);
 
-        for (u32 k = 0; k < n; k++) {
-            u64 base = batch[k].base;
-            u64 size = batch[k].size;
-            u64 end = base + size;
-            for (u32 i = strip_lower_bound(end); i > 0; i--) {
-                const StripEntryRef& sr = g_sync.strip_entries[i - 1];
-                if (sr.end <= base) {
-                    if (!g_sync.max_strip_span || base - sr.start >= g_sync.max_strip_span)
-                        break;
-                    continue;
-                }
-                if (base < sr.start || end > sr.end)
-                    continue;
-                SyncEntry* ep = find_entry_locked(sr.resource);
-                if (!ep || !ep->strip_count)
-                    continue;
-                SyncEntry& e = *ep;
-                u64 strip_size = 1ull << e.strip_shift;
-                u64 off = base - e.start;
-                if ((off & (strip_size - 1)) != 0)
-                    continue;
-                u32 s = (u32)(off >> e.strip_shift);
-                u64 exp_len = e.end - base;
-                if (exp_len > strip_size)
-                    exp_len = strip_size;
-                if (s >= e.strip_count || size != exp_len)
-                    continue;
-                bool refused = e.resource->host_written;
-                if (texture_sync_traced(e.resource->desc))
-                    LOG_I("d3d12", "texture trace: %p marked by strip %u write watch%s", (void*)e.resource, s,
-                          refused ? " (refused: GPU copies wrote it)" : "");
-                if (refused) {
-                    InterlockedIncrement(&g_sync.refused);
-                    InterlockedIncrement(&g_sync.refused_cpu);
-                    if (!refused_cpu) {
-                        refused_cpu = true;
-                        if (refused_base_out)
-                            *refused_base_out = base;
-                        if (refused_size_out)
-                            *refused_size_out = size;
-                    }
-                } else {
-                    mark_entry_dirty_locked(e, TEX_MARK_WATCH, 1ull << s);
-                }
+    WatchInboxItem* strip_batch = nullptr;
+    u32 strip_n = g_strip_watch_inbox.drain_locked(&strip_batch);
+    for (u32 k = 0; k < strip_n; k++) {
+        u64 base = strip_batch[k].base;
+        u64 size = strip_batch[k].size;
+        u64 end = base + size;
+        for (u32 i = strip_lower_bound(end); i > 0; i--) {
+            const StripEntryRef& sr = g_sync.strip_entries[i - 1];
+            if (sr.end <= base) {
+                if (!g_sync.max_strip_span || base - sr.start >= g_sync.max_strip_span)
+                    break;
+                continue;
             }
+            if (base < sr.start || end > sr.end)
+                continue;
+            SyncEntry* ep = find_entry_locked(sr.resource);
+            if (!ep || !ep->strip_count)
+                continue;
+            SyncEntry& e = *ep;
+            u64 strip_size = 1ull << e.strip_shift;
+            u64 off = base - e.start;
+            if ((off & (strip_size - 1)) != 0)
+                continue;
+            u32 s = (u32)(off >> e.strip_shift);
+            u64 exp_len = e.end - base;
+            if (exp_len > strip_size)
+                exp_len = strip_size;
+            if (s >= e.strip_count || size != exp_len)
+                continue;
+            bool refused = e.resource->host_written;
+            if (texture_sync_traced(e.resource->desc))
+                LOG_I("d3d12", "texture trace: %p marked by strip %u write watch%s", (void*)e.resource, s,
+                      refused ? " (refused: GPU copies wrote it)" : "");
+            if (refused)
+                note_refused_cpu(base, size);
+            else
+                mark_entry_dirty_locked(e, TEX_MARK_WATCH, 1ull << s);
         }
     }
     return refused_cpu;
@@ -1056,22 +988,11 @@ void texture_sync_add(ConsoleResource* r) {
     r->sync_size = span;
     r->sync_state = TEX_SYNC_STATE_DIRTY;
 
-    AcquireSRWLockExclusive(&g_add_inbox.lock);
-    if (g_add_inbox.count == g_add_inbox.capacity) {
-        u32 cap = g_add_inbox.capacity ? g_add_inbox.capacity * 2 : 256;
-        AddInboxItem* grown = (AddInboxItem*)realloc(g_add_inbox.items, cap * sizeof(AddInboxItem));
-        if (!grown) {
-            ReleaseSRWLockExclusive(&g_add_inbox.lock);
-            LOG_E("d3d12", "out of memory tracking textures; texture at 0x%llx won't get its contents",
-                  r->gpu_address);
-            return;
-        }
-        g_add_inbox.items = grown;
-        g_add_inbox.capacity = cap;
+    if (!g_add_inbox.push({r, r->gpu_address, entry_end, lin})) {
+        LOG_E("d3d12", "out of memory tracking textures; texture at 0x%llx won't get its contents",
+              r->gpu_address);
+        return;
     }
-    g_add_inbox.items[g_add_inbox.count++] = {r, r->gpu_address, entry_end, lin};
-    InterlockedExchange(&g_add_inbox.pending, 1);
-    ReleaseSRWLockExclusive(&g_add_inbox.lock);
 
     if (texture_sync_traced(r->desc)) {
         LOG_I(
@@ -1221,20 +1142,7 @@ void texture_sync_mark_resource(ConsoleResource* r, TextureMarkReason reason, bo
     }
     // Defer to leaf-locked inbox so recording workers never block behind texture_sync_submit on g_sync.lock.
     // Every tracked resource stays alive until resource_destroy -> texture_sync_remove drains all inboxes.
-    AcquireSRWLockExclusive(&g_mark_res_inbox.lock);
-    if (g_mark_res_inbox.count == g_mark_res_inbox.capacity) {
-        u32 cap = g_mark_res_inbox.capacity ? g_mark_res_inbox.capacity * 2 : 256;
-        MarkResInboxItem* grown = (MarkResInboxItem*)realloc(g_mark_res_inbox.items, cap * sizeof(MarkResInboxItem));
-        if (!grown) {
-            ReleaseSRWLockExclusive(&g_mark_res_inbox.lock);
-            return;
-        }
-        g_mark_res_inbox.items = grown;
-        g_mark_res_inbox.capacity = cap;
-    }
-    g_mark_res_inbox.items[g_mark_res_inbox.count++] = {r, reason, only_if_gpu_written};
-    InterlockedExchange(&g_mark_res_inbox.pending, 1);
-    ReleaseSRWLockExclusive(&g_mark_res_inbox.lock);
+    g_mark_res_inbox.push({r, reason, only_if_gpu_written});
 }
 
 void texture_sync_host_written(ConsoleResource* r) {
@@ -1364,36 +1272,15 @@ static void on_written(u64 base, u64 size, MemWriteKind kind) {
         return; // other memory mapped there: the mapping listener marks the textures (frames written show
                 // in device writes by address where they're mapped, and in mapping changes where not)
     // Defer MEM_WATCH_ENDED to leaf-locked inbox so VEH page-fault handlers never block on g_sync.lock.
-    AcquireSRWLockExclusive(&g_watch_inbox.lock);
-    if (g_watch_inbox.count == g_watch_inbox.capacity) {
-        u32 cap = g_watch_inbox.capacity ? g_watch_inbox.capacity * 2 : 256;
-        WatchInboxItem* grown = (WatchInboxItem*)realloc(g_watch_inbox.items, cap * sizeof(WatchInboxItem));
-        if (!grown)
-            FATAL("out of memory queuing texture watch events");
-        g_watch_inbox.items = grown;
-        g_watch_inbox.capacity = cap;
-    }
-    g_watch_inbox.items[g_watch_inbox.count++] = {base, size};
-    InterlockedExchange(&g_watch_inbox.pending, 1);
-    ReleaseSRWLockExclusive(&g_watch_inbox.lock);
+    if (!g_watch_inbox.push({base, size}))
+        FATAL("out of memory queuing texture watch events");
 }
 
 static void on_strip_written(u64 base, u64 size, MemWriteKind kind) {
     if (kind != MEM_WATCH_ENDED || !size)
         return;
-    AcquireSRWLockExclusive(&g_strip_watch_inbox.lock);
-    if (g_strip_watch_inbox.count == g_strip_watch_inbox.capacity) {
-        u32 cap = g_strip_watch_inbox.capacity ? g_strip_watch_inbox.capacity * 2 : 256;
-        WatchInboxItem* grown =
-            (WatchInboxItem*)realloc(g_strip_watch_inbox.items, cap * sizeof(WatchInboxItem));
-        if (!grown)
-            FATAL("out of memory queuing strip texture watch events");
-        g_strip_watch_inbox.items = grown;
-        g_strip_watch_inbox.capacity = cap;
-    }
-    g_strip_watch_inbox.items[g_strip_watch_inbox.count++] = {base, size};
-    InterlockedExchange(&g_strip_watch_inbox.pending, 1);
-    ReleaseSRWLockExclusive(&g_strip_watch_inbox.lock);
+    if (!g_strip_watch_inbox.push({base, size}))
+        FATAL("out of memory queuing strip texture watch events");
 }
 
 void texture_sync_init() {
@@ -1433,7 +1320,8 @@ static bool any_dirty_ready_locked() {
 }
 
 bool texture_sync_has_dirty() {
-    if (g_add_inbox.pending || g_mark_res_inbox.pending || g_watch_inbox.pending || g_strip_watch_inbox.pending)
+    if (g_add_inbox.pending || g_mark_res_inbox.pending || g_watch_inbox.pending ||
+        g_strip_watch_inbox.pending)
         return true;
     if (g_sync.dirty == 0)
         return false;
@@ -1610,12 +1498,11 @@ static void src_set_reset_locked(const TextureUploadSources* sources) {
         src_set_insert_locked(sources->resources[i]);
 }
 
-static bool dup_set_begin_and_insert_locked() {
+static void dup_set_begin_locked() {
     if (++s_dup_epoch == 0) {
         memset(s_dup_gen, 0, sizeof(s_dup_gen));
         s_dup_epoch = 1;
     }
-    return true;
 }
 
 static bool dup_set_seen_locked(ID3D12Resource* resource) {
@@ -1881,7 +1768,7 @@ static void emit_direct_linear_copies(ID3D12GraphicsCommandList8* list, const Di
         return;
     bool has_dup_tex = false;
     if (count > 1) {
-        dup_set_begin_and_insert_locked();
+        dup_set_begin_locked();
         for (u32 i = 0; i < count; i++) {
             if (dup_set_seen_locked(loads[i].texture)) {
                 has_dup_tex = true;
@@ -2934,8 +2821,9 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
                 keep_source(sources, texture);
                 if (zero_fill)
                     InterlockedIncrement(&g_sync.zero_filled);
-                loads[load_count++] = {&e,        texture,    0,    lin_start, 0, lin_end - lin_start,
-                                       copy_count, lin_count, true, mapped,    entry_dirty_strips};
+                loads[load_count++] = {
+                    &e,        texture, 0,      lin_start,         0, lin_end - lin_start, copy_count,
+                    lin_count, true,    mapped, entry_dirty_strips};
                 copy_count += lin_count;
                 staged_total = lin_end;
                 continue;
@@ -2997,14 +2885,15 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
                 g_sync.stats.direct_win_loads++;
             }
             keep_source(sources, window.buffer);
-            loads[load_count++] = {&e,          texture, window.desktop_address, NOT_STAGED, 0,
-                                   e.end - e.start, copy_count, count, false, mapped, entry_dirty_strips};
+            loads[load_count++] = {
+                &e,    texture, window.desktop_address, NOT_STAGED, 0, e.end - e.start, copy_count, count,
+                false, mapped,  entry_dirty_strips};
         } else {
             u64 span_start, span_end;
             staged_span(e, &s_copies[copy_count], count, &span_start, &span_end);
             u64 st_off = ALIGN_UP(staged_total, (u64)D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
-            loads[load_count++] = {&e, texture, 0, st_off, span_start, span_end, copy_count, count, false,
-                                   mapped, entry_dirty_strips};
+            loads[load_count++] = {&e,         texture, 0,     st_off, span_start,        span_end,
+                                   copy_count, count,   false, mapped, entry_dirty_strips};
             staged_total = ALIGN_UP(st_off + (span_end - span_start), (u64)D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
         }
         copy_count += count;
@@ -3097,7 +2986,8 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
                     if (c.src_pitch == c.row_pitch) {
                         mem_copy_mapped(dst, src, (u64)(c.block_rows - 1) * c.src_pitch + c.row_bytes, true);
                     } else {
-                        mem_copy_mapped_2d(dst, c.row_pitch, src, c.src_pitch, c.row_bytes, c.block_rows, true);
+                        mem_copy_mapped_2d(dst, c.row_pitch, src, c.src_pitch, c.row_bytes, c.block_rows,
+                                           true);
                     }
                 }
             } else {
@@ -3134,7 +3024,7 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
     }
     bool has_dup_tex = false;
     if (load_count > 1) {
-        dup_set_begin_and_insert_locked();
+        dup_set_begin_locked();
         for (u32 l = 0; l < load_count; l++) {
             if (dup_set_seen_locked(loads[l].texture)) {
                 has_dup_tex = true;

@@ -71,7 +71,7 @@ static void test_dedup_and_references() {
     CHECK(view_records_add_ref(&t, ib) && view_records_add_ref(&t, ib) && rb->refs == 3);
     view_records_release_n(&t, ib, 3);
     CHECK(rb->refs == 0 && rb->listed == 1 && t.pending == (long)view_record_index(ib));
-    view_records_release_n(&t, 0, 5); // no record: nothing
+    view_records_release_n(&t, 0, 5);  // no record: nothing
     view_records_release_n(&t, ib, 0); // zero count: nothing
     view_records_release(&t, 0); // no record: nothing
     view_records_free(&t);
@@ -237,7 +237,8 @@ static void test_insert_race() {
     u32 next = VIEW_RECORD_NONE;
     ViewKey b = key_of(8);
     CHECK(view_records_acquire(&t, b, view_key_hash(b), &next) == 0 && next == second);
-    // An unrelated key inserted in between bumps insert_seq; `b` falls back to find() and still inserts fresh.
+    // An unrelated key inserted in between bumps insert_seq; `b` falls back to find() and still inserts
+    // fresh.
     ViewKey c = key_of(9);
     u32 third = VIEW_RECORD_NONE;
     CHECK(view_records_acquire(&t, c, view_key_hash(c), &third) == 0 && third != VIEW_RECORD_NONE);
@@ -248,6 +249,14 @@ static void test_insert_race() {
     CHECK(view_records_use(&t, ib) != nullptr && view_records_use(&t, ic) != nullptr);
     u32 unused = VIEW_RECORD_NONE;
     CHECK(view_records_acquire(&t, b, view_key_hash(b), &unused) == ib && unused == VIEW_RECORD_NONE);
+    // An unreserved slot goes back to the free list and serves the next acquire.
+    ViewKey d = key_of(10);
+    u32 fourth = VIEW_RECORD_NONE;
+    CHECK(view_records_acquire(&t, d, view_key_hash(d), &fourth) == 0 && fourth != VIEW_RECORD_NONE);
+    view_records_unreserve(&t, fourth);
+    u32 fifth = VIEW_RECORD_NONE;
+    CHECK(view_records_acquire(&t, d, view_key_hash(d), &fifth) == 0 && fifth == fourth);
+    view_records_unreserve(&t, fifth);
     // Ids that never named a record find nothing.
     CHECK(view_records_use(&t, 0) == nullptr);
     CHECK(view_records_use(&t, (u64)1 << 32 | 999999) == nullptr);

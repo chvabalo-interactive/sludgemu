@@ -272,6 +272,25 @@ struct BufferView {
     bool page_table; // backed by a permanent page-table segment buffer (no AddRef/Release needed)
 };
 
+static bool fill_raw_buffer_view(u64 base, u64 offset, u64 bytes, BufferView* v) {
+    // The view starts at the base rounded down to 16 bytes (raw_view_range): programs add the bias they
+    // read from the base in the descriptor shadow. Translations keep addresses modulo a page (windows and
+    // page table segments are page-granular), so the view's bias is the base's.
+    RawViewFit fit = ((offset ^ base) & SHADER_RAW_VIEW_BIAS_MASK) != 0
+                         ? RAW_VIEW_UNALIGNED
+                         : raw_view_range(offset, bytes, &v->first_element, &v->element_count);
+    if (fit == RAW_VIEW_UNALIGNED) {
+        LOG_E_ONCE("d3d12", "buffer view of 0x%llx: no raw view at byte offset %llu of its window", base,
+                   (unsigned long long)offset);
+        return false;
+    }
+    if (fit == RAW_VIEW_CUT)
+        LOG_E_ONCE("d3d12", "buffer view of 0x%llx: %llu bytes are more than a raw view holds", base,
+                   (unsigned long long)bytes);
+    v->format = DXGI_FORMAT_R32_TYPELESS;
+    return true;
+}
+
 static BufferView buffer_view(u64 buffer_address, u64 first_element, u32 num_elements, DXGI_FORMAT format,
                               u32 structure_stride, bool raw, GpuAccess access) {
     u64 sub_t0 = prof_enabled() ? prof_now_qpc() : 0;
@@ -304,23 +323,11 @@ static BufferView buffer_view(u64 buffer_address, u64 first_element, u32 num_ele
         return v;
     }
     if (v.raw) {
-        // The view starts at the base rounded down to 16 bytes (raw_view_range): programs add the bias they
-        // read from the base in the descriptor shadow. Translations keep addresses modulo a page (windows and
-        // page table segments are page-granular), so the view's bias is the base's.
-        RawViewFit fit = ((a.offset ^ base) & SHADER_RAW_VIEW_BIAS_MASK) != 0
-                             ? RAW_VIEW_UNALIGNED
-                             : raw_view_range(a.offset, bytes, &v.first_element, &v.element_count);
-        if (fit == RAW_VIEW_UNALIGNED) {
-            LOG_E_ONCE("d3d12", "buffer view of 0x%llx: no raw view at byte offset %llu of its window", base,
-                       (unsigned long long)a.offset);
+        if (!fill_raw_buffer_view(base, a.offset, bytes, &v)) {
             if (sub_t0)
                 prof_add_view_sub(1, prof_now_qpc() - sub_t0);
             return v;
         }
-        if (fit == RAW_VIEW_CUT)
-            LOG_E_ONCE("d3d12", "buffer view of 0x%llx: %llu bytes are more than a raw view holds", base,
-                       (unsigned long long)bytes);
-        v.format = DXGI_FORMAT_R32_TYPELESS;
     } else {
         if (a.offset % element_bytes != 0) {
             LOG_E_ONCE("d3d12", "buffer view of 0x%llx: its window starts mid-element (%u-byte elements)",
@@ -365,8 +372,7 @@ static ID3D12Resource* buffer_view_key(const BufferView& v, ShadowViewKind kind,
         d->Buffer.Flags = v.raw ? D3D12_BUFFER_SRV_FLAG_RAW : D3D12_BUFFER_SRV_FLAG_NONE;
         return v.buffer;
     }
-    static_assert(sizeof(D3D12_UNORDERED_ACCESS_VIEW_DESC) <= VIEW_KEY_DESC_BYTES,
-                  "view key holds UAV desc");
+    static_assert(sizeof(D3D12_UNORDERED_ACCESS_VIEW_DESC) <= VIEW_KEY_DESC_BYTES, "view key holds UAV desc");
     key->view = VIEW_KEY_UAV | perm_flag;
     D3D12_UNORDERED_ACCESS_VIEW_DESC* d = (D3D12_UNORDERED_ACCESS_VIEW_DESC*)key->desc;
     d->Format = format;
@@ -378,8 +384,7 @@ static ID3D12Resource* buffer_view_key(const BufferView& v, ShadowViewKind kind,
 }
 
 // Writes the desktop view of a title buffer view at `dest` directly without a ViewKey roundtrip.
-static ID3D12Resource* write_buffer_view(const BufferView& v, ShadowViewKind kind,
-                                         D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+static void write_buffer_view(const BufferView& v, ShadowViewKind kind, D3D12_CPU_DESCRIPTOR_HANDLE dest) {
     DXGI_FORMAT format = v.buffer ? v.format : v.raw ? DXGI_FORMAT_R32_TYPELESS : NULL_VIEW_FORMAT;
     u64 first = v.buffer ? v.first_element : 0;
     u32 count = v.buffer ? v.element_count : 0;
@@ -392,7 +397,7 @@ static ID3D12Resource* write_buffer_view(const BufferView& v, ShadowViewKind kin
         d.Buffer.NumElements = count;
         d.Buffer.Flags = v.raw ? D3D12_BUFFER_SRV_FLAG_RAW : D3D12_BUFFER_SRV_FLAG_NONE;
         gpu_device()->CreateShaderResourceView(v.buffer, &d, dest);
-        return v.buffer;
+        return;
     }
     D3D12_UNORDERED_ACCESS_VIEW_DESC d = {};
     d.Format = format;
@@ -401,7 +406,6 @@ static ID3D12Resource* write_buffer_view(const BufferView& v, ShadowViewKind kin
     d.Buffer.NumElements = count;
     d.Buffer.Flags = v.raw ? D3D12_BUFFER_UAV_FLAG_RAW : D3D12_BUFFER_UAV_FLAG_NONE;
     gpu_device()->CreateUnorderedAccessView(v.buffer, nullptr, &d, dest);
-    return v.buffer;
 }
 
 // The plan for a buffer view the title made as `made` (see BufferViewPlan): typed views are those neither
@@ -805,22 +809,9 @@ void write_constant_buffer_view_translated(u64 address, u64 size, const GpuAddre
                                            D3D12_CPU_DESCRIPTOR_HANDLE dest) {
     BufferView v = {};
     v.raw = true;
-    if (address && size >= 4 && size / 4 <= 0xFFFFFFFFu) {
-        u64 bytes = (size / 4) * 4;
-        RawViewFit fit = ((translated.offset ^ address) & SHADER_RAW_VIEW_BIAS_MASK) != 0
-                             ? RAW_VIEW_UNALIGNED
-                             : raw_view_range(translated.offset, bytes, &v.first_element, &v.element_count);
-        if (fit == RAW_VIEW_UNALIGNED) {
-            LOG_E_ONCE("d3d12", "buffer view of 0x%llx: no raw view at byte offset %llu of its window", address,
-                       (unsigned long long)translated.offset);
-        } else {
-            if (fit == RAW_VIEW_CUT)
-                LOG_E_ONCE("d3d12", "buffer view of 0x%llx: %llu bytes are more than a raw view holds", address,
-                           (unsigned long long)bytes);
-            v.format = DXGI_FORMAT_R32_TYPELESS;
-            v.buffer = translated.buffer;
-        }
-    }
+    if (address && size >= 4 && size / 4 <= 0xFFFFFFFFu &&
+        fill_raw_buffer_view(address, translated.offset, (size / 4) * 4, &v))
+        v.buffer = translated.buffer;
     write_buffer_view(v, buffer_view_plan(SHADOW_VIEW_SRV, false, false).kind, dest);
 }
 
@@ -1157,7 +1148,8 @@ void WINAPI device_create_sampler(ConsoleDevice* self, const D3D12_SAMPLER_DESC*
 // Copies `count` descriptors between two ranges, each inside one heap. Optional caller-cached heap hints
 // (valid within a single CopyDescriptors call) skip repeated snapshot barriers and binary searches.
 static void copy_range(ConsoleDevice* self, u64 dest, u64 src, u32 count, D3D12_DESCRIPTOR_HEAP_TYPE type,
-                       ConsoleDescriptorHeap** dst_hint = nullptr, ConsoleDescriptorHeap** src_hint = nullptr) {
+                       ConsoleDescriptorHeap** dst_hint = nullptr,
+                       ConsoleDescriptorHeap** src_hint = nullptr) {
     if (!console_descriptor_size(type))
         return;
     DescriptorSlot d, s;

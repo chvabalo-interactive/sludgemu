@@ -234,10 +234,11 @@ struct ListState {
     ConsoleDescriptorHeap* heaps[2]; // bound shader-visible heaps: views, samplers
     RootArgs graphics;
     RootArgs compute;
-    bool user_data_dirty[2];                          // graphics, compute: root arguments changed since the last flush
-    UserData emitted_user_data[2];                    // graphics, compute: last user data emitted on desktop list
-    u64 root_dirty_mask[2];                           // bit i = root param i dirty; ~0ull = full rebuild
-    const ConsolePipelineState* emitted_table_pso[2]; // pipeline whose table_reach was used in emitted_user_data
+    bool user_data_dirty[2];       // graphics, compute: root arguments changed since the last flush
+    UserData emitted_user_data[2]; // graphics, compute: last user data emitted on desktop list
+    u64 root_dirty_mask[2];        // bit i = root param i dirty; ~0ull = full rebuild
+    const ConsolePipelineState*
+        emitted_table_pso[2];                // pipeline whose table_reach was used in emitted_user_data
     ConsolePipelineState* pipeline;          // set by the title (not referenced: the title keeps it alive)
     ID3D12PipelineState* bound;              // the desktop pipeline set on the desktop list
     ID3D12RootSignature* bound_signature[2]; // graphics, compute: set on the desktop list
@@ -524,9 +525,9 @@ struct ConsoleResource {
     // Mirrored texture_sync state for lock-free placed-texture fast path (texture_sync.cpp).
     u64 sync_size;
     volatile u8 sync_state;
-    u32 swizzle; // cached placed_target_swizzle(desc) for non-buffer resources
-    struct SyncEntry* sync_entry;  // owned under g_sync.lock (texture_sync.cpp)
-    ConsoleResource* placed_next;  // intrusive hash chain under g_placed.lock (resource.cpp)
+    u32 swizzle;                  // cached placed_target_swizzle(desc) for non-buffer resources
+    struct SyncEntry* sync_entry; // owned under g_sync.lock (texture_sync.cpp)
+    ConsoleResource* placed_next; // intrusive hash chain under g_placed.lock (resource.cpp)
 };
 
 void console_resource_init();
@@ -633,19 +634,17 @@ bool console_translate_coherent(u64 address, u64 size, u64* desktop_address);
 
 // A descriptor heap. Console descriptors live in title memory and handles are plain addresses into
 // it (CPU and GPU handles alike), which title code steps through with the console descriptor sizes.
-// Each heap is mirrored by desktop descriptors of the same type and count: console slot i is
-// desktop slot i, and every descriptor write goes to both. Desktop D3D12 cannot read descriptors
-// back from shader-visible heaps, so those also keep a CPU-only copy that writes go to first and
-// copies read from.
+// RTV/DSV heaps keep a CPU-only desktop heap (`cpu`); CBV_SRV_UAV and SAMPLER heaps back their views in
+// shared view-record tables and mirror directly into `visible` (and `shadow` for resource heaps).
 struct ConsoleDescriptorHeap {
     ConsoleObjectHeader header;
 
     D3D12_DESCRIPTOR_HEAP_DESC desc;
     u8* memory;
     u32 stride;
-    // Every console slot has a CPU-only desktop descriptor. Shader-visible heaps are capped on
-    // desktop: when the console heap is larger, its first `identity_count` slots keep their index
-    // in the shader-visible heap, and tables past them are copied into a ring above them when used.
+    // Shader-visible heaps are capped on desktop: when the console heap is larger, its first
+    // `identity_count` slots keep their index in the shader-visible heap, and tables past them are
+    // copied into a ring above them when used.
     u32 visible_count; // shader-visible desktop slots
     u32 identity_count;
     u32 relocation_first; // the ring: [relocation_first, relocation_first + relocation_count)
@@ -659,7 +658,7 @@ struct ConsoleDescriptorHeap {
     u32 relocation_owned_count;
     u32 relocation_high; // the most blocks owned at once
     D3D12_DESCRIPTOR_HEAP_TYPE desktop_type;
-    ID3D12DescriptorHeap* cpu;     // CPU-only descriptors (every heap)
+    ID3D12DescriptorHeap* cpu;     // CPU-only descriptors (RTV/DSV heaps; nullptr for CBV_SRV_UAV/SAMPLER)
     ID3D12DescriptorHeap* visible; // shader-visible descriptors, or nullptr
     u32 desktop_stride;
     u64 cpu_start;
@@ -711,7 +710,7 @@ struct ConsoleDescriptorHeap {
 struct DescriptorSlot {
     D3D12_DESCRIPTOR_HEAP_TYPE type; // desktop heap type
     u32 desktop_stride;
-    D3D12_CPU_DESCRIPTOR_HANDLE cpu;         // CPU-only copy: write and copy from here
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu;         // CPU-only descriptor (RTV/DSV heaps; 0 for CBV_SRV_UAV/SAMPLER)
     D3D12_CPU_DESCRIPTOR_HANDLE visible_cpu; // shader-visible copy at the same index, 0 if none
     D3D12_GPU_DESCRIPTOR_HANDLE visible_gpu;
     u8* console; // the console slot
@@ -756,7 +755,7 @@ bool console_descriptor_slots_hint(u64 handle, u32 count, ConsoleDescriptorHeap*
 // Resolves a CPU-only desktop descriptor handle for a single slot: RTV/DSV use slot.cpu; CBV_SRV_UAV and
 // SAMPLER resolve their live view record's CPU descriptor (for ClearUnorderedAccessView* without keeping
 // redundant copies in heap->cpu).
-bool console_descriptor_cpu_handle(const DescriptorSlot& slot, D3D12_CPU_DESCRIPTOR_HANDLE* out);
+void console_descriptor_cpu_handle(const DescriptorSlot& slot, D3D12_CPU_DESCRIPTOR_HANDLE* out);
 
 // After copying `count` descriptors (console bytes and view records updated), updates the shader-visible
 // copy and the descriptor shadow from view records / native CBV bytes without mirroring through slot.cpu.

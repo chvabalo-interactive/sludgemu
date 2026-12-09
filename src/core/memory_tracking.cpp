@@ -61,40 +61,42 @@ static const Span* watch_spans(const Watch& w) {
     return w.span_count <= 1 ? &w.inline_span : w.spans;
 }
 
-struct SpanList {
-    Span inline_items[16];
-    Span* items;
+template <typename T, u32 N> struct SmallList {
+    T inline_items[N];
+    T* items;
     u32 count;
     u32 capacity;
 
-    SpanList() : items(inline_items), count(0), capacity(ARRAY_COUNT(inline_items)) {}
-    ~SpanList() {
+    SmallList() : items(inline_items), count(0), capacity(N) {}
+    ~SmallList() {
         if (items != inline_items)
             free(items);
     }
-    void push(Span sp) {
+    void push(const T& item) {
         if (count == capacity) {
             u32 next = capacity * 2;
-            Span* grown = (Span*)malloc((usize)next * sizeof(Span));
+            T* grown = (T*)malloc((usize)next * sizeof(T));
             if (!grown)
                 FATAL("out of memory for write tracking");
-            memcpy(grown, items, (usize)count * sizeof(Span));
+            memcpy(grown, items, (usize)count * sizeof(T));
             if (items != inline_items)
                 free(items);
             items = grown;
             capacity = next;
         }
-        items[count++] = sp;
+        items[count++] = item;
     }
-    Span* detach_heap() {
+    T* detach_heap() {
         if (items == inline_items)
             return nullptr;
-        Span* out = items;
+        T* out = items;
         items = inline_items;
-        capacity = ARRAY_COUNT(inline_items);
+        capacity = N;
         return out;
     }
 };
+
+using SpanList = SmallList<Span, 16>;
 
 // Fine-grained 512 KiB VA stripe locks decouple VirtualProtect from g_track.lock.
 #define PROTECT_STRIPE_SHIFT 19u
@@ -124,32 +126,7 @@ struct Report {
     u32 client;
 };
 
-struct ReportList {
-    Report inline_items[64];
-    Report* items;
-    u32 count;
-    u32 capacity;
-
-    ReportList() : items(inline_items), count(0), capacity(ARRAY_COUNT(inline_items)) {}
-    ~ReportList() {
-        if (items != inline_items)
-            free(items);
-    }
-    void push(u64 base, u64 size, u32 client) {
-        if (count == capacity) {
-            u32 next = capacity * 2;
-            Report* grown = (Report*)malloc((usize)next * sizeof(Report));
-            if (!grown)
-                FATAL("out of memory for write tracking reports");
-            memcpy(grown, items, (usize)count * sizeof(Report));
-            if (items != inline_items)
-                free(items);
-            items = grown;
-            capacity = next;
-        }
-        items[count++] = {base, size, client};
-    }
-};
+using ReportList = SmallList<Report, 64>;
 
 struct WriteListenerEntry {
     MemWriteListener fn;
@@ -468,32 +445,7 @@ struct VaRun {
     bool give;
 };
 
-struct VaRunList {
-    VaRun inline_items[32];
-    VaRun* items;
-    u32 count;
-    u32 capacity;
-
-    VaRunList() : items(inline_items), count(0), capacity(ARRAY_COUNT(inline_items)) {}
-    ~VaRunList() {
-        if (items != inline_items)
-            free(items);
-    }
-    void push(u64 start, u64 end, u64 canon_start, const RangeSlot* range, bool give) {
-        if (count == capacity) {
-            u32 next = capacity * 2;
-            VaRun* grown = (VaRun*)malloc((usize)next * sizeof(VaRun));
-            if (!grown)
-                FATAL("out of memory for write tracking");
-            memcpy(grown, items, (usize)count * sizeof(VaRun));
-            if (items != inline_items)
-                free(items);
-            items = grown;
-            capacity = next;
-        }
-        items[count++] = {start, end, canon_start, range, give};
-    }
-};
+using VaRunList = SmallList<VaRun, 32>;
 
 // The range holding `va`; consecutive lookups mostly hit the same range. Range lock held, tracking lock
 // held exclusively.
@@ -504,32 +456,6 @@ static const RangeSlot* range_of(u64 va) {
         return last;
     last = find_range_locked((const void*)va);
     return last;
-}
-
-// The addresses showing canonical pages [key, key + size), as runs, where ranges protect pages at
-// `level`; giving pages back (`give`), every range that took them. Range lock held, tracking lock held
-// exclusively.
-static void add_addresses(u64 key, u64 size, u32 level, bool give, VaRunList* runs) {
-    if (!(key & CANON_FRAME)) {
-        const RangeSlot* s = range_of(key);
-        if (s && (give ? takeable(s) : protects(s, level)))
-            runs->push(key, key + size, key, s, give);
-        return;
-    }
-    u64 frame = (key & ~CANON_FRAME) >> MEM_PAGE_SHIFT;
-    u64 offset = key & (MEM_PAGE_SIZE - 1);
-    u64 va = g_mem.frame_va[frame];
-    if (!va)
-        return; // not mapped anywhere
-    const RangeSlot* s = range_of(va);
-    if (s && (give ? takeable(s) : protects(s, level)))
-        runs->push(va + offset, va + offset + size, key, s, give);
-    for (u32 n = g_mem.frame_alias_head[frame]; n != ALIAS_NONE; n = g_mem.alias_nodes[n].next) {
-        va = g_mem.alias_nodes[n].va;
-        s = range_of(va);
-        if (s && (give ? takeable(s) : protects(s, level)))
-            runs->push(va + offset, va + offset + size, key, s, give);
-    }
 }
 
 static bool va_range_has_in_flight(u64 start, u64 end) {
@@ -545,41 +471,42 @@ static bool va_range_has_in_flight(u64 start, u64 end) {
     return false;
 }
 
-// Like add_addresses, but pushes runs only where another thread has an in-flight VirtualProtect on a
-// stripe touched by [key, key + size). Handles multi-frame CANON_FRAME spans. Range lock held,
-// tracking lock held exclusively.
-static void add_addresses_if_in_flight(u64 key, u64 size, u32 level, bool give, VaRunList* runs) {
+// The addresses showing canonical pages [key, key + size), as runs, where ranges protect pages at
+// `level`; giving pages back (`give`), every range that took them. When `only_in_flight` is set, only
+// pushes runs touching a stripe with an in-flight VirtualProtect (handles multi-frame CANON_FRAME spans).
+// Range lock held, tracking lock held exclusively.
+static void add_addresses(u64 key, u64 size, u32 level, bool give, VaRunList* runs,
+                          bool only_in_flight = false) {
     if (!size)
         return;
-    if (!(key & CANON_FRAME)) {
-        if (!va_range_has_in_flight(key, key + size))
+    auto maybe_push = [&](u64 start, u64 end, u64 canon_start, u64 range_va) {
+        if (only_in_flight && !va_range_has_in_flight(start, end))
             return;
-        const RangeSlot* s = range_of(key);
+        const RangeSlot* s = range_of(range_va);
         if (s && (give ? takeable(s) : protects(s, level)))
-            runs->push(key, key + size, key, s, give);
+            runs->push({start, end, canon_start, s, give});
+    };
+    if (!(key & CANON_FRAME)) {
+        maybe_push(key, key + size, key, key);
         return;
     }
     u64 end = key + size;
     for (u64 cur = key; cur < end;) {
-        u64 frame_end = ALIGN_DOWN(cur, MEM_PAGE_SIZE) + MEM_PAGE_SIZE;
-        u64 stop = frame_end < end ? frame_end : end;
+        u64 stop = end;
+        if (only_in_flight) {
+            u64 frame_end = ALIGN_DOWN(cur, MEM_PAGE_SIZE) + MEM_PAGE_SIZE;
+            if (frame_end < stop)
+                stop = frame_end;
+        }
         u64 chunk = stop - cur;
         u64 frame = (cur & ~CANON_FRAME) >> MEM_PAGE_SHIFT;
         u64 offset = cur & (MEM_PAGE_SIZE - 1);
         u64 va = g_mem.frame_va[frame];
         if (va) {
-            if (va_range_has_in_flight(va + offset, va + offset + chunk)) {
-                const RangeSlot* s = range_of(va);
-                if (s && (give ? takeable(s) : protects(s, level)))
-                    runs->push(va + offset, va + offset + chunk, cur, s, give);
-            }
+            maybe_push(va + offset, va + offset + chunk, cur, va);
             for (u32 n = g_mem.frame_alias_head[frame]; n != ALIAS_NONE; n = g_mem.alias_nodes[n].next) {
                 va = g_mem.alias_nodes[n].va;
-                if (!va_range_has_in_flight(va + offset, va + offset + chunk))
-                    continue;
-                const RangeSlot* s = range_of(va);
-                if (s && (give ? takeable(s) : protects(s, level)))
-                    runs->push(va + offset, va + offset + chunk, cur, s, give);
+                maybe_push(va + offset, va + offset + chunk, cur, va);
             }
         }
         cur = stop;
@@ -637,7 +564,7 @@ static void sync_va_runs(const VaRunList& raw_runs, const u64 stripe_mask[4]) {
         for (u64 lo = r.start; lo < r.end;) {
             u64 stripe_end = (lo & ~(PROTECT_STRIPE_SIZE - 1)) + PROTECT_STRIPE_SIZE;
             u64 hi = r.end < stripe_end ? r.end : stripe_end;
-            pieces.push(lo, hi, r.canon_start + (lo - r.start), r.range, r.give);
+            pieces.push({lo, hi, r.canon_start + (lo - r.start), r.range, r.give});
             lo = hi;
         }
     }
@@ -726,7 +653,7 @@ static void count_span(const Span& sp, int delta, VaRunList* runs) {
         *c = (u16)(delta > 0 ? before + 1 : before - 1);
         if (level_of(before) == level_of(*c)) {
             if (check_in_flight)
-                add_addresses_if_in_flight(key, HOST_PAGE, level_of(*c), false, runs);
+                add_addresses(key, HOST_PAGE, level_of(*c), false, runs, true);
             continue;
         }
         // Runs stay within a frame: the next frame can show elsewhere.
@@ -761,7 +688,7 @@ static void take_span(const Span& sp, bool take, u64* unchanged, VaRunList* runs
         if (((*c & TAKEN) != 0) == take) {
             *unchanged += 1;
             if (check_in_flight)
-                add_addresses_if_in_flight(key, HOST_PAGE, take ? LEVEL_NONE : level_of(*c), !take, runs);
+                add_addresses(key, HOST_PAGE, take ? LEVEL_NONE : level_of(*c), !take, runs, true);
             continue;
         }
         *c = (u16)(take ? *c | TAKEN : *c & ~TAKEN);
@@ -1019,8 +946,8 @@ static u32 find_watch(u64 base, u64 size, bool trap, u32 client) {
 // When `span_count == 1`, stores the span inline (no heap allocation). When `span_count > 1`,
 // takes ownership of `owned_heap_spans` if non-null, otherwise allocates a copy.
 // Range lock held, tracking lock held exclusively.
-static void add_watch_locked(u64 base, u64 size, const Span* src_spans, Span* owned_heap_spans, u32 span_count,
-                             bool trap, u32 client, VaRunList* runs) {
+static void add_watch_locked(u64 base, u64 size, const Span* src_spans, Span* owned_heap_spans,
+                             u32 span_count, bool trap, u32 client, VaRunList* runs) {
     u32 id = g_track.free_watch;
     if (id != NO_NODE) {
         g_track.free_watch = g_track.watches[id].next_free;
@@ -1074,7 +1001,7 @@ static void end_watch(u32 id, ReportList* reports, VaRunList* runs) {
     for (u32 i = 0; i < w.span_count; i++)
         count_span(sp[i], -1, runs);
     if (reports)
-        reports->push(w.base, w.size, w.client);
+        reports->push({w.base, w.size, w.client});
     if (w.spans)
         free(w.spans);
     w = {};
@@ -1206,8 +1133,8 @@ static void watch_or_trap(const void* base, u64 size, bool trap, u32 client) {
             add_watch_locked(start, size, owned ? owned : spans.items, owned, count, trap, client, &runs);
         } else if (g_any_protect_in_flight != 0) {
             for (u32 i = 0; i < count; i++)
-                add_addresses_if_in_flight(spans.items[i].start, spans.items[i].end - spans.items[i].start,
-                                           LEVEL_READ, false, &runs);
+                add_addresses(spans.items[i].start, spans.items[i].end - spans.items[i].start, LEVEL_READ,
+                              false, &runs, true);
         }
     }
     mark_runs_in_flight(runs, stripe_mask);
@@ -1314,25 +1241,6 @@ void mem_give_pages(const void* base, u64 size) {
     take_or_give(base, size, false);
 }
 
-static void append_batch_span(Span** spans, u32* total, u32* cap, const Span* stack_buf, Span sp) {
-    if (*total == *cap) {
-        u32 next_cap = *cap * 2;
-        Span* grown;
-        if (*spans == stack_buf) {
-            grown = (Span*)malloc((usize)next_cap * sizeof(Span));
-            if (grown)
-                memcpy(grown, stack_buf, (usize)(*total) * sizeof(Span));
-        } else {
-            grown = (Span*)realloc(*spans, (usize)next_cap * sizeof(Span));
-        }
-        if (!grown)
-            FATAL("out of memory for write tracking");
-        *spans = grown;
-        *cap = next_cap;
-    }
-    (*spans)[(*total)++] = sp;
-}
-
 void mem_watch_and_take_batch(const MemWatchTakeOp* ops, u32 count, u32 watch_client, bool* taken_out,
                               bool* watched_out) {
     if (!ops || !count)
@@ -1363,10 +1271,7 @@ void mem_watch_and_take_batch(const MemWatchTakeOp* ops, u32 count, u32 watch_cl
             FATAL("out of memory for write tracking");
     }
 
-    Span stack_spans[256];
-    Span* spans = stack_spans;
-    u32 span_total = 0;
-    u32 span_cap = ARRAY_COUNT(stack_spans);
+    SmallList<Span, 256> spans;
 
     // Lock order: range_lock shared -> phys_lock shared (released before Phase B) -> track.lock exclusive.
     AcquireSRWLockShared(&g_mem.range_lock);
@@ -1379,7 +1284,7 @@ void mem_watch_and_take_batch(const MemWatchTakeOp* ops, u32 count, u32 watch_cl
     for (u32 i = 0; i < count; i++) {
         const MemWatchTakeOp& op = ops[i];
         u64 start = (u64)op.base;
-        prep[i] = {start, op.size, span_total, 0, false, op.watch, op.take};
+        prep[i] = {start, op.size, spans.count, 0, false, op.watch, op.take};
         if (!op.watch && !op.take)
             continue;
         if (!op.size) {
@@ -1402,15 +1307,13 @@ void mem_watch_and_take_batch(const MemWatchTakeOp* ops, u32 count, u32 watch_cl
         any_take = any_take || op.take;
         any_watch = any_watch || op.watch;
 
+        u64 aligned_start = start & ~(u64)(HOST_PAGE - 1);
+        u64 aligned_end = ALIGN_UP(end, (u64)HOST_PAGE);
         if (!(s->info.flags & MEM_RANGE_PLACEHOLDER)) {
-            u64 aligned_start = start & ~(u64)(HOST_PAGE - 1);
-            u64 aligned_end = ALIGN_UP(end, (u64)HOST_PAGE);
-            append_batch_span(&spans, &span_total, &span_cap, stack_spans, {aligned_start, aligned_end});
+            spans.push({aligned_start, aligned_end});
             prep[i].span_count = 1;
             continue;
         }
-        u64 aligned_start = start & ~(u64)(HOST_PAGE - 1);
-        u64 aligned_end = ALIGN_UP(end, (u64)HOST_PAGE);
         if ((aligned_start >> MEM_PAGE_SHIFT) == ((aligned_end - 1) >> MEM_PAGE_SHIFT)) {
             if (!phys_held) {
                 AcquireSRWLockShared(&g_mem.phys_lock);
@@ -1421,8 +1324,7 @@ void mem_watch_and_take_batch(const MemWatchTakeOp* ops, u32 count, u32 watch_cl
             if (id != MEM_INVALID_PFN) {
                 u64 off = aligned_start & (MEM_PAGE_SIZE - 1);
                 u64 key = CANON_FRAME | ((u64)id << MEM_PAGE_SHIFT) | off;
-                append_batch_span(&spans, &span_total, &span_cap, stack_spans,
-                                  {key, key + (aligned_end - aligned_start)});
+                spans.push({key, key + (aligned_end - aligned_start)});
                 prep[i].span_count = 1;
             }
             continue;
@@ -1435,7 +1337,7 @@ void mem_watch_and_take_batch(const MemWatchTakeOp* ops, u32 count, u32 watch_cl
         SpanList tmp;
         canonical_spans(s, start, end, &tmp);
         for (u32 k = 0; k < tmp.count; k++)
-            append_batch_span(&spans, &span_total, &span_cap, stack_spans, tmp.items[k]);
+            spans.push(tmp.items[k]);
         prep[i].span_count = tmp.count;
     }
     if (phys_held) {
@@ -1461,7 +1363,7 @@ void mem_watch_and_take_batch(const MemWatchTakeOp* ops, u32 count, u32 watch_cl
                     continue;
                 u64 unchanged = 0;
                 for (u32 k = 0; k < p.span_count; k++)
-                    take_span(spans[p.span_first + k], true, &unchanged, &runs);
+                    take_span(spans.items[p.span_first + k], true, &unchanged, &runs);
                 if (taken_out)
                     taken_out[i] = (unchanged == 0);
             }
@@ -1478,13 +1380,13 @@ void mem_watch_and_take_batch(const MemWatchTakeOp* ops, u32 count, u32 watch_cl
                         watched_out[i] = true;
                     if (check_in_flight) {
                         for (u32 k = 0; k < p.span_count; k++) {
-                            const Span& sp = spans[p.span_first + k];
-                            add_addresses_if_in_flight(sp.start, sp.end - sp.start, LEVEL_READ, false, &runs);
+                            const Span& sp = spans.items[p.span_first + k];
+                            add_addresses(sp.start, sp.end - sp.start, LEVEL_READ, false, &runs, true);
                         }
                     }
                     continue;
                 }
-                add_watch_locked(p.start, p.size, &spans[p.span_first], nullptr, p.span_count, false,
+                add_watch_locked(p.start, p.size, &spans.items[p.span_first], nullptr, p.span_count, false,
                                  watch_client, &runs);
             }
         }
@@ -1501,13 +1403,11 @@ void mem_watch_and_take_batch(const MemWatchTakeOp* ops, u32 count, u32 watch_cl
     }
     ReleaseSRWLockShared(&g_mem.range_lock);
 
-    if (spans != stack_spans)
-        free(spans);
     if (prep != stack_prep)
         free(prep);
 
     if (prof && (any_take || any_watch))
-        record_track_prof(watch_client, span_total, live_count, t1 - t0, t2 - t1, t3 - t2, t4 - t3,
+        record_track_prof(watch_client, spans.count, live_count, t1 - t0, t2 - t1, t3 - t2, t4 - t3,
                           apply_ticks);
 }
 
@@ -1541,8 +1441,8 @@ void mem_end_write_watches(const void* base, u64 size) {
         }
         if (g_any_protect_in_flight != 0) {
             for (u32 i = 0; i < spans.count; i++)
-                add_addresses_if_in_flight(spans.items[i].start, spans.items[i].end - spans.items[i].start,
-                                           LEVEL_WRITE, false, &runs);
+                add_addresses(spans.items[i].start, spans.items[i].end - spans.items[i].start, LEVEL_WRITE,
+                              false, &runs, true);
         }
         if (g_track.taken) {
             for (u64 va = start; va < end; va += HOST_PAGE) {
@@ -1792,9 +1692,8 @@ bool tracking_write_fault(EXCEPTION_POINTERS* ep, u64 addr, bool* was_taken) {
         } else if (page_protected(key)) {
             end_watches_at(key, &reports, &runs);
             handled = true;
-            // Only traps left: the store runs alone with the page writable. A taken page is given back
-            // first: the retried store asks for it.
-            trapped = page_protected(key) && !page_taken(key);
+            // Only traps left: the store runs alone with the page writable (taken pages were handled above).
+            trapped = page_protected(key);
             if (trapped) {
                 known_step = first_step == page || stepped[1] == page;
                 if (!known_step && first_step && stepped[1]) {
@@ -1930,7 +1829,7 @@ static void finish_trapped_pages(const u64* pages, const u64* keys, const u64* n
         const RangeSlot* s = find_range_locked((const void*)pages[k]);
         if (!s || now[k] != keys[k] || !page_protected(keys[k]))
             continue;
-        restore_runs->push(pages[k], pages[k] + HOST_PAGE, keys[k], s, false);
+        restore_runs->push({pages[k], pages[k] + HOST_PAGE, keys[k], s, false});
         u64 granule = keys[k] >> GRANULE_SHIFT;
         for (u32 n = g_track.buckets[granule_hash(granule)]; n != NO_NODE; n = g_track.nodes[n].next) {
             const GranuleNode& node = g_track.nodes[n];

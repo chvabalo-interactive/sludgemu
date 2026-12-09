@@ -14,8 +14,8 @@
 // ours to know. D3D12 hands out a pipeline's compiled form (GetCachedBlob) and takes it back when the
 // same pipeline is created again (CachedPSO); the driver checks that it fits (the description, the
 // device, the driver version) and refuses it otherwise. So every pipeline made through here is kept as a
-// file of the open shader cache generation's folder, under pipelines\<driver>\<key>.pso, and made from
-// it the next time. A blob the driver refuses is deleted and the pipeline compiled (and kept) again.
+// file under <shader_cache_root>\pipelines\<driver>\<key>.pso, and made from it the next time. A blob the
+// driver refuses is deleted and the pipeline compiled (and kept) again.
 //
 // Keys are the pipeline book's entry IDs (book_entry_id, book_recipe_id): the same in the title's process
 // and in the warm-up's helpers, which fill the store before the title starts. The driver's static sampler
@@ -28,16 +28,20 @@
 // Opens the shared, generation-independent store under <shader_cache_root>\pipelines\<driver>\ for
 // `driver` (gpu_driver_fingerprint). Stores of other drivers are deleted (a driver update throws
 // compiled pipelines away). Legacy per-generation <generation>\pipelines\<driver>\ blobs are migrated
-// automatically on open. Without a shader cache root the store stays closed: pipelines are made as without it.
+// automatically on open. Without a shader cache root the store stays closed: pipelines are made as without
+// it.
 void pipeline_store_open(u64 driver);
 // Closes it: pipelines are made without it afterwards (tests; processes leave it open).
 void pipeline_store_close();
+
+#define PIPELINE_DIGEST_PARTS     7
+#define PIPELINE_DIGEST_SIGNATURE (PIPELINE_DIGEST_PARTS - 1) // the root signature's part, in every digest
 
 // Whether the store holds a pipeline (false while closed).
 bool pipeline_store_has(u64 key);
 // Reads the stored PipelineDigest::parts of a kept pipeline (header + digest parts only, without reading
 // the full PSO blob). Returns false if absent, closed, damaged, or written without digest parts.
-bool pipeline_store_read_digest(u64 key, u64 out_parts[7]);
+bool pipeline_store_read_digest(u64 key, u64 out_parts[PIPELINE_DIGEST_PARTS]);
 // Notes a pipeline kept by another process (e.g. a warm-up helper) so this process finds it in the store.
 void pipeline_store_note(u64 key);
 // Deletes a kept pipeline from the store (no-op while closed or absent).
@@ -50,8 +54,6 @@ bool pipeline_store_drop_if_small(u64 key, u32 max_bytes);
 // What a pipeline was described from, part by part (hashes; unused parts 0), kept with its blob: a kept
 // pipeline whose description differs isn't handed to the driver (which would refuse it), and the parts
 // that differ are named (a key that covers less than the description does).
-#define PIPELINE_DIGEST_PARTS     7
-#define PIPELINE_DIGEST_SIGNATURE (PIPELINE_DIGEST_PARTS - 1) // the root signature's part, in every digest
 struct PipelineDigest {
     u64 parts[PIPELINE_DIGEST_PARTS];
     const char* const* names; // of the parts, for reports

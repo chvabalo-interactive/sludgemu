@@ -150,7 +150,8 @@ static struct {
 } g_uploads = {SRWLOCK_INIT};
 
 // Uploads what texture_sync holds on the tile queue. False if there is no tile queue (the caller uploads on
-// its own queue then). When `ran` is non-null, `*ran` is true if uploads were drained (or nothing was pending).
+// its own queue then). When `ran` is non-null, `*ran` is true if uploads were drained (or nothing was
+// pending).
 static bool run_uploads_on_tile_queue(bool try_only = false, bool* ran = nullptr) {
     if (ran)
         *ran = false;
@@ -265,8 +266,7 @@ static void run_op(BacklogOp& op, void* ctx_ptr) {
     // Held work may have waited for data a title streamed into textures meanwhile (released by the fence
     // the storage request signals): those uploads go first, on the tile queue, which the work follows.
     if (!ctx->uploaded && ((op.kind == BACKLOG_EXECUTE && op.count) || op.kind == BACKLOG_DEFERRED)) {
-        bool ran = false;
-        if (run_uploads_on_tile_queue(false, &ran) && ran)
+        if (run_uploads_on_tile_queue(false))
             ctx->uploaded = true;
     }
     switch (op.kind) {
@@ -400,7 +400,8 @@ static void backlog_run(ConsoleCommandQueue* self, bool uploads_done = false) {
 }
 
 // Checks under shared lock whether the queue's ready backlog prefix actually contains an execute/deferred
-// op that requires texture uploads, avoiding speculative upload lock contention for unready or signal/wait ops.
+// op that requires texture uploads, avoiding speculative upload lock contention for unready or signal/wait
+// ops.
 static bool backlog_needs_uploads_shared(ConsoleCommandQueue* self) {
     if (self->type == D3D12_COMMAND_LIST_TYPE_COPY || *(volatile u32*)&self->backlog.count == 0)
         return false;
@@ -759,22 +760,17 @@ static void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT c
         console_descriptor_sync_written();
         u64 dt2 = prof_now_qpc();
         prof_record(PROF_DESC_SYNC_WRITTEN, prof_qpc_to_us(dt2 - dt1), 0, "d3d12", "DescSyncWritten");
-        if (self->type != D3D12_COMMAND_LIST_TYPE_COPY) {
-            bool ran = false;
-            if (run_uploads_on_tile_queue(false, &ran) && ran)
-                tile_uploads_done = true;
-        }
+    } else {
+        console_descriptor_tick(); // views no table used for a while go (no lock held: it releases textures)
+        console_descriptor_sync_written();
+    }
+    if (self->type != D3D12_COMMAND_LIST_TYPE_COPY && run_uploads_on_tile_queue(false))
+        tile_uploads_done = true;
+    if (exec_t0) {
         u64 ql0 = prof_now_qpc();
         AcquireSRWLockExclusive(&self->lock);
         prof_record(PROF_QUEUE_LOCK, prof_qpc_to_us(prof_now_qpc() - ql0), 0, "d3d12", "QueueLock");
     } else {
-        console_descriptor_tick(); // views no table used for a while go (no lock held: it releases textures)
-        console_descriptor_sync_written();
-        if (self->type != D3D12_COMMAND_LIST_TYPE_COPY) {
-            bool ran = false;
-            if (run_uploads_on_tile_queue(false, &ran) && ran)
-                tile_uploads_done = true;
-        }
         AcquireSRWLockExclusive(&self->lock);
     }
     backlog_run(self, tile_uploads_done); // what can go now goes first

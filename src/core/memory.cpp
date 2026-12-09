@@ -914,8 +914,8 @@ static bool push_copy_run(CopyRun* runs, u32* count, u32 cap, u64 offset, u64 le
     return true;
 }
 
-static u32 collect_copy_runs(const u8* start_ptr, const u8** at_io, const u8* end,
-                             CopyRunKind unmapped_kind, CopyRun* runs, u32 cap) {
+static u32 collect_copy_runs(const u8* start_ptr, const u8** at_io, const u8* end, CopyRunKind unmapped_kind,
+                             CopyRun* runs, u32 cap) {
     const u8* at = *at_io;
     u32 run_count = 0;
     u64 direct_bytes = 0;
@@ -925,8 +925,8 @@ static u32 collect_copy_runs(const u8* start_ptr, const u8** at_io, const u8* en
         RangeSlot* s = find_range_locked(at);
         if (!s) {
             const u8* stop = next_range_base_locked(at, end);
-            if (!push_copy_run(runs, &run_count, cap, (u64)(at - start_ptr), (u64)(stop - at),
-                               unmapped_kind, false))
+            if (!push_copy_run(runs, &run_count, cap, (u64)(at - start_ptr), (u64)(stop - at), unmapped_kind,
+                               false))
                 break;
             at = stop;
             continue;
@@ -935,8 +935,8 @@ static u32 collect_copy_runs(const u8* start_ptr, const u8** at_io, const u8* en
         const u8* stop = end < range_end ? end : range_end;
         if (!(s->info.flags & MEM_RANGE_PLACEHOLDER)) {
             bool lazy = (s->info.flags & MEM_RANGE_LAZY) != 0;
-            if (!push_copy_run(runs, &run_count, cap, (u64)(at - start_ptr), (u64)(stop - at),
-                               COPY_RUN_COPY, lazy))
+            if (!push_copy_run(runs, &run_count, cap, (u64)(at - start_ptr), (u64)(stop - at), COPY_RUN_COPY,
+                               lazy))
                 break;
             at = stop;
             continue;

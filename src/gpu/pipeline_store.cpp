@@ -50,12 +50,8 @@ u64 pipeline_digest_bytes(const void* data, usize size, u64 h) {
     return h;
 }
 
-static u64 hash_bytes(const void* data, usize size) {
-    return pipeline_digest_bytes(data, size, HASH_BASIS);
-}
-
 u64 pipeline_digest_hash(const void* data, usize size) {
-    return hash_bytes(data, size);
+    return pipeline_digest_bytes(data, size, HASH_BASIS);
 }
 
 // --- the key set (under g_store.lock) ------------------------------------------------------------------
@@ -368,7 +364,7 @@ static u8* load(u64 key, u32* size, u64* parts, bool* has_parts) {
     u32 blob = rest >= parts_size ? (u32)(rest - parts_size) : 0;
     if (!whole || h.magic != STORE_MAGIC || h.format != STORE_FORMAT || h.driver != g_store.driver ||
         h.key != key || h.blob_size != blob || (h.part_count && !parts_size) || !blob ||
-        h.checksum != hash_bytes(file + sizeof(h), rest)) {
+        h.checksum != pipeline_digest_hash(file + sizeof(h), rest)) {
         free(file);
         if (whole) {
             DeleteFileW(path);
@@ -438,7 +434,7 @@ static void keep(u64 key, const PipelineDigest& digest, ID3D12PipelineState* pso
         return;
     }
     u64 checksum = pipeline_digest_bytes(blob->GetBufferPointer(), blob_size,
-                                         hash_bytes(digest.parts, sizeof(digest.parts)));
+                                         pipeline_digest_hash(digest.parts, sizeof(digest.parts)));
     StoreHeader h = {STORE_MAGIC,    STORE_FORMAT,          g_store.driver, key,
                      (u32)blob_size, PIPELINE_DIGEST_PARTS, checksum};
     // Written whole under a name of this thread's, then renamed: readers (other processes too) see the
@@ -574,7 +570,7 @@ static const GUID k_signature_digest = {
     0x6f3c2a51, 0x8d04, 0x4b7e, {0x9c, 0x1a, 0x5e, 0x2d, 0x7b, 0x40, 0xf9, 0x13}};
 
 void pipeline_note_signature(ID3D12RootSignature* signature, const void* serialized, usize size) {
-    u64 digest = hash_bytes(serialized, size);
+    u64 digest = pipeline_digest_hash(serialized, size);
     signature->SetPrivateData(k_signature_digest, sizeof(digest), &digest);
 }
 
@@ -592,7 +588,7 @@ HRESULT pipeline_store_make_compute(ID3D12Device* device, const D3D12_COMPUTE_PI
     static const char* const k_names[PIPELINE_DIGEST_PARTS] = {"compute shader", "", "", "", "", "",
                                                                "root signature"};
     PipelineDigest digest = {};
-    digest.parts[0] = hash_bytes(desc.CS.pShaderBytecode, desc.CS.BytecodeLength);
+    digest.parts[0] = pipeline_digest_hash(desc.CS.pShaderBytecode, desc.CS.BytecodeLength);
     digest.parts[PIPELINE_DIGEST_SIGNATURE] = pipeline_digest_signature(desc.pRootSignature);
     digest.names = k_names;
     ComputeMake m = {device, desc};
