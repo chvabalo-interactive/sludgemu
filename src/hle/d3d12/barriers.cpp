@@ -9,7 +9,6 @@
 #include "gpu/depth_plane_pass.h"
 #include "gpu/formats.h"
 #include "gpu/gpu.h"
-#include "gpu/gpu_timings.h"
 #include "gpu/frame_dump.h"
 #include "hle/d3d12/target_readback.h"
 #include "gpu/shader_programs.h"
@@ -399,10 +398,6 @@ static void record_twin_copy(ConsoleCommandList* self, TwinCopy* t) {
     } else {
         depth_twins_count(DEPTH_TWIN_COPIES_TO_TWIN);
     }
-    u32 gt = gpu_timings_armed()
-                 ? gpu_timings_begin(self->desktop, self->type, GT_TWIN, (u64)t->copy, (u64)t->r->twin_through,
-                                     t->range.mip_count, t->range.slice_count, 0)
-                 : GPU_TIMING_INVALID;
     if (t->r->twin_through)
         record_depth_stencil_copy(self, t);
     else
@@ -410,8 +405,6 @@ static void record_twin_copy(ConsoleCommandList* self, TwinCopy* t) {
     D3D12_BARRIER_GROUP group = {D3D12_BARRIER_TYPE_TEXTURE, t->after_count};
     group.pTextureBarriers = t->after;
     self->desktop->Barrier(1, &group);
-    if (gt)
-        gpu_timings_end(self->desktop, gt);
 }
 
 // --- frame dump snapshots ------------------------------------------------------------------------------
@@ -512,15 +505,8 @@ static void flush(BarrierBatch* b) {
         groups[n].NumBarriers = 1;
         groups[n++].pGlobalBarriers = &global;
     }
-    if (n) {
-        u32 gt = gpu_timings_armed()
-                     ? gpu_timings_begin(b->self->desktop, b->self->type, GT_BARRIER, 1, (u64)b->global,
-                                         b->buffer_count, b->texture_count, n)
-                     : GPU_TIMING_INVALID;
+    if (n)
         b->self->desktop->Barrier(n, groups);
-        if (gt)
-            gpu_timings_end(b->self->desktop, gt);
-    }
     b->buffer_count = 0;
     b->texture_count = 0;
     b->global = false;
@@ -659,14 +645,7 @@ static void flush_enhanced_batch(ConsoleCommandList* self, EnhancedBarrierBatch*
     }
     if (!ng)
         return;
-    u64 kind_id = ng > 1 ? 6u : (eb->gn ? 2u : (eb->bn ? 3u : 4u));
-    u32 total = eb->gn + eb->bn + eb->tn;
-    u32 gt = gpu_timings_armed()
-                 ? gpu_timings_begin(self->desktop, self->type, GT_BARRIER, kind_id, 0, total, ng, 0)
-                 : GPU_TIMING_INVALID;
     self->desktop->Barrier(ng, out_groups);
-    if (gt)
-        gpu_timings_end(self->desktop, gt);
     eb->gn = 0;
     eb->bn = 0;
     eb->tn = 0;
@@ -799,10 +778,5 @@ void console_record_full_barrier(ID3D12GraphicsCommandList7* list) {
                                    D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COMMON};
     D3D12_BARRIER_GROUP group = {D3D12_BARRIER_TYPE_GLOBAL, 1};
     group.pGlobalBarriers = &global;
-    u32 gt = gpu_timings_armed()
-                 ? gpu_timings_begin(list, list->GetType(), GT_BARRIER, 5, 0, 1, 0, 0)
-                 : GPU_TIMING_INVALID;
     list->Barrier(1, &group);
-    if (gt)
-        gpu_timings_end(list, gt);
 }

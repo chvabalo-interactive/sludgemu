@@ -193,8 +193,6 @@ add_executable(sludgemu WIN32
     gpu/indirect_check.cpp
     gpu/frame_dump.h
     gpu/frame_dump.cpp
-    gpu/gpu_timings.h
-    gpu/gpu_timings.cpp
     gpu/timestamps.h
     gpu/timestamps.cpp
     gpu/gpu_window.h

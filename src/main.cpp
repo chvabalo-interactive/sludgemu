@@ -38,7 +38,6 @@
 #include "gpu/console_layout.h"
 #include "gpu/frame_dump.h"
 #include "gpu/gpu.h"
-#include "gpu/gpu_timings.h"
 #include "gpu/pipeline_warmup.h"
 #include "gpu/warm_pool.h"
 #include "hle/hle.h"
@@ -61,9 +60,6 @@ struct Options {
     bool frame_dump;
     wchar_t frame_dump_dir[MAX_PATH];
     u32 frame_dump_at;
-    bool gpu_timings;
-    wchar_t gpu_timings_path[MAX_PATH];
-    u32 gpu_timings_at;
     bool no_warm_pipelines;
     ConsoleModel model;
     bool model_given;
@@ -130,15 +126,6 @@ static bool parse_options(int argc, wchar_t** argv, Options* opt) {
             // Relative to where sludgemu started: the working directory becomes the title's later.
             if (!GetFullPathNameW(a + 13, MAX_PATH, opt->frame_dump_dir, nullptr))
                 opt->frame_dump_dir[0] = 0;
-        } else if (wcscmp(a, L"--gpu-timings") == 0) {
-            opt->gpu_timings = true;
-        } else if (wcsncmp(a, L"--gpu-timings-at=", 17) == 0) {
-            opt->gpu_timings = true;
-            opt->gpu_timings_at = (u32)_wtoi(a + 17);
-        } else if (wcsncmp(a, L"--gpu-timings=", 14) == 0) {
-            opt->gpu_timings = true;
-            if (!GetFullPathNameW(a + 14, MAX_PATH, opt->gpu_timings_path, nullptr))
-                opt->gpu_timings_path[0] = 0;
         } else if (wcscmp(a, L"--no-warm-pipelines") == 0) {
             opt->no_warm_pipelines = true;
         } else if (wcscmp(a, L"--break-on-stub") == 0) {
@@ -310,16 +297,6 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
         frame_dump_set_directory(frame_dumps);
         if (opt.frame_dump_at)
             frame_dump_schedule(opt.frame_dump_at);
-    }
-    if (opt.gpu_timings) {
-        wchar_t gt_path[MAX_PATH];
-        if (opt.gpu_timings_path[0])
-            str_copy_w(gt_path, MAX_PATH, opt.gpu_timings_path);
-        else
-            _snwprintf(gt_path, MAX_PATH, L"%s\\gpu_timings.txt", self_dir);
-        gpu_timings_set_path(gt_path);
-        if (opt.gpu_timings_at)
-            gpu_timings_schedule(opt.gpu_timings_at);
     }
     window_init(title.display_name);
 

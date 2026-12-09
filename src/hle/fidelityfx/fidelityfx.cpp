@@ -22,7 +22,6 @@
 #include "common/log.h"
 #include "common/types.h"
 #include "gpu/gpu.h"
-#include "gpu/gpu_timings.h"
 #include "hle/d3d12/barriers.h"
 #include "hle/d3d12/command_list.h"
 #include "hle/d3d12/d3d12_objects.h"
@@ -388,15 +387,9 @@ static ffxReturnCode_t ffx_dispatch(ffxContext* context, const ffxDispatchDescHe
     }
 
     d.commandList = list->desktop;
-    u32 gt = gpu_timings_armed()
-                 ? gpu_timings_begin(list->desktop, list->type, GT_FSR, 0, 0, d.renderSize.width,
-                                     d.renderSize.height, d.upscaleSize.width)
-                 : GPU_TIMING_INVALID;
     ffx_texture_handoff(list->desktop, handoff, handoff_count, true);
     ffxReturnCode_t code = host->fn.Dispatch(context, &d.header);
     ffx_texture_handoff(list->desktop, handoff, handoff_count, false);
-    if (gt)
-        gpu_timings_end(list->desktop, gt);
     list_restore_state(list);
     if (code == FFX_API_RETURN_OK) {
         static volatile long s_first_dispatch = 0;

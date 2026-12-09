@@ -430,7 +430,6 @@ struct ConsoleCommandList {
     u32 table_seen_gen;
     u32 relocation_gen;
     u32 target_layout_capacity;
-    u32 gt_list_span;
 };
 
 struct ConsoleCommandListDesc {
