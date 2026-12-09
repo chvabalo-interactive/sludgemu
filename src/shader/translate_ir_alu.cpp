@@ -1295,8 +1295,47 @@ static IrVal uitofp(IrTranslator& x, IrVal v) {
 
 // mul_legacy: zero if either operand is, whatever the other (infinity, NaN).
 static IrVal mul_legacy(IrTranslator& x, IrVal a, IrVal b) {
+    if (a == b)
+        return x.fmul(a, b);
+    u64 ka = 0, kb = 0;
+    bool ca = ir_const_value(x.m, a, &ka);
+    bool cb = ir_const_value(x.m, b, &kb);
+    if ((ca && (ka & 0x7FFFFFFFu) == 0) || (cb && (kb & 0x7FFFFFFFu) == 0))
+        return x.kf(0.0f);
+    u32 pa = ir_f32_props(x.m, a), pb = ir_f32_props(x.m, b);
+    constexpr u32 k_fin = IR_F32_NEVER_NAN | IR_F32_NEVER_INF;
+    constexpr u32 k_fin_nn = k_fin | IR_F32_NONNEG;
+    constexpr u32 k_fin_pos = k_fin_nn | IR_F32_NEVER_ZERO;
+    constexpr u32 k_fin_nz = k_fin | IR_F32_NEVER_ZERO;
+    if (((pa & k_fin_nn) == k_fin_nn && (pb & k_fin_nn) == k_fin_nn) ||
+        ((pa & k_fin_pos) == k_fin_pos && (pb & IR_F32_NEVER_NEG_ZERO)) ||
+        ((pb & k_fin_pos) == k_fin_pos && (pa & IR_F32_NEVER_NEG_ZERO)) ||
+        ((pa & k_fin_nz) == k_fin_nz && (pb & IR_F32_NEVER_ZERO)) ||
+        ((pb & k_fin_nz) == k_fin_nz && (pa & IR_F32_NEVER_ZERO)))
+        return x.fmul(a, b);
     IrVal zero = x.kf(0.0f);
-    return x.sel(x.lor(x.fcmp(IR_FCMP_OEQ, a, zero), x.fcmp(IR_FCMP_OEQ, b, zero)), zero, x.fmul(a, b));
+    IrVal is_z;
+    if (pa & IR_F32_NEVER_ZERO)
+        is_z = x.fcmp(IR_FCMP_OEQ, b, zero);
+    else if (pb & IR_F32_NEVER_ZERO)
+        is_z = x.fcmp(IR_FCMP_OEQ, a, zero);
+    else
+        is_z = x.lor(x.fcmp(IR_FCMP_OEQ, a, zero), x.fcmp(IR_FCMP_OEQ, b, zero));
+    return x.sel(is_z, zero, x.fmul(a, b));
+}
+
+// mad_legacy: mul_legacy(a, b) + c. When mul_legacy(a, b) can only differ from fmul(a, b) in the sign of
+// zero (both operands finite, or one finite non-zero) and c is never -0.0, (+0.0) + c === (-0.0) + c in
+// IEEE round-to-nearest-even, so plain fadd(fmul(a, b), c) is bit-exact and fuses on the host GPU.
+static IrVal mad_legacy(IrTranslator& x, IrVal a, IrVal b, IrVal c) {
+    u32 pa = ir_f32_props(x.m, a), pb = ir_f32_props(x.m, b), pc = ir_f32_props(x.m, c);
+    constexpr u32 k_fin = IR_F32_NEVER_NAN | IR_F32_NEVER_INF;
+    constexpr u32 k_fin_nz = k_fin | IR_F32_NEVER_ZERO;
+    if ((pc & IR_F32_NEVER_NEG_ZERO) &&
+        (((pa & k_fin) == k_fin && (pb & k_fin) == k_fin) || (pa & k_fin_nz) == k_fin_nz ||
+         (pb & k_fin_nz) == k_fin_nz))
+        return x.fadd(x.fmul(a, b), c);
+    return x.fadd(mul_legacy(x, a, b), c);
 }
 
 // med3 of floats: the median, or with a NaN among them the minimum of the three (the host's minimum, like
@@ -1305,15 +1344,51 @@ static IrVal mul_legacy(IrTranslator& x, IrVal a, IrVal b) {
 // console, where the host may give either zero. Ported from larp.
 static IrVal min_max(IrTranslator& x, bool max, IrVal a, IrVal b) {
     IrVal r = max ? x.fmax(a, b) : x.fmin(a, b);
+    u32 pa = ir_f32_props(x.m, a), pb = ir_f32_props(x.m, b);
+    if (a == b || ((pa | pb) & IR_F32_NEVER_ZERO) || ((pa & pb) & IR_F32_NEVER_NEG_ZERO))
+        return r;
     IrVal ia = x.as_u(a), ib = x.as_u(b);
     IrVal zeros = x.eq(x.band(x.bor(ia, ib), x.k(0x7FFFFFFFu)), x.k(0));
     // Of two zeros: +0 unless both are -0 (max), -0 unless neither is (min).
     return x.sel(zeros, x.as_f(max ? x.band(ia, ib) : x.bor(ia, ib)), r);
 }
 
+static bool non_nan_f32_const(const IrModule* m, IrVal v, f32* out_f, u32* out_bits) {
+    u64 bits = 0;
+    if (ir_type(m, v) != IR_F32 || !ir_const_value(m, v, &bits))
+        return false;
+    u32 b32 = (u32)bits;
+    if (((b32 >> 23) & 0xFFu) == 0xFFu && (b32 & 0x7FFFFFu) != 0)
+        return false;
+    memcpy(out_f, &b32, 4);
+    *out_bits = b32;
+    return true;
+}
+
 static IrVal med3_f32(IrTranslator& x, IrVal a, IrVal b, IrVal c) {
+    IrVal vals[3] = {a, b, c};
+    f32 kf[3] = {};
+    u32 kb[3] = {};
+    bool kc[3] = {non_nan_f32_const(x.m, a, &kf[0], &kb[0]), non_nan_f32_const(x.m, b, &kf[1], &kb[1]),
+                  non_nan_f32_const(x.m, c, &kf[2], &kb[2])};
+    // Any two non-NaN constants (not opposite-signed zeros) collapse med3(v, lo, hi) to fmin(hi, fmax(v, lo)),
+    // which is bit-exact for all v including NaN (fmax(NaN, lo) = lo, fmin(hi, lo) = lo = min(lo, hi)).
+    static const u32 k_pairs[3][3] = {{0, 1, 2}, {0, 2, 1}, {1, 2, 0}};
+    for (u32 p = 0; p < 3; p++) {
+        u32 i = k_pairs[p][0], j = k_pairs[p][1], k = k_pairs[p][2];
+        if (!kc[i] || !kc[j])
+            continue;
+        bool opp_zero = ((kb[i] ^ kb[j]) == 0x80000000u) && (((kb[i] | kb[j]) & 0x7FFFFFFFu) == 0);
+        if (opp_zero)
+            continue;
+        IrVal lo_k = kf[i] <= kf[j] ? vals[i] : vals[j];
+        IrVal hi_k = kf[i] <= kf[j] ? vals[j] : vals[i];
+        return x.fmin(hi_k, x.fmax(vals[k], lo_k));
+    }
     IrVal lo = x.fmin(a, b);
     IrVal median = x.fmax(lo, x.fmin(x.fmax(a, b), c));
+    if ((ir_f32_props(x.m, a) & ir_f32_props(x.m, b) & ir_f32_props(x.m, c) & IR_F32_NEVER_NAN) != 0)
+        return median;
     IrVal nan = x.lor(x.lor(is_nan(x, a), is_nan(x, b)), is_nan(x, c));
     return x.sel(nan, x.fmin(lo, c), median);
 }
@@ -1915,7 +1990,7 @@ static bool emit_vector(IrTranslator& x, const RdnaInst& in) {
         vfloat(x, in, x.fadd(x.fmul(f(x, in, 0), f(x, in, 1)), x.as_f(dst_value(x, in))));
         return true;
     case OP_V_FMAC_LEGACY_F32:
-        vfloat(x, in, x.fadd(mul_legacy(x, f(x, in, 0), f(x, in, 1)), x.as_f(dst_value(x, in))));
+        vfloat(x, in, mad_legacy(x, f(x, in, 0), f(x, in, 1), x.as_f(dst_value(x, in))));
         return true;
     case OP_V_MAD_F32: // not fused on the console: the product is rounded
     case OP_V_MADMK_F32:
@@ -1929,7 +2004,7 @@ static bool emit_vector(IrTranslator& x, const RdnaInst& in) {
         vfloat(x, in, x.fmad(f(x, in, 0), f(x, in, 1), f(x, in, 2)));
         return true;
     case OP_V_MAD_LEGACY_F32:
-        vfloat(x, in, x.fadd(mul_legacy(x, f(x, in, 0), f(x, in, 1)), f(x, in, 2)));
+        vfloat(x, in, mad_legacy(x, f(x, in, 0), f(x, in, 1), f(x, in, 2)));
         return true;
     case OP_V_MIN3_F32:
         vfloat(x, in, min_max(x, false, min_max(x, false, f(x, in, 0), f(x, in, 1)), f(x, in, 2)));

@@ -537,11 +537,25 @@ static void test_memory(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out,
     CHECK(count(dump, "br i1") == 0 && count(dump, "rawBufferLoad") == 5);
 
     // The bias is read once per descriptor where its uses are dominated: a shadow read and an AND for both
-    // reads, no branch but the program's.
+    // reads, no branch but the program's. v2 = lane << 2 ([0..124]) and +4 ([4..128]) are provably below
+    // 0x80000000, so UMin range subsumption drops both redundant offset clamps; unbounded offsets keep them.
     CHECK(translate_with(ir, k_bias_dominated, sizeof(k_bias_dominated), wave32, false, &desc, &out, &dump));
     CHECK(count(dump, "rawBufferLoad") == 3 && count(dump, "and i32") == 1);
-    CHECK(count(dump, "i32 0x80000000)") == 2); // each offset clamped before the bias is added
+    CHECK(count(dump, "i32 0x80000000)") == 0);
     CHECK(count(dump, "br i1") == 1);
+    static const u32 k_bias_unbounded[] = {
+        0xbe8c0302,             // s_mov_b32 s12, s2
+        0xbe8d0380,             // s_mov_b32 s13, 0
+        0xf4080406, 0xfa000000, // s_load_dwordx4 s[16:19], s[12:13], 0x0
+        0x7e040203,             // v_mov_b32_e32 v2, s3 (unbounded offset)
+        0xbf8cc07f,             // s_waitcnt lgkmcnt(0)
+        0xe0301000, 0x80040102, // buffer_load_dword v1, v2, s[16:19], 0 offen
+        0xbf8c3f70,             // s_waitcnt vmcnt(0)
+        0xe0701000, 0x80000102, // buffer_store_dword v1, v2, s[0:3], 0 offen
+        END,
+    };
+    CHECK(translate_with(ir, k_bias_unbounded, sizeof(k_bias_unbounded), wave32, false, &desc, &out, &dump));
+    CHECK(count(dump, "i32 0x80000000)") == 1);
     // Indexed: the stride, the bias, the record count and OOB_SELECT (for the console's bounds), four shadow
     // reads for both accesses; out of range is a select, not a branch.
     CHECK(translate_with(ir, k_bias_indexed, sizeof(k_bias_indexed), wave32, false, &desc, &out, &dump));
@@ -1401,6 +1415,56 @@ void test_shader_translate_ir() {
     CHECK(strstr(dump.data, "fmul") != nullptr);
     CHECK(translate_with(ir, k_mul_zero, sizeof(k_mul_zero), wave64_info(), true, &desc, &out, &dump, true));
     CHECK(strstr(dump.data, "fmul") != nullptr);
+
+    // Bit-exact float ALU simplifications (Batch 21), tested in wave32 (single wave, no 2x32 split):
+    ShaderInfo w32 = wave64_info();
+    w32.wave_size = 32;
+    w32.threads[0] = 32;
+    // 1. v_mul_legacy_f32 v4, v0, v0 (square): bit-exact fmul with zero select/fcmp.
+    static const u32 k_mul_legacy_sq[] = {
+        0x0e080100, // v_mul_legacy_f32_e32 v4, v0, v0
+        STORE_V4,
+        END,
+    };
+    CHECK(translate_with(ir, k_mul_legacy_sq, sizeof(k_mul_legacy_sq), w32, true, &desc, &out, &dump));
+    CHECK(count(dump, "fmul") == 1 && count(dump, "select") == 0 && count(dump, "fcmp") == 0);
+
+    // 2. v_mul_legacy_f32 v4, 2.0, v0 (unknown v0 may be -0.0): keeps single fcmp + select, drops redundant or.
+    static const u32 k_mul_legacy_const[] = {
+        0x0e0800f4, // v_mul_legacy_f32_e32 v4, 2.0, v0
+        STORE_V4,
+        END,
+    };
+    CHECK(translate_with(ir, k_mul_legacy_const, sizeof(k_mul_legacy_const), w32, true, &desc, &out, &dump));
+    CHECK(count(dump, "fmul") == 1 && count(dump, "fcmp") == 1 && count(dump, "select") == 1);
+
+    // 3. v_mad_legacy_f32 v4, v0, 2.0, 1.0: c=1.0 is never -0.0, so fadd(fmul(v0, 2.0), 1.0) is bit-exact!
+    static const u32 k_mad_legacy_const[] = {
+        0xd5400004, 0x03c9e900, // v_mad_legacy_f32 v4, v0(0x100), 2.0(0xf4), 1.0(0xf2)
+        STORE_V4,
+        END,
+    };
+    CHECK(translate_with(ir, k_mad_legacy_const, sizeof(k_mad_legacy_const), w32, true, &desc, &out, &dump));
+    CHECK(count(dump, "fmul") == 1 && count(dump, "fadd") == 1 && count(dump, "select") == 0 &&
+          count(dump, "fcmp") == 0);
+
+    // 4. v_min_f32 v4, 1.0, v0: non-zero constant skips the 6-op -0/+0 sign guard.
+    static const u32 k_min_const[] = {
+        0x1e0800f2, // v_min_f32_e32 v4, 1.0, v0
+        STORE_V4,
+        END,
+    };
+    CHECK(translate_with(ir, k_min_const, sizeof(k_min_const), w32, true, &desc, &out, &dump));
+    CHECK(count(dump, "select") == 0);
+
+    // 5. v_med3_f32 v4, v0, 0.0, 1.0: collapses to FMin(1.0, FMax(v0, 0.0)) with zero is_nan/select.
+    static const u32 k_med3_clamp[] = {
+        0xd5570004, 0x03c90100, // v_med3_f32 v4, v0(0x100), 0(0x80), 1.0(0xf2)
+        STORE_V4,
+        END,
+    };
+    CHECK(translate_with(ir, k_med3_clamp, sizeof(k_med3_clamp), w32, true, &desc, &out, &dump));
+    CHECK(count(dump, "select") == 0 && count(dump, "icmp") == 0);
 
     // Graphics programs have no exact lanes: s_flbit_i32_b32 of a mask finds the wave's last lane whose
     // mask is set (the HLSL's wave_last, a ballot), not the first set bit of the lane's broadcast mask.
