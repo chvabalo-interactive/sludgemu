@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stdio.h>
 #include <d3d12.h>
 
 #include "common/types.h"
@@ -31,6 +32,9 @@ extern volatile long g_gpu_timings_armed;
 inline bool gpu_timings_armed() {
     return g_gpu_timings_armed != 0;
 }
+
+typedef void (*GpuTimingsExtraDumpFn)(FILE* f);
+void gpu_timings_set_extra_dump(GpuTimingsExtraDumpFn fn);
 
 void gpu_timings_set_path(const wchar_t* path);
 void gpu_timings_schedule(u32 seconds);

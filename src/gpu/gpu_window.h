@@ -1,5 +1,7 @@
 #pragma once
 
+#include <stdio.h>
+
 #include "gpu/gpu.h"
 #include "gpu/page_tables.h"
 
@@ -56,3 +58,6 @@ void gpu_window_usage(u64* chunks, u64* blocks, u64* replaced);
 // Changes whenever title mappings under translated addresses change (never 0): views made of
 // addresses translated before a change may show memory the title no longer maps there.
 u32 gpu_window_generation();
+
+// One-shot diagnostic dump of open L0 GPU windows grouped by MemRange (called from --gpu-timings).
+void gpu_window_dump_residency(FILE* f);

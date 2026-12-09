@@ -7,6 +7,7 @@
 #include "common/log.h"
 #include "common/str.h"
 #include "gpu/gpu.h"
+#include "gpu/gpu_window.h"
 
 #define GT_MAX_SPANS  65536u
 #define GT_MAX_SLOTS  (GT_MAX_SPANS * 2u)
@@ -44,7 +45,12 @@ static struct {
     volatile long state;
     volatile long count;
     u32 presents;
+    GpuTimingsExtraDumpFn extra_dump;
 } g_gt;
+
+void gpu_timings_set_extra_dump(GpuTimingsExtraDumpFn fn) {
+    g_gt.extra_dump = fn;
+}
 
 static const char* kind_name(u8 k) {
     switch ((GpuTimingKind)k) {
@@ -586,6 +592,10 @@ static DWORD WINAPI write_report(void*) {
         }
         free(work_copy);
     }
+
+    gpu_window_dump_residency(f);
+    if (g_gt.extra_dump)
+        g_gt.extra_dump(f);
 
     fclose(f);
     char narrow[MAX_PATH];
