@@ -1728,13 +1728,13 @@ static void flush_tiles(ID3D12Resource* texture, TileBatch* b) {
     ID3D12CommandQueue* queue = g_sync.tile_queue;
     g_sync.tiles_changed = true;
     if (b->heap) {
-        gpu_queue_update_tile_mappings(queue, g_sync.tile_slot, texture, b->regions, b->at, b->sizes, b->heap,
-                                       b->ranges, nullptr, b->offsets, b->counts);
+        queue->UpdateTileMappings(texture, b->regions, b->at, b->sizes, b->heap, b->ranges, nullptr,
+                                  b->offsets, b->counts, D3D12_TILE_MAPPING_FLAG_NONE);
     } else {
         D3D12_TILE_RANGE_FLAGS null_range = D3D12_TILE_RANGE_FLAG_NULL;
         UINT count = b->tiles;
-        gpu_queue_update_tile_mappings(queue, g_sync.tile_slot, texture, b->regions, b->at, b->sizes, nullptr, 1,
-                                       &null_range, nullptr, &count);
+        queue->UpdateTileMappings(texture, b->regions, b->at, b->sizes, nullptr, 1, &null_range, nullptr,
+                                  &count, D3D12_TILE_MAPPING_FLAG_NONE);
     }
     b->regions = b->ranges = b->tiles = 0;
 }
@@ -1877,76 +1877,6 @@ static void drop_unmaps() {
     }
     g_sync.pending_count = kept;
     g_sync.pending_tiles_count = tiles_kept;
-}
-static void count_mapped(TextureTiles* t, const TileGroup& g, s32 change);
-
-// --- VRAM pressure: drop cold sampled tiles ---------------------------------------------------------
-
-// Unmaps mapped tile groups of cold entries under local VRAM pressure, through the same deferral as
-// groups whose title memory went away: they stay mapped until the work counted until now finished
-// (issue_unmaps), and the next sync of the texture maps and uploads them again. Entries being
-// uploaded now (dirty) and textures GPU copies wrote (their tiles hold the only current copy) are
-// skipped. Rotating scan over entries, bounded per call. Sync lock held.
-static u32 evict_cold_textures() {
-    u64 pool_used = 0, pool_reserved = 0;
-    gpu_tile_usage(&pool_used, &pool_reserved);
-    if (GiB(2) > pool_used)
-        return 0;
-    GpuVideoMemory video = {};
-    if (!gpu_video_memory(&video) || !video.local_budget ||
-        video.local_budget * 80 / 100 >= video.local_usage)
-        return 0;
-    static u32 cursor = 0; // rotation across calls, under the sync lock
-    GpuRetirePoint point;
-    bool point_taken = false;
-    TileBatch* b = &s_unmap_batch;
-    ID3D12Resource* batched = nullptr;
-    u32 evicted = 0, scanned = 0;
-    while (4096 > evicted && 8192 > scanned && g_sync.count) {
-        u32 idx = cursor;
-        cursor = (cursor + 1) % g_sync.count;
-        scanned++;
-        SyncEntry& e = g_sync.entries[idx];
-        if (!e.tiles || e.dirty || e.superseded || e.resource->host_written)
-            continue;
-        TextureTiles* t = e.tiles;
-        ID3D12Resource* texture = e.resource->texture;
-        for (u32 i = 0; t->group_count > i; i++) {
-            TileGroup& g = t->groups[i];
-            if (!g.mapped)
-                continue;
-            if (!point_taken) {
-                gpu_retire_point(&point);
-                point_taken = true;
-            }
-            u32* tiles = &t->tiles[g.first];
-            if (batched && batched != texture) {
-                flush_tiles(batched, b);
-                batched = nullptr;
-            }
-            batched = texture;
-            if (defer_unmap(texture, g, tiles, point)) {
-                g.unmap_pending = true;
-            } else {
-                add_group(texture, b, nullptr, g, tiles);
-                add_freed(tiles, g.count);
-            }
-            for (u32 k = 0; g.count > k; k++)
-                tiles[k] = GPU_NO_TILE;
-            g.mapped = false;
-            count_mapped(t, g, -1);
-            evicted += g.count;
-            if (evicted >= 4096)
-                break;
-        }
-    }
-    if (batched)
-        flush_tiles(batched, b);
-    if (evicted)
-        LOG_W_ONCE("d3d12", "local VRAM over budget (%llu of %llu MiB): dropped %u sampled tiles",
-                   (unsigned long long)(video.local_usage >> 20),
-                   (unsigned long long)(video.local_budget >> 20), evicted);
-    return evicted;
 }
 
 static void count_mapped(TextureTiles* t, const TileGroup& g, s32 change) {
@@ -2182,7 +2112,6 @@ bool texture_sync_record(u32 slot, u64* number, ID3D12GraphicsCommandList8* list
     bool refused_cpu = drain_inboxes_locked(&ref_base, &ref_size);
     issue_unmaps(); // before the uploads, whose mappings may map such a group again
     unmap_removed();
-    evict_cold_textures(); // under VRAM pressure: cold sampled tiles go back to the pool
     bool recorded = g_sync.dirty && record_uploads(list, sources, scratch, staging, nullptr);
     submit_tile_changes();
     drop_unmaps();
@@ -2222,7 +2151,6 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, ID3D1
     bool refused_cpu = drain_inboxes_locked(&ref_base, &ref_size);
     issue_unmaps(); // before the uploads, whose mappings may map such a group again
     unmap_removed();
-    evict_cold_textures(); // under VRAM pressure: cold sampled tiles go back to the pool
     u64 ts3 = prof ? prof_now_qpc() : 0;
     bool used_pt = false;
     bool recorded = g_sync.dirty && record_uploads(list, sources, scratch, staging, &used_pt);

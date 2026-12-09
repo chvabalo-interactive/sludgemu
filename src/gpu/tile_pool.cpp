@@ -115,18 +115,6 @@ static bool create_heap_locked(u32 slot) {
             LOG_E("gpu", "the system is out of commit; textures go without memory for some tiles");
         return false;
     }
-    // Past most of the local budget the driver stops failing allocations cleanly and hangs the device
-    // instead (paging thrash): refuse the heap and let tiles go without memory (zero reads) rather
-    // than take the device with them. The page tables drop cold tiles under the same pressure.
-    GpuVideoMemory video = {};
-    if (gpu_video_memory(&video) && video.local_budget &&
-        video.local_usage > video.local_budget * 92 / 100) {
-        static volatile long logged = 0;
-        if (log_once_flag(&logged))
-            LOG_E("gpu", "local VRAM at %llu of %llu MiB; textures go without memory for some tiles",
-                  (unsigned long long)(video.local_usage >> 20), (unsigned long long)(video.local_budget >> 20));
-        return false;
-    }
     D3D12_HEAP_DESC desc = {};
     desc.SizeInBytes = GPU_TILE_HEAP_TILES * GPU_TILE_SIZE;
     desc.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;

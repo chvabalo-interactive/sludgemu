@@ -8,7 +8,7 @@
 #include "common/str.h"
 #include "gpu/gpu.h"
 #include "gpu/shader_programs.h"
-#include "gpu/streamline_probe.h"
+#include "gpu/streamline.h"
 #include "platform/window.h"
 #include "shaders/present_ps.h"
 #include "shaders/present_vs.h"
@@ -141,7 +141,7 @@ static bool setup(Presenter* p, ID3D12CommandQueue* queue) {
     IDXGISwapChain* native_sc = nullptr;
     if (streamline_active()) {
         // Do not silently present through a native swap chain if the factory did not supply a proxy.
-        if (!streamline_get_native_interface(sc1, (void**)&native_sc) || !native_sc || native_sc == sc1) {
+        if (!streamline_native_interface(sc1, (void**)&native_sc) || !native_sc || native_sc == sc1) {
             LOG_E("present", "Streamline factory did not return a swap chain proxy");
             if (native_sc)
                 native_sc->Release();
@@ -433,72 +433,6 @@ static struct {
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint;
     u64 width, height;
 } g_capture;
-
-void presenter_shutdown() {
-    // The caller drained the queues; the lock and failed flag make a racing present drop its frame
-    // instead of touching released objects. No GPU wait is performed here.
-    Presenter* p = &g_presenter;
-    AcquireSRWLockExclusive(&p->lock);
-    p->failed = true;
-    if (g_capture.readback) {
-        g_capture.readback->Release();
-        g_capture.readback = nullptr;
-    }
-    if (p->list) {
-        p->list->Release();
-        p->list = nullptr;
-    }
-    for (u32 i = 0; i < FRAME_COUNT; i++) {
-        if (p->allocators[i]) {
-            p->allocators[i]->Release();
-            p->allocators[i] = nullptr;
-        }
-        if (p->buffers[i]) {
-            p->buffers[i]->Release();
-            p->buffers[i] = nullptr;
-        }
-    }
-    if (p->fence) {
-        p->fence->Release();
-        p->fence = nullptr;
-    }
-    if (p->opaque) {
-        p->opaque->Release();
-        p->opaque = nullptr;
-    }
-    if (p->blend) {
-        p->blend->Release();
-        p->blend = nullptr;
-    }
-    if (p->root_signature) {
-        p->root_signature->Release();
-        p->root_signature = nullptr;
-    }
-    if (p->srv_heap) {
-        p->srv_heap->Release();
-        p->srv_heap = nullptr;
-    }
-    if (p->rtv_heap) {
-        p->rtv_heap->Release();
-        p->rtv_heap = nullptr;
-    }
-    // Without a proxy these are aliases of the same reference, not two owned references.
-    if (p->native_swap_chain == p->swap_chain)
-        p->native_swap_chain = nullptr;
-    if (p->swap_chain) {
-        p->swap_chain->Release();
-        p->swap_chain = nullptr;
-    }
-    if (p->native_swap_chain) {
-        p->native_swap_chain->Release();
-        p->native_swap_chain = nullptr;
-    }
-    if (p->queue) {
-        p->queue->Release();
-        p->queue = nullptr;
-    }
-    ReleaseSRWLockExclusive(&p->lock);
-}
 
 static void capture_init() {
     // The CRT's copy of the environment: the title may change the process's own by now.

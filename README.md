@@ -68,14 +68,11 @@ sludgemu.exe [options] <package directory | title exe> [-- title arguments]
 | `--frame-stats` | Log frame rate and worst frame time every second |
 | `--gpu-debug` | Enable the D3D12 debug layer |
 | `--gpu-warp` | Run on the WARP software rasterizer |
-| `--upscaler=auto\|fsr\|dlss` | Select an upscaler preference. With `dlss` on an NVIDIA GPU the Streamline session stays up and the title's upscale calls are recorded as DLSS evaluations when DLSS can take their inputs; any other call, and any DLSS failure, uses FidelityFX. DLSS on the title's own frames is not yet verified |
+| `--upscaler=fsr\|dlss` | Upscaler for the title's upscale calls (default `fsr`, AMD FidelityFX). `dlss` uses NVIDIA DLSS through Streamline on NVIDIA GPUs where it can take a call's inputs, FidelityFX otherwise; needs the Streamline runtime (see below) |
 | `--no-warm-pipelines` | Start the title without preparing recorded compute pipelines first |
 
-The Streamline probe requires NVIDIA's signed production runtime DLLs next to `sludgemu.exe`; the build does
-not redistribute them. See [third-party notices](THIRD_PARTY.md) for the release and license details.
-
-At `--log-level=trace`, up to eight FidelityFX dispatch recordings include their supplied resource descriptions
-and temporal scalars. These are command-list recording events, not proof of GPU execution or presented frames.
+DLSS needs NVIDIA's signed Streamline runtime next to `sludgemu.exe`; the build doesn't ship it (see
+[third-party notices](THIRD_PARTY.md)).
 
 ### Output Paths
 

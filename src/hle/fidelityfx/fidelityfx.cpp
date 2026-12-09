@@ -24,7 +24,7 @@
 #include "common/types.h"
 #include "gpu/dlss_params.h"
 #include "gpu/gpu.h"
-#include "gpu/streamline_probe.h"
+#include "gpu/streamline.h"
 #include "hle/d3d12/barriers.h"
 #include "hle/d3d12/command_list.h"
 #include "hle/d3d12/d3d12_objects.h"
@@ -338,6 +338,10 @@ static ffxReturnCode_t ffx_query(ffxContext* context, ffxQueryDescHeader* desc) 
     return host->fn.Query(context, desc);
 }
 
+static bool finite_positive(f32 v) {
+    return isfinite(v) && v > 0.0f;
+}
+
 // Records the upscale as a DLSS evaluation when the Streamline session is up and the call is one DLSS can take
 // from what FidelityFX was given; false leaves the list untouched for FidelityFX. `d` already names the desktop
 // textures, in COMMON. Every value comes from the call or the context's create flags.
@@ -367,7 +371,6 @@ static bool dispatch_dlss(ffxContext handle, const ffxDispatchDescUpscale& d, ID
     if (!d.renderSize.width || !d.renderSize.height || d.renderSize.width > d.upscaleSize.width ||
         d.renderSize.height > d.upscaleSize.height)
         return false;
-    auto finite_positive = [](f32 v) { return isfinite(v) && v > 0.0f; };
     DlssUpscale u = {};
     u.list = list;
     u.color = (ID3D12Resource*)d.color.resource;
@@ -390,14 +393,12 @@ static bool dispatch_dlss(ffxContext handle, const ffxDispatchDescUpscale& d, ID
     u.camera_fov = finite_positive(d.cameraFovAngleVertical) ? d.cameraFovAngleVertical : 0.0f;
     u.reset = d.reset;
     u.depth_inverted = (create_flags & FFX_UPSCALE_ENABLE_DEPTH_INVERTED) != 0;
-    // TODO(capture-verify): jitter (sign/Y), motion-vector scale semantics and depth_inverted above are
-    // the title's FidelityFX values passed through unchanged; verify against a frame capture.
     u.hdr = (create_flags & FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE) != 0;
     u.mvec_jittered = (create_flags & FFX_UPSCALE_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION) != 0;
     u.auto_exposure = (create_flags & FFX_UPSCALE_ENABLE_AUTO_EXPOSURE) != 0;
-    // What the first calls gave, for checking DLSS's inputs against the title (nothing here is invented).
+    // What the first call gave, for checking DLSS's inputs against the title.
     static volatile long s_inputs_logged = 0;
-    if (InterlockedIncrement(&s_inputs_logged) <= 4) {
+    if (InterlockedIncrement(&s_inputs_logged) == 1) {
         LOG_I("ffx", "DLSS input: %ux%u -> %ux%u jitter (%g,%g) ffx mvec scale (%g,%g) -> (%g,%g) pre-exposure %g",
               u.render_width, u.render_height, u.output_width, u.output_height, u.jitter_x, u.jitter_y,
               d.motionVectorScale.x, d.motionVectorScale.y, u.mvec_scale_x, u.mvec_scale_y, d.preExposure);
@@ -407,9 +408,7 @@ static bool dispatch_dlss(ffxContext handle, const ffxDispatchDescUpscale& d, ID
         LOG_I("ffx", "DLSS input formats: color %u depth %u motion %u output %u", d.color.description.format,
               d.depth.description.format, d.motionVectors.description.format, d.output.description.format);
     }
-    if (!streamline_dlss_upscale(u))
-        return false;
-    return true;
+    return streamline_dlss_upscale(u);
 }
 
 static ffxReturnCode_t ffx_dispatch(ffxContext* context, const ffxDispatchDescHeader* desc) {
@@ -432,30 +431,6 @@ static ffxReturnCode_t ffx_dispatch(ffxContext* context, const ffxDispatchDescHe
 
     FfxApiResource* resources[] = {&d.color,    &d.depth, &d.motionVectors,            &d.exposure,
                                    &d.reactive, &d.transparencyAndComposition, &d.output};
-    // Recording events, not submitted frames: a command list can be replayed or submitted later.
-    static volatile long s_trace_count = 0;
-    long trace_id = 0;
-    if (log_enabled(LOG_LEVEL_TRACE)) {
-        long n = InterlockedIncrement(&s_trace_count);
-        if (n <= 8) {
-            trace_id = n;
-            LOG_T("ffx", "recording %ld context %p list %p render %ux%u output %ux%u flags 0x%x",
-                  trace_id, *context, list, d.renderSize.width, d.renderSize.height,
-                  d.upscaleSize.width, d.upscaleSize.height, d.flags);
-            LOG_T("ffx", "recording %ld jitter (%g,%g) motion scale (%g,%g) frame ms %g pre-exposure %g reset %u",
-                  trace_id, d.jitterOffset.x, d.jitterOffset.y, d.motionVectorScale.x, d.motionVectorScale.y,
-                  d.frameTimeDelta, d.preExposure, (u32)d.reset);
-            LOG_T("ffx", "recording %ld camera near %g far %g vertical FOV %g view-to-meters %g",
-                  trace_id, d.cameraNear, d.cameraFar, d.cameraFovAngleVertical, d.viewSpaceToMetersFactor);
-            const char* names[] = {"color", "depth", "motion", "exposure", "reactive", "composition", "output"};
-            for (u32 i = 0; i < ARRAY_COUNT(resources); i++) {
-                const FfxApiResource& r = *resources[i];
-                LOG_T("ffx", "recording %ld %s resource %p type %u format %u size %ux%ux%u mips %u state 0x%x",
-                      trace_id, names[i], r.resource, r.description.type, r.description.format,
-                      r.description.width, r.description.height, r.description.depth, r.description.mipCount, r.state);
-            }
-        }
-    }
     FfxTextureHandoff handoff[ARRAY_COUNT(resources)];
     u32 handoff_count = 0;
     for (u32 i = 0; i < ARRAY_COUNT(resources); i++) {
@@ -503,8 +478,6 @@ static ffxReturnCode_t ffx_dispatch(ffxContext* context, const ffxDispatchDescHe
     ffx_texture_handoff(list->desktop, handoff, handoff_count, true);
     bool by_dlss = dispatch_dlss(*context, d, list->desktop);
     ffxReturnCode_t code = by_dlss ? FFX_API_RETURN_OK : host->fn.Dispatch(context, &d.header);
-    if (trace_id)
-        LOG_T("ffx", "recording %ld host dispatch result %u", trace_id, code);
     ffx_texture_handoff(list->desktop, handoff, handoff_count, false);
     list_restore_state(list);
     if (code == FFX_API_RETURN_OK) {

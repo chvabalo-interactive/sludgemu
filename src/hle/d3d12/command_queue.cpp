@@ -19,7 +19,7 @@
 #include "gpu/page_tables.h"
 #include "gpu/presenter.h"
 #include "gpu/shader_programs.h"
-#include "gpu/streamline_probe.h"
+#include "gpu/streamline.h"
 #include "hle/d3d12/frame_pacing.h"
 #include "hle/d3d12/d3d12_objects.h"
 #include "hle/d3d12/d3d12_tables.h"
@@ -1155,15 +1155,9 @@ HRESULT console_create_command_queue(ConsoleDevice* device, const D3D12_COMMAND_
     D3D12_COMMAND_QUEUE_DESC d = *desc;
     d.Flags &= D3D12_COMMAND_QUEUE_FLAG_DISABLE_GPU_TIMEOUT;
     ID3D12CommandQueue* desktop = nullptr;
-    ID3D12Device* create_device = device->desktop;
-    if (streamline_active()) {
-        // The session keeps the proxy device alive: Streamline's queue proxy refers to it.
-        create_device = streamline_proxy_device();
-        if (!create_device) {
-            LOG_E("d3d12", "cannot create a command queue without the Streamline device proxy");
-            return E_FAIL;
-        }
-    }
+    // Under Streamline the title's queues come from its device proxy (manual hooking: it sees the queues
+    // the swap chain presents from).
+    ID3D12Device* create_device = streamline_active() ? streamline_proxy_device() : device->desktop;
     HRESULT hr = create_device->CreateCommandQueue(&d, IID_PPV_ARGS(&desktop));
     LOG_I("d3d12", "CreateCommandQueue(type %d, priority %d, flags 0x%x) -> 0x%08lx", desc->Type,
           desc->Priority, desc->Flags, (unsigned long)hr);

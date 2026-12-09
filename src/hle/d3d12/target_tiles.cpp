@@ -215,13 +215,13 @@ static void flush_batch(ID3D12Resource* texture, MapBatch* b) {
     if (!b->regions)
         return;
     if (b->heap) {
-        gpu_queue_update_tile_mappings(g_targets.queue, g_targets.slot, texture, b->regions, b->at, b->sizes,
-                                       b->heap, b->ranges, nullptr, b->offsets, b->counts);
+        g_targets.queue->UpdateTileMappings(texture, b->regions, b->at, b->sizes, b->heap, b->ranges, nullptr,
+                                            b->offsets, b->counts, D3D12_TILE_MAPPING_FLAG_NONE);
     } else {
         D3D12_TILE_RANGE_FLAGS null_range = D3D12_TILE_RANGE_FLAG_NULL;
         UINT count = b->tiles;
-        gpu_queue_update_tile_mappings(g_targets.queue, g_targets.slot, texture, b->regions, b->at, b->sizes,
-                                       nullptr, 1, &null_range, nullptr, &count);
+        g_targets.queue->UpdateTileMappings(texture, b->regions, b->at, b->sizes, nullptr, 1, &null_range,
+                                            nullptr, &count, D3D12_TILE_MAPPING_FLAG_NONE);
     }
     b->regions = b->ranges = b->tiles = 0;
 }

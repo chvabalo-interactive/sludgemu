@@ -28,11 +28,6 @@ struct PresentPlane {
 // the GPU is done with the present, 0 if nothing was drawn.
 u64 presenter_present(ID3D12CommandQueue* queue, u32 slot, u64 number, const PresentPlane* planes, u32 count);
 
-// Terminal teardown. The caller must first prevent all presenter calls (including
-// presenter_completed) and drain every GPU queue that could have executed a present. Call before
-// shutting down Streamline, the GPU device, or the window. No GPU wait is performed here.
-void presenter_shutdown();
-
 // How far the GPU has got through presents (see presenter_present); UINT64_MAX before the first.
 u64 presenter_completed();
 // When the title last presented (shader_wait_now_us), 0 before its first present: waits that stall the title

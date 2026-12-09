@@ -174,8 +174,8 @@ add_executable(sludgemu WIN32
     hle/dstorage/dstorage.cpp
 
     gpu/agility.cpp
-    gpu/streamline_probe.h
-    gpu/streamline_probe.cpp
+    gpu/streamline.h
+    gpu/streamline.cpp
     gpu/presenter.h
     gpu/presenter.cpp
     gpu/gpu.h
@@ -262,17 +262,6 @@ add_executable(sludgemu WIN32
     platform/window.cpp
 )
 target_include_directories(sludgemu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-
-# The repository has no numbered engine release yet; identify this build by its Git revision.
-execute_process(COMMAND git describe --always --dirty
-    WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
-    OUTPUT_VARIABLE SLUDGE_ENGINE_VERSION OUTPUT_STRIP_TRAILING_WHITESPACE
-    ERROR_QUIET)
-if(NOT SLUDGE_ENGINE_VERSION)
-    set(SLUDGE_ENGINE_VERSION "unversioned")
-endif()
-set_source_files_properties(gpu/streamline_probe.cpp PROPERTIES
-    COMPILE_DEFINITIONS "SLUDGE_ENGINE_VERSION=\"${SLUDGE_ENGINE_VERSION}\"")
 
 # Our own shaders, compiled at build time into headers holding the bytecode as `k_<name>`.
 # Extra arguments are preprocessor definitions (NAME or NAME=VALUE).

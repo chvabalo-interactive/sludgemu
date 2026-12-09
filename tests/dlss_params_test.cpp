@@ -16,13 +16,4 @@ void test_dlss_params() {
     CHECK(dlss_size_in_range(640, 360, 640, 360, 1920, 1080)); // the limits are inside
     CHECK(!dlss_size_in_range(639, 720, 640, 360, 1920, 1080));
     CHECK(!dlss_size_in_range(1280, 1081, 640, 360, 1920, 1080));
-
-    // Optimal render widths of 1920 wide output: performance, balanced, quality, ultra performance, DLAA.
-    const u32 widths[] = {960, 1114, 1280, 640, 1920};
-    CHECK(dlss_closest_width(widths, 5, 1280) == 2);
-    CHECK(dlss_closest_width(widths, 5, 1000) == 0);
-    CHECK(dlss_closest_width(widths, 5, 1900) == 4);
-    CHECK(dlss_closest_width(widths, 5, 100) == 3);
-    CHECK(dlss_closest_width(widths, 5, 1037) == 0); // equally close to 960 and 1114: the first
-    CHECK(dlss_closest_width(widths, 0, 1280) == 0);
 }

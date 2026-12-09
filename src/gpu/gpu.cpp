@@ -13,7 +13,7 @@
 #include "gpu/pipeline_store.h"
 #include "gpu/shader_programs.h"
 #include "gpu/static_samplers.h"
-#include "gpu/streamline_probe.h"
+#include "gpu/streamline.h"
 
 static GpuOptions g_options;
 // Objects get names (gpu_set_name) for the debug layer, or for a graphics debugger loaded into the
@@ -714,8 +714,8 @@ IDXGIFactory6* gpu_factory() {
 bool gpu_reopen_device() {
     if (!g_device || !g_adapter || g_options.device_only)
         return false;
-    if (streamline_initialized()) {
-        LOG_E("gpu", "cannot reopen the D3D12 device while a Streamline session is active");
+    if (streamline_active()) {
+        LOG_E("gpu", "cannot make the device again under Streamline (its proxies hold the device)");
         return false;
     }
     if (g_removal_wait) {
@@ -834,7 +834,6 @@ struct GpuQueueSlot {
     u32 generation;     // counts the queues that held the slot
     bool follows_tiles; // waits for the tile queue before running lists (gpu_queue_follow_tiles)
     u64 tiles_waited;   // the tile queue submission it last waited for
-    bool direct_pending; // work issued straight on the queue that no counted submission signaled yet
     QueueFenceOp fence_hist[QUEUE_FENCE_HISTORY];
     u32 fence_hist_next;
     QueueExecOp exec_hist[QUEUE_EXEC_HISTORY];
@@ -1141,7 +1140,6 @@ u64 gpu_queue_submitted(u32 slot) {
     GpuQueueSlot& q = g_queues[slot];
     u64 number = ++q.submitted;
     q.queue->Signal(q.fence, number);
-    q.direct_pending = false;
     q.executed = number;
     note_tile_submission_locked(slot, number);
     IUnknown* released[256];
@@ -1154,7 +1152,6 @@ u64 gpu_queue_submitted(u32 slot) {
 
 // Caller holds g_submit_lock exclusively.
 static void record_exec_op_locked(GpuQueueSlot& q, u64 number, u32 count, ID3D12CommandList* const* lists) {
-    q.direct_pending = false; // called after the number's signal, which follows every direct operation
     u32 idx = q.exec_hist_next % QUEUE_EXEC_HISTORY;
     u64 first = (count && lists) ? (u64)(uintptr_t)lists[0] : 0;
     u64 last = (count && lists) ? (u64)(uintptr_t)lists[count - 1] : 0;
@@ -1313,12 +1310,9 @@ ID3D12Fence* gpu_queue_fence(u32 slot) {
 
 static BOOL CALLBACK create_tile_queue(PINIT_ONCE, void*, void**) {
     ID3D12Device13* device = gpu_device();
-    ID3D12Device* queue_device = streamline_proxy_device();
-    if (!queue_device)
-        queue_device = device;
     D3D12_COMMAND_QUEUE_DESC desc = {D3D12_COMMAND_LIST_TYPE_DIRECT};
     ID3D12CommandQueue* queue = nullptr;
-    if (!queue_device || FAILED(queue_device->CreateCommandQueue(&desc, IID_PPV_ARGS(&queue)))) {
+    if (!device || FAILED(device->CreateCommandQueue(&desc, IID_PPV_ARGS(&queue)))) {
         LOG_E("gpu", "cannot create the tile queue; textures can't have tiles of their own");
         return TRUE;
     }
@@ -1352,20 +1346,6 @@ void gpu_queue_follow_tiles(u32 slot) {
         return;
     AcquireSRWLockExclusive(&g_submit_lock);
     g_queues[slot].follows_tiles = true;
-    ReleaseSRWLockExclusive(&g_submit_lock);
-}
-
-// Under the lock, so a quiescence snapshot sees the operation or the signal that follows it, never neither.
-void gpu_queue_update_tile_mappings(ID3D12CommandQueue* queue, u32 slot, ID3D12Resource* resource, UINT regions,
-                                    const D3D12_TILED_RESOURCE_COORDINATE* at,
-                                    const D3D12_TILE_REGION_SIZE* sizes, ID3D12Heap* heap, UINT ranges,
-                                    const D3D12_TILE_RANGE_FLAGS* range_flags, const UINT* offsets,
-                                    const UINT* counts) {
-    AcquireSRWLockExclusive(&g_submit_lock);
-    queue->UpdateTileMappings(resource, regions, at, sizes, heap, ranges, range_flags, offsets, counts,
-                              D3D12_TILE_MAPPING_FLAG_NONE);
-    if (slot < GPU_MAX_QUEUES)
-        g_queues[slot].direct_pending = true;
     ReleaseSRWLockExclusive(&g_submit_lock);
 }
 
@@ -1460,14 +1440,10 @@ static void record_fence_op_locked(u32 slot, ID3D12Fence* fence, u64 value, bool
 }
 
 void gpu_queue_wait_on(ID3D12CommandQueue* queue, ID3D12Fence* fence, u64 value) {
-    HRESULT hr = queue->Wait(fence, value);
-    if (SUCCEEDED(hr)) {
-        AcquireSRWLockExclusive(&g_submit_lock);
-        record_fence_op_locked(slot_of(queue), fence, value, true);
-        ReleaseSRWLockExclusive(&g_submit_lock);
-    } else {
-        LOG_E("gpu", "queue fence wait failed: 0x%08lx", (unsigned long)hr);
-    }
+    queue->Wait(fence, value);
+    AcquireSRWLockExclusive(&g_submit_lock);
+    record_fence_op_locked(slot_of(queue), fence, value, true);
+    ReleaseSRWLockExclusive(&g_submit_lock);
 }
 
 // Under the lock, so the signal's place among the queue's submissions is the one noted. Signals of
@@ -1479,14 +1455,12 @@ void gpu_queue_signal_on(ID3D12CommandQueue* queue, ID3D12Fence* fence, u64 valu
     if (prev != UINT64_MAX && value < prev)
         LOG_W("gpu", "queue slot=%u signaled fence 0x%llx backwards: %llu -> %llu", slot,
               (unsigned long long)(uintptr_t)fence, (unsigned long long)prev, (unsigned long long)value);
-    HRESULT hr = queue->Signal(fence, value);
-    if (SUCCEEDED(hr) && slot != GPU_NO_QUEUE) {
+    queue->Signal(fence, value);
+    if (slot != GPU_NO_QUEUE) {
         note_queued_signal(fence, value, slot, g_queues[slot].executed + 1);
         record_fence_op_locked(slot, fence, value, false);
     }
     ReleaseSRWLockExclusive(&g_submit_lock);
-    if (FAILED(hr))
-        LOG_E("gpu", "queue fence signal failed: 0x%08lx", (unsigned long)hr);
 }
 
 void gpu_set_name(ID3D12Object* object, const char* format, ...) {
@@ -1566,10 +1540,8 @@ bool gpu_retire_point_reached(const GpuRetirePoint& point) {
     bool reached = true;
     for (u32 q = 0; q < GPU_MAX_QUEUES && reached; q++) {
         const GpuQueueSlot& slot = g_queues[q];
-        if (slot.queue && slot.generation == point.generation[q]) {
-            u64 completed = slot.fence->GetCompletedValue();
-            reached = completed != UINT64_MAX && point.after[q] <= completed;
-        }
+        reached = !slot.queue || slot.generation != point.generation[q] ||
+                  point.after[q] <= slot.fence->GetCompletedValue();
     }
     ReleaseSRWLockShared(&g_submit_lock);
     return reached;
@@ -1585,53 +1557,38 @@ void gpu_handed_point(GpuRetirePoint* out) {
 }
 
 bool gpu_retire_point_wait(const GpuRetirePoint& point, u32 timeout_ms) {
-    // Keep references even to already-completed fences: removal must not be mistaken for completion.
+    // Waits without the lock, as gpu_wait_idle does; fences are held so that a queue leaving meanwhile
+    // can't free one (it drains its work first, so its fence ends the wait anyway).
     ID3D12Fence* fences[GPU_MAX_QUEUES];
     AcquireSRWLockShared(&g_submit_lock);
     for (u32 q = 0; q < GPU_MAX_QUEUES; q++) {
         const GpuQueueSlot& slot = g_queues[q];
-        fences[q] = slot.queue && slot.generation == point.generation[q] ? slot.fence : nullptr;
+        bool waits = slot.queue && slot.generation == point.generation[q] &&
+                     point.after[q] > slot.fence->GetCompletedValue();
+        fences[q] = waits ? slot.fence : nullptr;
         if (fences[q])
             fences[q]->AddRef();
     }
     ReleaseSRWLockShared(&g_submit_lock);
-
     HANDLE event = nullptr;
     bool reached = true;
-    bool event_pending = false;
     u64 deadline = GetTickCount64() + timeout_ms;
-    for (u32 q = 0; q < GPU_MAX_QUEUES && reached; q++) {
+    for (u32 q = 0; q < GPU_MAX_QUEUES; q++) {
         if (!fences[q])
             continue;
-        u64 completed = fences[q]->GetCompletedValue();
-        if (completed == UINT64_MAX) {
-            reached = false;
-        } else if (completed < point.after[q]) {
+        if (reached && fences[q]->GetCompletedValue() < point.after[q]) {
             if (!event)
                 event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
             u64 now = GetTickCount64();
             u32 left = now < deadline ? (u32)(deadline - now) : 0;
-            if (!event || FAILED(fences[q]->SetEventOnCompletion(point.after[q], event))) {
-                reached = false;
-            } else {
-                event_pending = true;
-                reached = WaitForSingleObject(event, left) == WAIT_OBJECT_0;
-                if (reached)
-                    event_pending = false;
-            }
-        }
-    }
-    for (u32 q = 0; q < GPU_MAX_QUEUES; q++) {
-        if (!fences[q])
-            continue;
-        if (reached) {
-            u64 completed = fences[q]->GetCompletedValue();
-            reached = completed != UINT64_MAX && completed >= point.after[q];
+            reached = event && SUCCEEDED(fences[q]->SetEventOnCompletion(point.after[q], event)) &&
+                      WaitForSingleObject(event, left) == WAIT_OBJECT_0;
         }
         fences[q]->Release();
     }
-    // A timed-out registration may still signal later; its handle cannot safely be reused.
-    if (event && !event_pending)
+    // After a timeout the fence still holds the event and sets it later: closed now, its handle value could
+    // be reused by then and something else set. Left open instead (one handle per timeout, which is rare).
+    if (event && reached)
         CloseHandle(event);
     return reached;
 }
@@ -1685,75 +1642,6 @@ void gpu_wait_idle() {
     }
     if (g_async_rel_drained && WaitForSingleObject(g_async_rel_drained, 10000) != WAIT_OBJECT_0)
         LOG_W("gpu", "the release thread is still releasing after 10 s; going on");
-}
-
-static bool device_removed() {
-    return g_device && FAILED(g_device->GetDeviceRemovedReason());
-}
-
-// Never adds a fence of its own behind held-back work: a reserved number nobody executed yet is reported,
-// not forced (its producer may be waiting for work that is submitted later), and the wait is bounded.
-GpuQuiesce gpu_quiesce(u32 timeout_ms) {
-    u64 deadline = GetTickCount64() + timeout_ms;
-    for (;;) {
-        if (device_removed())
-            return GPU_QUIESCE_REMOVED;
-        GpuRetirePoint point = {};
-        u64 seen[GPU_MAX_QUEUES];
-        u32 dirty = 0;
-        bool reserved = false;
-        AcquireSRWLockShared(&g_submit_lock);
-        for (u32 q = 0; q < GPU_MAX_QUEUES; q++) {
-            const GpuQueueSlot& s = g_queues[q];
-            seen[q] = s.queue ? s.submitted : 0;
-            if (!s.queue)
-                continue;
-            point.after[q] = s.submitted;
-            point.generation[q] = s.generation;
-            reserved |= s.executed < s.submitted;
-            if (s.direct_pending)
-                dirty |= 1u << q;
-        }
-        ReleaseSRWLockShared(&g_submit_lock);
-        u64 now = GetTickCount64();
-        if (reserved) {
-            if (now >= deadline)
-                return GPU_QUIESCE_RESERVED;
-            Sleep(1);
-            continue;
-        }
-        if (dirty) { // mapping changes no signal follows: count them, then look again
-            if (now >= deadline)
-                return GPU_QUIESCE_TIMEOUT;
-            for (u32 q = 0; q < GPU_MAX_QUEUES; q++)
-                if (dirty & (1u << q))
-                    gpu_queue_submitted(q);
-            continue;
-        }
-        u32 left = now < deadline ? (u32)(deadline - now) : 0;
-        if (!gpu_retire_point_wait(point, left))
-            return device_removed() ? GPU_QUIESCE_REMOVED : GPU_QUIESCE_TIMEOUT;
-        bool stable = true;
-        AcquireSRWLockShared(&g_submit_lock);
-        for (u32 q = 0; q < GPU_MAX_QUEUES; q++) {
-            const GpuQueueSlot& s = g_queues[q];
-            stable &= (s.queue ? s.submitted : 0) == seen[q] && !s.direct_pending;
-        }
-        ReleaseSRWLockShared(&g_submit_lock);
-        if (stable)
-            return GPU_QUIESCE_IDLE;
-        if (GetTickCount64() >= deadline)
-            return GPU_QUIESCE_TIMEOUT; // work kept arriving: the producers aren't stopped
-    }
-}
-
-void gpu_quiesce_for_exit(const char* why) {
-    if (!g_device)
-        return;
-    static const char* const k_names[] = {"idle", "reserved work never reached its queue", "timed out",
-                                          "device removed"};
-    GpuQuiesce result = gpu_quiesce(3000);
-    LOG_I("gpu", "queues at exit (%s): %s", why, k_names[result]);
 }
 
 void gpu_dump_queues() {
