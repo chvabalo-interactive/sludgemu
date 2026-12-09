@@ -130,6 +130,10 @@ static ShaderTarget shader_target(ID3D12Device* device) {
     D3D12_FEATURE_DATA_SHADER_MODEL sm = {D3D_SHADER_MODEL_6_7};
     target.helper_lane_waves = SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm))) &&
                                sm.HighestShaderModel >= D3D_SHADER_MODEL_6_7;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS4 o4 = {};
+    target.native_16bit =
+        SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, &o4, sizeof(o4))) &&
+        o4.Native16BitShaderOpsSupported != FALSE;
     if (!target.helper_lane_waves)
         LOG_W("gpu", "adapter lacks shader model 6.7: helper lanes stay out of pixel shaders' wave operations, "
                      "which console helper lanes take part in");
@@ -834,6 +838,8 @@ struct GpuQueueSlot {
     u32 generation;     // counts the queues that held the slot
     bool follows_tiles; // waits for the tile queue before running lists (gpu_queue_follow_tiles)
     u64 tiles_waited;   // the tile queue submission it last waited for
+    ID3D12Fence* pt_fence; // monotonic page-table fence last waited for (identity check only)
+    u64 pt_waited;         // highest value already waited for on `pt_fence`
     QueueFenceOp fence_hist[QUEUE_FENCE_HISTORY];
     u32 fence_hist_next;
     QueueExecOp exec_hist[QUEUE_EXEC_HISTORY];
@@ -1443,6 +1449,31 @@ void gpu_queue_wait_on(ID3D12CommandQueue* queue, ID3D12Fence* fence, u64 value)
     queue->Wait(fence, value);
     AcquireSRWLockExclusive(&g_submit_lock);
     record_fence_op_locked(slot_of(queue), fence, value, true);
+    ReleaseSRWLockExclusive(&g_submit_lock);
+}
+
+void gpu_queue_wait_pt(ID3D12CommandQueue* queue, ID3D12Fence* fence, u64 value) {
+    if (!queue || !fence || !value)
+        return;
+    if (fence->GetCompletedValue() >= value)
+        return;
+    AcquireSRWLockShared(&g_submit_lock);
+    u32 slot = slot_of(queue);
+    bool covered =
+        slot != GPU_NO_QUEUE && g_queues[slot].pt_fence == fence && value <= g_queues[slot].pt_waited;
+    ReleaseSRWLockShared(&g_submit_lock);
+    if (covered)
+        return;
+    queue->Wait(fence, value);
+    AcquireSRWLockExclusive(&g_submit_lock);
+    slot = slot_of(queue);
+    if (slot != GPU_NO_QUEUE) {
+        if (g_queues[slot].pt_fence != fence || value > g_queues[slot].pt_waited) {
+            g_queues[slot].pt_fence = fence;
+            g_queues[slot].pt_waited = value;
+        }
+    }
+    record_fence_op_locked(slot, fence, value, true);
     ReleaseSRWLockExclusive(&g_submit_lock);
 }
 

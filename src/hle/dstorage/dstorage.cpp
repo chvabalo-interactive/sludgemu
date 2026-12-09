@@ -607,6 +607,12 @@ void ConsoleQueue::finish_writes() {
         return;
     }
     mem_expect_device_writes(done, m_writes, m_write_count);
+    // Clear watches and taken pages AFTER registering pending device writes so page_tables/texture_sync
+    // cannot re-take or re-watch these frames before DirectStorage finishes writing them.
+    for (u32 i = 0; i < m_write_count; i++) {
+        if (!m_writes[i].frames)
+            mem_end_write_watches((const void*)m_writes[i].base, m_writes[i].size);
+    }
     m_desktop->EnqueueSetEvent(done);
     m_write_count = 0;
 }
@@ -638,13 +644,42 @@ void ConsoleQueue::send(const ConsoleRequest* r) {
     d.Destination.Memory.Buffer = destination;
     d.Destination.Memory.Size = r->destination_size;
     // The request writes title memory, possibly from the kernel, whose writes fail on write-protected
-    // pages: watches there end (and textures over it are marked). One armed again before the request
-    // completes, by an upload of a texture there, would fail it; titles load memory before making
-    // textures over it, so that has not been seen.
-    if (destination)
-        mem_end_write_watches(destination, r->destination_size);
+    // pages: finish_writes() registers pending device writes first and then ends watches and taken pages
+    // before Submit() so page_tables/texture_sync cannot re-take or re-watch them mid-transfer.
     if (destination && !(r->options & OPT_DESTINATION_PAGES)) {
         add_write((u64)destination, r->destination_size);
+        // Placeholder ranges may have other virtual aliases tracked in page_tables: register their
+        // underlying physical frames too so mem_device_writes_pending_frame() blocks taking any alias.
+        MemRange mr;
+        if (r->destination_size && mem_query_range(destination, &mr) && (mr.flags & MEM_RANGE_PLACEHOLDER)) {
+            u64 va = ALIGN_DOWN((u64)destination, MEM_PAGE_SIZE);
+            u64 end = ALIGN_UP((u64)destination + r->destination_size, MEM_PAGE_SIZE);
+            u64 range_end = (u64)mr.base + mr.size;
+            if (end > range_end)
+                end = range_end;
+            u64 pfns[256];
+            while (va < end) {
+                u64 batch = (end - va) >> MEM_PAGE_SHIFT;
+                if (batch > ARRAY_COUNT(pfns))
+                    batch = ARRAY_COUNT(pfns);
+                if (!mem_frames_at((const void*)va, batch, pfns))
+                    break;
+                for (u64 k = 0; k < batch;) {
+                    if (pfns[k] == MEM_INVALID_PFN) {
+                        k++;
+                        continue;
+                    }
+                    u64 run_pfn = pfns[k];
+                    u64 run_pages = 1;
+                    while (k + run_pages < batch &&
+                           pfns[k + run_pages] == run_pfn + (run_pages << MEM_PAGE_NUMBER_SHIFT))
+                        run_pages++;
+                    add_write(run_pfn, run_pages << MEM_PAGE_SHIFT, true);
+                    k += run_pages;
+                }
+                va += batch << MEM_PAGE_SHIFT;
+            }
+        }
     } else if (destination || scatter.pages) {
         // Page frames, written through our view of physical memory: tracked by frame, which reaches
         // every address showing one now or later (titles load pages before they map them), and where the
@@ -655,10 +690,6 @@ void ConsoleQueue::send(const ConsoleRequest* r) {
             add_write(r->destination_pages[i], CONSOLE_PAGE_SIZE, true);
             u64 vas[8];
             u32 n = mem_frame_addresses(r->destination_pages[i], vas, ARRAY_COUNT(vas));
-            // Frames the GPU holds the newer copy of (taken pages) come back before our view writes
-            // part of them; one address showing a frame does that for all of them.
-            if (n)
-                mem_end_write_watches((const void*)vas[0], CONSOLE_PAGE_SIZE);
             for (u32 k = 0; k < n && k < ARRAY_COUNT(vas); k++)
                 add_write(vas[k], CONSOLE_PAGE_SIZE);
         }

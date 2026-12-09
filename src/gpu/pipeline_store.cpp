@@ -50,7 +50,7 @@ u64 pipeline_digest_bytes(const void* data, usize size, u64 h) {
     return h;
 }
 
-static u64 hash_bytes(const void* data, usize size) {
+u64 pipeline_digest_hash(const void* data, usize size) {
     return pipeline_digest_bytes(data, size, HASH_BASIS);
 }
 
@@ -143,12 +143,51 @@ static void delete_tree(const wchar_t* folder) {
     RemoveDirectoryW(folder);
 }
 
+static u32 migrate_legacy_generation_store(const wchar_t* gen_folder, const wchar_t* driver_name,
+                                           const wchar_t* dest_folder) {
+    if (!gen_folder || !gen_folder[0])
+        return 0;
+    wchar_t legacy_root[MAX_PATH], legacy_dir[MAX_PATH], pattern[MAX_PATH];
+    _snwprintf(legacy_root, MAX_PATH, L"%spipelines", gen_folder);
+    legacy_root[MAX_PATH - 1] = 0;
+    _snwprintf(legacy_dir, MAX_PATH, L"%s\\%s", legacy_root, driver_name);
+    legacy_dir[MAX_PATH - 1] = 0;
+    DWORD attr = GetFileAttributesW(legacy_dir);
+    if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY))
+        return 0;
+    _snwprintf(pattern, MAX_PATH, L"%s\\*.pso", legacy_dir);
+    pattern[MAX_PATH - 1] = 0;
+    WIN32_FIND_DATAW f;
+    HANDLE h = FindFirstFileW(pattern, &f);
+    u32 migrated = 0;
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (f.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+                continue;
+            wchar_t src[MAX_PATH], dst[MAX_PATH];
+            _snwprintf(src, MAX_PATH, L"%s\\%s", legacy_dir, f.cFileName);
+            src[MAX_PATH - 1] = 0;
+            _snwprintf(dst, MAX_PATH, L"%s%s", dest_folder, f.cFileName);
+            dst[MAX_PATH - 1] = 0;
+            if (MoveFileExW(src, dst, 0)) {
+                migrated++;
+            } else if (GetLastError() == ERROR_ALREADY_EXISTS) {
+                DeleteFileW(src); // shared store already has a newer entry for this key
+            }
+        } while (FindNextFileW(h, &f));
+        FindClose(h);
+    }
+    RemoveDirectoryW(legacy_dir);
+    RemoveDirectoryW(legacy_root);
+    return migrated;
+}
+
 void pipeline_store_open(u64 driver) {
-    const wchar_t* generation = shader_cache_folder();
-    if (g_store.open || !generation || !generation[0] || !driver)
+    const wchar_t* cache_root = shader_cache_root();
+    if (g_store.open || !cache_root || !cache_root[0] || !driver)
         return;
     wchar_t root[MAX_PATH];
-    _snwprintf(root, MAX_PATH, L"%spipelines", generation);
+    _snwprintf(root, MAX_PATH, L"%spipelines", cache_root);
     root[MAX_PATH - 1] = 0;
     CreateDirectoryW(root, nullptr);
     // Stores of other drivers: their blobs fit no driver this machine runs any more.
@@ -177,6 +216,14 @@ void pipeline_store_open(u64 driver) {
         LOG_W("gpu", "pipeline store: cannot make its folder (error %lu); pipelines are compiled every run",
               GetLastError());
         return;
+    }
+    // Migrate any legacy per-generation <generation>\pipelines\<driver>\*.pso into the shared store.
+    const wchar_t* gen_folder = shader_cache_folder();
+    if (gen_folder && gen_folder[0] && _wcsicmp(gen_folder, cache_root) != 0) {
+        u32 migrated = migrate_legacy_generation_store(gen_folder, name, g_store.folder);
+        if (migrated)
+            LOG_I("gpu", "pipeline store: migrated %u compiled pipelines from legacy generation folder",
+                  migrated);
     }
     // The keys held, from the file names; files left half written by a process that died are removed.
     _snwprintf(pattern, MAX_PATH, L"%s*", g_store.folder);
@@ -226,6 +273,39 @@ bool pipeline_store_has(u64 key) {
     bool has = g_store.open && keys_has(key);
     ReleaseSRWLockShared(&g_store.lock);
     return has;
+}
+
+bool pipeline_store_read_digest(u64 key, u64 out_parts[PIPELINE_DIGEST_PARTS]) {
+    if (!key || !out_parts)
+        return false;
+    wchar_t path[MAX_PATH];
+    u64 driver = 0;
+    AcquireSRWLockShared(&g_store.lock);
+    bool has = g_store.open && keys_has(key);
+    if (has) {
+        driver = g_store.driver;
+        blob_path(path, key, L".pso");
+    }
+    ReleaseSRWLockShared(&g_store.lock);
+    if (!has)
+        return false;
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                           FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (f == INVALID_HANDLE_VALUE)
+        return false;
+    u8 buf[sizeof(StoreHeader) + PIPELINE_DIGEST_PARTS * sizeof(u64)];
+    DWORD read = 0;
+    bool ok = ReadFile(f, buf, sizeof(buf), &read, nullptr) && read == sizeof(buf);
+    CloseHandle(f);
+    if (!ok)
+        return false;
+    StoreHeader h;
+    memcpy(&h, buf, sizeof(h));
+    if (h.magic != STORE_MAGIC || h.format != STORE_FORMAT || h.driver != driver || h.key != key ||
+        !h.blob_size || h.part_count != PIPELINE_DIGEST_PARTS)
+        return false;
+    memcpy(out_parts, buf + sizeof(h), PIPELINE_DIGEST_PARTS * sizeof(u64));
+    return true;
 }
 
 void pipeline_store_note(u64 key) {
@@ -284,7 +364,7 @@ static u8* load(u64 key, u32* size, u64* parts, bool* has_parts) {
     u32 blob = rest >= parts_size ? (u32)(rest - parts_size) : 0;
     if (!whole || h.magic != STORE_MAGIC || h.format != STORE_FORMAT || h.driver != g_store.driver ||
         h.key != key || h.blob_size != blob || (h.part_count && !parts_size) || !blob ||
-        h.checksum != hash_bytes(file + sizeof(h), rest)) {
+        h.checksum != pipeline_digest_hash(file + sizeof(h), rest)) {
         free(file);
         if (whole) {
             DeleteFileW(path);
@@ -354,7 +434,7 @@ static void keep(u64 key, const PipelineDigest& digest, ID3D12PipelineState* pso
         return;
     }
     u64 checksum = pipeline_digest_bytes(blob->GetBufferPointer(), blob_size,
-                                         hash_bytes(digest.parts, sizeof(digest.parts)));
+                                         pipeline_digest_hash(digest.parts, sizeof(digest.parts)));
     StoreHeader h = {STORE_MAGIC,    STORE_FORMAT,          g_store.driver, key,
                      (u32)blob_size, PIPELINE_DIGEST_PARTS, checksum};
     // Written whole under a name of this thread's, then renamed: readers (other processes too) see the
@@ -438,8 +518,10 @@ HRESULT pipeline_store_make(u64 key, const PipelineDigest& digest,
                 *origin = PIPELINE_FROM_STORE;
                 return hr;
             }
-            // Out of memory says nothing about the blob; the caller tries again later.
-            if (hr == E_OUTOFMEMORY)
+            // Out of memory or a lost/reset device says nothing about the blob: never delete valid cached
+            // pipelines or try to recompile on a dead device.
+            if (hr == E_OUTOFMEMORY || hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_HUNG ||
+                hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR)
                 return hr;
             // The driver changed in a way its fingerprint missed, or the description doesn't match what
             // the blob was made from: compiled again, and kept anew.
@@ -488,7 +570,7 @@ static const GUID k_signature_digest = {
     0x6f3c2a51, 0x8d04, 0x4b7e, {0x9c, 0x1a, 0x5e, 0x2d, 0x7b, 0x40, 0xf9, 0x13}};
 
 void pipeline_note_signature(ID3D12RootSignature* signature, const void* serialized, usize size) {
-    u64 digest = hash_bytes(serialized, size);
+    u64 digest = pipeline_digest_hash(serialized, size);
     signature->SetPrivateData(k_signature_digest, sizeof(digest), &digest);
 }
 
@@ -506,7 +588,7 @@ HRESULT pipeline_store_make_compute(ID3D12Device* device, const D3D12_COMPUTE_PI
     static const char* const k_names[PIPELINE_DIGEST_PARTS] = {"compute shader", "", "", "", "", "",
                                                                "root signature"};
     PipelineDigest digest = {};
-    digest.parts[0] = hash_bytes(desc.CS.pShaderBytecode, desc.CS.BytecodeLength);
+    digest.parts[0] = pipeline_digest_hash(desc.CS.pShaderBytecode, desc.CS.BytecodeLength);
     digest.parts[PIPELINE_DIGEST_SIGNATURE] = pipeline_digest_signature(desc.pRootSignature);
     digest.names = k_names;
     ComputeMake m = {device, desc};

@@ -257,9 +257,14 @@ void gpu_tile_heap_unviewed(u32 heap) {
 
 // --- slots ---------------------------------------------------------------------------------------------
 
+#define SLOT_NONE 0xFFFFFFFFu
+
 struct SlotTile {
     u32 tile;
     u16 used; // a bit per slot
+    u8 bucket; // 0: full (not linked), 1..GPU_TILE_SLOTS: max contiguous free run
+    u32 prev;
+    u32 next;
 };
 
 struct FreedSlots {
@@ -271,35 +276,101 @@ static struct {
     SRWLOCK lock;
     SlotTile* tiles; // tiles with slots handed out
     u32 count, capacity;
-    FreedSlots* freed; // oldest first
-    u32 freed_count, freed_capacity;
+    u32* tile_to_idx;                // [GPU_TILE_MAX_HEAPS * GPU_TILE_HEAP_TILES], SLOT_NONE if absent
+    u32 buckets[GPU_TILE_SLOTS + 1]; // head index per max contiguous free run (1..16)
+    u32 bucket_mask;                 // bit b set iff buckets[b] != SLOT_NONE
+    FreedSlots* freed;               // power-of-two ring buffer, oldest at freed_head
+    u32 freed_head, freed_count, freed_capacity;
 } g_slots = {SRWLOCK_INIT};
 
 static u16 slot_mask(const GpuSlots& s) {
     return (u16)(((1u << s.count) - 1) << s.first);
 }
 
+static u8 slot_max_free_run(u16 used) {
+    u16 f = (u16)~used;
+    u8 r = 0;
+    while (f) {
+        f = (u16)(f & (f >> 1));
+        r++;
+    }
+    return r;
+}
+
+static void slot_bucket_link_locked(u32 idx, u8 b) {
+    SlotTile& st = g_slots.tiles[idx];
+    if (b == 0) {
+        st.bucket = 0;
+        st.prev = SLOT_NONE;
+        st.next = SLOT_NONE;
+        return;
+    }
+    u32 head = g_slots.buckets[b];
+    st.bucket = b;
+    st.prev = SLOT_NONE;
+    st.next = head;
+    if (head != SLOT_NONE)
+        g_slots.tiles[head].prev = idx;
+    g_slots.buckets[b] = idx;
+    g_slots.bucket_mask |= (1u << b);
+}
+
+static void slot_bucket_unlink_locked(u32 idx) {
+    SlotTile& st = g_slots.tiles[idx];
+    u8 b = st.bucket;
+    if (b == 0)
+        return;
+    u32 prev = st.prev;
+    u32 next = st.next;
+    if (prev != SLOT_NONE)
+        g_slots.tiles[prev].next = next;
+    else
+        g_slots.buckets[b] = next;
+    if (next != SLOT_NONE)
+        g_slots.tiles[next].prev = prev;
+    if (g_slots.buckets[b] == SLOT_NONE)
+        g_slots.bucket_mask &= ~(1u << b);
+    st.bucket = 0;
+    st.prev = SLOT_NONE;
+    st.next = SLOT_NONE;
+}
+
 // Takes back slots the GPU is done with; tiles left without any go back to the pool. Slots lock held.
 static void reclaim_slots_locked() {
-    u32 done = 0;
-    while (done < g_slots.freed_count && gpu_retire_point_reached(g_slots.freed[done].point))
-        done++;
-    for (u32 i = 0; i < done; i++) {
-        const GpuSlots& s = g_slots.freed[i].slots;
-        for (u32 t = 0; t < g_slots.count; t++) {
-            SlotTile& st = g_slots.tiles[t];
-            if (st.tile != s.tile)
-                continue;
-            st.used &= (u16)~slot_mask(s);
-            if (!st.used) {
-                gpu_tiles_free(1, &st.tile);
-                st = g_slots.tiles[--g_slots.count];
+    u32 freed_tiles[64];
+    u32 freed_n = 0;
+    while (g_slots.freed_count && gpu_retire_point_reached(g_slots.freed[g_slots.freed_head].point)) {
+        GpuSlots s = g_slots.freed[g_slots.freed_head].slots;
+        g_slots.freed_head = (g_slots.freed_head + 1) & (g_slots.freed_capacity - 1);
+        g_slots.freed_count--;
+        u32 idx = g_slots.tile_to_idx[s.tile];
+        if (idx == SLOT_NONE)
+            continue;
+        SlotTile& st = g_slots.tiles[idx];
+        slot_bucket_unlink_locked(idx);
+        st.used &= (u16)~slot_mask(s);
+        if (!st.used) {
+            u32 freed_tile = st.tile;
+            g_slots.tile_to_idx[freed_tile] = SLOT_NONE;
+            u32 last = --g_slots.count;
+            if (idx != last) {
+                u8 b_last = g_slots.tiles[last].bucket;
+                slot_bucket_unlink_locked(last);
+                g_slots.tiles[idx] = g_slots.tiles[last];
+                g_slots.tile_to_idx[g_slots.tiles[idx].tile] = idx;
+                slot_bucket_link_locked(idx, b_last);
             }
-            break;
+            freed_tiles[freed_n++] = freed_tile;
+            if (freed_n == ARRAY_COUNT(freed_tiles)) {
+                gpu_tiles_free(freed_n, freed_tiles);
+                freed_n = 0;
+            }
+        } else {
+            slot_bucket_link_locked(idx, slot_max_free_run(st.used));
         }
     }
-    memmove(g_slots.freed, g_slots.freed + done, (g_slots.freed_count - done) * sizeof(FreedSlots));
-    g_slots.freed_count -= done;
+    if (freed_n)
+        gpu_tiles_free(freed_n, freed_tiles);
 }
 
 bool gpu_slots_alloc(u64 size, GpuSlots* out) {
@@ -308,14 +379,30 @@ bool gpu_slots_alloc(u64 size, GpuSlots* out) {
         return false;
     u16 want = (u16)((1u << count) - 1);
     AcquireSRWLockExclusive(&g_slots.lock);
+    if (!g_slots.tile_to_idx) {
+        u32 total_tiles = GPU_TILE_MAX_HEAPS * GPU_TILE_HEAP_TILES;
+        g_slots.tile_to_idx = (u32*)malloc((usize)total_tiles * sizeof(u32));
+        if (!g_slots.tile_to_idx) {
+            ReleaseSRWLockExclusive(&g_slots.lock);
+            return false;
+        }
+        memset(g_slots.tile_to_idx, 0xFF, (usize)total_tiles * sizeof(u32));
+        for (u32 b = 0; b <= GPU_TILE_SLOTS; b++)
+            g_slots.buckets[b] = SLOT_NONE;
+    }
     reclaim_slots_locked();
-    // First fit over the tiles holding slots (a few thousand at most).
-    for (u32 t = 0; t < g_slots.count; t++) {
-        SlotTile& st = g_slots.tiles[t];
+    u32 avail = g_slots.bucket_mask & (~0u << count);
+    if (avail) {
+        unsigned long b;
+        _BitScanForward(&b, avail);
+        u32 idx = g_slots.buckets[b];
+        SlotTile& st = g_slots.tiles[idx];
         for (u32 first = 0; first + count <= GPU_TILE_SLOTS; first++) {
             if (st.used & (u16)(want << first))
                 continue;
+            slot_bucket_unlink_locked(idx);
             st.used |= (u16)(want << first);
+            slot_bucket_link_locked(idx, slot_max_free_run(st.used));
             *out = {st.tile, (u16)first, (u16)count};
             ReleaseSRWLockExclusive(&g_slots.lock);
             return true;
@@ -336,7 +423,10 @@ bool gpu_slots_alloc(u64 size, GpuSlots* out) {
         ReleaseSRWLockExclusive(&g_slots.lock);
         return false;
     }
-    g_slots.tiles[g_slots.count++] = {tile, want};
+    u32 idx = g_slots.count++;
+    g_slots.tiles[idx] = {tile, want, 0, SLOT_NONE, SLOT_NONE};
+    g_slots.tile_to_idx[tile] = idx;
+    slot_bucket_link_locked(idx, slot_max_free_run(want));
     *out = {tile, 0, (u16)count};
     ReleaseSRWLockExclusive(&g_slots.lock);
     return true;
@@ -347,18 +437,28 @@ void gpu_slots_free(const GpuSlots& slots) {
         return;
     AcquireSRWLockExclusive(&g_slots.lock);
     if (g_slots.freed_count == g_slots.freed_capacity) {
-        u32 capacity = g_slots.freed_capacity ? g_slots.freed_capacity * 2 : 256;
-        FreedSlots* grown = (FreedSlots*)realloc(g_slots.freed, capacity * sizeof(FreedSlots));
+        u32 new_cap = g_slots.freed_capacity ? g_slots.freed_capacity * 2 : 512;
+        FreedSlots* grown = (FreedSlots*)malloc((usize)new_cap * sizeof(FreedSlots));
         if (!grown) {
             // Out of memory: these slots are lost rather than handed out while the GPU may use them.
             ReleaseSRWLockExclusive(&g_slots.lock);
             LOG_E("gpu", "freed slot list full; 4 KiB slots of VRAM are lost");
             return;
         }
+        if (g_slots.freed_count) {
+            u32 tail = g_slots.freed_capacity - g_slots.freed_head;
+            u32 first_n = g_slots.freed_count < tail ? g_slots.freed_count : tail;
+            memcpy(grown, g_slots.freed + g_slots.freed_head, first_n * sizeof(FreedSlots));
+            if (g_slots.freed_count > first_n)
+                memcpy(grown + first_n, g_slots.freed, (g_slots.freed_count - first_n) * sizeof(FreedSlots));
+        }
+        free(g_slots.freed);
         g_slots.freed = grown;
-        g_slots.freed_capacity = capacity;
+        g_slots.freed_head = 0;
+        g_slots.freed_capacity = new_cap;
     }
-    FreedSlots& f = g_slots.freed[g_slots.freed_count++];
+    u32 put = (g_slots.freed_head + g_slots.freed_count++) & (g_slots.freed_capacity - 1);
+    FreedSlots& f = g_slots.freed[put];
     f.slots = slots;
     gpu_retire_point(&f.point);
     ReleaseSRWLockExclusive(&g_slots.lock);

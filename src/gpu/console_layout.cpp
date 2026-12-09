@@ -21,6 +21,13 @@
     ((pipes_log2) | ((frags_log2) << 6) | ((packers_log2) << 8))
 
 static ADDR_HANDLE g_addrlib = nullptr;
+static volatile long g_layout_gen = 0;
+
+static void reset_swizzle_patterns();
+
+u32 console_layout_generation() {
+    return (u32)g_layout_gen;
+}
 
 static VOID* ADDR_API addrlib_alloc(const ADDR_ALLOCSYSMEM_INPUT* in) {
     return malloc(in->sizeInBytes);
@@ -47,6 +54,9 @@ bool console_layout_init(ConsoleModel model) {
         return false;
     }
     g_addrlib = out.hLib;
+    reset_swizzle_patterns();
+    if (InterlockedIncrement(&g_layout_gen) == 0)
+        InterlockedIncrement(&g_layout_gen);
     return true;
 }
 
@@ -393,7 +403,7 @@ static void place_plane(ConsoleTextureLayout* out, const ConsolePlaneLayout& pla
         out->base_alignment = plane.base_alignment;
 }
 
-bool console_texture_layout(const ConsoleTextureDesc& d, ConsoleTextureLayout* out) {
+static bool compute_texture_layout(const ConsoleTextureDesc& d, ConsoleTextureLayout* out) {
     memset(out, 0, sizeof(*out));
     FormatInfo info = format_info(d.format);
     if (!g_addrlib || info.kind == FORMAT_KIND_UNKNOWN || d.width == 0 || d.height == 0)
@@ -458,6 +468,127 @@ bool console_texture_layout(const ConsoleTextureDesc& d, ConsoleTextureLayout* o
         place_plane(out, keys);
     }
     return true;
+}
+
+// 16-shard x 8-set x 4-way set-associative layout cache (512 entries, lazily allocated per shard).
+// Keyed by explicit ConsoleTextureDesc fields and versioned by g_layout_gen.
+#define LAYOUT_CACHE_SHARDS 16u
+#define LAYOUT_CACHE_SETS   8u
+#define LAYOUT_CACHE_WAYS   4u
+
+struct LayoutCacheWay {
+    ConsoleTextureDesc key;
+    ConsoleTextureLayout value;
+    bool occupied;
+    bool ok;
+};
+
+struct LayoutCacheSet {
+    LayoutCacheWay ways[LAYOUT_CACHE_WAYS];
+    u32 rr;
+};
+
+struct alignas(64) LayoutCacheShard {
+    SRWLOCK lock;
+    LayoutCacheSet* sets;
+    u32 generation;
+};
+
+static LayoutCacheShard g_layout_cache[LAYOUT_CACHE_SHARDS];
+
+static u64 layout_key_mix(u64 h, u64 v) {
+    h ^= v;
+    h *= 0x100000001b3ull;
+    return h;
+}
+
+static u64 layout_key_hash(const ConsoleTextureDesc& k) {
+    u64 h = 0xcbf29ce484222325ull;
+    h = layout_key_mix(h, k.dimension);
+    h = layout_key_mix(h, k.width);
+    h = layout_key_mix(h, ((u64)k.height << 32) | k.depth_or_array_size);
+    h = layout_key_mix(h, ((u64)k.mip_levels << 32) | (u32)k.format);
+    h = layout_key_mix(h, ((u64)k.sample_count << 32) | k.layout);
+    h = layout_key_mix(h, k.flags);
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdull;
+    h ^= h >> 33;
+    return h;
+}
+
+static bool layout_key_equal(const ConsoleTextureDesc& a, const ConsoleTextureDesc& b) {
+    return a.dimension == b.dimension && a.width == b.width && a.height == b.height &&
+           a.depth_or_array_size == b.depth_or_array_size && a.mip_levels == b.mip_levels &&
+           a.format == b.format && a.sample_count == b.sample_count && a.layout == b.layout &&
+           a.flags == b.flags;
+}
+
+bool console_texture_layout(const ConsoleTextureDesc& d, ConsoleTextureLayout* out) {
+    if (!g_addrlib) {
+        memset(out, 0, sizeof(*out));
+        return false;
+    }
+
+    u32 gen = (u32)g_layout_gen;
+    u64 h = layout_key_hash(d);
+    LayoutCacheShard& shard = g_layout_cache[(h >> 24) & (LAYOUT_CACHE_SHARDS - 1)];
+    u32 set_idx = (u32)h & (LAYOUT_CACHE_SETS - 1);
+
+    AcquireSRWLockShared(&shard.lock);
+    if (shard.sets && shard.generation == gen) {
+        const LayoutCacheSet& set = shard.sets[set_idx];
+        for (u32 w = 0; w < LAYOUT_CACHE_WAYS; w++) {
+            const LayoutCacheWay& way = set.ways[w];
+            if (way.occupied && layout_key_equal(way.key, d)) {
+                bool ok = way.ok;
+                if (ok)
+                    *out = way.value;
+                else
+                    memset(out, 0, sizeof(*out));
+                ReleaseSRWLockShared(&shard.lock);
+                return ok;
+            }
+        }
+    }
+    ReleaseSRWLockShared(&shard.lock);
+
+    bool ok = compute_texture_layout(d, out);
+
+    AcquireSRWLockExclusive(&shard.lock);
+    if (!shard.sets)
+        shard.sets = (LayoutCacheSet*)calloc(LAYOUT_CACHE_SETS, sizeof(LayoutCacheSet));
+    if (shard.sets) {
+        if (shard.generation != gen) {
+            memset(shard.sets, 0, LAYOUT_CACHE_SETS * sizeof(LayoutCacheSet));
+            shard.generation = gen;
+        }
+        LayoutCacheSet& set = shard.sets[set_idx];
+        u32 slot = LAYOUT_CACHE_WAYS;
+        bool exists = false;
+        for (u32 w = 0; w < LAYOUT_CACHE_WAYS; w++) {
+            if (set.ways[w].occupied) {
+                if (layout_key_equal(set.ways[w].key, d)) {
+                    exists = true;
+                    break;
+                }
+            } else if (slot == LAYOUT_CACHE_WAYS) {
+                slot = w;
+            }
+        }
+        if (!exists) {
+            if (slot == LAYOUT_CACHE_WAYS)
+                slot = (set.rr++) & (LAYOUT_CACHE_WAYS - 1);
+            set.ways[slot].key = d;
+            if (ok)
+                set.ways[slot].value = *out;
+            else
+                memset(&set.ways[slot].value, 0, sizeof(set.ways[slot].value));
+            set.ways[slot].ok = ok;
+            set.ways[slot].occupied = true;
+        }
+    }
+    ReleaseSRWLockExclusive(&shard.lock);
+    return ok;
 }
 
 u64 console_texel_offset(const ConsoleTextureDesc& d, const ConsoleTextureLayout& layout, u32 plane, u32 mip,
@@ -584,6 +715,12 @@ struct SwizzlePattern {
 static SwizzlePattern g_patterns[MAX_PATTERNS];
 static u32 g_pattern_count;
 static SRWLOCK g_pattern_lock = SRWLOCK_INIT;
+
+static void reset_swizzle_patterns() {
+    AcquireSRWLockExclusive(&g_pattern_lock);
+    g_pattern_count = 0;
+    ReleaseSRWLockExclusive(&g_pattern_lock);
+}
 
 static bool measure_pattern(const ConsoleTextureDesc& d, const ConsolePlaneLayout& p, u32 plane,
                             SwizzlePattern* out) {

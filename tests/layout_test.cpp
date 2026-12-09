@@ -179,5 +179,38 @@ void test_layout_addressing() {
             }
         }
     }
+    // Layout cache: repeated lookups return bit-identical layouts, and switching console models
+    // increments console_layout_generation() and invalidates cached entries.
+    {
+        ConsoleTextureDesc cd = {};
+        cd.dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        cd.width = 1024;
+        cd.height = 1024;
+        cd.depth_or_array_size = 1;
+        cd.mip_levels = 9;
+        cd.format = DXGI_FORMAT_BC7_UNORM;
+        cd.sample_count = 1;
+        cd.layout = CONSOLE_LAYOUT_SWIZZLE | ADDR_SW_64KB_S_X;
+        u32 gen_x = console_layout_generation();
+        ConsoleTextureLayout lx1 = {}, lx2 = {};
+        CHECK(console_texture_layout(cd, &lx1));
+        CHECK(console_texture_layout(cd, &lx2));
+        CHECK(memcmp(&lx1, &lx2, sizeof(ConsoleTextureLayout)) == 0);
+
+        CHECK(console_layout_init(CONSOLE_SERIES_S));
+        u32 gen_s = console_layout_generation();
+        CHECK(gen_s != gen_x);
+        ConsoleTextureLayout ls1 = {}, ls2 = {};
+        CHECK(console_texture_layout(cd, &ls1));
+        CHECK(console_texture_layout(cd, &ls2));
+        CHECK(memcmp(&ls1, &ls2, sizeof(ConsoleTextureLayout)) == 0);
+
+        CHECK(console_layout_init(CONSOLE_SERIES_X));
+        CHECK(console_layout_generation() != gen_s);
+        ConsoleTextureLayout lx3 = {};
+        CHECK(console_texture_layout(cd, &lx3));
+        CHECK(memcmp(&lx1, &lx3, sizeof(ConsoleTextureLayout)) == 0);
+    }
+
     printf("texture addressing: %u elements compared\n", g_compared);
 }

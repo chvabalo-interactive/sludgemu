@@ -202,11 +202,30 @@ enum RootArgKind : u8 {
     ROOT_ARG_UAV,
 };
 
+// Root signatures have at most 64 DWORDs of arguments, so at most 64 parameters.
+#define ROOT_MAX_PARAMETERS 64
+
 struct RootArgs {
     ConsoleRootSignature* signature;
-    RootArgKind kind[64];
-    u64 value[64];     // table handle or GPU address
-    u32 constants[64]; // root constants, at each parameter's constant_offset
+    RootArgKind kind[ROOT_MAX_PARAMETERS];
+    u64 value[ROOT_MAX_PARAMETERS];     // table handle or GPU address
+    u32 constants[ROOT_MAX_PARAMETERS]; // root constants, at each parameter's constant_offset
+};
+
+// Root arguments as the desktop list gets them before a draw or dispatch: the user data image translated
+// shaders read (root constants: root arguments where the console puts them in user SGPRs, descriptor
+// tables as byte offsets into the desktop heaps) and root views (root descriptors, the descriptor
+// shadow, the address directory and its miss record).
+struct UserData {
+    bool valid; // the root signature has a desktop one; nothing is set otherwise
+    u8 image_dwords;
+    u8 view_count;
+    u32 image[64];
+    struct View {
+        u8 parameter; // desktop root parameter
+        bool unordered;
+        u64 address;
+    } views[ROOT_MAX_PARAMETERS + 3];
 };
 
 // Everything a command list has set that later commands depend on. When a list is split, the new
@@ -215,7 +234,11 @@ struct ListState {
     ConsoleDescriptorHeap* heaps[2]; // bound shader-visible heaps: views, samplers
     RootArgs graphics;
     RootArgs compute;
-    bool user_data_dirty[2];                 // graphics, compute: root arguments changed since the last flush
+    bool user_data_dirty[2];       // graphics, compute: root arguments changed since the last flush
+    UserData emitted_user_data[2]; // graphics, compute: last user data emitted on desktop list
+    u64 root_dirty_mask[2];        // bit i = root param i dirty; ~0ull = full rebuild
+    const ConsolePipelineState*
+        emitted_table_pso[2];                // pipeline whose table_reach was used in emitted_user_data
     ConsolePipelineState* pipeline;          // set by the title (not referenced: the title keeps it alive)
     ID3D12PipelineState* bound;              // the desktop pipeline set on the desktop list
     ID3D12RootSignature* bound_signature[2]; // graphics, compute: set on the desktop list
@@ -383,6 +406,7 @@ struct ConsoleCommandList {
         u32 first;
         u32 count;
         u32 desktop_first;
+        u32 gen;
     } relocations[256];
 
     // Writes of target textures the recording noted (target_writes.h), in recording order, and what it
@@ -405,6 +429,7 @@ struct ConsoleCommandList {
         u32 gen;
     } table_seen[LIST_TABLE_SEEN_CAP];
     u32 table_seen_gen;
+    u32 relocation_gen;
     u32 target_layout_capacity;
 };
 
@@ -500,6 +525,9 @@ struct ConsoleResource {
     // Mirrored texture_sync state for lock-free placed-texture fast path (texture_sync.cpp).
     u64 sync_size;
     volatile u8 sync_state;
+    u32 swizzle;                  // cached placed_target_swizzle(desc) for non-buffer resources
+    struct SyncEntry* sync_entry; // owned under g_sync.lock (texture_sync.cpp)
+    ConsoleResource* placed_next; // intrusive hash chain under g_placed.lock (resource.cpp)
 };
 
 void console_resource_init();
@@ -606,19 +634,17 @@ bool console_translate_coherent(u64 address, u64 size, u64* desktop_address);
 
 // A descriptor heap. Console descriptors live in title memory and handles are plain addresses into
 // it (CPU and GPU handles alike), which title code steps through with the console descriptor sizes.
-// Each heap is mirrored by desktop descriptors of the same type and count: console slot i is
-// desktop slot i, and every descriptor write goes to both. Desktop D3D12 cannot read descriptors
-// back from shader-visible heaps, so those also keep a CPU-only copy that writes go to first and
-// copies read from.
+// RTV/DSV heaps keep a CPU-only desktop heap (`cpu`); CBV_SRV_UAV and SAMPLER heaps back their views in
+// shared view-record tables and mirror directly into `visible` (and `shadow` for resource heaps).
 struct ConsoleDescriptorHeap {
     ConsoleObjectHeader header;
 
     D3D12_DESCRIPTOR_HEAP_DESC desc;
     u8* memory;
     u32 stride;
-    // Every console slot has a CPU-only desktop descriptor. Shader-visible heaps are capped on
-    // desktop: when the console heap is larger, its first `identity_count` slots keep their index
-    // in the shader-visible heap, and tables past them are copied into a ring above them when used.
+    // Shader-visible heaps are capped on desktop: when the console heap is larger, its first
+    // `identity_count` slots keep their index in the shader-visible heap, and tables past them are
+    // copied into a ring above them when used.
     u32 visible_count; // shader-visible desktop slots
     u32 identity_count;
     u32 relocation_first; // the ring: [relocation_first, relocation_first + relocation_count)
@@ -632,7 +658,7 @@ struct ConsoleDescriptorHeap {
     u32 relocation_owned_count;
     u32 relocation_high; // the most blocks owned at once
     D3D12_DESCRIPTOR_HEAP_TYPE desktop_type;
-    ID3D12DescriptorHeap* cpu;     // CPU-only descriptors (every heap)
+    ID3D12DescriptorHeap* cpu;     // CPU-only descriptors (RTV/DSV heaps; nullptr for CBV_SRV_UAV/SAMPLER)
     ID3D12DescriptorHeap* visible; // shader-visible descriptors, or nullptr
     u32 desktop_stride;
     u64 cpu_start;
@@ -684,7 +710,7 @@ struct ConsoleDescriptorHeap {
 struct DescriptorSlot {
     D3D12_DESCRIPTOR_HEAP_TYPE type; // desktop heap type
     u32 desktop_stride;
-    D3D12_CPU_DESCRIPTOR_HANDLE cpu;         // CPU-only copy: write and copy from here
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu;         // CPU-only descriptor (RTV/DSV heaps; 0 for CBV_SRV_UAV/SAMPLER)
     D3D12_CPU_DESCRIPTOR_HANDLE visible_cpu; // shader-visible copy at the same index, 0 if none
     D3D12_GPU_DESCRIPTOR_HANDLE visible_gpu;
     u8* console; // the console slot
@@ -722,9 +748,17 @@ bool console_descriptor_target(const ConsoleDescriptorHeap* heap, u32 slot, u64*
 // Finds where `count` descriptors starting at a console CPU or GPU handle live. False (logged) if
 // they are not all inside one live heap and within what its desktop mirror holds.
 bool console_descriptor_slots(u64 handle, u32 count, DescriptorSlot* out);
+// Same as console_descriptor_slots, checking a caller-cached live `hint` heap first (valid within one
+// API call such as CopyDescriptors) to avoid repeated snapshot atomic barriers and binary searches.
+bool console_descriptor_slots_hint(u64 handle, u32 count, ConsoleDescriptorHeap* hint, DescriptorSlot* out);
 
-// After writing `count` descriptors at slot.cpu (and their view records), updates the shader-visible copy
-// and the descriptor shadow.
+// Resolves a CPU-only desktop descriptor handle for a single slot: RTV/DSV use slot.cpu; CBV_SRV_UAV and
+// SAMPLER resolve their live view record's CPU descriptor (for ClearUnorderedAccessView* without keeping
+// redundant copies in heap->cpu).
+void console_descriptor_cpu_handle(const DescriptorSlot& slot, D3D12_CPU_DESCRIPTOR_HANDLE* out);
+
+// After copying `count` descriptors (console bytes and view records updated), updates the shader-visible
+// copy and the descriptor shadow from view records / native CBV bytes without mirroring through slot.cpu.
 void console_descriptor_publish(const DescriptorSlot& slot, u32 count);
 
 // Writes `bytes` from `src` to `console_dest` inside `heap`, routing watched identity slots through
@@ -735,18 +769,19 @@ void console_descriptor_write_bytes(ConsoleDescriptorHeap* heap, u8* console_des
 // Overlap-safe copy of `count` console descriptors from `src` to `dest` without tripping HEAP write watches.
 void console_descriptor_copy_bytes(const DescriptorSlot& dest, const DescriptorSlot& src, u32 count);
 
-// Unified record-backed view write (SRV/UAV/Sampler): acquires/creates the view record once, writes the
-// console marker via writable alias, updates slot.cpu/records, and updates slot.visible_cpu/shadow/native.
+// Unified record-backed view write (SRV/UAV/Sampler): reuses the slot's existing record lock-free on key
+// match or acquires/creates the view record, writes the console marker via writable alias, updates
+// heap->records, and updates slot.visible_cpu/shadow/native without mirroring into slot.cpu.
 void console_descriptor_write_record(const DescriptorSlot& slot, const ViewKey& key);
 
-// Unified CBV write: writes the native console CBV via writable alias, drops any prior record, writes
-// slot.cpu, and updates slot.visible_cpu/shadow/native without double-translating or redundant copies.
+// Unified CBV write: writes the native console CBV via writable alias, drops any prior record, and updates
+// slot.visible_cpu/shadow/native directly without mirroring into slot.cpu or double-translating.
 void console_descriptor_write_cbv(const DescriptorSlot& slot, u64 cbv_addr, u64 cbv_size,
                                   u64 native_addr, u64 native_records);
 
 // Before publishing `count` descriptors copied from `src` to `dest` (console slots already copied): the
-// copies take references to the records their markers name, and get those records' desktop views where the
-// sources' desktop descriptors aren't them (the title copied markers into the sources itself).
+// copies take references to the records their markers name (skipping refcount churn on same-record slots),
+// without copying into dest.cpu.
 void console_descriptor_copy_records(const DescriptorSlot& dest, const DescriptorSlot& src, u32 count);
 
 // Ages view records (frees those nothing used for a while); cheap when there is nothing to do. Called
@@ -797,9 +832,6 @@ HRESULT console_create_query_heap(ConsoleDevice* device, const D3D12_QUERY_HEAP_
 HRESULT console_create_command_signature(ConsoleDevice* device, const D3D12_COMMAND_SIGNATURE_DESC* desc,
                                          void* root_signature, REFIID iid, void** out);
 
-// Root signatures have at most 64 DWORDs of arguments, so at most 64 parameters.
-#define ROOT_MAX_PARAMETERS 64
-
 // A root signature. Translated shaders read the console's user data (the root arguments as they lie
 // in user SGPRs) from root constants, and root descriptors from root SRVs/UAVs; the desktop
 // signature has that layout (see shader/translate.h).
@@ -820,6 +852,8 @@ struct ConsoleRootSignature {
     u8 user_dwords;                            // user data dwords in the desktop root constants
     u8 user_sgpr[ROOT_MAX_PARAMETERS];         // each parameter's first user SGPR
     s8 desktop_parameter[ROOT_MAX_PARAMETERS]; // root descriptors: their desktop root parameter
+    u32 table_extent[ROOT_MAX_PARAMETERS];     // declared descriptor count for each table parameter
+    u64 table_param_mask;                      // bit i set if parameter i is a descriptor table
     s8 shadow_parameter;                       // the descriptor shadow's root SRV, or -1 (no room)
     s8 directory_parameter;                    // the address directory's root SRV, or -1
     s8 misses_parameter;                       // the directory's miss record's root UAV, or -1

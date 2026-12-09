@@ -228,6 +228,15 @@ void test_warm_pool() {
     CHECK(stopped.calls >= 1 && stopped.status[0] == WARM_MADE);
     CHECK(stopped.unflushed_calls >= 1 && stopped.unflushed_seen[0] == 1);
 
+    // Stopping early with stop_drain_ms > 0 drains the in-flight pipeline and closes cleanly (0 unflushed).
+    Outcomes drained = {};
+    WarmPool drain_pool = stop_pool;
+    drain_pool.stop_drain_ms = 10000;
+    drain_pool.context = &drained;
+    CHECK(warm_pool_run(drain_pool));
+    CHECK(drained.calls >= 1 && drained.status[0] == WARM_MADE);
+    CHECK(drained.unflushed_calls == 0);
+
     // Graphics pipelines (gpu/graphics_pipeline.h): made from their vertex and pixel programs and the
     // recipe's fixed state and formats; a missing pixel program is reported as such.
     IDxcBlob* vs = compile("float4 main(uint i : SV_VertexID) : SV_Position {\n"
@@ -287,6 +296,29 @@ void test_warm_pool() {
         CHECK(warm_pool_run(pool));
         CHECK(g.calls == 3);
         CHECK(g.status[0] == WARM_MADE && g.status[1] == WARM_NO_PROGRAM && g.status[2] == WARM_MADE);
+
+        // Multi-threaded small-PSO helper (4 worker threads in 1 helper process sharing a root-sig cache)
+        // over a mixed compute + graphics list.
+        WarmListEntry mt_entries[ENTRIES] = {gfx, good, no_pixel, good, gfx, good, gfx};
+        CHECK(shader_cache_open(root, generation));
+        CHECK(warm_list_write(list, shader_cache_root(), generation, adapter, mt_entries, ENTRIES));
+        shader_cache_close();
+        Outcomes mt = {};
+        WarmPool mt_pool = pool;
+        mt_pool.count = ENTRIES;
+        mt_pool.processes = 1;
+        mt_pool.helper_threads = 4;
+        mt_pool.batch = ENTRIES;
+        mt_pool.context = &mt;
+        CHECK(warm_pool_run(mt_pool));
+        CHECK(mt.calls == ENTRIES && mt.unflushed_calls == 0);
+        bool mt_once = true;
+        for (u32 i = 0; i < ENTRIES; i++)
+            mt_once &= mt.seen[i] == 1;
+        CHECK(mt_once);
+        CHECK(mt.status[0] == WARM_MADE && mt.status[1] == WARM_MADE && mt.status[2] == WARM_NO_PROGRAM &&
+              mt.status[3] == WARM_MADE && mt.status[4] == WARM_MADE && mt.status[5] == WARM_MADE &&
+              mt.status[6] == WARM_MADE);
     }
     if (vs)
         vs->Release();

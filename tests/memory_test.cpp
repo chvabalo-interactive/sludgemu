@@ -977,6 +977,40 @@ static void test_mapped_copy_and_bound_ptr() {
         CHECK(dst[2 * PAGE - off0] == 0x00 && dst[span0 - 1] == 0x00);
         CHECK(dst[span0] == 0xDD && !mem_physical_bound(f[1]));
 
+        // 2D strided copy over pages 0..2 BEFORE touching page 3: verifies pending unbound page 2 stays
+        // unbound, unmapped hole page 1 is preserved when zero_unmapped=false and zeroed when true, and row
+        // padding stays intact.
+        {
+            const u64 src_pitch = 1920, dst_pitch = 2048, row_bytes = 1920;
+            const u32 rows2 = 100; // 192,000 bytes <= 3 * PAGE (196,608)
+            u8* dst2 = (u8*)malloc(rows2 * dst_pitch);
+            CHECK(dst2 != nullptr);
+            if (dst2) {
+                memset(dst2, 0xEE, rows2 * dst_pitch);
+                mem_copy_mapped_2d(dst2, dst_pitch, a, src_pitch, row_bytes, rows2, false);
+                CHECK(!mem_physical_bound(f[1]));
+                // Row 0 is entirely in page 0 (0x11), padding untouched (0xEE).
+                CHECK(dst2[0] == 0x11 && dst2[row_bytes - 1] == 0x11 && dst2[row_bytes] == 0xEE &&
+                      dst2[dst_pitch - 1] == 0xEE);
+                // Row 34 starts at 34*1920=65280: bytes 0..255 in page 0 (0x11), bytes 256..1919 in unmapped
+                // page 1 (0xEE).
+                u8* r34 = dst2 + 34 * dst_pitch;
+                CHECK(r34[0] == 0x11 && r34[255] == 0x11 && r34[256] == 0xEE && r34[row_bytes - 1] == 0xEE &&
+                      r34[row_bytes] == 0xEE);
+                // Row 70 starts at 70*1920=134400 (page 2, pending unbound -> zeroed), padding stays 0xEE.
+                u8* r70 = dst2 + 70 * dst_pitch;
+                CHECK(r70[0] == 0x00 && r70[row_bytes - 1] == 0x00 && r70[row_bytes] == 0xEE);
+
+                memset(dst2, 0xDD, rows2 * dst_pitch);
+                mem_copy_mapped_2d(dst2, dst_pitch, a, src_pitch, row_bytes, rows2, true);
+                CHECK(!mem_physical_bound(f[1]));
+                CHECK(r34[0] == 0x11 && r34[255] == 0x11 && r34[256] == 0x00 && r34[row_bytes - 1] == 0x00 &&
+                      r34[row_bytes] == 0xDD);
+                CHECK(r70[0] == 0x00 && r70[row_bytes - 1] == 0x00 && r70[row_bytes] == 0xDD);
+                free(dst2);
+            }
+        }
+
         // Full 6-page copy (zero_unmapped = false): exercises pending-bound page 3, taken page 4 VEH fault,
         // and watched page 5.
         memset(dst, 0xEE, pages * PAGE);
@@ -1002,6 +1036,45 @@ static void test_mapped_copy_and_bound_ptr() {
         CHECK(dst[span - 1] == 0x33);                        // a + 3*PAGE + 455
         CHECK(dst[span] == 0xCC);                            // untouched past end
         free(dst);
+    }
+
+    // 2D strided copy spanning all 6 pages (backed, unmapped, pending unbound, pending bound alias, taken
+    // VEH, watched) with both row_bytes == src_pitch < dst_pitch and row_bytes < src_pitch == dst_pitch.
+    g_taken_calls = 0;
+    g_taken_value = 0x44;
+    CHECK(mem_take_pages(a + 4 * PAGE, PAGE));
+    {
+        const u64 src_pitch = 1920, dst_pitch = 2048, row_bytes = 1920;
+        const u32 rows6 = 200; // 384,000 bytes <= 6 * PAGE (393,216)
+        u8* dst6 = (u8*)malloc(rows6 * dst_pitch);
+        CHECK(dst6 != nullptr);
+        if (dst6) {
+            memset(dst6, 0xAB, rows6 * dst_pitch);
+            mem_copy_mapped_2d(dst6, dst_pitch, a, src_pitch, row_bytes, rows6, true);
+            CHECK(g_taken_calls == 1);
+            // Row 0 -> page 0 (0x11); row 40 -> page 1 (unmapped -> 0x00); row 70 -> page 2 (0x00);
+            // row 110 -> page 3 (0x33); row 140 -> page 4 (taken -> 0x44); row 180 -> page 5 (0x55).
+            CHECK(dst6[0 * dst_pitch + 5] == 0x11 && dst6[0 * dst_pitch + row_bytes] == 0xAB);
+            CHECK(dst6[40 * dst_pitch + 5] == 0x00 && dst6[40 * dst_pitch + row_bytes] == 0xAB);
+            CHECK(dst6[70 * dst_pitch + 5] == 0x00 && dst6[70 * dst_pitch + row_bytes] == 0xAB);
+            CHECK(dst6[110 * dst_pitch + 5] == 0x33 && dst6[110 * dst_pitch + row_bytes] == 0xAB);
+            CHECK(dst6[140 * dst_pitch + 5] == 0x44 && dst6[140 * dst_pitch + row_bytes] == 0xAB);
+            CHECK(dst6[180 * dst_pitch + 5] == 0x55 && dst6[180 * dst_pitch + row_bytes] == 0xAB);
+            // Row 136 starts at 136*1920=261120 (page 3: 1024 bytes 0x33, then page 4: 896 bytes 0x44).
+            u8* r136 = dst6 + 136 * dst_pitch;
+            CHECK(r136[0] == 0x33 && r136[1023] == 0x33 && r136[1024] == 0x44 &&
+                  r136[row_bytes - 1] == 0x44 && r136[row_bytes] == 0xAB);
+
+            // Also verify row_bytes < src_pitch (source row padding skipped cleanly).
+            const u32 rows_pad = 160; // 160 * 2048 = 327,680 (pages 0..5)
+            memset(dst6, 0xCD, rows_pad * dst_pitch);
+            mem_copy_mapped_2d(dst6, dst_pitch, a, 2048, 1920, rows_pad, true);
+            CHECK(dst6[0 * dst_pitch + 1919] == 0x11 && dst6[0 * dst_pitch + 1920] == 0xCD);
+            CHECK(dst6[32 * dst_pitch + 0] == 0x00 && dst6[32 * dst_pitch + 1920] == 0xCD);
+            CHECK(dst6[96 * dst_pitch + 0] == 0x33 && dst6[96 * dst_pitch + 1920] == 0xCD);
+            CHECK(dst6[128 * dst_pitch + 0] == 0x44 && dst6[128 * dst_pitch + 1920] == 0xCD);
+            free(dst6);
+        }
     }
 
     CHECK(mem_release(b));
@@ -1817,6 +1890,189 @@ static void test_backing_alias_preserves_watch() {
     mem_remove_write_listener(on_alias_watch);
 }
 
+struct ConcurrentWatchStress {
+    u8* sec;
+    u8* ph_a;
+    u8* ph_b;
+    u32 sec_chunks;
+    u32 ph_pages;
+    u32 writer_id;
+    u32 iters;
+    volatile long* stop;
+};
+
+static const u32 kStressClient = 0x53545253u;
+static const u32 kStressClient2 = 0x53545232u;
+static volatile long g_stress_watch_reports = 0;
+
+static void on_stress_write(u64, u64, MemWriteKind kind) {
+    if (kind == MEM_WATCH_ENDED)
+        InterlockedIncrement(&g_stress_watch_reports);
+}
+
+static void on_stress_taken(const void* addr) {
+    u64 page = ALIGN_DOWN((u64)addr, PAGE);
+    mem_give_pages((const void*)page, PAGE);
+}
+
+static DWORD WINAPI concurrent_writer_thread(void* arg) {
+    ConcurrentWatchStress* st = (ConcurrentWatchStress*)arg;
+    u32 tid = st->writer_id;
+    for (u32 it = 0; it < st->iters; it++) {
+        u32 chunk = (it * 7 + tid * 3) % st->sec_chunks;
+        // Write to a writer-unique 8-byte slot inside both a shared chunk and a stripe-straddling chunk.
+        u64 val = ((u64)(tid + 1) << 32) | (u64)(it + 1);
+        volatile u64* sec_p = (volatile u64*)(st->sec + (u64)chunk * KiB(16) + (u64)tid * 16);
+        *sec_p = val;
+        // Also write into the same page across all writers to force simultaneous VEH collisions.
+        volatile u64* hot_p = (volatile u64*)(st->sec + (u64)(it % 4) * KiB(16) + 512 + (u64)tid * 16);
+        *hot_p = val;
+        // Alternate writes across primary placeholder range and its alias.
+        u32 pg = (it + tid) % st->ph_pages;
+        u8* target = ((it ^ tid) & 1) ? st->ph_b : st->ph_a;
+        volatile u64* ph_p = (volatile u64*)(target + (u64)pg * PAGE + (u64)tid * 16);
+        *ph_p = val ^ 0xA5A5A5A5A5A5A5A5ull;
+    }
+    return 0;
+}
+
+static DWORD WINAPI concurrent_rearm_thread(void* arg) {
+    ConcurrentWatchStress* st = (ConcurrentWatchStress*)arg;
+    u32 round = 0;
+    while (!InterlockedCompareExchange(st->stop, 0, 0)) {
+        MemWatchTakeOp ops[40];
+        u32 n = 0;
+        for (u32 i = 0; i < 16 && n < ARRAY_COUNT(ops); i++) {
+            u32 c = (round + i) % st->sec_chunks;
+            ops[n++] = {st->sec + (u64)c * KiB(16), KiB(16), true, false};
+        }
+        // Include a run straddling a 512 KiB stripe boundary.
+        ops[n++] = {st->sec + KiB(512) - KiB(8), KiB(32), true, false};
+        for (u32 p = 0; p < st->ph_pages && n < ARRAY_COUNT(ops); p++) {
+            bool do_take = ((round + p) & 7) == 0;
+            ops[n++] = {st->ph_a + (u64)p * PAGE, PAGE, true, do_take};
+        }
+        mem_watch_and_take_batch(ops, n, kStressClient, nullptr);
+        if ((round & 3) == 0) {
+            u32 p = round % st->ph_pages;
+            mem_take_pages(st->ph_b + (u64)p * PAGE, PAGE);
+            mem_give_pages(st->ph_a + (u64)p * PAGE, PAGE);
+        }
+        round++;
+    }
+    return 0;
+}
+
+static DWORD WINAPI concurrent_rearm2_thread(void* arg) {
+    ConcurrentWatchStress* st = (ConcurrentWatchStress*)arg;
+    u32 round = 0;
+    while (!InterlockedCompareExchange(st->stop, 0, 0)) {
+        // Overlap with rearm_thread on identical chunks/frames to exercise 1->2 count and in_flight sync,
+        // plus concurrent mem_end_write_watches to verify PTEs are synchronized before return.
+        u32 c = round % st->sec_chunks;
+        mem_watch_writes(st->sec + (u64)c * KiB(16), KiB(16), kStressClient2);
+        mem_watch_writes(st->sec + (u64)c * KiB(16), KiB(16), kStressClient2); // find_watch != NO_NODE path
+        u32 p = round % st->ph_pages;
+        mem_watch_writes(st->ph_b + (u64)p * PAGE, PAGE, kStressClient2);
+        if ((round & 7) == 0)
+            mem_end_write_watches(st->sec + (u64)(round % 4) * KiB(16), KiB(16));
+        round++;
+    }
+    return 0;
+}
+
+// Stress-tests concurrent VEH write faults, batched re-arming across 512 KiB stripes, aliased
+// placeholder frames, overlapping multi-client watches (1->2 / in_flight), and take/give races.
+static void test_concurrent_write_watches() {
+    const u32 sec_chunks = 64; // 1 MiB (spans two 512 KiB stripes)
+    const u32 ph_pages = 8;    // 512 KiB of aliased 64 KiB frames
+    MemAddressLimits limits = {};
+
+    u8* sec = (u8*)mem_alloc_virtual(nullptr, (u64)sec_chunks * KiB(16), MEM_RESERVE | MEM_COMMIT,
+                                     PAGE_READWRITE, limits, MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS, 0);
+    u8* ph_a = (u8*)mem_reserve_placeholder((u64)ph_pages * PAGE, limits,
+                                            MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS, PAGE_READWRITE, 0);
+    u8* ph_b = (u8*)mem_reserve_placeholder((u64)ph_pages * PAGE, limits,
+                                            MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS, PAGE_READWRITE, 0);
+    u64 frames[ph_pages];
+    CHECK(sec && ph_a && ph_b && mem_physical_alloc(ph_pages, frames));
+    if (!sec || !ph_a || !ph_b)
+        return;
+
+    CHECK(mem_map_physical(ph_a, ph_pages, frames));
+    CHECK(mem_map_physical(ph_b, ph_pages, frames));
+    mem_prepare(sec, (u64)sec_chunks * KiB(16));
+    mem_prepare(ph_a, (u64)ph_pages * PAGE);
+    mem_prepare(ph_b, (u64)ph_pages * PAGE);
+    memset(sec, 0, (u64)sec_chunks * KiB(16));
+    memset(ph_a, 0, (u64)ph_pages * PAGE);
+
+    u32 errors_before = log_error_count();
+    g_stress_watch_reports = 0;
+    mem_add_write_listener(on_stress_write, kStressClient);
+    mem_add_write_listener(on_stress_write, kStressClient2);
+    mem_set_taken_listener(on_stress_taken);
+
+    volatile long stop = 0;
+    ConcurrentWatchStress rearm_arg = {sec, ph_a, ph_b, sec_chunks, ph_pages, 0, 0, &stop};
+    HANDLE rearm_h = CreateThread(nullptr, 0, concurrent_rearm_thread, &rearm_arg, 0, nullptr);
+    HANDLE rearm2_h = CreateThread(nullptr, 0, concurrent_rearm2_thread, &rearm_arg, 0, nullptr);
+    CHECK(rearm_h != nullptr && rearm2_h != nullptr);
+
+    const u32 kWriters = 4;
+    const u32 kIters = 1200;
+    ConcurrentWatchStress w_args[kWriters];
+    HANDLE w_handles[kWriters];
+    for (u32 i = 0; i < kWriters; i++) {
+        w_args[i] = {sec, ph_a, ph_b, sec_chunks, ph_pages, i, kIters, &stop};
+        w_handles[i] = CreateThread(nullptr, 0, concurrent_writer_thread, &w_args[i], 0, nullptr);
+        CHECK(w_handles[i] != nullptr);
+    }
+
+    WaitForMultipleObjects(kWriters, w_handles, TRUE, INFINITE);
+    InterlockedExchange(&stop, 1);
+    WaitForSingleObject(rearm_h, INFINITE);
+    WaitForSingleObject(rearm2_h, INFINITE);
+    for (u32 i = 0; i < kWriters; i++)
+        CloseHandle(w_handles[i]);
+    CloseHandle(rearm_h);
+    CloseHandle(rearm2_h);
+
+    // Clear all remaining watches and taken pages, then verify every page is writable and final values match.
+    mem_end_write_watches(sec, (u64)sec_chunks * KiB(16));
+    mem_end_write_watches(ph_a, (u64)ph_pages * PAGE);
+    mem_give_pages(ph_a, (u64)ph_pages * PAGE);
+
+    CHECK(log_error_count() == errors_before);
+    CHECK(g_stress_watch_reports > 0);
+    for (u32 p = 0; p < (sec_chunks * KiB(16)) / 4096; p++)
+        CHECK(page_writable(sec + (u64)p * 4096));
+    for (u32 p = 0; p < (ph_pages * PAGE) / 4096; p++) {
+        CHECK(page_writable(ph_a + (u64)p * 4096));
+        CHECK(page_writable(ph_b + (u64)p * 4096));
+    }
+    // Check last written value per writer on the hot chunk and on the last placeholder page each writer hit.
+    for (u32 tid = 0; tid < kWriters; tid++) {
+        u32 last_it = kIters - 1;
+        u64 expected = ((u64)(tid + 1) << 32) | (u64)(last_it + 1);
+        u32 last_chunk = (last_it * 7 + tid * 3) % sec_chunks;
+        CHECK(*(const volatile u64*)(sec + (u64)last_chunk * KiB(16) + (u64)tid * 16) == expected);
+        CHECK(*(const volatile u64*)(sec + (u64)(last_it % 4) * KiB(16) + 512 + (u64)tid * 16) == expected);
+        u32 last_pg = (last_it + tid) % ph_pages;
+        CHECK(*(const volatile u64*)(ph_a + (u64)last_pg * PAGE + (u64)tid * 16) ==
+              (expected ^ 0xA5A5A5A5A5A5A5A5ull));
+        CHECK(*(const volatile u64*)(ph_b + (u64)last_pg * PAGE + (u64)tid * 16) ==
+              (expected ^ 0xA5A5A5A5A5A5A5A5ull));
+    }
+
+    mem_remove_write_listener(on_stress_write);
+    mem_set_taken_listener(nullptr);
+    CHECK(mem_release(sec));
+    CHECK(mem_release(ph_a));
+    CHECK(mem_release(ph_b));
+    mem_physical_free(ph_pages, frames);
+}
+
 void test_xapu_decode();
 void test_xapu_convert();
 void test_xdsp();
@@ -1848,6 +2104,7 @@ void test_indirect_check();
 void test_view_records();
 void test_game_save();
 void test_placed_targets();
+void test_sync_span_index();
 void test_depth_twins();
 void test_srgb_uav();
 void test_pipeline_admission();
@@ -1895,6 +2152,7 @@ int main(int argc, char** argv) {
     test_write_listener_client_and_many_reports();
     test_bound_physical_block();
     test_backing_alias_preserves_watch();
+    test_concurrent_write_watches();
     test_device_writes();
     test_shared_tiles();
     test_tile_classes();
@@ -1933,6 +2191,7 @@ int main(int argc, char** argv) {
     test_game_save();
     test_profile();
     test_placed_targets();
+    test_sync_span_index();
     if (!cpu_only) {
         test_depth_twins();
         test_srgb_uav();

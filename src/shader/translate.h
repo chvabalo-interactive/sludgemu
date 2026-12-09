@@ -420,6 +420,9 @@ struct ShaderTarget {
     // Shader model 6.7: pixel shaders have helper lanes take part in wave operations, as console helper
     // lanes do (see ti_graphics_describe). Without it they run as shader model 6.6, helper lanes left out.
     bool helper_lane_waves;
+    // Native 16-bit shader ops (D3D12_OPTIONS4::Native16BitShaderOpsSupported, SM 6.2+): enables
+    // hardware IEEE RNE fptrunc float -> half instead of 44-op software bit manipulation.
+    bool native_16bit;
 };
 
 // Translates `code` (RDNA 2 instructions, `size` bytes) for `target`. Returns false with `out->error`

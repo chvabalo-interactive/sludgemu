@@ -14,22 +14,6 @@ bool list_gpu_descriptor(const ConsoleCommandList* list, u64 handle, D3D12_GPU_D
 // The desktop CPU-only handle for `count` console descriptors starting at `handle`.
 // A console shader-visible descriptor's index in the bound heaps (desktop and console heaps match).
 bool list_descriptor_index(const ConsoleCommandList* list, u64 handle, u32* out);
-// Root arguments as the desktop list gets them before a draw or dispatch: the user data image translated
-// shaders read (root constants: root arguments where the console puts them in user SGPRs, descriptor
-// tables as byte offsets into the desktop heaps) and root views (root descriptors, the descriptor
-// shadow, the address directory and its miss record).
-struct UserData {
-    bool valid; // the root signature has a desktop one; nothing is set otherwise
-    u8 image_dwords;
-    u8 view_count;
-    u32 image[64];
-    struct View {
-        u8 parameter; // desktop root parameter
-        bool unordered;
-        u64 address;
-    } views[ROOT_MAX_PARAMETERS + 3];
-};
-
 // The list's root arguments for draws (`graphics`) or dispatches, as they are now. Places and mirrors the
 // tables they name, and notes them for mirroring again at submission.
 void list_build_user_data(ConsoleCommandList* self, bool graphics, UserData* out);

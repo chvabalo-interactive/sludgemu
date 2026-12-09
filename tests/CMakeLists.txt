@@ -33,6 +33,7 @@ add_executable(sludgemu_tests
     indirect_check_test.cpp
     view_records_test.cpp
     placed_targets_test.cpp
+    sync_span_index_test.cpp
     depth_twins_test.cpp
     srgb_uav_test.cpp
     pipeline_admission_test.cpp

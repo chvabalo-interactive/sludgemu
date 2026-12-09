@@ -60,7 +60,19 @@ static void test_dedup_and_references() {
     CHECK(t.orphan_count == 0 && t.pending == (long)VIEW_RECORD_NONE && r->listed == 0);
     view_records_release(&t, ia);
     CHECK(t.pending == (long)view_record_index(ia)); // listed again
-    view_records_release(&t, ib);
+    // Cacheline alignment & coalesced multi-ref release (view_records_release_n).
+    CHECK(sizeof(ViewRecord) % 64 == 0);
+    CHECK(((uintptr_t)view_record_at(&t, 0) & 63) == 0 && ((uintptr_t)view_record_at(&t, 1) & 63) == 0);
+    const ViewRecord* rb = view_records_use(&t, ib);
+    CHECK(rb && rb->refs == 1 && rb->listed == 0);
+    CHECK(view_records_add_ref(&t, ib) && view_records_add_ref(&t, ib) && rb->refs == 3);
+    view_records_release_n(&t, ib, 2);
+    CHECK(rb->refs == 1 && rb->listed == 0);
+    CHECK(view_records_add_ref(&t, ib) && view_records_add_ref(&t, ib) && rb->refs == 3);
+    view_records_release_n(&t, ib, 3);
+    CHECK(rb->refs == 0 && rb->listed == 1 && t.pending == (long)view_record_index(ib));
+    view_records_release_n(&t, 0, 5);  // no record: nothing
+    view_records_release_n(&t, ib, 0); // zero count: nothing
     view_records_release(&t, 0); // no record: nothing
     view_records_free(&t);
 }
@@ -225,7 +237,26 @@ static void test_insert_race() {
     u32 next = VIEW_RECORD_NONE;
     ViewKey b = key_of(8);
     CHECK(view_records_acquire(&t, b, view_key_hash(b), &next) == 0 && next == second);
-    view_records_unreserve(&t, next);
+    // An unrelated key inserted in between bumps insert_seq; `b` falls back to find() and still inserts
+    // fresh.
+    ViewKey c = key_of(9);
+    u32 third = VIEW_RECORD_NONE;
+    CHECK(view_records_acquire(&t, c, view_key_hash(c), &third) == 0 && third != VIEW_RECORD_NONE);
+    u64 ic = view_records_insert(&t, third, c, view_key_hash(c), &fresh);
+    CHECK(fresh && ic != 0);
+    u64 ib = view_records_insert(&t, next, b, view_key_hash(b), &fresh);
+    CHECK(fresh && ib != 0 && ib != ic && ib != id);
+    CHECK(view_records_use(&t, ib) != nullptr && view_records_use(&t, ic) != nullptr);
+    u32 unused = VIEW_RECORD_NONE;
+    CHECK(view_records_acquire(&t, b, view_key_hash(b), &unused) == ib && unused == VIEW_RECORD_NONE);
+    // An unreserved slot goes back to the free list and serves the next acquire.
+    ViewKey d = key_of(10);
+    u32 fourth = VIEW_RECORD_NONE;
+    CHECK(view_records_acquire(&t, d, view_key_hash(d), &fourth) == 0 && fourth != VIEW_RECORD_NONE);
+    view_records_unreserve(&t, fourth);
+    u32 fifth = VIEW_RECORD_NONE;
+    CHECK(view_records_acquire(&t, d, view_key_hash(d), &fifth) == 0 && fifth == fourth);
+    view_records_unreserve(&t, fifth);
     // Ids that never named a record find nothing.
     CHECK(view_records_use(&t, 0) == nullptr);
     CHECK(view_records_use(&t, (u64)1 << 32 | 999999) == nullptr);
@@ -242,6 +273,7 @@ static void test_many() {
     for (u32 i = 0; i < count; i++)
         ids[i] = make(&t, key_of(i));
     bool all = t.live == count;
+    CHECK(t.bucket_mask + 1 >= count * 2);
     for (u32 i = 0; i < count && all; i++) {
         u32 reserved = 0;
         ViewKey k = key_of(i);
@@ -323,9 +355,57 @@ static void test_key_descriptions() {
     CHECK(!same_uav_key(u, v));
 }
 
+static void test_add_ref_n() {
+    ViewRecords t;
+    view_records_init(&t);
+    u64 now = 1000;
+    CHECK(view_records_tick(&t, now));
+
+    ViewKey a = key_of(101);
+    u64 id = make(&t, a);
+    const ViewRecord* r = view_records_use(&t, id);
+    CHECK(r && r->refs == 1);
+
+    // Zero count is a no-op returning true.
+    CHECK(view_records_add_ref_n(&t, id, 0) && r->refs == 1);
+
+    // Multi-ref add on live record (lock-free path), then full release via release_n.
+    CHECK(view_records_add_ref_n(&t, id, 5) && r->refs == 6);
+    view_records_release_n(&t, id, 6);
+    CHECK(r->refs == 0 && r->listed == 1);
+
+    // Resurrection from refs == 0 during grace period via add_ref_n.
+    for (u32 e = 1; e < VIEW_RECORD_GRACE_EPOCHS; e++) {
+        now += VIEW_RECORD_EPOCH_MS;
+        CHECK(view_records_tick(&t, now));
+    }
+    CHECK(view_records_add_ref_n(&t, id, 3) && r->refs == 3);
+
+    // Stays alive past grace epochs while referenced.
+    for (u32 e = 0; e <= VIEW_RECORD_GRACE_EPOCHS + 2; e++) {
+        now += VIEW_RECORD_EPOCH_MS;
+        CHECK(view_records_tick(&t, now));
+    }
+    CHECK(view_records_use(&t, id) == r && r->refs == 3);
+
+    // Release all 3 refs and let grace period expire -> record dies.
+    view_records_release_n(&t, id, 3);
+    CHECK(r->refs == 0);
+    for (u32 e = 0; e < VIEW_RECORD_GRACE_EPOCHS; e++) {
+        now += VIEW_RECORD_EPOCH_MS;
+        CHECK(view_records_tick(&t, now));
+    }
+    CHECK(view_records_use(&t, id) == nullptr);
+    CHECK(!view_records_add_ref_n(&t, id, 2));
+    CHECK(!view_records_add_ref_n(&t, 0, 2));
+
+    view_records_free(&t);
+}
+
 void test_view_records() {
     test_key_descriptions();
     test_dedup_and_references();
+    test_add_ref_n();
     test_grace_and_recycling();
     test_taken_again_restarts_grace();
     test_listing();

@@ -119,10 +119,10 @@ void test_pipeline_store() {
     remove_tree(root);
     const u64 generation = 0x5107E5107E5107E5ull, driver = 0xD71BE7ull;
     CHECK(shader_cache_open(root, generation));
-    // The store of an earlier driver: removed on open.
-    _snwprintf(stale, MAX_PATH, L"%spipelines", shader_cache_folder());
+    // The store of an earlier driver under the shared cache root: removed on open.
+    _snwprintf(stale, MAX_PATH, L"%spipelines", shader_cache_root());
     CreateDirectoryW(stale, nullptr);
-    _snwprintf(stale, MAX_PATH, L"%spipelines\\00000000000000aa", shader_cache_folder());
+    _snwprintf(stale, MAX_PATH, L"%spipelines\\00000000000000aa", shader_cache_root());
     CreateDirectoryW(stale, nullptr);
     pipeline_store_open(driver);
     CHECK(GetFileAttributesW(stale) == INVALID_FILE_ATTRIBUTES);
@@ -148,11 +148,16 @@ void test_pipeline_store() {
     // Another pipeline's blob under b's key (a copy of a's file): its digest names another description, so
     // b is compiled and kept, and made from its own blob next time.
     wchar_t path_a[MAX_PATH], path_b[MAX_PATH];
-    _snwprintf(path_a, MAX_PATH, L"%spipelines\\%016llx\\%016llx.pso", shader_cache_folder(),
+    _snwprintf(path_a, MAX_PATH, L"%spipelines\\%016llx\\%016llx.pso", shader_cache_root(),
                (unsigned long long)driver, (unsigned long long)key_a);
-    _snwprintf(path_b, MAX_PATH, L"%spipelines\\%016llx\\%016llx.pso", shader_cache_folder(),
+    _snwprintf(path_b, MAX_PATH, L"%spipelines\\%016llx\\%016llx.pso", shader_cache_root(),
                (unsigned long long)driver, (unsigned long long)key_b);
     CHECK(GetFileAttributesW(path_a) != INVALID_FILE_ATTRIBUTES);
+    u64 digest_a[PIPELINE_DIGEST_PARTS] = {};
+    CHECK(pipeline_store_read_digest(key_a, digest_a));
+    CHECK(digest_a[0] == pipeline_digest_hash(da.CS.pShaderBytecode, da.CS.BytecodeLength));
+    CHECK(digest_a[PIPELINE_DIGEST_SIGNATURE] == pipeline_digest_signature(signature));
+    CHECK(!pipeline_store_read_digest(0xDEADull, digest_a));
     // The header names its key: patched to b's.
     HANDLE f = CreateFileW(path_a, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
     DWORD size = GetFileSize(f, nullptr), read = 0;
@@ -184,7 +189,7 @@ void test_pipeline_store() {
     // registers the file so this process loads it from disk without reopening the store.
     const u64 key_c = 0xC44C;
     wchar_t path_c[MAX_PATH];
-    _snwprintf(path_c, MAX_PATH, L"%spipelines\\%016llx\\%016llx.pso", shader_cache_folder(),
+    _snwprintf(path_c, MAX_PATH, L"%spipelines\\%016llx\\%016llx.pso", shader_cache_root(),
                (unsigned long long)driver, (unsigned long long)key_c);
     memcpy(file + 16, &key_c, sizeof(key_c)); // StoreHeader.key
     f = CreateFileW(path_c, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
@@ -286,6 +291,42 @@ void test_pipeline_store() {
         if (ps)
             ps->Release();
     }
+
+    // Cross-generation content-addressed reuse: switch to generation G2 under the same cache root.
+    // key_a (unchanged DXIL) is reused directly from the shared store; key_b with modified DXIL (da)
+    // is refused by digest check, recompiled, and cached anew.
+    const u64 generation2 = 0x6207E6207E6207E6ull;
+    pipeline_store_close();
+    shader_cache_close();
+    CHECK(shader_cache_open(root, generation2));
+    pipeline_store_open(driver);
+    CHECK(pipeline_store_has(key_a) && pipeline_store_has(key_b));
+    CHECK(make(g.device, da, key_a, &origin) && origin == PIPELINE_FROM_STORE);
+    CHECK(make(g.device, da, key_b, &origin) && origin == PIPELINE_REFUSED);
+    CHECK(make(g.device, da, key_b, &origin) && origin == PIPELINE_FROM_STORE);
+
+    // Legacy per-generation migration: place a kept .pso under <generation3>\pipelines\<driver>\ and
+    // verify opening the shared store moves it into <root>\pipelines\<driver>\ automatically.
+    const u64 generation3 = 0x7307E7307E7307E7ull;
+    const u64 key_mig = 0xD55D;
+    wchar_t shared_mig[MAX_PATH], legacy_root[MAX_PATH], legacy_drv[MAX_PATH], legacy_mig[MAX_PATH];
+    _snwprintf(shared_mig, MAX_PATH, L"%spipelines\\%016llx\\%016llx.pso", shader_cache_root(),
+               (unsigned long long)driver, (unsigned long long)key_mig);
+    CHECK(make(g.device, da, key_mig, &origin) && origin == PIPELINE_COMPILED);
+    pipeline_store_close();
+    shader_cache_close();
+    CHECK(shader_cache_open(root, generation3));
+    _snwprintf(legacy_root, MAX_PATH, L"%spipelines", shader_cache_folder());
+    CreateDirectoryW(legacy_root, nullptr);
+    _snwprintf(legacy_drv, MAX_PATH, L"%s\\%016llx", legacy_root, (unsigned long long)driver);
+    CreateDirectoryW(legacy_drv, nullptr);
+    _snwprintf(legacy_mig, MAX_PATH, L"%s\\%016llx.pso", legacy_drv, (unsigned long long)key_mig);
+    CHECK(MoveFileExW(shared_mig, legacy_mig, MOVEFILE_REPLACE_EXISTING));
+    CHECK(GetFileAttributesW(shared_mig) == INVALID_FILE_ATTRIBUTES);
+    pipeline_store_open(driver);
+    CHECK(pipeline_store_has(key_mig));
+    CHECK(GetFileAttributesW(shared_mig) != INVALID_FILE_ATTRIBUTES);
+    CHECK(make(g.device, da, key_mig, &origin) && origin == PIPELINE_FROM_STORE);
 
     pipeline_store_close();
     CHECK(!pipeline_store_has(key_a));

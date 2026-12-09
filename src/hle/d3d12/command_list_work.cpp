@@ -77,6 +77,8 @@ static void bind_pipeline(ConsoleCommandList* self, bool graphics, ID3D12Pipelin
         graphics ? self->desktop->SetGraphicsRootSignature(signature)
                  : self->desktop->SetComputeRootSignature(signature);
         s.bound_signature[g] = signature;
+        s.emitted_user_data[g].valid = false;
+        s.root_dirty_mask[g] = ~0ull;
         s.user_data_dirty[g] = true;
     }
     if (desktop != s.bound) {
@@ -521,6 +523,8 @@ static void WINAPI list_execute_indirect(ConsoleCommandList* self, void* signatu
     if (recorded == CHECK_PASS) {
         s.bound = nullptr;
         s.bound_signature[1] = nullptr;
+        s.emitted_user_data[1].valid = false;
+        s.root_dirty_mask[1] = ~0ull;
         s.user_data_dirty[1] = true;
     }
     u64 count_at = c.offset + (u64)max_count * gpu_indirect_check_record_bytes(c.kind);
@@ -1046,6 +1050,8 @@ static bool write_timestamp(ConsoleCommandList* self, u64 dst, bool system) {
         // The conversion set a compute pipeline and signature of its own: the title's are set again.
         s.bound = nullptr;
         s.bound_signature[1] = nullptr;
+        s.emitted_user_data[1].valid = false;
+        s.root_dirty_mask[1] = ~0ull;
         s.user_data_dirty[1] = true;
     }
     report_counts();

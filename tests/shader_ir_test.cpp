@@ -1798,6 +1798,53 @@ static void test_cfg_cleanup() {
     begin(m);
     IrVal ops[1] = {i32c(0)};
     CHECK(!ir_dxop_invariant(m, DXOP_ThreadId, IR_VOID, ops, 1) && ir_error(m)); // not a memory read
+
+    // Bit-exact float properties, extreme icmp folds, (x | K) & M non-zero range, is_nan fold, UMin/select fold.
+    begin(m);
+    IrVal tid = thread_id(m, 0);
+    // Unsigned and signed extreme compares fold without a value range.
+    CHECK(ir_icmp(m, IR_ICMP_UGE, tid, i32c(0)) == ir_const_bool(m, true));
+    CHECK(ir_icmp(m, IR_ICMP_ULT, tid, i32c(0)) == ir_const_bool(m, false));
+    CHECK(ir_icmp(m, IR_ICMP_ULE, tid, i32c(0xFFFFFFFFu)) == ir_const_bool(m, true));
+    CHECK(ir_icmp(m, IR_ICMP_UGT, tid, i32c(0xFFFFFFFFu)) == ir_const_bool(m, false));
+    CHECK(ir_icmp(m, IR_ICMP_SGE, tid, i32c(0x80000000u)) == ir_const_bool(m, true));
+    CHECK(ir_icmp(m, IR_ICMP_SLT, tid, i32c(0x80000000u)) == ir_const_bool(m, false));
+    CHECK(ir_icmp(m, IR_ICMP_SLE, tid, i32c(0x7FFFFFFFu)) == ir_const_bool(m, true));
+    CHECK(ir_icmp(m, IR_ICMP_SGT, tid, i32c(0x7FFFFFFFu)) == ir_const_bool(m, false));
+    // ((x | 0x3F800000) & 0x7FFFFFFF) == 0 is always false (non-zero constant OR survives mask).
+    IrVal or_nz = ir_binop(m, IR_OR, tid, i32c(0x3F800000u));
+    IrVal masked_nz = ir_binop(m, IR_AND, or_nz, i32c(0x7FFFFFFFu));
+    CHECK(ir_icmp(m, IR_ICMP_EQ, masked_nz, i32c(0)) == ir_const_bool(m, false));
+    CHECK(ir_icmp(m, IR_ICMP_NE, masked_nz, i32c(0)) == ir_const_bool(m, true));
+    // Sign-bit-only OR does NOT survive 0x7FFFFFFF mask: must remain undecided.
+    IrVal masked_sign = ir_binop(m, IR_AND, ir_binop(m, IR_OR, tid, i32c(0x80000000u)), i32c(0x7FFFFFFFu));
+    CHECK(ir_icmp(m, IR_ICMP_EQ, masked_sign, i32c(0)) != ir_const_bool(m, false));
+    // UMin identities, range subsumption, and select(ult(x, K), x, K) -> UMin(x, K).
+    IrVal umin_zero[2] = {tid, i32c(0)};
+    IrVal umin_all[2] = {tid, i32c(0xFFFFFFFFu)};
+    IrVal umin_self[2] = {tid, tid};
+    CHECK(ir_dxop(m, DXOP_UMin, IR_I32, umin_zero, 2) == i32c(0));
+    CHECK(ir_dxop(m, DXOP_UMin, IR_I32, umin_all, 2) == tid);
+    CHECK(ir_dxop(m, DXOP_UMin, IR_I32, umin_self, 2) == tid);
+    IrVal umin_64_args[2] = {tid, i32c(64)};
+    IrVal umin_64 = ir_dxop(m, DXOP_UMin, IR_I32, umin_64_args, 2);
+    IrVal umin_128_args[2] = {umin_64, i32c(128)};
+    CHECK(ir_dxop(m, DXOP_UMin, IR_I32, umin_128_args, 2) == umin_64);
+    IrVal clamp_sel = ir_select(m, ir_icmp(m, IR_ICMP_ULT, tid, i32c(64)), tid, i32c(64));
+    CHECK(clamp_sel == umin_64);
+    // f32 properties and bitwise is_nan fold.
+    IrVal uf = ir_cast(m, IR_UITOFP, IR_F32, tid);
+    u32 ufp = ir_f32_props(m, uf);
+    CHECK((ufp & (IR_F32_NEVER_NAN | IR_F32_NEVER_INF | IR_F32_NONNEG | IR_F32_NEVER_NEG_ZERO)) ==
+          (IR_F32_NEVER_NAN | IR_F32_NEVER_INF | IR_F32_NONNEG | IR_F32_NEVER_NEG_ZERO));
+    IrVal neg0_f = ir_const_f32(m, 0x80000000u);
+    CHECK((ir_f32_props(m, neg0_f) & IR_F32_NEVER_NEG_ZERO) == 0);
+    IrVal pos_f = ir_const_f32(m, 0x3F800000u);
+    CHECK((ir_f32_props(m, pos_f) & (IR_F32_NEVER_NAN | IR_F32_NEVER_INF | IR_F32_NONNEG | IR_F32_NEVER_ZERO)) ==
+          (IR_F32_NEVER_NAN | IR_F32_NEVER_INF | IR_F32_NONNEG | IR_F32_NEVER_ZERO));
+    IrVal abs_uf_bits = ir_binop(m, IR_AND, ir_cast(m, IR_BITCAST, IR_I32, uf), i32c(0x7FFFFFFFu));
+    CHECK(ir_icmp(m, IR_ICMP_UGT, abs_uf_bits, i32c(0x7F800000u)) == ir_const_bool(m, false));
+    ir_ret(m);
 }
 
 static void test_random_programs() {

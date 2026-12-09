@@ -81,6 +81,7 @@ struct WarmPool {
     const wchar_t* list; // written by warm_list_write
     u32 count;           // entries in the list, handed out in list order
     u32 processes;       // helpers at once
+    u32 helper_threads;  // worker threads per helper (0 or 1: single-threaded isolated; >1: multi-threaded)
     u32 batch;           // pipelines per helper
     u32 silence_ms;      // a helper silent this long on one pipeline (or starting) is stopped
     u64 commit_headroom; // no new helper while the system has less commit or RAM to spare (one still runs)
@@ -91,6 +92,10 @@ struct WarmPool {
     void* context;
     u64 compile_commit_limit; // 0: no per-helper compile commit cap
     u32 recycle_ms; // 0: only recycle after `batch` pipelines; otherwise also recycle cleanly after this many ms of work
+    // 0: terminate active helpers immediately when `tick` returns false; > 0: stop handing out new entries
+    // and let in-flight compiles finish up to `stop_drain_ms` ms so helpers release their D3D12 device and
+    // flush driver disk caches cleanly before exit.
+    u32 stop_drain_ms;
     // On the calling thread: an entry previously reported WARM_MADE by a helper that later exited
     // uncleanly (terminated or crashed before a clean device release, so driver disk-cache entries may
     // not have flushed). Optional (nullptr: ignored).
@@ -104,5 +109,6 @@ bool warm_pool_run(const WarmPool& pool);
 
 // The helper: `list` and `pipe` (the handle's value) from the command line, on `device` (nullptr: none
 // could be made) of driver `driver` (gpu_driver_fingerprint: the pipeline store it keeps what it makes
-// in). Returns the process exit code.
-int warm_helper_main(const wchar_t* list, const wchar_t* pipe, ID3D12Device* device, u64 driver);
+// in), with `threads` concurrent worker threads (1 = single-threaded). Returns the process exit code.
+int warm_helper_main(const wchar_t* list, const wchar_t* pipe, ID3D12Device* device, u64 driver,
+                     u32 threads = 1);

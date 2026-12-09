@@ -2,6 +2,7 @@
 
 #include "hle/d3d12/view_records.h"
 
+#include <malloc.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -17,7 +18,7 @@ void view_records_init(ViewRecords* t) {
 
 void view_records_free(ViewRecords* t) {
     for (u32 c = 0; c < VIEW_RECORD_MAX_CHUNKS; c++)
-        free(t->chunks[c]);
+        _aligned_free(t->chunks[c]);
     free(t->buckets);
     free(t->orphans);
     free(t->dead);
@@ -25,14 +26,25 @@ void view_records_free(ViewRecords* t) {
 }
 
 u32 view_key_hash(const ViewKey& key) {
-    u64 words[sizeof(ViewKey) / 8];
+    static_assert(sizeof(ViewKey) == 15 * sizeof(u64), "view_key_hash expects 15 u64 words");
+    u64 words[15];
     memcpy(words, &key, sizeof(words));
-    u64 h = 0x9E3779B97F4A7C15ull;
-    for (u32 i = 0; i < ARRAY_COUNT(words); i++) {
-        h ^= words[i];
-        h *= 0xBF58476D1CE4E5B9ull;
-        h ^= h >> 31;
+    u64 h0 = 0x9E3779B97F4A7C15ull;
+    u64 h1 = 0xBF58476D1CE4E5B9ull;
+    u64 h2 = 0x94D049BB133111EBull;
+    for (u32 i = 0; i < 15; i += 3) {
+        h0 = (h0 ^ words[i]) * 0xBF58476D1CE4E5B9ull;
+        h1 = (h1 ^ words[i + 1]) * 0x94D049BB133111EBull;
+        h2 = (h2 ^ words[i + 2]) * 0x9E3779B97F4A7C15ull;
+        h0 ^= h0 >> 31;
+        h1 ^= h1 >> 31;
+        h2 ^= h2 >> 31;
     }
+    u64 h = h0 ^ h1 ^ h2;
+    h *= 0xBF58476D1CE4E5B9ull;
+    h ^= h >> 31;
+    h *= 0x94D049BB133111EBull;
+    h ^= h >> 31;
     return (u32)(h ^ (h >> 32));
 }
 
@@ -153,7 +165,8 @@ static u32 find(ViewRecords* t, const ViewKey& key, u32 hash) {
         return VIEW_RECORD_NONE;
     for (u32 i = t->buckets[hash & t->bucket_mask]; i != VIEW_RECORD_NONE;) {
         ViewRecord* r = view_record_at(t, i);
-        if (r->hash == hash && same_key(r->key, key))
+        if (r->hash == hash && r->key.bits[0] == key.bits[0] && r->key.resource == key.resource &&
+            same_key(r->key, key))
             return i;
         i = r->next;
     }
@@ -208,9 +221,10 @@ static u32 reserve(ViewRecords* t) {
     if (chunk >= VIEW_RECORD_MAX_CHUNKS)
         return VIEW_RECORD_NONE;
     if (!t->chunks[chunk]) {
-        ViewRecord* records = (ViewRecord*)calloc(VIEW_RECORD_CHUNK, sizeof(ViewRecord));
+        ViewRecord* records = (ViewRecord*)_aligned_malloc((usize)VIEW_RECORD_CHUNK * sizeof(ViewRecord), 64);
         if (!records)
             return VIEW_RECORD_NONE;
+        memset(records, 0, (usize)VIEW_RECORD_CHUNK * sizeof(ViewRecord));
         t->chunks[chunk] = records;
     }
     ViewRecord* r = view_record_at(t, index);
@@ -237,7 +251,10 @@ static void unreserve_locked(ViewRecords* t, u32 index) {
 u64 view_records_acquire(ViewRecords* t, const ViewKey& key, u32 hash, u32* reserved) {
     *reserved = VIEW_RECORD_NONE;
     // Found records take their reference under the shared lock: records die under the exclusive one.
+    // Reading insert_seq under the shared lock before find() lets view_records_insert() skip its
+    // second find() whenever no record was inserted into this shard in the meantime.
     AcquireSRWLockShared(&t->lock);
+    u32 seq_before = t->insert_seq;
     u32 index = find(t, key, hash);
     u64 id = 0;
     if (index != VIEW_RECORD_NONE) {
@@ -252,31 +269,34 @@ u64 view_records_acquire(ViewRecords* t, const ViewKey& key, u32 hash, u32* rese
     if (id)
         return id;
     AcquireSRWLockExclusive(&t->lock);
-    *reserved = reserve(t);
+    u32 idx = reserve(t);
+    if (idx != VIEW_RECORD_NONE)
+        view_record_at(t, idx)->died = seq_before;
+    *reserved = idx;
     ReleaseSRWLockExclusive(&t->lock);
     return 0;
 }
 
 u64 view_records_insert(ViewRecords* t, u32 index, const ViewKey& key, u32 hash, bool* fresh) {
     AcquireSRWLockExclusive(&t->lock);
-    u32 other = find(t, key, hash);
+    ViewRecord* r = view_record_at(t, index);
+    u32 other = (r->died != t->insert_seq) ? find(t, key, hash) : VIEW_RECORD_NONE;
     if (other != VIEW_RECORD_NONE) {
-        ViewRecord* r = view_record_at(t, other);
-        InterlockedIncrement(&r->refs);
-        touch(t, r);
-        u64 id = record_id(other, r->generation);
+        ViewRecord* o = view_record_at(t, other);
+        InterlockedIncrement(&o->refs);
+        touch(t, o);
+        u64 id = record_id(other, o->generation);
         unreserve_locked(t, index);
         ReleaseSRWLockExclusive(&t->lock);
         *fresh = false;
         return id;
     }
-    if ((t->live + 1 > (t->buckets ? t->bucket_mask + 1 : 0)) && !grow_buckets(t) && !t->buckets) {
+    if (((t->live + 1) * 2 > (t->buckets ? t->bucket_mask + 1 : 0)) && !grow_buckets(t) && !t->buckets) {
         unreserve_locked(t, index); // no buckets at all: the record can't be found, so it can't be made
         ReleaseSRWLockExclusive(&t->lock);
         *fresh = false;
         return 0;
     }
-    ViewRecord* r = view_record_at(t, index);
     r->key = key;
     r->hash = hash;
     r->refs = 1;
@@ -285,6 +305,7 @@ u64 view_records_insert(ViewRecords* t, u32 index, const ViewKey& key, u32 hash,
     r->next = t->buckets[hash & t->bucket_mask];
     t->buckets[hash & t->bucket_mask] = index;
     t->live++;
+    t->insert_seq++;
     r->state = VIEW_RECORD_LIVE;
     u64 id = record_id(index, r->generation);
     ReleaseSRWLockExclusive(&t->lock);
@@ -308,7 +329,9 @@ static ViewRecord* named(ViewRecords* t, u64 id) {
     return r->generation == generation && r->state == VIEW_RECORD_LIVE ? r : nullptr;
 }
 
-bool view_records_add_ref(ViewRecords* t, u64 id) {
+bool view_records_add_ref_n(ViewRecords* t, u64 id, u32 count) {
+    if (!count)
+        return true;
     ViewRecord* r = named(t, id);
     if (!r)
         return false;
@@ -317,7 +340,7 @@ bool view_records_add_ref(ViewRecords* t, u64 id) {
         long refs = r->refs;
         if (refs <= 0)
             break;
-        if (InterlockedCompareExchange(&r->refs, refs + 1, refs) == refs) {
+        if (InterlockedCompareExchange(&r->refs, refs + (long)count, refs) == refs) {
             touch(t, r);
             return true;
         }
@@ -326,21 +349,25 @@ bool view_records_add_ref(ViewRecords* t, u64 id) {
     AcquireSRWLockShared(&t->lock);
     r = named(t, id);
     if (r) {
-        InterlockedIncrement(&r->refs);
+        InterlockedExchangeAdd(&r->refs, (long)count);
         touch(t, r);
     }
     ReleaseSRWLockShared(&t->lock);
     return r != nullptr;
 }
 
-void view_records_release(ViewRecords* t, u64 id) {
-    if (!id)
+bool view_records_add_ref(ViewRecords* t, u64 id) {
+    return view_records_add_ref_n(t, id, 1);
+}
+
+void view_records_release_n(ViewRecords* t, u64 id, u32 count) {
+    if (!id || !count)
         return;
     u32 index = view_record_index(id);
     ViewRecord* r = view_record_at(t, index);
     // The grace period starts at the last release: noted before the count can read 0 (ticks read both).
     touch(t, r);
-    if (InterlockedDecrement(&r->refs) != 0)
+    if (InterlockedExchangeAdd(&r->refs, -(long)count) != (long)count)
         return;
     // Onto the pending stack, once while listed (a tick unlists records referenced again). Lock-free: titles
     // make views in the same staging slots all the time, each dropping the slot's last view.
@@ -352,6 +379,10 @@ void view_records_release(ViewRecords* t, u64 id) {
         if (InterlockedCompareExchange(&t->pending, (long)index, head) == head)
             return;
     }
+}
+
+void view_records_release(ViewRecords* t, u64 id) {
+    view_records_release_n(t, id, 1);
 }
 
 const ViewRecord* view_records_use(ViewRecords* t, u64 id) {

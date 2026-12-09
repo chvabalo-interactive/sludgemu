@@ -1,6 +1,7 @@
 #include "platform/window.h"
 
 #include "common/log.h"
+#include "common/profile.h"
 #include "common/str.h"
 #include "hle/kernel/overrides.h"
 
@@ -107,6 +108,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             // Console titles never expect their window to go away; treat it as quitting the game.
             LOG_I("window", "main window destroyed, exiting");
             CallWindowProcA(g_window.title_proc, hwnd, msg, wp, lp);
+            prof_dump_summary("window_destroy");
             log_shutdown();
             ExitProcess(0);
         }

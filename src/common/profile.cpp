@@ -31,14 +31,16 @@ static void ensure_bootstrapped() {
 }
 
 u64 prof_now_qpc() {
-    ensure_bootstrapped();
+    if (!g_prof_freq.QuadPart)
+        ensure_bootstrapped();
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
     return (u64)now.QuadPart;
 }
 
 u64 prof_qpc_to_us(u64 ticks) {
-    ensure_bootstrapped();
+    if (!g_prof_freq.QuadPart)
+        ensure_bootstrapped();
     u64 f = (u64)g_prof_freq.QuadPart;
     if (!f)
         return 0;
@@ -278,6 +280,7 @@ static const char* const k_stat_names[PROF_STAT_COUNT] = {
     "worker_os_wait",
     "worker_sleep",
 };
+static_assert(ARRAY_COUNT(k_stat_names) == PROF_STAT_COUNT, "k_stat_names must match ProfStat");
 
 #define PROF_TRACE_CAP 65536 // power of two
 

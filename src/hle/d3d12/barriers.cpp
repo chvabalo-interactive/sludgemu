@@ -470,6 +470,7 @@ static void reset_snapshot_reads(ConsoleCommandList* self) {
     // Draws note their tables while flushing root arguments, so those go again.
     self->dump_read_count = 0;
     self->dump_reads_more = false;
+    self->state.root_dirty_mask[0] = self->state.root_dirty_mask[1] = ~0ull;
     self->state.user_data_dirty[0] = self->state.user_data_dirty[1] = true;
 }
 
@@ -596,148 +597,182 @@ void console_record_resource_barriers(ConsoleCommandList* self, u32 count, const
 
 // --- enhanced barriers -------------------------------------------------------------------------------
 
-static void record_global_group(ID3D12GraphicsCommandList7* list, const D3D12_BARRIER_GROUP& g) {
-    D3D12_GLOBAL_BARRIER out[BARRIER_BATCH];
-    for (u32 first = 0; first < g.NumBarriers; first += BARRIER_BATCH) {
-        u32 n = g.NumBarriers - first < BARRIER_BATCH ? g.NumBarriers - first : BARRIER_BATCH;
-        for (u32 i = 0; i < n; i++) {
-            out[i] = g.pGlobalBarriers[first + i];
-            add_indirect_check_reads(&out[i].SyncAfter, &out[i].AccessAfter);
-            out[i].AccessBefore = with_buffer_view_reads(out[i].AccessBefore);
-            out[i].AccessAfter = with_buffer_view_reads(out[i].AccessAfter);
-            out[i].SyncBefore = console_barrier_sync(out[i].SyncBefore, out[i].AccessBefore);
-            out[i].SyncAfter = console_barrier_sync(out[i].SyncAfter, out[i].AccessAfter);
-        }
-        D3D12_BARRIER_GROUP group = {D3D12_BARRIER_TYPE_GLOBAL, n};
-        group.pGlobalBarriers = out;
-        list->Barrier(1, &group);
-    }
+static D3D12_BARRIER_SYNC merge_barrier_sync(D3D12_BARRIER_SYNC a, D3D12_BARRIER_SYNC b) {
+    if (a == D3D12_BARRIER_SYNC_ALL || b == D3D12_BARRIER_SYNC_ALL)
+        return D3D12_BARRIER_SYNC_ALL;
+    return (D3D12_BARRIER_SYNC)((u32)a | (u32)b);
 }
 
-static void record_buffer_group(ID3D12GraphicsCommandList7* list, const D3D12_BARRIER_GROUP& g) {
-    D3D12_BUFFER_BARRIER out[BARRIER_BATCH];
-    u32 n = 0;
-    for (u32 i = 0; i < g.NumBarriers; i++) {
-        D3D12_BUFFER_BARRIER b = g.pBufferBarriers[i];
-        // One desktop buffer (a page table segment or a memory window) stands for every title buffer in
-        // its range. A title barrier syncing nothing before or after promises that its own buffer isn't
-        // accessed on that side within the submission, which the other title buffers sharing the desktop
-        // buffer break. Nothing before: nothing to wait for or write back, and buffers have no layout,
-        // so the barrier does nothing. Nothing after: its writes are waited for and made visible to all
-        // later work instead, which keeps memory handed from one title buffer to the next in order.
-        if (b.SyncBefore == D3D12_BARRIER_SYNC_NONE)
-            continue;
-        if (b.SyncAfter == D3D12_BARRIER_SYNC_NONE) {
-            b.SyncAfter = D3D12_BARRIER_SYNC_ALL;
-            b.AccessAfter = D3D12_BARRIER_ACCESS_COMMON;
-        }
-        add_indirect_check_reads(&b.SyncAfter, &b.AccessAfter);
-        b.AccessBefore = with_buffer_view_reads(b.AccessBefore);
-        b.AccessAfter = with_buffer_view_reads(b.AccessAfter);
-        b.SyncBefore = console_barrier_sync(b.SyncBefore, b.AccessBefore);
-        b.SyncAfter = console_barrier_sync(b.SyncAfter, b.AccessAfter);
-        u64 offset;
-        b.pResource = b.pResource ? console_resource_desktop((ConsoleResource*)b.pResource, &offset, GPU_READ)
-                                  : nullptr;
-        if (!b.pResource) {
-            LOG_W_ONCE("d3d12", "Barrier: buffer without desktop backing skipped");
-            continue;
-        }
-        b.Offset = 0;
-        b.Size = UINT64_MAX;
-        out[n++] = b;
-        if (n == BARRIER_BATCH) {
-            D3D12_BARRIER_GROUP group = {D3D12_BARRIER_TYPE_BUFFER, n};
-            group.pBufferBarriers = out;
-            list->Barrier(1, &group);
-            n = 0;
-        }
-    }
-    if (n) {
-        D3D12_BARRIER_GROUP group = {D3D12_BARRIER_TYPE_BUFFER, n};
-        group.pBufferBarriers = out;
-        list->Barrier(1, &group);
-    }
+static D3D12_BARRIER_ACCESS merge_barrier_access(D3D12_BARRIER_ACCESS a, D3D12_BARRIER_ACCESS b) {
+    if (a == D3D12_BARRIER_ACCESS_NO_ACCESS)
+        return b;
+    if (b == D3D12_BARRIER_ACCESS_NO_ACCESS)
+        return a;
+    if (a == D3D12_BARRIER_ACCESS_COMMON || b == D3D12_BARRIER_ACCESS_COMMON)
+        return D3D12_BARRIER_ACCESS_COMMON;
+    return (D3D12_BARRIER_ACCESS)((u32)a | (u32)b);
 }
 
-// Records the queued texture barriers in order.
-static void flush_textures(ConsoleCommandList* self, const D3D12_TEXTURE_BARRIER* out, u32 n) {
-    if (n) {
-        D3D12_BARRIER_GROUP group = {D3D12_BARRIER_TYPE_TEXTURE, n};
-        group.pTextureBarriers = out;
-        self->desktop->Barrier(1, &group);
-    }
-}
+struct EnhancedBarrierBatch {
+    D3D12_GLOBAL_BARRIER globals[BARRIER_BATCH];
+    D3D12_BUFFER_BARRIER buffers[BARRIER_BATCH];
+    D3D12_TEXTURE_BARRIER textures[BARRIER_BATCH];
+    u32 gn;
+    u32 bn;
+    u32 tn;
+};
 
-static void record_texture_group(ConsoleCommandList* self, const D3D12_BARRIER_GROUP& g) {
-    D3D12_TEXTURE_BARRIER out[BARRIER_BATCH];
-    bool snapped = false;
-    u32 n = 0;
-    for (u32 i = 0; i < g.NumBarriers; i++) {
-        D3D12_TEXTURE_BARRIER b = g.pTextureBarriers[i];
-        const ConsoleResource* r = (const ConsoleResource*)b.pResource;
-        u64 offset;
-        b.pResource = r ? console_resource_desktop((ConsoleResource*)r, &offset, GPU_READ) : nullptr;
-        if (!b.pResource) {
-            LOG_W_ONCE("d3d12", "Barrier: texture without desktop backing skipped");
-            continue;
-        }
-        b.LayoutBefore = console_texture_layout(r, console_desktop_layout(b.LayoutBefore));
-        b.LayoutAfter = console_texture_layout(r, console_desktop_layout(b.LayoutAfter));
-        b.AccessBefore = texture_access(r, b.AccessBefore);
-        b.AccessAfter = texture_access(r, b.AccessAfter);
-        b.SyncBefore = console_barrier_sync(b.SyncBefore, b.AccessBefore);
-        b.SyncAfter = console_barrier_sync(b.SyncAfter, b.AccessAfter);
-        if (texture_sync_tracks(r->desc))
-            b.Flags &= ~D3D12_TEXTURE_BARRIER_FLAG_DISCARD; // their contents are kept
-        // Room for the entry barriers of a possible twin copy.
-        if (n + 3 > BARRIER_BATCH) {
-            flush_textures(self, out, n);
-            n = 0;
-        }
-        TwinCopy copy;
-        D3D12_BARRIER_LAYOUT title_before = console_desktop_layout(g.pTextureBarriers[i].LayoutBefore);
-        D3D12_BARRIER_LAYOUT title_after = console_desktop_layout(g.pTextureBarriers[i].LayoutAfter);
-        bool snapshot = needs_snapshot(self, r, b.LayoutAfter, title_before, title_after, b.Subresources);
-        if (snapshot)
-            console_barrier_before_injected_read(&b);
-        n += twin_barriers((ConsoleResource*)r, title_before, title_after, b, out + n, &copy);
-        if (copy.copy != DEPTH_TWIN_COPY_NONE) {
-            flush_textures(self, out, n);
-            n = 0;
-            record_twin_copy(self, &copy);
-        }
-        if (snapshot) {
-            flush_textures(self, out, n);
-            n = 0;
-            record_snapshot(self, {r, b.pResource, b.LayoutAfter, title_before, title_after});
-            snapped = true;
-        }
+static void flush_enhanced_batch(ConsoleCommandList* self, EnhancedBarrierBatch* eb) {
+    D3D12_BARRIER_GROUP out_groups[3];
+    u32 ng = 0;
+    if (eb->gn) {
+        out_groups[ng].Type = D3D12_BARRIER_TYPE_GLOBAL;
+        out_groups[ng].NumBarriers = eb->gn;
+        out_groups[ng].pGlobalBarriers = eb->globals;
+        ng++;
     }
-    flush_textures(self, out, n);
-    if (snapped)
-        reset_snapshot_reads(self);
+    if (eb->bn) {
+        out_groups[ng].Type = D3D12_BARRIER_TYPE_BUFFER;
+        out_groups[ng].NumBarriers = eb->bn;
+        out_groups[ng].pBufferBarriers = eb->buffers;
+        ng++;
+    }
+    if (eb->tn) {
+        out_groups[ng].Type = D3D12_BARRIER_TYPE_TEXTURE;
+        out_groups[ng].NumBarriers = eb->tn;
+        out_groups[ng].pTextureBarriers = eb->textures;
+        ng++;
+    }
+    if (!ng)
+        return;
+    self->desktop->Barrier(ng, out_groups);
+    eb->gn = 0;
+    eb->bn = 0;
+    eb->tn = 0;
 }
 
 void console_record_barrier_groups(ConsoleCommandList* self, u32 count, const D3D12_BARRIER_GROUP* groups) {
     depth_twins_report();
-    for (u32 i = 0; i < count; i++) {
-        const D3D12_BARRIER_GROUP& g = groups[i];
+    EnhancedBarrierBatch eb;
+    eb.gn = eb.bn = eb.tn = 0;
+    bool snapped = false;
+    for (u32 gi = 0; gi < count; gi++) {
+        const D3D12_BARRIER_GROUP& g = groups[gi];
         switch (g.Type) {
         case D3D12_BARRIER_TYPE_GLOBAL:
-            record_global_group(self->desktop, g);
+            for (u32 i = 0; i < g.NumBarriers; i++) {
+                if (eb.gn == BARRIER_BATCH)
+                    flush_enhanced_batch(self, &eb);
+                D3D12_GLOBAL_BARRIER b = g.pGlobalBarriers[i];
+                add_indirect_check_reads(&b.SyncAfter, &b.AccessAfter);
+                b.AccessBefore = with_buffer_view_reads(b.AccessBefore);
+                b.AccessAfter = with_buffer_view_reads(b.AccessAfter);
+                b.SyncBefore = console_barrier_sync(b.SyncBefore, b.AccessBefore);
+                b.SyncAfter = console_barrier_sync(b.SyncAfter, b.AccessAfter);
+                eb.globals[eb.gn++] = b;
+            }
             break;
         case D3D12_BARRIER_TYPE_BUFFER:
-            record_buffer_group(self->desktop, g);
+            for (u32 i = 0; i < g.NumBarriers; i++) {
+                D3D12_BUFFER_BARRIER b = g.pBufferBarriers[i];
+                // One desktop buffer (a page table segment or a memory window) stands for every title buffer
+                // in its range. A title barrier syncing nothing before or after promises that its own buffer
+                // isn't accessed on that side within the submission, which the other title buffers sharing
+                // the desktop buffer break. Nothing before: nothing to wait for or write back, and buffers
+                // have no layout, so the barrier does nothing. Nothing after: its writes are waited for and
+                // made visible to all later work instead, which keeps memory handed from one title buffer to
+                // the next in order.
+                if (b.SyncBefore == D3D12_BARRIER_SYNC_NONE)
+                    continue;
+                if (b.SyncAfter == D3D12_BARRIER_SYNC_NONE) {
+                    b.SyncAfter = D3D12_BARRIER_SYNC_ALL;
+                    b.AccessAfter = D3D12_BARRIER_ACCESS_COMMON;
+                }
+                add_indirect_check_reads(&b.SyncAfter, &b.AccessAfter);
+                b.AccessBefore = with_buffer_view_reads(b.AccessBefore);
+                b.AccessAfter = with_buffer_view_reads(b.AccessAfter);
+                b.SyncBefore = console_barrier_sync(b.SyncBefore, b.AccessBefore);
+                b.SyncAfter = console_barrier_sync(b.SyncAfter, b.AccessAfter);
+                u64 offset;
+                b.pResource = b.pResource
+                                  ? console_resource_desktop((ConsoleResource*)b.pResource, &offset, GPU_READ)
+                                  : nullptr;
+                if (!b.pResource) {
+                    LOG_W_ONCE("d3d12", "Barrier: buffer without desktop backing skipped");
+                    continue;
+                }
+                b.Offset = 0;
+                b.Size = UINT64_MAX;
+                bool merged = false;
+                for (u32 j = 0; j < eb.bn; j++) {
+                    if (eb.buffers[j].pResource == b.pResource) {
+                        eb.buffers[j].SyncBefore = merge_barrier_sync(eb.buffers[j].SyncBefore, b.SyncBefore);
+                        eb.buffers[j].SyncAfter = merge_barrier_sync(eb.buffers[j].SyncAfter, b.SyncAfter);
+                        eb.buffers[j].AccessBefore =
+                            merge_barrier_access(eb.buffers[j].AccessBefore, b.AccessBefore);
+                        eb.buffers[j].AccessAfter =
+                            merge_barrier_access(eb.buffers[j].AccessAfter, b.AccessAfter);
+                        merged = true;
+                        break;
+                    }
+                }
+                if (!merged) {
+                    if (eb.bn == BARRIER_BATCH)
+                        flush_enhanced_batch(self, &eb);
+                    eb.buffers[eb.bn++] = b;
+                }
+            }
             break;
         case D3D12_BARRIER_TYPE_TEXTURE:
-            record_texture_group(self, g);
+            for (u32 i = 0; i < g.NumBarriers; i++) {
+                D3D12_TEXTURE_BARRIER b = g.pTextureBarriers[i];
+                const ConsoleResource* r = (const ConsoleResource*)b.pResource;
+                u64 offset;
+                b.pResource = r ? console_resource_desktop((ConsoleResource*)r, &offset, GPU_READ) : nullptr;
+                if (!b.pResource) {
+                    LOG_W_ONCE("d3d12", "Barrier: texture without desktop backing skipped");
+                    continue;
+                }
+                b.LayoutBefore = console_texture_layout(r, console_desktop_layout(b.LayoutBefore));
+                b.LayoutAfter = console_texture_layout(r, console_desktop_layout(b.LayoutAfter));
+                b.AccessBefore = texture_access(r, b.AccessBefore);
+                b.AccessAfter = texture_access(r, b.AccessAfter);
+                b.SyncBefore = console_barrier_sync(b.SyncBefore, b.AccessBefore);
+                b.SyncAfter = console_barrier_sync(b.SyncAfter, b.AccessAfter);
+                if (texture_sync_tracks(r->desc))
+                    b.Flags &= ~D3D12_TEXTURE_BARRIER_FLAG_DISCARD; // their contents are kept
+                // Room for the entry barriers of a possible twin copy.
+                if (eb.tn + 3 > BARRIER_BATCH)
+                    flush_enhanced_batch(self, &eb);
+                TwinCopy copy;
+                D3D12_BARRIER_LAYOUT title_before =
+                    console_desktop_layout(g.pTextureBarriers[i].LayoutBefore);
+                D3D12_BARRIER_LAYOUT title_after = console_desktop_layout(g.pTextureBarriers[i].LayoutAfter);
+                bool snapshot =
+                    needs_snapshot(self, r, b.LayoutAfter, title_before, title_after, b.Subresources);
+                if (snapshot)
+                    console_barrier_before_injected_read(&b);
+                eb.tn += twin_barriers((ConsoleResource*)r, title_before, title_after, b, eb.textures + eb.tn,
+                                       &copy);
+                if (copy.copy != DEPTH_TWIN_COPY_NONE) {
+                    flush_enhanced_batch(self, &eb);
+                    record_twin_copy(self, &copy);
+                }
+                if (snapshot) {
+                    flush_enhanced_batch(self, &eb);
+                    record_snapshot(self, {r, b.pResource, b.LayoutAfter, title_before, title_after});
+                    snapped = true;
+                }
+            }
             break;
         default:
             LOG_W_ONCE("d3d12", "Barrier: unknown barrier group type %d skipped", g.Type);
             break;
         }
     }
+    flush_enhanced_batch(self, &eb);
+    if (snapped)
+        reset_snapshot_reads(self);
 }
 
 void console_record_full_barrier(ID3D12GraphicsCommandList7* list) {

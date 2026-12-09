@@ -17,40 +17,42 @@
 #include "gpu/static_samplers.h"
 #include "gpu/warm_pool.h"
 
-#define WARM_BATCH           40 // pipelines per helper: then it ends, giving back the compiler's memory
-#define WARM_SILENCE_MS      (120 * 1000) // a helper this long on one pipeline is taken for hung
-#define WARM_RECYCLE_MS      (20 * 1000) // cleanly recycle helpers periodically so driver caches flush
-#define WARM_STUB_MAX_BYTES  4096u       // small cache-key stubs dropped if a helper dies before flushing
-#define WARM_SHOW_AFTER_MS   1000
+#define WARM_BATCH_LIGHT      256u         // fast small-PSO batch per multi-threaded helper
+#define WARM_BATCH_HEAVY      32u          // heavy isolated-PSO batch per helper before recycling
+#define WARM_HEAVY_DXIL_BYTES KiB(128)     // >= 128 KiB DXIL runs in isolated single-threaded helpers
+#define WARM_HEAVY_DRIVER_MS  1000u        // >= 1 s historical driver compile also runs isolated
+#define WARM_SILENCE_MS       (120 * 1000) // a helper this long on one pipeline is taken for hung
+#define WARM_RECYCLE_MS       (180 * 1000) // recycle helpers cleanly after 3 min to flush driver caches
+#define WARM_STOP_DRAIN_MS    (25 * 1000)  // let in-flight helpers finish and flush caches on timeout stop
+#define WARM_STUB_MAX_BYTES   4096u        // small cache-key stubs dropped if a helper dies before flushing
+#define WARM_SHOW_AFTER_MS    1000
 // The longest the title waits for the warm-up. After a translator change every pipeline is new to the driver,
 // which takes about an hour on a laptop to make them all: past this the title starts, making what it needs
-// itself, and the next run's warm-up goes on with the rest. Pipelines earlier runs dispatched go first
-// (book_warm_order), so the wait is spent on those the title is known to need.
-#define WARM_TITLE_WAIT_MS (180 * 1000)
-#define WARM_COMMIT_HEADROOM GiB(4) // the largest pipelines take the driver about a gigabyte each
+// itself, and the next run's warm-up goes on with the rest. Dispatched compute pipelines go first, followed
+// immediately by drawn graphics recipes (undispatched compute pipelines are deferred until used).
+#define WARM_TITLE_WAIT_MS           (180 * 1000)
+#define WARM_COMMIT_HEADROOM         GiB(3) // keep 3 GiB RAM & commit free before starting another helper
 #define WARM_COMPILE_COMMIT_LIMIT GiB(3) // cap runaway driver shader compiles in a helper process
-// RAM per helper: as much as its compile may grow to (WARM_COMPILE_COMMIT_LIMIT), as driver compiles of
-// large pipelines take gigabytes each.
-#define WARM_MEMORY_PER_HELPER WARM_COMPILE_COMMIT_LIMIT
+#define WARM_MEMORY_PER_HELPER_HEAVY GiB(2)
+#define WARM_MEMORY_PER_HELPER_LIGHT GiB(1)
 
 // What became of one phase's pipelines.
 struct WarmCounts {
     u32 count; // handed to the helpers
-    u32 finished, made, bad, skipped, later, unflushed;
+    u32 finished, made, reused, bad, skipped, later, unflushed;
 };
 
-// Compute pipelines are made first (dispatches wait until theirs are made), then graphics pipelines (draws
-// skip what isn't made, showing stale memory meanwhile): a phase each, with the same steps.
+// Dispatched compute pipelines are made first (dispatches wait until theirs are made), then drawn graphics
+// pipelines (draws skip what isn't made, showing stale memory meanwhile): a phase each, with the same steps.
 struct Warmup {
     bool graphics;         // the phase running
-    BookPipeline* entries; // compute pipelines, in the order handed out (list order)
-    BookRecipe* recipes;   // graphics pipelines, the same
+    BookPipeline* entries; // compute pipelines for the active sub-pass (list order)
+    BookRecipe* recipes;   // graphics pipelines for the active sub-pass (list order)
     WarmCounts counts[2];  // compute, graphics
-    u32 dispatched, dispatched_done; // compute: known-dispatched pipelines handed to helpers and finished
     // Compute pipelines earlier runs dispatched whose compile went past the helpers' commit cap: the title
     // makes them anyway, in its own process mid-frame, so they are tried again after the others, one at a
-    // time without the cap (their indices into `entries`). `solo` set during that pass.
-    u32* again;
+    // time without the cap. `solo` set during that pass.
+    BookPipeline* again;
     u32 again_count;
     bool solo;
     // Translating the programs this generation's shader cache lacks, before any pipeline is made.
@@ -175,12 +177,10 @@ static void on_done(void* context, u32 index, WarmStatus status, u32 ms) {
     }
     if (status == WARM_TOO_MUCH_MEMORY && !w->graphics && !w->solo && w->again &&
         (w->entries[index].flags & BOOK_DISPATCHED)) {
-        w->again[w->again_count++] = index; // not finished: the solo pass makes it
+        w->again[w->again_count++] = w->entries[index]; // not finished: the solo pass makes it
         return;
     }
     c.finished++;
-    if (!w->graphics && (w->entries[index].flags & BOOK_DISPATCHED))
-        w->dispatched_done++;
     if (status == WARM_MADE) {
         c.made++; // kept in the pipeline store by the helper
         pipeline_store_note(id);
@@ -200,8 +200,10 @@ static void on_done(void* context, u32 index, WarmStatus status, u32 ms) {
         // The helper's device was lost or out of memory: nothing known about the pipeline, tried again
         // next run (a new helper goes on with the rest).
         if (c.later++ == 0)
-            LOG_W("gpu", "pipeline warm-up: a helper process lost its device or ran out of memory; its "
-                         "pipeline is tried again next run");
+            LOG_W("gpu",
+                  "pipeline warm-up: a helper process lost its device or ran out of memory on %016llx "
+                  "(program %016llx); its pipeline is tried again next run",
+                  (unsigned long long)id, (unsigned long long)program);
     } else if (status == WARM_NO_PROGRAM) {
         // Not in the shader cache (deleted, or never stored): the title translates it again, and later
         // runs try again.
@@ -256,10 +258,10 @@ static bool on_tick(void* context) {
             w->title_finished = progress;
         }
     }
-    // Translating compute programs and making compute pipelines earlier runs dispatched aren't cut short:
-    // the title's dispatches wait for them (and large ones can exceed title GPU watchdogs). Graphics
-    // programs and undispatched compute pipelines are cut off at WARM_TITLE_WAIT_MS and continue next run.
-    bool must_finish = !w->graphics && (w->translating || w->dispatched_done < w->dispatched);
+    // Translating compute programs and making dispatched compute pipelines aren't cut short: the title's
+    // dispatches wait for them (and large ones can exceed title GPU watchdogs). Graphics pipelines are cut
+    // off at WARM_TITLE_WAIT_MS and continue next run.
+    bool must_finish = !w->graphics && (w->translating || w->counts[0].finished < w->counts[0].count);
     if (!must_finish && !w->out_of_time && elapsed_ms(w) >= WARM_TITLE_WAIT_MS) {
         w->out_of_time = true;
         LOG_I("gpu", "pipeline warm-up: the title starts after %u s; the rest waits for the next run",
@@ -533,12 +535,10 @@ static const D3D12_SHADER_BYTECODE* recipe_geometry(const BookRecipe& r, bool* n
 
 // Writes the helpers' list of the phase's first `count` pipelines (w->entries or w->recipes, `geometry` per
 // recipe) to w->list_path, with the root signatures from the book (which only grows: what was ordered is
-// there). `*dispatched` counts the compute pipelines earlier runs dispatched. False, logged, if it can't be
-// written.
+// there). False, logged, if it can't be written.
 static bool write_phase_list(Warmup* w, ID3D12Device* device, const D3D12_SHADER_BYTECODE* const* geometry,
-                             u32 count, u32* dispatched) {
+                             u32 count) {
     const char* kind = w->graphics ? "graphics" : "compute";
-    *dispatched = 0;
     _snwprintf(w->list_path, MAX_PATH, L"%swarm.%lu.list", shader_cache_folder(), GetCurrentProcessId());
     w->list_path[MAX_PATH - 1] = 0;
     WarmListEntry* list = count ? (WarmListEntry*)calloc(count, sizeof(WarmListEntry)) : nullptr;
@@ -555,7 +555,6 @@ static bool write_phase_list(Warmup* w, ID3D12Device* device, const D3D12_SHADER
             const BookPipeline& p = w->entries[i];
             const BookSignature* s = book_find_signature(book, p.signature);
             e = {book_entry_id(p), p.program, p.code_size, book->blobs.data + s->offset, s->size};
-            *dispatched += (p.flags & BOOK_DISPATCHED) != 0;
             continue;
         }
         const BookRecipe& r = w->recipes[i];
@@ -584,19 +583,87 @@ static bool write_phase_list(Warmup* w, ID3D12Device* device, const D3D12_SHADER
     return listed;
 }
 
-// Makes the `count` pipelines of w->list_path in up to `processes` helpers, each held to `commit_limit` of
-// compile commit (0: uncapped); outcomes go to on_done. Deletes the list after.
-static void run_pool(Warmup* w, const wchar_t* exe_path, u32 count, u32 processes, u64 commit_limit) {
+// Checks whether the shared pipeline store already holds a kept blob for compute pipeline `p` whose
+// PipelineDigest matches this generation's DXIL and root signature. Also returns the program's DXIL byte
+// size in `*out_dxil_bytes` (when non-null and present in the shader cache).
+static bool pipeline_store_matches_compute(const BookPipeline& p, const PipelineBook* book,
+                                           u64* out_dxil_bytes) {
+    if (out_dxil_bytes)
+        *out_dxil_bytes = 0;
+    const BookSignature* s = book_find_signature(book, p.signature);
+    if (!s)
+        return false;
+    ShaderBinary bin = {};
+    if (!shader_cache_load(p.program, p.code_size, &bin))
+        return false;
+    if (out_dxil_bytes)
+        *out_dxil_bytes = bin.dxil_size;
+    u64 id = book_entry_id(p);
+    bool match = false;
+    u64 kept[PIPELINE_DIGEST_PARTS];
+    if (pipeline_store_read_digest(id, kept)) {
+        u64 dxil_h = pipeline_digest_hash(bin.dxil, bin.dxil_size);
+        u64 sig_h = pipeline_digest_hash(book->blobs.data + s->offset, s->size);
+        match = kept[0] == dxil_h && kept[PIPELINE_DIGEST_SIGNATURE] == sig_h;
+    }
+    shader_binary_free(&bin);
+    return match;
+}
+
+// Same for graphics/mesh recipe `r`. `rect_gs` is optional (checked when provided).
+static bool pipeline_store_matches_recipe(const BookRecipe& r, const D3D12_SHADER_BYTECODE* rect_gs,
+                                          const PipelineBook* book, u64* out_dxil_bytes) {
+    if (out_dxil_bytes)
+        *out_dxil_bytes = 0;
+    const BookSignature* s = book_find_signature(book, r.signature);
+    if (!s)
+        return false;
+    ShaderBinary first = {};
+    if (!shader_cache_load(r.programs[0], r.code_sizes[0], &first))
+        return false;
+    ShaderBinary pixel = {};
+    bool has_ps = r.programs[1] != 0;
+    if (has_ps && !shader_cache_load(r.programs[1], r.code_sizes[1], &pixel)) {
+        shader_binary_free(&first);
+        return false;
+    }
+    if (out_dxil_bytes)
+        *out_dxil_bytes = first.dxil_size + (has_ps ? pixel.dxil_size : 0);
+    u64 id = book_recipe_id(r);
+    bool match = false;
+    u64 kept[PIPELINE_DIGEST_PARTS];
+    if (pipeline_store_read_digest(id, kept)) {
+        u64 h0 = first.dxil_size ? pipeline_digest_bytes(first.dxil, first.dxil_size, 1) : 0;
+        u64 h1 = (has_ps && pixel.dxil_size) ? pipeline_digest_bytes(pixel.dxil, pixel.dxil_size, 1) : 0;
+        u64 sig_h = pipeline_digest_hash(book->blobs.data + s->offset, s->size);
+        match = kept[0] == h0 && kept[1] == h1 && kept[PIPELINE_DIGEST_SIGNATURE] == sig_h;
+        if (match && rect_gs && rect_gs->BytecodeLength) {
+            u64 h2 = pipeline_digest_bytes(rect_gs->pShaderBytecode, rect_gs->BytecodeLength, 1);
+            match = kept[2] == h2;
+        }
+    }
+    shader_binary_free(&pixel);
+    shader_binary_free(&first);
+    return match;
+}
+
+// Makes the `count` pipelines of w->list_path in up to `processes` helpers (`helper_threads` workers each),
+// each held to `commit_limit` of compile commit (0: uncapped); outcomes go to on_done. Deletes the list
+// after.
+static void run_pool(Warmup* w, const wchar_t* exe_path, u32 count, u32 processes, u32 helper_threads,
+                     u32 batch, u64 commit_limit) {
     WarmPool pool = {};
     pool.exe = exe_path;
     pool.list = w->list_path;
     pool.count = count;
     pool.processes = processes;
-    pool.batch = WARM_BATCH;
+    pool.helper_threads = helper_threads;
+    pool.batch = batch;
     pool.silence_ms = WARM_SILENCE_MS;
     pool.commit_headroom = WARM_COMMIT_HEADROOM;
     pool.compile_commit_limit = commit_limit;
     pool.recycle_ms = WARM_RECYCLE_MS;
+    pool.stop_drain_ms = WARM_STOP_DRAIN_MS;
     pool.done = on_done;
     pool.tick = on_tick;
     pool.unflushed = on_unflushed;
@@ -606,8 +673,25 @@ static void run_pool(Warmup* w, const wchar_t* exe_path, u32 count, u32 processe
     DeleteFileW(w->list_path);
 }
 
+struct HeavySortItem {
+    u32 index;
+    u32 driver_ms;
+    u64 dxil_bytes;
+};
+
+static int compare_heavy_desc(const void* a, const void* b) {
+    const HeavySortItem* x = (const HeavySortItem*)a;
+    const HeavySortItem* y = (const HeavySortItem*)b;
+    if (x->driver_ms != y->driver_ms)
+        return x->driver_ms > y->driver_ms ? -1 : 1;
+    if (x->dxil_bytes != y->dxil_bytes)
+        return x->dxil_bytes > y->dxil_bytes ? -1 : 1;
+    return x->index < y->index ? -1 : x->index > y->index ? 1 : 0;
+}
+
 // Runs the phase w->graphics names over its `count` pipelines (of `recorded` in the book): programs
-// provided, the list written, the helpers run. False when the window was closed.
+// provided, content-addressed store checked for unchanged DXIL, then partitioned into a light multi-threaded
+// tier (< 128 KiB DXIL & < 1 s) and a heavy isolated tier (>= 128 KiB DXIL or >= 1 s). False when closed.
 static bool run_phase(Warmup* w, ID3D12Device* device, const wchar_t* exe_path, u32 count, u32 recorded) {
     bool quit = false;
     count = provide_programs(w, count, &quit);
@@ -637,77 +721,190 @@ static bool run_phase(Warmup* w, ID3D12Device* device, const wchar_t* exe_path, 
         count = kept;
     }
 
-    u32 dispatched = 0;
-    bool listed = write_phase_list(w, device, geometry, count, &dispatched);
-    free(geometry);
-    if (!listed)
+    if (!count) {
+        free(geometry);
         return !w->closed;
+    }
 
-    // As many helpers as shader workers: nothing else runs before the title. At most one per
-    // WARM_MEMORY_PER_HELPER of the RAM available now, less a quarter of all RAM kept for the system and
-    // other programs: the longest go first, so the first helpers all start on the largest pipelines together,
-    // and the memory check only holds back helpers not started yet.
+    // Content-addressed digest filter (cross-generation reuse of unchanged DXIL) + light/heavy split.
+    u32* light_idx = (u32*)malloc((usize)count * sizeof(u32));
+    HeavySortItem* heavy_items = (HeavySortItem*)malloc((usize)count * sizeof(HeavySortItem));
+    u32 light_count = 0, heavy_count = 0, reused = 0;
+    if (!light_idx || !heavy_items) {
+        free(light_idx);
+        free(heavy_items);
+        free(geometry);
+        return !w->closed;
+    }
+    const PipelineBook* book = pipeline_book_hold();
+    for (u32 i = 0; i < count; i++) {
+        u64 dxil_bytes = 0;
+        bool matched = false;
+        u32 driver_ms = 0;
+        if (!w->graphics) {
+            matched = pipeline_store_matches_compute(w->entries[i], book, &dxil_bytes);
+            driver_ms = w->entries[i].driver_ms;
+        } else {
+            const D3D12_SHADER_BYTECODE* gs = geometry ? geometry[i] : nullptr;
+            matched = pipeline_store_matches_recipe(w->recipes[i], gs, book, &dxil_bytes);
+            driver_ms = w->recipes[i].driver_ms;
+        }
+        if (matched) {
+            reused++;
+            continue;
+        }
+        if (dxil_bytes >= WARM_HEAVY_DXIL_BYTES || driver_ms >= WARM_HEAVY_DRIVER_MS)
+            heavy_items[heavy_count++] = {i, driver_ms, dxil_bytes};
+        else
+            light_idx[light_count++] = i;
+    }
+    pipeline_book_release();
+
+    w->counts[w->graphics].reused += reused;
+    u32 to_compile = light_count + heavy_count;
+    if (!to_compile) {
+        if (reused)
+            LOG_I("gpu",
+                  "pipeline warm-up: all %u %s pipelines reused from content-addressed pipeline store (0 "
+                  "compiled)",
+                  reused, w->graphics ? "graphics" : "compute");
+        free(light_idx);
+        free(heavy_items);
+        free(geometry);
+        return !w->closed;
+    }
+    if (heavy_count > 1)
+        qsort(heavy_items, heavy_count, sizeof(HeavySortItem), compare_heavy_desc);
+
+    // Snapshot original arrays before rewriting w->entries / w->recipes per sub-pass.
+    BookPipeline* orig_entries = nullptr;
+    BookRecipe* orig_recipes = nullptr;
+    const D3D12_SHADER_BYTECODE** sub_geometry = nullptr;
+    if (!w->graphics) {
+        orig_entries = (BookPipeline*)malloc((usize)count * sizeof(BookPipeline));
+        if (orig_entries)
+            memcpy(orig_entries, w->entries, (usize)count * sizeof(BookPipeline));
+    } else {
+        orig_recipes = (BookRecipe*)malloc((usize)count * sizeof(BookRecipe));
+        sub_geometry = (const D3D12_SHADER_BYTECODE**)calloc((usize)count + 1, sizeof(void*));
+        if (orig_recipes)
+            memcpy(orig_recipes, w->recipes, (usize)count * sizeof(BookRecipe));
+    }
+    if ((!w->graphics && !orig_entries) || (w->graphics && (!orig_recipes || !sub_geometry))) {
+        free(orig_entries);
+        free(orig_recipes);
+        free(sub_geometry);
+        free(light_idx);
+        free(heavy_items);
+        free(geometry);
+        return !w->closed;
+    }
+
     ShaderSchedule schedule = shader_programs_schedule();
-    u32 processes = schedule.workers;
+    u64 spare_phys = 0;
     MEMORYSTATUSEX memory = {sizeof(memory)};
     if (GlobalMemoryStatusEx(&memory)) {
         u64 reserve = memory.ullTotalPhys / 4;
-        u64 spare = memory.ullAvailPhys > reserve ? memory.ullAvailPhys - reserve : 0;
-        if (spare / WARM_MEMORY_PER_HELPER < processes)
-            processes = (u32)(spare / WARM_MEMORY_PER_HELPER);
+        spare_phys = memory.ullAvailPhys > reserve ? memory.ullAvailPhys - reserve : 0;
+    } else {
+        spare_phys = GiB(8);
     }
-    if (processes > count)
-        processes = count;
-    if (processes == 0)
-        processes = 1;
+
+    // Light tier: multi-threaded small-PSO helper(s) sharing one D3D12 device and root-sig cache.
+    u32 max_light_threads = schedule.workers < 8 ? schedule.workers : 8;
+    if (max_light_threads == 0)
+        max_light_threads = 1;
+    u32 light_procs = (light_count >= 32 && max_light_threads >= 4) ? 2u : 1u;
+    if (spare_phys / WARM_MEMORY_PER_HELPER_LIGHT < light_procs)
+        light_procs = (u32)(spare_phys / WARM_MEMORY_PER_HELPER_LIGHT);
+    if (light_procs == 0)
+        light_procs = 1;
+    if (light_procs > light_count && light_count)
+        light_procs = light_count;
+    u32 light_threads = max_light_threads / light_procs;
+    if (light_threads == 0)
+        light_threads = 1;
+    if (light_threads > 6)
+        light_threads = 6;
+    if (light_count && light_threads > (light_count + light_procs - 1) / light_procs)
+        light_threads = (light_count + light_procs - 1) / light_procs;
+
+    // Heavy tier: 2-3 isolated single-threaded helpers for >= 128 KiB DXIL or >= 1 s shaders.
+    u32 heavy_procs = schedule.workers < 3 ? schedule.workers : 3;
+    if (spare_phys / WARM_MEMORY_PER_HELPER_HEAVY < heavy_procs)
+        heavy_procs = (u32)(spare_phys / WARM_MEMORY_PER_HELPER_HEAVY);
+    if (heavy_procs == 0)
+        heavy_procs = 1;
+    if (heavy_count && heavy_procs > heavy_count)
+        heavy_procs = heavy_count;
+
     if (!w->graphics) {
-        w->dispatched = dispatched;
-        w->dispatched_done = 0;
-        w->again = (u32*)malloc(((usize)count + 1) * sizeof(u32));
+        w->again = (BookPipeline*)malloc(((usize)to_compile + 1) * sizeof(BookPipeline));
         w->again_count = 0;
     }
-    w->counts[w->graphics].count = count;
-    if (w->graphics)
-        LOG_I("gpu",
-              "pipeline warm-up: making %u of %u recorded graphics pipelines for this driver in %u helper "
-              "processes",
-              count, recorded, processes);
-    else
-        LOG_I("gpu",
-              "pipeline warm-up: making %u of %u recorded compute pipelines (%u dispatched before) for this "
-              "driver in %u helper processes",
-              count, recorded, dispatched, processes);
-    run_pool(w, exe_path, count, processes, WARM_COMPILE_COMMIT_LIMIT);
+    w->counts[w->graphics].count = to_compile;
+    LOG_I("gpu",
+          "pipeline warm-up: %s phase (%u recorded) — %u reused from store, %u light (<128 KiB, <1s) in "
+          "%ux%u threads, %u heavy (>=128 KiB or >=1s) in %u isolated helpers",
+          w->graphics ? "graphics" : "compute", recorded, reused, light_count, light_procs, light_threads,
+          heavy_count, heavy_procs);
 
-    // The dispatched pipelines past the cap: one helper makes them one at a time, uncapped (the commit
-    // headroom still holds it back while the system lacks the commit).
-    if (w->again_count && !w->closed) {
+    // Sub-pass 1: Light/small PSOs first (fast multi-threaded completion).
+    if (light_count && !w->closed && (!w->out_of_time || !w->graphics)) {
+        for (u32 k = 0; k < light_count; k++) {
+            u32 src = light_idx[k];
+            if (!w->graphics) {
+                w->entries[k] = orig_entries[src];
+            } else {
+                w->recipes[k] = orig_recipes[src];
+                sub_geometry[k] = geometry[src];
+            }
+        }
+        if (write_phase_list(w, device, w->graphics ? sub_geometry : nullptr, light_count))
+            run_pool(w, exe_path, light_count, light_procs, light_threads, WARM_BATCH_LIGHT,
+                     WARM_COMPILE_COMMIT_LIMIT);
+    }
+
+    // Sub-pass 2: Heavy PSOs in isolated single-threaded helpers (slowest/largest first).
+    if (heavy_count && !w->closed && (!w->out_of_time || !w->graphics)) {
+        for (u32 k = 0; k < heavy_count; k++) {
+            u32 src = heavy_items[k].index;
+            if (!w->graphics) {
+                w->entries[k] = orig_entries[src];
+            } else {
+                w->recipes[k] = orig_recipes[src];
+                sub_geometry[k] = geometry[src];
+            }
+        }
+        if (write_phase_list(w, device, w->graphics ? sub_geometry : nullptr, heavy_count))
+            run_pool(w, exe_path, heavy_count, heavy_procs, 1, WARM_BATCH_HEAVY, WARM_COMPILE_COMMIT_LIMIT);
+    }
+
+    // Sub-pass 3: Dispatched compute pipelines past the 3 GiB cap: one helper, one at a time, uncapped.
+    if (!w->graphics && w->again_count && !w->closed) {
         u32 n = w->again_count;
         for (u32 k = 0; k < n; k++)
-            w->entries[k] = w->entries[w->again[k]];
+            w->entries[k] = w->again[k];
         LOG_I("gpu",
               "pipeline warm-up: %u compute pipeline(s) the title dispatched went past the helpers' commit cap; "
               "made again one at a time without it",
               n);
         w->solo = true;
-        if (write_phase_list(w, device, nullptr, n, &dispatched))
-            run_pool(w, exe_path, n, 1, 0);
+        if (write_phase_list(w, device, nullptr, n))
+            run_pool(w, exe_path, n, 1, 1, WARM_BATCH_HEAVY, 0);
         w->solo = false;
     }
+
     free(w->again);
     w->again = nullptr;
     w->again_count = 0;
+    free(orig_entries);
+    free(orig_recipes);
+    free(sub_geometry);
+    free(light_idx);
+    free(heavy_items);
+    free(geometry);
     return !w->closed;
-}
-
-static int compare_untimed_size(const void* a, const void* b) {
-    const BookPipeline* x = (const BookPipeline*)a;
-    const BookPipeline* y = (const BookPipeline*)b;
-    if (x->code_size != y->code_size)
-        return x->code_size < y->code_size ? -1 : 1;
-    if (x->identity != y->identity)
-        return x->identity < y->identity ? -1 : 1;
-    return x->signature < y->signature ? -1 : x->signature > y->signature;
 }
 
 void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path) {
@@ -739,35 +936,45 @@ void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path) {
     w.display_name = display_name && display_name[0] ? display_name : L"sludgemu";
     const PipelineBook* book = pipeline_book_hold();
     u32 recorded = book->pipelines.count, recorded_recipes = book->recipes.count;
-    // Made: the pipeline store holds them (besides the failures the warm log lists, never tried again).
+    u32 recorded_dispatched = 0, undispatched_deferred = 0;
+    // Fast-skip entries whose program is already in this generation's shader cache AND whose kept blob in
+    // the shared pipeline store matches this generation's exact PipelineDigest.
     for (u32 i = 0; i < recorded; i++) {
-        u64 id = book_entry_id(book->pipelines[i]);
-        if (pipeline_store_has(id))
+        const BookPipeline& p = book->pipelines[i];
+        if (!(p.flags & BOOK_DISPATCHED)) {
+            undispatched_deferred++;
+            continue;
+        }
+        recorded_dispatched++;
+        u64 id = book_entry_id(p);
+        if (p.program && shader_cache_has(p.program, p.code_size) &&
+            pipeline_store_matches_compute(p, book, nullptr))
             done.ids.push(id);
     }
     for (u32 i = 0; i < recorded_recipes; i++) {
-        u64 id = book_recipe_id(book->recipes[i]);
-        if (pipeline_store_has(id))
+        const BookRecipe& r = book->recipes[i];
+        u64 id = book_recipe_id(r);
+        if (r.programs[0] && shader_cache_has(r.programs[0], r.code_sizes[0]) &&
+            (!r.programs[1] || shader_cache_has(r.programs[1], r.code_sizes[1])) &&
+            pipeline_store_matches_recipe(r, nullptr, book, nullptr))
             done.ids.push(id);
     }
     warm_set_sort(&done);
     u32* order =
         (u32*)malloc(((usize)(recorded > recorded_recipes ? recorded : recorded_recipes) + 1) * sizeof(u32));
-    u32 ordered = order ? book_warm_order(book, &done, order) : 0;
+    u32 raw_ordered = order ? book_warm_order(book, &done, order) : 0;
+    // Warm only compute pipelines earlier runs dispatched so drawn graphics pipelines get time within the
+    // warm-up budget (undispatched compute pipelines compile lazily on first use).
+    u32 ordered = 0;
+    for (u32 i = 0; i < raw_ordered; i++) {
+        if (book->pipelines[order[i]].flags & BOOK_DISPATCHED)
+            order[ordered++] = order[i];
+    }
     w.entries = (BookPipeline*)malloc(((usize)ordered + 1) * sizeof(BookPipeline));
     if (!w.entries)
         ordered = 0;
     for (u32 i = 0; i < ordered; i++)
         w.entries[i] = book->pipelines[order[i]];
-    // Keep dispatched and previously timed compute pipelines in book_warm_order; sort the trailing
-    // undispatched untimed slice smallest-first so thousands of fast shaders aren't trapped behind
-    // huge undispatched shaders.
-    u32 untimed = 0;
-    while (untimed < ordered &&
-           ((w.entries[untimed].flags & BOOK_DISPATCHED) || w.entries[untimed].driver_ms != 0))
-        untimed++;
-    if (ordered - untimed > 1)
-        qsort(w.entries + untimed, ordered - untimed, sizeof(BookPipeline), compare_untimed_size);
     u32 ordered_recipes = order ? book_recipe_warm_order(book, &done, order) : 0;
     w.recipes = (BookRecipe*)malloc(((usize)ordered_recipes + 1) * sizeof(BookRecipe));
     if (!w.recipes)
@@ -778,15 +985,20 @@ void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path) {
     free(order);
     done.ids.release();
     if (!ordered && !ordered_recipes) {
-        if (recorded || recorded_recipes)
+        if (recorded_dispatched || recorded_recipes)
             LOG_I("gpu",
-                  "pipeline warm-up: all %u recorded compute and %u graphics pipelines are made for this "
-                  "driver",
-                  recorded, recorded_recipes);
+                  "pipeline warm-up: all %u dispatched compute (%u undispatched deferred) and %u drawn "
+                  "graphics pipelines are already cached for this driver",
+                  recorded_dispatched, undispatched_deferred, recorded_recipes);
         free(w.entries);
         free(w.recipes);
         return; // the warm log stays open: the title's process notes the pipelines it makes
     }
+    if (undispatched_deferred)
+        LOG_I("gpu",
+              "pipeline warm-up: %u dispatched compute (%u undispatched deferred until used) and %u drawn "
+              "graphics pipelines to check/warm",
+              ordered, undispatched_deferred, ordered_recipes);
 
     QueryPerformanceFrequency(&w.frequency);
     QueryPerformanceCounter(&w.start);
@@ -794,8 +1006,8 @@ void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path) {
     w.window = create_window();
     bool open = true;
     if (ordered)
-        open = run_phase(&w, device, exe_path, ordered, recorded);
-    // Graphics pipelines in the time left: what isn't made goes on in the next run's warm-up.
+        open = run_phase(&w, device, exe_path, ordered, recorded_dispatched);
+    // Graphics pipelines immediately after dispatched compute: what isn't made goes on in the next run.
     if (open && ordered_recipes && !w.out_of_time) {
         w.graphics = true;
         open = run_phase(&w, device, exe_path, ordered_recipes, recorded_recipes);
@@ -807,14 +1019,15 @@ void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path) {
     free(w.recipes);
     const WarmCounts& c = w.counts[0];
     const WarmCounts& g = w.counts[1];
-    if (c.count || c.skipped || g.count || g.skipped)
+    if (c.count || c.reused || c.skipped || g.count || g.reused || g.skipped)
         LOG_I(
             "gpu",
-            "pipeline warm-up: compute pipelines %u made, %u failed, %u skipped (no program to make them "
-            "from), %u for next run (device lost or out of memory), %u left; graphics pipelines %u made, %u "
-            "failed, %u skipped, %u for next run, %u left (%u not started); %.1f s",
-            c.made, c.bad, c.skipped, c.later, c.count - c.finished, g.made, g.bad, g.skipped, g.later,
-            g.count - g.finished, w.graphics ? 0 : ordered_recipes, (f64)elapsed_ms(&w) / 1000.0);
+            "pipeline warm-up: compute %u made (%u reused), %u failed, %u skipped, %u for next run, %u left; "
+            "graphics %u made (%u reused), %u failed, %u skipped, %u for next run, %u left (%u not started); "
+            "%.1f s",
+            c.made, c.reused, c.bad, c.skipped, c.later, c.count - c.finished, g.made, g.reused, g.bad,
+            g.skipped, g.later, g.count - g.finished, w.graphics ? 0 : ordered_recipes,
+            (f64)elapsed_ms(&w) / 1000.0);
     if (c.unflushed || g.unflushed)
         LOG_I("gpu",
               "pipeline warm-up: dropped %u compute and %u graphics unflushed cache-key stubs from terminated "

@@ -14,6 +14,7 @@
 #include "hle/d3d12/command_list.h"
 #include "hle/d3d12/views.h"
 
+#include <intrin.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -101,6 +102,10 @@ bool list_cpu_descriptor(u64 handle, u32 count, D3D12_CPU_DESCRIPTOR_HANDLE* out
     DescriptorSlot slot;
     if (!console_descriptor_slots(handle, count, &slot))
         return false;
+    if (count == 1) {
+        console_descriptor_cpu_handle(slot, out);
+        return true;
+    }
     *out = slot.cpu;
     return true;
 }
@@ -264,30 +269,15 @@ static bool list_note_table(ConsoleCommandList* self, ConsoleDescriptorHeap* hea
 static u32 list_place_table(ConsoleCommandList* self, ConsoleDescriptorHeap* heap, u32 first, u32 count) {
     if (first + count <= heap->identity_count)
         return first;
+    if (!self->relocation_gen)
+        self->relocation_gen = 1;
     ConsoleCommandList::Relocation& r = self->relocations[first % ARRAY_COUNT(self->relocations)];
-    if (r.heap == heap && r.first == first && r.count == count)
+    if (r.gen == self->relocation_gen && r.heap == heap && r.first == first && r.count == count)
         return r.desktop_first;
     u32 desktop_first = console_descriptor_place(heap, self->allocator, first, count);
     if (desktop_first != ~0u)
-        r = {heap, first, count, desktop_first};
+        r = {heap, first, count, desktop_first, self->relocation_gen};
     return desktop_first;
-}
-
-// Descriptors a table covers by its ranges. Unbounded ranges are taken as reaching a little way:
-// a bindless table can be huge, and the title copies what it uses near the start.
-#define UNBOUNDED_TABLE_EXTENT 64
-
-static u32 table_extent(const ConsoleRootParameter& p) {
-    u32 extent = 0;
-    u32 next = 0;
-    for (u32 r = 0; r < p.range_count; r++) {
-        u32 offset = p.ranges[r].offset == ~0u ? next : p.ranges[r].offset;
-        u32 end = p.ranges[r].count == ~0u ? offset + UNBOUNDED_TABLE_EXTENT : offset + p.ranges[r].count;
-        next = end;
-        if (end > extent)
-            extent = end;
-    }
-    return extent;
 }
 
 // The slots of table parameter `index` the pipeline's programs read: what they load from, when that
@@ -340,6 +330,38 @@ static void add_view(UserData* u, s8 parameter, bool unordered, u64 address) {
         u->views[u->view_count++] = {(u8)parameter, unordered, address};
 }
 
+static u32 resolve_root_table(ConsoleCommandList* self, const ConsoleRootSignature* rs, u32 param, u64 v,
+                              bool dump_notes) {
+    const ConsoleRootParameter& p = rs->layout.parameters[param];
+    ConsoleDescriptorHeap* heap = self->state.heaps[p.sampler_table ? 1 : 0];
+    u32 extent = table_reach(self->state.pipeline, param, rs->table_extent[param]);
+    u32 desktop_first = heap ? list_place_table(self, heap, (u32)v, extent) : ~0u;
+    if (desktop_first != ~0u) {
+        if (list_note_table(self, heap, (u32)v, extent, desktop_first) &&
+            (desktop_first != (u32)v || !heap->written))
+            console_descriptor_mirror(heap, (u32)v, extent, desktop_first);
+        if (dump_notes && !p.sampler_table && frame_dump_armed())
+            note_dump_table(self, heap, (u32)v, extent);
+    } else {
+        LOG_W_ONCE("d3d12", "descriptor table at slot %llu has no shader-visible place", v);
+        desktop_first = 0;
+    }
+    return desktop_first *
+           (p.sampler_table ? CONSOLE_DESCRIPTOR_SIZE_SAMPLER : CONSOLE_DESCRIPTOR_SIZE_RESOURCE);
+}
+
+static void emit_root_view(ID3D12GraphicsCommandList8* l, bool graphics, u8 parameter, bool unordered,
+                           u64 address) {
+    if (graphics && unordered)
+        l->SetGraphicsRootUnorderedAccessView(parameter, address);
+    else if (graphics)
+        l->SetGraphicsRootShaderResourceView(parameter, address);
+    else if (unordered)
+        l->SetComputeRootUnorderedAccessView(parameter, address);
+    else
+        l->SetComputeRootShaderResourceView(parameter, address);
+}
+
 void list_build_user_data(ConsoleCommandList* self, bool graphics, UserData* out) {
     const RootArgs& args = graphics ? self->state.graphics : self->state.compute;
     const ConsoleRootSignature* rs = args.signature;
@@ -348,8 +370,10 @@ void list_build_user_data(ConsoleCommandList* self, bool graphics, UserData* out
     out->view_count = 0;
     if (!out->valid)
         return;
-    out->image_dwords = rs->user_dwords;
-    memset(out->image, 0, sizeof(out->image));
+    u32 dwords = rs->user_dwords <= ARRAY_COUNT(out->image) ? rs->user_dwords : (u32)ARRAY_COUNT(out->image);
+    out->image_dwords = (u8)dwords;
+    if (dwords)
+        memset(out->image, 0, (usize)dwords * sizeof(u32));
     // Compute shaders find root parameters lower than graphics ones.
     u32 shift = graphics ? 0 : CONSOLE_FIRST_ROOT_SGPR_GRAPHICS - CONSOLE_FIRST_ROOT_SGPR_COMPUTE;
     const D3D12_ROOT_SIGNATURE_DESC1* desc = rs->desc;
@@ -360,22 +384,9 @@ void list_build_user_data(ConsoleCommandList* self, bool graphics, UserData* out
         case ROOT_ARG_NONE:
             break;
         case ROOT_ARG_TABLE: {
-            const ConsoleRootParameter& p = rs->layout.parameters[i];
-            ConsoleDescriptorHeap* heap = self->state.heaps[p.sampler_table ? 1 : 0];
-            u32 extent = table_reach(self->state.pipeline, i, table_extent(p));
-            u32 desktop_first = heap ? list_place_table(self, heap, (u32)v, extent) : ~0u;
-            if (desktop_first != ~0u) {
-                if (list_note_table(self, heap, (u32)v, extent, desktop_first))
-                    console_descriptor_mirror(heap, (u32)v, extent, desktop_first);
-                if (!p.sampler_table && frame_dump_armed())
-                    note_dump_table(self, heap, (u32)v, extent);
-            } else {
-                LOG_W_ONCE("d3d12", "descriptor table at slot %llu has no shader-visible place", v);
-                desktop_first = 0;
-            }
+            u32 val = resolve_root_table(self, rs, i, v, true);
             if (sgpr < ARRAY_COUNT(out->image))
-                out->image[sgpr] = desktop_first * (p.sampler_table ? CONSOLE_DESCRIPTOR_SIZE_SAMPLER
-                                                                    : CONSOLE_DESCRIPTOR_SIZE_RESOURCE);
+                out->image[sgpr] = val;
             break;
         }
         case ROOT_ARG_CONSTANTS: {
@@ -408,29 +419,134 @@ void list_emit_user_data(ID3D12GraphicsCommandList8* l, bool graphics, const Use
         return;
     for (u32 i = 0; i < u.view_count; i++) {
         const UserData::View& v = u.views[i];
-        if (graphics && v.unordered)
-            l->SetGraphicsRootUnorderedAccessView(v.parameter, v.address);
-        else if (graphics)
-            l->SetGraphicsRootShaderResourceView(v.parameter, v.address);
-        else if (v.unordered)
-            l->SetComputeRootUnorderedAccessView(v.parameter, v.address);
-        else
-            l->SetComputeRootShaderResourceView(v.parameter, v.address);
+        emit_root_view(l, graphics, v.parameter, v.unordered, v.address);
     }
-    graphics ? l->SetGraphicsRoot32BitConstants(0, u.image_dwords, u.image, 0)
-             : l->SetComputeRoot32BitConstants(0, u.image_dwords, u.image, 0);
+    if (u.image_dwords)
+        graphics ? l->SetGraphicsRoot32BitConstants(0, u.image_dwords, u.image, 0)
+                 : l->SetComputeRoot32BitConstants(0, u.image_dwords, u.image, 0);
+}
+
+static u32 ctz64(u64 x) {
+    unsigned long idx = 0;
+    _BitScanForward64(&idx, x);
+    return (u32)idx;
 }
 
 void list_flush_user_data(ConsoleCommandList* self, bool graphics) {
-    const ConsoleRootSignature* rs =
-        graphics ? self->state.graphics.signature : self->state.compute.signature;
-    if (!rs || !rs->desktop || !self->state.user_data_dirty[graphics ? 0 : 1])
+    u32 g = graphics ? 0 : 1;
+    ListState& s = self->state;
+    const RootArgs& args = graphics ? s.graphics : s.compute;
+    const ConsoleRootSignature* rs = args.signature;
+    if (!rs || !rs->desktop || !s.user_data_dirty[g])
         return;
-    self->state.user_data_dirty[graphics ? 0 : 1] = false;
+    u64 dirty = s.root_dirty_mask[g];
+    s.user_data_dirty[g] = false;
+    s.root_dirty_mask[g] = 0;
     u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
-    UserData u;
-    list_build_user_data(self, graphics, &u);
-    list_emit_user_data(self->desktop, graphics, u);
+    UserData& emitted = s.emitted_user_data[g];
+    if (emitted.valid && dirty != ~0ull && !frame_dump_armed()) {
+        if (s.emitted_table_pso[g] != s.pipeline) {
+            u64 tm = rs->table_param_mask & ~dirty;
+            while (tm) {
+                u32 i = ctz64(tm);
+                tm &= tm - 1;
+                if (args.kind[i] == ROOT_ARG_TABLE &&
+                    table_reach(s.emitted_table_pso[g], i, rs->table_extent[i]) !=
+                        table_reach(s.pipeline, i, rs->table_extent[i]))
+                    dirty |= 1ull << i;
+            }
+            s.emitted_table_pso[g] = s.pipeline;
+        }
+        const D3D12_ROOT_SIGNATURE_DESC1* desc = rs->desc;
+        u32 num_params =
+            desc->NumParameters < ROOT_MAX_PARAMETERS ? desc->NumParameters : ROOT_MAX_PARAMETERS;
+        u32 shift = graphics ? 0 : CONSOLE_FIRST_ROOT_SGPR_GRAPHICS - CONSOLE_FIRST_ROOT_SGPR_COMPUTE;
+        u32 min_dirty = emitted.image_dwords, max_dirty = 0;
+        while (dirty) {
+            u32 i = ctz64(dirty);
+            dirty &= dirty - 1;
+            if (i >= num_params)
+                break;
+            u32 sgpr = rs->user_sgpr[i] - shift;
+            u64 v = args.value[i];
+            switch (args.kind[i]) {
+            case ROOT_ARG_NONE:
+                break;
+            case ROOT_ARG_TABLE: {
+                u32 val = resolve_root_table(self, rs, i, v, false);
+                if (sgpr < emitted.image_dwords && emitted.image[sgpr] != val) {
+                    emitted.image[sgpr] = val;
+                    if (sgpr < min_dirty)
+                        min_dirty = sgpr;
+                    if (sgpr > max_dirty)
+                        max_dirty = sgpr;
+                }
+                break;
+            }
+            case ROOT_ARG_CONSTANTS: {
+                u32 count = desc->pParameters[i].Constants.Num32BitValues;
+                if (sgpr + count <= emitted.image_dwords) {
+                    const u32* src = &args.constants[rs->constant_offset[i]];
+                    for (u32 c = 0; c < count; c++) {
+                        u32 idx = sgpr + c;
+                        if (emitted.image[idx] != src[c]) {
+                            emitted.image[idx] = src[c];
+                            if (idx < min_dirty)
+                                min_dirty = idx;
+                            if (idx > max_dirty)
+                                max_dirty = idx;
+                        }
+                    }
+                }
+                break;
+            }
+            case ROOT_ARG_CBV:
+            case ROOT_ARG_SRV:
+            case ROOT_ARG_UAV: {
+                s8 param = rs->desktop_parameter[i];
+                if (param >= 0) {
+                    bool unordered = args.kind[i] == ROOT_ARG_UAV;
+                    bool same = false;
+                    bool found = false;
+                    for (u32 j = 0; j < emitted.view_count; j++) {
+                        if (emitted.views[j].parameter == (u8)param) {
+                            same = emitted.views[j].unordered == unordered && emitted.views[j].address == v;
+                            emitted.views[j].unordered = unordered;
+                            emitted.views[j].address = v;
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found && emitted.view_count < ARRAY_COUNT(emitted.views))
+                        emitted.views[emitted.view_count++] = {(u8)param, unordered, v};
+                    if (!same)
+                        emit_root_view(self->desktop, graphics, (u8)param, unordered, v);
+                }
+                break;
+            }
+            }
+        }
+        if (min_dirty < emitted.image_dwords) {
+            u32 count = max_dirty - min_dirty + 1;
+            graphics
+                ? self->desktop->SetGraphicsRoot32BitConstants(0, count, &emitted.image[min_dirty], min_dirty)
+                : self->desktop->SetComputeRoot32BitConstants(0, count, &emitted.image[min_dirty], min_dirty);
+        }
+    } else {
+        UserData u;
+        list_build_user_data(self, graphics, &u);
+        list_emit_user_data(self->desktop, graphics, u);
+        if (u.valid) {
+            emitted.valid = true;
+            emitted.image_dwords = u.image_dwords;
+            emitted.view_count = u.view_count;
+            if (u.image_dwords)
+                memcpy(emitted.image, u.image, (usize)u.image_dwords * sizeof(u32));
+            if (u.view_count)
+                memcpy(emitted.views, u.views, (usize)u.view_count * sizeof(UserData::View));
+        }
+        s.emitted_table_pso[g] = s.pipeline;
+    }
     if (t0) {
         self->prof_ticks[CL_PROF_USER_DATA] += prof_now_qpc() - t0;
         self->prof_counts[CL_PROF_USER_DATA]++;
@@ -454,6 +570,8 @@ static void apply_state(ConsoleCommandList* self) {
         l->SetPipelineState(s.bound);
     // Signatures and root arguments reach the new list with the next draw or dispatch.
     s.bound_signature[0] = s.bound_signature[1] = nullptr;
+    s.emitted_user_data[0].valid = s.emitted_user_data[1].valid = false;
+    s.root_dirty_mask[0] = s.root_dirty_mask[1] = ~0ull;
     self->state.user_data_dirty[1] = true;
     if (s.predication)
         l->SetPredication(s.predication, s.predication_offset, s.predication_op);
@@ -690,7 +808,10 @@ static HRESULT WINAPI list_reset_x(ConsoleCommandList* self, ConsoleCommandAlloc
         memset(self->table_seen, 0, sizeof(self->table_seen));
         self->table_seen_gen = 1;
     }
-    memset(self->relocations, 0, sizeof(self->relocations));
+    if (++self->relocation_gen == 0) {
+        memset(self->relocations, 0, sizeof(self->relocations));
+        self->relocation_gen = 1;
+    }
     list_targets_reset(self);
     list_end_indirect_batch(self); // its table was in the last recording's allocator memory
     self->allocator = allocator;
@@ -825,6 +946,8 @@ static void WINAPI list_set_descriptor_heaps(ConsoleCommandList* self, UINT coun
     // Re-bind root signatures after a heap change: AMD RDNA requires SetDescriptorHeaps before
     // Set*RootSignature for CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED root signatures (as apply_state does).
     self->state.bound_signature[0] = self->state.bound_signature[1] = nullptr;
+    self->state.emitted_user_data[0].valid = self->state.emitted_user_data[1].valid = false;
+    self->state.root_dirty_mask[0] = self->state.root_dirty_mask[1] = ~0ull;
     // Tables are placed in the bound heaps and the shadow is the resource heap's: both go again.
     self->state.user_data_dirty[0] = self->state.user_data_dirty[1] = true;
     if (t0) {
@@ -834,24 +957,27 @@ static void WINAPI list_set_descriptor_heaps(ConsoleCommandList* self, UINT coun
 }
 
 // A new root signature drops the arguments set for the old one.
-static void set_root_signature(RootArgs* args, ConsoleRootSignature* signature) {
-    if (args->signature != signature)
-        memset(args->kind, ROOT_ARG_NONE, sizeof(args->kind));
-    args->signature = signature;
+static void set_root_signature(ConsoleCommandList* self, bool graphics, ConsoleRootSignature* signature) {
+    u32 g = graphics ? 0 : 1;
+    RootArgs& args = graphics ? self->state.graphics : self->state.compute;
+    if (args.signature != signature) {
+        memset(args.kind, ROOT_ARG_NONE, sizeof(args.kind));
+        args.signature = signature;
+        self->state.emitted_user_data[g].valid = false;
+        self->state.user_data_dirty[g] = true;
+    } else if (!self->state.emitted_user_data[g].valid) {
+        self->state.user_data_dirty[g] = true;
+    }
 }
 
 static void WINAPI list_set_compute_root_signature(ConsoleCommandList* self,
                                                    ConsoleRootSignature* signature) {
-    // The desktop signature goes with the next dispatch: it depends on the pipeline too.
-    set_root_signature(&self->state.compute, signature);
-    self->state.user_data_dirty[1] = true;
+    set_root_signature(self, false, signature);
 }
 
 static void WINAPI list_set_graphics_root_signature(ConsoleCommandList* self,
                                                     ConsoleRootSignature* signature) {
-    // The desktop signature goes with the next draw: it depends on the pipeline too.
-    set_root_signature(&self->state.graphics, signature);
-    self->state.user_data_dirty[0] = true;
+    set_root_signature(self, true, signature);
 }
 
 static bool record_root_arg(ConsoleCommandList* self, bool graphics, UINT index, RootArgKind kind,
@@ -859,9 +985,13 @@ static bool record_root_arg(ConsoleCommandList* self, bool graphics, UINT index,
     RootArgs* args = graphics ? &self->state.graphics : &self->state.compute;
     if (index >= ROOT_MAX_PARAMETERS)
         return false;
+    if (kind != ROOT_ARG_TABLE && args->kind[index] == kind && args->value[index] == value)
+        return true;
     args->kind[index] = kind;
     args->value[index] = value;
-    self->state.user_data_dirty[graphics ? 0 : 1] = true;
+    u32 g = graphics ? 0 : 1;
+    self->state.root_dirty_mask[g] |= 1ull << index;
+    self->state.user_data_dirty[g] = true;
     return true;
 }
 
@@ -871,10 +1001,15 @@ static bool record_root_constants(ConsoleCommandList* self, bool graphics, UINT 
     RootArgs* args = graphics ? &self->state.graphics : &self->state.compute;
     if (!args->signature || index >= ROOT_MAX_PARAMETERS)
         return false;
-    self->state.user_data_dirty[graphics ? 0 : 1] = true;
     u32 start = args->signature->constant_offset[index] + offset;
     if (start + count > ARRAY_COUNT(args->constants))
         return false;
+    if (args->kind[index] == ROOT_ARG_CONSTANTS &&
+        memcmp(&args->constants[start], values, count * sizeof(u32)) == 0)
+        return true;
+    u32 g = graphics ? 0 : 1;
+    self->state.root_dirty_mask[g] |= 1ull << index;
+    self->state.user_data_dirty[g] = true;
     memcpy(&args->constants[start], values, count * sizeof(u32));
     args->kind[index] = ROOT_ARG_CONSTANTS;
     return true;

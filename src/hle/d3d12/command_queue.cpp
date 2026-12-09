@@ -145,31 +145,62 @@ static struct {
     GpuListPool lists;
     GpuRing scratch;
     GpuRing staging;
+    volatile LONG64 req_gen;  // monotonic upload request sequence
+    volatile LONG64 done_gen; // highest req_gen whose pending uploads were completely drained & submitted
 } g_uploads = {SRWLOCK_INIT};
 
 // Uploads what texture_sync holds on the tile queue. False if there is no tile queue (the caller uploads on
-// its own queue then).
-static bool run_uploads_on_tile_queue() {
+// its own queue then). When `ran` is non-null, `*ran` is true if uploads were drained (or nothing was
+// pending).
+static bool run_uploads_on_tile_queue(bool try_only = false, bool* ran = nullptr) {
+    if (ran)
+        *ran = false;
     ID3D12CommandQueue* queue = gpu_tile_queue();
     u32 slot = gpu_tile_queue_slot();
     if (!queue || slot == GPU_NO_QUEUE)
         return false;
-    if (!texture_sync_pending())
+    if (!texture_sync_pending()) {
+        if (ran)
+            *ran = true;
         return true;
+    }
     u64 tu0 = prof_enabled() ? prof_now_qpc() : 0;
     // Textures made since the last submission get their tiles first, and pages the uploads read through
     // the page tables are current before them (the page tables' queue waits for nothing either).
     target_tiles_submit();
     TextureUploadSources sources;
     sources.count = 0;
+    LONG64 my_req = InterlockedIncrement64(&g_uploads.req_gen);
     u64 ul0 = tu0 ? prof_now_qpc() : 0;
-    AcquireSRWLockExclusive(&g_uploads.lock);
+    if (try_only) {
+        if (!TryAcquireSRWLockExclusive(&g_uploads.lock))
+            return true;
+    } else {
+        AcquireSRWLockExclusive(&g_uploads.lock);
+    }
     u64 ul1 = tu0 ? prof_now_qpc() : 0;
-    if (tu0)
+    if (tu0 && !try_only)
         prof_record(PROF_UPLOADS_LOCK_WAIT, prof_qpc_to_us(ul1 - ul0), 0, "d3d12", "UploadsLockWait");
+    // If a preceding thread started a complete drain strictly after our request was numbered (my_req),
+    // every texture write that happened-before our submission is already uploaded on the tile queue.
+    if (g_uploads.done_gen >= my_req) {
+        ReleaseSRWLockExclusive(&g_uploads.lock);
+        if (ran)
+            *ran = true;
+        if (tu0)
+            prof_record(PROF_TEXTURE_UPLOAD, prof_qpc_to_us(prof_now_qpc() - tu0), 0, "d3d12",
+                        "TextureUpload");
+        return true;
+    }
+    // Snapshot the highest request currently waiting BEFORE polling device writes / draining inboxes.
+    LONG64 batch_req = InterlockedCompareExchange64(&g_uploads.req_gen, 0, 0);
     // A preceding thread may have drained all pending uploads while we waited for g_uploads.lock.
     if (!texture_sync_pending()) {
+        if (batch_req > g_uploads.done_gen)
+            g_uploads.done_gen = batch_req;
         ReleaseSRWLockExclusive(&g_uploads.lock);
+        if (ran)
+            *ran = true;
         if (tu0)
             prof_record(PROF_TEXTURE_UPLOAD, prof_qpc_to_us(prof_now_qpc() - tu0), 0, "d3d12",
                         "TextureUpload");
@@ -184,8 +215,11 @@ static bool run_uploads_on_tile_queue() {
     u32 entry = 0;
     ID3D12GraphicsCommandList8* list = gpu_list_pool_begin(&g_uploads.lists, gpu_queue_completed(slot), &entry);
     u64 number = 0;
+    bool all_drained = false;
     bool recorded = list && texture_sync_submit(queue, slot, &number, list, &sources, &g_uploads.scratch,
-                                                &g_uploads.staging);
+                                                &g_uploads.staging, &all_drained);
+    if (all_drained && batch_req > g_uploads.done_gen)
+        g_uploads.done_gen = batch_req;
     if (tu0)
         prof_record(PROF_UPLOADS_SYNC_SUBMIT, prof_qpc_to_us(prof_now_qpc() - ul1), sources.count, "d3d12",
                     "UploadsSyncSubmit");
@@ -198,6 +232,8 @@ static bool run_uploads_on_tile_queue() {
     gpu_ring_trim(&g_uploads.scratch);
     gpu_ring_trim(&g_uploads.staging);
     ReleaseSRWLockExclusive(&g_uploads.lock);
+    if (ran)
+        *ran = true;
     if (sources.count) {
         IUnknown* objs[TEXTURE_UPLOAD_SOURCES];
         for (u32 i = 0; i < sources.count; i++)
@@ -218,13 +254,21 @@ static u64 deferred_held_until(const DeferredDispatch* d) {
     return done && done < now ? done : now;
 }
 
+struct BacklogRunCtx {
+    ConsoleCommandQueue* queue;
+    bool uploaded;
+};
+
 // Hands one held-back op to the desktop queue. Queue lock held.
-static void run_op(BacklogOp& op, void* queue) {
-    ConsoleCommandQueue* self = (ConsoleCommandQueue*)queue;
+static void run_op(BacklogOp& op, void* ctx_ptr) {
+    BacklogRunCtx* ctx = (BacklogRunCtx*)ctx_ptr;
+    ConsoleCommandQueue* self = ctx->queue;
     // Held work may have waited for data a title streamed into textures meanwhile (released by the fence
     // the storage request signals): those uploads go first, on the tile queue, which the work follows.
-    if ((op.kind == BACKLOG_EXECUTE && op.count) || op.kind == BACKLOG_DEFERRED)
-        run_uploads_on_tile_queue();
+    if (!ctx->uploaded && ((op.kind == BACKLOG_EXECUTE && op.count) || op.kind == BACKLOG_DEFERRED)) {
+        if (run_uploads_on_tile_queue(false))
+            ctx->uploaded = true;
+    }
     switch (op.kind) {
     case BACKLOG_EXECUTE:
         if (op.count) {
@@ -340,10 +384,11 @@ static void disarm_if_fired(QueueBacklog& b) {
 // first op waits for can arrive between the look that found it missing and arm(), which then finds
 // nothing left to follow (a run finished meanwhile): so it looks again once armed, and goes on if it came.
 // Queue lock held.
-static void backlog_run(ConsoleCommandQueue* self) {
+static void backlog_run(ConsoleCommandQueue* self, bool uploads_done = false) {
     u32 before = self->backlog.count;
     u64 t0 = (prof_enabled() && before) ? prof_now_qpc() : 0;
-    while (BacklogOp* waiting = backlog_run_ready(&self->backlog, op_ready, run_op, self)) {
+    BacklogRunCtx ctx = {self, uploads_done};
+    while (BacklogOp* waiting = backlog_run_ready(&self->backlog, op_ready, run_op, &ctx)) {
         arm(self, *waiting);
         if (waiting->kind == BACKLOG_DEFERRED && !deferred_dispatch_ready(waiting->deferred))
             console_pipeline_front(waiting->deferred->pso, waiting->deferred->variant);
@@ -354,12 +399,37 @@ static void backlog_run(ConsoleCommandQueue* self) {
         prof_record(PROF_BACKLOG_RUN, prof_qpc_to_us(prof_now_qpc() - t0), before, "d3d12", "BacklogRun");
 }
 
+// Checks under shared lock whether the queue's ready backlog prefix actually contains an execute/deferred
+// op that requires texture uploads, avoiding speculative upload lock contention for unready or signal/wait
+// ops.
+static bool backlog_needs_uploads_shared(ConsoleCommandQueue* self) {
+    if (self->type == D3D12_COMMAND_LIST_TYPE_COPY || *(volatile u32*)&self->backlog.count == 0)
+        return false;
+    bool need = false;
+    AcquireSRWLockShared(&self->lock);
+    const QueueBacklog& b = self->backlog;
+    for (u32 i = 0; i < b.count; i++) {
+        const BacklogOp& op = b.ops[(b.first + i) % b.capacity];
+        if (!op_ready(op, self))
+            break;
+        if ((op.kind == BACKLOG_EXECUTE && op.count > 0) || op.kind == BACKLOG_DEFERRED) {
+            need = true;
+            break;
+        }
+    }
+    ReleaseSRWLockShared(&self->lock);
+    return need;
+}
+
 // The run the first held-back op waits for finished (or an older one the event followed).
 static void CALLBACK backlog_wakeup(void* context, BOOLEAN) {
     ConsoleCommandQueue* self = (ConsoleCommandQueue*)context;
+    bool ran = false;
+    if (backlog_needs_uploads_shared(self) && texture_sync_pending())
+        run_uploads_on_tile_queue(true, &ran);
     AcquireSRWLockExclusive(&self->lock);
     disarm_if_fired(self->backlog);
-    backlog_run(self);
+    backlog_run(self, ran);
     ReleaseSRWLockExclusive(&self->lock);
 }
 
@@ -371,7 +441,8 @@ static void backlog_drain(ConsoleCommandQueue* self) {
             gpu_queue_wait(op->after_slot, op->after);
         if (op->kind == BACKLOG_DEFERRED)
             deferred_dispatch_wait(op->deferred); // workers never wait for queues: this ends
-        run_op(*op, self);
+        BacklogRunCtx ctx = {self, false};
+        run_op(*op, &ctx);
         backlog_pop(&self->backlog);
     }
 }
@@ -680,6 +751,7 @@ static u64 submit_deferred(ConsoleCommandQueue* self, DeferredDispatch* d, Submi
 static void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT count,
                                                ConsoleCommandList* const* lists) {
     u64 exec_t0 = prof_enabled() ? prof_now_qpc() : 0;
+    bool tile_uploads_done = false;
     if (exec_t0) {
         u64 dt0 = exec_t0;
         console_descriptor_tick(); // views no table used for a while go (no lock held: it releases textures)
@@ -688,15 +760,22 @@ static void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT c
         console_descriptor_sync_written();
         u64 dt2 = prof_now_qpc();
         prof_record(PROF_DESC_SYNC_WRITTEN, prof_qpc_to_us(dt2 - dt1), 0, "d3d12", "DescSyncWritten");
-        AcquireSRWLockExclusive(&self->lock);
-        prof_record(PROF_QUEUE_LOCK, prof_qpc_to_us(prof_now_qpc() - dt2), 0, "d3d12", "QueueLock");
     } else {
         console_descriptor_tick(); // views no table used for a while go (no lock held: it releases textures)
         console_descriptor_sync_written();
+    }
+    if (self->type != D3D12_COMMAND_LIST_TYPE_COPY && run_uploads_on_tile_queue(false))
+        tile_uploads_done = true;
+    if (exec_t0) {
+        u64 ql0 = prof_now_qpc();
+        AcquireSRWLockExclusive(&self->lock);
+        prof_record(PROF_QUEUE_LOCK, prof_qpc_to_us(prof_now_qpc() - ql0), 0, "d3d12", "QueueLock");
+    } else {
         AcquireSRWLockExclusive(&self->lock);
     }
-    backlog_run(self); // what can go now goes first
-    upload_textures(self);
+    backlog_run(self, tile_uploads_done); // what can go now goes first
+    if (!tile_uploads_done)
+        upload_textures(self);
     // What a burst of uploads grew the rings to goes back (their regions taken so far are submitted).
     gpu_ring_trim(&self->scratch);
     gpu_ring_trim(&self->staging);

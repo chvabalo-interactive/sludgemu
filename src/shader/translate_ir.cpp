@@ -1109,6 +1109,28 @@ static bool is_pure_lane_local_valu(const RdnaInst& in) {
     return true;
 }
 
+static bool is_cmpx(const RdnaInst& in) {
+    return !in.has_dpp && !in.has_sdwa && rdna_op_encoding(in.op) == ENC_VOPC &&
+           strstr(rdna_op_name(in.op), "_cmpx_") != nullptr;
+}
+
+static bool is_lazy_safe_mem_read(const RdnaInst& in) {
+    if (in.has_dpp || in.has_sdwa || inst_writes_exec(in))
+        return false;
+    if (in.enc == ENC_MUBUF || in.enc == ENC_MTBUF)
+        return !in.mem.lds && !in.mem.tfe && !is_store(in.op) && !is_buffer_atomic(in.op) &&
+               !is_cache_invalidation(in.op);
+    if (in.enc == ENC_MIMG) {
+        if (in.mem.tfe || in.mem.lwe || is_image_atomic(in.op))
+            return false;
+        ImageForm form = image_form(in.op);
+        return !form.store &&
+               (form.load || form.gather || in.op == OP_IMAGE_GET_RESINFO ||
+                (form.sample && (form.lod || form.lod_zero || form.grad)));
+    }
+    return false;
+}
+
 static bool is_scalar_non_exec(const RdnaInst& in) {
     if (inst_writes_exec(in))
         return false;
@@ -1131,11 +1153,12 @@ void ti_emit_one(IrTranslator& x, u32 i) {
     t.write_all_lanes = t.lane_write[i] != 0;
     t.lane_written = 0;
     x.scc_live = x.scc_live_after[i] != 0;
-    bool pure_valu = (x.guard_join == IR_NO_BLOCK) && is_pure_lane_local_valu(in);
-    bool keep_lazy = pure_valu || ((x.guard_join == IR_NO_BLOCK) && is_scalar_non_exec(in));
+    bool lazy_ok = (x.guard_join == IR_NO_BLOCK) &&
+                   (is_pure_lane_local_valu(in) || is_lazy_safe_mem_read(in) || is_cmpx(in));
+    bool keep_lazy = lazy_ok || ((x.guard_join == IR_NO_BLOCK) && is_scalar_non_exec(in));
     if (!keep_lazy)
         ti_flush_lazy_vgprs(x);
-    x.lazy_vgpr_ok = pure_valu;
+    x.lazy_vgpr_ok = lazy_ok;
     if (!t.exact || whole_wave(t, in))
         ti_emit_instruction(x, in);
     else
@@ -1989,6 +2012,22 @@ static bool build(IrTranslator& x) {
     x.break_at_cap = has_groups(t) && t.group_waves > 1 && program_has_barrier(t);
     x.capped_hit = ir_var(m, IR_I1);
     x.float_mode = ir_var(m, IR_I32);
+    x.float_mode_init = t.info->has_initial_float_mode ? t.info->initial_float_mode : 0xC0u;
+    x.float_mode_const = true;
+    for (u32 i = 0; i < p.count; i++) {
+        const RdnaInst& in = p.insts[i];
+        if (in.op == OP_S_ROUND_MODE || in.op == OP_S_DENORM_MODE) {
+            x.float_mode_const = false;
+            break;
+        }
+        if (in.op == OP_S_SETREG_B32 || in.op == OP_S_SETREG_IMM32_B32) {
+            u32 h = (u32)in.simm16 & 0xFFFFu;
+            if ((h & 0x3Fu) == 1 && ((h >> 6) & 0x1Fu) < 8) {
+                x.float_mode_const = false;
+                break;
+            }
+        }
+    }
     if (t.info->stage == SHADER_MESH)
         ti_mesh_outputs(x);
     IrBlock prologue = ir_block(m);

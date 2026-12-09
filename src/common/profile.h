@@ -180,7 +180,8 @@ void prof_add_batch(ProfStat stat, u64 count, u64 total_us);
 
 // Accumulates a view create/copy QPC sample into the calling thread's ThreadActivity slot, flushing every 256 samples.
 void prof_add_view_sample(bool is_copy, u64 ticks);
-// Accumulates a view_create sub-stage QPC sample (0=placed_tex, 1=buf_trans, 2=rec_acq, 3=rec_copy).
+// Accumulates a view_create sub-stage QPC sample (0=placed_tex, 1=buf_trans, 2=rec_acq, 3=rec_copy,
+// 4=rec_hit, 5=rec_miss).
 void prof_add_view_sub(u32 sub, u64 ticks);
 
 // Records a completed frame presentation for p50/p95/p99 frame-time telemetry.

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stddef.h>
 #include <windows.h>
 #include <d3d12.h>
 
@@ -27,6 +28,10 @@
 // made and every table mirrored); finding a record by key takes the shared lock.
 
 #define VIEW_KEY_DESC_BYTES 64
+
+// Set in ViewKey::view when `resource` is permanent for the process lifetime (page-table segment buffer)
+// and `keeper == 0`: skips AddRef/Release/gpu_retire_batch refcount bouncing across cores.
+#define VIEW_KEY_PERMANENT_RES 0x80000000u
 
 // What a key's description is.
 enum ViewKeyKind : u32 {
@@ -67,7 +72,7 @@ enum ViewRecordState : u8 {
     VIEW_RECORD_DEAD, // freed: no id finds it; its payload goes an epoch later (view_records_take_dead)
 };
 
-struct ViewRecord {
+struct alignas(64) ViewRecord {
     ViewKey key; // read-only while live
     u32 hash;
     u32 next;           // hash chain while live, free list or nothing otherwise
@@ -79,28 +84,31 @@ struct ViewRecord {
     u32 orphan_next;      // the pending stack's next record
     volatile u8 state;    // ViewRecordState
 };
+static_assert(sizeof(ViewRecord) == 192 && offsetof(ViewRecord, refs) == 128,
+              "ViewRecord splits read-only key/hash/next from mutable refs/state across 64-byte cachelines");
 
 struct ViewRecords {
-    SRWLOCK lock;
-    ViewRecord* volatile chunks[VIEW_RECORD_MAX_CHUNKS];
-    volatile u32 count; // indices handed out so far (all inside chunks)
-    u32 free_head;      // free list through `next`
-    u32* buckets;       // hash chain heads
+    alignas(64) SRWLOCK lock;
+    alignas(64) u32* buckets; // hash chain heads
     u32 bucket_mask;
+    volatile u32 count; // indices handed out so far (all inside chunks)
     u32 live;
+    u32 free_head;  // free list through `next`
+    u32 insert_seq; // bumped on every fresh insert under `lock`; lets insert skip redundant find()
     // Records whose last reference was dropped since the last tick: a lock-free stack through orphan_next
     // (VIEW_RECORD_NONE: empty), which the tick moves to `orphans`.
-    volatile long pending;
+    alignas(64) volatile long pending;
+    alignas(64) volatile u32 epoch;
+    u64 epoch_ms;                  // when the epoch began
+    volatile u32 dead_ready_epoch; // `died` epoch of `dead[dead_head]`, or 0 when empty
     u32* orphans; // live records that had their last reference dropped (some were taken again since)
     u32 orphan_count;
     u32 orphan_capacity;
     u32* dead; // dead records, oldest first
     u32 dead_count;
     u32 dead_capacity;
-    u32 dead_head;                 // first unpopped index in `dead`
-    volatile u32 dead_ready_epoch; // `died` epoch of `dead[dead_head]`, or 0 when empty
-    volatile u32 epoch;
-    u64 epoch_ms; // when the epoch began
+    u32 dead_head; // first unpopped index in `dead`
+    alignas(64) ViewRecord* volatile chunks[VIEW_RECORD_MAX_CHUNKS];
 };
 
 void view_records_init(ViewRecords* t);
@@ -141,9 +149,14 @@ void view_records_unreserve(ViewRecords* t, u32 index);
 // references any more (a slot the title copied a marker into, then copied through the API); false if the
 // record is gone. Lock-free unless the record is unreferenced.
 bool view_records_add_ref(ViewRecords* t, u64 id);
+// Takes `count` references to the live record `id` names in one atomic op; false if the record is gone.
+// Lock-free unless the record is unreferenced.
+bool view_records_add_ref_n(ViewRecords* t, u64 id, u32 count);
 
 // Drops a reference (0: none). The last one starts the record's grace period. Lock-free.
 void view_records_release(ViewRecords* t, u64 id);
+// Drops `count` references in one atomic op (0: none). The last one starts the grace period. Lock-free.
+void view_records_release_n(ViewRecords* t, u64 id, u32 count);
 
 // The live record `id` names, marked used this epoch; nullptr if it is gone (or `id` names none). Lock-free.
 // The record stays readable for at least an epoch after it dies, so a reader done within that is safe.
