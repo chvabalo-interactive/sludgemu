@@ -2012,6 +2012,22 @@ static bool build(IrTranslator& x) {
     x.break_at_cap = has_groups(t) && t.group_waves > 1 && program_has_barrier(t);
     x.capped_hit = ir_var(m, IR_I1);
     x.float_mode = ir_var(m, IR_I32);
+    x.float_mode_init = t.info->has_initial_float_mode ? t.info->initial_float_mode : 0xC0u;
+    x.float_mode_const = true;
+    for (u32 i = 0; i < p.count; i++) {
+        const RdnaInst& in = p.insts[i];
+        if (in.op == OP_S_ROUND_MODE || in.op == OP_S_DENORM_MODE) {
+            x.float_mode_const = false;
+            break;
+        }
+        if (in.op == OP_S_SETREG_B32 || in.op == OP_S_SETREG_IMM32_B32) {
+            u32 h = (u32)in.simm16 & 0xFFFFu;
+            if ((h & 0x3Fu) == 1 && ((h >> 6) & 0x1Fu) < 8) {
+                x.float_mode_const = false;
+                break;
+            }
+        }
+    }
     if (t.info->stage == SHADER_MESH)
         ti_mesh_outputs(x);
     IrBlock prologue = ir_block(m);

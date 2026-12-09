@@ -1293,7 +1293,7 @@ static bool emit_mtbuf_access(IrTranslator& x, const RdnaInst& in, IrVal handle,
                 if (bits == 32)
                     enc = x.as_u(in_c[i]);
                 else if (bits == 16)
-                    enc = ti_f16_bits(x, in_c[i], false);
+                    enc = x.f32tof16(in_c[i]);
                 else
                     enc = x.band(x.lshri(x.f32tof16(x.fmax(in_c[i], x.kf(0.0f))), 15u - bits), x.k(max_u));
                 break;
@@ -1386,7 +1386,7 @@ static void write_mtbuf_load(IrTranslator& x, const RdnaInst& in, const MtbufFmt
             break;
         }
         if (flt != IR_NONE)
-            out_c[i] = d16 ? ti_f16_bits(x, flt, false) : x.as_u(flt);
+            out_c[i] = d16 ? x.f32tof16(flt) : x.as_u(flt);
     }
     if (d16) {
         for (u32 i = 0; i < comps; i += 2) {
@@ -1440,7 +1440,7 @@ static void emit_typed_heap_access(IrTranslator& x, const RdnaInst& in, bool rea
         if (integer)
             v[i] = d16 ? x.band(e, x.k(0xFFFFu)) : e;
         else
-            v[i] = d16 ? ti_f16_bits(x, e, false) : x.as_u(e);
+            v[i] = d16 ? x.f32tof16(e) : x.as_u(e);
     }
     if (d16) {
         for (u32 i = 0; i < comps; i += 2)
@@ -2332,7 +2332,7 @@ static void emit_texel_access(IrTranslator& x, const RdnaInst& in, IrVal tex, co
     for (u32 i = 0; i < n; i += 2) {
         IrVal half[2];
         for (u32 j = 0; j < 2 && i + j < n; j++)
-            half[j] = integer ? x.band(results[i + j], x.k(0xFFFFu)) : ti_f16_bits(x, results[i + j], false);
+            half[j] = integer ? x.band(results[i + j], x.k(0xFFFFu)) : x.f32tof16(results[i + j]);
         ti_write_vgpr(x, in, dst + i / 2, i + 1 < n ? x.bor(half[0], x.shli(half[1], 16)) : half[0]);
     }
 }
@@ -2432,7 +2432,7 @@ static bool emit_image_pass(IrTranslator& x, const RdnaInst& in, const ImageAcce
         for (u32 i = 0; i < n; i += 2) {
             IrVal half[2];
             for (u32 j = 0; j < 2 && i + j < n; j++)
-                half[j] = integer ? x.band(results[i + j], x.k(0xFFFFu)) : ti_f16_bits(x, results[i + j], false);
+                half[j] = integer ? x.band(results[i + j], x.k(0xFFFFu)) : x.f32tof16(results[i + j]);
             ti_write_vgpr(x, in, dst + i / 2, i + 1 < n ? x.bor(half[0], x.shli(half[1], 16)) : half[0]);
         }
     }

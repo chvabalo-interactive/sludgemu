@@ -522,8 +522,12 @@ void test_shader_mesh() {
         u32 groups;
         u32 base; // user data slot 0
     };
-    const ShaderTarget device_target = {b.g.wave_min, b.g.wave_max};
-    static const ShaderTarget k_any = {16, 64}; // a run-time lane count check (it passes on this device)
+    D3D12_FEATURE_DATA_D3D12_OPTIONS4 o4 = {};
+    bool native_16bit =
+        SUCCEEDED(b.g.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, &o4, sizeof(o4))) &&
+        o4.Native16BitShaderOpsSupported != FALSE;
+    const ShaderTarget device_target = {b.g.wave_min, b.g.wave_max, false, native_16bit};
+    const ShaderTarget k_any = {16, 64, false, native_16bit}; // a run-time lane count check (it passes on this device)
     const Case cases[] = {
         {"program G", k_grid_program, sizeof(k_grid_program), grid_info(), device_target, 2, 0},
         {"program G, group 1 by the base", k_grid_program, sizeof(k_grid_program), grid_info(), device_target,

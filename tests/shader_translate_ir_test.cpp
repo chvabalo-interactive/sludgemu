@@ -594,10 +594,32 @@ static void test_memory(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out,
                          &dump));
     CHECK(count(dump, "switch i32") == 1 && count(dump, "br i1") == 0);
     CHECK(count(dump, "textureLoad.i32") == 2 && count(dump, "textureLoad.f32") == 2);
-    // (Halves round to nearest even, as the console's do, in integer operations on the floats' bits: no
-    // legacyF32ToF16.)
-    CHECK(count(dump, "bitcast float") == 4 && count(dump, "legacyF32ToF16") == 0);
+    // 16-bit texture loads pack float channels via hardware legacyF32ToF16 (matching the HLSL front end).
+    CHECK(count(dump, "legacyF32ToF16") == 4 && count(dump, "0xC8000FFF") == 0);
     CHECK(count(dump, "fptoui") == 0 && count(dump, "fptosi") == 0);
+    // Native SM 6.2 FP16 ALU emits native half ops without widening to f32 or software RNE rounding;
+    // without native_16bit, it falls back to f32 + software RNE.
+    {
+        static const u32 k_add_f16[] = {
+            0x64080300, // v_add_f16_e32 v4, v0, v1
+            STORE_V4,   END,
+        };
+        IrTranslateOptions opts = {};
+        char err[256];
+        ShaderTarget t16 = {32, 32, false, true};
+        CHECK(shader_translate_ir(k_add_f16, sizeof(k_add_f16), wave32, t16, ir, &desc, &out, &opts));
+        CHECK(ir_verify(ir, err, sizeof(err)));
+        dump.clear();
+        ir_dump(ir, &dump);
+        CHECK(count(dump, "fadd half") == 1 && count(dump, "0xC8000FFF") == 0);
+
+        ShaderTarget t32 = {32, 32, false, false};
+        CHECK(shader_translate_ir(k_add_f16, sizeof(k_add_f16), wave32, t32, ir, &desc, &out, &opts));
+        CHECK(ir_verify(ir, err, sizeof(err)));
+        dump.clear();
+        ir_dump(ir, &dump);
+        CHECK(count(dump, "fadd float") == 1 && count(dump, "0xC8000FFF") == 1);
+    }
     // The HLSL front end makes the same choice.
     CHECK(shader_translate(k_image_store_types, sizeof(k_image_store_types), wave32, {32, 32}, &hlsl));
     CHECK(hlsl.hlsl.data && strstr(hlsl.hlsl.data, "RWTexture2D<uint4> tex_") &&

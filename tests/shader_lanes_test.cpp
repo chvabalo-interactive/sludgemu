@@ -2036,6 +2036,10 @@ static bool bench_init(GpuBench& b, const char** why) {
     }
     b.target.wave_min = (u8)(o1.WaveLaneCountMin < 255 ? o1.WaveLaneCountMin : 255);
     b.target.wave_max = (u8)(o1.WaveLaneCountMax < 255 ? o1.WaveLaneCountMax : 255);
+    D3D12_FEATURE_DATA_D3D12_OPTIONS4 o4 = {};
+    b.target.native_16bit =
+        SUCCEEDED(b.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, &o4, sizeof(o4))) &&
+        o4.Native16BitShaderOpsSupported != FALSE;
     if (b.target.wave_min > 32 || b.target.wave_max < 32) {
         *why = "no waves of 32 lanes";
         return false;

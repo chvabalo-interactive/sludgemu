@@ -2017,6 +2017,34 @@ static bool fold_cast(IrCastOp op, IrType from, IrType to, u64 x, u64* out) {
             *out = b;
             return true;
         }
+        if (from == IR_F32 && to == IR_F16) {
+            u32 b = (u32)x;
+            u32 sign = (b >> 16) & 0x8000u;
+            u32 a = b & 0x7FFFFFFFu;
+            u32 r;
+            if (a > 0x7F800000u) {
+                r = ((a >> 13) & 0x3FFu) | 0x7E00u;
+            } else if (a == 0x7F800000u) {
+                r = 0x7C00u;
+            } else if (a < 0x38800000u) {
+                u32 e = a >> 23;
+                u32 s = 126u - e;
+                if (s > 31u)
+                    s = 31u;
+                u32 mant = e == 0u ? 0u : ((a & 0x7FFFFFu) | 0x800000u);
+                u32 q = mant >> s;
+                u32 s1 = s - 1u;
+                u32 half = (mant >> s1) & 1u;
+                u32 rest = (mant & ((1u << s1) - 1u)) != 0u ? 1u : 0u;
+                r = q + (half & (rest | (q & 1u)));
+            } else {
+                u32 rb = a - 0x38000000u;
+                u32 n = (rb + 0xFFFu + ((rb >> 13) & 1u)) >> 13;
+                r = n >= 0x7C00u ? 0x7C00u : n;
+            }
+            *out = r | sign;
+            return true;
+        }
         return false;
     case IR_FPEXT:
         if (from == IR_F32 && to == IR_F64) {

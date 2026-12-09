@@ -1832,7 +1832,7 @@ int lane_diff_command(int argc, char** argv) {
     IrModule* wide = ir_create();
     static IrShaderDesc desc_two, desc_wide;
     TranslatedShader out = {};
-    ShaderTarget target_two = {32, 32, true}, target_wide = {32, 64, true};
+    ShaderTarget target_two = {32, 32, true, true}, target_wide = {32, 64, true, true};
     LaneDiffTotals n = {};
     do {
         char key[32] = {};

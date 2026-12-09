@@ -129,6 +129,10 @@ static ShaderTarget shader_target(ID3D12Device* device) {
     D3D12_FEATURE_DATA_SHADER_MODEL sm = {D3D_SHADER_MODEL_6_7};
     target.helper_lane_waves = SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm))) &&
                                sm.HighestShaderModel >= D3D_SHADER_MODEL_6_7;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS4 o4 = {};
+    target.native_16bit =
+        SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, &o4, sizeof(o4))) &&
+        o4.Native16BitShaderOpsSupported != FALSE;
     if (!target.helper_lane_waves)
         LOG_W("gpu", "adapter lacks shader model 6.7: helper lanes stay out of pixel shaders' wave operations, "
                      "which console helper lanes take part in");
