@@ -1091,8 +1091,8 @@ static ID3D12PipelineState* make_graphics(const ConsolePipelineState* pso, const
             const ShaderBinary* use_ps = got_ps ? &fb_ps : ps;
             graphics_pipeline_describe(pso->fixed, o, pso->mesh, signature, use_first, use_ps, gs, &d);
             hr = graphics_pipeline_create(d, key, &desktop, origin);
-            free(fb_first.dxil);
-            free(fb_ps.dxil);
+            shader_binary_free(&fb_first);
+            shader_binary_free(&fb_ps);
         }
     }
     *result = hr;
@@ -1138,7 +1138,7 @@ static ID3D12PipelineState* create_compute(const ConsolePipelineState* pso, ID3D
         if (shader_program_compile_hlsl(pso->programs[0], &fallback)) {
             d.CS = {fallback.dxil, fallback.dxil_size};
             hr = pipeline_store_make_compute(g_device, d, key, &desktop, origin);
-            free(fallback.dxil);
+            shader_binary_free(&fallback);
         }
     }
     *result = hr;
@@ -2824,8 +2824,11 @@ static void pipeline_created(ConsolePipelineState* pso) {
     // Compute pipelines have one variant (no outputs): queued at creation, as larp queues every pipeline,
     // so the first dispatch, which waits until its pipeline is made, doesn't also wait for the driver's
     // compile. A dispatch asking for one requests it (request_variant), and one a queue holds back for
-    // gets a compile of its own (console_pipeline_front).
-    if (!found.count && pso->compute) {
+    // gets a compile of its own (console_pipeline_front). Not those the book knows no dispatch of: titles
+    // create far more compute pipelines than they use (well over half never run), and each desktop
+    // pipeline holds the driver's compiled code in memory (most of a MiB). Such a pipeline is in the
+    // pipeline store already, so making it at its first dispatch is a quick load, not a compile.
+    if (!found.count && pso->compute && !pipeline_book_never_dispatched(pso->identity)) {
         found.outputs[0] = variant_key(pso, nullptr);
         found.count = 1;
     }

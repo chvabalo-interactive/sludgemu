@@ -726,7 +726,7 @@ static WarmStatus make_graphics(ID3D12Device* device, const WarmListEntry& e, ID
         if (pso)
             pso->Release();
     }
-    free(pixel.dxil);
+    shader_binary_free(&pixel);
     return status;
 }
 
@@ -763,7 +763,7 @@ static WarmStatus make(ID3D12Device* device, const WarmList& list, u32 i, u32* m
             pso->Release();
         rs->Release();
     }
-    free(binary.dxil);
+    shader_binary_free(&binary);
     return status;
 }
 

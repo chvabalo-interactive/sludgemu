@@ -845,9 +845,12 @@ void pipeline_book_open(const wchar_t* root, const wchar_t* folder, u64 generati
               (unsigned long long)(size - valid));
     AcquireSRWLockShared(&g_book.lock);
     u32 recipes = g_book.book.recipes.count;
+    u32 dispatched = 0;
+    for (u32 i = 0; i < g_book.book.pipelines.count; i++)
+        dispatched += (g_book.book.pipelines.data[i].flags & BOOK_DISPATCHED) != 0;
     ReleaseSRWLockShared(&g_book.lock);
-    LOG_I("gpu", "pipeline book: %u desktop compute and %u graphics pipelines recorded%s", entries, recipes,
-          owner ? "" : " (read only: another sludgemu uses this shader cache)");
+    LOG_I("gpu", "pipeline book: %u desktop compute (%u of them dispatched) and %u graphics pipelines recorded%s",
+          entries, dispatched, recipes, owner ? "" : " (read only: another sludgemu uses this shader cache)");
 }
 
 void pipeline_book_close() {
@@ -869,6 +872,23 @@ u32 pipeline_book_driver_ms(u64 identity) {
     u32 ms = g_book.open ? book_driver_ms(&g_book.book, identity) : 0;
     ReleaseSRWLockShared(&g_book.lock);
     return ms;
+}
+
+bool pipeline_book_never_dispatched(u64 identity) {
+    AcquireSRWLockShared(&g_book.lock);
+    const PipelineBook* book = &g_book.book;
+    bool found = false, dispatched = false;
+    if (g_book.open && book->index_size) {
+        for (u32 slot = home_slot(book, identity); book->index[slot]; slot = (slot + 1) & (book->index_size - 1)) {
+            const BookPipeline& p = book->pipelines[book->index[slot] - 1];
+            if (p.identity == identity) {
+                found = true;
+                dispatched |= (p.flags & BOOK_DISPATCHED) != 0;
+            }
+        }
+    }
+    ReleaseSRWLockShared(&g_book.lock);
+    return found && !dispatched;
 }
 
 bool pipeline_book_has_identity(u64 identity) {

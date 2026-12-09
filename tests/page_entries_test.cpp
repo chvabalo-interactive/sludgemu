@@ -194,7 +194,9 @@ static u32 model_segments(const Model* m, u64 va, u32* indexes) {
     u64 granule = va >> PT_SEGMENT_SHIFT;
     if (granule < PT_MAX_SEGMENTS && m->e.segments[granule])
         indexes[n++] = (u32)granule;
-    if (granule > 0 && granule - 1 < PT_MAX_SEGMENTS && m->e.segments[granule - 1])
+    // The segment before reaches all but the granule's last page.
+    if (granule > 0 && granule - 1 < PT_MAX_SEGMENTS && m->e.segments[granule - 1] &&
+        va - ((granule - 1) << PT_SEGMENT_SHIFT) < PT_SEGMENT_SIZE)
         indexes[n++] = (u32)granule - 1;
     return n;
 }

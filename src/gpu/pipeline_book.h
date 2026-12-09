@@ -212,6 +212,9 @@ void pipeline_book_close();
 u32 pipeline_book_driver_ms(u64 identity);
 // Whether the book has any compute entry for the identity (cheap: no file access).
 bool pipeline_book_has_identity(u64 identity);
+// Whether the book has compute entries for the identity and no dispatch used any of them (in all the
+// runs the book has seen).
+bool pipeline_book_never_dispatched(u64 identity);
 // Whether noting the root signature (`size` bytes serialized) would add it: false while the book isn't
 // open, or for one too large to store.
 bool pipeline_book_needs_signature(u64 hash, u32 size);

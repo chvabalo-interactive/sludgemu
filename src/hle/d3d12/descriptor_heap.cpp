@@ -813,6 +813,32 @@ static volatile u64* heap_records(ConsoleDescriptorHeap* heap) {
     return heap->records;
 }
 
+// Notes that shader-visible slot `desktop_index` now shows the view of record `id` (0: something else),
+// keeping that record alive while it does (see ConsoleDescriptorHeap::shown).
+static void show_record(ConsoleDescriptorHeap* heap, u32 desktop_index, u64 id) {
+    if (!heap->shown) {
+        if (!id)
+            return; // no record shown anywhere yet
+        volatile u64* shown = (volatile u64*)calloc(heap->visible_count, sizeof(u64));
+        if (!shown)
+            FATAL("out of memory tracking descriptors");
+        if (InterlockedCompareExchangePointer((void* volatile*)&heap->shown, (void*)shown, nullptr))
+            free((void*)shown); // another thread was first
+    }
+    if (desktop_index >= heap->visible_count)
+        return;
+    u64 raw_id;
+    RecordTable* t = id ? record_table_for_id(heap->desktop_type, id, &raw_id) : nullptr;
+    if (id && !view_records_add_ref(&t->records, raw_id))
+        id = 0; // gone already: the slot shows a null view
+    u64 old = (u64)InterlockedExchange64((volatile LONG64*)&heap->shown[desktop_index], (LONG64)id);
+    if (old) {
+        u64 old_raw;
+        RecordTable* old_t = record_table_for_id(heap->desktop_type, old, &old_raw);
+        view_records_release(&old_t->records, old_raw);
+    }
+}
+
 static void set_record(ConsoleDescriptorHeap* heap, u32 index, u64 id) {
     if (!heap->records && !id)
         return; // no record held there yet
@@ -1198,6 +1224,7 @@ static bool mirror_native_constant_buffer(ConsoleDescriptorHeap* heap, u32 deskt
         write_constant_buffer_view(viewed, bytes, dst);
     }
     write_shadow(heap, desktop_index, console, nullptr);
+    show_record(heap, desktop_index, 0);
     if (seen) {
         seen->address = address;
         seen->records = records;
@@ -1340,6 +1367,7 @@ static bool mirror_record_view(ConsoleDescriptorHeap* heap, u32 slot, u32 deskto
         push_copy_batch(batch, heap->desktop_type, dst, null_descriptor(heap->desktop_type, type_word), seen, id);
         write_shadow(heap, desktop_index, console, nullptr);
     }
+    show_record(heap, desktop_index, r ? id : 0);
     if (seen) {
         seen->address = id;
         seen->records = SEEN_RECORD;
@@ -1403,6 +1431,7 @@ static bool mirror_data_slot(ConsoleDescriptorHeap* heap, u32 slot, u32 desktop_
                         fingerprint);
     }
     write_shadow(heap, desktop_index, console, nullptr);
+    show_record(heap, desktop_index, 0);
     if (seen) {
         seen->address = fingerprint;
         seen->records = SEEN_DATA;
@@ -1492,6 +1521,7 @@ void console_descriptor_write_record(const DescriptorSlot& slot, const ViewKey& 
         bool same_vis = id != 0 && seen && seen->generation && seen->records == SEEN_RECORD && seen->address == id;
         if (!same_vis) {
             gpu_device()->CopyDescriptorsSimple(1, slot.visible_cpu, src_desc, slot.type);
+            show_record(heap, index, id);
             if (heap->shadow_cpu)
                 write_shadow(heap, index, slot.console, id ? key.bits : nullptr);
             if (seen) {
@@ -1557,6 +1587,7 @@ void console_descriptor_write_cbv(const DescriptorSlot& slot, u64 cbv_addr, u64 
         else
             write_constant_buffer_view(cbv_addr, cbv_size, slot.visible_cpu);
         write_shadow(heap, index, slot.console, nullptr);
+        show_record(heap, index, 0);
         if (seen) {
             seen->address = masked_addr;
             seen->records = masked_recs;
@@ -1878,6 +1909,17 @@ static void descriptor_heap_destroy(void* object) {
     release_shadow(heap);
     free(heap->native);
     free(heap->relocation_owned);
+    if (heap->shown) {
+        for (u32 i = 0; i < heap->visible_count; i++) {
+            u64 id = heap->shown[i];
+            if (id) {
+                u64 raw_id;
+                RecordTable* t = record_table_for_id(heap->desktop_type, id, &raw_id);
+                view_records_release(&t->records, raw_id);
+            }
+        }
+        free((void*)heap->shown);
+    }
     if (heap->records) {
         // Copies of the slots elsewhere keep finding the records while they are used (see view_records.h).
         for (u32 i = 0; i < heap->desc.NumDescriptors; i++) {

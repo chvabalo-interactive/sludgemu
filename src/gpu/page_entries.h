@@ -4,8 +4,10 @@
 
 // The GPU page tables' entries (gpu/page_tables.h) and how many of them map each tile of video memory.
 //
-// Title GPU address space is covered by segments of 4 GiB starting every 2 GiB, so every page lies in
-// two of them (the one starting in its granule and the one before), and either may map it. A tile
+// Title GPU address space is covered by segments of 4 GiB (less a page) starting every 2 GiB, so every
+// page lies in the segment starting in its granule, and all but a granule's last page in the one before
+// too; either may map it. (Less a page: graphics debuggers track reserved resources of fewer than 2^32
+// bytes only, and capture larger ones whole.) A tile
 // belongs to what backs the pages mapping it: a frame of physical memory, which can show at several
 // addresses, or a page of other graphics memory. Its count is how many entries map it, through any
 // address and either segment; a tile whose last entry goes is noted, so that its owner gives it up once
@@ -14,7 +16,7 @@
 // safe: the page tables lock.
 
 #define PT_SEGMENT_SHIFT 31 // segments start every 2 GiB
-#define PT_SEGMENT_SIZE  GiB(4)
+#define PT_SEGMENT_SIZE  (GiB(4) - KiB(64))
 #define PT_PAGE_SHIFT    16 // pages of 64 KiB (MEM_PAGE_SHIFT)
 #define PT_PAGE_SIZE     (1ull << PT_PAGE_SHIFT)
 #define PT_SEGMENT_PAGES ((u32)(PT_SEGMENT_SIZE >> PT_PAGE_SHIFT))

@@ -495,7 +495,17 @@ static bool take(ReadCursor* c, void* data, usize size) {
     return true;
 }
 
-static bool decode_program_bytes(const u8* file, usize file_size, u64 key, u32 code_size, ShaderBinary* out) {
+void shader_binary_free(ShaderBinary* b) {
+    if (!b->dxil_borrowed)
+        free(b->dxil);
+    b->dxil = nullptr;
+    b->dxil_size = 0;
+    b->dxil_borrowed = false;
+}
+
+// `file` stays readable while the cache is open (the mapped pack) if `borrow`: the DXIL then stays there.
+static bool decode_program_bytes(const u8* file, usize file_size, u64 key, u32 code_size, bool borrow,
+                                 ShaderBinary* out) {
     if (file_size <= sizeof(ProgramHeader))
         return false;
     ProgramHeader h;
@@ -517,12 +527,16 @@ static bool decode_program_bytes(const u8* file, usize file_size, u64 key, u32 c
             b.sampler_count <= SHADER_MAX_INLINE_SAMPLERS && take(&c, &b.vs_param_mask, 4) &&
             take(&c, &empty_structure, 4) && take(&c, b.element_format, sizeof(b.element_format)) &&
             take(&c, b.table_reach, sizeof(b.table_reach)) && take(&c, b.samplers, sizeof(b.samplers));
-    if (valid) {
+    if (valid && borrow) {
+        valid = (usize)(c.end - c.at) >= dxil_size;
+        b.dxil = (void*)c.at;
+        b.dxil_borrowed = true;
+    } else if (valid) {
         b.dxil = malloc(dxil_size);
         valid = b.dxil != nullptr && take(&c, b.dxil, dxil_size);
     }
     if (!valid) {
-        free(b.dxil);
+        shader_binary_free(&b);
         return false;
     }
     b.dxil_size = dxil_size;
@@ -644,7 +658,7 @@ bool shader_cache_load(u64 key, u32 code_size, ShaderBinary* out) {
     if (found) {
         usize total = sizeof(ProgramHeader) + (usize)payload_size;
         if (mapped && offset + total <= mapped_size) {
-            if (decode_program_bytes(mapped + offset, total, key, code_size, out))
+            if (decode_program_bytes(mapped + offset, total, key, code_size, true, out))
                 return true;
         } else {
             u8* buf = (u8*)malloc(total);
@@ -660,7 +674,7 @@ bool shader_cache_load(u64 key, u32 code_size, ShaderBinary* out) {
                           read == (DWORD)total;
                 }
                 ReleaseSRWLockExclusive(&g_cache.pack_lock);
-                bool ok = got && decode_program_bytes(buf, total, key, code_size, out);
+                bool ok = got && decode_program_bytes(buf, total, key, code_size, false, out);
                 free(buf);
                 if (ok)
                     return true;
@@ -687,7 +701,7 @@ bool shader_cache_load(u64 key, u32 code_size, ShaderBinary* out) {
         free(file);
         return false;
     }
-    bool ok = decode_program_bytes(file, (usize)size.QuadPart, key, code_size, out);
+    bool ok = decode_program_bytes(file, (usize)size.QuadPart, key, code_size, false, out);
     if (ok)
         pack_append_bytes(key, code_size, (u32)((usize)size.QuadPart - sizeof(ProgramHeader)), file,
                           (usize)size.QuadPart);

@@ -29,6 +29,15 @@ ID3D12Heap* gpu_tile_heap(u32 tile);
 // Names the heap holding a tile apart from heaps the slot held before (0: no heap): a new heap can get a
 // released one's address.
 u32 gpu_tile_heap_serial(u32 tile);
+
+// Heaps a view of the whole pool maps (the page tables' pool views): an empty heap the pool would release
+// retires instead (no tiles are handed out from it) until the view unmaps it, so no mapping ever names a
+// released heap (graphics debuggers replay mappings, and a released heap's can't be).
+// `heap` is a tile's index / GPU_TILE_HEAP_TILES. Callers hold their own lock, taken before the pool's.
+// The heap in that slot for a view to map, marked viewed as it is handed out (nullptr: none, or retiring).
+ID3D12Heap* gpu_tile_heap_view(u32 heap, u32* serial);
+bool gpu_tile_heap_retiring(u32 heap);
+void gpu_tile_heap_unviewed(u32 heap); // released now if it retired
 inline u32 gpu_tile_offset(u32 tile) {
     return tile % GPU_TILE_HEAP_TILES;
 }

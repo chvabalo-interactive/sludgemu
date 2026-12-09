@@ -43,7 +43,7 @@ static bool load_matches(u64 key, u32 code_size, const ShaderBinary& expected) {
     if (!shader_cache_load(key, code_size, &got))
         return false;
     bool ok = same(got, expected);
-    free(got.dxil);
+    shader_binary_free(&got);
     return ok;
 }
 
@@ -160,6 +160,13 @@ void test_shader_cache() {
     CHECK(shader_cache_open(root, gen1));
     CHECK(!load_matches(0xA, 64, a));
     CHECK(load_matches(0xB, 96, b)); // earlier record via mapped view still valid
+    {
+        // Loads from the mapped view borrow its DXIL instead of copying it.
+        ShaderBinary got;
+        CHECK(shader_cache_load(0xB, 96, &got));
+        CHECK(got.dxil_borrowed);
+        shader_binary_free(&got);
+    }
     // Storing again appends past the mapped view and restores 0xA immediately.
     CHECK(shader_cache_store(0xA, 64, a));
     CHECK(load_matches(0xA, 64, a));
@@ -252,7 +259,7 @@ void test_shader_cache() {
     CHECK(!shader_cache_load(0xA, 64, &got));
     CHECK(!shader_cache_has(0xA, 64));
     CHECK(!shader_cache_store(0xA, 64, a));
-    free(a.dxil);
-    free(b.dxil);
+    shader_binary_free(&a);
+    shader_binary_free(&b);
     remove_tree(root);
 }
