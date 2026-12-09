@@ -63,6 +63,7 @@ shadercache/
 # --- graphics captures ---
 *.rdc
 *.nsight-gfxproj
+*.wpix
 *.ngfx-capture
 *.ngfx-gputrace
 *.nvperf

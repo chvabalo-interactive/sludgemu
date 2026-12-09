@@ -874,6 +874,15 @@ static void test_watch_and_take_batch() {
         CHECK(mem_release(sec));
     }
 
+    // A batch tells which watches were armed already: page 0's still is, page 2's ends with a write first
+    // (and is armed again).
+    pa[2 * PAGE + 5] = 0x22;
+    MemWatchTakeOp rearm[2] = {{a, PAGE, true, false}, {a + 2 * PAGE, PAGE, true, false}};
+    bool watched[2] = {false, true};
+    mem_watch_and_take_batch(rearm, 2, 1, nullptr, watched);
+    CHECK(watched[0] && !watched[1]);
+    CHECK(page_readonly(a) && page_readonly(a + 2 * PAGE));
+
     CHECK(mem_release(a));
     mem_physical_free(n, frames);
     mem_remove_write_listener(on_write);

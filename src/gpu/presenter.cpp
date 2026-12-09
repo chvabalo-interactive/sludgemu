@@ -5,6 +5,7 @@
 #include <stdlib.h>
 
 #include "common/log.h"
+#include "common/str.h"
 #include "gpu/gpu.h"
 #include "gpu/shader_programs.h"
 #include "platform/window.h"
@@ -161,29 +162,48 @@ static bool setup(Presenter* p, ID3D12CommandQueue* queue) {
     return true;
 }
 
-// RenderDoc: under renderdoccmd, SLUDGE_RENDERDOC_FRAME=<n>[,<n>...] captures the frames after those
-// presents (up to 16, ascending). Title rendering runs on its own queues, so a capture spans the
-// whole frame.
+// Graphics debugger captures. Under RenderDoc (renderdoccmd or its UI launching us) or PIX (pixtool or
+// its UI), F12 captures the next frame, and SLUDGE_RENDERDOC_FRAME=<n>[,<n>...] the frames after those
+// presents (up to 16, ascending). The debuggers' own capture keys are left alone: F12 goes through the
+// window, which owns the keyboard. PIX writes its captures next to sludgemu.exe. Title rendering runs on
+// its own queues, so a capture spans the whole frame.
 typedef int(__cdecl* RenderDocGetApi)(int version, void** api);
+typedef void(__cdecl* RenderDocSetCaptureKeys)(void* keys, int count);
+typedef HRESULT(WINAPI* PixCaptureNextFrame)(const wchar_t* file, u32 frames); // WinPixGpuCapturer.dll
 #define RENDERDOC_API_VERSION_1_1_2 10102
-#define RENDERDOC_TRIGGER_CAPTURE   15 // entry of the API function table
-#define RENDERDOC_MAX_FRAMES        16
+#define RENDERDOC_SET_CAPTURE_KEYS  6 // entries of the API function table
+#define RENDERDOC_TRIGGER_CAPTURE   15
+#define CAPTURE_MAX_FRAMES          16
 
-static void renderdoc_frame() {
-    static void** s_api = nullptr;
-    static u64 s_frames[RENDERDOC_MAX_FRAMES];
+static void capture_frame() {
+    static void** s_renderdoc = nullptr;
+    static PixCaptureNextFrame s_pix = nullptr;
+    static wchar_t s_pix_dir[MAX_PATH];
+    static u64 s_frames[CAPTURE_MAX_FRAMES];
     static u32 s_frame_count = 0, s_next = 0;
     static u64 s_frame = 0;
     static bool s_checked = false;
     if (!s_checked) {
         s_checked = true;
-        char value[256];
         HMODULE renderdoc = GetModuleHandleW(L"renderdoc.dll");
         RenderDocGetApi get_api =
             renderdoc ? (RenderDocGetApi)GetProcAddress(renderdoc, "RENDERDOC_GetAPI") : nullptr;
-        if (get_api && GetEnvironmentVariableA("SLUDGE_RENDERDOC_FRAME", value, sizeof(value)) &&
-            get_api(RENDERDOC_API_VERSION_1_1_2, (void**)&s_api) == 1) {
-            for (const char* p = value; *p && s_frame_count < RENDERDOC_MAX_FRAMES;) {
+        if (!get_api || get_api(RENDERDOC_API_VERSION_1_1_2, (void**)&s_renderdoc) != 1)
+            s_renderdoc = nullptr;
+        HMODULE pix = GetModuleHandleW(L"WinPixGpuCapturer.dll");
+        s_pix = pix && !s_renderdoc ? (PixCaptureNextFrame)GetProcAddress(pix, "CaptureNextFrame") : nullptr;
+        if (!s_renderdoc && !s_pix)
+            return;
+        if (s_renderdoc)
+            ((RenderDocSetCaptureKeys)s_renderdoc[RENDERDOC_SET_CAPTURE_KEYS])(nullptr, 0);
+        if (s_pix) {
+            wchar_t self[MAX_PATH];
+            GetModuleFileNameW(nullptr, self, MAX_PATH); // once, at the first present
+            path_dir_w(s_pix_dir, MAX_PATH, self);
+        }
+        char value[256];
+        if (GetEnvironmentVariableA("SLUDGE_RENDERDOC_FRAME", value, sizeof(value))) {
+            for (const char* p = value; *p && s_frame_count < CAPTURE_MAX_FRAMES;) {
                 char* end = nullptr;
                 u64 frame = strtoull(p, &end, 10);
                 if (end == p)
@@ -191,19 +211,35 @@ static void renderdoc_frame() {
                 s_frames[s_frame_count++] = frame;
                 p = *end == ',' ? end + 1 : end;
             }
-            LOG_I("present", "RenderDoc: capturing %u frames from %llu", s_frame_count,
-                  s_frame_count ? (unsigned long long)s_frames[0] : 0ull);
         }
+        LOG_I("present", "%s: F12 captures a frame (%u frames listed)", s_renderdoc ? "RenderDoc" : "PIX",
+              s_frame_count);
     }
-    if (!s_api)
+    if (!s_renderdoc && !s_pix)
         return;
     ++s_frame;
+    bool trigger = window_take_capture_request();
     while (s_next < s_frame_count && s_frames[s_next] < s_frame)
         s_next++; // passed (not ascending)
     if (s_next < s_frame_count && s_frames[s_next] == s_frame) {
-        ((void(__cdecl*)())s_api[RENDERDOC_TRIGGER_CAPTURE])();
+        trigger = true;
         s_next++;
     }
+    if (!trigger)
+        return;
+    if (s_renderdoc) {
+        ((void(__cdecl*)())s_renderdoc[RENDERDOC_TRIGGER_CAPTURE])();
+    } else {
+        wchar_t file[MAX_PATH];
+        _snwprintf(file, MAX_PATH, L"%s\\sludgemu_frame%llu.wpix", s_pix_dir, (unsigned long long)s_frame + 1);
+        HRESULT hr = s_pix(file, 1);
+        if (FAILED(hr)) {
+            LOG_E("present", "PIX refused to capture frame %llu (0x%08lx)", (unsigned long long)s_frame + 1,
+                  (unsigned long)hr);
+            return;
+        }
+    }
+    LOG_I("present", "%s: capturing frame %llu", s_renderdoc ? "RenderDoc" : "PIX", (unsigned long long)s_frame + 1);
 }
 
 static void wait_frame(Presenter* p, u64 value) {
@@ -582,7 +618,7 @@ u64 presenter_present(ID3D12CommandQueue* queue, u32 slot, u64 number, const Pre
     HRESULT hr = p->list->Close();
     if (SUCCEEDED(hr)) {
         submit_present(queue, slot, number, p->list);
-        renderdoc_frame(); // called under the presenter lock
+        capture_frame(); // called under the presenter lock
         hr = p->swap_chain->Present(1, 0);
         if (FAILED(hr) && !gpu_device_lost(hr))
             LOG_E("present", "Present failed (0x%08lx)", (unsigned long)hr);
