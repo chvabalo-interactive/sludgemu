@@ -1579,6 +1579,9 @@ static bool emit_heap_buffer_access(IrTranslator& x, const RdnaInst& in, bool re
         }
         x.dx(DXOP_CreateHandleFromHeap, IR_VOID, ti_heap_slot(x, ti_sgpr(x, rsrc)), x.kbool(false),
              x.kbool(false));
+        // Lazy VGPR writes stay out of the arms (as in emit_element_run): one arm's would stand for the
+        // others' at the join, where it doesn't dominate.
+        ti_flush_lazy_vgprs(x);
         IrBlock arms[3] = {ir_block(x.m), ir_block(x.m), ir_block(x.m)}, join = ir_block(x.m);
         u32 cases[2] = {SHADOW_ELEMENT_FLOAT, SHADOW_ELEMENT_FLOAT3};
         IrBlock targets[2] = {arms[ELEMENT_ARM_FLOAT], arms[ELEMENT_ARM_FLOAT3]};
@@ -1589,6 +1592,7 @@ static bool emit_heap_buffer_access(IrTranslator& x, const RdnaInst& in, bool re
             ir_set_block(x.m, arms[a]);
             emit_typed_heap_access(x, in, read_write, rsrc, element, element_index, comps, store, d16,
                                    (ElementArm)a);
+            ti_flush_lazy_vgprs(x);
             ir_br(x.m, join);
         }
         ir_seal(x.m, join);

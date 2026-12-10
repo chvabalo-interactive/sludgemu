@@ -309,6 +309,27 @@ static const u32 k_halves_by_kind[] = {
     END,
 };
 
+// A formatted load through a descriptor loaded on one path only (taken where the load reads it), while EXEC
+// is not constant, into a register whose lanes outside EXEC are read later.
+static const u32 k_format_after_skip[] = {
+    0xbe8c0302,             // s_mov_b32 s12, s2
+    0xbe8d0380,             // s_mov_b32 s13, 0
+    0x7da80090,             // v_cmpx_gt_u32_e32 16, v0
+    0x7d840080,             // v_cmp_eq_u32_e32 vcc_lo, 0, v0
+    0xbea83c6a,             // s_and_saveexec_b32 s40, vcc_lo
+    0xbf880003,             // s_cbranch_execz skip
+    0xf4080406, 0xfa000000, // s_load_dwordx4 s[16:19], s[12:13], 0x0
+    0xbf8cc07f,             // s_waitcnt lgkmcnt(0)
+    0xbefe0328,             // skip: s_mov_b32 exec_lo, s40
+    0xe0002000, 0x80040800, // buffer_load_format_x v8, v0, s[16:19], 0 idxen
+    0xbf8c3f70,             // s_waitcnt vmcnt(0)
+    0x34020082,             // v_lshlrev_b32_e32 v1, 2, v0
+    0xe0701000, 0x80000801, // buffer_store_dword v8, v1, s[0:3], 0 offen
+    0xbefe03c1,             // s_mov_b32 exec_lo, -1
+    0xe0701100, 0x80000801, // buffer_store_dword v8, v1, s[0:3], 0 offen offset:256
+    END,
+};
+
 // A unified buffer format (8_8_8_8 unorm) read and written through the root UAV: one dword each way.
 static const u32 k_formats[] = {
     0x34040082,             // v_lshlrev_b32_e32 v2, 2, v0
@@ -686,6 +707,12 @@ static void test_memory(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out,
           count(dump, "createHandleFromHeap") == 1);
     CHECK(count(dump, "dx.op.bufferLoad") == 4 && count(dump, "rawBufferLoad") == 3);
     CHECK(declares(desc, DXIL_CLASS_SRV, SHADER_DESCRIPTOR_SHADOW_SPACE));
+
+    // Its own switch on the element type (translate_with verifies the IR): each arm's value meets the
+    // others' in a phi at the join, before the write under EXEC.
+    CHECK(translate_with(ir, k_format_after_skip, sizeof(k_format_after_skip), wave32, false, &desc, &out,
+                         &dump));
+    CHECK(count(dump, "switch i32") == 1 && count(dump, "dx.op.bufferLoad") == 2);
 
     CHECK(translate_with(ir, k_guarded_root_load, sizeof(k_guarded_root_load), wave32, false, &desc, &out,
                          &dump));
