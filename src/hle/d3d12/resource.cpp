@@ -1875,24 +1875,24 @@ void console_memory_report(const char* why) {
     {
         u64 rec_live = 0, rec_hw = 0;
         u64 rec_bytes = console_descriptor_records_bytes(&rec_live, &rec_hw);
-        u32 alloc_n = 0, rep_n = 0, prog_n = 0;
+        u32 alloc_n = 0, alloc_desktop = 0, rep_n = 0, prog_n = 0;
         u64 alloc_scratch = 0, alloc_upload = 0;
         u64 rep_lazy = 0, rep_nonlazy = 0;
         u64 dxil_owned = 0, dxil_borrowed = 0, prog_code = 0;
-        console_command_allocator_usage(&alloc_n, &alloc_scratch, &alloc_upload);
+        console_command_allocator_usage(&alloc_n, &alloc_desktop, &alloc_scratch, &alloc_upload);
         gpu_window_replaced_stats(&rep_n, &rep_lazy, &rep_nonlazy);
         shader_programs_memory_usage(&prog_n, &dxil_owned, &dxil_borrowed, &prog_code);
         LOG_I("d3d12", "memory:   view records %llu MiB of chunks (live %llu, high-water %llu)",
               (unsigned long long)(rec_bytes >> 20), (unsigned long long)rec_live,
               (unsigned long long)rec_hw);
         LOG_I("d3d12",
-              "memory:   details: allocators %u (scratch %llu MiB VRAM, upload %llu MiB shared); "
+              "memory:   details: allocators %u (desktop %u, scratch %llu MiB VRAM, upload %llu MiB shared); "
               "replaced windows %u (lazy %llu MiB, non-lazy %llu MiB); "
               "shaders %u (owned DXIL %llu MiB, pack-borrowed %llu MiB, guest code %llu MiB)",
-              alloc_n, (unsigned long long)(alloc_scratch >> 20), (unsigned long long)(alloc_upload >> 20),
-              rep_n, (unsigned long long)(rep_lazy >> 20), (unsigned long long)(rep_nonlazy >> 20), prog_n,
-              (unsigned long long)(dxil_owned >> 20), (unsigned long long)(dxil_borrowed >> 20),
-              (unsigned long long)(prog_code >> 20));
+              alloc_n, alloc_desktop, (unsigned long long)(alloc_scratch >> 20),
+              (unsigned long long)(alloc_upload >> 20), rep_n, (unsigned long long)(rep_lazy >> 20),
+              (unsigned long long)(rep_nonlazy >> 20), prog_n, (unsigned long long)(dxil_owned >> 20),
+              (unsigned long long)(dxil_borrowed >> 20), (unsigned long long)(prog_code >> 20));
     }
     LOG_I("d3d12",
           "memory:   render target tiles: %u textures; %llu MiB shared through title memory + %llu MiB their "

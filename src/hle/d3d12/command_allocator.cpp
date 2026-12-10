@@ -18,16 +18,44 @@ static const ConsoleClass k_allocator_class = {"ID3D12CommandAllocator", k_alloc
 
 static void* const* g_allocator_table = nullptr;
 static volatile long g_allocator_live = 0;
+static volatile long g_allocator_desktop_live = 0;
+static SRWLOCK g_allocator_desktop_lock = SRWLOCK_INIT;
 static volatile LONG64 g_allocator_scratch_bytes = 0;
 static volatile LONG64 g_allocator_upload_bytes = 0;
 
-void console_command_allocator_usage(u32* count, u64* scratch_bytes, u64* upload_bytes) {
+void console_command_allocator_usage(u32* count, u32* desktop_count, u64* scratch_bytes, u64* upload_bytes) {
     long c = *(const volatile long*)&g_allocator_live;
+    long d = *(const volatile long*)&g_allocator_desktop_live;
     LONG64 s = *(const volatile LONG64*)&g_allocator_scratch_bytes;
     LONG64 u = *(const volatile LONG64*)&g_allocator_upload_bytes;
     *count = c > 0 ? (u32)c : 0;
+    *desktop_count = d > 0 ? (u32)d : 0;
     *scratch_bytes = s > 0 ? (u64)s : 0;
     *upload_bytes = u > 0 ? (u64)u : 0;
+}
+
+ID3D12CommandAllocator* console_allocator_desktop(ConsoleCommandAllocator* self) {
+    if (!self)
+        return nullptr;
+    ID3D12CommandAllocator* desktop = *(ID3D12CommandAllocator* volatile*)&self->desktop;
+    if (desktop)
+        return desktop;
+    AcquireSRWLockExclusive(&g_allocator_desktop_lock);
+    desktop = self->desktop;
+    if (!desktop) {
+        HRESULT hr = gpu_device()->CreateCommandAllocator(self->type, IID_PPV_ARGS(&desktop));
+        if (FAILED(hr)) {
+            if (!gpu_device_lost(hr))
+                LOG_E("d3d12", "CreateCommandAllocator(type %d) failed (0x%08lx)", self->type,
+                      (unsigned long)hr);
+            desktop = nullptr;
+        } else {
+            InterlockedExchangePointer((void* volatile*)&self->desktop, desktop);
+            InterlockedIncrement(&g_allocator_desktop_live);
+        }
+    }
+    ReleaseSRWLockExclusive(&g_allocator_desktop_lock);
+    return desktop;
 }
 
 // --- memory for AllocateFromCommandAllocatorX ------------------------------------------------------
@@ -61,6 +89,11 @@ static void allocator_destroy(void* object) {
     free(self->upload);
     console_allocator_release_relocations(self);
     free(self->relocation_runs);
+    if (self->desktop) {
+        InterlockedDecrement(&g_allocator_desktop_live);
+        gpu_retire(self->desktop);
+        self->desktop = nullptr;
+    }
     InterlockedDecrement(&g_allocator_live);
 }
 
@@ -260,7 +293,7 @@ static HRESULT WINAPI allocator_reset(ConsoleCommandAllocator* self) {
     self->upload_current = 0;
     self->upload_used = 0;
     console_allocator_release_relocations(self); // the GPU is done with the tables placed there too
-    return self->desktop->Reset();
+    return self->desktop ? self->desktop->Reset() : S_OK;
 }
 
 static void WINAPI allocator_set_callback_x(ConsoleCommandAllocator* self, ConsoleAllocatorCallback callback,
@@ -282,16 +315,11 @@ void console_command_allocator_init() {
 
 HRESULT console_create_command_allocator(ConsoleDevice* device, D3D12_COMMAND_LIST_TYPE type, REFIID iid,
                                          void** out) {
-    ID3D12CommandAllocator* desktop = nullptr;
-    HRESULT hr = device->desktop->CreateCommandAllocator(type, IID_PPV_ARGS(&desktop));
-    if (FAILED(hr)) {
-        LOG_E("d3d12", "CreateCommandAllocator(type %d) failed (0x%08lx)", type, (unsigned long)hr);
-        return hr;
-    }
+    (void)device;
     ConsoleCommandAllocator* allocator = (ConsoleCommandAllocator*)console_alloc(
-        sizeof(ConsoleCommandAllocator), &k_allocator_class, g_allocator_table, desktop);
+        sizeof(ConsoleCommandAllocator), &k_allocator_class, g_allocator_table, nullptr);
     allocator->type = type;
-    allocator->desktop = desktop;
+    allocator->desktop = nullptr;
     InterlockedIncrement(&g_allocator_live);
     return console_return(allocator, iid, out);
 }

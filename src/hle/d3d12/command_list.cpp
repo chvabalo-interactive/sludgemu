@@ -677,13 +677,15 @@ static HRESULT begin_segment(ConsoleCommandList* self, u32 index) {
         self->segments = grown;
         self->segment_capacity = capacity;
     }
+    ID3D12CommandAllocator* desktop_alloc = console_allocator_desktop(self->allocator);
+    if (!desktop_alloc)
+        return E_OUTOFMEMORY;
     ListSegment& seg = self->segments[index];
     HRESULT hr;
     if (seg.list) {
-        hr = seg.list->Reset(self->allocator->desktop, nullptr);
+        hr = seg.list->Reset(desktop_alloc, nullptr);
     } else {
-        hr = self->device->CreateCommandList(0, self->type, self->allocator->desktop, nullptr,
-                                             IID_PPV_ARGS(&seg.list));
+        hr = self->device->CreateCommandList(0, self->type, desktop_alloc, nullptr, IID_PPV_ARGS(&seg.list));
         if (SUCCEEDED(hr))
             gpu_set_name(seg.list, "title list %p part %u", (void*)self, index);
     }
