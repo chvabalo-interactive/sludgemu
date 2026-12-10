@@ -276,7 +276,7 @@ struct EvictCandidate {
     SyncEntry* entry;
     u64 last_use;
     u64 bytes;
-    u32 max_heap;
+    u32 min_heap;
 };
 
 static SyncInbox<ID3D12Resource*> g_rewake_inbox = {SRWLOCK_INIT};
@@ -2624,7 +2624,7 @@ static bool update_tiles(TextureUploadSources* sources, SyncEntry& e, ID3D12Reso
                 if (g.unmap_pending && take_back_unmap(texture, g, tiles)) {
                     // mapped to them still: no change
                 } else {
-                    if (g.count > TILE_BATCH || !gpu_tiles_alloc(g.count, tiles))
+                    if (g.count > TILE_BATCH || !gpu_tiles_alloc_class(g.count, tiles, GPU_TILE_TEXTURE))
                         continue; // without VRAM its texels read zero (the pool logged why)
                     add_group(texture, &s_map_batch, gpu_tile_heap(tiles[0]), g, tiles);
                 }
@@ -2665,7 +2665,7 @@ static bool update_tiles(TextureUploadSources* sources, SyncEntry& e, ID3D12Reso
 // until usage drops below 80%.
 // Tier 2 (host-RAM/commit pressure): on 16 GiB RAM systems, VRAM tile heaps also charge system commit.
 // When host available RAM falls below 768 MiB or commit reaches 86% while pool_used > 3 GiB, cold
-// textures untouched for >= 10 s are unmapped (up to 512 MiB per 5 s cooldown) with `cold_evicted = 1`
+// textures untouched for >= 30 s are unmapped (up to 512 MiB per 15 s cooldown) with `cold_evicted = 1`
 // so any texture bound again seamlessly wakes and re-uploads via g_rewake_inbox.
 static bool tile_eviction_due() {
     u64 now = GetTickCount64();
@@ -2680,8 +2680,8 @@ static int evict_candidate_cmp(const void* a, const void* b) {
 static int evict_candidate_cold_cmp(const void* a, const void* b) {
     const EvictCandidate* ca = (const EvictCandidate*)a;
     const EvictCandidate* cb = (const EvictCandidate*)b;
-    if (ca->max_heap != cb->max_heap)
-        return ca->max_heap > cb->max_heap ? -1 : 1; // top heaps first so whole 64 MiB heaps empty
+    if (ca->min_heap != cb->min_heap)
+        return ca->min_heap < cb->min_heap ? -1 : 1; // lowest texture heaps first (allocated 255..down)
     return ca->last_use < cb->last_use ? -1 : ca->last_use > cb->last_use ? 1 : 0;
 }
 
@@ -2734,6 +2734,7 @@ static bool evict_tiles_locked() {
     if (now - (u64)last < 1000 ||
         InterlockedCompareExchange64(&g_sync.evict_check_ms, (LONG64)now, last) != last)
         return false;
+    gpu_tiles_reclaim();
     GpuVideoMemory vm = {};
     if (!gpu_video_memory(&vm) || !vm.local_budget)
         return false;
@@ -2777,7 +2778,7 @@ static bool evict_tiles_locked() {
             if (ram_low || commit_high) {
                 cold_mode = true;
                 u64 over_floor = pool_used - MiB(3072);
-                need = over_floor < MiB(768) ? over_floor : MiB(768);
+                need = over_floor < MiB(512) ? over_floor : MiB(512);
             }
         }
     }
@@ -2797,7 +2798,7 @@ static bool evict_tiles_locked() {
                 return;
         }
         u64 bytes = 0;
-        u32 max_heap = 0;
+        u32 min_heap = UINT32_MAX;
         for (u32 i = 0; i < e.tiles->group_count; i++) {
             const TileGroup& g = e.tiles->groups[i];
             if (g.mapped) {
@@ -2805,8 +2806,8 @@ static bool evict_tiles_locked() {
                 u32 t0 = e.tiles->tiles[g.first];
                 if (t0 != GPU_NO_TILE) {
                     u32 h = t0 / GPU_TILE_HEAP_TILES;
-                    if (h > max_heap)
-                        max_heap = h;
+                    if (h < min_heap)
+                        min_heap = h;
                 }
             }
         }
@@ -2821,7 +2822,7 @@ static bool evict_tiles_locked() {
             g_sync.evict_candidates = grown;
             g_sync.evict_capacity = cap;
         }
-        g_sync.evict_candidates[n++] = {&e, e.last_use_ms, bytes, max_heap};
+        g_sync.evict_candidates[n++] = {&e, e.last_use_ms, bytes, min_heap};
         total_cold_bytes += bytes;
     });
     if (!n || (cold_mode && total_cold_bytes < MiB(32))) {
@@ -2836,12 +2837,17 @@ static bool evict_tiles_locked() {
     if (evicted_entries) {
         if (cold_mode) {
             g_sync.cold_evict_ms = now;
+            u64 tex_used = 0, tex_reserved = 0;
+            u32 heaps_rel = 0;
+            gpu_tile_class_usage(&tex_used, &tex_reserved, &heaps_rel);
             LOG_I("d3d12",
                   "cold tile eviction (RAM %llu MiB free, commit %llu/%llu MiB): %u textures let go, "
-                  "%llu MiB freed (pool %llu MiB)",
+                  "%llu MiB freed (pool %llu / %llu MiB heaps, tex %llu / %llu MiB, reclaimed %u)",
                   (unsigned long long)(avail_phys >> 20), (unsigned long long)(commit_used >> 20),
                   (unsigned long long)(commit_limit >> 20), evicted_entries,
-                  (unsigned long long)(freed >> 20), (unsigned long long)(pool_used >> 20));
+                  (unsigned long long)(freed >> 20), (unsigned long long)(pool_used >> 20),
+                  (unsigned long long)(pool_reserved >> 20), (unsigned long long)(tex_used >> 20),
+                  (unsigned long long)(tex_reserved >> 20), heaps_rel);
         } else {
             g_sync.evict_latched = true;
             LOG_I("d3d12", "tile eviction: %u textures let go, %llu MiB freed (VRAM %llu of %llu MiB)",
@@ -2973,8 +2979,11 @@ static void submit_tile_changes() {
     if (g_sync.tiles_changed)
         gpu_queue_execute(g_sync.tile_queue, g_sync.tile_slot, 0, nullptr);
     g_sync.tiles_changed = false;
-    gpu_tiles_free(g_sync.freed_count, g_sync.freed);
+    u32 freed_n = g_sync.freed_count;
+    gpu_tiles_free(freed_n, g_sync.freed);
     g_sync.freed_count = 0;
+    if (freed_n)
+        gpu_tiles_reclaim();
     for (long i = 0; i < g_sync.removed_count; i++)
         gpu_retire(g_sync.removed[i].texture); // (hands over the reference retire_tiles took)
     g_sync.removed_count = 0;

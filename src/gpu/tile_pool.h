@@ -14,9 +14,18 @@
 #define GPU_TILE_MAX_HEAPS  256u  // 16 GiB of tiles
 #define GPU_NO_TILE         0xffffffffu
 
+enum GpuTileClass : u8 {
+    GPU_TILE_PINNED = 0,  // page tables, render target tiles, 4 KiB slots (mapped by pool views)
+    GPU_TILE_TEXTURE = 1, // reserved streaming textures (never mapped by page-table pool views)
+};
+
 // `count` tiles, all from one heap (one tile mapping call covers them). False, logged once, if VRAM
 // runs out.
 bool gpu_tiles_alloc(u32 count, u32* tiles);
+bool gpu_tiles_alloc_class(u32 count, u32* tiles, GpuTileClass kind);
+
+// Seals pending freed tiles and reclaims completed batches, releasing empty heaps beyond spares.
+void gpu_tiles_reclaim();
 
 // Tiles a reserved resource stopped using; handed out again once the GPU finished the work submitted
 // before this call. Unmap them first on a queue that work counted later waits for (textures: the tile
@@ -44,6 +53,7 @@ inline u32 gpu_tile_offset(u32 tile) {
 
 // Bytes of tiles in use and of the heaps holding them (memory reports).
 void gpu_tile_usage(u64* used, u64* reserved);
+void gpu_tile_class_usage(u64* tex_used, u64* tex_reserved, u32* heaps_released);
 
 // Small resources (a tile or less) placed 4 KiB apart inside tiles: desktop D3D12 lets textures whose
 // most detailed mip is that small use 4 KiB placement, where a tile of their own would mostly be

@@ -1885,14 +1885,19 @@ void console_memory_report(const char* why) {
         LOG_I("d3d12", "memory:   view records %llu MiB of chunks (live %llu, high-water %llu)",
               (unsigned long long)(rec_bytes >> 20), (unsigned long long)rec_live,
               (unsigned long long)rec_hw);
+        u64 tex_used = 0, tex_reserved = 0;
+        u32 tex_reclaimed = 0;
+        gpu_tile_class_usage(&tex_used, &tex_reserved, &tex_reclaimed);
         LOG_I("d3d12",
               "memory:   details: allocators %u (desktop %u, scratch %llu MiB VRAM, upload %llu MiB shared); "
               "replaced windows %u (lazy %llu MiB, non-lazy %llu MiB); "
-              "shaders %u (owned DXIL %llu MiB, pack-borrowed %llu MiB, guest code %llu MiB)",
+              "shaders %u (owned DXIL %llu MiB, pack-borrowed %llu MiB, guest code %llu MiB); "
+              "tex tiles %llu / %llu MiB (reclaimed %u heaps)",
               alloc_n, alloc_desktop, (unsigned long long)(alloc_scratch >> 20),
               (unsigned long long)(alloc_upload >> 20), rep_n, (unsigned long long)(rep_lazy >> 20),
               (unsigned long long)(rep_nonlazy >> 20), prog_n, (unsigned long long)(dxil_owned >> 20),
-              (unsigned long long)(dxil_borrowed >> 20), (unsigned long long)(prog_code >> 20));
+              (unsigned long long)(dxil_borrowed >> 20), (unsigned long long)(prog_code >> 20),
+              (unsigned long long)(tex_used >> 20), (unsigned long long)(tex_reserved >> 20), tex_reclaimed);
     }
     LOG_I("d3d12",
           "memory:   render target tiles: %u textures; %llu MiB shared through title memory + %llu MiB their "
