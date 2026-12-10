@@ -10,6 +10,10 @@
 // --- registers ---------------------------------------------------------------------------------------
 
 static void write_var(IrTranslator& x, IrVar var, IrVal value) {
+    if (x.taking_conversions) {
+        x.conversions.push({var, value});
+        return;
+    }
     ir_var_write(x.m, var, value);
 }
 
@@ -209,6 +213,16 @@ IrVal ti_read_uniform_lane(IrTranslator& x, IrVal value, IrVal lane) {
     return ti_read_lane(x, value, lane);
 }
 
+IrVal ti_lane_half(IrTranslator& x, IrVal lo, IrVal hi) {
+    if (!x.flat)
+        return x.sel(x.icmp(IR_ICMP_ULT, x.lane, x.k(32)), lo, hi);
+    // In a flat program the first compare would dominate every later one and stand for them all (emit_flat):
+    // a condition with tens of thousands of uses, which costs the driver's compiler gigabytes. Bit
+    // arithmetic on a mask of the upper half leaves it no condition to share.
+    IrVal upper = x.sub(x.k(0), x.lshri(x.lane, 5u));
+    return x.bxor(lo, x.band(x.bxor(lo, hi), upper));
+}
+
 IrVal ti_lane_mask(IrTranslator& x, IrVal bits) {
     u64 c;
     if (ir_const_value(x.m, bits, &c) && ((u32)c == 0 || (u32)c == 0xFFFFFFFFu))
@@ -236,7 +250,7 @@ IrVal ti_mask_nonzero(IrTranslator& x, u32 reg) {
             u32 p1 = mask_tag_part(t, t.tags.sgpr[(reg + 1) & 127]);
             IrVal lo = p0 == 0 ? ti_sgpr(x, reg) : ti_lane_mask(x, ti_mask_bits(x, ti_sgpr(x, reg), p0));
             IrVal hi = p1 == 1 ? ti_sgpr(x, reg + 1) : ti_lane_mask(x, ti_mask_bits(x, ti_sgpr(x, reg + 1), p1));
-            IrVal combined = lo == hi ? lo : x.sel(x.icmp(IR_ICMP_ULT, x.lane, x.k(32)), lo, hi);
+            IrVal combined = lo == hi ? lo : ti_lane_half(x, lo, hi);
             return ti_wave_any(x, x.ne(combined, x.k(0)));
         }
         if (!m0 && !m1)
@@ -439,7 +453,7 @@ IrVal ti_mask_operand64(IrTranslator& x, const RdnaInst& in, u32 i) {
     IrVal hi = ti_mask_half(x, in, i, 1, 1);
     if (lo == hi)
         return lo;
-    return x.sel(x.icmp(IR_ICMP_ULT, x.lane, x.k(32)), lo, hi);
+    return ti_lane_half(x, lo, hi);
 }
 
 IrVal ti_float_result(IrTranslator& x, const RdnaInst& in, IrVal value) {
@@ -465,6 +479,15 @@ void ti_write_vgpr(IrTranslator& x, const RdnaInst& in, u32 reg, IrVal value) {
     bool in_destination = d.kind == OPND_VGPR && at < (d.count ? d.count : 1u);
     if (in_destination && at < 32)
         t.lane_written |= 1u << at;
+    if (x.capturing) { // an arm of a branchless load: written once every arm is in (emit_branchless_load)
+        if (x.capture_count == TI_MAX_CAPTURE) {
+            translator_fail(t, "IR: %s at 0x%x writes too many registers", rdna_op_name(in.op), in.offset);
+            return;
+        }
+        x.capture_reg[x.capture_count] = reg;
+        x.capture_value[x.capture_count++] = value;
+        return;
+    }
     if (in.has_sdwa && in.sdwa.dst_sel != SDWA_DWORD) {
         if (l.active)
             ti_flush_lazy_vgpr(x, r, h);
@@ -571,8 +594,7 @@ void ti_write_sgpr(IrTranslator& x, const RdnaOperand& dst, u32 part, IrVal valu
         value = ti_lane_mask(x, value);
     if (native_wave64(t) && (reg == SRC_EXEC_LO || reg == SRC_EXEC_HI)) {
         IrVal cur = ti_sgpr(x, SRC_EXEC_LO);
-        IrVal merged = reg == SRC_EXEC_LO ? x.sel(x.icmp(IR_ICMP_ULT, x.lane, x.k(32)), value, cur)
-                                          : x.sel(x.icmp(IR_ICMP_ULT, x.lane, x.k(32)), cur, value);
+        IrVal merged = reg == SRC_EXEC_LO ? ti_lane_half(x, value, cur) : ti_lane_half(x, cur, value);
         write_var(x, x.sgpr_var[SRC_EXEC_LO], merged);
         write_var(x, x.sgpr_var[SRC_EXEC_HI], merged);
         return;
@@ -765,6 +787,11 @@ IrVal ti_root_handle(IrTranslator& x, u32 parameter) {
 }
 
 IrVal ti_heap_handle(IrTranslator& x, IrVal index, const DxilResource& shape, bool nonuniform) {
+    // A predicated block (emit_flat) reads its views on paths it isn't on too, from registers that may hold
+    // anything there: those read the null view, as heap addresses past the heap do (ti_heap_slot).
+    IrVal pred = ir_write_predicate(x.m);
+    if (pred != IR_NONE)
+        index = x.sel(pred, index, x.k(SHADER_HEAP_NULL_SLOT));
     IrVal handle = x.dx(DXOP_CreateHandleFromHeap, IR_VOID, index, x.kbool(false), x.kbool(nonuniform));
     DxilResource r = shape;
     r.globally_coherent = x.coherent_views && r.resource_class == DXIL_CLASS_UAV;
@@ -1623,6 +1650,338 @@ static void emit_lifted_jump(IrTranslator& x, u32 b) {
     edge_done(x, next);
 }
 
+// --- flat programs -----------------------------------------------------------------------------------
+//
+// The driver compiler's analyses of control flow keep dense sets per block, which grow with the square of
+// the number of blocks: compute programs of 14,000 blocks take it to 10 GiB and more and minutes, while
+// those of under 4,000 take seconds and under 1 GiB. Programs past FLAT_MIN_BLOCKS are built flat: the
+// blocks one after another in reverse postorder, each run where `live` holds (control reached it in order)
+// or `pc` names it (a jump over the blocks in between). Only loop headers keep their own IR block, for the
+// back edges, which stay branches. Blocks that only compute and load are predicated: emitted in line, each
+// variable they write selected once on their condition (scalar registers only where a block a pending jump
+// goes to reads them: the sets grow with the number of values too); the others go under a branch on it.
+// Few branches then remain for the driver, and a skip branch every FLAT_SKIP_INSTS instructions jumps over
+// runs no path can enter, so that waves step through the code their path takes rather than through all of
+// it.
+
+#define FLAT_MIN_BLOCKS 8192
+// The skip branches' spacing: shorter runs mean more branches for the driver, longer ones more code each
+// wave steps through for nothing (200 kept the largest programs both quick to compile and to run).
+#define FLAT_SKIP_INSTS 200
+
+// Per place in the reverse postorder: whether the block heads a loop (a back edge goes to it), whether a
+// jump over other blocks goes to it (it tests `pc`), whether it is predicated, the place a skip branch at
+// its start goes to (0: none), and the scalar registers the blocks that jumps pending past it go to read.
+struct FlatBlock {
+    bool header;
+    bool target;
+    bool predicated;
+    u32 skip_to;
+    u64 kept[2];
+};
+
+static bool scalar_load(RdnaOp op) {
+    return (op >= OP_S_LOAD_DWORD && op <= OP_S_LOAD_DWORDX16) ||
+           (op >= OP_S_BUFFER_LOAD_DWORD && op <= OP_S_BUFFER_LOAD_DWORDX16);
+}
+
+static bool buffer_load(RdnaOp op) {
+    return (op >= OP_BUFFER_LOAD_FORMAT_X && op <= OP_BUFFER_LOAD_FORMAT_XYZW) ||
+           (op >= OP_BUFFER_LOAD_UBYTE && op <= OP_BUFFER_LOAD_DWORDX3) ||
+           (op >= OP_BUFFER_LOAD_UBYTE_D16 && op <= OP_BUFFER_LOAD_SHORT_D16_HI) ||
+           (op >= OP_BUFFER_LOAD_FORMAT_D16_X && op <= OP_BUFFER_LOAD_FORMAT_D16_XYZW);
+}
+
+// Whether a block may run where control doesn't reach it, its writes selected away there: it computes and
+// loads (through views, which read the null view there; see ti_heap_handle), and nothing else.
+static bool predicable(const Program& p, const Block& blk) {
+    for (u32 i = blk.first; i < blk.end; i++) {
+        const RdnaInst& in = p.insts[i];
+        switch (in.enc) {
+        case ENC_SOP1:
+        case ENC_SOP2:
+        case ENC_SOPC:
+        case ENC_SOPK:
+        case ENC_VOP1:
+        case ENC_VOP2:
+        case ENC_VOPC:
+        case ENC_VOP3:
+        case ENC_VOP3P:
+            if (in.op == OP_S_SETREG_B32 || in.op == OP_S_SETREG_IMM32_B32 || in.op == OP_S_SWAPPC_B64)
+                return false;
+            break;
+        case ENC_SOPP:
+            if (in.op != OP_S_NOP && in.op != OP_S_WAITCNT && in.op != OP_S_WAITCNT_DEPCTR &&
+                in.op != OP_S_CLAUSE && in.op != OP_S_INST_PREFETCH && in.op != OP_S_BRANCH &&
+                !(in.op >= OP_S_CBRANCH_SCC0 && in.op <= OP_S_CBRANCH_EXECNZ))
+                return false;
+            break;
+        case ENC_SMEM:
+            if (!scalar_load(in.op))
+                return false;
+            break;
+        case ENC_MUBUF:
+            if (!buffer_load(in.op) || in.mem.lds)
+                return false;
+            break;
+        default:
+            return false;
+        }
+    }
+    return true;
+}
+
+// The plan of a flat program (nullptr: out of memory).
+static FlatBlock* plan_flat(const IrTranslator& x, const u32* rpo, u32 reached) {
+    const Program& p = x.t.program;
+    FlatBlock* f = (FlatBlock*)calloc(reached, sizeof(FlatBlock));
+    u32* last_latch = (u32*)calloc(reached, sizeof(u32)); // per loop header's place
+    u32* arrivals = (u32*)calloc(reached, sizeof(u32));   // jumps over other blocks to the place
+    if (!f || !last_latch || !arrivals) {
+        free(f);
+        free(last_latch);
+        free(arrivals);
+        return nullptr;
+    }
+    for (u32 i = 0; i < reached; i++) {
+        const Block& blk = p.blocks[rpo[i]];
+        bool forward = true;
+        for (u32 k = 0; k < 2; k++) {
+            if (blk.next[k] < 0)
+                continue;
+            u32 j = x.rpo_index[blk.next[k]];
+            if (j <= i) {
+                f[j].header = true;
+                last_latch[j] = i > last_latch[j] ? i : last_latch[j];
+                forward = false;
+            } else if (j != i + 1) {
+                f[j].target = true;
+                arrivals[j]++;
+            }
+        }
+        // (A lifted ray query traces where it runs: its header keeps a branch.)
+        u32 query;
+        f[i].predicated = forward && !ti_rt_lifted_header(x, rpo[i], &query) && predicable(p, blk);
+    }
+    // Skip branches end before a loop that goes on past them (a jump into a loop past its header would give
+    // it a second entry), and runs too short to be worth a branch have none.
+    for (u32 i = 0; i < reached;) {
+        u32 j = i, n = 0;
+        while (j < reached && n < FLAT_SKIP_INSTS) {
+            n += p.blocks[rpo[j]].end - p.blocks[rpo[j]].first;
+            j++;
+        }
+        for (u32 h = i + 1; h < j; h++) {
+            if (f[h].header && last_latch[h] >= j) {
+                j = h;
+                h = i;
+            }
+        }
+        n = 0;
+        for (u32 k = i; k < j; k++)
+            n += p.blocks[rpo[k]].end - p.blocks[rpo[k]].first;
+        if (j > i + 1 && n >= FLAT_SKIP_INSTS / 2)
+            f[i].skip_to = j;
+        i = j;
+    }
+    // Where a predicated block doesn't run, control is on a jump past it, to a block that reads only the
+    // scalar registers live there: the others needn't keep their values (see emit_flat). The jumps pending
+    // past each place, as counts per register live where they go.
+    u32 pending[128] = {};
+    for (u32 i = 0; i < reached; i++) {
+        const Block& blk = p.blocks[rpo[i]];
+        for (u32 r = 0; r < 128; r++) {
+            if (sgpr_live_in(x.t, rpo[i], r))
+                pending[r] -= arrivals[i];
+            if (pending[r])
+                f[i].kept[r / 64] |= 1ull << (r % 64);
+        }
+        for (u32 k = 0; k < 2; k++) {
+            if (blk.next[k] < 0 || x.rpo_index[blk.next[k]] <= i + 1)
+                continue;
+            for (u32 r = 0; r < 128; r++)
+                pending[r] += sgpr_live_in(x.t, (u32)blk.next[k], r);
+        }
+    }
+    free(last_latch);
+    free(arrivals);
+    return f;
+}
+
+// Where a forward jump from block b to block `next` (-1: the program's end) leaves `live` and `pc`.
+static void flat_target(IrTranslator& x, u32 b, s32 next, IrVal* live, IrVal* pc) {
+    if (next < 0) {
+        *live = x.kbool(false);
+        *pc = x.k(0xFFFFFFFFu);
+    } else if (x.rpo_index[next] == x.rpo_index[b] + 1) {
+        *live = x.kbool(true);
+        *pc = ir_var_read(x.m, x.flat_pc);
+    } else {
+        *live = x.kbool(false);
+        *pc = x.k(x.rpo_index[next]);
+    }
+}
+
+// Whether a jump from block b to `next` sets `live` and `pc` and nothing else.
+static bool flat_plain(IrTranslator& x, u32 b, s32 next) {
+    return next < 0 || (x.rpo_index[next] > x.rpo_index[b] && !join_conversions(x, next, false));
+}
+
+// One jump from block b to `next`, after its join conversions: back to a loop header, a branch (true: the
+// IR block ends); ahead, `live` and `pc` for the blocks in between and the target.
+static bool flat_edge(IrTranslator& x, u32 b, s32 next) {
+    join_conversions(x, next, true);
+    if (next >= 0 && x.rpo_index[next] <= x.rpo_index[b]) {
+        ir_var_write(x.m, x.flat_live, x.kbool(true));
+        if (capped_back_edge(x, b, next))
+            emit_latch(x, b, next);
+        else
+            ir_br(x.m, x.block_ir[next]);
+        return true;
+    }
+    IrVal live, pc;
+    flat_target(x, b, next, &live, &pc);
+    ir_var_write(x.m, x.flat_live, live);
+    ir_var_write(x.m, x.flat_pc, pc);
+    return false;
+}
+
+// The join conversions of a predicated block's two jumps, without a branch to each (two blocks more for the
+// driver): each register either converts takes the value of the jump `cond` picks. Both read the registers
+// where the block ends, so neither's are written before both are made.
+static void flat_conversions(IrTranslator& x, IrVal cond, s32 taken, s32 other) {
+    x.conversions.clear();
+    x.taking_conversions = true;
+    join_conversions(x, taken, true);
+    u32 split = x.conversions.count;
+    join_conversions(x, other, true);
+    x.taking_conversions = false;
+    // The other jump's where `cond` is false first, so that the taken jump's go over them where it holds.
+    for (u32 i = split; i < x.conversions.count; i++) {
+        const TiConversion& c = x.conversions[i];
+        write_var(x, c.var, x.sel(cond, ir_var_read(x.m, c.var), c.value));
+    }
+    for (u32 i = 0; i < split; i++) {
+        const TiConversion& c = x.conversions[i];
+        write_var(x, c.var, x.sel(cond, c.value, ir_var_read(x.m, c.var)));
+    }
+}
+
+// Where block b of a flat program goes, after its instructions (t.tags: the state at its end): the flat
+// order goes on at IR block `next`, or with IR_NO_BLOCK (a predicated block, whose jumps all go ahead) where
+// the jump leaves the current one.
+static void flat_jump(IrTranslator& x, u32 b, IrBlock next) {
+    const Program& p = x.t.program;
+    const Block& blk = p.blocks[b];
+    const RdnaInst& last = p.insts[blk.end - 1];
+    s32 taken = blk.next[0], other = blk.next[1];
+    bool conditional = last.op >= OP_S_CBRANCH_SCC0 && last.op <= OP_S_CBRANCH_EXECNZ && taken != other;
+    enter_loops(x, b);
+    if (!conditional) {
+        if (!flat_edge(x, b, taken) && next != IR_NO_BLOCK)
+            ir_br(x.m, next);
+        return;
+    }
+    IrVal cond = branch_taken(x, last);
+    if (next == IR_NO_BLOCK)
+        flat_conversions(x, cond, taken, other);
+    if (next == IR_NO_BLOCK || (flat_plain(x, b, taken) && flat_plain(x, b, other))) {
+        IrVal live[2], pc[2];
+        flat_target(x, b, taken, &live[0], &pc[0]);
+        flat_target(x, b, other, &live[1], &pc[1]);
+        ir_var_write(x.m, x.flat_live, x.sel(cond, live[0], live[1]));
+        ir_var_write(x.m, x.flat_pc, x.sel(cond, pc[0], pc[1]));
+        if (next != IR_NO_BLOCK)
+            ir_br(x.m, next);
+        return;
+    }
+    IrBlock arms[2] = {ir_block(x.m), ir_block(x.m)};
+    s32 targets[2] = {taken, other};
+    ir_cbr(x.m, cond, arms[0], arms[1]);
+    for (u32 a = 0; a < 2; a++) {
+        ir_seal(x.m, arms[a]);
+        ir_set_block(x.m, arms[a]);
+        if (!flat_edge(x, b, targets[a]))
+            ir_br(x.m, next);
+    }
+}
+
+// The IR block where the flat order reaches place j (`end` past the last), made when first needed.
+static IrBlock flat_block_at(IrTranslator& x, const u32* rpo, u32 reached, u32 j, IrBlock end) {
+    if (j >= reached)
+        return end;
+    if (x.block_ir[rpo[j]] == IR_NO_BLOCK)
+        x.block_ir[rpo[j]] = ir_block(x.m);
+    return x.block_ir[rpo[j]];
+}
+
+// The blocks of a flat program, in the IR block the prologue jumps to (block_ir of the first).
+static void emit_flat(IrTranslator& x, const u32* rpo, u32 reached, const FlatBlock* f) {
+    Translator& t = x.t;
+    IrModule* m = x.m;
+    IrBlock end = ir_block(m);
+    bool open = false; // the current IR block goes on into the next program block
+    for (u32 i = 0; i < reached && !t.failed; i++) {
+        u32 b = rpo[i];
+        if (x.block_ir[b] == IR_NO_BLOCK) {
+            x.block_ir[b] = ir_current_block(m);
+        } else {
+            if (open)
+                ir_br(m, x.block_ir[b]);
+            ir_set_block(m, x.block_ir[b]);
+            if (!f[i].header) // (headers once their back edges are in: see build)
+                ir_seal(m, x.block_ir[b]);
+        }
+        if (f[i].skip_to) {
+            u32 j = f[i].skip_to;
+            IrVal ahead = x.icmp(IR_ICMP_ULT, x.sub(ir_var_read(m, x.flat_pc), x.k(i)), x.k(j - i));
+            IrBlock run = ir_block(m);
+            ir_cbr(m, x.lor(ir_var_read(m, x.flat_live), ahead), run, flat_block_at(x, rpo, reached, j, end));
+            ir_seal(m, run);
+            ir_set_block(m, run);
+        }
+        IrVal live = ir_var_read(m, x.flat_live);
+        if (f[i].target)
+            live = x.lor(live, x.eq(ir_var_read(m, x.flat_pc), x.k(i)));
+        ir_var_write(m, x.flat_live, live);
+        if (f[i].predicated) {
+            ir_set_write_predicate(m, live);
+            emit_block_body(x, b);
+            if (!t.failed)
+                flat_jump(x, b, IR_NO_BLOCK);
+            for (u32 r = 0; r < 128; r++)
+                if (!((f[i].kept[r / 64] >> (r % 64)) & 1))
+                    ir_var_unpredicated(m, x.sgpr_var[r]);
+            ir_set_write_predicate(m, IR_NONE);
+            open = true;
+            continue;
+        }
+        IrBlock next = flat_block_at(x, rpo, reached, i + 1, end);
+        IrBlock body = ir_block(m);
+        ir_cbr(m, live, body, next);
+        ir_seal(m, body);
+        ir_set_block(m, body);
+        u32 query;
+        if (ti_rt_lifted_header(x, b, &query))
+            ti_rt_emit(x, query);
+        else
+            emit_block_body(x, b);
+        if (!t.failed)
+            flat_jump(x, b, next);
+        open = false;
+    }
+    if (t.failed)
+        return;
+    if (open)
+        ir_br(m, end);
+    ir_seal(m, end);
+    ir_set_block(m, end);
+    if (x.ends_at_exit)
+        ir_br(m, exit_block(x));
+    else
+        ir_ret(m);
+}
+
 // --- the prologue ------------------------------------------------------------------------------------
 
 // Wave permutations use LDS hardware but not its memory. DS_NOP uses neither.
@@ -2039,11 +2398,21 @@ static bool build(IrTranslator& x) {
         x.float_mode = ir_var(m, IR_I32);
     if (t.info->stage == SHADER_MESH)
         ti_mesh_outputs(x);
+    // Flat programs are compute programs (the only ones that get near the size) whose waves never break out
+    // of capped loops (whose ways out the flat order doesn't have).
+    x.flat = t.info->stage == SHADER_COMPUTE && reached > FLAT_MIN_BLOCKS && !x.break_at_cap;
+    FlatBlock* flat = x.flat ? plan_flat(x, rpo, reached) : nullptr;
+    if (x.flat && !flat) {
+        free(rpo);
+        translator_fail(t, "out of memory");
+        return false;
+    }
     IrBlock prologue = ir_block(m);
     for (u32 b = 0; b < p.block_count; b++)
         x.block_ir[b] = IR_NO_BLOCK;
     for (u32 i = 0; i < reached; i++)
-        x.block_ir[rpo[i]] = ir_block(m);
+        if (!flat || i == 0 || flat[i].header)
+            x.block_ir[rpo[i]] = ir_block(m);
     x.edges_expected[0] = 1; // from the prologue
     for (u32 i = 0; i < reached; i++) {
         const Block& blk = p.blocks[rpo[i]];
@@ -2071,21 +2440,31 @@ static bool build(IrTranslator& x) {
         write_var(x, x.capped_hit, x.kbool(false));
     plan_lds_fences(x, rpo, reached); // (once the prologue made the LDS)
     plan_mesh_barriers(x);
-    ir_br(m, x.block_ir[0]);
-    edge_done(x, 0);
-    for (u32 i = 0; i < reached && !t.failed; i++) {
-        u32 b = rpo[i];
-        ir_set_block(m, x.block_ir[b]);
-        u32 query;
-        if (ti_rt_lifted_header(x, b, &query)) {
-            ti_rt_emit(x, query);
+    if (flat) {
+        x.flat_live = ir_var(m, IR_I1);
+        x.flat_pc = ir_var(m, IR_I32);
+        ir_var_write(m, x.flat_live, x.kbool(true));
+        ir_var_write(m, x.flat_pc, x.k(0));
+        ir_br(m, x.block_ir[0]);
+        emit_flat(x, rpo, reached, flat);
+        free(flat);
+    } else {
+        ir_br(m, x.block_ir[0]);
+        edge_done(x, 0);
+        for (u32 i = 0; i < reached && !t.failed; i++) {
+            u32 b = rpo[i];
+            ir_set_block(m, x.block_ir[b]);
+            u32 query;
+            if (ti_rt_lifted_header(x, b, &query)) {
+                ti_rt_emit(x, query);
+                if (!t.failed)
+                    emit_lifted_jump(x, b);
+                continue;
+            }
+            emit_block_body(x, b);
             if (!t.failed)
-                emit_lifted_jump(x, b);
-            continue;
+                emit_jump(x, b);
         }
-        emit_block_body(x, b);
-        if (!t.failed)
-            emit_jump(x, b);
     }
     free(rpo);
     if (!t.failed && x.capped_block != IR_NO_BLOCK)
@@ -2174,6 +2553,7 @@ static bool translate_ir_once(const void* code, u32 size, const ShaderInfo& info
     free(x->lds_written_at);
     free(x->no_barrier);
     free(x->scc_live_after);
+    x->conversions.release();
     free(x);
     return ok;
 }

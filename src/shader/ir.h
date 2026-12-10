@@ -223,6 +223,15 @@ void ir_ret(IrModule* m);
 
 IrVar ir_var(IrModule* m, IrType type);
 void ir_var_write(IrModule* m, IrVar var, IrVal value);
+// While a predicate (i1) is set, writes stand for code that runs only where it holds, emitted
+// unconditionally: reads see them, and when the predicate changes, each variable written under it takes
+// back, where it is false, its value from before (one select however often it was written). IR_NONE: none
+// (the default).
+void ir_set_write_predicate(IrModule* m, IrVal pred);
+IrVal ir_write_predicate(const IrModule* m);
+// The variable's writes so far under the current predicate stand where it is false too: nothing reads it
+// there.
+void ir_var_unpredicated(IrModule* m, IrVar var);
 // The variable's value at the current position; undef if it was never written on some path.
 IrVal ir_var_read(IrModule* m, IrVar var);
 

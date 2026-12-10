@@ -109,6 +109,8 @@ struct Var {
     IrType type;
     IrBlock last_block; // IR_NO_BLOCK: none yet
     IrVal last_value;   // the definition in last_block, newer than any entry in the map for that block
+    IrVal unpredicated; // written under the write predicate: the value from before (else IR_NONE)
+    bool stands;        // ir_var_unpredicated
 };
 
 struct ArrayInfo {
@@ -176,6 +178,8 @@ struct IrModule {
     ConstCacheEntry const_cache[256]; // recent constants, ahead of the table
     IrVal undefs[IR_TYPE_COUNT];
     IrBlock current;
+    IrVal write_predicate;   // ir_set_write_predicate
+    Array<IrVar> predicated; // the variables written under it
     u32 epoch;
     bool optimized;
     bool fast_math; // ir_set_fast_math (a setting: ir_reset keeps it)
@@ -710,6 +714,7 @@ void ir_destroy(IrModule* m) {
     m->pred_links.release();
     m->incomplete.release();
     m->vars.release();
+    m->predicated.release();
     m->arrays.release();
     m->array_data.release();
     m->defs.slots.release();
@@ -744,6 +749,8 @@ void ir_reset(IrModule* m) {
     m->numbering_scoped = false;
     memset(m->undefs, 0, sizeof m->undefs);
     m->current = IR_NO_BLOCK;
+    m->write_predicate = IR_NONE;
+    m->predicated.clear();
     m->epoch = 0;
     m->optimized = false;
     m->error[0] = 0;
@@ -2820,7 +2827,7 @@ void ir_ret(IrModule* m) {
 // -----------------------------------------------------------------------------------------
 
 IrVar ir_var(IrModule* m, IrType type) {
-    Var v = {type, IR_NO_BLOCK, IR_NONE};
+    Var v = {type, IR_NO_BLOCK, IR_NONE, IR_NONE, false};
     m->vars.push(v);
     return m->vars.count - 1;
 }
@@ -3012,7 +3019,40 @@ void ir_var_write(IrModule* m, IrVar var, IrVal value) {
                   ir_type(m, value));
         return;
     }
+    if (m->write_predicate != IR_NONE && m->vars[var].unpredicated == IR_NONE) {
+        IrVal before = read_var(m, var, m->current);
+        m->vars[var].unpredicated = before;
+        m->predicated.push(var);
+    }
     write_def(m, var, m->current, value);
+}
+
+void ir_set_write_predicate(IrModule* m, IrVal pred) {
+    for (u32 i = 0; i < m->predicated.count; i++) {
+        IrVar var = m->predicated[i];
+        IrVal before = m->vars[var].unpredicated;
+        bool stands = m->vars[var].stands;
+        m->vars[var].unpredicated = IR_NONE;
+        m->vars[var].stands = false;
+        if (!stands)
+            write_def(m, var, m->current,
+                      ir_select(m, m->write_predicate, read_var(m, var, m->current), before));
+    }
+    m->predicated.clear();
+    m->write_predicate = pred;
+}
+
+void ir_var_unpredicated(IrModule* m, IrVar var) {
+    if (var >= m->vars.count) {
+        set_error(m, "unpredicated write of unknown variable %u", var);
+        return;
+    }
+    if (m->vars[var].unpredicated != IR_NONE)
+        m->vars[var].stands = true;
+}
+
+IrVal ir_write_predicate(const IrModule* m) {
+    return m->write_predicate;
 }
 
 IrVal ir_var_read(IrModule* m, IrVar var) {

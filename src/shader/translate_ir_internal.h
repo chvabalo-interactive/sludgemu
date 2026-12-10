@@ -45,14 +45,21 @@
 
 #include <string.h>
 
+#include "common/array.h"
 #include "shader/dxil_ops.h"
 #include "shader/translate_internal.h"
 #include "shader/translate_ir.h"
 #include "shader/translate_rt.h"
 
+struct TiConversion {
+    IrVar var;
+    IrVal value;
+};
+
 #define TI_MAX_HOISTED    16 // masks one vector instruction reads as data
 #define TI_MAX_WAVE_CACHE 16
 #define TI_MAX_KIND_CACHE 16 // descriptors whose view kind one program block tests
+#define TI_MAX_CAPTURE    8  // destination registers of one buffer load
 
 // DXIL's atomicBinOp operations on resources (DXIL.rst, AtomicBinOpCode; not LLVM's atomicrmw numbering).
 enum DxilResourceAtomic : u32 {
@@ -204,6 +211,22 @@ struct IrTranslator {
     bool element_integer;
     bool element_float3; // in a typed buffer region's arm for SHADOW_ELEMENT_FLOAT3 views
     TagState element_tags;
+    // Flat programs (see emit_flat): whether this is one, and its state where the block being emitted
+    // starts: `flat_live`, control reached it in order; `flat_pc`, the reverse postorder place a jump over
+    // the blocks in between goes to.
+    bool flat;
+    IrVar flat_live;
+    IrVar flat_pc;
+    // A predicated block's join conversions (flat_conversions): taken from its write_var calls, not made.
+    bool taking_conversions;
+    Array<TiConversion> conversions;
+    // A branchless typed buffer load's arm (emit_branchless_load): the condition under which the arm's view
+    // is the slot's (the null view's elsewhere), and the destination writes it makes, held back.
+    IrVal view_cond;
+    bool capturing;
+    u32 capture_count;
+    u32 capture_reg[TI_MAX_CAPTURE];
+    IrVal capture_value[TI_MAX_CAPTURE];
     // The kind conditions of the regions in one program block (kind_cache_block: that block + 1), by
     // descriptor value: tested once per value (see region_kind_is_uav).
     u32 kind_cache_block;
@@ -409,6 +432,8 @@ IrVal ti_read_lane(IrTranslator& x, IrVal value, IrVal lane);
 // constant, and WaveActiveBitOr(lane_idx == lane ? value : 0) when `lane` is dynamic under exact lanes.
 IrVal ti_read_uniform_lane(IrTranslator& x, IrVal value, IrVal lane);
 IrVal ti_lane_mask(IrTranslator& x, IrVal bits); // bits as a broadcast mask (this lane's bit); folds
+// `lo` in lanes 0..31 of a 64-lane wave, `hi` in the others (a lane mask's dword for the lane).
+IrVal ti_lane_half(IrTranslator& x, IrVal lo, IrVal hi);
 IrVal ti_mask_nonzero(IrTranslator& x, u32 reg); // i1: any lane of the mask (pair) set, in scalar code
 bool ti_sgpr_is_mask(IrTranslator& x, u32 reg);  // sgpr_is_mask
 

@@ -142,7 +142,10 @@ static DxilResource raw_shape(bool read_write) {
 // The desktop view of the heap descriptor in `reg` (translated code holds its heap byte address; its slot
 // is bounded, see ti_heap_slot). Descriptors are in scalar registers: uniform indices.
 static IrVal heap_view(IrTranslator& x, u32 reg, const DxilResource& shape) {
-    return ti_heap_handle(x, ti_heap_slot(x, ti_sgpr(x, reg)), shape, false);
+    IrVal slot = ti_heap_slot(x, ti_sgpr(x, reg));
+    if (x.view_cond != IR_NONE)
+        slot = x.sel(x.view_cond, slot, x.k(SHADER_HEAP_NULL_SLOT));
+    return ti_heap_handle(x, slot, shape, false);
 }
 
 // The shadow's kind dword of the slot of the loaded descriptor in `reg`: the desktop view's kind and bias. A
@@ -435,6 +438,38 @@ static u32 run_end(Translator& t, u32 first, u32 block_end, u32 reg, RunContinue
 // Emits instructions [first, end), from the tags in t.tags: where some are element accesses through the
 // heap descriptor in `reg` (element_access), the run goes under one branch on the type of value the
 // slot's view holds, once per arm with the type forced; the registers the arms write meet at the join.
+// A typed buffer load in a flat program (see emit_flat), without the branch on the type of value its view
+// holds, which would be three blocks more for the driver: every arm loads, through the slot's view where
+// the type is the arm's and the null view elsewhere, and the destination takes the right arm's values.
+static void emit_branchless_load(IrTranslator& x, u32 i, IrVal element) {
+    Translator& t = x.t;
+    const RdnaInst& in = t.program.insts[i];
+    IrVal is_float = x.eq(element, x.k(SHADOW_ELEMENT_FLOAT));
+    IrVal is_float3 = x.eq(element, x.k(SHADOW_ELEMENT_FLOAT3));
+    IrVal conds[3] = {is_float, x.lnot(x.lor(is_float, is_float3)), is_float3};
+    IrVal values[3][TI_MAX_CAPTURE];
+    x.element_tags = t.tags;
+    x.element_forced = true;
+    x.capturing = true;
+    for (u32 a = 0; a < 3 && !t.failed; a++) {
+        t.tags = x.element_tags;
+        x.element_integer = a == 1;
+        x.element_float3 = a == 2;
+        x.view_cond = conds[a];
+        x.capture_count = 0;
+        ti_emit_one(x, i);
+        memcpy(values[a], x.capture_value, sizeof(IrVal) * x.capture_count);
+    }
+    x.capturing = false;
+    x.view_cond = IR_NONE;
+    x.element_float3 = false;
+    x.element_forced = false;
+    // (Every arm writes the instruction's destination, the same registers in the same order.)
+    for (u32 k = 0; k < x.capture_count && !t.failed; k++)
+        ti_write_vgpr(x, in, x.capture_reg[k],
+                      x.sel(is_float, values[0][k], x.sel(is_float3, values[2][k], values[1][k])));
+}
+
 static void emit_element_run(IrTranslator& x, u32 reg, u32 first, u32 end) {
     Translator& t = x.t;
     bool elements = false, buffers = false;
@@ -450,6 +485,10 @@ static void emit_element_run(IrTranslator& x, u32 reg, u32 first, u32 end) {
     }
     ti_flush_lazy_vgprs(x);
     IrVal element = shadow_element(x, reg);
+    if (x.flat && buffers && end == first + 1 && t.lanes == 1 && !is_store(t.program.insts[first].op)) {
+        emit_branchless_load(x, first, element);
+        return;
+    }
     // The arms annotate one handle, made where it dominates them (ir_optimize merges theirs into it).
     x.dx(DXOP_CreateHandleFromHeap, IR_VOID, ti_heap_slot(x, ti_sgpr(x, reg)), x.kbool(false),
          x.kbool(false));
@@ -974,6 +1013,10 @@ static IrVal directory_entry(IrTranslator& x, IrVal lo, IrVal hi) {
 
 // Where `cond` holds: notes the page of (lo, hi) in the miss record, in its slot if that is empty.
 static void directory_miss(IrTranslator& x, IrVal cond, IrVal lo, IrVal hi) {
+    // (In a predicated block, only where it runs: elsewhere its registers hold no address of the program's.)
+    IrVal pred = ir_write_predicate(x.m);
+    if (pred != IR_NONE)
+        cond = x.land(cond, pred);
     ti_begin_guard(x, cond);
     IrVal handle = ti_directory_misses(x);
     IrVal undef = ir_undef(x.m, IR_I32);

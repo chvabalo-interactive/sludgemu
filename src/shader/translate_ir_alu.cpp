@@ -434,8 +434,7 @@ static bool emit_scalar_op(IrTranslator& x, const RdnaInst& in) {
             if (d.kind == OPND_SPECIAL && is_exec_dword(d.reg)) {
                 IrVal v = ti_mask_half(x, in, 0, 0, d.reg == SRC_EXEC_HI ? 1u : 0u);
                 IrVal cur = ti_sgpr(x, SRC_EXEC_LO);
-                IrVal merged = d.reg == SRC_EXEC_LO ? x.sel(x.icmp(IR_ICMP_ULT, x.lane, x.k(32)), v, cur)
-                                                    : x.sel(x.icmp(IR_ICMP_ULT, x.lane, x.k(32)), cur, v);
+                IrVal merged = d.reg == SRC_EXEC_LO ? ti_lane_half(x, v, cur) : ti_lane_half(x, cur, v);
                 write_if_scc(x, SRC_EXEC_LO, merged);
                 write_if_scc(x, SRC_EXEC_HI, merged);
                 return true;
@@ -476,8 +475,7 @@ static bool emit_scalar_op(IrTranslator& x, const RdnaInst& in) {
         if (native_wave64(t) && exec) {
             IrVal lm = ti_lane_mask(x, k);
             IrVal cur = ti_sgpr(x, SRC_EXEC_LO);
-            IrVal merged = d.reg == SRC_EXEC_LO ? x.sel(x.icmp(IR_ICMP_ULT, x.lane, x.k(32)), lm, cur)
-                                                : x.sel(x.icmp(IR_ICMP_ULT, x.lane, x.k(32)), cur, lm);
+            IrVal merged = d.reg == SRC_EXEC_LO ? ti_lane_half(x, lm, cur) : ti_lane_half(x, cur, lm);
             write_if_scc(x, SRC_EXEC_LO, merged);
             write_if_scc(x, SRC_EXEC_HI, merged);
             return true;
