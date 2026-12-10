@@ -370,7 +370,7 @@ enum ShadowElement : u32 {
 // caps longer ones.
 #define SHADER_LOOP_CAP_PIXEL   256u
 #define SHADER_LOOP_CAP_VERTEX  512u // vertex and mesh shaders
-#define SHADER_LOOP_CAP_COMPUTE 8192u
+#define SHADER_LOOP_CAP_COMPUTE 65536u
 #define SHADER_LOOP_CAP_FIXED   65536u
 
 // A program's identity in the miss record: a hash of its code, never 0. The host finds the programs of a

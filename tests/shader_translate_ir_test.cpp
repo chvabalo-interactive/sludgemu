@@ -924,10 +924,10 @@ static void test_loop_caps(IrModule* ir, IrShaderDesc* desc, TranslatedShader* o
     // branch), and one block every latch leaves by, where the wave's first lane notes the program (the
     // claim, the hits, the loop's code offset + 1, its stage and cap) and the wave goes to the end.
     CHECK(translate(ir, k_loop_data, sizeof(k_loop_data), false, desc, out, dump));
-    CHECK(count(*dump, "icmp ult i32") == 3 && count(*dump, ", 8192\n") == 1);
+    CHECK(count(*dump, "icmp ult i32") == 3 && count(*dump, ", 0x10000\n") == 1);
     CHECK(count(*dump, "waveIsFirstLane") == 1 && count(*dump, "atomicCompareExchange") == 3 &&
           count(*dump, "atomicBinOp") == 1);
-    CHECK(count(*dump, "i32 9)") == 1 && count(*dump, "i32 0x3002000)") == 1);
+    CHECK(count(*dump, "i32 9)") == 1 && count(*dump, "i32 0x3010000)") == 1);
     CHECK(out->uses_miss_record && declares(*desc, DXIL_CLASS_UAV, SHADER_DIRECTORY_SPACE));
     CHECK(count(*dump, "ret void") == 2); // the program's end and the capped wave's
     // The fixed loop runs its 10 times as the program says: no counter, no note, no miss record.
@@ -976,7 +976,7 @@ static void test_loop_caps(IrModule* ir, IrShaderDesc* desc, TranslatedShader* o
     TranslatedShader hlsl = {};
     CHECK(shader_translate(k_loop_data, sizeof(k_loop_data), wave64_info(), {32, 32}, &hlsl));
     CHECK(hlsl.uses_miss_record && hlsl.hlsl.data &&
-          strstr(hlsl.hlsl.data, "if (++loop_1 > 8192u) { note_loop_cap(8u, 50339840u); return; }"));
+          strstr(hlsl.hlsl.data, "if (++loop_1 > 65536u) { note_loop_cap(8u, 50397184u); return; }"));
     CHECK(shader_translate(k_loop_fixed, sizeof(k_loop_fixed), wave64_info(), {32, 32}, &hlsl));
     CHECK(!hlsl.uses_miss_record && hlsl.hlsl.data && !strstr(hlsl.hlsl.data, "note_loop_cap"));
     CHECK(shader_translate(k_loop_pixel, sizeof(k_loop_pixel), pixel, {32, 32}, &hlsl));
@@ -1002,7 +1002,7 @@ static void test_loop_caps(IrModule* ir, IrShaderDesc* desc, TranslatedShader* o
     ShaderInfo two_waves = wave64_info();
     two_waves.threads[0] = 128;
     CHECK(translate_with(ir, k_loop_barrier, sizeof(k_loop_barrier), two_waves, false, desc, out, dump));
-    CHECK(out->uses_miss_record && count(*dump, ", 8192\n") == 1 && count(*dump, "ret void") == 1);
+    CHECK(out->uses_miss_record && count(*dump, ", 0x10000\n") == 1 && count(*dump, "ret void") == 1);
     CHECK(count(*dump, "@dx.op.barrier(i32 80, i32 13)") == 1);
     CHECK(shader_translate(k_loop_barrier, sizeof(k_loop_barrier), two_waves, {32, 32}, &hlsl));
     CHECK(hlsl.uses_miss_record && hlsl.hlsl.data && strstr(hlsl.hlsl.data, "bool capped_ = false;") &&
