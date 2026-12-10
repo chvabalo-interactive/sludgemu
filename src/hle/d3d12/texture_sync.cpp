@@ -49,6 +49,9 @@ struct SyncEntry {
     SyncEntry* pool_next; // freelist link when pooled
     u64 last_use_ms;      // tile-eviction LRU: last mark/load/descriptor-bind tick (GetTickCount64)
     u32 touch_epoch;      // view-record epoch last_use_ms was last refreshed through a bind
+    u32 no_direct_map_epoch; // g_sync.map_epoch when plan_copy_from_title_memory failed with df=7/8
+    u32 no_direct_win_gen;   // gpu_window_generation() at that failure (required for df=8 closed chunk)
+    u8 no_direct_fail;       // 7 (scattered frames) or 8 (closed physical chunk), else 0
 };
 
 struct StripEntryRef {
@@ -340,7 +343,8 @@ static struct {
     u64 cold_evict_ms;              // last host-RAM cold tile eviction pass (under g_sync.lock)
     EvictCandidate* evict_candidates;
     u32 evict_capacity;
-    bool evict_latched; // one VRAM-pressure batch per episode until DXGI usage drops below 80%
+    bool evict_latched;      // one VRAM-pressure batch per episode until DXGI usage drops below 80%
+    volatile long map_epoch; // incremented on every title mapping change (0 = uninitialized / invalid)
 } g_sync = {SRWLOCK_INIT};
 
 // Desktop texture -> sync entry, sharded across 16 cache-line-aligned tables to avoid cross-core
@@ -1032,9 +1036,27 @@ static bool drain_inboxes_locked(u64* refused_base_out = nullptr, u64* refused_s
         u64 span = item.end - item.start;
         u8 strip_shift = 0;
         u8 strips = compute_strip_layout(item.resource, span, item.linear, &strip_shift);
-        *e = {item.start, item.end, item.resource,    false,  item.linear, nullptr, nullptr, false,
-              nullptr,    false,    (u8)TEX_MARK_ADD, strips, strip_shift, 0,       ~0ull,   nullptr,
-              0,          0};
+        *e = {item.start,
+              item.end,
+              item.resource,
+              false,
+              item.linear,
+              nullptr,
+              nullptr,
+              false,
+              nullptr,
+              false,
+              (u8)TEX_MARK_ADD,
+              strips,
+              strip_shift,
+              0,
+              ~0ull,
+              nullptr,
+              0,
+              0,
+              0,
+              0,
+              0};
         if (!sync_span_index_insert(&g_sync.span_index, item.start, item.end, e)) {
             free_sync_entry_locked(e);
             LOG_E("d3d12", "out of memory tracking textures; texture at 0x%llx won't get its contents",
@@ -1441,6 +1463,8 @@ static void trace_mapping(const u8* base, u64 size) {
 }
 
 static void on_mapping_changed(const u8* base, u64 size) {
+    if (InterlockedIncrement(&g_sync.map_epoch) == 0)
+        InterlockedIncrement(&g_sync.map_epoch);
     if (g_trace.width)
         trace_mapping(base, size);
     texture_sync_mark((u64)base, size, TEX_MARK_MAP);
@@ -1490,6 +1514,7 @@ void texture_sync_init() {
     }
     g_sync.tile_queue = gpu_tile_queue(); // (logged if there is none: textures are whole then)
     g_sync.tile_slot = gpu_tile_queue_slot();
+    InterlockedExchange(&g_sync.map_epoch, 1);
     mem_add_mapping_listener(on_mapping_changed);
     mem_add_write_listener(on_written, 0);
     mem_add_write_listener(on_strip_written, TEX_STRIP_WATCH_CLIENT);
@@ -1745,7 +1770,9 @@ struct DirectLinearLoad {
 // window (batched later so all direct-linear copies in a submission share pre/post barriers).
 static bool plan_copy_from_title_memory(ConsoleResource* r, u64 size, TextureUploadSources* sources,
                                         bool* used_pt, DirectLinearLoad* out, LinearMipCopy* mips_buf,
-                                        u32 mips_cap, u32* mips_count, u8* fail_reason = nullptr) {
+                                        u32 mips_cap, u32* mips_count, u8* fail_reason = nullptr,
+                                        ConsoleTextureLayout* layout_out = nullptr,
+                                        bool* layout_valid = nullptr) {
     auto fail = [&](u8 code) -> bool {
         if (fail_reason)
             *fail_reason = code;
@@ -1763,6 +1790,11 @@ static bool plan_copy_from_title_memory(ConsoleResource* r, u64 size, TextureUpl
     ConsoleTextureLayout layout;
     if (!console_texture_layout(t, &layout) || layout.plane_count != 1)
         return fail(3);
+    if (layout_out) {
+        *layout_out = layout;
+        if (layout_valid)
+            *layout_valid = true;
+    }
     const ConsolePlaneLayout& p = layout.planes[0];
     u32 num_mips = layout.mip_levels > r->first_mip ? layout.mip_levels - r->first_mip : 0;
     if (!num_mips || *mips_count + num_mips > mips_cap)
@@ -1810,7 +1842,8 @@ static bool plan_copy_from_title_memory(ConsoleResource* r, u64 size, TextureUpl
 // When `e.loaded` and `dirty_strips` is a strict subset of a strip-watched single-mip texture, only the
 // block rows overlapping dirty strips are staged and copied at `dst_y`.
 static bool plan_staged_linear(const SyncEntry& e, u64 dirty_strips, SubresourceCopy* copies, u32 cap,
-                               u32* count, u64* staged_offset) {
+                               u32* count, u64* staged_offset,
+                               const ConsoleTextureLayout* cached_layout = nullptr) {
     const ConsoleResource* r = e.resource;
     const D3D12_RESOURCE_DESC1& d = r->desc;
     if (!e.linear || r->reserved || d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ||
@@ -1821,9 +1854,16 @@ static bool plan_staged_linear(const SyncEntry& e, u64 dirty_strips, Subresource
     if (!console.bytes_per_element || console.bytes_per_element != desktop.bytes_per_element ||
         console.block_width != desktop.block_width)
         return false;
-    ConsoleTextureLayout layout;
-    if (!console_texture_layout(layout_desc(d), &layout) || layout.plane_count != 1)
+    ConsoleTextureLayout local_layout;
+    const ConsoleTextureLayout* layout_p = cached_layout;
+    if (!layout_p) {
+        if (!console_texture_layout(layout_desc(d), &local_layout))
+            return false;
+        layout_p = &local_layout;
+    }
+    if (layout_p->plane_count != 1)
         return false;
+    const ConsoleTextureLayout& layout = *layout_p;
     const ConsolePlaneLayout& p = layout.planes[0];
     u64 size = e.end - e.start;
     u64 off = *staged_offset;
@@ -3257,31 +3297,76 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
             trace_contents(full ? "loading (or deferred)" : "loading", e);
         u64 entry_dirty_strips = e.dirty_strips;
         u8 dir_fail = 0;
+        ConsoleTextureLayout cached_layout;
+        bool cached_layout_valid = false;
+        bool pt_writable_checked = false;
+        bool pt_has_writable = false;
         if (mapped && e.linear) {
-            if (direct_linear_count == MAX_UPLOADS ||
-                direct_linear_mip_count + subresources > ARRAY_COUNT(s_linear_mips)) {
-                emit_direct_linear_copies(list, direct_linear, direct_linear_count, s_linear_mips);
-                direct_linear_count = 0;
-                direct_linear_mip_count = 0;
+            u32 cur_map_epoch = (u32) * (const volatile long*)&g_sync.map_epoch;
+            u32 cur_win_gen = gpu_window_generation();
+            bool skip_direct = false;
+            if (!e.resource->reserved && cur_map_epoch && e.no_direct_map_epoch == cur_map_epoch &&
+                (e.no_direct_fail == 7 || (e.no_direct_fail == 8 && e.no_direct_win_gen == cur_win_gen))) {
+                pt_writable_checked = true;
+                pt_has_writable = gpu_page_tables_any_writable_tile(e.start, e_size);
+                if (!pt_has_writable) {
+                    dir_fail = e.no_direct_fail;
+                    skip_direct = true;
+                } else {
+                    e.no_direct_map_epoch = 0;
+                    e.no_direct_fail = 0;
+                }
             }
-            if (plan_copy_from_title_memory(
-                    e.resource, e.end - e.start, sources, used_pt, &direct_linear[direct_linear_count],
-                    s_linear_mips, ARRAY_COUNT(s_linear_mips), &direct_linear_mip_count, &dir_fail)) {
-                direct_linear_count++;
-                if (prof)
-                    scan_map += prof_now_qpc() - t_map;
-                if (traced)
-                    LOG_I("d3d12", "texture trace: %p copied from title memory", (void*)e.resource);
-                maybe_demote_strips_locked(e, &entry_dirty_strips, demoted_out, demoted_count, demoted_cap);
-                push_entry_watches(e, entry_dirty_strips, &watch_count, &strip_watch_count);
-                clear_entry_dirty_locked(e);
-                e.loaded = true;
-                update_resource_sync_state_locked(e);
-                copied = true;
-                g_sync.stats.linear_copied++;
-                g_sync.stats.uploads_by_reason[e.last_mark_reason]++;
-                note_hot_up_locked(e);
-                continue;
+            if (!skip_direct) {
+                if (direct_linear_count == MAX_UPLOADS ||
+                    direct_linear_mip_count + subresources > ARRAY_COUNT(s_linear_mips)) {
+                    emit_direct_linear_copies(list, direct_linear, direct_linear_count, s_linear_mips);
+                    direct_linear_count = 0;
+                    direct_linear_mip_count = 0;
+                }
+                if (plan_copy_from_title_memory(e.resource, e_size, sources, used_pt,
+                                                &direct_linear[direct_linear_count], s_linear_mips,
+                                                ARRAY_COUNT(s_linear_mips), &direct_linear_mip_count,
+                                                &dir_fail, &cached_layout, &cached_layout_valid)) {
+                    e.no_direct_map_epoch = 0;
+                    e.no_direct_fail = 0;
+                    direct_linear_count++;
+                    if (prof)
+                        scan_map += prof_now_qpc() - t_map;
+                    if (traced)
+                        LOG_I("d3d12", "texture trace: %p copied from title memory", (void*)e.resource);
+                    maybe_demote_strips_locked(e, &entry_dirty_strips, demoted_out, demoted_count,
+                                               demoted_cap);
+                    push_entry_watches(e, entry_dirty_strips, &watch_count, &strip_watch_count);
+                    clear_entry_dirty_locked(e);
+                    e.loaded = true;
+                    update_resource_sync_state_locked(e);
+                    copied = true;
+                    g_sync.stats.linear_copied++;
+                    g_sync.stats.uploads_by_reason[e.last_mark_reason]++;
+                    note_hot_up_locked(e);
+                    continue;
+                }
+                if (dir_fail == 4 && !e.resource->reserved && cur_map_epoch &&
+                    !mem_any_pending((const void*)e.start, e_size)) {
+                    MemBlock blk;
+                    bool has_blk = mem_backing_block((const void*)e.start, &blk);
+                    u8 kind = 0;
+                    if (!has_blk || e_size > (u64)blk.base + blk.size - e.start) {
+                        kind = 7; // scattered / non-contiguous frames
+                    } else {
+                        u32 ch;
+                        u64 co;
+                        if (mem_linear_location(blk.host, &ch, &co))
+                            kind = 8; // closed physical chunk
+                    }
+                    if (kind) {
+                        e.no_direct_map_epoch = cur_map_epoch;
+                        e.no_direct_win_gen = cur_win_gen;
+                        e.no_direct_fail = kind;
+                        dir_fail = kind;
+                    }
+                }
             }
         }
         if (prof)
@@ -3329,12 +3414,14 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
         // Not where the page tables hold GPU-written memory: GPU work may have written their copy, and title
         // memory there may be taken (reading it would fault into a copy-back under g_sync.lock).
         if (e.linear && !e.resource->reserved &&
-            !(any_mapped && gpu_page_tables_any_writable_tile(e.start, e.end - e.start))) {
+            !(any_mapped &&
+              (pt_writable_checked ? pt_has_writable : gpu_page_tables_any_writable_tile(e.start, e_size)))) {
             u32 lin_count = 0;
             u64 lin_start = ALIGN_UP(staged_total, (u64)D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
             u64 lin_end = lin_start;
             if (plan_staged_linear(e, entry_dirty_strips, &s_copies[copy_count],
-                                   ARRAY_COUNT(s_copies) - copy_count, &lin_count, &lin_end)) {
+                                   ARRAY_COUNT(s_copies) - copy_count, &lin_count, &lin_end,
+                                   cached_layout_valid ? &cached_layout : nullptr)) {
                 if (prof)
                     scan_res += prof_now_qpc() - t_res;
                 keep_source(sources, texture);
