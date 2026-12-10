@@ -25,9 +25,11 @@ bool list_cpu_descriptor(u64 handle, u32 count, D3D12_CPU_DESCRIPTOR_HANDLE* out
 
 // The desktop resource behind a console resource and where the console resource starts in it.
 ID3D12Resource* list_resource(void* console_resource, u64* offset, GpuAccess access);
-// The same for work writing `size` bytes from `at` in it: in a buffer only those bytes count as written by
-// the GPU (pages counted so are copied back to the CPU when it touches them next).
-ID3D12Resource* list_resource_written(void* console_resource, u64 at, u64 size, u64* offset);
+// Translates [`at`, `at` + `size`) of a console buffer for `access`, setting `*out_offset` to the byte
+// offset of `at` within the returned desktop buffer (`size == 0` translates through the end of the buffer).
+// Non-buffer resources fall back to `list_resource`.
+ID3D12Resource* list_buffer_range(void* console_resource, u64 at, u64 size, GpuAccess access,
+                                  u64* out_offset);
 
 // Ends the current desktop list and continues on a new one with the same state; `sync` happens
 // between the two on the queue. False (and the sync is lost) if the list can't be split.
