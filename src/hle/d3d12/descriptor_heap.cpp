@@ -17,6 +17,7 @@
 #include "gpu/page_tables.h"
 #include "hle/d3d12/d3d12_objects.h"
 #include "hle/d3d12/d3d12_tables.h"
+#include "hle/d3d12/texture_sync.h"
 #include "hle/d3d12/view_records.h"
 #include "hle/d3d12/views.h"
 #include "hle/xmem/xmem.h"
@@ -1813,6 +1814,12 @@ static void push_copy_batch(DescriptorCopyBatch* b, D3D12_DESCRIPTOR_HEAP_TYPE t
         flush_copy_batch(b, type);
 }
 
+// Tile-eviction LRU: a mirrored record whose view names a synced texture counts as a use of it.
+static void touch_entry_for_record(const ViewRecord* r, u32 epoch) {
+    if (r && r->state == VIEW_RECORD_LIVE && r->key.resource)
+        texture_sync_touch_desktop((ID3D12Resource*)(uintptr_t)r->key.resource, epoch);
+}
+
 static bool mirror_record_view(ConsoleDescriptorHeap* heap, u32 slot, u32 desktop_index, const u8* console,
                                u32 type_word, u64 id, DescriptorCopyBatch* batch,
                                PendingShowBatch* psb = nullptr, ShowRecordBatch* sb = nullptr) {
@@ -1838,6 +1845,8 @@ static bool mirror_record_view(ConsoleDescriptorHeap* heap, u32 slot, u32 deskto
         return false;
     }
     const ViewRecord* r = view_records_use(&t->records, raw_id); // keeps it alive while copies use it
+    if (type_word & DESCRIPTOR_MARKER_IMAGE)
+        touch_entry_for_record(r, rec_epoch);
     if (r && same) {
         seen->epoch = rec_epoch;
         if (heap->shadow_cpu && !(type_word & DESCRIPTOR_MARKER_IMAGE)) {

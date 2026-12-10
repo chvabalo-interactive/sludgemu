@@ -107,7 +107,41 @@ static void reclaim_locked() {
     }
 }
 
+// Tile heaps charge the local VRAM budget byte for byte, alongside whole textures and driver
+// allocations the pool does not control. Past the budget the driver pages thrash and the device is
+// removed mid-transition, so heap creation stops at a share of the budget (SLUDGE_TILE_CAP_MB
+// overrides, MiB): allocators degrade to zero-filled tiles (their callers handle that) and retry as
+// title unmaps free heaps. 62% leaves the rest for whole textures, rings and driver residency.
+static volatile LONG64 g_tile_cap_bytes = 0;
+
+static u64 tile_cap_bytes() {
+    LONG64 cur = *(const volatile LONG64*)&g_tile_cap_bytes;
+    if (cur)
+        return (u64)cur;
+    LONG64 computed = INT64_MAX;
+    if (const char* env = getenv("SLUDGE_TILE_CAP_MB")) {
+        u64 mb = strtoull(env, nullptr, 10);
+        if (mb)
+            computed = (LONG64)(mb << 20);
+    } else {
+        GpuVideoMemory vm = {};
+        if (gpu_video_memory(&vm) && vm.local_budget)
+            computed = (LONG64)(vm.local_budget * 62 / 100);
+    }
+    LONG64 prev = InterlockedCompareExchange64(&g_tile_cap_bytes, computed, 0);
+    return (u64)(prev ? prev : computed);
+}
+
 static bool create_heap_locked(u32 slot) {
+    if ((u64)(g_pool.heap_count + 1) * GPU_TILE_HEAP_TILES * GPU_TILE_SIZE > tile_cap_bytes()) {
+        static volatile long logged = 0;
+        if (log_once_flag(&logged))
+            LOG_W("gpu",
+                  "texture tile heaps capped at %llu MiB of VRAM; textures past it read zero until "
+                  "room frees up",
+                  (unsigned long long)(tile_cap_bytes() >> 20));
+        return false;
+    }
     // Video memory counts towards the system's commit too: without room for it, tiles go without.
     if (!mem_commit_available(GPU_TILE_HEAP_TILES * GPU_TILE_SIZE)) {
         static volatile long logged = 0;

@@ -1,5 +1,6 @@
 #include "hle/d3d12/texture_sync.h"
 
+#include <psapi.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -46,6 +47,8 @@ struct SyncEntry {
     u8 full_strip_streak; // consecutive uploads dirtying >= 90% of strips (demotes to whole watch at 4)
     u64 dirty_strips;     // bitmask of dirty strips (~0ull = full texture)
     SyncEntry* pool_next; // freelist link when pooled
+    u64 last_use_ms;      // tile-eviction LRU: last mark/load/descriptor-bind tick (GetTickCount64)
+    u32 touch_epoch;      // view-record epoch last_use_ms was last refreshed through a bind
 };
 
 struct StripEntryRef {
@@ -269,6 +272,15 @@ static void host_written_supersede_locked(u64 start, u64 end) {
 
 #define SYNC_ENTRY_CHUNK 1024u
 
+struct EvictCandidate {
+    SyncEntry* entry;
+    u64 last_use;
+    u64 bytes;
+    u32 max_heap;
+};
+
+static SyncInbox<ID3D12Resource*> g_rewake_inbox = {SRWLOCK_INIT};
+
 static struct {
     SRWLOCK lock;
     SyncSpanIndex span_index; // 2-level sorted block index of live SyncEntry* spans (under lock)
@@ -324,7 +336,133 @@ static struct {
     u32 strip_entry_count;
     u32 strip_entry_capacity;
     u64 max_strip_span;
+    volatile LONG64 evict_check_ms; // last tile-eviction pressure check (tile_eviction_due)
+    u64 cold_evict_ms;              // last host-RAM cold tile eviction pass (under g_sync.lock)
+    EvictCandidate* evict_candidates;
+    u32 evict_capacity;
+    bool evict_latched; // one VRAM-pressure batch per episode until DXGI usage drops below 80%
 } g_sync = {SRWLOCK_INIT};
+
+// Desktop texture -> sync entry, sharded across 16 cache-line-aligned tables to avoid cross-core
+// shared-lock contention during parallel descriptor mirroring.
+#define DESKTOP_ENTRY_SHARDS 16u
+
+struct alignas(64) DesktopEntryMap {
+    SRWLOCK lock;
+    ID3D12Resource** keys;
+    SyncEntry** values;
+    volatile u32 cap;
+    u32 count, used;
+};
+static DesktopEntryMap g_desktop_entries[DESKTOP_ENTRY_SHARDS] = {
+    {SRWLOCK_INIT}, {SRWLOCK_INIT}, {SRWLOCK_INIT}, {SRWLOCK_INIT}, {SRWLOCK_INIT}, {SRWLOCK_INIT},
+    {SRWLOCK_INIT}, {SRWLOCK_INIT}, {SRWLOCK_INIT}, {SRWLOCK_INIT}, {SRWLOCK_INIT}, {SRWLOCK_INIT},
+    {SRWLOCK_INIT}, {SRWLOCK_INIT}, {SRWLOCK_INIT}, {SRWLOCK_INIT},
+};
+#define DESKTOP_ENTRY_TOMBSTONE ((ID3D12Resource*)(uintptr_t)1)
+
+static inline u32 desktop_entry_shard(ID3D12Resource* tex) {
+    return (u32)(((uintptr_t)tex >> 8) * 0x9E3779B9u) & (DESKTOP_ENTRY_SHARDS - 1);
+}
+
+static u32 desktop_entry_slot(ID3D12Resource* tex, u32 cap) {
+    return (u32)(((uintptr_t)tex >> 4) * 0x9E3779B97F4A7C15ull) & (cap - 1);
+}
+
+static void desktop_entry_insert(ID3D12Resource* texture, SyncEntry* e) {
+    if (!texture)
+        return;
+    DesktopEntryMap& m = g_desktop_entries[desktop_entry_shard(texture)];
+    AcquireSRWLockExclusive(&m.lock);
+    if (!m.cap || (m.used + 1) * 10 >= m.cap * 7) {
+        u32 ncap = m.cap ? m.cap * 2 : 128;
+        ID3D12Resource** nk = (ID3D12Resource**)calloc(ncap, sizeof(ID3D12Resource*));
+        SyncEntry** nv = (SyncEntry**)calloc(ncap, sizeof(SyncEntry*));
+        if (!nk || !nv) {
+            free(nk);
+            free(nv);
+            ReleaseSRWLockExclusive(&m.lock);
+            return;
+        }
+        for (u32 i = 0; i < m.cap; i++) {
+            if (!m.keys[i] || m.keys[i] == DESKTOP_ENTRY_TOMBSTONE)
+                continue;
+            u32 sl = desktop_entry_slot(m.keys[i], ncap);
+            while (nk[sl])
+                sl = (sl + 1) & (ncap - 1);
+            nk[sl] = m.keys[i];
+            nv[sl] = m.values[i];
+        }
+        free(m.keys);
+        free(m.values);
+        m.keys = nk;
+        m.values = nv;
+        m.cap = ncap;
+        m.used = m.count;
+    }
+    u32 sl = desktop_entry_slot(texture, m.cap);
+    u32 first_tombstone = m.cap;
+    while (m.keys[sl] && m.keys[sl] != texture) {
+        if (m.keys[sl] == DESKTOP_ENTRY_TOMBSTONE && first_tombstone == m.cap)
+            first_tombstone = sl;
+        sl = (sl + 1) & (m.cap - 1);
+    }
+    if (!m.keys[sl]) {
+        if (first_tombstone < m.cap) {
+            sl = first_tombstone;
+        } else {
+            m.used++;
+        }
+        m.count++;
+    }
+    m.keys[sl] = texture;
+    m.values[sl] = e;
+    ReleaseSRWLockExclusive(&m.lock);
+}
+
+static void desktop_entry_erase(ID3D12Resource* texture) {
+    if (!texture)
+        return;
+    DesktopEntryMap& m = g_desktop_entries[desktop_entry_shard(texture)];
+    if (!*(const volatile u32*)&m.cap)
+        return;
+    AcquireSRWLockExclusive(&m.lock);
+    if (m.cap) {
+        u32 sl = desktop_entry_slot(texture, m.cap);
+        while (m.keys[sl]) {
+            if (m.keys[sl] == texture) {
+                m.keys[sl] = DESKTOP_ENTRY_TOMBSTONE;
+                m.values[sl] = nullptr;
+                m.count--;
+                break;
+            }
+            sl = (sl + 1) & (m.cap - 1);
+        }
+    }
+    ReleaseSRWLockExclusive(&m.lock);
+}
+
+static SyncEntry* desktop_entry_lookup(ID3D12Resource* texture) {
+    if (!texture)
+        return nullptr;
+    DesktopEntryMap& m = g_desktop_entries[desktop_entry_shard(texture)];
+    if (!*(const volatile u32*)&m.cap)
+        return nullptr;
+    SyncEntry* found = nullptr;
+    AcquireSRWLockShared(&m.lock);
+    if (m.cap) {
+        u32 sl = desktop_entry_slot(texture, m.cap);
+        while (m.keys[sl]) {
+            if (m.keys[sl] == texture) {
+                found = m.values[sl];
+                break;
+            }
+            sl = (sl + 1) & (m.cap - 1);
+        }
+    }
+    ReleaseSRWLockShared(&m.lock);
+    return found;
+}
 
 static MemWatchTakeOp* s_watch_ops; // under g_sync.lock
 static u32 s_watch_ops_cap;
@@ -799,6 +937,7 @@ static bool mark_entry_dirty_locked(SyncEntry& e, TextureMarkReason reason = TEX
                                     u64 strip_mask = ~0ull) {
     u8 r = (u8)reason < TEX_MARK_REASON_COUNT ? (u8)reason : (u8)TEX_MARK_OTHER;
     g_sync.stats.mark_attempts[r]++;
+    e.last_use_ms = GetTickCount64();
     if (e.dirty) {
         e.dirty_strips |= strip_mask;
         return false;
@@ -894,13 +1033,15 @@ static bool drain_inboxes_locked(u64* refused_base_out = nullptr, u64* refused_s
         u8 strip_shift = 0;
         u8 strips = compute_strip_layout(item.resource, span, item.linear, &strip_shift);
         *e = {item.start, item.end, item.resource,    false,  item.linear, nullptr, nullptr, false,
-              nullptr,    false,    (u8)TEX_MARK_ADD, strips, strip_shift, 0,       ~0ull,   nullptr};
+              nullptr,    false,    (u8)TEX_MARK_ADD, strips, strip_shift, 0,       ~0ull,   nullptr,
+              0,          0};
         if (!sync_span_index_insert(&g_sync.span_index, item.start, item.end, e)) {
             free_sync_entry_locked(e);
             LOG_E("d3d12", "out of memory tracking textures; texture at 0x%llx won't get its contents",
                   item.start);
             continue;
         }
+        e->last_use_ms = GetTickCount64();
         item.resource->sync_entry = e;
         if (strips > 0)
             strip_entries_add(item.start, item.end, item.resource);
@@ -923,6 +1064,14 @@ static bool drain_inboxes_locked(u64* refused_base_out = nullptr, u64* refused_s
                 mark_entry_dirty_locked(*e, item.reason);
             }
         }
+    }
+
+    ID3D12Resource** rewake_batch = nullptr;
+    u32 rewake_n = g_rewake_inbox.drain_locked(&rewake_batch);
+    for (u32 k = 0; k < rewake_n; k++) {
+        SyncEntry* e = desktop_entry_lookup(rewake_batch[k]);
+        if (e && !e->dirty && e->resource && !e->resource->host_written)
+            mark_entry_dirty_locked(*e, TEX_MARK_OTHER);
     }
 
     bool refused_cpu = false;
@@ -1086,6 +1235,7 @@ void texture_sync_remove(ConsoleResource* r) {
             free(e->addressing);
             free(e->extents);
         }
+        desktop_entry_erase(r->texture);
         retire_tiles(r->texture, e->tiles);
         start = e->start;
         size = e->end - start;
@@ -1362,7 +1512,7 @@ static bool any_dirty_ready_locked() {
 
 bool texture_sync_has_dirty() {
     if (g_add_inbox.pending || g_mark_res_inbox.pending || g_watch_inbox.pending ||
-        g_strip_watch_inbox.pending)
+        g_strip_watch_inbox.pending || g_rewake_inbox.pending)
         return true;
     if (g_sync.dirty == 0)
         return false;
@@ -2060,8 +2210,39 @@ struct TextureTiles {
     u32 standard_mips; // the desktop texture's: the mips after them are packed
     u32* tiles;        // per tile: the pool tile of a mapped group, GPU_NO_TILE otherwise
     u32* mapped;       // per subresource: how many of its groups are mapped
+    bool evicted;      // tiles let go under VRAM emergency (evict_tiles_locked); remapped below 80%
+    volatile long cold_evicted; // tiles let go under host-RAM pressure; cleared on demand when bound again
     TileGroup groups[1];
 };
+
+void texture_sync_touch_desktop(ID3D12Resource* texture, u32 epoch) {
+    if (!texture)
+        return;
+    DesktopEntryMap& m = g_desktop_entries[desktop_entry_shard(texture)];
+    if (!*(const volatile u32*)&m.cap)
+        return;
+    AcquireSRWLockShared(&m.lock);
+    if (m.cap) {
+        u32 sl = desktop_entry_slot(texture, m.cap);
+        while (m.keys[sl]) {
+            if (m.keys[sl] == texture) {
+                SyncEntry* e = m.values[sl];
+                if (e) {
+                    if (e->touch_epoch != epoch) {
+                        e->touch_epoch = epoch;
+                        e->last_use_ms = GetTickCount64();
+                    }
+                    if (e->tiles && *(const volatile long*)&e->tiles->cold_evicted &&
+                        InterlockedExchange(&e->tiles->cold_evicted, 0) != 0)
+                        g_rewake_inbox.push(texture);
+                }
+                break;
+            }
+            sl = (sl + 1) & (m.cap - 1);
+        }
+    }
+    ReleaseSRWLockShared(&m.lock);
+}
 
 // Tiles a texture lets go of: still mapped until the tile queue runs the unmapping just added, so they go
 // back to the pool once that is counted (submit_tile_changes). Sync lock held.
@@ -2136,6 +2317,8 @@ static TextureTiles* make_tiles(const SyncEntry& e, ID3D12Resource* texture) {
     t->group_count = group_count;
     t->mips = mips;
     t->standard_mips = standard;
+    t->evicted = false;
+    t->cold_evicted = 0;
     t->tiles = (u32*)&t->groups[group_count ? group_count : 1];
     t->mapped = t->tiles + total;
     memset(t->tiles, 0xff, total * sizeof(u32));
@@ -2433,7 +2616,8 @@ static bool update_tiles(TextureUploadSources* sources, SyncEntry& e, ID3D12Reso
                 group_mapped = mem_is_mapped((const void*)(e.start + g.source), g.source_size);
             }
         }
-        bool want = viewed && any_mapped && group_mapped;
+        bool want =
+            viewed && any_mapped && group_mapped && !t->evicted && !*(const volatile long*)&t->cold_evicted;
         if (want != g.mapped) {
             u32* tiles = &t->tiles[g.first];
             if (want) {
@@ -2470,7 +2654,202 @@ static bool update_tiles(TextureUploadSources* sources, SyncEntry& e, ID3D12Reso
     flush_tiles(texture, &s_unmap_batch);
     if (changed)
         keep_source(sources, texture); // room was checked before
+    if (any)
+        e.last_use_ms = GetTickCount64();
     return any;
+}
+
+// Tile residency under VRAM or host-RAM/commit pressure.
+// Tier 1 (VRAM emergency): when DXGI local usage passes 92% of budget, resident tile groups of
+// least-recently-used textures are let go through defer_unmap until pool-used falls under 88%, latched
+// until usage drops below 80%.
+// Tier 2 (host-RAM/commit pressure): on 16 GiB RAM systems, VRAM tile heaps also charge system commit.
+// When host available RAM falls below 768 MiB or commit reaches 86% while pool_used > 3 GiB, cold
+// textures untouched for >= 10 s are unmapped (up to 512 MiB per 5 s cooldown) with `cold_evicted = 1`
+// so any texture bound again seamlessly wakes and re-uploads via g_rewake_inbox.
+static bool tile_eviction_due() {
+    u64 now = GetTickCount64();
+    return now - (u64)g_sync.evict_check_ms >= 1000;
+}
+
+static int evict_candidate_cmp(const void* a, const void* b) {
+    u64 x = ((const EvictCandidate*)a)->last_use, y = ((const EvictCandidate*)b)->last_use;
+    return x < y ? -1 : x > y ? 1 : 0;
+}
+
+static int evict_candidate_cold_cmp(const void* a, const void* b) {
+    const EvictCandidate* ca = (const EvictCandidate*)a;
+    const EvictCandidate* cb = (const EvictCandidate*)b;
+    if (ca->max_heap != cb->max_heap)
+        return ca->max_heap > cb->max_heap ? -1 : 1; // top heaps first so whole 64 MiB heaps empty
+    return ca->last_use < cb->last_use ? -1 : ca->last_use > cb->last_use ? 1 : 0;
+}
+
+static u64 unmap_evict_candidates_locked(u32 n, u64 need, bool cold_mode, u32* evicted_entries_out) {
+    GpuRetirePoint point = {};
+    bool point_taken = false;
+    u64 freed = 0;
+    u32 evicted_entries = 0;
+    for (u32 i = 0; i < n && freed < need; i++) {
+        SyncEntry& e = *g_sync.evict_candidates[i].entry;
+        TextureTiles* t = e.tiles;
+        ID3D12Resource* texture = e.resource ? e.resource->texture : nullptr;
+        if (!t || !texture || t->evicted || (cold_mode && *(const volatile long*)&t->cold_evicted))
+            continue;
+        if (cold_mode)
+            InterlockedExchange(&t->cold_evicted, 1);
+        else
+            t->evicted = true;
+        evicted_entries++;
+        for (u32 gi = 0; gi < t->group_count; gi++) {
+            TileGroup& g = t->groups[gi];
+            if (!g.mapped || g.unmap_pending)
+                continue;
+            u32* tiles = &t->tiles[g.first];
+            if (!point_taken) {
+                gpu_retire_point(&point);
+                point_taken = true;
+            }
+            if (defer_unmap(texture, g, tiles, point)) {
+                g.unmap_pending = true;
+            } else {
+                add_group(texture, &s_unmap_batch, nullptr, g, tiles);
+                add_freed(tiles, g.count); // mapped until the unmapping runs
+            }
+            for (u32 k = 0; k < g.count; k++)
+                tiles[k] = GPU_NO_TILE;
+            g.mapped = false;
+            count_mapped(t, g, -1);
+            freed += (u64)g.count * GPU_TILE_SIZE;
+        }
+        flush_tiles(texture, &s_unmap_batch);
+    }
+    *evicted_entries_out = evicted_entries;
+    return freed;
+}
+
+static bool evict_tiles_locked() {
+    u64 now = GetTickCount64();
+    LONG64 last = g_sync.evict_check_ms;
+    if (now - (u64)last < 1000 ||
+        InterlockedCompareExchange64(&g_sync.evict_check_ms, (LONG64)now, last) != last)
+        return false;
+    GpuVideoMemory vm = {};
+    if (!gpu_video_memory(&vm) || !vm.local_budget)
+        return false;
+    u64 pool_used = 0, pool_reserved = 0;
+    gpu_tile_usage(&pool_used, &pool_reserved);
+    const u64 other = vm.local_usage > pool_reserved ? vm.local_usage - pool_reserved : 0;
+    const u64 hi = vm.local_budget * 92 / 100;
+    const u64 lo = vm.local_budget * 80 / 100;
+    if (pool_reserved + other <= lo && g_sync.evict_latched) {
+        g_sync.evict_latched = false;
+        bool any = false;
+        sync_span_index_for_each(&g_sync.span_index, [&](const SyncSpanItem& it) {
+            SyncEntry& e = *(SyncEntry*)it.payload;
+            if (e.tiles && e.tiles->evicted) {
+                e.tiles->evicted = false;
+                mark_entry_dirty_locked(e);
+                any = true;
+            }
+        });
+        if (any)
+            return true;
+    }
+
+    bool vram_pressure = pool_reserved + other >= hi && !g_sync.evict_latched;
+    bool cold_mode = false;
+    u64 need = 0;
+    u64 avail_phys = 0, commit_used = 0, commit_limit = 0;
+    if (vram_pressure) {
+        const u64 target_used = vm.local_budget * 88 / 100 > other ? vm.local_budget * 88 / 100 - other : 0;
+        if (pool_used > target_used)
+            need = pool_used - target_used;
+    } else if (pool_used > MiB(3072) && now - g_sync.cold_evict_ms >= 15000) {
+        PERFORMANCE_INFORMATION pi = {};
+        pi.cb = sizeof(pi);
+        if (K32GetPerformanceInfo(&pi, sizeof(pi))) {
+            avail_phys = (u64)pi.PhysicalAvailable * pi.PageSize;
+            commit_used = (u64)pi.CommitTotal * pi.PageSize;
+            commit_limit = (u64)pi.CommitLimit * pi.PageSize;
+            bool ram_low = avail_phys < MiB(768);
+            bool commit_high = commit_limit && commit_used * 100 >= commit_limit * 86;
+            if (ram_low || commit_high) {
+                cold_mode = true;
+                u64 over_floor = pool_used - MiB(3072);
+                need = over_floor < MiB(768) ? over_floor : MiB(768);
+            }
+        }
+    }
+    if (!need)
+        return false;
+
+    u32 n = 0;
+    u64 total_cold_bytes = 0;
+    sync_span_index_for_each(&g_sync.span_index, [&](const SyncSpanItem& it) {
+        SyncEntry& e = *(SyncEntry*)it.payload;
+        if (!e.tiles || e.tiles->evicted || !e.resource || e.resource->host_written)
+            return;
+        if (cold_mode) {
+            if (*(const volatile long*)&e.tiles->cold_evicted)
+                return;
+            if (now < e.last_use_ms || now - e.last_use_ms < 30000)
+                return;
+        }
+        u64 bytes = 0;
+        u32 max_heap = 0;
+        for (u32 i = 0; i < e.tiles->group_count; i++) {
+            const TileGroup& g = e.tiles->groups[i];
+            if (g.mapped) {
+                bytes += (u64)g.count * GPU_TILE_SIZE;
+                u32 t0 = e.tiles->tiles[g.first];
+                if (t0 != GPU_NO_TILE) {
+                    u32 h = t0 / GPU_TILE_HEAP_TILES;
+                    if (h > max_heap)
+                        max_heap = h;
+                }
+            }
+        }
+        if (!bytes)
+            return;
+        if (n == g_sync.evict_capacity) {
+            u32 cap = g_sync.evict_capacity ? g_sync.evict_capacity * 2 : 1024;
+            EvictCandidate* grown =
+                (EvictCandidate*)realloc(g_sync.evict_candidates, cap * sizeof(EvictCandidate));
+            if (!grown)
+                return;
+            g_sync.evict_candidates = grown;
+            g_sync.evict_capacity = cap;
+        }
+        g_sync.evict_candidates[n++] = {&e, e.last_use_ms, bytes, max_heap};
+        total_cold_bytes += bytes;
+    });
+    if (!n || (cold_mode && total_cold_bytes < MiB(32))) {
+        if (cold_mode)
+            g_sync.cold_evict_ms = now;
+        return false;
+    }
+    qsort(g_sync.evict_candidates, n, sizeof(EvictCandidate),
+          cold_mode ? evict_candidate_cold_cmp : evict_candidate_cmp);
+    u32 evicted_entries = 0;
+    u64 freed = unmap_evict_candidates_locked(n, need, cold_mode, &evicted_entries);
+    if (evicted_entries) {
+        if (cold_mode) {
+            g_sync.cold_evict_ms = now;
+            LOG_I("d3d12",
+                  "cold tile eviction (RAM %llu MiB free, commit %llu/%llu MiB): %u textures let go, "
+                  "%llu MiB freed (pool %llu MiB)",
+                  (unsigned long long)(avail_phys >> 20), (unsigned long long)(commit_used >> 20),
+                  (unsigned long long)(commit_limit >> 20), evicted_entries,
+                  (unsigned long long)(freed >> 20), (unsigned long long)(pool_used >> 20));
+        } else {
+            g_sync.evict_latched = true;
+            LOG_I("d3d12", "tile eviction: %u textures let go, %llu MiB freed (VRAM %llu of %llu MiB)",
+                  evicted_entries, (unsigned long long)(freed >> 20),
+                  (unsigned long long)(vm.local_usage >> 20), (unsigned long long)(vm.local_budget >> 20));
+        }
+    }
+    return evicted_entries != 0;
 }
 
 // A texture to detile in this submission: its subresources' places in the scratch ring.
@@ -2672,7 +3051,8 @@ bool texture_sync_record(u32 slot, u64* number, ID3D12GraphicsCommandList8* list
     report_refused();
     mem_poll_device_writes(); // finished ones mark their textures
     if (!g_sync.removed_count && !g_sync.dirty && !g_sync.pending_count && !g_add_inbox.pending &&
-        !g_mark_res_inbox.pending && !g_watch_inbox.pending && !g_strip_watch_inbox.pending)
+        !g_mark_res_inbox.pending && !g_watch_inbox.pending && !g_strip_watch_inbox.pending &&
+        !g_rewake_inbox.pending && !tile_eviction_due())
         return false;
     u64 ref_base = 0, ref_size = 0;
     DemotedStrip demoted[16];
@@ -2682,8 +3062,10 @@ bool texture_sync_record(u32 slot, u64* number, ID3D12GraphicsCommandList8* list
     bool refused_cpu = drain_inboxes_locked(&ref_base, &ref_size);
     issue_unmaps(); // before the uploads, whose mappings may map such a group again
     unmap_removed();
+    bool evicted_any = evict_tiles_locked();
     bool recorded = g_sync.dirty && record_uploads(list, sources, scratch, staging, nullptr, nullptr, demoted,
                                                    &demoted_n, ARRAY_COUNT(demoted));
+    recorded = recorded || evicted_any;
     submit_tile_changes();
     drop_unmaps();
     // Numbered before other threads go on: memory of a texture let go of meanwhile (texture_sync_remove
@@ -2717,7 +3099,8 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, ID3D1
     if (prof)
         prof_record(PROF_TS_POLL_DEV, prof_qpc_to_us(ts1 - ts0));
     if (!g_sync.removed_count && !g_sync.dirty && !g_sync.pending_count && !g_add_inbox.pending &&
-        !g_mark_res_inbox.pending && !g_watch_inbox.pending && !g_strip_watch_inbox.pending) {
+        !g_mark_res_inbox.pending && !g_watch_inbox.pending && !g_strip_watch_inbox.pending &&
+        !g_rewake_inbox.pending && !tile_eviction_due()) {
         if (all_drained)
             *all_drained = true;
         list->Close(); // taken again by the pool's next begin
@@ -2732,11 +3115,13 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, ID3D1
     bool refused_cpu = drain_inboxes_locked(&ref_base, &ref_size);
     issue_unmaps(); // before the uploads, whose mappings may map such a group again
     unmap_removed();
+    bool evicted_any = evict_tiles_locked();
     u64 ts3 = prof ? prof_now_qpc() : 0;
     bool used_pt = false;
     bool hit_limit = false;
     bool recorded = g_sync.dirty && record_uploads(list, sources, scratch, staging, &used_pt, &hit_limit,
                                                    demoted, &demoted_n, ARRAY_COUNT(demoted));
+    recorded = recorded || evicted_any;
     u64 ts4 = prof ? prof_now_qpc() : 0;
     submit_tile_changes(); // on the same queue: the mappings run before the uploads
     drop_unmaps();
@@ -2965,8 +3350,11 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
         const u32* mapped_subresources = nullptr;
         if (e.resource->reserved) {
             u64 t_tiles = prof ? prof_now_qpc() : 0;
-            if (!e.tiles)
+            if (!e.tiles) {
                 e.tiles = make_tiles(e, texture);
+                if (e.tiles)
+                    desktop_entry_insert(texture, &e);
+            }
             bool tiles_ok =
                 e.tiles && update_tiles(sources, e, texture, mapped, any_mapped, bm_ptr, bm_base, bm_pages);
             if (prof)

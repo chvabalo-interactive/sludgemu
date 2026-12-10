@@ -57,6 +57,7 @@ bool gpu_window_overlaps(u64 address, u64 size);
 // chunks, other blocks, and windows over other blocks replaced by larger ones but kept (see
 // gpu_window.cpp).
 void gpu_window_usage(u64* chunks, u64* blocks, u64* replaced);
+void gpu_window_replaced_stats(u32* count, u64* lazy_bytes, u64* nonlazy_bytes);
 
 // Changes whenever title mappings under translated addresses change (never 0): views made of
 // addresses translated before a change may show memory the title no longer maps there.

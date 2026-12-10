@@ -43,7 +43,9 @@ bool texture_sync_tiles(const D3D12_RESOURCE_DESC1& desc);
 
 void texture_sync_add(ConsoleResource* r);
 void texture_sync_remove(ConsoleResource* r);
-
+// A view of this desktop texture was mirrored for a submission at the given view-record epoch:
+// refreshes the entry's tile-eviction LRU time (once per epoch) and wakes cold-evicted textures.
+void texture_sync_touch_desktop(ID3D12Resource* texture, u32 epoch);
 
 enum TextureMarkReason : u8 {
     TEX_MARK_OTHER = 0,

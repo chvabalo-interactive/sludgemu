@@ -509,6 +509,25 @@ void gpu_window_usage(u64* chunks, u64* blocks, u64* replaced) {
     ReleaseSRWLockShared(&g_windows.lock);
 }
 
+void gpu_window_replaced_stats(u32* count, u64* lazy_bytes, u64* nonlazy_bytes) {
+    u32 n = 0;
+    u64 lazy = 0, nonlazy = 0;
+    AcquireSRWLockShared(&g_windows.lock);
+    n = g_windows.replaced_count;
+    for (u32 i = 0; i < n; i++) {
+        u64 sz = g_windows.replaced[i].end - g_windows.replaced[i].base;
+        MemRange mr;
+        if (mem_query_range((const void*)g_windows.replaced[i].base, &mr) && (mr.flags & MEM_RANGE_LAZY))
+            lazy += sz;
+        else
+            nonlazy += sz;
+    }
+    ReleaseSRWLockShared(&g_windows.lock);
+    *count = n;
+    *lazy_bytes = lazy;
+    *nonlazy_bytes = nonlazy;
+}
+
 // --- capture fallback ---------------------------------------------------------------------------------
 //
 // Capture tools (PIX, RenderDoc, Nsight) don't implement OpenExistingHeapFromAddress, so the GPU can't

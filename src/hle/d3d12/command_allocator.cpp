@@ -17,6 +17,18 @@ static const ConsoleClass k_allocator_class = {"ID3D12CommandAllocator", k_alloc
                                                ARRAY_COUNT(k_allocator_iids), allocator_destroy};
 
 static void* const* g_allocator_table = nullptr;
+static volatile long g_allocator_live = 0;
+static volatile LONG64 g_allocator_scratch_bytes = 0;
+static volatile LONG64 g_allocator_upload_bytes = 0;
+
+void console_command_allocator_usage(u32* count, u64* scratch_bytes, u64* upload_bytes) {
+    long c = *(const volatile long*)&g_allocator_live;
+    LONG64 s = *(const volatile LONG64*)&g_allocator_scratch_bytes;
+    LONG64 u = *(const volatile LONG64*)&g_allocator_upload_bytes;
+    *count = c > 0 ? (u32)c : 0;
+    *scratch_bytes = s > 0 ? (u64)s : 0;
+    *upload_bytes = u > 0 ? (u64)u : 0;
+}
 
 // --- memory for AllocateFromCommandAllocatorX ------------------------------------------------------
 //
@@ -37,14 +49,19 @@ static void allocator_destroy(void* object) {
     for (u32 i = 0; i < self->chunk_count; i++)
         xmem_free(self->chunks[i].memory, chunk_attributes(self->chunks[i].size));
     free(self->chunks);
-    for (u32 i = 0; i < self->scratch_count; i++)
+    for (u32 i = 0; i < self->scratch_count; i++) {
+        InterlockedAdd64(&g_allocator_scratch_bytes, -(LONG64)self->scratch[i].size);
         gpu_retire(self->scratch[i].buffer);
+    }
     free(self->scratch);
-    for (u32 i = 0; i < self->upload_count; i++)
+    for (u32 i = 0; i < self->upload_count; i++) {
+        InterlockedAdd64(&g_allocator_upload_bytes, -(LONG64)self->upload[i].size);
         gpu_retire(self->upload[i].buffer); // unmapped with the release
+    }
     free(self->upload);
     console_allocator_release_relocations(self);
     free(self->relocation_runs);
+    InterlockedDecrement(&g_allocator_live);
 }
 
 void* console_allocator_allocate(ConsoleCommandAllocator* self, u32 size, u32 alignment) {
@@ -146,6 +163,7 @@ bool console_allocator_scratch(ConsoleCommandAllocator* self, u64 size, ID3D12Re
         if (!b)
             return false;
         self->scratch[self->scratch_count++] = {b, chunk_size};
+        InterlockedAdd64(&g_allocator_scratch_bytes, (LONG64)chunk_size);
         // scratch_current == the new chunk's index: the loop allocates from it
     }
 }
@@ -221,6 +239,7 @@ bool console_allocator_upload(ConsoleCommandAllocator* self, u32 size, u32 align
         if (!b)
             return false;
         self->upload[self->upload_count++] = {b, mapped, chunk_size};
+        InterlockedAdd64(&g_allocator_upload_bytes, (LONG64)chunk_size);
         // upload_current == the new chunk's index: the loop allocates from it
     }
 }
@@ -273,5 +292,6 @@ HRESULT console_create_command_allocator(ConsoleDevice* device, D3D12_COMMAND_LI
         sizeof(ConsoleCommandAllocator), &k_allocator_class, g_allocator_table, desktop);
     allocator->type = type;
     allocator->desktop = desktop;
+    InterlockedIncrement(&g_allocator_live);
     return console_return(allocator, iid, out);
 }

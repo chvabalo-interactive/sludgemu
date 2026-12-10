@@ -33,6 +33,7 @@
 // Size of one console descriptor of a heap type, 0 for an unknown type.
 u32 console_descriptor_size(u32 heap_type);
 u64 console_descriptor_records_bytes(u64* live, u64* highwater); // diagnostic: view-record retention
+void console_command_allocator_usage(u32* count, u64* scratch_bytes, u64* upload_bytes);
 
 struct ConsoleDevice {
     ConsoleObjectHeader header;

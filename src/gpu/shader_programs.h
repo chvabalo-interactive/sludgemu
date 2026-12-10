@@ -83,6 +83,8 @@ ShaderProgram* shader_program_get_stored(const void* code, u32 code_size, const 
 // different inputs share it), with the key of one of them in `*key` (0 if none). Walks every program: for
 // reports, not for hot paths.
 u32 shader_programs_of_code_tag(u32 tag, u64* key);
+void shader_programs_memory_usage(u32* count, u64* owned_dxil_bytes, u64* borrowed_dxil_bytes,
+                                  u64* code_bytes);
 
 // A title thread's wait for what one draw needs (programs, its desktop pipeline), on the budget of
 // gpu/shader_schedule.h. Not for worker threads (jobs use shader_program_then).
