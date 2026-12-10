@@ -14,6 +14,7 @@
 
 #include "common/log.h"
 #include "common/profile.h"
+#include "core/cpu_compat.h"
 #include "gpu/address_directory.h"
 #include "gpu/frame_dump.h"
 #include "gpu/gpu.h"
@@ -752,6 +753,7 @@ static u64 submit_deferred(ConsoleCommandQueue* self, DeferredDispatch* d, Submi
 // the one before finished (the same list twice in one call is the same case).
 static void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT count,
                                                ConsoleCommandList* const* lists) {
+    cpu_steer_render_thread();
     u64 exec_t0 = prof_enabled() ? prof_now_qpc() : 0;
     bool tile_uploads_done = false;
     if (exec_t0) {
@@ -1080,6 +1082,7 @@ static void count_frame() {
 
 static HRESULT WINAPI queue_present_x(ConsoleCommandQueue* self, UINT plane_count,
                                       const ConsolePresentPlane* planes, const void* parameters) {
+    cpu_steer_render_thread();
     (void)parameters; // immediate flips, tearing and VRR preferences
     prof_frame_presented();
     if (gpu_options().frame_stats)

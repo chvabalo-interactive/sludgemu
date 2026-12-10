@@ -38,6 +38,7 @@
 
 #include <windows.h>
 #include <intrin.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "common/log.h"
@@ -396,4 +397,81 @@ void cpu_compat_init() {
           g_patch_clwb ? " CLWB" : "");
     if (!AddVectoredExceptionHandler(1, compat_handler))
         LOG_E("cpu", "could not install the CPU compatibility handler");
+}
+
+// --- hybrid CPU selective P-core steering -------------------------------------------------------------
+
+#define MAX_PCORE_SETS 64u
+
+static ULONG g_pcore_ids[MAX_PCORE_SETS];
+static u32 g_pcore_count = 0;
+static DWORD g_pcore_tls = TLS_OUT_OF_INDEXES;
+static volatile long g_pcore_budget = 0;
+
+void cpu_hybrid_init() {
+    ULONG len = 0;
+    GetSystemCpuSetInformation(nullptr, 0, &len, GetCurrentProcess(), 0);
+    if (!len)
+        return;
+    u8* buf = (u8*)malloc(len);
+    if (!buf)
+        return;
+    if (!GetSystemCpuSetInformation((PSYSTEM_CPU_SET_INFORMATION)buf, len, &len, GetCurrentProcess(), 0)) {
+        free(buf);
+        return;
+    }
+    u8 min_eff = 255, max_eff = 0;
+    u32 total = 0;
+    for (ULONG off = 0; off + sizeof(ULONG) <= len;) {
+        const SYSTEM_CPU_SET_INFORMATION* e = (const SYSTEM_CPU_SET_INFORMATION*)(buf + off);
+        if (!e->Size || off + e->Size > len)
+            break;
+        if (e->Type == CpuSetInformation) {
+            u8 eff = e->CpuSet.EfficiencyClass;
+            if (eff < min_eff)
+                min_eff = eff;
+            if (eff > max_eff)
+                max_eff = eff;
+            total++;
+        }
+        off += e->Size;
+    }
+    if (total == 0 || min_eff == max_eff) {
+        free(buf);
+        return;
+    }
+    u32 count = 0;
+    for (ULONG off = 0; off + sizeof(ULONG) <= len;) {
+        const SYSTEM_CPU_SET_INFORMATION* e = (const SYSTEM_CPU_SET_INFORMATION*)(buf + off);
+        if (!e->Size || off + e->Size > len)
+            break;
+        if (e->Type == CpuSetInformation && e->CpuSet.EfficiencyClass == max_eff && count < MAX_PCORE_SETS)
+            g_pcore_ids[count++] = e->CpuSet.Id;
+        off += e->Size;
+    }
+    free(buf);
+    if (count < 4)
+        return;
+    DWORD tls = TlsAlloc();
+    if (tls == TLS_OUT_OF_INDEXES)
+        return;
+    g_pcore_tls = tls;
+    g_pcore_budget = (long)(count > 2 ? count - 2 : count);
+    g_pcore_count = count;
+    LOG_I("cpu",
+          "hybrid CPU detected: %u P-core logical processors of %u total (steering up to %ld render threads)",
+          g_pcore_count, total, g_pcore_budget);
+}
+
+void cpu_steer_render_thread() {
+    if (!g_pcore_count || g_pcore_tls == TLS_OUT_OF_INDEXES || TlsGetValue(g_pcore_tls))
+        return;
+    TlsSetValue(g_pcore_tls, (void*)1);
+    long rem = InterlockedDecrement(&g_pcore_budget);
+    if (rem < 0)
+        return;
+    if (SetThreadSelectedCpuSets(GetCurrentThread(), g_pcore_ids, g_pcore_count)) {
+        LOG_I("cpu", "steered render thread %lu onto %u P-core sets (%ld budget left)",
+              (unsigned long)GetCurrentThreadId(), g_pcore_count, rem);
+    }
 }

@@ -22,6 +22,7 @@
 
 #include "common/log.h"
 #include "common/profile.h"
+#include "core/cpu_compat.h"
 #include "core/memory.h"
 #include "gpu/address_directory.h"
 #include "gpu/frame_dump.h"
@@ -831,6 +832,7 @@ static HRESULT WINAPI list_reset_x(ConsoleCommandList* self, ConsoleCommandAlloc
                                    void* initial_state, UINT flags) {
     if (!allocator)
         return E_INVALIDARG;
+    cpu_steer_render_thread();
     u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
     memset(self->prof_ticks, 0, sizeof(self->prof_ticks));
     memset(self->prof_counts, 0, sizeof(self->prof_counts));

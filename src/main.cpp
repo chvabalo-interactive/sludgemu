@@ -264,6 +264,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     _snwprintf(log_path, MAX_PATH, L"%s\\sludgemu.log", self_dir);
     _snwprintf(dump_path, MAX_PATH, L"%s\\sludgemu_crash.dmp", self_dir);
     log_init(log_path, opt.log_level);
+    cpu_hybrid_init();
     prof_set_thread_name(GetCurrentThreadId(), "sludgemu main");
     prof_init(opt.profile, opt.profile_path[0] ? opt.profile_path : nullptr);
     LOG_I("main", "sludgemu starting");
