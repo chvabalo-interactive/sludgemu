@@ -395,9 +395,40 @@ static ID3D12Resource* buffer_view_key(const BufferView& v, ShadowViewKind kind,
 
 // Writes the desktop view of a title buffer view at `dest` directly without a ViewKey roundtrip.
 static void write_buffer_view(const BufferView& v, ShadowViewKind kind, D3D12_CPU_DESCRIPTOR_HANDLE dest) {
-    DXGI_FORMAT format = v.buffer ? v.format : v.raw ? DXGI_FORMAT_R32_TYPELESS : NULL_VIEW_FORMAT;
-    u64 first = v.buffer ? v.first_element : 0;
-    u32 count = v.buffer ? v.element_count : 0;
+    ID3D12Resource* res = v.buffer;
+    DXGI_FORMAT format = res ? v.format : v.raw ? DXGI_FORMAT_R32_TYPELESS : NULL_VIEW_FORMAT;
+    u64 first = res ? v.first_element : 0;
+    u32 count = res ? v.element_count : 0;
+    if (res) {
+        D3D12_RESOURCE_DESC rdesc = res->GetDesc();
+        bool ok = rdesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && count > 0;
+        if (kind == SHADOW_VIEW_UAV && !(rdesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+            ok = false;
+        if (ok) {
+            if (v.raw) {
+                const u64 max_raw = 1ull << D3D12_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP;
+                u64 total_dwords = rdesc.Width / 4;
+                if (format != DXGI_FORMAT_R32_TYPELESS || count > max_raw || first > total_dwords ||
+                    (u64)count > total_dwords - first)
+                    ok = false;
+            } else {
+                u32 eb = format_info(format).bytes_per_element;
+                if (!eb || first > rdesc.Width / eb || (u64)count > rdesc.Width / eb - first)
+                    ok = false;
+            }
+        }
+        if (!ok) {
+            LOG_E("d3d12",
+                  "INVALID write_buffer_view: kind=%d raw=%d fmt=%u first=%llu count=%u res=%p dim=%d "
+                  "width=%llu flags=0x%x; falling back to null",
+                  (int)kind, (int)v.raw, (u32)format, (unsigned long long)first, count, (void*)res,
+                  (int)rdesc.Dimension, (unsigned long long)rdesc.Width, (u32)rdesc.Flags);
+            res = nullptr;
+            format = v.raw ? DXGI_FORMAT_R32_TYPELESS : NULL_VIEW_FORMAT;
+            first = 0;
+            count = 0;
+        }
+    }
     if (kind == SHADOW_VIEW_SRV) {
         D3D12_SHADER_RESOURCE_VIEW_DESC d = {};
         d.Format = format;
@@ -406,7 +437,7 @@ static void write_buffer_view(const BufferView& v, ShadowViewKind kind, D3D12_CP
         d.Buffer.FirstElement = first;
         d.Buffer.NumElements = count;
         d.Buffer.Flags = v.raw ? D3D12_BUFFER_SRV_FLAG_RAW : D3D12_BUFFER_SRV_FLAG_NONE;
-        gpu_device()->CreateShaderResourceView(v.buffer, &d, dest);
+        gpu_device()->CreateShaderResourceView(res, &d, dest);
         return;
     }
     D3D12_UNORDERED_ACCESS_VIEW_DESC d = {};
@@ -415,7 +446,7 @@ static void write_buffer_view(const BufferView& v, ShadowViewKind kind, D3D12_CP
     d.Buffer.FirstElement = first;
     d.Buffer.NumElements = count;
     d.Buffer.Flags = v.raw ? D3D12_BUFFER_UAV_FLAG_RAW : D3D12_BUFFER_UAV_FLAG_NONE;
-    gpu_device()->CreateUnorderedAccessView(v.buffer, nullptr, &d, dest);
+    gpu_device()->CreateUnorderedAccessView(res, nullptr, &d, dest);
 }
 
 // The plan for a buffer view the title made as `made` (see BufferViewPlan): typed views are those neither

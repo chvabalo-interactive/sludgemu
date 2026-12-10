@@ -206,6 +206,7 @@ static inline SRWLOCK* heap_slot_lock(ConsoleDescriptorHeap* heap, u32 desktop_i
 struct DescriptorCopyBatch {
     D3D12_CPU_DESCRIPTOR_HANDLE dst[COPY_BATCH_CAP];
     D3D12_CPU_DESCRIPTOR_HANDLE src[COPY_BATCH_CAP];
+    u64 src_base[COPY_BATCH_CAP];                            // source CPU descriptor heap base
     ConsoleDescriptorHeap::NativeView* seen[COPY_BATCH_CAP]; // the slot's note, nullptr for none
     u64 noted[COPY_BATCH_CAP];                               // what the note names for this copy
     u32 count;
@@ -1363,7 +1364,8 @@ void console_descriptor_copy_records(const DescriptorSlot& dest, const Descripto
 static SRWLOCK g_desc_tick_lock = SRWLOCK_INIT;
 static bool g_desc_tick_thread;
 
-static void tick_record_table(ViewRecords* records, u64 now, u32 max_rounds, u32 budget_us, u64* budget_t0) {
+static void tick_record_table(RecordTable* t, u64 now, u32 max_rounds, u32 budget_us, u64* budget_t0) {
+    ViewRecords* records = &t->records;
     view_records_tick(records, now);
     if (!view_records_has_dead(records))
         return;
@@ -1374,13 +1376,25 @@ static void tick_record_table(ViewRecords* records, u64 now, u32 max_rounds, u32
         u32 n = view_records_take_dead(records, dead, ARRAY_COUNT(dead));
         if (!n)
             break;
+        D3D12_CPU_DESCRIPTOR_HANDLE dsts[64];
+        D3D12_CPU_DESCRIPTOR_HANDLE srcs[64];
+        u32 null_n = 0;
+        D3D12_CPU_DESCRIPTOR_HANDLE null_src = null_data_descriptor(t->type);
         IUnknown* res_batch[64];
         u32 res_count = 0;
         for (u32 k = 0; k < n; k++) {
-            const ViewKey& key = view_record_at(records, dead[k])->key;
+            u32 idx = dead[k];
+            if (t->cpu[idx >> VIEW_RECORD_CHUNK_SHIFT]) {
+                dsts[null_n] = record_descriptor(t, idx);
+                srcs[null_n] = null_src;
+                null_n++;
+            }
+            const ViewKey& key = view_record_at(records, idx)->key;
             if (key.resource && !(key.view & VIEW_KEY_PERMANENT_RES))
                 res_batch[res_count++] = (IUnknown*)key.resource;
         }
+        if (null_n)
+            gpu_device()->CopyDescriptors(null_n, dsts, nullptr, null_n, srcs, nullptr, t->type);
         if (res_count)
             gpu_retire_batch(res_batch, res_count);
         for (u32 k = 0; k < n; k++) {
@@ -1400,11 +1414,11 @@ static void run_descriptor_tick_pass(u32 max_rounds, u32 budget_us) {
     u64 now = GetTickCount64();
     u64 budget_t0 = 0;
     for (u32 s = 0; s < RESOURCE_RECORD_SHARDS; s++) {
-        tick_record_table(&g_resource_records[s].records, now, max_rounds, budget_us, &budget_t0);
+        tick_record_table(&g_resource_records[s], now, max_rounds, budget_us, &budget_t0);
         if (budget_us && budget_t0 && prof_qpc_to_us(prof_now_qpc() - budget_t0) >= budget_us)
             return;
     }
-    tick_record_table(&g_sampler_records.records, now, max_rounds, budget_us, &budget_t0);
+    tick_record_table(&g_sampler_records, now, max_rounds, budget_us, &budget_t0);
 }
 
 static DWORD WINAPI desc_tick_worker(LPVOID) {
@@ -1720,6 +1734,12 @@ static bool mirror_native_constant_buffer(ConsoleDescriptorHeap* heap, u32 deskt
             have_window = true;
         }
     }
+    // Buffer UAV writes on AMD RDNA 4 only overwrite dwords 0-3 of a 32-byte descriptor slot, leaving
+    // prior texture descriptor dwords 4-7 intact unless cleared first via a full-slot copy.
+    if (heap->shown && desktop_index < heap->visible_count &&
+        *(const volatile u64*)&heap->shown[desktop_index] != 0)
+        gpu_device()->CopyDescriptorsSimple(1, dst, null_data_descriptor(heap->desktop_type),
+                                            heap->desktop_type);
     if (have_window) {
         write_constant_buffer_view_translated(address, bytes, w, dst);
     } else {
@@ -1769,6 +1789,7 @@ static void flush_copy_batch(DescriptorCopyBatch* b, D3D12_DESCRIPTOR_HEAP_TYPE 
         D3D12_CPU_DESCRIPTOR_HANDLE dst_s[COPY_BATCH_CAP], src_s[COPY_BATCH_CAP];
         UINT dst_n[COPY_BATCH_CAP], src_n[COPY_BATCH_CAP];
         u32 dc = 0, sc = 0;
+        u64 prev_src_base = 0;
         for (u32 i = 0; i < b->count; i++) {
             if (dc && b->dst[i].ptr == dst_s[dc - 1].ptr + (u64)dst_n[dc - 1] * stride) {
                 dst_n[dc - 1]++;
@@ -1776,11 +1797,19 @@ static void flush_copy_batch(DescriptorCopyBatch* b, D3D12_DESCRIPTOR_HEAP_TYPE 
                 dst_s[dc] = b->dst[i];
                 dst_n[dc++] = 1;
             }
-            if (sc && b->src[i].ptr == src_s[sc - 1].ptr + (u64)src_n[sc - 1] * stride) {
+            bool src_adj = sc && b->src[i].ptr == src_s[sc - 1].ptr + (u64)src_n[sc - 1] * stride;
+            if (src_adj && b->src_base[i] == prev_src_base) {
                 src_n[sc - 1]++;
             } else {
+                if (src_adj)
+                    LOG_E_ONCE("d3d12",
+                               "flush_copy_batch: prevented cross-heap src coalescing (0x%llx base 0x%llx vs "
+                               "0x%llx)",
+                               (unsigned long long)b->src[i].ptr, (unsigned long long)b->src_base[i],
+                               (unsigned long long)prev_src_base);
                 src_s[sc] = b->src[i];
                 src_n[sc++] = 1;
+                prev_src_base = b->src_base[i];
             }
         }
         if (dc == 1 && sc == 1)
@@ -1800,13 +1829,15 @@ static void flush_copy_batch(DescriptorCopyBatch* b, D3D12_DESCRIPTOR_HEAP_TYPE 
 // Queues a copy into the slot whose note is `seen`, which the caller sets to name `noted` right after.
 static void push_copy_batch(DescriptorCopyBatch* b, D3D12_DESCRIPTOR_HEAP_TYPE type,
                             D3D12_CPU_DESCRIPTOR_HANDLE dst, D3D12_CPU_DESCRIPTOR_HANDLE src,
-                            ConsoleDescriptorHeap::NativeView* seen = nullptr, u64 noted = 0) {
+                            ConsoleDescriptorHeap::NativeView* seen = nullptr, u64 noted = 0,
+                            u64 src_base = 0) {
     if (!b) {
         gpu_device()->CopyDescriptorsSimple(1, dst, src, type);
         return;
     }
     b->dst[b->count] = dst;
     b->src[b->count] = src;
+    b->src_base[b->count] = src_base;
     b->seen[b->count] = seen;
     b->noted[b->count] = noted;
     b->count++;
@@ -1845,6 +1876,22 @@ static bool mirror_record_view(ConsoleDescriptorHeap* heap, u32 slot, u32 deskto
         return false;
     }
     const ViewRecord* r = view_records_use(&t->records, raw_id); // keeps it alive while copies use it
+    if (same) {
+        u64 cur_shown = (heap->shown && desktop_index < heap->visible_count)
+                            ? *(const volatile u64*)&heap->shown[desktop_index]
+                            : 0;
+        if (!r) {
+            LOG_E("d3d12",
+                  "stale shader-visible slot %u (console %u): seen live record 0x%llx died (shown=0x%llx)",
+                  desktop_index, slot, (unsigned long long)id, (unsigned long long)cur_shown);
+        } else if (cur_shown != id) {
+            LOG_E("d3d12",
+                  "shader-visible slot %u (console %u): seen record 0x%llx differs from shown 0x%llx; "
+                  "re-mirroring",
+                  desktop_index, slot, (unsigned long long)id, (unsigned long long)cur_shown);
+            same = false;
+        }
+    }
     if (type_word & DESCRIPTOR_MARKER_IMAGE)
         touch_entry_for_record(r, rec_epoch);
     if (r && same) {
@@ -1874,7 +1921,9 @@ static bool mirror_record_view(ConsoleDescriptorHeap* heap, u32 slot, u32 deskto
         seen->epoch = r ? rec_epoch : 0;
     }
     if (r) {
-        push_copy_batch(batch, heap->desktop_type, dst, record_descriptor(t, view_record_index(raw_id)), seen, id);
+        u32 rec_idx = view_record_index(raw_id);
+        u64 src_base = t->cpu[rec_idx >> VIEW_RECORD_CHUNK_SHIFT];
+        push_copy_batch(batch, heap->desktop_type, dst, record_descriptor(t, rec_idx), seen, id, src_base);
         write_shadow(heap, desktop_index, console, r->key.bits);
         if (psb)
             queue_show_record(heap, desktop_index, id, type_word, slot, batch, psb, sb, t, raw_id);
@@ -1883,7 +1932,9 @@ static bool mirror_record_view(ConsoleDescriptorHeap* heap, u32 slot, u32 deskto
             "d3d12",
             "descriptor slot %u of a table copies a view (type word 0x%x) gone since (0x%llx): null view",
             slot, type_word, id);
-        push_copy_batch(batch, heap->desktop_type, dst, null_descriptor(heap->desktop_type, type_word), seen, id);
+        u64 null_base = g_null_cpu[heap->desktop_type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER ? 1 : 0];
+        push_copy_batch(batch, heap->desktop_type, dst, null_descriptor(heap->desktop_type, type_word), seen,
+                        id, null_base);
         write_shadow(heap, desktop_index, console, nullptr);
         queue_show_record(heap, desktop_index, 0, 0, slot, batch, psb, sb);
     }
@@ -1948,8 +1999,9 @@ static bool mirror_data_slot_fp(ConsoleDescriptorHeap* heap, u32 slot, u32 deskt
                        slot, q0, q1);
         D3D12_CPU_DESCRIPTOR_HANDLE dst = {heap->visible_cpu_start +
                                            (u64)desktop_index * heap->desktop_stride};
+        u64 null_base = g_null_cpu[heap->desktop_type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER ? 1 : 0];
         push_copy_batch(batch, heap->desktop_type, dst, null_data_descriptor(heap->desktop_type), seen,
-                        fingerprint);
+                        fingerprint, null_base);
     }
     write_shadow(heap, desktop_index, console, nullptr);
     queue_show_record(heap, desktop_index, 0, 0, slot, batch, psb, sb);
@@ -1999,7 +2051,11 @@ void console_descriptor_write_record(const DescriptorSlot& slot, const ViewKey& 
         if (!raw_id && rec_index != VIEW_RECORD_NONE) {
             if (record_chunk_ready(t, rec_index) && hold_payload(key)) {
                 // Made before the record can be found: whoever finds it copies a finished view.
-                write_record_view(key, record_descriptor(t, rec_index));
+                // Pre-null the recycled CPU slot first so a rejected desktop view call can never retain an
+                // earlier occupant's hardware descriptor.
+                D3D12_CPU_DESCRIPTOR_HANDLE rec_cpu = record_descriptor(t, rec_index);
+                gpu_device()->CopyDescriptorsSimple(1, rec_cpu, null_data_descriptor(t->type), t->type);
+                write_record_view(key, rec_cpu);
                 bool fresh;
                 raw_id = view_records_insert(&t->records, rec_index, key, hash, &fresh);
                 if (!fresh)
@@ -2117,6 +2173,10 @@ void console_descriptor_write_cbv(const DescriptorSlot& slot, u64 cbv_addr, u64 
                 }
             }
         } else if (cbv_addr != 0 && cbv_addr == masked_addr && cbv_size == masked_recs * 16) {
+            // Clear prior texture descriptor dwords 4-7 before writing a 16-byte buffer UAV on AMD RDNA 4.
+            if (heap->shown && index < heap->visible_count && *(const volatile u64*)&heap->shown[index] != 0)
+                gpu_device()->CopyDescriptorsSimple(1, slot.visible_cpu, null_data_descriptor(slot.type),
+                                                    slot.type);
             GpuAddress w;
             if (cbv_size && gpu_page_tables_is_window(cbv_addr, cbv_size) && gpu_window_find(cbv_addr, &w) &&
                 cbv_size <= w.available)
