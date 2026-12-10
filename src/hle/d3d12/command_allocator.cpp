@@ -137,11 +137,128 @@ void* console_allocator_allocate(ConsoleCommandAllocator* self, u32 size, u32 al
 
 // --- scratch memory for our own work -------------------------------------------------------------------
 //
-// Small: a few dozen bytes per checked ExecuteIndirect. Titles keep hundreds of allocators, so chunks
-// are the smallest a buffer takes (64 KiB), and made only once a recording needs one.
+// Small chunks (64 KiB) stay resident on each allocator for per-draw indirect checks. Larger chunks
+// (used by batched BVH builds and world rehydration) are detached on allocator_reset() and recycled
+// through a bounded global pool (capped at SCRATCH_POOL_MAX_BYTES and trimmed when idle) so hundreds of
+// idle allocators don't pin >1 GiB of peak BVH scratch VRAM across the session.
 
-#define SCRATCH_BYTES     KiB(64)
-#define SCRATCH_ALIGNMENT 16
+#define SCRATCH_BYTES            KiB(64)
+#define SCRATCH_ALIGNMENT        16
+#define SCRATCH_POOL_MAX_BUFFERS 16u
+#define SCRATCH_POOL_MAX_BYTES   MiB(32)
+#define SCRATCH_POOL_IDLE_MS     5000u
+
+struct PooledScratch {
+    ID3D12Resource* buffer;
+    u32 size;
+    u64 parked_ms;
+    GpuRetirePoint point;
+};
+
+static SRWLOCK g_scratch_pool_lock = SRWLOCK_INIT;
+static PooledScratch g_scratch_pool[SCRATCH_POOL_MAX_BUFFERS];
+static u32 g_scratch_pool_count = 0;
+static volatile long g_scratch_pool_count_approx = 0;
+static u64 g_scratch_pool_bytes = 0;
+static volatile LONG64 g_scratch_pool_trim_ms = 0;
+
+static u32 scratch_pool_collect_idle_locked(u64 now, IUnknown** retire_out, u32 retire_cap) {
+    u32 retire_n = 0;
+    u32 kept = 0;
+    for (u32 i = 0; i < g_scratch_pool_count; i++) {
+        PooledScratch& e = g_scratch_pool[i];
+        if (retire_n < retire_cap && now >= e.parked_ms && now - e.parked_ms >= SCRATCH_POOL_IDLE_MS) {
+            g_scratch_pool_bytes -= e.size;
+            InterlockedAdd64(&g_allocator_scratch_bytes, -(LONG64)e.size);
+            retire_out[retire_n++] = e.buffer;
+        } else {
+            g_scratch_pool[kept++] = e;
+        }
+    }
+    g_scratch_pool_count = kept;
+    InterlockedExchange(&g_scratch_pool_count_approx, (long)kept);
+    return retire_n;
+}
+
+static ID3D12Resource* scratch_pool_take(u32 need, u32* actual_size) {
+    if (*(const volatile long*)&g_scratch_pool_count_approx <= 0)
+        return nullptr;
+    u64 max_size = need <= MiB(1) ? MiB(2) : (u64)need * 2;
+    u64 now = GetTickCount64();
+    IUnknown* to_retire[SCRATCH_POOL_MAX_BUFFERS];
+    u32 retire_n = 0;
+    ID3D12Resource* picked = nullptr;
+    u32 picked_size = 0;
+
+    AcquireSRWLockExclusive(&g_scratch_pool_lock);
+    u32 best = SCRATCH_POOL_MAX_BUFFERS;
+    for (u32 i = 0; i < g_scratch_pool_count; i++) {
+        const PooledScratch& e = g_scratch_pool[i];
+        if (e.size >= need && e.size <= max_size && gpu_retire_point_reached(e.point) &&
+            (best == SCRATCH_POOL_MAX_BUFFERS || e.size < g_scratch_pool[best].size))
+            best = i;
+    }
+    if (best < g_scratch_pool_count) {
+        picked = g_scratch_pool[best].buffer;
+        picked_size = g_scratch_pool[best].size;
+        g_scratch_pool_bytes -= picked_size;
+        g_scratch_pool[best] = g_scratch_pool[--g_scratch_pool_count];
+        InterlockedExchange(&g_scratch_pool_count_approx, (long)g_scratch_pool_count);
+    }
+    retire_n = scratch_pool_collect_idle_locked(now, to_retire, ARRAY_COUNT(to_retire));
+    ReleaseSRWLockExclusive(&g_scratch_pool_lock);
+
+    if (retire_n)
+        gpu_retire_batch(to_retire, retire_n);
+    if (picked)
+        *actual_size = picked_size;
+    return picked;
+}
+
+static void scratch_pool_return(const AllocatorScratch* chunks, u32 count) {
+    u64 now = GetTickCount64();
+    GpuRetirePoint point = {};
+    gpu_retire_point(&point);
+    u32 idx = 0;
+    while (idx < count) {
+        IUnknown* to_retire[64];
+        u32 retire_n = 0;
+        AcquireSRWLockExclusive(&g_scratch_pool_lock);
+        if (idx == 0)
+            retire_n = scratch_pool_collect_idle_locked(now, to_retire, ARRAY_COUNT(to_retire));
+        while (idx < count && retire_n < ARRAY_COUNT(to_retire)) {
+            const AllocatorScratch& c = chunks[idx++];
+            if (c.size <= SCRATCH_POOL_MAX_BYTES && g_scratch_pool_count < SCRATCH_POOL_MAX_BUFFERS &&
+                g_scratch_pool_bytes + c.size <= SCRATCH_POOL_MAX_BYTES) {
+                g_scratch_pool[g_scratch_pool_count++] = {c.buffer, c.size, now, point};
+                g_scratch_pool_bytes += c.size;
+                InterlockedExchange(&g_scratch_pool_count_approx, (long)g_scratch_pool_count);
+            } else {
+                InterlockedAdd64(&g_allocator_scratch_bytes, -(LONG64)c.size);
+                to_retire[retire_n++] = c.buffer;
+            }
+        }
+        ReleaseSRWLockExclusive(&g_scratch_pool_lock);
+        if (retire_n)
+            gpu_retire_batch(to_retire, retire_n);
+    }
+}
+
+static void scratch_pool_trim_if_due() {
+    if (*(const volatile long*)&g_scratch_pool_count_approx <= 0)
+        return;
+    u64 now = GetTickCount64();
+    LONG64 last = *(const volatile LONG64*)&g_scratch_pool_trim_ms;
+    if (now - (u64)last < 1000 ||
+        InterlockedCompareExchange64(&g_scratch_pool_trim_ms, (LONG64)now, last) != last)
+        return;
+    IUnknown* to_retire[SCRATCH_POOL_MAX_BUFFERS];
+    AcquireSRWLockExclusive(&g_scratch_pool_lock);
+    u32 retire_n = scratch_pool_collect_idle_locked(now, to_retire, ARRAY_COUNT(to_retire));
+    ReleaseSRWLockExclusive(&g_scratch_pool_lock);
+    if (retire_n)
+        gpu_retire_batch(to_retire, retire_n);
+}
 
 static ID3D12Resource* scratch_buffer(u64 size) {
     D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_DEFAULT};
@@ -192,11 +309,18 @@ bool console_allocator_scratch(ConsoleCommandAllocator* self, u64 size, ID3D12Re
         if (!grown)
             return false;
         self->scratch = grown;
-        ID3D12Resource* b = scratch_buffer(chunk_size);
-        if (!b)
-            return false;
-        self->scratch[self->scratch_count++] = {b, chunk_size};
-        InterlockedAdd64(&g_allocator_scratch_bytes, (LONG64)chunk_size);
+        u32 actual_size = chunk_size;
+        ID3D12Resource* b = (chunk_size > SCRATCH_BYTES || self->scratch_count > 0)
+                                ? scratch_pool_take(chunk_size, &actual_size)
+                                : nullptr;
+        if (!b) {
+            b = scratch_buffer(chunk_size);
+            if (!b)
+                return false;
+            actual_size = chunk_size;
+            InterlockedAdd64(&g_allocator_scratch_bytes, (LONG64)actual_size);
+        }
+        self->scratch[self->scratch_count++] = {b, actual_size};
         // scratch_current == the new chunk's index: the loop allocates from it
     }
 }
@@ -288,6 +412,26 @@ u32 console_allocator_upload_room(const ConsoleCommandAllocator* self) {
 static HRESULT WINAPI allocator_reset(ConsoleCommandAllocator* self) {
     self->current_chunk = 0;
     self->chunk_used = 0;
+    if (self->scratch_count > 1 || (self->scratch_count == 1 && self->scratch[0].size > SCRATCH_BYTES)) {
+        u32 kept = 0;
+        AllocatorScratch keep = {};
+        u32 drop_n = 0;
+        for (u32 i = 0; i < self->scratch_count; i++) {
+            if (!kept && self->scratch[i].size <= SCRATCH_BYTES) {
+                keep = self->scratch[i];
+                kept = 1;
+            } else {
+                self->scratch[drop_n++] = self->scratch[i];
+            }
+        }
+        if (drop_n)
+            scratch_pool_return(self->scratch, drop_n);
+        if (kept)
+            self->scratch[0] = keep;
+        self->scratch_count = kept;
+    } else {
+        scratch_pool_trim_if_due();
+    }
     self->scratch_current = 0;
     self->scratch_used = 0;
     self->upload_current = 0;
