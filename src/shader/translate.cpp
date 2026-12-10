@@ -3082,7 +3082,8 @@ static bool tags_fixpoint(Translator& t, JoinValues* late, bool* passed) {
     TagState* exit_cache = (TagState*)malloc((usize)p.block_count * sizeof(TagState));
     u32* entry_ver = (u32*)calloc(p.block_count, sizeof(u32));
     u32* done_ver = (u32*)calloc(p.block_count, sizeof(u32));
-    bool cache_ok = p.block_count != 0 && exit_cache != nullptr && entry_ver != nullptr && done_ver != nullptr;
+    bool cache_ok =
+        p.block_count != 0 && exit_cache != nullptr && entry_ver != nullptr && done_ver != nullptr;
     if (!cache_ok) {
         free(exit_cache);
         free(entry_ver);
@@ -3150,7 +3151,8 @@ static bool tags_fixpoint(Translator& t, JoinValues* late, bool* passed) {
                 }
                 if (!reached[n]) {
                     tags_first_entry(t.block_entry[n], *out, late[n]);
-                    if (cache_ok) entry_ver[n]++;
+                    if (cache_ok)
+                        entry_ver[n]++;
                     reached[n] = true;
                     changed = true;
                     continue;
@@ -3158,7 +3160,8 @@ static bool tags_fixpoint(Translator& t, JoinValues* late, bool* passed) {
                 JoinValues made = {};
                 if (tags_merge(t, t.block_entry[n], *out, (u32)n, made)) {
                     changed = true;
-                    if (cache_ok) entry_ver[n]++;
+                    if (cache_ok)
+                        entry_ver[n]++;
                 }
                 if (passed[n]) {
                     for (u32 w = 0; w < 2; w++) {

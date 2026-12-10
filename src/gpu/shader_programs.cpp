@@ -135,10 +135,10 @@ static struct {
     volatile long fallbacks; // programs the DXIL backend refused, built through HLSL instead
     volatile long interned;  // owned DXIL payloads that joined an earlier identical payload (copy freed)
     volatile long interned_bytes;
-    long reported;           // cached + built + failed at the last report (under g_job_lock)
-    LARGE_INTEGER start;     // when the queue last went from idle to busy (under g_job_lock)
-    long compile_waits;      // compiles that waited for memory (under g_job_lock)
-    u64 compile_peak;        // the most compile memory estimated at once (under g_job_lock)
+    long reported;       // cached + built + failed at the last report (under g_job_lock)
+    LARGE_INTEGER start; // when the queue last went from idle to busy (under g_job_lock)
+    long compile_waits;  // compiles that waited for memory (under g_job_lock)
+    u64 compile_peak;    // the most compile memory estimated at once (under g_job_lock)
 } g_stats;
 
 // --- worker priority ---
@@ -742,7 +742,7 @@ struct DxilIntern {
     const void* dxil;
 };
 #define DXIL_INTERN_SIZE 32768
-#define DXIL_INTERN_MAX 24576
+#define DXIL_INTERN_MAX  24576
 static DxilIntern g_dxil_intern[DXIL_INTERN_SIZE];
 static u32 g_dxil_intern_count;
 static SRWLOCK g_dxil_intern_lock = SRWLOCK_INIT;
@@ -1116,9 +1116,11 @@ static void report_drained(const LARGE_INTEGER& start) {
     LOG_I("gpu",
           "shader queue drained (busy %.1f s): %ld programs since the last report; in all %ld from the disk "
           "cache, %ld translated (%ld written as DXIL directly, %ld through HLSL after the DXIL path refused "
-          "them), %ld failed; %ld compiles waited for memory, at most %llu MiB of compiles estimated at once; %ld DXIL payloads shared (%ld KiB not duplicated)",
+          "them), %ld failed; %ld compiles waited for memory, at most %llu MiB of compiles estimated at "
+          "once; %ld DXIL payloads shared (%ld KiB not duplicated)",
           (f64)(now.QuadPart - start.QuadPart) / (f64)frequency.QuadPart, since, cached, built, g_stats.dxil,
-          g_stats.fallbacks, failed, compile_waits, (unsigned long long)(compile_peak >> 20), g_stats.interned, g_stats.interned_bytes);
+          g_stats.fallbacks, failed, compile_waits, (unsigned long long)(compile_peak >> 20),
+          g_stats.interned, g_stats.interned_bytes);
 }
 
 static DWORD WINAPI worker_main(void* param) {
