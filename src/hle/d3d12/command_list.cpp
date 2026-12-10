@@ -802,49 +802,6 @@ static HRESULT WINAPI list_close(ConsoleCommandList* self) {
     return S_OK; // a part that didn't close is left out of submissions; the title's list stays usable
 }
 
-static void reset_list_state(ListState* s) {
-    s->heaps[0] = s->heaps[1] = nullptr;
-    s->graphics.signature = nullptr;
-    memset(s->graphics.kind, 0, sizeof(s->graphics.kind));
-    s->compute.signature = nullptr;
-    memset(s->compute.kind, 0, sizeof(s->compute.kind));
-    s->user_data_dirty[0] = s->user_data_dirty[1] = false;
-    s->emitted_user_data[0].valid = s->emitted_user_data[1].valid = false;
-    s->root_dirty_mask[0] = s->root_dirty_mask[1] = 0;
-    s->emitted_table_pso[0] = s->emitted_table_pso[1] = nullptr;
-    s->resolved_pipeline[0] = s->resolved_pipeline[1] = nullptr;
-    s->pipeline = nullptr;
-    s->bound = nullptr;
-    s->bound_signature[0] = s->bound_signature[1] = nullptr;
-    memset(&s->outputs, 0, sizeof(s->outputs));
-    s->topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
-    s->vertex_buffer_mask = 0;
-    s->has_index_buffer = false;
-    s->viewport_count = 0;
-    s->scissor_count = 0;
-    s->has_targets = false;
-    s->render_target_count = 0;
-    s->has_depth = false;
-    s->has_blend_factor = false;
-    s->has_stencil_ref = false;
-    s->has_depth_bounds = false;
-    s->predication = nullptr;
-    s->predication_offset = 0;
-    s->predication_op = (D3D12_PREDICATION_OP)0;
-    s->has_sample_mask_x = false;
-    s->sample_mask_x = 0;
-    s->has_shading_rate = false;
-    s->shading_rate_image = nullptr;
-    s->has_view_instance_mask = false;
-    s->view_instance_mask = 0;
-    s->sample_positions_per_pixel = 0;
-    s->sample_position_pixels = 0;
-    s->stream_output_mask = 0;
-    s->in_render_pass = false;
-    memset(s->bound_targets, 0, sizeof(s->bound_targets));
-    s->targets_pending = 0;
-}
-
 static HRESULT WINAPI list_reset_x(ConsoleCommandList* self, ConsoleCommandAllocator* allocator,
                                    void* initial_state, UINT flags) {
     if (!allocator)
@@ -875,7 +832,7 @@ static HRESULT WINAPI list_reset_x(ConsoleCommandList* self, ConsoleCommandAlloc
     self->open_occlusion_count = 0;
     if ((++self->reset_count & 1023u) == 0)
         InterlockedIncrement(&g_root_view_epoch); // periodic safety refresh (mapping changes also bump epoch)
-    reset_list_state(&self->state);
+    memset(&self->state, 0, sizeof(self->state));
     self->table_count = 0;
     if (++self->table_seen_gen == 0) {
         memset(self->table_seen, 0, sizeof(self->table_seen));
@@ -906,7 +863,7 @@ static HRESULT WINAPI list_reset(ConsoleCommandList* self, ConsoleCommandAllocat
 static void WINAPI list_clear_state(ConsoleCommandList* self, void* pso) {
     list_end_indirect_batch(self); // predication goes too
     self->desktop->ClearState(nullptr);
-    reset_list_state(&self->state);
+    memset(&self->state, 0, sizeof(self->state));
     self->state.pipeline = (ConsolePipelineState*)pso;
 }
 

@@ -416,20 +416,6 @@ enum CheckRecorded {
 // barrier. Bundles never get here; anything batching can't take (no batch signature, no upload memory)
 // gets a pass of its own, as before batching.
 static CheckRecorded check_indirect_records(ConsoleCommandList* self, const IndirectCheck& c) {
-    // Async compute queues on RDNA 4 can hang inside the driver's multi-argument ExecuteIndirect
-    // command generator (used by batched indirect checks) when overlapping with graphics/other
-    // compute queues. Compute lists issue few indirect dispatches, so run per-call checks there.
-    if (self->type == D3D12_COMMAND_LIST_TYPE_COMPUTE) {
-        if (dred_markers_on()) {
-            u64 mt0 = prof_enabled() ? prof_now_qpc() : 0;
-            gpu_dred_record_marker(self->desktop, "INDIRECT_CHECK");
-            if (mt0) {
-                self->prof_ticks[CL_PROF_DRED_MARKER] += prof_now_qpc() - mt0;
-                self->prof_counts[CL_PROF_DRED_MARKER]++;
-            }
-        }
-        return gpu_indirect_check(self->desktop, c) ? CHECK_PASS : CHECK_FAILED;
-    }
     ConsoleCommandList::IndirectBatch& b = self->indirect_batch;
     u8* cpu;
     ID3D12Resource* table;
