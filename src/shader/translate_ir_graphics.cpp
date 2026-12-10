@@ -83,6 +83,9 @@ static u32 row_class(const DxilSigElement& e) {
 // DXC's packing of the signatures it packs (vertex shader outputs, pixel shader inputs; -pack-prefix-stable,
 // its default): elements in declaration order, each at the first row and column it fits in whole among
 // those placed before it. Elements already marked unallocated keep no register. False if more than 32 rows.
+// The program's own values take a row each: they are whole rows as both front ends declare them, but for
+// the linked parameters of mesh pipelines (ShaderInfo::mesh_param_link), which have to stay on the rows of
+// the mesh shader's, whatever their interpolation.
 static bool pack_signature(IrTranslator& x, DxilSigElement* e, u32 count) {
     u8 used[32] = {};  // columns taken, per row
     u8 klass[32] = {}; // row_class + 1 of the row's elements (0: empty)
@@ -94,7 +97,7 @@ static bool pack_signature(IrTranslator& x, DxilSigElement* e, u32 count) {
         u8 k = (u8)(row_class(e[i]) + 1);
         bool placed = false;
         for (u32 row = 0; row < 32 && !placed; row++) {
-            if (klass[row] && (klass[row] != k || interp[row] != e[i].interpolation))
+            if (klass[row] && (klass[row] != k || interp[row] != e[i].interpolation || k == 1))
                 continue;
             for (u32 col = 0; col + cols <= 4 && !placed; col++) {
                 u8 mask = (u8)(((1u << cols) - 1) << col);
@@ -314,8 +317,16 @@ static bool prepare_pixel(IrTranslator& x) {
     for (u32 i = 0; i < 32; i++)
         if (t.attribute_modes[i] && t.info->ps_input_param[i] > linked_end)
             linked_end = t.info->ps_input_param[i];
+    // Mesh pipelines declare the parameters their link names, whether this program reads them or not, as many
+    // components as it does (ShaderInfo::mesh_param_link): the mesh shader declares the same.
+    bool linked = mesh_params_linked(*t.info);
     for (u32 param = 0; param < 32 && !t.failed; param++) {
         u8 modes = param_modes[param];
+        u32 cols = linked ? t.info->mesh_param_link[param] - 1u : 4;
+        if (modes && !cols) {
+            translator_fail(t, "IR: P%u read, which the mesh pipeline's link leaves out", param);
+            return false;
+        }
         if (modes) {
             bool mixed = (param_mixed & (1u << param)) != 0;
             Interpolation single = INTERP_NONE;
@@ -325,15 +336,15 @@ static bool prepare_pixel(IrTranslator& x) {
             u8 id = (u8)n;
             add_element(x, in, &n,
                         sig_element("P", param, DXIL_SEM_ARBITRARY, DXIL_COMP_F32,
-                                    dxil_interpolation(mixed ? INTERP_FLAT : single), 4));
+                                    dxil_interpolation(mixed ? INTERP_FLAT : single), cols));
             for (u32 i = 0; i < 32; i++) {
                 if (t.attribute_modes[i] &&
                     (t.info->ps_input_param[i] ? t.info->ps_input_param[i] - 1u : i) == param)
                     x.input_id[i] = id;
             }
-        } else if (param + 1 < linked_end) {
+        } else if (linked ? cols != 0 : param + 1 < linked_end) {
             add_element(x, in, &n,
-                        sig_element("P", param, DXIL_SEM_ARBITRARY, DXIL_COMP_F32, DXIL_INTERP_LINEAR, 4));
+                        sig_element("P", param, DXIL_SEM_ARBITRARY, DXIL_COMP_F32, DXIL_INTERP_LINEAR, cols));
         }
     }
     if (bary_mode != INTERP_NONE) {
@@ -585,7 +596,8 @@ bool ti_emit_interpolation(IrTranslator& x, const RdnaInst& in) {
     u32 chan = in.attr_chan & 3;
     u32 element = x.input_id[slot];
     bool mixed = (t.out->ps_mixed_mask >> slot) & 1;
-    if (element == NO_ELEMENT || (mixed && mode != INTERP_FLAT && x.input_barycentrics == NO_ELEMENT)) {
+    if (element == NO_ELEMENT || chan >= x.desc->inputs[element].cols ||
+        (mixed && mode != INTERP_FLAT && x.input_barycentrics == NO_ELEMENT)) {
         translator_fail(t, "IR: attribute %u read at 0x%x without its declaration", slot, in.offset);
         return false;
     }

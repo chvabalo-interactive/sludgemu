@@ -91,19 +91,23 @@ void ti_mesh_outputs(IrTranslator& x) {
             }
         }
     }
-    // SV_Position fills row 0; exported parameters take a row each after it; clip and cull distances pack
-    // into rows after the parameters (they may share rows with each other) so P0..Pn align with PS inputs.
+    // SV_Position fills row 0; the parameters take a row each after it (exported ones whole, or what a
+    // linked pipeline's pixel shader reads: ShaderInfo::mesh_param_link); clip and cull distances pack into
+    // rows after the parameters (they may share rows with each other) so P0..Pn align with PS inputs.
     x.desc->desc.outputs = {x.desc->outputs, 0};
     u8 row_used[IR_SHADER_MAX_ELEMENTS] = {};
     u32 rows = 0;
     DxilSigElement* e = add_output(x, &x.mesh_out_position, "SV_Position", 0, DXIL_SEM_POSITION,
                                    DXIL_INTERP_LINEAR_NOPERSPECTIVE, 4);
     place(row_used, &rows, 0, 4, e);
-    for (u32 i = 0; i < 32; i++)
-        if (params & (1u << i)) {
-            e = add_output(x, &x.mesh_out_param[i], "P", i, DXIL_SEM_ARBITRARY, DXIL_INTERP_LINEAR, 4);
-            place(row_used, &rows, 1, 4, e);
-        }
+    bool linked = mesh_params_linked(info);
+    for (u32 i = 0; i < 32; i++) {
+        u32 cols = linked ? info.mesh_param_link[i] - 1u : params & (1u << i) ? 4 : 0;
+        if (!cols)
+            continue;
+        e = add_output(x, &x.mesh_out_param[i], "P", i, DXIL_SEM_ARBITRARY, DXIL_INTERP_LINEAR, cols);
+        place(row_used, &rows, rows, cols, e);
+    }
     u32 dist_from = rows;
     for (u32 kind = 0; kind < 2; kind++) {
         bool declared = kind == 0 ? clip : cull;
@@ -246,6 +250,17 @@ static bool export_distances(IrTranslator& x, u32 pos, const IrVal c[4], IrVal v
     return true;
 }
 
+// Parameter `n` of vertex `vertex`: the components declared (in linked pipelines, what the pixel shader
+// reads, if anything; see ShaderInfo::mesh_param_link).
+static void export_param(IrTranslator& x, u32 n, const IrVal c[4], IrVal vertex) {
+    u8 id = x.mesh_out_param[n];
+    if (id == NO_OUTPUT && mesh_params_linked(*x.t.info))
+        return;
+    u32 cols = id == NO_OUTPUT ? 4 : x.desc->outputs[id].cols;
+    for (u32 i = 0; i < cols; i++)
+        store_output(x, id, i, c[i], vertex);
+}
+
 // A vertex export (emit_vertex_export) into vertex `vertex`.
 static bool export_vertex(IrTranslator& x, u32 target, const IrVal c[4], IrVal vertex) {
     Translator& t = x.t;
@@ -267,15 +282,13 @@ static bool export_vertex(IrTranslator& x, u32 target, const IrVal c[4], IrVal v
         return false;
     }
     t.out->vs_param_mask |= 1u << n;
-    for (u32 i = 0; i < 4; i++)
-        store_output(x, x.mesh_out_param[n], i, c[i], vertex);
+    export_param(x, n, c, vertex);
     // flat_remap: the same values in parameter d too.
     if (t.info->flat_remap[n]) {
         u32 d = t.info->flat_remap[n] - 1;
         if (d < 32) {
             t.out->vs_param_mask |= 1u << d;
-            for (u32 i = 0; i < 4; i++)
-                store_output(x, x.mesh_out_param[d], i, c[i], vertex);
+            export_param(x, d, c, vertex);
         }
     }
     return true;

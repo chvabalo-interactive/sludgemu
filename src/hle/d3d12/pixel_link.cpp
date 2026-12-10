@@ -103,6 +103,21 @@ static u32 scan_pixel_attrs(const u8* code, u32 code_size, u8 ps_mask[32], bool*
     return read_attrs;
 }
 
+void console_link_mesh_params(const u8* ps_code, u32 ps_code_size, const u8 ps_input_param[32], u8 link[32]) {
+    memset(link, 1, 32);
+    u8 ps_mask[32];
+    bool ps_f16, ps_f16_high;
+    u32 read_attrs = scan_pixel_attrs(ps_code, ps_code_size, ps_mask, &ps_f16, &ps_f16_high);
+    for (u32 a = 0; a < 32; a++) {
+        if (!((read_attrs >> a) & 1u))
+            continue;
+        u32 param = ps_input_param && ps_input_param[a] ? ps_input_param[a] - 1u : a;
+        u32 components = ps_mask[a] & 8 ? 4 : ps_mask[a] & 4 ? 3 : ps_mask[a] & 2 ? 2 : 1;
+        if (param < 32 && link[param] < components + 1)
+            link[param] = (u8)(components + 1);
+    }
+}
+
 // True when `exported` contains any param below the highest attribute in `read_attrs` that
 // `read_attrs` skips: leaving ps_input_param all-zeros would make linked_end == 0 and omit
 // DXIL signature placeholders for those skipped params, shifting register numbers.

@@ -3513,16 +3513,22 @@ static bool translate_once(const void* code, u32 size, const ShaderInfo& info, c
 
 bool shader_translate(const void* code, u32 size, const ShaderInfo& info, const ShaderTarget& target,
                       TranslatedShader* out) {
-    if (info.stage == SHADER_MESH && info.mesh_root_end != mesh_user_end(info)) {
-        // A console driver value the root signature doesn't know follows the user data: the program
-        // would read root data the desktop signature doesn't have.
+    // A console driver value the root signature doesn't know following a mesh shader's user data: the
+    // program would read root data the desktop signature doesn't have. The linked parameters of mesh
+    // pipelines are narrower than a row, each on a row of its own (ShaderInfo::mesh_param_link), which DXC
+    // doesn't keep when it packs HLSL declarations: the IR front end declares them.
+    bool unknown_root = info.stage == SHADER_MESH && info.mesh_root_end != mesh_user_end(info);
+    if (unknown_root || mesh_params_linked(info)) {
         Text keep = out->hlsl;
         memset(out, 0, sizeof(*out));
         out->hlsl = keep;
         out->hlsl.clear();
-        snprintf(out->error, sizeof(out->error),
-                 "mesh shader whose root data ends at s%u, but its user SGPRs at s%u", info.mesh_root_end,
-                 mesh_user_end(info));
+        if (unknown_root)
+            snprintf(out->error, sizeof(out->error),
+                     "mesh shader whose root data ends at s%u, but its user SGPRs at s%u", info.mesh_root_end,
+                     mesh_user_end(info));
+        else
+            snprintf(out->error, sizeof(out->error), "a program of a mesh pipeline with linked parameters");
         return false;
     }
     bool recheck = false;

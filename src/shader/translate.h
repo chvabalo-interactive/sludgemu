@@ -193,6 +193,12 @@ struct ShaderInfo {
     // float, unorm or snorm; 1 unsigned integer; 2 signed integer). 32-bit exports carry an integer target's
     // bits, which its output is declared as: a float output to an integer target is converted by value.
     u16 ps_integer_targets;
+    // Mesh pipelines, in the mesh and the pixel program alike: for each export parameter, 1 + the components
+    // the pixel shader reads of it (through the last it reads; 1: none); 0 everywhere outside mesh pipelines.
+    // Both programs declare these parameters alone, with these components, each in a row of its own, so that
+    // their signatures link: a desktop mesh shader group outputs at most 32 KiB, which declaring every export
+    // whole exceeds.
+    u8 mesh_param_link[32];
 };
 
 // Mesh shaders: groups along X per row of a desktop dispatch. A translated mesh program's group is

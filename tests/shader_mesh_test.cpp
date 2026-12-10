@@ -118,6 +118,52 @@ static const u32 k_lines_program[] = {
     0xbf810000,                         // s_endpgm
 };
 
+// Program G exporting param1..8 as well (param0's values): 40 vertex components.
+static u32 g_wide_program[ARRAY_COUNT(k_grid_program) + 16];
+
+static void build_wide_program() {
+    u32 n = 0;
+    for (u32 i = 0; i < ARRAY_COUNT(k_grid_program); i++) {
+        g_wide_program[n++] = k_grid_program[i];
+        if (k_grid_program[i] == 0xf800020f) { // exp param0, v11, v12, v13, v4
+            g_wide_program[n++] = k_grid_program[++i];
+            for (u32 p = 1; p < 9; p++) {
+                g_wide_program[n++] = 0xf800000f | ((32u + p) << 4); // exp param<p>, v11, v12, v13, v4
+                g_wide_program[n++] = k_grid_program[i];
+            }
+        }
+    }
+    CHECK(n == ARRAY_COUNT(g_wide_program));
+}
+
+// A console pixel shader reading attribute 0's x and y flat (v_interp_mov_f32 from P0): mrt0 = (x, y, 0, 1).
+static const u32 k_flat_pixel_program[] = {
+    0xc8020002,             // v_interp_mov_f32 v0, p0, attr0.x
+    0xc8060102,             // v_interp_mov_f32 v1, p0, attr0.y
+    0x7e040280,             // v_mov_b32_e32 v2, 0
+    0x7e0602f2,             // v_mov_b32_e32 v3, 1.0
+    0xf800180f, 0x03020100, // exp mrt0, v0, v1, v2, v3 done vm
+    0xbf810000,             // s_endpgm
+};
+
+static ShaderInfo flat_pixel_info() {
+    ShaderInfo info = {};
+    info.stage = SHADER_PIXEL;
+    info.wave_size = 64;
+    info.ps_input_addr = 1u << 1; // persp center (the hardware needs one interpolation input)
+    info.ps_color_format = 9;     // 32_ABGR to target 0
+    info.resource_heap_sgpr = info.sampler_heap_sgpr = NO_HEAP_SGPR;
+    return info;
+}
+
+// ShaderInfo::mesh_param_link of a pixel shader reading `components` of P0 and, if `p5`, P5.x.
+static void link_params(ShaderInfo* info, u32 components, bool p5) {
+    memset(info->mesh_param_link, 1, sizeof(info->mesh_param_link));
+    info->mesh_param_link[0] = (u8)(components + 1);
+    if (p5)
+        info->mesh_param_link[5] = 2;
+}
+
 #define GRID_USER_VALUE 1000 // s16 in program G
 #define TARGET_SIZE     32
 #define USER_DWORDS     12 // user data image: s8..s16 (9 dwords, read as uint4s)
@@ -443,29 +489,35 @@ static void check_refusals() {
     // SmMeshShaderOutputSize): program G with param0..8 (40 components) and 200 vertices takes 160 x 224 =
     // 35840 bytes, over 32 KiB though 160 x 200 is not. The HLSL front end refuses it before DXC; the IR
     // front end keeps emitting it whole (with a warning), its outputs declared as before.
+    build_wide_program();
+    const u32* wide = g_wide_program;
     {
-        static u32 wide[ARRAY_COUNT(k_grid_program) + 16];
-        u32 n = 0;
-        for (u32 i = 0; i < ARRAY_COUNT(k_grid_program); i++) {
-            wide[n++] = k_grid_program[i];
-            if (k_grid_program[i] == 0xf800020f) { // exp param0, v11, v12, v13, v4
-                wide[n++] = k_grid_program[++i];
-                for (u32 p = 1; p < 9; p++) {
-                    wide[n++] = 0xf800000f | ((32u + p) << 4); // exp param<p>, v11, v12, v13, v4
-                    wide[n++] = k_grid_program[i];
-                }
-            }
-        }
-        CHECK(n == ARRAY_COUNT(wide));
         ShaderInfo wide_info = grid_info();
         wide_info.mesh_max_vertices = 200;
         TranslatedShader hlsl = {}, ir_out = {};
-        bool hlsl_ok = shader_translate(wide, sizeof(wide), wide_info, k_target, &hlsl);
+        bool hlsl_ok = shader_translate(wide, sizeof(g_wide_program), wide_info, k_target, &hlsl);
         CHECK(!hlsl_ok && strstr(hlsl.error, "40 components x 200 vertices (35840 bytes per group)"));
         hlsl.hlsl.release();
-        bool ir_ok = shader_translate_ir(wide, sizeof(wide), wide_info, k_target, ir, &desc, &ir_out);
+        bool ir_ok =
+            shader_translate_ir(wide, sizeof(g_wide_program), wide_info, k_target, ir, &desc, &ir_out);
         CHECK(ir_ok && ir_out.vs_param_mask == 0x1FF && desc.desc.outputs.count == 10 &&
               desc.desc.max_vertices == 200);
+        // In a mesh pipeline whose pixel shader reads P0.xy and P5.x (ShaderInfo::mesh_param_link), it
+        // declares those alone, each in a row of its own: 3 components after SV_Position, within the budget.
+        // The HLSL front end leaves linked programs to the IR one.
+        link_params(&wide_info, 2, true);
+        hlsl = {};
+        hlsl_ok = shader_translate(wide, sizeof(g_wide_program), wide_info, k_target, &hlsl);
+        CHECK(!hlsl_ok && strstr(hlsl.error, "linked parameters"));
+        hlsl.hlsl.release();
+        ir_ok = shader_translate_ir(wide, sizeof(g_wide_program), wide_info, k_target, ir, &desc, &ir_out);
+        const DxilSignature& s = desc.desc.outputs;
+        CHECK(ir_ok && s.count == 3);
+        CHECK(ir_ok && s.count == 3 && !strcmp(s.elements[1].name, "P") &&
+              s.elements[1].semantic_index == 0 && s.elements[1].cols == 2 && s.elements[1].start_row == 1 &&
+              s.elements[1].start_col == 0 && !strcmp(s.elements[2].name, "P") &&
+              s.elements[2].semantic_index == 5 && s.elements[2].cols == 1 && s.elements[2].start_row == 2 &&
+              s.elements[2].start_col == 0);
     }
     ir_destroy(ir);
 }
@@ -572,6 +624,54 @@ void test_shader_mesh() {
     }
     printf("shader mesh: %u mesh programs drawn through both paths, each with DXC's and our pixel shader\n",
            drawn);
+
+    // The wide program with a console pixel shader reading P0.xy, both from the IR front end, unlinked and
+    // linked as a mesh pipeline links them (ShaderInfo::mesh_param_link): the linked pair declares P0.xy
+    // alone on both sides, and the runtime must take it and draw what the unlinked pair does.
+    {
+        ShaderInfo ms_info = grid_info(), ps_info = flat_pixel_info();
+        DxilBytes ms[2], ps[2];
+        bool built = true;
+        for (u32 linked = 0; linked < 2; linked++) {
+            if (linked) {
+                link_params(&ms_info, 2, false);
+                link_params(&ps_info, 2, false);
+            }
+            const char* what = linked ? "wide program, linked" : "wide program";
+            built = built &&
+                    build_dxil(b, what, g_wide_program, sizeof(g_wide_program), ms_info, device_target,
+                               &ms[linked]) &&
+                    build_dxil(b, what, k_flat_pixel_program, sizeof(k_flat_pixel_program), ps_info,
+                               device_target, &ps[linked]);
+        }
+        u32 user[USER_DWORDS] = {};
+        user[8] = GRID_USER_VALUE; // s16
+        bool drew = built;
+        for (u32 linked = 0; linked < 2 && drew; linked++) {
+            MeshDraw d = {};
+            d.ms = ms[linked].data;
+            d.ms_size = ms[linked].size;
+            d.ps = ps[linked].data;
+            d.ps_size = ps[linked].size;
+            d.user = user;
+            d.user_dwords = USER_DWORDS;
+            d.groups = 2;
+            d.size = TARGET_SIZE;
+            drew = draw_mesh(b.g, linked ? "wide program, linked" : "wide program", d, g_pixels[linked]);
+        }
+        u32 covered = 0;
+        for (u32 i = 0; i < TARGET_SIZE * TARGET_SIZE; i++)
+            covered += g_pixels[0][i * 4 + 3] != 0.0f;
+        if (!drew || memcmp(g_pixels[0], g_pixels[1], sizeof(g_pixels[0])) != 0 ||
+            covered < TARGET_SIZE * TARGET_SIZE / 8 * 2) {
+            printf("FAIL shader mesh: the linked wide program and pixel shader don't draw as unlinked\n");
+            g_failures++;
+        }
+        for (u32 i = 0; i < 2; i++) {
+            ms[i].release();
+            ps[i].release();
+        }
+    }
     ps_ir.release();
     release_com(ps_dxc);
     dxil_lowering_destroy(b.lowering);

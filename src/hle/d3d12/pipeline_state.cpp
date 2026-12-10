@@ -338,9 +338,10 @@ static void decode_fixed_state(const u8* ctx, const u8* metadata, PipelineFixedS
 
 static void pipeline_created(ConsolePipelineState* pso);
 
-// The pixel shader of a vertex or mesh pipeline, if it has one.
+// The pixel shader of a vertex or mesh pipeline, if it has one (`mesh_link`: the mesh pipeline's
+// ShaderInfo::mesh_param_link, nullptr for vertex pipelines).
 static void request_pixel_program(ConsolePipelineState* pso, const ConsoleSerializedPipeline* s,
-                                  const ConsoleGraphicsShaders& g) {
+                                  const ConsoleGraphicsShaders& g, const u8* mesh_link) {
     const ConsoleSerializedShader& ps = s->stages[HW_STAGE_PS];
     if (!ps.code || !ps.code_size)
         return;
@@ -353,6 +354,8 @@ static void request_pixel_program(ConsolePipelineState* pso, const ConsoleSerial
     info.ps_input_addr = g.ps_input_ena;
     info.ps_color_format = g.ps_color_format;
     info.ps_db_shader_control = g.db_shader_control;
+    if (mesh_link)
+        memcpy(info.mesh_param_link, mesh_link, sizeof(info.mesh_param_link));
     pso->programs[1] = shader_program_get(ps.code, (u32)ps.code_size, info);
 }
 
@@ -372,7 +375,7 @@ static void request_graphics_programs(ConsolePipelineState* pso, const ConsoleSe
     memcpy(info.elements, g.elements, sizeof(info.elements));
     info.vs_out_cntl = g.vs_out_cntl;
     pso->programs[0] = shader_program_get(vs.code, (u32)vs.code_size, info);
-    request_pixel_program(pso, s, g);
+    request_pixel_program(pso, s, g, nullptr);
     pso->translated = pso->programs[0] != nullptr;
 }
 
@@ -414,8 +417,10 @@ static void request_mesh_programs(ConsolePipelineState* pso, const ConsoleSerial
     info.mesh_max_vertices = g.mesh_max_vertices;
     info.mesh_max_primitives = g.mesh_max_primitives;
     info.vs_out_cntl = g.vs_out_cntl;
+    const ConsoleSerializedShader& ps = s->stages[HW_STAGE_PS];
+    console_link_mesh_params((const u8*)ps.code, (u32)ps.code_size, nullptr, info.mesh_param_link);
     pso->programs[0] = shader_program_get(ms.code, (u32)ms.code_size, info);
-    request_pixel_program(pso, s, g);
+    request_pixel_program(pso, s, g, info.mesh_param_link);
     pso->translated = pso->programs[0] != nullptr;
 }
 
@@ -712,11 +717,14 @@ static u16 integer_targets(const D3D12_RT_FORMAT_ARRAY& targets) {
 }
 
 // The pixel program of a stream pipeline, its inputs linked to the outputs of `exporter` (the vertex or mesh
-// shader's container).
+// shader's container). Mesh pipelines (`mesh_link` not nullptr) get their ShaderInfo::mesh_param_link there.
 static bool request_stream_pixel(ConsolePipelineState* pso, const StreamPipeline& sp,
-                                 const ConsoleContainerShader& exporter, const char** why) {
-    if (!sp.ps.pShaderBytecode || !sp.ps.BytecodeLength)
+                                 const ConsoleContainerShader& exporter, u8* mesh_link, const char** why) {
+    if (!sp.ps.pShaderBytecode || !sp.ps.BytecodeLength) {
+        if (mesh_link)
+            console_link_mesh_params(nullptr, 0, nullptr, mesh_link);
         return true;
+    }
     ConsoleContainerShader ps;
     u64 ct0 = prof_enabled() ? prof_now_qpc() : 0;
     bool opened = console_container_open(sp.ps.pShaderBytecode, sp.ps.BytecodeLength, SHADER_PIXEL, &ps, why);
@@ -738,6 +746,10 @@ static bool request_stream_pixel(ConsolePipelineState* pso, const StreamPipeline
     info.ps_integer_targets = integer_targets(sp.targets);
     pso->ps_integer_targets = info.ps_integer_targets;
     console_link_pixel_inputs(exporter, ps, &info);
+    if (mesh_link) {
+        console_link_mesh_params(ps.code, ps.code_size, info.ps_input_param, info.mesh_param_link);
+        memcpy(mesh_link, info.mesh_param_link, sizeof(info.mesh_param_link));
+    }
     pso->programs[1] = shader_program_get(ps.code, ps.code_size, info);
     console_container_close(&ps);
     return true;
@@ -765,7 +777,7 @@ static bool request_stream_programs(ConsolePipelineState* pso, const StreamPipel
     memcpy(info.elements, pso->fixed.elements, sizeof(info.elements));
     fetch_layout(sp.layout, vs, &info);
     pso->programs[0] = shader_program_get(vs.code, vs.code_size, info);
-    bool pixel = request_stream_pixel(pso, sp, vs, why);
+    bool pixel = request_stream_pixel(pso, sp, vs, nullptr, why);
     console_container_close(&vs);
     return pixel && pso->programs[0] != nullptr;
 }
@@ -803,9 +815,10 @@ static bool request_stream_mesh_programs(ConsolePipelineState* pso, const Stream
     info.mesh_max_vertices = ms.mesh_max_vertices;
     info.mesh_max_primitives = ms.mesh_max_primitives;
     info.vs_out_cntl = ms.vs_out_cntl;
-    pso->programs[0] = shader_program_get(ms.code, ms.code_size, info);
     pso->fixed.topology_type = (D3D12_PRIMITIVE_TOPOLOGY_TYPE)info.mesh_topology;
-    bool pixel = request_stream_pixel(pso, sp, ms, why);
+    bool pixel = request_stream_pixel(pso, sp, ms, info.mesh_param_link, why);
+    if (pixel)
+        pso->programs[0] = shader_program_get(ms.code, ms.code_size, info);
     console_container_close(&ms);
     return pixel && pso->programs[0] != nullptr;
 }

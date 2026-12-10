@@ -646,6 +646,11 @@ DistanceArray distance_array(u32 mask);
 // Desktop mesh groups have 28 KiB of group shared memory.
 #define DESKTOP_MAX_MESH_LDS_BYTES 28672
 
+// Whether the program is one of a mesh pipeline, its parameters linked (ShaderInfo::mesh_param_link).
+inline bool mesh_params_linked(const ShaderInfo& info) {
+    return info.mesh_param_link[0] != 0;
+}
+
 // Desktop mesh shader output limits (DirectX-Specs MeshShader.md, checked by DXIL validation as
 // SmMeshVSigRowCount / SmMeshShaderOutputSize): 32 vertex signature rows, and 4 bytes per declared
 // vertex component times the vertex count rounded up to a multiple of 32, plus the same for per-primitive
