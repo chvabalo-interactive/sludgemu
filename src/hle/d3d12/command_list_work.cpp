@@ -430,7 +430,9 @@ static CheckRecorded check_indirect_records(ConsoleCommandList* self, const Indi
         }
     }
     list_end_indirect_batch(self);
-    if (gpu_indirect_check_batching() &&
+    bool can_batch = self->type == D3D12_COMMAND_LIST_TYPE_COMPUTE ? gpu_indirect_check_compute_batching()
+                                                                   : gpu_indirect_check_batching();
+    if (can_batch &&
         console_allocator_upload(self->allocator, INDIRECT_CHECK_BATCH_HEADER + INDIRECT_CHECK_BATCH_ENTRY,
                                  INDIRECT_CHECK_BATCH_ENTRY, &cpu, &table, &offset)) {
         u32 capacity = 1 + console_allocator_upload_room(self->allocator) / INDIRECT_CHECK_BATCH_ENTRY;

@@ -100,6 +100,9 @@ bool gpu_indirect_check(ID3D12GraphicsCommandList7* list, const IndirectCheck& c
 
 // Whether batched checks can be recorded (the pass's command signature exists).
 bool gpu_indirect_check_batching();
+// Whether batched checks can be recorded on async compute queues (disabled on AMD GPUs where PAL's
+// multi-argument ExecuteIndirect command generator + global barrier before DispatchIndirect hangs).
+bool gpu_indirect_check_compute_batching();
 
 // Writes the check of `c` as entry `index` of `table` (CPU-written memory the GPU reads once the list
 // runs), and `index` + 1 as the table's entry count. False (nothing written) for checks

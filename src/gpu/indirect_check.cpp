@@ -54,6 +54,7 @@ static struct {
     ID3D12RootSignature* signature;
     ID3D12PipelineState* pipeline;
     ID3D12CommandSignature* batch_signature; // null: every check is a pass of its own
+    bool compute_batching;                   // batched checks safe on D3D12_COMMAND_LIST_TYPE_COMPUTE
     bool wide;                               // gpu_indirect_check_wide_dispatch
     ID3D12Resource* counters;                // a dword per kind, written by the shader's atomics
     u64 counters_address;
@@ -171,11 +172,17 @@ bool gpu_indirect_check_init(ID3D12Device* device) {
     sd.pArgumentDescs = arguments;
     hr = device->CreateCommandSignature(&sd, g.signature, IID_PPV_ARGS(&g.batch_signature));
     if (FAILED(hr)) {
-        LOG_W("gpu", "cannot make the batched indirect record check signature (0x%08lx); every check is "
-                     "a pass of its own",
+        LOG_W("gpu",
+              "cannot make the batched indirect record check signature (0x%08lx); every check is "
+              "a pass of its own",
               (unsigned long)hr);
         g.batch_signature = nullptr;
     }
+    // On AMD RDNA 4 (captured via RGD on RX 9060 XT, Adrenalin 26.11.2, 0x887a0006 with no page fault),
+    // PAL's multi-argument ExecuteIndirect command generator followed by the batch barrier before
+    // DispatchIndirect hangs async compute queues. Keep compute queues on per-call checks on AMD while
+    // keeping direct queues batched on all vendors and compute queues batched on non-AMD vendors.
+    g.compute_batching = g.batch_signature != nullptr && vendor != VENDOR_AMD;
     g.counters_address = g.counters->GetGPUVirtualAddress();
     g.copies = (const volatile u32*)mapped;
     g.next_report = 0;
@@ -245,6 +252,10 @@ bool gpu_indirect_check(ID3D12GraphicsCommandList7* list, const IndirectCheck& c
 
 bool gpu_indirect_check_batching() {
     return g.batch_signature != nullptr;
+}
+
+bool gpu_indirect_check_compute_batching() {
+    return g.compute_batching;
 }
 
 bool gpu_indirect_check_batch_put(u8* table, u32 index, const IndirectCheck& c) {
