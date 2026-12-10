@@ -48,6 +48,7 @@ static void test_entry_encoding() {
     CHECK(!pt_entry_mapped(PT_ENTRY_EMPTY) && !pt_entry_mapped(PT_ENTRY_EMPTY | PT_ENTRY_WRITABLE));
     CHECK(!pt_entry_mapped(PT_ENTRY_STALE | PT_ENTRY_WRITABLE) && !pt_entry_mapped(PT_ENTRY_WINDOW));
     CHECK(pt_entry_tile(tile_entry(0, false)) == 0 && pt_entry_tile(tile_entry(41, true)) == 41);
+    CHECK(pt_entry_tile(tile_entry(41, true) | PT_ENTRY_PARTIAL_WRITE) == 41);
     CHECK(pt_entry_tile(PT_ENTRY_STALE) == PT_NO_TILE && pt_entry_tile(0) == PT_NO_TILE);
 }
 
@@ -383,6 +384,23 @@ static void test_page_diff() {
         apply_runs(before, now, runs, n);
         CHECK(memcmp(before, now, PT_PAGE_SIZE) == 0);
     }
+
+    // Masked diff: excludes taken 4 KiB sub-pages and coalesces runs crossing adjacent selected sub-pages.
+    memcpy(before, now, PT_PAGE_SIZE);
+    for (u32 i = 0; i < PT_PAGE_DWORDS; i++)
+        now[i] ^= 0x12345678u;
+    u16 mask = (u16)~0x3000u; // exclude 4 KiB sub-pages 12 and 13
+    n = page_diff_masked(now, before, mask, runs);
+    CHECK(n == 2);
+    CHECK(runs[0].first == 0 && runs[0].count == 12 * 1024);
+    CHECK(runs[1].first == 14 * 1024 && runs[1].count == 2 * 1024);
+    apply_runs(before, now, runs, n);
+    for (u32 hp = 0; hp < 16; hp++) {
+        bool expect_eq = (mask & (1u << hp)) != 0;
+        CHECK((memcmp(before + hp * 1024, now + hp * 1024, 4096) == 0) == expect_eq);
+    }
+    CHECK(page_diff_masked(now, before, 0, runs) == 0);
+
     free(before);
     free(now);
     free(runs);

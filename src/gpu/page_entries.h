@@ -27,12 +27,15 @@
 // WINDOW where windows over title memory serve the GPU. STALE: the title changed what is mapped there;
 // resolved again before the GPU next runs title work. The top bit caches that what backs the page is
 // writable (for EMPTY and STALE: that the views there write it), or that views writing the page are served
-// as it is (the title made it GPU read-only: they read it).
-#define PT_ENTRY_WINDOW   0x7FFFFFFDu
-#define PT_ENTRY_EMPTY    0x7FFFFFFEu
-#define PT_ENTRY_STALE    0x7FFFFFFFu
-#define PT_ENTRY_VALUE    0x7FFFFFFFu
-#define PT_ENTRY_WRITABLE 0x80000000u
+// as it is (the title made it GPU read-only: they read it). PARTIAL_WRITE marks a writable tile whose GPU
+// write views cover only a subset of its 4 KiB host sub-pages, so subsequent GPU writes check whether they
+// widen the unit's write sub-page mask.
+#define PT_ENTRY_WINDOW        0x3FFFFFFDu
+#define PT_ENTRY_EMPTY         0x3FFFFFFEu
+#define PT_ENTRY_STALE         0x3FFFFFFFu
+#define PT_ENTRY_VALUE         0x3FFFFFFFu
+#define PT_ENTRY_PARTIAL_WRITE 0x40000000u
+#define PT_ENTRY_WRITABLE      0x80000000u
 
 // Whether an entry maps a tile.
 inline bool pt_entry_mapped(u32 entry) {
@@ -95,3 +98,7 @@ struct PageRun {
 // `runs` (room for PT_PAGE_MAX_RUNS); returns how many. Runs are exact: an unchanged dword between two
 // changed ones splits them, since the tile may hold a newer value there.
 u32 page_diff(const u32* now, const u32* before, PageRun* runs);
+
+// Like page_diff, restricted to the 4 KiB host sub-pages whose bit is set in `mask_4k` (bit h = bytes
+// [h * 4096, (h + 1) * 4096)). Adjacent runs across contiguous selected sub-pages are coalesced.
+u32 page_diff_masked(const u32* now, const u32* before, u16 mask_4k, PageRun* runs);

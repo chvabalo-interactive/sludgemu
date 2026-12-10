@@ -69,6 +69,8 @@ struct Unit {
     u64 va;        // an address showing it, which watches and taking go through (0: none known)
     u32* snapshot; // what its tile was last known to hold, once copied back (see Snapshots), or nullptr
     u32 take;      // the take point (g_pt.take_points) of when it was last taken, 0: none
+    u16 write_4k;  // 4 KiB host sub-pages within this 64 KiB unit reachable by GPU write views
+    u16 taken_4k;  // subset of write_4k currently taken (PAGE_NOACCESS) from the CPU
 };
 
 // Snapshots: a unit GPU work may have written gets its tile copied back when the CPU reaches it, and from
@@ -567,8 +569,51 @@ static void free_unit_tile(Unit* u) {
     g_pt.tiles -= GPU_TILE_SIZE;
 }
 
-static void mark_writable(Unit* u, u64 key) {
-    if (u->flags & UNIT_WRITABLE)
+// 16-bit mask of 4 KiB host sub-pages of the 64 KiB page at `page_va` overlapped by [req_va,
+// req_va+req_size). `req_size == 0` means the caller doesn't know the byte span (e.g. stale re-resolve) ->
+// full 64 KiB mask.
+static inline u16 subpage_mask_4k(u64 page_va, u64 req_va, u64 req_size) {
+    if (!req_size)
+        return 0xFFFFu;
+    u64 lo = req_va > page_va ? req_va - page_va : 0;
+    u64 req_end = req_va + req_size;
+    u64 page_end = page_va + MEM_PAGE_SIZE;
+    u64 hi = req_end < page_end ? req_end - page_va : MEM_PAGE_SIZE;
+    if (hi <= lo)
+        return 0;
+    u32 h0 = (u32)(lo >> 12);
+    u32 h1 = (u32)((hi - 1) >> 12);
+    u32 bits = h1 - h0 + 1;
+    return bits >= 16 ? 0xFFFFu : (u16)(((1u << bits) - 1u) << h0);
+}
+
+static void give_subpages(u64 va, u16 mask) {
+    if (!va || !mask)
+        return;
+    if (mask == 0xFFFFu) {
+        mem_give_pages((const void*)va, MEM_PAGE_SIZE);
+        return;
+    }
+    u32 hp = 0;
+    while (hp < 16) {
+        while (hp < 16 && !(mask & (1u << hp)))
+            hp++;
+        if (hp >= 16)
+            break;
+        u32 start = hp;
+        while (hp < 16 && (mask & (1u << hp)))
+            hp++;
+        mem_give_pages((const void*)(va + (u64)start * 4096), (u64)(hp - start) * 4096);
+    }
+}
+
+static void mark_writable(Unit* u, u64 key, u16 mask) {
+    if (!mask)
+        mask = 0xFFFFu;
+    bool was_writable = (u->flags & UNIT_WRITABLE) != 0;
+    u16 prev_mask = u->write_4k;
+    u->write_4k |= mask;
+    if (was_writable && u->write_4k == prev_mask)
         return;
     u->flags |= UNIT_WRITABLE;
     if (u->flags & UNIT_CPU)
@@ -630,7 +675,8 @@ static void set_entry(u32 index, u32 page, u32 entry) {
 
 // Resolves segment page `page`: maps it to the tile of what backs it now (giving that a tile), or unmaps
 // it. False if the address isn't graphics memory. Page tables lock held exclusively.
-static bool resolve_page(u32 index, u32 page, bool writable, u32 route_reason = ROUTE_OTHER) {
+static bool resolve_page(u32 index, u32 page, bool writable, u32 route_reason = ROUTE_OTHER, u64 req_va = 0,
+                         u64 req_size = 0) {
     u64 va = ((u64)index << PT_SEGMENT_SHIFT) + ((u64)page << MEM_PAGE_SHIFT);
     MemRange range;
     if (!mem_query_range((const void*)va, &range) || !(range.flags & MEM_RANGE_GPU))
@@ -670,6 +716,8 @@ static bool resolve_page(u32 index, u32 page, bool writable, u32 route_reason = 
                                  UNIT_ROUTE_MASK)) |
                    UNIT_DIRTY | UNIT_FRESH | (cpu ? UNIT_CPU : 0) | (host ? UNIT_HOST : 0) |
                    (gpu_local ? UNIT_GPU_LOCAL : 0) | ((route_reason & 7u) << UNIT_ROUTE_SHIFT);
+        u->write_4k = 0;
+        u->taken_4k = 0;
         list_unit(u, key);
     } else {
         if (range.flags & MEM_RANGE_GPU_LOCAL)
@@ -678,9 +726,12 @@ static bool resolve_page(u32 index, u32 page, bool writable, u32 route_reason = 
             list_unit(u, key); // its watch ended unseen (other frames were mapped where it was): armed again
     }
     if (writable && !read_only)
-        mark_writable(u, key);
+        mark_writable(u, key, subpage_mask_4k(va, req_va, req_size));
     bool write_served = (u->flags & UNIT_WRITABLE) || read_only;
-    set_entry(index, page, (u->tile + 1) | (write_served ? PT_ENTRY_WRITABLE : 0));
+    bool partial = (u->flags & UNIT_WRITABLE) && !read_only && u->write_4k != 0xFFFFu;
+    set_entry(index, page,
+              (u->tile + 1) | (write_served ? PT_ENTRY_WRITABLE : 0) |
+                  (partial ? PT_ENTRY_PARTIAL_WRITE : 0));
     return true;
 }
 
@@ -700,6 +751,14 @@ static bool page_ready(u32 entry, GpuAccess access) {
     if (!entry || value == PT_ENTRY_STALE || value == PT_ENTRY_WINDOW)
         return false;
     return access == GPU_READ || (entry & PT_ENTRY_WRITABLE);
+}
+
+// Lock-free fast-path check: partial-write tiles re-enter under g_pt.lock on GPU_WRITE so a new write view
+// hitting a different 4 KiB sub-page within the same 64 KiB unit widens `write_4k`.
+static bool page_ready_fast(u32 entry, GpuAccess access) {
+    if (!page_ready(entry, access))
+        return false;
+    return access == GPU_READ || !(entry & PT_ENTRY_PARTIAL_WRITE);
 }
 
 // Memory both CPU and GPU use is served by windows over title memory (gpu/gpu_window.h) where the GPU
@@ -854,7 +913,7 @@ static bool translate(u64 address, u64 size, GpuAccess access, GpuAddress* out, 
         const volatile u32* entries = g_pt.entries.segments[index];
         for (u32 p = first; (ready || windowed) && p <= last; p++) {
             u32 entry = entries[p];
-            ready = ready && page_ready(entry, access);
+            ready = ready && page_ready_fast(entry, access);
             windowed = windowed && (entry & PT_ENTRY_VALUE) == PT_ENTRY_WINDOW;
         }
     }
@@ -942,9 +1001,22 @@ static bool translate(u64 address, u64 size, GpuAccess access, GpuAddress* out, 
                   access == GPU_WRITE ? "write" : "read", address, size, route_reason);
     }
     for (u32 p = first; ok && p <= last; p++) {
-        if (page_ready(page_entry(&g_pt.entries, (u32)index, p), access))
+        u32 entry = page_entry(&g_pt.entries, (u32)index, p);
+        if (page_ready_fast(entry, access))
             continue;
-        ok = resolve_page((u32)index, p, access == GPU_WRITE, route_reason);
+        if (page_ready(entry, access)) {
+            u32 tile = pt_entry_tile(entry);
+            u64 key = tile != GPU_NO_TILE ? g_pt.tile_owner[tile] : 0;
+            Unit* u = key ? unit_of(key) : nullptr;
+            if (u) {
+                u64 pva = segment_base + ((u64)p << MEM_PAGE_SHIFT);
+                mark_writable(u, key, subpage_mask_4k(pva, address, size));
+                if (u->write_4k == 0xFFFFu)
+                    set_entry((u32)index, p, (u->tile + 1) | PT_ENTRY_WRITABLE);
+            }
+            continue;
+        }
+        ok = resolve_page((u32)index, p, access == GPU_WRITE, route_reason, address, size);
         if (!ok)
             bad_va = segment_base + ((u64)p << MEM_PAGE_SHIFT);
     }
@@ -998,7 +1070,9 @@ bool gpu_translate_reach(u64 address, u64 reach, GpuAccess access, GpuAddress* o
         }
     }
     GpuAddress wide;
-    if (end > ALIGN_DOWN(address, MEM_PAGE_SIZE) + MEM_PAGE_SIZE && gpu_translate(address, end - address, access, &wide))
+    if (end > address + 1 &&
+        (end > ALIGN_DOWN(address, MEM_PAGE_SIZE) + MEM_PAGE_SIZE || access == GPU_WRITE) &&
+        gpu_translate(address, end - address, access, &wide))
         *out = wide;
     return true;
 }
@@ -1389,6 +1463,8 @@ static void on_frames_freed(u64 count, const u64* pfns) {
         free_unit_tile(&u);
         u.flags &= UNIT_LISTED; // a listed key finds nothing to do; a return finds it gone
         u.va = 0;
+        u.write_4k = 0;
+        u.taken_4k = 0;
     }
     ReleaseSRWLockExclusive(&g_pt.lock);
 }
@@ -1453,10 +1529,12 @@ static void on_written(u64 base, u64 size, MemWriteKind kind) {
                 continue;
             u64 key = FRAME_KEY | id;
             if (u->flags & UNIT_TAKEN) {
+                u16 mask = u->taken_4k ? u->taken_4k : 0xFFFFu;
                 u->flags &= ~UNIT_TAKEN;
+                u->taken_4k = 0;
                 u64 va = frame_address(key);
                 if (va)
-                    mem_give_pages((const void*)va, MEM_PAGE_SIZE);
+                    give_subpages(va, mask);
             }
             drop_snapshot(u); // the device's data goes up whole: it is newer than anything the tile held
             u->flags |= UNIT_DIRTY;
@@ -1470,8 +1548,10 @@ static void on_written(u64 base, u64 size, MemWriteKind kind) {
                 continue;
             if (u->flags & UNIT_TAKEN) {
                 // A device wrote a page the GPU may have written too: the device's data is the newer.
+                u16 mask = u->taken_4k ? u->taken_4k : 0xFFFFu;
                 u->flags &= ~UNIT_TAKEN;
-                mem_give_pages((const void*)va, MEM_PAGE_SIZE);
+                u->taken_4k = 0;
+                give_subpages(va, mask);
             }
             drop_snapshot(u); // the device's data goes up whole: it is newer than anything the tile held
             u->flags |= UNIT_DIRTY;
@@ -1621,31 +1701,35 @@ static u64 frame_address(u64 key) {
 // read, so a write after the read reports. Page tables lock held.
 struct Upload {
     u32 tile;
-    const u8* host; // nullptr: zeros
+    const u8* host; // title memory holding the data, or nullptr (zeroed)
     u64 key;
     bool fresh;    // the tile holds nothing written yet
     bool changed;  // only the dwords that differ from the unit's snapshot go up (see Snapshots)
-    u32 first_run; // changed: its runs in s_runs
+    u32 first_run; // changed or partial upload_mask: its runs in s_runs
     u32 run_count;
     u32 staged_bytes; // bytes staged in g_pt.staging for this unit
+    u16 upload_mask;  // 4 KiB sub-pages safe to upload (excludes already-taken GPU-written sub-pages)
 };
 
 struct WorkCandidate {
     Unit* u;
     u64 key;
-    u32 op_index;
+    u32 op_watch;
+    u32 op_take_first;
+    u32 op_take_count;
+    u16 to_take;
     bool fresh;
     bool need_watch;
-    bool need_take;
 };
 
 static Array<Upload> s_uploads; // under the page tables lock
 static Array<u64> s_deferred;   // units listed again for the next flush
-static Array<PageRun> s_runs;   // of changed-dword uploads
+static Array<PageRun> s_runs;   // of changed-dword and partial-subpage uploads
 static Array<WorkCandidate> s_candidates;
 static Array<MemWatchTakeOp> s_mem_ops;
 static Array<bool> s_taken_out;
 static Array<bool> s_watched_out; // whether a unit's watch was still armed when the batch took its page
+static Array<u16> s_take_masks;   // 4 KiB sub-page mask per entry of s_mem_ops
 static PageRun s_page_runs[PT_PAGE_MAX_RUNS];
 
 // A take point for units taken by this flush: the work handed to the queues so far (see take points).
@@ -1665,6 +1749,7 @@ static u64 prepare_units(u64* work_ticks, u64* diff_ticks) {
     s_mem_ops.count = 0;
     s_taken_out.count = 0;
     s_watched_out.count = 0;
+    s_take_masks.count = 0;
     u32 take = 0; // this flush's take point, once a unit is taken
     for (u32 i = 0; i < g_pt.work.count; i++) {
         u64 key = g_pt.work.items[i];
@@ -1686,24 +1771,59 @@ static u64 prepare_units(u64* work_ticks, u64* diff_ticks) {
             // instead of faulting; its report brings the data. Meanwhile the GPU reads zeros, not
             // whatever the tile held before.
             if (fresh)
-                s_uploads.push({u->tile, nullptr, key, true, false, 0, 0, 0});
+                s_uploads.push({u->tile, nullptr, key, true, false, 0, 0, 0, 0xFFFFu});
             u->flags &= ~UNIT_FRESH;
             s_deferred.push(key);
             continue;
         }
         bool need_watch = cpu && !(u->flags & UNIT_WATCHED);
-        bool need_take = cpu && (u->flags & (UNIT_WRITABLE | UNIT_HOST)) == (UNIT_WRITABLE | UNIT_HOST) &&
-                         !(u->flags & UNIT_TAKEN);
-        u32 op_index = 0xFFFFFFFFu;
-        if (need_watch || need_take) {
-            // A unit taken is watched in the same batch too (arming a watch that exists does nothing), which
-            // tells whether its watch is still armed: see below.
-            op_index = s_mem_ops.count;
-            s_mem_ops.push({(const void*)u->va, MEM_PAGE_SIZE, true, need_take});
+        bool can_take = cpu && (u->flags & (UNIT_WRITABLE | UNIT_HOST)) == (UNIT_WRITABLE | UNIT_HOST);
+        u16 want_take = can_take ? (u->write_4k ? u->write_4k : 0xFFFFu) : 0;
+        u16 to_take = (u16)(want_take & ~u->taken_4k);
+        u32 op_watch = 0xFFFFFFFFu;
+        u32 op_take_first = 0xFFFFFFFFu;
+        u32 op_take_count = 0;
+        if (to_take == 0xFFFFu) {
+            // Full 64 KiB take: single combined watch+take op (exact legacy fast path).
+            op_watch = s_mem_ops.count;
+            op_take_first = op_watch;
+            op_take_count = 1;
+            s_mem_ops.push({(const void*)u->va, MEM_PAGE_SIZE, true, true});
             s_taken_out.push(false);
             s_watched_out.push(false);
+            s_take_masks.push(0xFFFFu);
+        } else {
+            if (need_watch || to_take) {
+                // Keep the 64 KiB write watch armed on all untaken 4 KiB sub-pages; when `to_take` is
+                // non-zero this also reports whether an unreported CPU write ended the watch.
+                op_watch = s_mem_ops.count;
+                s_mem_ops.push({(const void*)u->va, MEM_PAGE_SIZE, true, false});
+                s_taken_out.push(false);
+                s_watched_out.push(false);
+                s_take_masks.push(0);
+            }
+            if (to_take) {
+                op_take_first = s_mem_ops.count;
+                u32 hp = 0;
+                while (hp < 16) {
+                    while (hp < 16 && !(to_take & (1u << hp)))
+                        hp++;
+                    if (hp >= 16)
+                        break;
+                    u32 start = hp;
+                    while (hp < 16 && (to_take & (1u << hp)))
+                        hp++;
+                    u32 bits = hp - start;
+                    u16 run_mask = bits >= 16 ? 0xFFFFu : (u16)(((1u << bits) - 1u) << start);
+                    s_mem_ops.push({(const void*)(u->va + (u64)start * 4096), (u64)bits * 4096, false, true});
+                    s_taken_out.push(false);
+                    s_watched_out.push(false);
+                    s_take_masks.push(run_mask);
+                    op_take_count++;
+                }
+            }
         }
-        s_candidates.push({u, key, op_index, fresh, need_watch, need_take});
+        s_candidates.push({u, key, op_watch, op_take_first, op_take_count, to_take, fresh, need_watch});
     }
     if (s_mem_ops.count)
         mem_watch_and_take_batch(s_mem_ops.items, s_mem_ops.count, WATCH_CLIENT, s_taken_out.items,
@@ -1716,7 +1836,7 @@ static u64 prepare_units(u64* work_ticks, u64* diff_ticks) {
         // write in title memory only. It goes up with this flush (title memory is read after the take),
         // or a later copy back would put the tile's older contents over the write. The batch armed the
         // watch again.
-        if (c.need_take && !c.need_watch && !s_watched_out.items[c.op_index]) {
+        if (c.to_take && !c.need_watch && !s_watched_out.items[c.op_watch]) {
             u->flags |= UNIT_DIRTY;
             g_pt.counters.unreported_writes++;
         }
@@ -1725,28 +1845,44 @@ static u64 prepare_units(u64* work_ticks, u64* diff_ticks) {
             watched_put(u->va, c.key);
             u->flags |= UNIT_WATCHED | UNIT_DIRTY;
         }
-        // A taken unit's GPU copy is newer: a CPU write to it downloads it first.
-        if ((u->flags & UNIT_DIRTY) && !(u->flags & UNIT_TAKEN)) {
+        // Only untaken 4 KiB sub-pages may be uploaded from title memory; already-taken sub-pages belong to
+        // GPU writes until copied back via on_taken.
+        u16 prev_taken = u->taken_4k;
+        u16 upload_mask = (u16)~prev_taken;
+        if ((u->flags & UNIT_DIRTY) && upload_mask) {
             const u8* host = host_page(u, c.key, false);
             if (!host)
                 drop_snapshot(u); // the tile gets zeros, which a snapshot wouldn't know
             // With a snapshot, GPU work may have written the tile since it was copied back.
             bool changed = host && u->snapshot && !c.fresh;
-            s_uploads.push({u->tile, host, c.key, c.fresh, changed, 0, 0, 0});
+            s_uploads.push({u->tile, host, c.key, c.fresh, changed, 0, 0, 0, upload_mask});
         }
         u->flags &= ~(UNIT_DIRTY | UNIT_FRESH);
         // Taken where our own address of its CPU copy lets a download land without touching the title's.
-        if (c.need_take) {
+        if (c.to_take) {
             // Only the page tables take pages, and give them back, under their lock: a page taken already
             // means the two disagree, and marking the unit taken would leave nothing to give the page
             // back with (every CPU write after that would stay off the tile).
-            if (s_taken_out.items[c.op_index]) {
+            u16 newly_taken = 0;
+            bool any_failed = false;
+            for (u32 k = 0; k < c.op_take_count; k++) {
+                if (s_taken_out.items[c.op_take_first + k])
+                    newly_taken |= s_take_masks.items[c.op_take_first + k];
+                else
+                    any_failed = true;
+            }
+            if (newly_taken) {
+                u->taken_4k |= newly_taken;
                 u->flags |= UNIT_TAKEN;
-                // Work handed from now on may write it (this flush's own title submission comes after).
-                if (!take)
-                    take = new_take_point();
-                u->take = take;
-            } else {
+                // Keep the earliest active take point when widening a partially taken unit so on_taken
+                // still waits for GPU work submitted after the earlier sub-pages were taken.
+                if (!prev_taken) {
+                    if (!take)
+                        take = new_take_point();
+                    u->take = take;
+                }
+            }
+            if (any_failed) {
                 LOG_W_ONCE("gpu", "page 0x%llx of a GPU-written unit was taken already; left to the CPU",
                            u->va);
             }
@@ -1769,12 +1905,27 @@ static u64 prepare_units(u64* work_ticks, u64* diff_ticks) {
             up.staged_bytes = 0;
             continue;
         }
-        if (!up.changed) {
+        if (!up.changed && up.upload_mask == 0xFFFFu) {
             up.staged_bytes = GPU_TILE_SIZE;
             bytes += GPU_TILE_SIZE;
             continue;
         }
-        u32 n = page_diff((const u32*)up.host, unit_of(up.key)->snapshot, s_page_runs);
+        u32 n = 0;
+        if (up.changed) {
+            n = page_diff_masked((const u32*)up.host, unit_of(up.key)->snapshot, up.upload_mask, s_page_runs);
+        } else {
+            u32 hp = 0;
+            while (hp < 16) {
+                while (hp < 16 && !(up.upload_mask & (1u << hp)))
+                    hp++;
+                if (hp >= 16)
+                    break;
+                u32 start = hp;
+                while (hp < 16 && (up.upload_mask & (1u << hp)))
+                    hp++;
+                s_page_runs[n++] = {start * 1024u, (hp - start) * 1024u};
+            }
+        }
         up.first_run = s_runs.count;
         up.run_count = n;
         u32 run_bytes = 0;
@@ -1845,16 +1996,20 @@ static bool record_upload_slice(ID3D12GraphicsCommandList* list, u32 start, u32 
         const Upload& up = s_uploads.items[i];
         u64 dst = 0;
         ID3D12Resource* pool = pool_tile(up.tile, &dst);
-        if (up.host && staged && up.changed) {
+        if (up.host && staged && (up.changed || up.upload_mask != 0xFFFFu)) {
             flush_whole_run();
             // The staged dwords are the snapshot's from now on: read once, so both hold the same values.
-            u32* snapshot = unit_of(up.key)->snapshot;
+            u32* snapshot = up.changed ? unit_of(up.key)->snapshot : nullptr;
             for (u32 r = up.first_run; r < up.first_run + up.run_count; r++) {
                 u64 offset = (u64)s_runs.items[r].first * 4, size = (u64)s_runs.items[r].count * 4;
-                // Copy title memory into the cached snapshot first, then stage from the snapshot so we
-                // still read `up.host` once while avoiding CPU reads from write-combined upload memory.
-                memcpy((u8*)snapshot + offset, up.host + offset, size);
-                mem_copy_wc_nofence(g_pt.staging.mapped + at, (const u8*)snapshot + offset, size);
+                if (snapshot) {
+                    // Copy title memory into the cached snapshot first, then stage from the snapshot so we
+                    // still read `up.host` once while avoiding CPU reads from write-combined upload memory.
+                    memcpy((u8*)snapshot + offset, up.host + offset, size);
+                    mem_copy_wc_nofence(g_pt.staging.mapped + at, (const u8*)snapshot + offset, size);
+                } else {
+                    mem_copy_wc_nofence(g_pt.staging.mapped + at, up.host + offset, size);
+                }
                 if (size >= 128)
                     used_wc = true;
                 list->CopyBufferRegion(pool, dst + offset, g_pt.staging.buffer, at, size);
@@ -1894,16 +2049,21 @@ static bool record_upload_slice(ID3D12GraphicsCommandList* list, u32 start, u32 
         flush_whole_run();
         // Defined meanwhile: a tile without data yet reads zeros (as does title memory without any). One
         // holding data keeps it until its upload, which may hold GPU writes zeros would lose.
-        if (list && (!up.host || up.fresh)) {
+        if (list && (!up.host || up.fresh) && up.upload_mask == 0xFFFFu) {
             list->CopyBufferRegion(pool, dst, g_pt.zeros, 0, GPU_TILE_SIZE);
             recorded = true;
         }
         if (up.host) {
-            // Uploaded later; until then the tile isn't the newer copy, so the CPU keeps the page.
+            // Uploaded later; until then the tile isn't the newer copy for sub-pages just taken this flush.
             Unit* u = unit_of(up.key);
             if (u->flags & UNIT_TAKEN) {
-                u->flags &= ~UNIT_TAKEN;
-                mem_give_pages((const void*)u->va, MEM_PAGE_SIZE);
+                u16 give_mask = (u16)(u->taken_4k & up.upload_mask);
+                if (give_mask) {
+                    u->taken_4k &= (u16)~give_mask;
+                    if (!u->taken_4k)
+                        u->flags &= ~UNIT_TAKEN;
+                    give_subpages(u->va, give_mask);
+                }
             }
             u->flags |= UNIT_DIRTY;
             list_unit(u, up.key);
@@ -1929,12 +2089,15 @@ static void release_unit(Unit* u, u64 key) {
     if (u->flags & UNIT_TAKEN) {
         // Given back where it shows now. A frame shown nowhere stays taken until it is mapped and touched
         // again: on_taken then finds no tile and gives it back.
+        u16 mask = u->taken_4k ? u->taken_4k : 0xFFFFu;
         u64 va = (key & FRAME_KEY) ? frame_address(key) : u->va;
         if (va)
-            mem_give_pages((const void*)va, MEM_PAGE_SIZE);
+            give_subpages(va, mask);
     }
     free_unit_tile(u);
     u->flags &= UNIT_LISTED; // a listed key finds nothing to do
+    u->write_4k = 0;
+    u->taken_4k = 0;
     if (key & FRAME_KEY)
         u->va = 0; // found again where it shows once it gets a tile again
 }
@@ -1998,8 +2161,17 @@ static void review_returns() {
                 g_pt.returns.items[kept++] = r; // waiting for the work that may write it, or for its copy
                 continue;
             }
-            if (u8* host = host_page(u, r.key, true))
-                memcpy(host, g_pt.return_mapped + (u64)r.slot * GPU_TILE_SIZE, GPU_TILE_SIZE);
+            if (u8* host = host_page(u, r.key, true)) {
+                const u8* src = g_pt.return_mapped + (u64)r.slot * GPU_TILE_SIZE;
+                u16 mask = u->taken_4k ? u->taken_4k : 0xFFFFu;
+                if (mask == 0xFFFFu) {
+                    memcpy(host, src, GPU_TILE_SIZE);
+                } else {
+                    for (u32 hp = 0; hp < 16; hp++)
+                        if (mask & (1u << hp))
+                            memcpy(host + hp * 4096, src + hp * 4096, 4096);
+                }
+            }
             g_pt.returned++;
         }
         release_unit(u, r.key);
@@ -2410,18 +2582,23 @@ bool gpu_page_tables_route(u64 address) {
 // changed take its value unless title memory changed meanwhile, which only a GPU write through a window can
 // do while the page is taken (the CPU waits for it, devices fail on it), and that write is the newer one.
 // Each dword is replaced atomically, so a write landing during the merge isn't lost either.
-static void merge_copied_back(volatile LONG* host, const u32* before, const u32* copy) {
-    const u64* b64 = (const u64*)before;
-    const u64* c64 = (const u64*)copy;
-    for (u32 q = 0; q < GPU_TILE_SIZE / 8; q++) {
-        if (b64[q] == c64[q])
+static void merge_copied_back(volatile LONG* host, const u32* before, const u32* copy, u16 mask_4k) {
+    for (u32 hp = 0; hp < 16; hp++) {
+        if (!(mask_4k & (1u << hp)))
             continue;
-        u32 i0 = q * 2;
-        if (copy[i0] != before[i0])
-            InterlockedCompareExchange(&host[i0], (LONG)copy[i0], (LONG)before[i0]);
-        u32 i1 = i0 + 1;
-        if (copy[i1] != before[i1])
-            InterlockedCompareExchange(&host[i1], (LONG)copy[i1], (LONG)before[i1]);
+        u32 base_q = hp * (4096 / 8);
+        const u64* b64 = (const u64*)before + base_q;
+        const u64* c64 = (const u64*)copy + base_q;
+        for (u32 q = 0; q < 4096 / 8; q++) {
+            if (b64[q] == c64[q])
+                continue;
+            u32 i0 = (base_q + q) * 2;
+            if (copy[i0] != before[i0])
+                InterlockedCompareExchange(&host[i0], (LONG)copy[i0], (LONG)before[i0]);
+            u32 i1 = i0 + 1;
+            if (copy[i1] != before[i1])
+                InterlockedCompareExchange(&host[i1], (LONG)copy[i1], (LONG)before[i1]);
+        }
     }
 }
 
@@ -2509,10 +2686,12 @@ static void on_taken(const void* addr) {
     u8* host = host_page(u, key, true);
     if (!begin_list(g_pt.download)) {
         LOG_E("gpu", "a GPU-written page at 0x%llx can't be copied back; the CPU reads it as it was", va);
+        u16 give_mask = u->taken_4k ? u->taken_4k : 0xFFFFu;
         u->flags &= ~UNIT_TAKEN;
+        u->taken_4k = 0;
         drop_snapshot(u);
         list_unit(u, key);
-        mem_give_pages((const void*)va, MEM_PAGE_SIZE);
+        give_subpages(va, give_mask);
         ReleaseSRWLockExclusive(&g_pt.lock);
         ReleaseSRWLockExclusive(&g_pt.download_lock);
         return;
@@ -2530,16 +2709,21 @@ static void on_taken(const void* addr) {
     // (no take point), then the page would go back to the CPU without that work's writes.
     gpu_queue_wait(g_pt.slot, sub);
     u = unit_of(key);
+    u16 give_mask = 0xFFFFu;
     if (u && u->tile == tile && (u->flags & UNIT_TAKEN)) {
+        u16 taken_mask = u->taken_4k ? u->taken_4k : 0xFFFFu;
+        give_mask = taken_mask;
         u8* cur_host = host ? host_page(u, key, false) : nullptr;
         if (cur_host) {
-            merge_copied_back((volatile LONG*)cur_host, s_download_before, (const u32*)g_pt.readback_mapped);
+            merge_copied_back((volatile LONG*)cur_host, s_download_before, (const u32*)g_pt.readback_mapped,
+                              taken_mask);
             if (u32* snapshot = unit_snapshot(u))
                 memcpy(snapshot, g_pt.readback_mapped, GPU_TILE_SIZE);
         } else {
             drop_snapshot(u);
         }
         u->flags &= ~UNIT_TAKEN;
+        u->taken_4k = 0;
         list_unit(u, key); // taken again at the next submission
         u32 dl_route = (u->flags & UNIT_ROUTE_MASK) >> UNIT_ROUTE_SHIFT;
         g_pt.counters.downloads++;
@@ -2547,7 +2731,7 @@ static void on_taken(const void* addr) {
         hot_note(g_pt.hot_dl, va, key, dl_route, fault_wait_ms);
     }
     if (!u || !(u->flags & UNIT_TAKEN))
-        mem_give_pages((const void*)va, MEM_PAGE_SIZE);
+        give_subpages(va, give_mask);
     ReleaseSRWLockExclusive(&g_pt.lock);
     ReleaseSRWLockExclusive(&g_pt.download_lock);
 }
