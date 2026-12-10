@@ -760,7 +760,8 @@ static bool fl0x3_bound_coherent_alias(u64 address, u64 size) {
     return has_coherent_alias;
 }
 
-static bool prefers_window_ex(u64 address, u64 size, u32* miss_reason, bool* out_bound_only = nullptr) {
+static bool prefers_window_ex(u64 address, u64 size, u32* miss_reason, bool* out_bound_only = nullptr,
+                              bool for_read = false) {
     if (out_bound_only)
         *out_bound_only = false;
     u32 reason = ROUTE_UNBOUND;
@@ -772,7 +773,7 @@ static bool prefers_window_ex(u64 address, u64 size, u32* miss_reason, bool* out
             return false;
         }
         if (!(range.flags & MEM_RANGE_CPU_ACCESS)) {
-            if ((range.flags & MEM_RANGE_PLACEHOLDER) && !(range.flags & MEM_RANGE_GPU_LOCAL) &&
+            if (!for_read && (range.flags & MEM_RANGE_PLACEHOLDER) && !(range.flags & MEM_RANGE_GPU_LOCAL) &&
                 fl0x3_bound_coherent_alias(address, size)) {
                 if (out_bound_only)
                     *out_bound_only = true;
@@ -786,7 +787,8 @@ static bool prefers_window_ex(u64 address, u64 size, u32* miss_reason, bool* out
             // Virtual sections with GPU_LOCAL (write-combined dynamic/shared pools) already have a
             // separate host section view (`s->host`). Serving them via page-table tiles causes heavy
             // CPU/GPU ping-pong readbacks (`on_taken`) when the title reads or rewrites them. Route
-            // committed or lazily-committed sections to GPU windows; keep reserve-only sections with
+            // committed or lazily-committed sections to GPU windows (for reads as well as writes, since
+            // titles mix reads and writes within the same dynamic pool); keep reserve-only sections with
             // uncommitted holes (and placeholder ranges) on page tables so OpenExistingHeapFromAddress1
             // never sees uncommitted pages.
             if ((range.flags & MEM_RANGE_SECTION) &&
@@ -800,8 +802,19 @@ static bool prefers_window_ex(u64 address, u64 size, u32* miss_reason, bool* out
         if (!(range.flags & MEM_RANGE_PLACEHOLDER))
             return true;
         u64 pfn = MEM_INVALID_PFN;
-        if (mem_frames_at((const void*)va, 1, &pfn) && pfn != MEM_INVALID_PFN && mem_physical_bound(pfn))
-            return true;
+        if (mem_frames_at((const void*)va, 1, &pfn) && pfn != MEM_INVALID_PFN) {
+            u8* host = mem_physical_bound_ptr(pfn);
+            if (host) {
+                if (!for_read)
+                    return true;
+                u32 chunk;
+                u64 chunk_off;
+                if (mem_linear_location(host, &chunk, &chunk_off) &&
+                    (gpu_window_chunk_open(chunk) || chunk == 0))
+                    return true;
+                reason = ROUTE_OTHER;
+            }
+        }
     }
     if (miss_reason)
         *miss_reason = reason;
@@ -872,14 +885,13 @@ static bool translate(u64 address, u64 size, GpuAccess access, GpuAddress* out, 
     any_tiled = ok && (any_tiled || range_tiled(address, size));
     u32 miss_reason = ROUTE_OTHER;
     bool bound_only = false;
-    // Memory the CPU uses is windowed where the GPU writes it: GPU writes land in title memory, coherent
-    // with the CPU, where tiles would have every CPU access after them copy the page back (and wait for the
-    // work that wrote it). Where the GPU only reads it, tiles: reads of video memory instead of system
-    // memory across the bus, which leave the GPU waiting on memory most of the time; CPU writes go up at
-    // the next submission.
-    bool window_access = access == GPU_WRITE || reads_window;
-    bool prefer =
-        ok && !any_tiled && window_access && prefers_window_ex(address, size, &miss_reason, &bound_only);
+    // Memory the CPU uses is windowed for GPU writes, for virtual sections/non-placeholder allocations
+    // (where titles routinely mix reads and writes in the same dynamic pool), and for reads inside physical
+    // chunk 0 or already-open physical chunk windows (chunk 0 holds initial persistent CPU+GPU pools and
+    // opens a window at boot anyway). Reads of unopened chunks 1..N stay on VRAM tiles instead of pinning
+    // new 256 MiB chunk windows or streaming across the PCIe bus; CPU writes go up at submission.
+    bool for_read = access == GPU_READ && !reads_window;
+    bool prefer = ok && !any_tiled && prefers_window_ex(address, size, &miss_reason, &bound_only, for_read);
     if (ok && !any_tiled && (any_window || prefer)) {
         GpuAddress w;
         // Pages windowed already bind the rest of the access too: one window keeps every view of them
