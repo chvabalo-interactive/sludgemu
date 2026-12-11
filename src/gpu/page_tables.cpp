@@ -1041,21 +1041,41 @@ bool gpu_translate_reach(u64 address, u64 reach, GpuAccess access, GpuAddress* o
     if (!gpu_translate(address, 1, access, out))
         return false;
     u64 index = address >> PT_SEGMENT_SHIFT;
-    MemRange range;
-    if (reach <= 1 || out->buffer != g_pt.segments[index].buffer || !mem_query_range((const void*)address, &range))
+    if (reach <= 1 || out->buffer != g_pt.segments[index].buffer)
         return true; // a window reaches the rest of its block
-    u64 end = address + reach;
+    u64 segment_base = index << PT_SEGMENT_SHIFT;
+    u64 segment_end = segment_base + PT_SEGMENT_SIZE;
+    u64 want_end = address + reach;
+    if (want_end < address || want_end > segment_end)
+        want_end = segment_end;
+    const volatile u32* entries = g_pt.entries.segments[index];
+    u32 first = (u32)((address - segment_base) >> MEM_PAGE_SHIFT);
+    u32 last = (u32)((want_end - 1 - segment_base) >> MEM_PAGE_SHIFT);
+    // Fast lock-free scan: if every page in [address, want_end) up to the first windowed page is already
+    // ready for `access`, no page needs resolving and `out` already covers the segment tail without
+    // acquiring g_mem.range_lock (mem_query_range / prefers_window) or g_pt.lock.
+    bool all_ready = access == GPU_READ || page_ready_fast(entries[first], access);
+    for (u32 p = first + 1; all_ready && p <= last; p++) {
+        u32 entry = entries[p];
+        if ((entry & PT_ENTRY_VALUE) == PT_ENTRY_WINDOW)
+            break;
+        if (!page_ready_fast(entry, access))
+            all_ready = false;
+    }
+    if (all_ready)
+        return true;
+    MemRange range;
+    if (!mem_query_range((const void*)address, &range))
+        return true;
+    u64 end = want_end;
     u64 range_end = (u64)range.base + range.size;
-    u64 segment_end = (index << PT_SEGMENT_SHIFT) + PT_SEGMENT_SIZE;
     end = end < range_end ? end : range_end;
-    end = end < segment_end ? end : segment_end;
     // Pages windows serve stay theirs (views over them see title memory). So do pages not routed yet that
     // windows would serve (memory the CPU uses), past the first page's worth of bytes the access surely
     // reaches: the rest of the reach is a guess, and routing is for good, so tiles there would leave every
     // CPU access after a GPU write copying the page back.
     // `out->buffer == g_pt.segments[index].buffer` above guarantees segment `index` exists and its entry
     // array was published before `s.buffer` (never freed). `prefers_window` touches no `g_pt` state.
-    const volatile u32* entries = g_pt.entries.segments[index];
     for (u64 va = ALIGN_DOWN(address, MEM_PAGE_SIZE) + MEM_PAGE_SIZE; va < end; va += MEM_PAGE_SIZE) {
         u32 page = (u32)((va - (index << PT_SEGMENT_SHIFT)) >> MEM_PAGE_SHIFT);
         u32 entry = entries[page];

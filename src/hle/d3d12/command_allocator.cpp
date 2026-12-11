@@ -144,8 +144,9 @@ void* console_allocator_allocate(ConsoleCommandAllocator* self, u32 size, u32 al
 
 #define SCRATCH_BYTES            KiB(64)
 #define SCRATCH_ALIGNMENT        16
+#define SCRATCH_LARGE_MIN_BYTES  MiB(4)
 #define SCRATCH_POOL_MAX_BUFFERS 32u
-#define SCRATCH_POOL_MAX_BYTES   MiB(128)
+#define SCRATCH_POOL_MAX_BYTES   MiB(192)
 #define SCRATCH_POOL_IDLE_MS     10000u
 
 struct PooledScratch {
@@ -300,16 +301,22 @@ bool console_allocator_scratch(ConsoleCommandAllocator* self, u64 size, ID3D12Re
             self->scratch_used = 0;
             continue;
         }
-        u32 chunk_size = size > SCRATCH_BYTES ? (u32)ALIGN_UP(size, SCRATCH_BYTES) : SCRATCH_BYTES;
+        bool large = size > SCRATCH_BYTES || self->scratch_count > 0;
+        u32 chunk_size = SCRATCH_BYTES;
+        if (large) {
+            u64 aligned = ALIGN_UP(size, SCRATCH_BYTES);
+            u64 bucket = SCRATCH_LARGE_MIN_BYTES;
+            while (bucket < aligned && bucket < MiB(256))
+                bucket <<= 1;
+            chunk_size = (u32)(bucket >= aligned ? bucket : aligned);
+        }
         AllocatorScratch* grown =
             (AllocatorScratch*)realloc(self->scratch, (self->scratch_count + 1) * sizeof(AllocatorScratch));
         if (!grown)
             return false;
         self->scratch = grown;
         u32 actual_size = chunk_size;
-        ID3D12Resource* b = (chunk_size > SCRATCH_BYTES || self->scratch_count > 0)
-                                ? scratch_pool_take(chunk_size, &actual_size)
-                                : nullptr;
+        ID3D12Resource* b = large ? scratch_pool_take(chunk_size, &actual_size) : nullptr;
         if (!b) {
             b = scratch_buffer(chunk_size);
             if (!b)
