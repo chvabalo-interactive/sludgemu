@@ -955,12 +955,37 @@ static u32 collect_copy_runs(const u8* start_ptr, const u8** at_io, const u8* en
             if (seg_stop > stop)
                 seg_stop = stop;
             if (s->regions[r].pfn != REGION_PLACEHOLDER) {
-                if (!push_copy_run(runs, &run_count, cap, (u64)(at - start_ptr), (u64)(seg_stop - at),
-                                   COPY_RUN_COPY, false)) {
-                    full = true;
-                    break;
+                for (u32 pg = page; pg < seg_end && at < stop; pg++) {
+                    const u8* p_stop = s->info.base + ((u64)(pg + 1) << MEM_PAGE_SHIFT);
+                    if (p_stop > stop)
+                        p_stop = stop;
+                    u32 real = s->regions[r].pfn + (pg - s->regions[r].first_page);
+                    u32 id = g_mem.real_to_id[real];
+                    if (id == MEM_INVALID_PFN || !tracking_frame_taken(id)) {
+                        // Read through permanent frame memory (g_mem.linear) so a concurrent
+                        // mem_unmap_physical on this placeholder range cannot fault after locks drop.
+                        u64 page_off = (u64)(at - s->info.base) & (MEM_PAGE_SIZE - 1);
+                        u64 chunk = (u64)(p_stop - at);
+                        if (!push_copy_run(runs, &run_count, cap, (u64)(at - start_ptr), chunk,
+                                           COPY_RUN_FRAME, false, real_ptr(real) + page_off)) {
+                            full = true;
+                            break;
+                        }
+                        at = p_stop;
+                        direct_bytes += chunk;
+                        if (direct_bytes >= MiB(1)) {
+                            full = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    if (!push_copy_run(runs, &run_count, cap, (u64)(at - start_ptr), (u64)(p_stop - at),
+                                       COPY_RUN_COPY, false)) {
+                        full = true;
+                        break;
+                    }
+                    at = p_stop;
                 }
-                at = seg_stop;
                 page = seg_end;
                 continue;
             }
