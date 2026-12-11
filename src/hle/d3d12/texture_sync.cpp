@@ -543,7 +543,7 @@ static void trace_contents(const char* what, const SyncEntry& e) {
 
 // Detiled data per submission, and title memory staged for it apart (see Load): the rest waits for the
 // next one (a texture larger than this goes alone).
-#define UPLOAD_BUDGET MiB(128)
+#define UPLOAD_BUDGET MiB(32)
 
 bool texture_sync_tracks(const D3D12_RESOURCE_DESC1& desc) {
     const D3D12_RESOURCE_FLAGS written = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
@@ -750,7 +750,7 @@ static void log_sync_stats(const SyncReportSnapshot& s) {
     u64 d_dir_win = a.direct_win_loads - b.direct_win_loads;
     u64 d_plc_skip = a.placed_skipped - b.placed_skipped;
     LOG_I("d3d12",
-          "texture sync, last %.0f s: batches=%llu (cap64=%llu), loads=%llu (res=%llu lin=%llu subs=%llu), "
+          "texture sync, last %.0f s: batches=%llu (cap=%llu), loads=%llu (res=%llu lin=%llu subs=%llu), "
           "staged=%llu MiB direct=%llu MiB (dir_pt=%llu dir_win=%llu), plc_skip=%llu; "
           "marks_new(add/map/dev/wat/plc/mip/cpu=%llu/%llu/%llu/%llu/%llu/%llu/%llu); "
           "up_rsn(add/map/dev/wat/plc/mip/cpu=%llu/%llu/%llu/%llu/%llu/%llu/%llu)",
@@ -1675,16 +1675,16 @@ static bool unrestricted_copy_pitch() {
 }
 
 #define MAX_SUBRESOURCES 512
-#define MAX_UPLOADS      64
+#define MAX_UPLOADS      256
 
 // O(1) generation-stamped pointer set for keep_source() under g_sync.lock.
-#define SRC_SET_SLOTS 2048u
+#define SRC_SET_SLOTS 4096u
 static ID3D12Resource* s_src_keys[SRC_SET_SLOTS];
 static u32 s_src_gen[SRC_SET_SLOTS];
 static u32 s_src_epoch = 0;
 
 // O(N) generation-stamped pointer set for duplicate-texture checks under g_sync.lock.
-#define DUP_SET_SLOTS 512u
+#define DUP_SET_SLOTS 1024u
 static ID3D12Resource* s_dup_keys[DUP_SET_SLOTS];
 static u32 s_dup_gen[DUP_SET_SLOTS];
 static u32 s_dup_epoch = 0;
