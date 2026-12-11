@@ -2489,7 +2489,7 @@ static void mirror_heap_tables(ConsoleDescriptorHeap* heap, const ConsoleCommand
     bool can_skip_id = !relocated_only && heap->written != nullptr && heap->stripe_gen != nullptr &&
                        heap->stripe_count > 0 && heap->identity_count > 0 && heap->stride > 0;
 
-    MirrorWork stack_work[256];
+    MirrorWork stack_work[1024];
     MirrorWork* work = stack_work;
     u32 work_cap = ARRAY_COUNT(stack_work);
     u32 work_count = 0;

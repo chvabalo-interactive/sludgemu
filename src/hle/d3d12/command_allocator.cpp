@@ -144,15 +144,14 @@ void* console_allocator_allocate(ConsoleCommandAllocator* self, u32 size, u32 al
 
 #define SCRATCH_BYTES            KiB(64)
 #define SCRATCH_ALIGNMENT        16
-#define SCRATCH_POOL_MAX_BUFFERS 16u
-#define SCRATCH_POOL_MAX_BYTES   MiB(32)
-#define SCRATCH_POOL_IDLE_MS     5000u
+#define SCRATCH_POOL_MAX_BUFFERS 32u
+#define SCRATCH_POOL_MAX_BYTES   MiB(128)
+#define SCRATCH_POOL_IDLE_MS     10000u
 
 struct PooledScratch {
     ID3D12Resource* buffer;
     u32 size;
     u64 parked_ms;
-    GpuRetirePoint point;
 };
 
 static SRWLOCK g_scratch_pool_lock = SRWLOCK_INIT;
@@ -194,7 +193,7 @@ static ID3D12Resource* scratch_pool_take(u32 need, u32* actual_size) {
     u32 best = SCRATCH_POOL_MAX_BUFFERS;
     for (u32 i = 0; i < g_scratch_pool_count; i++) {
         const PooledScratch& e = g_scratch_pool[i];
-        if (e.size >= need && e.size <= max_size && gpu_retire_point_reached(e.point) &&
+        if (e.size >= need && e.size <= max_size &&
             (best == SCRATCH_POOL_MAX_BUFFERS || e.size < g_scratch_pool[best].size))
             best = i;
     }
@@ -217,8 +216,6 @@ static ID3D12Resource* scratch_pool_take(u32 need, u32* actual_size) {
 
 static void scratch_pool_return(const AllocatorScratch* chunks, u32 count) {
     u64 now = GetTickCount64();
-    GpuRetirePoint point = {};
-    gpu_retire_point(&point);
     u32 idx = 0;
     while (idx < count) {
         IUnknown* to_retire[64];
@@ -230,7 +227,7 @@ static void scratch_pool_return(const AllocatorScratch* chunks, u32 count) {
             const AllocatorScratch& c = chunks[idx++];
             if (c.size <= SCRATCH_POOL_MAX_BYTES && g_scratch_pool_count < SCRATCH_POOL_MAX_BUFFERS &&
                 g_scratch_pool_bytes + c.size <= SCRATCH_POOL_MAX_BYTES) {
-                g_scratch_pool[g_scratch_pool_count++] = {c.buffer, c.size, now, point};
+                g_scratch_pool[g_scratch_pool_count++] = {c.buffer, c.size, now};
                 g_scratch_pool_bytes += c.size;
                 InterlockedExchange(&g_scratch_pool_count_approx, (long)g_scratch_pool_count);
             } else {

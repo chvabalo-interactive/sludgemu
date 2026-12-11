@@ -51,7 +51,7 @@ static volatile u64* claim_slot(ConsoleFence* fence) {
                 break;
             }
             block->memory = memory;
-            g_blocks[b] = block;
+            InterlockedExchangePointer((void* volatile*)&g_blocks[b], block);
         }
         FenceBlock* block = g_blocks[b];
         for (u32 i = 0; i < FENCE_BLOCK_SLOTS; i++) {
@@ -77,15 +77,26 @@ static void release_slot(volatile u64* slot) {
 }
 
 ConsoleFence* console_fence_at(u64 address) {
-    ConsoleFence* fence = nullptr;
-    AcquireSRWLockShared(&g_fence_lock);
-    for (u32 b = 0; b < FENCE_MAX_BLOCKS && g_blocks[b]; b++) {
-        u64 base = (u64)g_blocks[b]->memory;
-        if (address >= base && address < base + FENCE_BLOCK_SIZE && address % sizeof(u64) == 0) {
-            fence = g_blocks[b]->owners[(address - base) / sizeof(u64)];
+    if (!address || address % sizeof(u64) != 0)
+        return nullptr;
+    // Fence blocks are append-only and never freed: check ranges lock-free first so counter addresses
+    // outside our fence blocks skip g_fence_lock completely.
+    u32 hit_block = FENCE_MAX_BLOCKS;
+    for (u32 b = 0; b < FENCE_MAX_BLOCKS; b++) {
+        FenceBlock* blk = *(FenceBlock* volatile*)&g_blocks[b];
+        if (!blk)
+            break;
+        u64 base = (u64)blk->memory;
+        if (address >= base && address < base + FENCE_BLOCK_SIZE) {
+            hit_block = b;
             break;
         }
     }
+    if (hit_block == FENCE_MAX_BLOCKS)
+        return nullptr;
+    AcquireSRWLockShared(&g_fence_lock);
+    FenceBlock* blk = g_blocks[hit_block];
+    ConsoleFence* fence = blk->owners[(address - (u64)blk->memory) / sizeof(u64)];
     ReleaseSRWLockShared(&g_fence_lock);
     return fence;
 }
@@ -127,30 +138,35 @@ ID3D12Fence* console_sync_fence(u64 address) {
         return fence->desktop;
     if (!address || address % sizeof(u64))
         return nullptr;
-    AcquireSRWLockShared(&g_fence_lock);
-    CounterFence* c = find_counter(address);
-    ID3D12Fence* fence = c && c->address == address ? c->fence : nullptr;
-    ReleaseSRWLockShared(&g_fence_lock);
-    if (fence)
-        return fence;
+    // Counter fences are permanent for the process lifetime and published via release store on
+    // `address` after `fence` is initialized, so steady-state lookups are lock-free.
+    for (u32 i = counter_hash(address), n = 0; n < COUNTER_CAPACITY;
+         i = (i + 1) & (COUNTER_CAPACITY - 1), n++) {
+        u64 a = (u64) * (const volatile LONG64*)&g_counters[i].address;
+        if (a == address)
+            return g_counters[i].fence;
+        if (a == 0)
+            break;
+    }
 
     // The counter's current value starts the fence; GPU-visible memory is mapped and readable. CPU
     // stores to it signal the fence while GPU work waits for it (console_counter_wait).
     u64 desktop;
     if (!console_translate_coherent(address, sizeof(u64), &desktop))
         return nullptr;
+    ID3D12Fence* fence = nullptr;
     AcquireSRWLockExclusive(&g_fence_lock);
-    c = find_counter(address);
+    CounterFence* c = find_counter(address);
     if (c && c->address == address) {
         fence = c->fence;
     } else if (c && g_counter_count < COUNTER_CAPACITY / 2) {
         if (SUCCEEDED(gpu_device()->CreateFence(*(volatile u64*)address, D3D12_FENCE_FLAG_NONE,
                                                 IID_PPV_ARGS(&fence)))) {
-            c->address = address;
             c->fence = fence;
             c->waited = 0;
             c->trapped = false;
             g_counter_count++;
+            InterlockedExchange64((volatile LONG64*)&c->address, (LONG64)address);
         }
     } else {
         LOG_W_ONCE("d3d12", "more than %u GPU counters; waits on 0x%llx are skipped", COUNTER_CAPACITY / 2,

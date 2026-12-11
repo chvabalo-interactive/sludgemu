@@ -256,10 +256,22 @@ static void unreserve_locked(ViewRecords* t, u32 index) {
 
 u64 view_records_acquire(ViewRecords* t, const ViewKey& key, u32 hash, u32* reserved) {
     *reserved = VIEW_RECORD_NONE;
-    // Across 256 shards, find() misses on the majority of calls: taking the exclusive lock once avoids a
-    // second lock roundtrip (shared -> unlock -> exclusive) on every miss.
-    AcquireSRWLockExclusive(&t->lock);
+    // Steady-state recording hits existing view records on the vast majority of calls: take the shared
+    // lock first so concurrent recording workers don't serialize on shard locks during cache hits.
+    AcquireSRWLockShared(&t->lock);
     u32 index = find(t, key, hash);
+    if (index != VIEW_RECORD_NONE) {
+        ViewRecord* r = view_record_at(t, index);
+        u64 gr = (u64)InterlockedIncrement64(&r->gen_refs);
+        touch(t, r);
+        u64 id = record_id(index, (u32)(gr >> 32));
+        ReleaseSRWLockShared(&t->lock);
+        return id;
+    }
+    ReleaseSRWLockShared(&t->lock);
+
+    AcquireSRWLockExclusive(&t->lock);
+    index = find(t, key, hash);
     if (index != VIEW_RECORD_NONE) {
         ViewRecord* r = view_record_at(t, index);
         u64 gr = (u64)InterlockedIncrement64(&r->gen_refs);
