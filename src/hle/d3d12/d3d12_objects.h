@@ -563,6 +563,7 @@ struct ConsoleResource {
     u32 swizzle;                  // cached placed_target_swizzle(desc) for non-buffer resources
     struct SyncEntry* sync_entry; // owned under g_sync.lock (texture_sync.cpp)
     ConsoleResource* placed_next; // intrusive hash chain under g_placed.lock (resource.cpp)
+    volatile u64 placed_used_ms; // last console_placed_texture hit/creation tick (cache eviction order)
     bool placed_listed;           // in that table: textures of placed views, and the title's sampled textures
     // Lock-free seqlock cache for buffer desktop translations (console_resource_desktop).
     volatile u32 buf_cache_seq; // odd while writing, even (non-zero) when published
@@ -846,6 +847,10 @@ void console_descriptor_copy_records(const DescriptorSlot& dest, const Descripto
 // Ages view records (frees those nothing used for a while); cheap when there is nothing to do. Called
 // with each submission, with no lock held.
 void console_descriptor_tick();
+
+// Kills every view record keeping one of `resources` alive (slots resolve to null views; payloads drop
+// with the dead-record pass). For placed-view cache reclamation under memory pressure.
+void descriptor_records_forget_keepers(ConsoleResource** resources, u32 count);
 
 struct ConsoleQueryHeap {
     ConsoleObjectHeader header;

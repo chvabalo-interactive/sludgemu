@@ -1474,6 +1474,17 @@ void console_descriptor_tick() {
     ReleaseSRWLockExclusive(&g_desc_tick_lock);
 }
 
+void descriptor_records_forget_keepers(ConsoleResource** resources, u32 count) {
+    if (!count)
+        return;
+    u64 keepers[256];
+    u32 n = count > ARRAY_COUNT(keepers) ? ARRAY_COUNT(keepers) : count;
+    for (u32 i = 0; i != n; i++)
+        keepers[i] = (u64)resources[i];
+    for (u32 s = 0; s != RESOURCE_RECORD_SHARDS; s++)
+        view_records_kill_keepers(&g_resource_records[s].records, keepers, n);
+}
+
 // --- descriptor shadow ---------------------------------------------------------------------------------
 
 // A descriptor shadow buffer of `bytes`, mapped for good (upload heap memory is write-combined: written,
@@ -1901,6 +1912,12 @@ static bool mirror_record_view(ConsoleDescriptorHeap* heap, u32 slot, u32 deskto
         return false;
     }
     const ViewRecord* r = view_records_use(&t->records, raw_id); // keeps it alive while copies use it
+    if (r && r->state == VIEW_RECORD_LIVE && r->key.keeper) {
+        // Placed-cache LRU: a mirrored bind is a use of the kept texture, hot or not by creation.
+        ConsoleResource* kept = (ConsoleResource*)(uintptr_t)r->key.keeper;
+        if (kept->placed_view)
+            kept->placed_used_ms = GetTickCount64();
+    }
     if (same) {
         u64 cur_shown = (heap->shown && desktop_index < heap->visible_count)
                             ? *(const volatile u64*)&heap->shown[desktop_index]

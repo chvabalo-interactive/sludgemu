@@ -449,8 +449,37 @@ static void test_generation_aba_and_release_guard() {
     view_records_free(&t);
 }
 
+static void test_kill_keepers() {
+    ViewRecords t;
+    view_records_init(&t);
+    u64 now = 1000;
+    CHECK(view_records_tick(&t, now));
+    ViewKey a = key_of(1), b = key_of(2);
+    u64 ia = make(&t, a), ib = make(&t, b);
+    view_records_release(&t, ia); // unreferenced and pending-listed: the orphan path must not kill it twice
+    u64 keepers[1] = {a.keeper};
+    CHECK(view_records_kill_keepers(&t, keepers, 1) == 1);
+    CHECK(view_records_use(&t, ia) == nullptr);
+    CHECK(view_records_use(&t, ib) != nullptr);
+    CHECK(view_records_kill_keepers(&t, keepers, 1) == 0);
+    for (u32 e = 0; e != VIEW_RECORD_GRACE_EPOCHS + 2; e++) {
+        now += VIEW_RECORD_EPOCH_MS;
+        view_records_tick(&t, now);
+    }
+    u32 dead[8];
+    u32 n = view_records_take_dead(&t, dead, ARRAY_COUNT(dead));
+    CHECK(n == 1 && view_record_index(dead[0]) == view_record_index(ia));
+    CHECK(view_records_take_dead(&t, dead, ARRAY_COUNT(dead)) == 0);
+    view_records_recycle(&t, dead, n);
+    u64 keepers_b[1] = {b.keeper};
+    CHECK(view_records_kill_keepers(&t, keepers_b, 1) == 1); // referenced records die too when forced
+    CHECK(view_records_use(&t, ib) == nullptr);
+    view_records_free(&t);
+}
+
 void test_view_records() {
     test_key_descriptions();
+    test_kill_keepers();
     test_dedup_and_references();
     test_add_ref_n();
     test_generation_aba_and_release_guard();

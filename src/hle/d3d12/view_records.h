@@ -184,3 +184,8 @@ inline bool view_records_has_dead(const ViewRecords* t) {
 // keys stay readable until view_records_recycle hands them back, after the caller released the payloads.
 u32 view_records_take_dead(ViewRecords* t, u32* out, u32 max);
 void view_records_recycle(ViewRecords* t, const u32* indices, u32 count);
+
+// Kills every live record whose key keeps one of `keepers` (forced, references or not): slots naming
+// them resolve to null views from now on, and their payloads drop with the usual dead-record pass one
+// epoch later. The cache-reclamation path for kept textures under memory pressure.
+u32 view_records_kill_keepers(ViewRecords* t, const u64* keepers, u32 count);

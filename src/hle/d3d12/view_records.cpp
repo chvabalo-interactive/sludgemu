@@ -438,6 +438,8 @@ const ViewRecord* view_records_use(ViewRecords* t, u64 id) {
 // Takes the record out of its hash chain and gives it a new generation. Under the exclusive lock.
 static void kill(ViewRecords* t, u32 index) {
     ViewRecord* r = view_record_at(t, index);
+    if (r->state != VIEW_RECORD_LIVE)
+        return; // already dead (forced kill raced the orphan list): unlinking again corrupts chains
     u32* link = &t->buckets[r->hash & t->bucket_mask];
     while (*link != index)
         link = &view_record_at(t, *link)->next;
@@ -479,6 +481,10 @@ bool view_records_tick(ViewRecords* t, u64 now_ms) {
     for (u32 i = 0; i < t->orphan_count; i++) {
         u32 index = t->orphans[i];
         ViewRecord* r = view_record_at(t, index);
+        if (r->state != VIEW_RECORD_LIVE) { // killed by view_records_kill_keepers since it was listed
+            InterlockedExchange(&r->listed, 0);
+            continue;
+        }
         if (view_record_refs(r) > 0) {
             // Taken again: unlisted, so its next last release lists it again. One released meanwhile found
             // it still listed and left it here: it stays (relisted) unless a release since pushed it anew.
@@ -529,4 +535,31 @@ void view_records_recycle(ViewRecords* t, const u32* indices, u32 count) {
     for (u32 i = 0; i < count; i++)
         unreserve_locked(t, indices[i]);
     ReleaseSRWLockExclusive(&t->lock);
+}
+
+u32 view_records_kill_keepers(ViewRecords* t, const u64* keepers, u32 count) {
+    if (!count)
+        return 0;
+    AcquireSRWLockExclusive(&t->lock);
+    u32 killed = 0;
+    u32 handed_out = t->count;
+    for (u32 i = 0; i != handed_out; i++) {
+        ViewRecord* r = view_record_at(t, i);
+        if (r->state != VIEW_RECORD_LIVE || !r->key.keeper)
+            continue;
+        bool match = false;
+        for (u32 k = 0; k != count; k++) {
+            if (keepers[k] == r->key.keeper) {
+                match = true;
+                break;
+            }
+        }
+        if (match && push_index(&t->dead, &t->dead_count, &t->dead_capacity, i)) {
+            kill(t, i);
+            killed++;
+        }
+    }
+    update_dead_ready_locked(t);
+    ReleaseSRWLockExclusive(&t->lock);
+    return killed;
 }
