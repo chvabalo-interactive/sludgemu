@@ -27,6 +27,7 @@
 #include "gpu/address_directory.h"
 #include "gpu/frame_dump.h"
 #include "gpu/gpu.h"
+#include "gpu/gpu_window.h"
 #include "gpu/shader_programs.h"
 #include "hle/d3d12/barriers.h"
 #include "hle/d3d12/command_fixups.h"
@@ -142,10 +143,56 @@ ID3D12Resource* list_buffer_range(void* console_resource, u64 at, u64 size, GpuA
     return a.buffer;
 }
 
+static bool list_window_address(ConsoleCommandList* self, u64 address, u64 size, u64* out) {
+    u64 need = size ? size : 1;
+    if (!gpu_page_tables_is_window(address, need))
+        return false;
+    u32 wg = gpu_window_generation();
+    for (u32 k = 0; k < self->win_cache_count; k++) {
+        ConsoleCommandList::WindowSpan& e = self->win_cache[k];
+        if (e.gen == wg && address >= e.base && address <= e.end && need <= e.end - address) {
+            *out = e.desktop_base + (address - e.base);
+            if (k > 0) {
+                ConsoleCommandList::WindowSpan tmp = e;
+                e = self->win_cache[0];
+                self->win_cache[0] = tmp;
+            }
+            return true;
+        }
+    }
+    GpuAddress w = {};
+    u64 wbase = 0, wend = 0;
+    if (!gpu_window_find_span(address, &w, &wbase, &wend))
+        return false;
+    if (w.buffer && !w.permanent)
+        w.buffer->Release();
+    if (gpu_window_generation() == wg && wend > wbase) {
+        u32 slot = self->win_cache_count < ARRAY_COUNT(self->win_cache)
+                       ? self->win_cache_count++
+                       : (self->win_cache_evict++ & (ARRAY_COUNT(self->win_cache) - 1));
+        ConsoleCommandList::WindowSpan ne = {wbase, wend, w.desktop_address - (address - wbase), wg};
+        self->win_cache[slot] = ne;
+        if (slot > 0) {
+            ConsoleCommandList::WindowSpan tmp = self->win_cache[slot];
+            self->win_cache[slot] = self->win_cache[0];
+            self->win_cache[0] = tmp;
+        }
+    }
+    if (need <= w.available) {
+        *out = w.desktop_address;
+        return true;
+    }
+    return false;
+}
+
 // Root descriptors and buffer views: title GPU addresses become desktop ones. Address 0 stays 0.
-static u64 desktop_address(u64 address, u64 size, GpuAccess access) {
+u64 list_translate_address(ConsoleCommandList* self, u64 address, u64 size, GpuAccess access) {
+    if (!address)
+        return 0;
     u64 out = 0;
-    if (address && !console_translate_gpu_address(address, size ? size : 1, access, &out))
+    if (list_window_address(self, address, size, &out))
+        return out;
+    if (!console_translate_gpu_address(address, size ? size : 1, access, &out))
         LOG_W_ONCE("d3d12", "GPU address 0x%llx is outside GPU-visible memory", address);
     return out;
 }
@@ -177,10 +224,13 @@ static void on_root_view_mapping_changed(const u8*, u64) {
     InterlockedIncrement(&g_root_view_epoch);
 }
 
-static u64 root_address(u64 address, u64 reach, GpuAccess access) {
+static u64 root_address(ConsoleCommandList* self, u64 address, u64 reach, GpuAccess access) {
     GpuAddress a;
     if (!address)
         return 0;
+    u64 desk = 0;
+    if (list_window_address(self, address, 1, &desk))
+        return desk;
     volatile u64* cached = nullptr;
     u64 base_key = 0;
     u64 need_flags = 0;
@@ -1122,7 +1172,7 @@ static void WINAPI list_set_graphics_root_32bit_constants(ConsoleCommandList* se
 
 static void WINAPI list_set_compute_root_cbv(ConsoleCommandList* self, UINT index, UINT64 address) {
     u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
-    u64 a = root_address(address, ROOT_CBV_REACH, GPU_READ);
+    u64 a = root_address(self, address, ROOT_CBV_REACH, GPU_READ);
     record_root_arg(self, false, index, ROOT_ARG_CBV, a);
     if (t0) {
         self->prof_ticks[CL_PROF_ROOT_ADDR] += prof_now_qpc() - t0;
@@ -1132,7 +1182,7 @@ static void WINAPI list_set_compute_root_cbv(ConsoleCommandList* self, UINT inde
 
 static void WINAPI list_set_graphics_root_cbv(ConsoleCommandList* self, UINT index, UINT64 address) {
     u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
-    u64 a = root_address(address, ROOT_CBV_REACH, GPU_READ);
+    u64 a = root_address(self, address, ROOT_CBV_REACH, GPU_READ);
     record_root_arg(self, true, index, ROOT_ARG_CBV, a);
     if (t0) {
         self->prof_ticks[CL_PROF_ROOT_ADDR] += prof_now_qpc() - t0;
@@ -1142,7 +1192,7 @@ static void WINAPI list_set_graphics_root_cbv(ConsoleCommandList* self, UINT ind
 
 static void WINAPI list_set_compute_root_srv(ConsoleCommandList* self, UINT index, UINT64 address) {
     u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
-    u64 a = root_address(address, ROOT_VIEW_REACH, GPU_READ);
+    u64 a = root_address(self, address, ROOT_VIEW_REACH, GPU_READ);
     record_root_arg(self, false, index, ROOT_ARG_SRV, a);
     if (t0) {
         self->prof_ticks[CL_PROF_ROOT_ADDR] += prof_now_qpc() - t0;
@@ -1152,7 +1202,7 @@ static void WINAPI list_set_compute_root_srv(ConsoleCommandList* self, UINT inde
 
 static void WINAPI list_set_graphics_root_srv(ConsoleCommandList* self, UINT index, UINT64 address) {
     u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
-    u64 a = root_address(address, ROOT_VIEW_REACH, GPU_READ);
+    u64 a = root_address(self, address, ROOT_VIEW_REACH, GPU_READ);
     record_root_arg(self, true, index, ROOT_ARG_SRV, a);
     if (t0) {
         self->prof_ticks[CL_PROF_ROOT_ADDR] += prof_now_qpc() - t0;
@@ -1162,7 +1212,7 @@ static void WINAPI list_set_graphics_root_srv(ConsoleCommandList* self, UINT ind
 
 static void WINAPI list_set_compute_root_uav(ConsoleCommandList* self, UINT index, UINT64 address) {
     u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
-    u64 a = root_address(address, ROOT_VIEW_REACH, GPU_WRITE);
+    u64 a = root_address(self, address, ROOT_VIEW_REACH, GPU_WRITE);
     record_root_arg(self, false, index, ROOT_ARG_UAV, a);
     if (t0) {
         self->prof_ticks[CL_PROF_ROOT_ADDR] += prof_now_qpc() - t0;
@@ -1172,7 +1222,7 @@ static void WINAPI list_set_compute_root_uav(ConsoleCommandList* self, UINT inde
 
 static void WINAPI list_set_graphics_root_uav(ConsoleCommandList* self, UINT index, UINT64 address) {
     u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
-    u64 a = root_address(address, ROOT_VIEW_REACH, GPU_WRITE);
+    u64 a = root_address(self, address, ROOT_VIEW_REACH, GPU_WRITE);
     record_root_arg(self, true, index, ROOT_ARG_UAV, a);
     if (t0) {
         self->prof_ticks[CL_PROF_ROOT_ADDR] += prof_now_qpc() - t0;
@@ -1200,7 +1250,8 @@ static void WINAPI list_ia_set_index_buffer(ConsoleCommandList* self, const D3D1
         self->desktop->IASetIndexBuffer(nullptr);
     } else {
         s.index_buffer = *view;
-        s.index_buffer.BufferLocation = desktop_address(view->BufferLocation, view->SizeInBytes, GPU_READ);
+        s.index_buffer.BufferLocation =
+            list_translate_address(self, view->BufferLocation, view->SizeInBytes, GPU_READ);
         self->desktop->IASetIndexBuffer(&s.index_buffer);
     }
     if (t0) {
@@ -1221,7 +1272,7 @@ static void WINAPI list_ia_set_vertex_buffers(ConsoleCommandList* self, UINT sta
         D3D12_VERTEX_BUFFER_VIEW& v = s.vertex_buffers[start + i];
         if (views) {
             v = views[i];
-            v.BufferLocation = desktop_address(v.BufferLocation, v.SizeInBytes, GPU_READ);
+            v.BufferLocation = list_translate_address(self, v.BufferLocation, v.SizeInBytes, GPU_READ);
             s.vertex_buffer_mask |= 1u << (start + i);
         } else {
             v = {};

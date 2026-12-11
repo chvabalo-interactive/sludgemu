@@ -280,10 +280,9 @@ static void WINAPI list_draw_indexed_x(ConsoleCommandList* self, UINT64 index_bu
     if (!prepare(self, true))
         return;
     u32 index_size = format == DXGI_FORMAT_R32_UINT ? 4 : 2;
-    GpuAddress a;
     D3D12_INDEX_BUFFER_VIEW view;
     view.SizeInBytes = (first_index + indices) * index_size;
-    view.BufferLocation = translate(index_buffer, view.SizeInBytes, GPU_READ, &a);
+    view.BufferLocation = list_translate_address(self, index_buffer, view.SizeInBytes, GPU_READ);
     view.Format = format;
     self->desktop->IASetIndexBuffer(&view);
     emit_pipeline_marker(self, self->desktop, "GFXX", self->state.pipeline, indices, 1, 0, false);

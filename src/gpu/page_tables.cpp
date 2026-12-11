@@ -1060,8 +1060,8 @@ bool gpu_translate_reach(u64 address, u64 reach, GpuAccess access, GpuAddress* o
         u32 page = (u32)((va - (index << PT_SEGMENT_SHIFT)) >> MEM_PAGE_SHIFT);
         u32 entry = entries[page];
         // Pages tiled for reading that windows would serve for writes are the CPU's too: the guessed
-        // reach doesn't make them written by the GPU.
-        bool cpu_read_tile = entry && (entry & PT_ENTRY_VALUE) != PT_ENTRY_WINDOW &&
+        // reach doesn't make them written by the GPU (only relevant for write views).
+        bool cpu_read_tile = access == GPU_WRITE && entry && (entry & PT_ENTRY_VALUE) != PT_ENTRY_WINDOW &&
                              !(entry & PT_ENTRY_WRITABLE) && prefers_window(va, 1);
         if ((entry & PT_ENTRY_VALUE) == PT_ENTRY_WINDOW || cpu_read_tile ||
             (!entry && va >= address + MEM_PAGE_SIZE && prefers_window(va, 1))) {

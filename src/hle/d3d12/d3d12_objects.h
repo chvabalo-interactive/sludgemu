@@ -449,6 +449,16 @@ struct ConsoleCommandList {
     } table_seen[LIST_TABLE_SEEN_CAP];
     u32 table_seen_gen;
     u32 relocation_gen;
+    // Per-list GPU window span cache keyed by gpu_window_generation(): avoids g_windows.lock + binary search
+    // on repeated windowed root descriptors, vertex/index buffers, and DrawIndexedX calls.
+    struct WindowSpan {
+        u64 base;
+        u64 end;
+        u64 desktop_base;
+        u32 gen;
+    } win_cache[8];
+    u32 win_cache_count;
+    u32 win_cache_evict;
     // The last user data built has a table with no shader-visible place: the work using it is skipped.
     bool table_unplaced;
     u32 reset_count;

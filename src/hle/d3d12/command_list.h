@@ -23,6 +23,9 @@ void list_emit_user_data(ID3D12GraphicsCommandList8* list, bool graphics, const 
 void list_flush_user_data(ConsoleCommandList* self, bool graphics);
 bool list_cpu_descriptor(u64 handle, u32 count, D3D12_CPU_DESCRIPTOR_HANDLE* out);
 
+// Translates a title GPU address range to a desktop GPU virtual address using the list's window span cache.
+u64 list_translate_address(ConsoleCommandList* list, u64 address, u64 size, GpuAccess access);
+
 // The desktop resource behind a console resource and where the console resource starts in it.
 ID3D12Resource* list_resource(void* console_resource, u64* offset, GpuAccess access);
 // Translates [`at`, `at` + `size`) of a console buffer for `access`, setting `*out_offset` to the byte
