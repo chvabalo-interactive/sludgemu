@@ -552,7 +552,7 @@ static volatile long g_sync_written_in_flight = 0;
 
 // Persistent worker pool for parallelizing large written-descriptor mirror passes across the 64
 // 512-slot striped HeapSlotLocks (4 stripes per 64 KiB HEAP_WATCH_CHUNK).
-#define DESC_SYNC_WORKERS 6u
+#define DESC_SYNC_WORKERS 4u
 #define DESC_SYNC_PAR_MIN 8u // minimum 512-slot stripes (= 2 dirty 64 KiB watch chunks)
 
 struct DescSyncScratch {
@@ -571,6 +571,7 @@ struct DescSyncPool {
     u32 count;
     u32 generation;
     volatile long next_idx;
+    u32 pending_wake;
     u32 active_workers;
     u32 worker_count;
 };
@@ -616,9 +617,10 @@ static DWORD WINAPI desc_sync_worker_proc(LPVOID param) {
     u32 seen_gen = 0;
     for (;;) {
         AcquireSRWLockExclusive(&g_desc_sync_pool.lock);
-        while (g_desc_sync_pool.generation == seen_gen)
+        while (g_desc_sync_pool.generation == seen_gen || g_desc_sync_pool.pending_wake == 0)
             SleepConditionVariableSRW(&g_desc_sync_pool.cv_work, &g_desc_sync_pool.lock, INFINITE, 0);
         seen_gen = g_desc_sync_pool.generation;
+        g_desc_sync_pool.pending_wake--;
         ConsoleDescriptorHeap* heap = g_desc_sync_pool.heap;
         const u32* stripes = g_desc_sync_pool.stripes;
         u32 count = g_desc_sync_pool.count;
@@ -715,14 +717,23 @@ void console_descriptor_sync_written() {
                 }
             }
             if (stripe_n >= DESC_SYNC_PAR_MIN && g_desc_sync_pool.worker_count > 0) {
+                u32 want = (stripe_n / 4u) > 1u ? (stripe_n / 4u) - 1u : 1u;
+                if (want > g_desc_sync_pool.worker_count)
+                    want = g_desc_sync_pool.worker_count;
                 AcquireSRWLockExclusive(&g_desc_sync_pool.lock);
                 g_desc_sync_pool.heap = heap;
                 g_desc_sync_pool.stripes = dirty_stripes;
                 g_desc_sync_pool.count = stripe_n;
                 g_desc_sync_pool.next_idx = 0;
-                g_desc_sync_pool.active_workers = g_desc_sync_pool.worker_count;
+                g_desc_sync_pool.pending_wake = want;
+                g_desc_sync_pool.active_workers = want;
                 g_desc_sync_pool.generation++;
-                WakeAllConditionVariable(&g_desc_sync_pool.cv_work);
+                if (want >= g_desc_sync_pool.worker_count) {
+                    WakeAllConditionVariable(&g_desc_sync_pool.cv_work);
+                } else {
+                    for (u32 w = 0; w < want; w++)
+                        WakeConditionVariable(&g_desc_sync_pool.cv_work);
+                }
                 ReleaseSRWLockExclusive(&g_desc_sync_pool.lock);
 
                 desc_sync_run_stripes(heap, dirty_stripes, stripe_n, &caller_scratch);
@@ -1366,10 +1377,22 @@ void console_descriptor_copy_records(const DescriptorSlot& dest, const Descripto
 // process), off the submitting threads; without it, submissions release a few rounds each.
 static SRWLOCK g_desc_tick_lock = SRWLOCK_INIT;
 static bool g_desc_tick_thread;
+// Monotonic upper bound (within 1 epoch during a tick sweep) of g_resource_records[*].records.epoch,
+// read once per mirror_range() so the unchanged FAST_REC skip avoids random 4 MiB shard cache misses.
+static volatile long g_resource_epoch_max = 0;
 
 static void tick_record_table(RecordTable* t, u64 now, u32 max_rounds, u32 budget_us, u64* budget_t0) {
     ViewRecords* records = &t->records;
-    view_records_tick(records, now);
+    if (view_records_tick(records, now) && t != &g_sampler_records) {
+        u32 ep = *(const volatile u32*)&records->epoch;
+        for (;;) {
+            long cur = g_resource_epoch_max;
+            if ((u32)cur >= ep)
+                break;
+            if (InterlockedCompareExchange(&g_resource_epoch_max, (long)ep, cur) == cur)
+                break;
+        }
+    }
     if (!view_records_has_dead(records))
         return;
     if (budget_us && !*budget_t0)
@@ -2324,6 +2347,11 @@ static void mirror_range(ConsoleDescriptorHeap* heap, u32 first, u32 count, u32 
     u32 bytes = heap->stride < CONSOLE_DESCRIPTOR_SIZE_RESOURCE ? heap->stride
                                                                  : CONSOLE_DESCRIPTOR_SIZE_RESOURCE;
     u32 window_gen = gpu_window_generation();
+    const u32 fast_rec_epoch = heap->desktop_type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
+                                   ? (u32) * (const volatile long*)&g_resource_epoch_max
+                                   : (heap->desktop_type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
+                                          ? *(const volatile u32*)&g_sampler_records.records.epoch
+                                          : 0u);
     const bool fast_res = heap->stride == CONSOLE_DESCRIPTOR_SIZE_RESOURCE && heap->native != nullptr &&
                           heap->shadow_cpu != nullptr;
     DescriptorCopyBatch local_batch;
@@ -2364,9 +2392,7 @@ static void mirror_range(ConsoleDescriptorHeap* heap, u32 first, u32 count, u32 
                        ((tw = (u32)(q[0] >> 32)) & 0xFF) == (u32)heap->desktop_type &&
                        (tw & DESCRIPTOR_MARKER_RECORD)) {
                 if (seen->generation && seen_is_record(seen->records) && seen->address == q[1]) {
-                    u32 shard = (u32)((q[1] >> RECORD_SHARD_SHIFT) & (RESOURCE_RECORD_SHARDS - 1));
-                    u32 rec_epoch = *(const volatile u32*)&g_resource_records[shard].records.epoch;
-                    if (rec_epoch != 0 && seen->epoch != 0 && (u32)(rec_epoch - seen->epoch) < 8u &&
+                    if (fast_rec_epoch != 0 && seen->epoch != 0 && (u32)(fast_rec_epoch - seen->epoch) < 7u &&
                         ((tw & DESCRIPTOR_MARKER_IMAGE) || (seen->tail[0] == q[2] && seen->tail[1] == q[3])))
                         continue;
                 }
