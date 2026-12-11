@@ -770,6 +770,9 @@ void console_descriptor_mirror(ConsoleDescriptorHeap* heap, u32 first, u32 count
 
 // Mirrors a command list's noted descriptor tables together, sharing copy/show/window batches per heap.
 void console_descriptor_mirror_tables(const ConsoleCommandList::TableUse* tables, u32 count);
+// Pre-mirrors relocated tables (desktop_first != first) at command-list Close() on recording worker threads;
+// submission still runs console_descriptor_mirror_tables to pick up any post-Close descriptor writes.
+void console_descriptor_mirror_relocated_tables(const ConsoleCommandList::TableUse* tables, u32 count);
 
 // Where a table of `count` console slots from `first` is visible to shaders: the same index if the
 // heap shows it there, else room in the relocation ring (to be mirrored into) that `allocator`, the

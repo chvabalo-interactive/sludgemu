@@ -811,6 +811,8 @@ static HRESULT WINAPI list_close(ConsoleCommandList* self) {
     self->recording = false;
     list_end_indirect_batch(self);
     close_segment(self);
+    if (self->table_count)
+        console_descriptor_mirror_relocated_tables(self->tables, self->table_count);
     if (t0) {
         static const ProfStat k_cl_stats[CL_PROF_COUNT] = {
             PROF_CL_DRED_MARKER, PROF_CL_USER_DATA, PROF_CL_PIPELINE,  PROF_CL_BARRIER,

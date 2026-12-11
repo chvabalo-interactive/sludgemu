@@ -394,12 +394,15 @@ static ID3D12Resource* buffer_view_key(const BufferView& v, ShadowViewKind kind,
 }
 
 // Writes the desktop view of a title buffer view at `dest` directly without a ViewKey roundtrip.
-static void write_buffer_view(const BufferView& v, ShadowViewKind kind, D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+// Callers passing a pre-validated GpuAddress raw buffer (page-table segment or GPU window, guaranteed
+// BUFFER + ALLOW_UNORDERED_ACCESS) set `skip_desc_check = true` to avoid a per-CBV ID3D12Resource::GetDesc().
+static void write_buffer_view(const BufferView& v, ShadowViewKind kind, D3D12_CPU_DESCRIPTOR_HANDLE dest,
+                              bool skip_desc_check = false) {
     ID3D12Resource* res = v.buffer;
     DXGI_FORMAT format = res ? v.format : v.raw ? DXGI_FORMAT_R32_TYPELESS : NULL_VIEW_FORMAT;
     u64 first = res ? v.first_element : 0;
     u32 count = res ? v.element_count : 0;
-    if (res) {
+    if (res && !skip_desc_check) {
         D3D12_RESOURCE_DESC rdesc = res->GetDesc();
         bool ok = rdesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && count > 0;
         if (kind == SHADOW_VIEW_UAV && !(rdesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
@@ -869,10 +872,15 @@ void write_constant_buffer_view_translated(u64 address, u64 size, const GpuAddre
                                            D3D12_CPU_DESCRIPTOR_HANDLE dest) {
     BufferView v = {};
     v.raw = true;
+    const u64 max_raw = 1ull << D3D12_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP;
     if (address && size >= 4 && size / 4 <= 0xFFFFFFFFu &&
-        fill_raw_buffer_view(address, translated.offset, (size / 4) * 4, &v))
-        v.buffer = translated.buffer;
-    write_buffer_view(v, buffer_view_plan(SHADOW_VIEW_SRV, false, false).kind, dest);
+        fill_raw_buffer_view(address, translated.offset, (size / 4) * 4, &v)) {
+        u64 total_dwords = (translated.offset + translated.available) / 4;
+        if (v.element_count > 0 && v.element_count <= max_raw && v.first_element <= total_dwords &&
+            (u64)v.element_count <= total_dwords - v.first_element)
+            v.buffer = translated.buffer;
+    }
+    write_buffer_view(v, buffer_view_plan(SHADOW_VIEW_SRV, false, false).kind, dest, true);
 }
 
 // Titles copy descriptor memory to build tables, and a copy must keep the view as it was then, even
