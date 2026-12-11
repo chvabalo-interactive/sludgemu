@@ -35,12 +35,19 @@ void gpu_page_tables_init();
 // Translates title GPU addresses [address, address + size). Fails (logged) if the range isn't graphics
 // memory or reaches past a segment (accesses of up to 2 GiB always fit). Pages of the range not mapped
 // in the title read as zero, as for the console's GPU.
-bool gpu_translate(u64 address, u64 size, GpuAccess access, GpuAddress* out, bool* out_page_table = nullptr);
+// Ownership: a windowed route's private window carries the caller's own reference (see
+// gpu_window.h); Release it if !permanent once consumed. Page-table segment results are permanent.
+// `escape_window`: unaudited/raw VA publications (persistent state that cannot hold a window
+// reference): the windowed route additionally marks the window escaped atomically (retained until
+// mapping change). Tracked root/bundle paths leave it false and consume the lease into the segment.
+bool gpu_translate(u64 address, u64 size, GpuAccess access, GpuAddress* out, bool* out_page_table = nullptr,
+                   bool escape_window = false);
 
 // Translates an address whose access has no stated size (root descriptors): windows reach the rest of
 // their block anyway; through the page tables, the pages up to `reach` bytes on are mapped too, as far as
 // the title's range goes.
-bool gpu_translate_reach(u64 address, u64 reach, GpuAccess access, GpuAddress* out);
+bool gpu_translate_reach(u64 address, u64 reach, GpuAccess access, GpuAddress* out,
+                         bool escape_window = false);
 
 // Before a title submission on `queue`: maps pages translated since the last one and uploads what the
 // CPU wrote, on the page tables' own queue, which `queue` then waits for, and takes from the CPU the

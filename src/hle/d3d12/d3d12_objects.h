@@ -325,6 +325,14 @@ struct ListSegment {
     DeferredDispatch* deferred; // LIST_SYNC_DEFERRED: the dispatch (referenced)
     // Closed successfully: executing a list whose Close failed removes the device.
     bool closed;
+    // Strong references keeping baked desktop addresses valid until this segment's recording is
+    // reset/destroyed: private window buffers whose VAs were encoded into the segment (root
+    // descriptors, inherited bundle segments), and executed bundle desktop lists themselves.
+    // Released through gpu_retire by release_segment_refs.
+    IUnknown** refs;
+    u32 ref_count;
+    u32 ref_capacity;
+    bool captured; // bundles: a parent segment executed this recording; Reset must not reuse `list`
 };
 
 enum ClProfBucket : u32 {
@@ -459,6 +467,7 @@ struct ConsoleCommandList {
         u64 end;
         u64 desktop_base;
         u32 gen;
+        ID3D12Resource* buffer; // cache-held reference for private windows (nullptr when permanent)
     } win_cache[8];
     u32 win_cache_count;
     u32 win_cache_evict;
@@ -573,6 +582,7 @@ struct ConsoleResource {
     u32 buf_cache_demote_gen;
     bool buf_cache_writable;
     bool buf_cache_page_table;
+    bool buf_cache_leased; // buf_cache_res is a private window buffer whose lease the cache owns
 };
 
 void console_resource_init();

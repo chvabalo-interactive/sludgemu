@@ -872,15 +872,16 @@ static bool prefers_window(u64 address, u64 size) {
 }
 
 static bool translate(u64 address, u64 size, GpuAccess access, GpuAddress* out, bool* out_page_table,
-                      bool reads_window);
+                      bool reads_window, bool escape_window);
 
-bool gpu_translate(u64 address, u64 size, GpuAccess access, GpuAddress* out, bool* out_page_table) {
-    return translate(address, size, access, out, out_page_table, false);
+bool gpu_translate(u64 address, u64 size, GpuAccess access, GpuAddress* out, bool* out_page_table,
+                   bool escape_window) {
+    return translate(address, size, access, out, out_page_table, false, escape_window);
 }
 
 // `reads_window`: memory the CPU uses is windowed for reads too (see gpu_page_tables_route).
 static bool translate(u64 address, u64 size, GpuAccess access, GpuAddress* out, bool* out_page_table,
-                      bool reads_window) {
+                      bool reads_window, bool escape_window) {
     if (out_page_table)
         *out_page_table = false;
     size = size ? size : 1;
@@ -915,9 +916,15 @@ static bool translate(u64 address, u64 size, GpuAccess access, GpuAddress* out, 
             *out_page_table = true;
         return true;
     }
-    if (windowed && (gpu_translate_contiguous(address, size, false, out) ||
-                     gpu_translate_bound_physical(address, size, false, out)))
-        return true;
+    if (windowed) {
+        // Escaped mode: the exact window returned is marked escaped atomically (incl. first creation);
+        // the caller owns the reference. Borrowed mode keeps the lockless snapshot path.
+        if (escape_window ? gpu_window_translate_escaped(address, size, false, out)
+                          : gpu_translate_contiguous(address, size, false, out))
+            return true;
+        if (gpu_translate_bound_physical(address, size, false, out))
+            return true;
+    }
 
     // Routed once per page, and for good: views made of either kind of address stay valid.
     AcquireSRWLockExclusive(&g_pt.lock);
@@ -946,7 +953,10 @@ static bool translate(u64 address, u64 size, GpuAccess access, GpuAddress* out, 
         // For fl=0x3 bound coherent-alias accesses (`bound_only`), translate strictly via already-bound
         // physical frames so we never call mem_prepare() or bind unbound neighboring frames.
         bool win_ok = bound_only ? gpu_translate_bound_physical(address, size, true, &w)
-                                 : gpu_translate_contiguous(address, size, prefer || any_window, &w);
+                                 : escape_window ? gpu_window_translate_escaped(address, size,
+                                                                                  prefer || any_window, &w)
+                                                 : gpu_translate_contiguous(address, size,
+                                                                              prefer || any_window, &w);
         if (win_ok) {
             for (u32 p = first; p <= last; p++) {
                 page_entries_set(&g_pt.entries, (u32)index, p, PT_ENTRY_WINDOW); // was 0 or a window
@@ -1025,9 +1035,10 @@ static bool translate(u64 address, u64 size, GpuAccess access, GpuAddress* out, 
     return ok;
 }
 
-bool gpu_translate_reach(u64 address, u64 reach, GpuAccess access, GpuAddress* out) {
-    if (!gpu_translate(address, 1, access, out))
+bool gpu_translate_reach(u64 address, u64 reach, GpuAccess access, GpuAddress* out, bool escape_window) {
+    if (!gpu_translate(address, 1, access, out, nullptr, escape_window))
         return false;
+    GpuAddress initial = *out; // possible escaped lease, released if a wider translate replaces it
     u64 index = address >> PT_SEGMENT_SHIFT;
     if (reach <= 1 || out->buffer != g_pt.segments[index].buffer)
         return true; // a window reaches the rest of its block
@@ -1086,15 +1097,18 @@ bool gpu_translate_reach(u64 address, u64 reach, GpuAccess access, GpuAddress* o
         end = end < segment_end ? end : segment_end;
     }
     GpuAddress wide;
-    if (end > address + 1 &&
-        (end > ALIGN_DOWN(address, MEM_PAGE_SIZE) + MEM_PAGE_SIZE || access == GPU_WRITE) &&
-        gpu_translate(address, end - address, access, &wide)) {
-        *out = wide;
-    } else if (access == GPU_WRITE) {
+    bool wide_ok = end > address + 1 &&
+                   (end > ALIGN_DOWN(address, MEM_PAGE_SIZE) + MEM_PAGE_SIZE || access == GPU_WRITE) &&
+                   gpu_translate(address, end - address, access, &wide, nullptr, escape_window);
+    if (!wide_ok && access == GPU_WRITE) {
         // At least the rest of the view's first page.
         u64 first_end = ALIGN_DOWN(address, MEM_PAGE_SIZE) + MEM_PAGE_SIZE;
-        if (gpu_translate(address, first_end - address, access, &wide))
-            *out = wide;
+        wide_ok = gpu_translate(address, first_end - address, access, &wide, nullptr, escape_window);
+    }
+    if (wide_ok) {
+        if (escape_window && !initial.permanent && initial.buffer != wide.buffer && initial.buffer)
+            initial.buffer->Release();
+        *out = wide;
     }
     return true;
 }
@@ -2264,13 +2278,30 @@ static void directory_update(u64 va) {
     GpuAddress w;
     bool windowed =
         (entries[0] & PT_ENTRY_VALUE) == PT_ENTRY_WINDOW || (entries[1] & PT_ENTRY_VALUE) == PT_ENTRY_WINDOW;
-    if (windowed && gpu_window_find(va, &w))
-        gpu_directory_set(va, w.buffer, w.offset);
-    else
+    if (windowed && gpu_window_find(va, &w)) {
+        gpu_directory_set(va, w.buffer, w.offset); // the directory view AddRefs the buffer itself
+        if (!w.permanent)
+            w.buffer->Release(); // find's owned reference
+    } else
         gpu_directory_set(va, nullptr, 0);
 }
 
 static void flush_locked() {
+    // Windows removed since the last flush (replaced or remapped): their directory entries still
+    // name the removed windows' views, so re-mark the pages and this flush rewrites them (dropping
+    // the stale views). Drain takes the windows lock under the page-tables lock (translate order).
+    {
+        u64* removed_spans = nullptr;
+        u32 removed_count = 0;
+        if (gpu_window_take_removed_spans(&removed_spans, &removed_count)) {
+            for (u32 i = 0; i + 1 < removed_count; i += 2) {
+                u64 base = ALIGN_DOWN(removed_spans[i], MEM_PAGE_SIZE);
+                for (u64 va = base; va < removed_spans[i + 1]; va += MEM_PAGE_SIZE)
+                    directory_mark(va);
+            }
+            free(removed_spans);
+        }
+    }
     gpu_ring_trim(&g_pt.staging); // what a burst of uploads grew it to goes back (nothing taken yet)
     for (u32 i = 0; i < g_pt.stale.count; i++) {
         const StalePage& p = g_pt.stale.items[i];
@@ -2414,7 +2445,8 @@ static void flush_locked() {
 
 static bool work_pending() {
     return g_pt.work.count || g_pt.maps.count || g_pt.freed_tiles.count || g_pt.stale.count ||
-           g_pt.directory_pages.count || g_pt.returns.count || gpu_directory_pending();
+           g_pt.directory_pages.count || g_pt.returns.count || gpu_directory_pending() ||
+           gpu_window_removed_pending();
 }
 
 static void report_hot(const char* label, const HotRegion* tbl, bool show_wait) {
@@ -2594,8 +2626,12 @@ bool gpu_page_tables_route(u64 address) {
         return false;
     GpuAddress out;
     // Programs reach these pages through addresses they build, which may also write them: windowed as for
-    // writes.
-    return translate(ALIGN_DOWN(address, MEM_PAGE_SIZE), MEM_PAGE_SIZE, GPU_READ, &out, nullptr, true);
+    // writes. Probe only: the leased private reference (if any) is released unread.
+    bool ok = translate(ALIGN_DOWN(address, MEM_PAGE_SIZE), MEM_PAGE_SIZE, GPU_READ, &out, nullptr, true,
+                        false);
+    if (ok && !out.permanent && out.buffer)
+        out.buffer->Release();
+    return ok;
 }
 
 // --- taken pages -------------------------------------------------------------------------------------

@@ -119,8 +119,8 @@ ID3D12Resource* list_resource(void* console_resource, u64* offset, GpuAccess acc
     return console_resource_desktop((ConsoleResource*)console_resource, offset, access);
 }
 
-ID3D12Resource* list_buffer_range(void* console_resource, u64 at, u64 size, GpuAccess access,
-                                  u64* out_offset) {
+ID3D12Resource* list_buffer_range(ConsoleCommandList* self, void* console_resource, u64 at, u64 size,
+                                  GpuAccess access, u64* out_offset) {
     *out_offset = 0;
     ConsoleResource* r = (ConsoleResource*)console_resource;
     if (!r)
@@ -140,7 +140,39 @@ ID3D12Resource* list_buffer_range(void* console_resource, u64 at, u64 size, GpuA
     if (!gpu_translate(r->gpu_address + at, bytes, access, &a))
         return nullptr;
     *out_offset = a.offset;
+    if (!a.permanent && a.buffer) {
+        // Root/vertex-range VA: the current segment consumes the lease (recorded addresses stay backed
+        // until the segment is reset/destroyed); with no live segment, fall back to escaped retention.
+        if (self && self->segments && self->segment_count) {
+            list_segment_note_ref(self, a.buffer);
+            a.buffer->Release();
+        } else {
+            gpu_window_escape_buffer(a.buffer, r->gpu_address + at, bytes);
+        }
+    }
     return a.buffer;
+}
+
+// Records a strong reference on the current segment: the segment's baked desktop addresses stay
+// backed until the segment is reset/destroyed (release_segment_refs), however often the segment
+// (or a bundle it executed) is submitted or replayed in between. Deduped per segment.
+void list_segment_note_ref(ConsoleCommandList* self, IUnknown* object) {
+    if (!object || !self->segments || !self->segment_count)
+        return;
+    ListSegment& seg = self->segments[self->segment_count - 1];
+    for (u32 i = 0; i < seg.ref_count; i++)
+        if (seg.refs[i] == object)
+            return;
+    if (seg.ref_count == seg.ref_capacity) {
+        u32 capacity = seg.ref_capacity ? seg.ref_capacity * 2 : 8;
+        IUnknown** grown = (IUnknown**)realloc(seg.refs, capacity * sizeof(IUnknown*));
+        if (!grown)
+            FATAL("out of memory tracking segment references");
+        seg.refs = grown;
+        seg.ref_capacity = capacity;
+    }
+    object->AddRef();
+    seg.refs[seg.ref_count++] = object;
 }
 
 static bool list_window_address(ConsoleCommandList* self, u64 address, u64 size, u64* out) {
@@ -152,6 +184,8 @@ static bool list_window_address(ConsoleCommandList* self, u64 address, u64 size,
         ConsoleCommandList::WindowSpan& e = self->win_cache[k];
         if (e.gen == wg && address >= e.base && address <= e.end && need <= e.end - address) {
             *out = e.desktop_base + (address - e.base);
+            if (e.buffer)
+                list_segment_note_ref(self, e.buffer); // cache holds a ref; segment takes its own now
             if (k > 0) {
                 ConsoleCommandList::WindowSpan tmp = e;
                 e = self->win_cache[0];
@@ -164,14 +198,17 @@ static bool list_window_address(ConsoleCommandList* self, u64 address, u64 size,
     u64 wbase = 0, wend = 0;
     if (!gpu_window_find_span(address, &w, &wbase, &wend))
         return false;
-    if (w.buffer && !w.permanent)
-        w.buffer->Release();
+    ID3D12Resource* buffer = (!w.permanent && w.buffer) ? w.buffer : nullptr; // find_span's owned ref
+    bool cached = false;
     if (gpu_window_generation() == wg && wend > wbase) {
         u32 slot = self->win_cache_count < ARRAY_COUNT(self->win_cache)
                        ? self->win_cache_count++
                        : (self->win_cache_evict++ & (ARRAY_COUNT(self->win_cache) - 1));
-        ConsoleCommandList::WindowSpan ne = {wbase, wend, w.desktop_address - (address - wbase), wg};
+        if (self->win_cache[slot].buffer)
+            gpu_retire(self->win_cache[slot].buffer); // evicted cache reference (deferred: may be in flight)
+        ConsoleCommandList::WindowSpan ne = {wbase, wend, w.desktop_address - (address - wbase), wg, buffer};
         self->win_cache[slot] = ne;
+        cached = buffer != nullptr;
         if (slot > 0) {
             ConsoleCommandList::WindowSpan tmp = self->win_cache[slot];
             self->win_cache[slot] = self->win_cache[0];
@@ -180,8 +217,14 @@ static bool list_window_address(ConsoleCommandList* self, u64 address, u64 size,
     }
     if (need <= w.available) {
         *out = w.desktop_address;
+        if (buffer)
+            list_segment_note_ref(self, buffer);
+        if (!cached && buffer)
+            w.buffer->Release(); // find_span's ref, when the cache did not take it over
         return true;
     }
+    if (!cached && buffer)
+        w.buffer->Release();
     return false;
 }
 
@@ -248,13 +291,18 @@ static u64 root_address(ConsoleCommandList* self, u64 address, u64 reach, GpuAcc
         if ((seen & ~3ull) == base_key && (seen & need_flags) == need_flags)
             reach = 1;
     }
-    if (!gpu_translate_reach(address, reach, access, &a)) {
+    // Reach-served window VAs are not segment-registered (the reach may resolve a window this call
+    // creates): take the escaped disposition atomically with the exact translation returned.
+    if (!gpu_translate_reach(address, reach, access, &a, true)) {
         LOG_W_ONCE("d3d12", "GPU address 0x%llx is outside GPU-visible memory", address);
         return 0;
     }
     if (cached && reach > 1)
         *cached = ((seen & ~3ull) == base_key) ? (base_key | (seen & 3ull) | need_flags) : (base_key | need_flags);
-    return a.desktop_address;
+    u64 result = a.desktop_address;
+    if (!a.permanent && a.buffer)
+        a.buffer->Release(); // lease consumed; the escaped baseline keeps the window mapped
+    return result;
 }
 
 // --- state -------------------------------------------------------------------------------------------
@@ -734,6 +782,14 @@ static HRESULT begin_segment(ConsoleCommandList* self, u32 index) {
         return E_OUTOFMEMORY;
     ListSegment& seg = self->segments[index];
     HRESULT hr;
+    if (seg.list && self->type == D3D12_COMMAND_LIST_TYPE_BUNDLE && seg.captured) {
+        // A parent segment already executed this recording: its baked commands must not be reset
+        // in place from under it. Retire this instance (parents hold their own refs) and record
+        // the bundle's next recording on a fresh desktop list.
+        gpu_retire(seg.list);
+        seg.list = nullptr;
+        seg.captured = false;
+    }
     if (seg.list) {
         hr = seg.list->Reset(desktop_alloc, nullptr);
     } else {
@@ -767,6 +823,14 @@ static void release_segment_refs(ConsoleCommandList* self) {
             deferred_dispatch_release(seg.deferred);
         seg.fence = nullptr;
         seg.deferred = nullptr;
+        // Baked-VA backing: window buffers and executed bundle lists, deferred so in-flight
+        // executions of this recording finish first (fence delay covers flight, the segment
+        // lifetime above covers future replay).
+        for (u32 r = 0; r < seg.ref_count; r++)
+            gpu_retire(seg.refs[r]);
+        free(seg.refs);
+        seg.refs = nullptr;
+        seg.ref_count = seg.ref_capacity = 0;
     }
 }
 
@@ -774,7 +838,7 @@ static void release_segment_refs(ConsoleCommandList* self) {
 // submissions (see ListSegment::closed), logged with what desktop D3D12 said.
 static void close_segment(ConsoleCommandList* self) {
     ListSegment& seg = self->segments[self->segment_count - 1];
-    if (self->type != D3D12_COMMAND_LIST_TYPE_COPY)
+    if (self->type != D3D12_COMMAND_LIST_TYPE_COPY && self->type != D3D12_COMMAND_LIST_TYPE_BUNDLE)
         gpu_directory_report(self->desktop, false);
     gpu_dred_close_list(self->desktop);
     HRESULT hr = self->desktop->Close();
@@ -843,6 +907,12 @@ bool list_split_deferred(ConsoleCommandList* self, DeferredDispatch* work) {
 
 static void list_destroy(void* object) {
     ConsoleCommandList* self = (ConsoleCommandList*)object;
+    for (u32 k = 0; k < self->win_cache_count; k++) {
+        if (self->win_cache[k].buffer) {
+            gpu_retire(self->win_cache[k].buffer);
+            self->win_cache[k].buffer = nullptr;
+        }
+    }
     release_segment_refs(self);
     for (u32 i = 0; i < self->segment_capacity; i++)
         gpu_retire(self->segments[i].list);
@@ -1478,6 +1548,12 @@ static void WINAPI list_execute_bundle(ConsoleCommandList* self, ConsoleCommandL
     LOG_W_ONCE("d3d12", "ExecuteBundle: bundles don't inherit root arguments from the calling list, nor pass "
                         "their state back to it");
     list_end_indirect_batch(self); // its work may write memory
+    // The parent segment retains the actual immutable bundle recording and every window backing
+    // its baked addresses, across independent parents, backlog and later replay.
+    bundle->segments[0].captured = true;
+    list_segment_note_ref(self, bundle->segments[0].list);
+    for (u32 r = 0; r < bundle->segments[0].ref_count; r++)
+        list_segment_note_ref(self, bundle->segments[0].refs[r]);
     self->desktop->ExecuteBundle(bundle->segments[0].list);
     // Its descriptor tables are mirrored again when this list is submitted.
     for (u32 t = 0; t < bundle->table_count; t++) {

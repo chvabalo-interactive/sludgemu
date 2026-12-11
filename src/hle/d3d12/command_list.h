@@ -31,7 +31,11 @@ ID3D12Resource* list_resource(void* console_resource, u64* offset, GpuAccess acc
 // Translates [`at`, `at` + `size`) of a console buffer for `access`, setting `*out_offset` to the byte
 // offset of `at` within the returned desktop buffer (`size == 0` translates through the end of the buffer).
 // Non-buffer resources fall back to `list_resource`.
-ID3D12Resource* list_buffer_range(void* console_resource, u64 at, u64 size, GpuAccess access,
+// Records a strong reference on the current segment (deduped); cowardly no-op without a live segment.
+void list_segment_note_ref(ConsoleCommandList* self, IUnknown* object);
+
+ID3D12Resource* list_buffer_range(ConsoleCommandList* self, void* console_resource, u64 at, u64 size,
+                                  GpuAccess access,
                                   u64* out_offset);
 
 // Ends the current desktop list and continues on a new one with the same state; `sync` happens

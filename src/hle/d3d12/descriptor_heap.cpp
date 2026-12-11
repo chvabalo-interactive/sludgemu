@@ -1717,6 +1717,9 @@ static bool mirror_native_constant_buffer(ConsoleDescriptorHeap* heap, u32 deskt
     u64 bytes = records * 16;
     GpuAddress w;
     bool have_window = false;
+    ID3D12Resource* escape_buffer = nullptr; // consumed by gpu_window_escape_buffer after the CBV write
+    u64 escape_base = 0, escape_end = 0;
+    WindowCacheEntry* escape_entry = nullptr;
     if (address && bytes && gpu_page_tables_is_window(address, bytes)) {
         if (wc) {
             u32 cur_gen = gpu_window_generation();
@@ -1731,11 +1734,18 @@ static bool mirror_native_constant_buffer(ConsoleDescriptorHeap* heap, u32 deskt
                         w.available = e.end - address;
                         w.permanent = e.permanent;
                         have_window = true;
+                        if (!e.permanent) { // capture before the MRU swap moves the entry
+                            escape_buffer = e.buffer;
+                            escape_base = e.base;
+                            escape_end = e.end;
+                        }
                         if (k > 0) {
                             WindowCacheEntry tmp = e;
                             e = wc->entries[0];
                             wc->entries[0] = tmp;
                         }
+                        if (escape_buffer)
+                            escape_entry = &wc->entries[0]; // hit entry sits at [0] after the swap
                         break;
                     }
                 }
@@ -1765,10 +1775,21 @@ static bool mirror_native_constant_buffer(ConsoleDescriptorHeap* heap, u32 deskt
                         wc->entries[0] = tmp;
                     }
                     have_window = bytes <= w.available;
+                    if (have_window && !w.permanent) {
+                        escape_buffer = w.buffer;
+                        escape_base = wbase;
+                        escape_end = wend;
+                        escape_entry = &wc->entries[slot_idx > 0 ? 0 : slot_idx];
+                    }
                 }
             }
         } else if (gpu_window_find(address, &w) && bytes <= w.available) {
             have_window = true;
+            if (!w.permanent) {
+                escape_buffer = w.buffer;
+                escape_base = address;
+                escape_end = address + w.available;
+            }
         }
     }
     // Buffer UAV writes on AMD RDNA 4 only overwrite dwords 0-3 of a 32-byte descriptor slot, leaving
@@ -1781,6 +1802,13 @@ static bool mirror_native_constant_buffer(ConsoleDescriptorHeap* heap, u32 deskt
                                             heap->desktop_type);
     if (have_window) {
         write_constant_buffer_view_translated(address, bytes, w, dst);
+        if (escape_buffer) {
+            // The CBV descriptor just written is VA-only persistent state: escape the window
+            // (consumes the find/cache reference; see gpu_window.h).
+            gpu_window_escape_buffer(escape_buffer, escape_base, escape_end);
+            if (escape_entry)
+                escape_entry->buffer = nullptr;
+        }
     } else {
         u64 viewed = address;
         if (address && records && !graphics_memory(address, bytes)) {
@@ -2205,9 +2233,11 @@ void console_descriptor_write_cbv(const DescriptorSlot& slot, u64 cbv_addr, u64 
                                                     slot.type);
             GpuAddress w;
             if (cbv_size && gpu_page_tables_is_window(cbv_addr, cbv_size) && gpu_window_find(cbv_addr, &w) &&
-                cbv_size <= w.available)
+                cbv_size <= w.available) {
                 write_constant_buffer_view_translated(cbv_addr, cbv_size, w, slot.visible_cpu);
-            else
+                if (!w.permanent)
+                    gpu_window_escape_buffer(w.buffer, cbv_addr, cbv_addr + w.available); // consumes find's ref
+            } else
                 write_constant_buffer_view(cbv_addr, cbv_size, slot.visible_cpu);
             write_shadow(heap, index, console_snap, nullptr);
             show_record(heap, index, 0);

@@ -7,6 +7,7 @@
 #include "gpu/formats.h"
 #include "gpu/gpu.h"
 #include "gpu/page_tables.h"
+#include "gpu/gpu_window.h"
 #include "gpu/texture_untile.h"
 #include "hle/d3d12/d3d12_objects.h"
 
@@ -205,7 +206,8 @@ bool target_readback_record(ID3D12GraphicsCommandList7* list, const ConsoleResou
         layout == D3D12_BARRIER_LAYOUT_RENDER_TARGET || layout == D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE)
         return false;
     GpuAddress to;
-    if (!gpu_translate(r->gpu_address, rb->extent_end, GPU_WRITE, &to)) {
+    // Retile destination VA baked into the recording list: escaped disposition atomically with the window.
+    if (!gpu_translate(r->gpu_address, rb->extent_end, GPU_WRITE, &to, nullptr, true)) {
         LOG_W_ONCE("d3d12", "a texture write-back's title memory (0x%llx+0x%llx) isn't GPU memory",
                    (unsigned long long)r->gpu_address, (unsigned long long)rb->extent_end);
         return false;
@@ -229,5 +231,7 @@ bool target_readback_record(ID3D12GraphicsCommandList7* list, const ConsoleResou
     D3D12_BARRIER_GROUP group = {D3D12_BARRIER_TYPE_GLOBAL, 1};
     group.pGlobalBarriers = &g;
     list->Barrier(1, &group);
+    if (!to.permanent && to.buffer)
+        to.buffer->Release(); // lease consumed; the escaped baseline keeps the window mapped
     return true; // (the heaps were set either way)
 }

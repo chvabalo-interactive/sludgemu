@@ -20,8 +20,9 @@
 #include "hle/d3d12/placed_targets.h"
 #include "hle/d3d12/texture_sync.h"
 
-static D3D12_GPU_VIRTUAL_ADDRESS translate(u64 address, u64 size, GpuAccess access, GpuAddress* out) {
-    if (!gpu_translate(address, size ? size : 1, access, out)) {
+static D3D12_GPU_VIRTUAL_ADDRESS translate(u64 address, u64 size, GpuAccess access, GpuAddress* out,
+                                           bool escape_window = false) {
+    if (!gpu_translate(address, size ? size : 1, access, out, nullptr, escape_window)) {
         LOG_W_ONCE("d3d12", "GPU address 0x%llx (+%llu) is outside GPU-visible memory", address, size);
         return 0;
     }
@@ -485,9 +486,9 @@ static void WINAPI list_execute_indirect(ConsoleCommandList* self, void* signatu
     u64 args_off = 0, count_off = 0;
     u64 args_bytes = (u64)max_count * sig->byte_stride;
     ID3D12Resource* args =
-        list_buffer_range(arguments, arguments_offset, args_bytes ? args_bytes : 1, GPU_READ, &args_off);
+        list_buffer_range(self, arguments, arguments_offset, args_bytes ? args_bytes : 1, GPU_READ, &args_off);
     ID3D12Resource* count =
-        count_buffer ? list_buffer_range(count_buffer, count_offset, 4, GPU_READ, &count_off) : nullptr;
+        count_buffer ? list_buffer_range(self, count_buffer, count_offset, 4, GPU_READ, &count_off) : nullptr;
     if (!args || (count_buffer && !count)) {
         LOG_W_ONCE("d3d12", "ExecuteIndirect with arguments outside GPU-visible memory skipped");
         return;
@@ -718,8 +719,8 @@ static void WINAPI list_copy_buffer_region(ConsoleCommandList* self, void* dst, 
     if (!size)
         return;
     u64 dst_off, src_off;
-    ID3D12Resource* d = list_buffer_range(dst, dst_offset, size, GPU_WRITE, &dst_off);
-    ID3D12Resource* s = list_buffer_range(src, src_offset, size, GPU_READ, &src_off);
+    ID3D12Resource* d = list_buffer_range(self, dst, dst_offset, size, GPU_WRITE, &dst_off);
+    ID3D12Resource* s = list_buffer_range(self, src, src_offset, size, GPU_READ, &src_off);
     if (!d || !s) {
         LOG_W_ONCE("d3d12", "CopyBufferRegion with a buffer outside GPU-visible memory skipped");
         return;
@@ -728,8 +729,8 @@ static void WINAPI list_copy_buffer_region(ConsoleCommandList* self, void* dst, 
 }
 
 // Buffer footprints move by where the console buffer starts in its desktop buffer.
-static bool copy_location(const D3D12_TEXTURE_COPY_LOCATION* in, D3D12_TEXTURE_COPY_LOCATION* out,
-                          GpuAccess access) {
+static bool copy_location(ConsoleCommandList* self, const D3D12_TEXTURE_COPY_LOCATION* in,
+                          D3D12_TEXTURE_COPY_LOCATION* out, GpuAccess access) {
     *out = *in;
     u64 base;
     if (in->Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) {
@@ -739,7 +740,7 @@ static bool copy_location(const D3D12_TEXTURE_COPY_LOCATION* in, D3D12_TEXTURE_C
         u64 rows = ((u64)f.Height + bh - 1) / bh;
         u64 bytes = (u64)f.RowPitch * rows * (f.Depth ? f.Depth : 1);
         out->pResource =
-            list_buffer_range(in->pResource, in->PlacedFootprint.Offset, bytes ? bytes : 1, access, &base);
+            list_buffer_range(self, in->pResource, in->PlacedFootprint.Offset, bytes ? bytes : 1, access, &base);
     } else {
         out->pResource = list_resource(in->pResource, &base, access);
     }
@@ -765,7 +766,7 @@ static void WINAPI list_copy_texture_region(ConsoleCommandList* self, const D3D1
     ClBucketScope prof_scope(self, CL_PROF_OTHER_CMD);
     D3D12_TEXTURE_COPY_LOCATION d, s;
     list_end_indirect_batch(self);
-    if (!copy_location(dst, &d, GPU_WRITE) || !copy_location(src, &s, GPU_READ)) {
+    if (!copy_location(self, dst, &d, GPU_WRITE) || !copy_location(self, src, &s, GPU_READ)) {
         LOG_W_ONCE("d3d12", "CopyTextureRegion with a resource without desktop backing skipped");
         return;
     }
@@ -877,8 +878,8 @@ static void atomic_copy(ConsoleCommandList* self, bool wide, void* dst, u64 dst_
     D3D12_SUBRESOURCE_RANGE_UINT64 moved[16];
     u64 dst_off, src_off;
     u64 elem = wide ? 8 : 4;
-    ID3D12Resource* d = list_buffer_range(dst, dst_offset, elem, GPU_WRITE, &dst_off);
-    ID3D12Resource* s = list_buffer_range(src, src_offset, elem, GPU_READ, &src_off);
+    ID3D12Resource* d = list_buffer_range(self, dst, dst_offset, elem, GPU_WRITE, &dst_off);
+    ID3D12Resource* s = list_buffer_range(self, src, src_offset, elem, GPU_READ, &src_off);
     if (!d || !s || count > ARRAY_COUNT(resources)) {
         LOG_W_ONCE("d3d12", "AtomicCopyBuffer with %u dependent resources or unbacked buffers skipped",
                    count);
@@ -920,8 +921,30 @@ static void WINAPI list_copy_memory_to_memory_x(ConsoleCommandList* self, UINT64
     ClBucketScope prof_scope(self, CL_PROF_OTHER_CMD);
     list_end_indirect_batch(self);
     GpuAddress d, s;
-    if (translate(dst, size, GPU_WRITE, &d) && translate(src, size, GPU_READ, &s))
+    bool dok = translate(dst, size, GPU_WRITE, &d) != 0;
+    bool sok = dok && translate(src, size, GPU_READ, &s) != 0;
+    if (dok && !sok && !d.permanent && d.buffer)
+        d.buffer->Release();
+    if (sok) {
         self->desktop->CopyBufferRegion(d.buffer, d.offset, s.buffer, s.offset, size);
+        // The current segment consumes both leases: the recorded copies stay backed until the segment's
+        // references retire (fence-deferred), however long submission takes.
+        if (self->segments && self->segment_count) {
+            if (!d.permanent && d.buffer) {
+                list_segment_note_ref(self, d.buffer);
+                d.buffer->Release();
+            }
+            if (!s.permanent && s.buffer) {
+                list_segment_note_ref(self, s.buffer);
+                s.buffer->Release();
+            }
+        } else {
+            if (!d.permanent && d.buffer)
+                gpu_window_escape_buffer(d.buffer, dst, size);
+            if (!s.permanent && s.buffer)
+                gpu_window_escape_buffer(s.buffer, src, size);
+        }
+    }
 }
 
 // --- clears ------------------------------------------------------------------------------------------
@@ -1025,7 +1048,8 @@ static void write_values(ConsoleCommandList* self, u64 address, const u32* value
         LOG_W_ONCE("d3d12", "immediate write of %u values at 0x%llx is too large; dropped", count, address);
         return;
     }
-    if (!translate(address, bytes, GPU_WRITE, &a)) {
+    // Baked immediate-write VA: escaped disposition atomically with the exact window (see gpu_window.h).
+    if (!translate(address, bytes, GPU_WRITE, &a, true)) {
         LOG_W_ONCE("d3d12", "immediate write of %u values at 0x%llx isn't GPU-visible; dropped", count,
                    address);
         return;
@@ -1044,6 +1068,8 @@ static void write_values(ConsoleCommandList* self, u64 address, const u32* value
         }
     }
     self->desktop->WriteBufferImmediate(n, params, modes);
+    if (!a.permanent && a.buffer)
+        a.buffer->Release(); // lease consumed; the escaped baseline keeps the window mapped
 }
 
 // A write once earlier work is done: how titles signal fences and counters from the GPU. The value
@@ -1074,9 +1100,10 @@ static bool write_timestamp(ConsoleCommandList* self, u64 dst, bool system) {
         return false;
     }
     GpuAddress a, w;
-    if (!translate(dst, 8, GPU_WRITE, &a))
+    if (!translate(dst, 8, GPU_WRITE, &a, true))
         return false;
-    bool both = gpu_window_translate(dst, 8, &w) && w.desktop_address != a.desktop_address;
+    bool w_ok = gpu_window_translate_escaped(dst, 8, true, &w);
+    bool both = w_ok && w.desktop_address != a.desktop_address;
     ID3D12Resource* scratch = nullptr;
     u64 scratch_offset = 0;
     if (system && (!self->allocator || !console_allocator_scratch(self->allocator, 8, &scratch, &scratch_offset)))
@@ -1090,6 +1117,10 @@ static bool write_timestamp(ConsoleCommandList* self, u64 dst, bool system) {
     bool lost;
     bool written = gpu_timestamp_write(self->desktop, self->type, system, a, both ? &w : nullptr, scratch,
                                        scratch_offset, &lost);
+    if (!a.permanent && a.buffer)
+        a.buffer->Release(); // leases consumed; escaped baselines keep the windows mapped
+    if (w_ok && !w.permanent && w.buffer)
+        w.buffer->Release();
     if (unpredicate)
         self->desktop->SetPredication(s.predication, s.predication_offset, s.predication_op);
     if (!written)
@@ -1183,7 +1214,7 @@ static void fill(ConsoleCommandList* self, u64 dst, u64 size, const u32* pattern
         return;
     }
     GpuAddress d;
-    if (!translate(dst, size, GPU_WRITE, &d))
+    if (!translate(dst, size, GPU_WRITE, &d, true)) // fill VA baked into recorded copies: escaped disposition
         return;
     D3D12_WRITEBUFFERIMMEDIATE_PARAMETER params[ARRAY_COUNT(values)];
     for (u32 i = 0; i < ARRAY_COUNT(values); i++)
@@ -1196,6 +1227,8 @@ static void fill(ConsoleCommandList* self, u64 dst, u64 size, const u32* pattern
         u64 bytes = filled < size - filled ? filled : size - filled;
         self->desktop->CopyBufferRegion(d.buffer, d.offset + filled, d.buffer, d.offset, bytes);
     }
+    if (!d.permanent && d.buffer)
+        d.buffer->Release(); // lease consumed; the escaped baseline keeps the window mapped
 }
 
 static void WINAPI list_fill_32bit_x(ConsoleCommandList* self, UINT64 dst, UINT64 size, UINT value, UINT) {
@@ -1264,7 +1297,7 @@ static void WINAPI list_resolve_query_data(ConsoleCommandList* self, ConsoleQuer
     bool eight = type == D3D12_QUERY_TYPE_OCCLUSION || type == D3D12_QUERY_TYPE_BINARY_OCCLUSION ||
                  type == D3D12_QUERY_TYPE_TIMESTAMP;
     u64 bytes = eight ? ((u64)count * 8 ? (u64)count * 8 : 1) : 0;
-    ID3D12Resource* d = list_buffer_range(dst, dst_offset, bytes, GPU_WRITE, &dst_off);
+    ID3D12Resource* d = list_buffer_range(self, dst, dst_offset, bytes, GPU_WRITE, &dst_off);
     if (!heap || !d)
         return;
     if (!count || !occlusion_query(heap, type, start) || start + count > heap->desc.Count) {
@@ -1305,7 +1338,7 @@ static void WINAPI list_set_predication(ConsoleCommandList* self, void* buffer, 
     list_end_indirect_batch(self);
     ListState& st = self->state;
     u64 pred_off = 0;
-    st.predication = list_buffer_range(buffer, offset, 8, GPU_READ, &pred_off);
+    st.predication = list_buffer_range(self, buffer, offset, 8, GPU_READ, &pred_off);
     st.predication_offset = st.predication ? pred_off : 0;
     st.predication_op = op;
     self->desktop->SetPredication(st.predication, st.predication_offset, op);

@@ -281,6 +281,9 @@ struct BufferView {
     bool raw;       // set for views desktop can't show too: their null views are raw ones
     bool permanent; // backed by a permanent page-table segment or physical chunk window (no AddRef/Release
                     // needed)
+    bool buffer_leased; // buffer_view() captured the caller's own reference on a private window buffer:
+                        // released by write_buffer_view / after record registration (the record holds its
+                        // own reference, see hold_payload)
 };
 
 static bool fill_raw_buffer_view(u64 base, u64 offset, u64 bytes, BufferView* v) {
@@ -334,6 +337,8 @@ static BufferView buffer_view(u64 buffer_address, u64 first_element, u32 num_ele
     }
     if (v.raw) {
         if (!fill_raw_buffer_view(base, a.offset, bytes, &v)) {
+            if (!a.permanent && a.buffer)
+                a.buffer->Release();
             if (sub_t0)
                 prof_add_view_sub(1, prof_now_qpc() - sub_t0);
             return v;
@@ -342,6 +347,8 @@ static BufferView buffer_view(u64 buffer_address, u64 first_element, u32 num_ele
         if (a.offset % element_bytes != 0) {
             LOG_E_ONCE("d3d12", "buffer view of 0x%llx: its window starts mid-element (%u-byte elements)",
                        base, element_bytes);
+            if (!a.permanent && a.buffer)
+                a.buffer->Release();
             if (sub_t0)
                 prof_add_view_sub(1, prof_now_qpc() - sub_t0);
             return v;
@@ -352,6 +359,7 @@ static BufferView buffer_view(u64 buffer_address, u64 first_element, u32 num_ele
     }
     v.buffer = a.buffer;
     v.permanent = a.permanent;
+    v.buffer_leased = !a.permanent && a.buffer != nullptr;
     if (sub_t0)
         prof_add_view_sub(1, prof_now_qpc() - sub_t0);
     return v;
@@ -398,6 +406,7 @@ static ID3D12Resource* buffer_view_key(const BufferView& v, ShadowViewKind kind,
 // BUFFER + ALLOW_UNORDERED_ACCESS) set `skip_desc_check = true` to avoid a per-CBV ID3D12Resource::GetDesc().
 static void write_buffer_view(const BufferView& v, ShadowViewKind kind, D3D12_CPU_DESCRIPTOR_HANDLE dest,
                               bool skip_desc_check = false) {
+    ID3D12Resource* lease = v.buffer_leased ? v.buffer : nullptr; // released on every exit below
     ID3D12Resource* res = v.buffer;
     DXGI_FORMAT format = res ? v.format : v.raw ? DXGI_FORMAT_R32_TYPELESS : NULL_VIEW_FORMAT;
     u64 first = res ? v.first_element : 0;
@@ -441,6 +450,8 @@ static void write_buffer_view(const BufferView& v, ShadowViewKind kind, D3D12_CP
         d.Buffer.NumElements = count;
         d.Buffer.Flags = v.raw ? D3D12_BUFFER_SRV_FLAG_RAW : D3D12_BUFFER_SRV_FLAG_NONE;
         gpu_device()->CreateShaderResourceView(res, &d, dest);
+        if (lease)
+            lease->Release();
         return;
     }
     D3D12_UNORDERED_ACCESS_VIEW_DESC d = {};
@@ -450,6 +461,8 @@ static void write_buffer_view(const BufferView& v, ShadowViewKind kind, D3D12_CP
     d.Buffer.NumElements = count;
     d.Buffer.Flags = v.raw ? D3D12_BUFFER_UAV_FLAG_RAW : D3D12_BUFFER_UAV_FLAG_NONE;
     gpu_device()->CreateUnorderedAccessView(res, nullptr, &d, dest);
+    if (lease)
+        lease->Release();
 }
 
 // The plan for a buffer view the title made as `made` (see BufferViewPlan): typed views are those neither
@@ -827,6 +840,8 @@ static void write_title_buffer_srv(const DescriptorSlot& slot, u64 address,
     u32 marker = buffer_marker_bits(stride, raw, d.Format == DXGI_FORMAT_R32G32B32_FLOAT ? d.Format : v.format,
                                     desktop != nullptr, plan.kind);
     finish_buffer_write(slot, plan, bits, marker, &key);
+    if (v.buffer_leased && v.buffer)
+        v.buffer->Release(); // the record holds its own reference (hold_payload)
 }
 
 // An unordered access view the title made of buffer memory at `address`, with its counter at
@@ -851,6 +866,8 @@ static void write_title_buffer_uav(const DescriptorSlot& slot, u64 address,
     u32 marker = buffer_marker_bits(stride, raw, d.Format == DXGI_FORMAT_R32G32B32_FLOAT ? d.Format : v.format,
                                     desktop != nullptr, plan.kind);
     finish_buffer_write(slot, plan, bits, marker, &key);
+    if (v.buffer_leased && v.buffer)
+        v.buffer->Release(); // the record holds its own reference (hold_payload)
 }
 
 static bool is_buffer(void* resource) {

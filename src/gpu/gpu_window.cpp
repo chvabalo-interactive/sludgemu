@@ -16,6 +16,7 @@ struct Window {
     ID3D12Resource* buffer;
     u64 buffer_offset; // of `base` in `buffer`
     bool own_heap;     // a window over memory outside physical memory (see PrivateWindow)
+    bool escaped;      // VA published VA-only/persistently: baseline ref kept until mapping change
 };
 
 // Windows over title memory outside physical memory (GPU-visible allocations) each have a heap of
@@ -26,6 +27,7 @@ struct PrivateWindow {
     u64 base;
     u64 end;
     ID3D12Resource* buffer;
+    bool escaped; // only escaped windows are kept here; see keep_replaced
 };
 
 struct WindowList {
@@ -47,7 +49,10 @@ static struct {
     u32 replaced_capacity;
     SRWLOCK lock;
     WindowSnapshot* retired_head;
-} g_windows = {{nullptr, 0, 0}, nullptr, 0, 0, SRWLOCK_INIT, nullptr};
+    u64* removed_spans; // [base, end) pairs of windows removed since the last take (directory drain)
+    u32 removed_count;
+    u32 removed_capacity;
+} g_windows = {{nullptr, 0, 0}, nullptr, 0, 0, SRWLOCK_INIT, nullptr, nullptr, 0, 0};
 
 // Readers find windows in the published snapshot without the lock: they count themselves in while they
 // look (snap_enter/snap_leave), and replaced snapshots are freed once no reader is in, which then can't
@@ -149,6 +154,14 @@ static const Window* find_window(u64 address) {
 }
 
 static void keep_replaced(const Window& w) {
+    // The translation's baseline reference: dropped (fence-deferred) at replacement unless the
+    // window escaped. Segment-held references (root descriptors/bundles), typed view references
+    // and directory views are the backing owners for the non-escaped cohort; escaped windows
+    // (VA-only persistent publication) keep their baseline reference until mapping change.
+    if (!w.escaped) {
+        gpu_retire(w.buffer);
+        return;
+    }
     if (g_windows.replaced_count == g_windows.replaced_capacity) {
         u32 capacity = g_windows.replaced_capacity ? g_windows.replaced_capacity * 2 : 16;
         PrivateWindow* grown = (PrivateWindow*)realloc(g_windows.replaced, capacity * sizeof(PrivateWindow));
@@ -157,7 +170,43 @@ static void keep_replaced(const Window& w) {
         g_windows.replaced = grown;
         g_windows.replaced_capacity = capacity;
     }
-    g_windows.replaced[g_windows.replaced_count++] = {w.base, w.end, w.buffer};
+    g_windows.replaced[g_windows.replaced_count++] = {w.base, w.end, w.buffer, true};
+}
+
+// Records a removed window's span for the address directory: its flushed entries still name the
+// removed window's view until the page tables re-mark and rewrite them at the next flush. Lock held.
+static void queue_removed_span(u64 base, u64 end) {
+    if (g_windows.removed_count + 2 > g_windows.removed_capacity) {
+        u32 capacity = g_windows.removed_capacity ? g_windows.removed_capacity * 2 : 32;
+        u64* grown = (u64*)realloc(g_windows.removed_spans, capacity * sizeof(u64));
+        if (!grown)
+            FATAL("out of memory tracking removed GPU windows");
+        g_windows.removed_spans = grown;
+        g_windows.removed_capacity = capacity;
+    }
+    g_windows.removed_spans[g_windows.removed_count++] = base;
+    g_windows.removed_spans[g_windows.removed_count++] = end;
+}
+
+bool gpu_window_removed_pending() {
+    AcquireSRWLockShared(&g_windows.lock);
+    bool pending = g_windows.removed_count > 0;
+    ReleaseSRWLockShared(&g_windows.lock);
+    return pending;
+}
+
+bool gpu_window_take_removed_spans(u64** out_spans, u32* out_count) {
+    AcquireSRWLockExclusive(&g_windows.lock);
+    if (!g_windows.removed_count) {
+        ReleaseSRWLockExclusive(&g_windows.lock);
+        return false;
+    }
+    *out_spans = g_windows.removed_spans;
+    *out_count = g_windows.removed_count;
+    g_windows.removed_spans = nullptr;
+    g_windows.removed_count = g_windows.removed_capacity = 0;
+    ReleaseSRWLockExclusive(&g_windows.lock);
+    return true;
 }
 
 // Drops the translations overlapping [start, end). Their private windows close if the memory under
@@ -172,6 +221,7 @@ static void remove_windows_locked(u64 start, u64 end, bool changed) {
         const Window& w = g_windows.list.entries[i];
         if (!w.own_heap)
             continue; // a physical memory chunk's window: open for good
+        queue_removed_span(w.base, w.end);
         if (changed)
             gpu_retire(w.buffer);
         else
@@ -336,20 +386,45 @@ static ID3D12Resource* open_private_window(const MemBlock& block) {
     return buffer;
 }
 
-static bool translate(u64 address, u64 size, bool quiet, bool open_chunk, bool bind, GpuAddress* out) {
+// Every private (own-heap) result carries the caller's own reference, taken under the lock on the exact
+// window returned (snapshot re-find, existing entry, or just-created entry): there is no borrowed-private
+// mode. `escape_mark` additionally marks that window escaped (unaudited VA publications). Permanent
+// chunk windows are borrowed and need no reference.
+static bool translate(u64 address, u64 size, bool quiet, bool open_chunk, bool bind, bool escape_mark,
+                      GpuAddress* out) {
     if (size == 0)
         size = 1;
     u32 snap_slot;
     const WindowSnapshot* snap = snap_enter(&snap_slot);
     bool in_window = false;
+    bool snap_done = false;
     if (snap) {
         const Window* w = snapshot_find_window(snap, address);
         if (w && size <= w->end - address) {
-            fill(w, address, out);
-            in_window = true;
+            if (!w->own_heap) {
+                fill(w, address, out);
+                in_window = true;
+            } else {
+                // The caller's reference (and any escaped marking) must be taken under the lock on the
+                // live entry: the snapshot window may already have been replaced and retired.
+                snap_leave(snap_slot);
+                snap_done = true;
+                AcquireSRWLockExclusive(&g_windows.lock);
+                const Window* live = find_window(address);
+                if (live && live->own_heap && size <= live->end - address) {
+                    if (escape_mark)
+                        g_windows.list.entries[live - g_windows.list.entries].escaped = true;
+                    live->buffer->AddRef();
+                    fill(live, address, out);
+                    ReleaseSRWLockExclusive(&g_windows.lock);
+                    return true;
+                }
+                ReleaseSRWLockExclusive(&g_windows.lock);
+            }
         }
     }
-    snap_leave(snap_slot);
+    if (!snap_done)
+        snap_leave(snap_slot);
     if (in_window)
         return true;
     // Keep existing translations valid; only new windows are unavailable.
@@ -390,7 +465,7 @@ static bool translate(u64 address, u64 size, bool quiet, bool open_chunk, bool b
     // and GPU accesses anywhere in it take the fast path above.
     mem_prepare(block.base, block.size);
 
-    Window entry = {(u64)block.base, (u64)block.base + block.size, 0, nullptr, 0, false};
+    Window entry = {(u64)block.base, (u64)block.base + block.size, 0, nullptr, 0, false, false};
     u32 chunk;
     u64 chunk_offset;
     if (mem_linear_location(block.host, &chunk, &chunk_offset)) {
@@ -408,11 +483,18 @@ static bool translate(u64 address, u64 size, bool quiet, bool open_chunk, bool b
         entry.own_heap = true;
     }
 
+    if (escape_mark && entry.own_heap)
+        entry.escaped = true; // disposition decided atomically with this first creation (below)
     AcquireSRWLockExclusive(&g_windows.lock);
     const Window* w = find_window(address);
     if (w && size <= w->end - address) {
         if (entry.own_heap)
             entry.buffer->Release(); // another thread was first; never used
+        if (w->own_heap) {
+            if (escape_mark)
+                g_windows.list.entries[w - g_windows.list.entries].escaped = true;
+            w->buffer->AddRef(); // caller's lease on the exact window returned
+        }
     } else {
         if (g_windows.list.count == g_windows.list.capacity) {
             u32 capacity = g_windows.list.capacity ? g_windows.list.capacity * 2 : 64;
@@ -431,6 +513,8 @@ static bool translate(u64 address, u64 size, bool quiet, bool open_chunk, bool b
         g_windows.list.count++;
         publish_window_snapshot_locked();
         w = &g_windows.list.entries[at];
+        if (w->own_heap)
+            w->buffer->AddRef(); // caller's lease on the just-created window
     }
     fill(w, address, out);
     ReleaseSRWLockExclusive(&g_windows.lock);
@@ -440,11 +524,62 @@ static bool translate(u64 address, u64 size, bool quiet, bool open_chunk, bool b
 bool gpu_window_find(u64 address, GpuAddress* out) {
     u32 snap_slot;
     const WindowSnapshot* snap = snap_enter(&snap_slot);
-    const Window* w = snap ? snapshot_find_window(snap, address) : nullptr;
-    if (w)
-        fill(w, address, out);
+    const Window* sw = snap ? snapshot_find_window(snap, address) : nullptr;
+    if (!sw) {
+        snap_leave(snap_slot);
+        return false;
+    }
+    if (!sw->own_heap) {
+        fill(sw, address, out); // permanent chunk window: never released, no AddRef needed
+        snap_leave(snap_slot);
+        return true;
+    }
     snap_leave(snap_slot);
-    return w != nullptr;
+    AcquireSRWLockShared(&g_windows.lock);
+    const Window* w = find_window(address);
+    bool found = w && w->own_heap;
+    if (found) {
+        w->buffer->AddRef(); // owned reference for the caller, acquired under the lock (no snapshot race)
+        fill(w, address, out);
+    }
+    ReleaseSRWLockShared(&g_windows.lock);
+    return found;
+}
+
+void gpu_window_escape_buffer(ID3D12Resource* buffer, u64 base, u64 end) {
+    if (!buffer)
+        return;
+    AcquireSRWLockExclusive(&g_windows.lock);
+    bool found = false;
+    for (u32 i = 0; i < g_windows.list.count && !found; i++) {
+        Window& w = g_windows.list.entries[i];
+        if (w.own_heap && w.buffer == buffer) {
+            w.escaped = true;
+            found = true;
+        }
+    }
+    for (u32 i = 0; i < g_windows.replaced_count && !found; i++) {
+        if (g_windows.replaced[i].buffer == buffer) {
+            g_windows.replaced[i].escaped = true;
+            found = true;
+        }
+    }
+    if (found) {
+        buffer->Release(); // the list/replaced entry keeps its own (baseline) reference
+    } else {
+        // Already replaced and baseline-retired: take over the caller's reference as the retained
+        // escaped reference (span may be a subrange of the true window: conservative retention).
+        if (g_windows.replaced_count == g_windows.replaced_capacity) {
+            u32 capacity = g_windows.replaced_capacity ? g_windows.replaced_capacity * 2 : 16;
+            PrivateWindow* grown = (PrivateWindow*)realloc(g_windows.replaced, capacity * sizeof(PrivateWindow));
+            if (!grown)
+                FATAL("out of memory tracking GPU windows");
+            g_windows.replaced = grown;
+            g_windows.replaced_capacity = capacity;
+        }
+        g_windows.replaced[g_windows.replaced_count++] = {base, end, buffer, true};
+    }
+    ReleaseSRWLockExclusive(&g_windows.lock);
 }
 
 bool gpu_window_find_span(u64 address, GpuAddress* out, u64* base_out, u64* end_out) {
@@ -702,17 +837,23 @@ static bool mirror_translate(u64 address, u64 size, GpuAddress* out) {
 }
 
 bool gpu_window_translate(u64 address, u64 size, GpuAddress* out) {
-    if (translate(address, size, false, true, true, out))
+    if (translate(address, size, false, true, true, false, out))
         return true;
     return InterlockedCompareExchange(&g_open_heap_unsupported, 0, 0) && mirror_translate(address, size, out);
 }
 
 bool gpu_translate_contiguous(u64 address, u64 size, bool bind, GpuAddress* out) {
-    return translate(address, size, true, true, bind, out);
+    return translate(address, size, true, true, bind, false, out);
+}
+
+bool gpu_window_translate_escaped(u64 address, u64 size, bool bind, GpuAddress* out) {
+    if (translate(address, size, true, true, bind, true, out))
+        return true;
+    return InterlockedCompareExchange(&g_open_heap_unsupported, 0, 0) && mirror_translate(address, size, out);
 }
 
 bool gpu_translate_open(u64 address, u64 size, GpuAddress* out) {
-    return translate(address, size, true, false, false, out);
+    return translate(address, size, true, false, false, false, out);
 }
 
 bool gpu_window_chunk_open(u32 chunk) {
@@ -732,14 +873,31 @@ bool gpu_translate_bound_physical(u64 address, u64 size, bool allow_open_chunk, 
     u32 snap_slot;
     const WindowSnapshot* snap = snap_enter(&snap_slot);
     bool in_window = false;
+    bool snap_done = false;
     if (snap) {
         const Window* w = snapshot_find_window(snap, address);
         if (w && size <= w->end - address) {
-            fill(w, address, out);
-            in_window = true;
+            if (!w->own_heap) {
+                fill(w, address, out);
+                in_window = true;
+            } else {
+                // Private snapshot hit: lease on the live entry under the lock (never borrowed).
+                snap_leave(snap_slot);
+                snap_done = true;
+                AcquireSRWLockExclusive(&g_windows.lock);
+                const Window* live = find_window(address);
+                if (live && live->own_heap && size <= live->end - address) {
+                    live->buffer->AddRef();
+                    fill(live, address, out);
+                    ReleaseSRWLockExclusive(&g_windows.lock);
+                    return true;
+                }
+                ReleaseSRWLockExclusive(&g_windows.lock);
+            }
         }
     }
-    snap_leave(snap_slot);
+    if (!snap_done)
+        snap_leave(snap_slot);
     if (in_window)
         return true;
     // Keep existing translations valid; only new windows are unavailable.
@@ -762,7 +920,7 @@ bool gpu_translate_bound_physical(u64 address, u64 size, bool allow_open_chunk, 
         return false;
 
     Window entry = {(u64)block.base, (u64)block.base + block.size, cw->desktop_address + chunk_offset,
-                    cw->buffer,      chunk_offset,                 false};
+                    cw->buffer,      chunk_offset,                 false, false};
 
     AcquireSRWLockExclusive(&g_windows.lock);
     const Window* w = find_window(address);
@@ -784,6 +942,8 @@ bool gpu_translate_bound_physical(u64 address, u64 size, bool allow_open_chunk, 
         publish_window_snapshot_locked();
         w = &g_windows.list.entries[at];
     }
+    if (w->own_heap)
+        w->buffer->AddRef(); // caller's lease (an existing private window may satisfy this)
     fill(w, address, out);
     ReleaseSRWLockExclusive(&g_windows.lock);
     return true;
@@ -812,6 +972,7 @@ static void on_mapping_changed(const u8* base, u64 size) {
     for (u32 i = 0; i < g_windows.replaced_count;) {
         PrivateWindow& r = g_windows.replaced[i];
         if (r.base < end && r.end > start) {
+            queue_removed_span(r.base, r.end);
             gpu_retire(r.buffer);
             r = g_windows.replaced[--g_windows.replaced_count];
         } else {

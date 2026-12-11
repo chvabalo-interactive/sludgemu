@@ -1657,13 +1657,19 @@ static bool plan_copy_from_title_memory(ConsoleResource* r, u64 size, TextureUpl
         u64 at = window.offset + p.base_offset + p.mips[m].offset;
         if (p.mips[m].swizzle_mode != 0 ||
             (!unrestricted && (at % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT ||
-                               p.mips[m].pitch_bytes % D3D12_TEXTURE_DATA_PITCH_ALIGNMENT)))
+                               p.mips[m].pitch_bytes % D3D12_TEXTURE_DATA_PITCH_ALIGNMENT))) {
+            if (!window.permanent && window.buffer)
+                window.buffer->Release();
             return fail(5);
+        }
     }
     u64 unused;
     ID3D12Resource* texture = console_resource_desktop(r, &unused, GPU_READ);
-    if (!texture || sources->count + 2 >= TEXTURE_UPLOAD_SOURCES)
+    if (!texture || sources->count + 2 >= TEXTURE_UPLOAD_SOURCES) {
+        if (!window.permanent && window.buffer)
+            window.buffer->Release();
         return fail(6);
+    }
     if (is_pt) {
         if (used_pt)
             *used_pt = true;
@@ -1672,6 +1678,8 @@ static bool plan_copy_from_title_memory(ConsoleResource* r, u64 size, TextureUpl
         g_sync.stats.direct_win_loads++;
     }
     keep_source(sources, window.buffer);
+    if (!window.permanent && window.buffer)
+        window.buffer->Release(); // keep_source holds its own reference
     keep_source(sources, texture);
     u32 first = *mips_count;
     for (u32 m = r->first_mip; m < layout.mip_levels; m++) {
@@ -3098,6 +3106,8 @@ static bool record_uploads(ID3D12GraphicsCommandList8* list, TextureUploadSource
                 g_sync.stats.direct_win_loads++;
             }
             keep_source(sources, window.buffer);
+            if (!window.permanent && window.buffer)
+                window.buffer->Release(); // keep_source holds its own reference
             loads[load_count++] = {&e,         texture, window.desktop_address,
                                    NOT_STAGED, 0,       e.end - e.start,
                                    copy_count, count,   false,
