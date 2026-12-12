@@ -19,6 +19,7 @@
 #include "hle/d3d12/d3d12_tables.h"
 #include "hle/d3d12/view_records.h"
 #include "hle/d3d12/views.h"
+#include "hle/d3d12/texture_sync.h"
 #include "hle/xmem/xmem.h"
 
 static const GUID* const k_descriptor_heap_iids[] = {&__uuidof(ID3D12Object), &__uuidof(ID3D12DeviceChild),
@@ -1929,6 +1930,8 @@ static bool mirror_record_view(ConsoleDescriptorHeap* heap, u32 slot, u32 deskto
         return false;
     }
     const ViewRecord* r = view_records_use(&t->records, raw_id); // keeps it alive while copies use it
+    if (r && r->state == VIEW_RECORD_LIVE && (type_word & DESCRIPTOR_MARKER_IMAGE) && r->key.keeper)
+        texture_sync_touch_resource((ConsoleResource*)(uintptr_t)r->key.keeper, rec_epoch);
     if (same) {
         u64 cur_shown = (heap->shown && desktop_index < heap->visible_count)
                             ? *(const volatile u64*)&heap->shown[desktop_index]
@@ -2705,6 +2708,52 @@ static void mirror_heap_tables(ConsoleDescriptorHeap* heap, const ConsoleCommand
     window_cache_reset(&wc);
     if (work != stack_work)
         free(work);
+}
+
+// Pre-submission touch pass (before tile uploads run): binds of textures whose tiles were let go
+// under memory pressure queue their re-upload now, so the work below never reads let-go tiles.
+// Seen-fresh slots are skipped (the mirror fast path re-touches them within its 8-epoch window,
+// far inside the eviction age filter); stale image-record slots pay the record lookup here instead
+// of twice (mirror right after also looks them up).
+void console_descriptor_touch_tables(const ConsoleCommandList::TableUse* tables, u32 count) {
+    for (u32 t = 0; t != count; t++) {
+        ConsoleDescriptorHeap* heap = tables[t].heap;
+        if (!heap || !heap->visible || !heap->native || !heap->shadow_cpu)
+            continue;
+        if (heap->stride != CONSOLE_DESCRIPTOR_SIZE_RESOURCE)
+            continue;
+        u32 first = tables[t].first, cnt = tables[t].count, df = tables[t].desktop_first;
+        if (first >= heap->desc.NumDescriptors || df >= heap->visible_count)
+            continue;
+        if (cnt > heap->desc.NumDescriptors - first)
+            cnt = heap->desc.NumDescriptors - first;
+        if (cnt > heap->visible_count - df)
+            cnt = heap->visible_count - df;
+        u32 rec_epoch = heap->desktop_type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
+                            ? (u32)*(const volatile long*)&g_resource_epoch_max
+                            : 0u;
+        for (u32 k = 0; k != cnt; k++) {
+            u32 i = first + k, d = df + k;
+            const u8* live = heap->memory + (u64)i * heap->stride;
+            u64 q[2];
+            memcpy(q, live, sizeof(q));
+            if ((u32)q[0] != DESCRIPTOR_MARKER_MAGIC)
+                continue;
+            u32 tw = (u32)(q[0] >> 32);
+            if (((tw & 0xFF) != (u32)heap->desktop_type) || !(tw & DESCRIPTOR_MARKER_RECORD) ||
+                !(tw & DESCRIPTOR_MARKER_IMAGE))
+                continue;
+            ConsoleDescriptorHeap::NativeView* seen = &heap->native[d];
+            if (rec_epoch && seen->generation && seen_is_record(seen->records) && seen->address == q[1] &&
+                seen->epoch && 7u > (u32)(rec_epoch - seen->epoch))
+                continue; // fresh: bound within the mirror fast-path window, not evictable
+            u64 raw_id;
+            RecordTable* rt = record_table_for_id(heap->desktop_type, q[1], &raw_id);
+            const ViewRecord* r = view_records_use(&rt->records, raw_id);
+            if (r && r->state == VIEW_RECORD_LIVE && r->key.keeper)
+                texture_sync_touch_resource((ConsoleResource*)(uintptr_t)r->key.keeper, rec_epoch);
+        }
+    }
 }
 
 void console_descriptor_mirror_tables(const ConsoleCommandList::TableUse* tables, u32 count) {

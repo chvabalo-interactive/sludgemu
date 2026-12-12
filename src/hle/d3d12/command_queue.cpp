@@ -771,6 +771,11 @@ static void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT c
         if (self->type != D3D12_COMMAND_LIST_TYPE_COPY)
             console_descriptor_sync_written();
     }
+    if (self->type != D3D12_COMMAND_LIST_TYPE_COPY) {
+        for (UINT i = 0; i != count; i++)
+            if (lists[i])
+                console_descriptor_touch_tables(lists[i]->tables, lists[i]->table_count);
+    }
     if (self->type != D3D12_COMMAND_LIST_TYPE_COPY && run_uploads_on_tile_queue(false))
         tile_uploads_done = true;
     if (exec_t0) {

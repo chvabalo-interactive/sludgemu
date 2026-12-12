@@ -795,6 +795,8 @@ void console_descriptor_mirror(ConsoleDescriptorHeap* heap, u32 first, u32 count
 
 // Mirrors a command list's noted descriptor tables together, sharing copy/show/window batches per heap.
 void console_descriptor_mirror_tables(const ConsoleCommandList::TableUse* tables, u32 count);
+// Stamps binds of the tables' stale image records before tile uploads run (eviction rewake).
+void console_descriptor_touch_tables(const ConsoleCommandList::TableUse* tables, u32 count);
 // Pre-mirrors relocated tables (desktop_first != first) at command-list Close() on recording worker threads;
 // submission still runs console_descriptor_mirror_tables to pick up any post-Close descriptor writes.
 void console_descriptor_mirror_relocated_tables(const ConsoleCommandList::TableUse* tables, u32 count);

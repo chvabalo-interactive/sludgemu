@@ -66,6 +66,11 @@ void texture_sync_mark(u64 address, u64 size, TextureMarkReason reason = TEX_MAR
 void texture_sync_mark_resource(ConsoleResource* r, TextureMarkReason reason,
                                 bool only_if_gpu_written = false);
 
+// A mirrored bind of `r` (any path, including the mirror fast path's pre-touch): stamps the eviction
+// LRU and, if the texture's tiles were let go under memory pressure, queues it for re-upload before
+// the submitting work runs.
+void texture_sync_touch_resource(ConsoleResource* r, u32 epoch);
+
 // A copy or resolve into `r` (a texture this keeps, texture_sync_tracks) was recorded. On console the copy
 // writes the texture's memory; here it writes the desktop texture only, so from then on nothing refills the
 // texture from title memory, which still holds what was there before the copy: marks of its memory (CPU
