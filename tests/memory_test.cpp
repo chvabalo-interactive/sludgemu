@@ -37,6 +37,250 @@ static bool range_is_free(const u8* base, u64 size) {
 
 static void on_audit_write(u64, u64, MemWriteKind) {}
 
+// VA ownership history: latest retained event with this base/action (category < 0: any), or nullptr.
+static MemVaEvent g_va_events[MEM_VA_HISTORY_CAPACITY];
+static const MemVaEvent* va_latest_event(u64 base, u32 action, s32 category = -1) {
+    u64 first = 0;
+    u64 count = mem_va_history_copy(g_va_events, MEM_VA_HISTORY_CAPACITY, &first);
+    const MemVaEvent* found = nullptr;
+    for (u64 i = 0; i < count; i++)
+        if (g_va_events[i].base == base && g_va_events[i].action == action &&
+            (category < 0 || g_va_events[i].category == (u32)category))
+            found = &g_va_events[i];
+    return found;
+}
+
+struct VaDumpCapture {
+    char* buf;
+    usize size;
+    usize len;
+    u64 lines;
+};
+
+static void on_va_dump_line(void* ctx, const char* line) {
+    VaDumpCapture* capture = (VaDumpCapture*)ctx;
+    capture->lines++;
+    usize n = strlen(line);
+    if (capture->len + n < capture->size) {
+        memcpy(capture->buf + capture->len, line, n);
+        capture->len += n;
+        capture->buf[capture->len] = 0;
+    }
+}
+
+static char g_va_dump_buf[256 * 1024];
+
+// Ownership history: a registered range resolved at its reserve/release instants (start inclusive,
+// release exclusive), the same address re-registered afterwards resolving to the new generation
+// while the old instant still resolves to the old one (address reuse); placeholder map/backed and
+// chunk-linear lifetimes; commit/decommit states inside one lazy lifetime; the CSV dump; and the
+// bounded ring reporting TRUNCATED for pre-ring query times once it wraps.
+static void test_va_history() {
+    MemVaLookup lk = {};
+    void* block = VirtualAlloc(nullptr, 2 * PAGE, MEM_COMMIT, PAGE_READWRITE);
+    CHECK(block != nullptr);
+    if (!block)
+        return;
+    CHECK(mem_audit_register_range(block, 2 * PAGE, MEM_AUDIT_D3D_HEAP));
+    const MemVaEvent* reserve_a = va_latest_event((u64)block, MEM_VA_RESERVE, MEM_VA_CAT_D3D_HEAP);
+    CHECK(reserve_a != nullptr);
+    if (!reserve_a)
+        return;
+    u64 gen_a = reserve_a->generation, time_a = reserve_a->time_filetime100ns;
+    CHECK(mem_va_history_lookup(block, time_a, &lk)); // start instant resolves (inclusive)
+    CHECK(lk.status == MEM_VA_LOOKUP_FOUND && lk.generation == gen_a &&
+          lk.category == MEM_VA_CAT_D3D_HEAP && lk.state_action == MEM_VA_RESERVE);
+    CHECK(!mem_va_history_lookup((u8*)block + 2 * PAGE, time_a, &lk) &&
+          lk.status == MEM_VA_LOOKUP_NONE); // end of the interval does not resolve
+    CHECK(!mem_va_history_lookup(block, time_a - 1, &lk) && lk.status == MEM_VA_LOOKUP_NONE);
+    CHECK(mem_audit_unregister_range(block));
+    const MemVaEvent* release_a = va_latest_event((u64)block, MEM_VA_RELEASE, MEM_VA_CAT_D3D_HEAP);
+    CHECK(release_a != nullptr);
+    if (!release_a)
+        return;
+    u64 time_release_a = release_a->time_filetime100ns;
+    CHECK(mem_va_history_lookup(block, time_release_a - 1, &lk) && lk.generation == gen_a);
+    CHECK(!mem_va_history_lookup(block, time_release_a, &lk) &&
+          lk.status == MEM_VA_LOOKUP_NONE); // release instant does not resolve (exclusive)
+    CHECK(mem_audit_register_range(block, 2 * PAGE, MEM_AUDIT_STAGING_RING)); // address reuse
+    const MemVaEvent* reserve_b = va_latest_event((u64)block, MEM_VA_RESERVE, MEM_VA_CAT_STAGING_RING);
+    CHECK(reserve_b != nullptr);
+    if (!reserve_b)
+        return;
+    CHECK(reserve_b->generation != gen_a);
+    CHECK(mem_va_history_lookup(block, reserve_b->time_filetime100ns, &lk) &&
+          lk.generation == reserve_b->generation && lk.category == MEM_VA_CAT_STAGING_RING);
+    CHECK(mem_va_history_lookup(block, time_a, &lk) && lk.generation == gen_a &&
+          lk.category == MEM_VA_CAT_D3D_HEAP); // the old instant still resolves to the old owner
+    CHECK(mem_audit_unregister_range(block));
+    VirtualFree(block, 0, MEM_RELEASE);
+
+    MemAddressLimits limits = {};
+    u8* base = (u8*)mem_reserve_placeholder(2 * PAGE, limits, 0, PAGE_READWRITE, 0);
+    CHECK(base != nullptr);
+    if (!base)
+        return;
+    const MemVaEvent* reserve = va_latest_event((u64)base, MEM_VA_RESERVE);
+    CHECK(reserve != nullptr);
+    if (!reserve)
+        return;
+    u64 gen = reserve->generation;
+    CHECK(mem_va_history_lookup(base, reserve->time_filetime100ns, &lk) &&
+          lk.generation == gen && lk.category == MEM_VA_CAT_PLACEHOLDER);
+    u64 pfn = 0;
+    CHECK(mem_physical_alloc(1, &pfn));
+    CHECK(mem_map_physical(base, 1, &pfn));
+    const MemVaEvent* mapped = va_latest_event((u64)base, MEM_VA_MAP);
+    CHECK(mapped != nullptr);
+    if (!mapped)
+        return;
+    CHECK(mem_va_history_lookup(base, mapped->time_filetime100ns, &lk) &&
+          lk.generation == gen && lk.state_action == MEM_VA_MAP);
+    CHECK(mem_va_history_lookup(base + PAGE, mapped->time_filetime100ns, &lk) &&
+          lk.generation == gen && lk.state_action == MEM_VA_RESERVE); // page 1 still unmapped
+    ((volatile u8*)base)[0] = 1; // backs the pending page through the VEH
+    const MemVaEvent* backed = va_latest_event((u64)base, MEM_VA_BACKED);
+    CHECK(backed != nullptr);
+    if (!backed)
+        return;
+    u64 backed_time = backed->time_filetime100ns; // later va_latest_event calls reuse its buffer
+    CHECK(mem_va_history_lookup(base, backed_time, &lk) && lk.generation == gen &&
+          lk.state_action == MEM_VA_BACKED);
+    void* linear = mem_physical_bound_ptr(pfn); // the chunk template slot now committed
+    CHECK(linear != nullptr);
+    u32 chunk = 0;
+    u64 off = 0;
+    CHECK(mem_linear_location(linear, &chunk, &off));
+    u64 chunk_base = (u64)linear - off;
+    const MemVaEvent* chunk_commit =
+        va_latest_event(chunk_base, MEM_VA_COMMIT, MEM_VA_CAT_CHUNK_LINEAR);
+    CHECK(chunk_commit != nullptr);
+    if (chunk_commit) {
+        CHECK(mem_va_history_lookup(linear, chunk_commit->time_filetime100ns, &lk) &&
+              lk.category == MEM_VA_CAT_CHUNK_LINEAR && lk.state_action == MEM_VA_COMMIT);
+        CHECK(mem_va_history_lookup(linear, chunk_commit->time_filetime100ns - 1, &lk) &&
+              lk.category == MEM_VA_CAT_CHUNK_LINEAR && lk.state_action == MEM_VA_RESERVE);
+        CHECK(mem_va_history_lookup((const void*)(chunk_base + MEM_CHUNK_SIZE - 1),
+                                    chunk_commit->time_filetime100ns, &lk) &&
+              lk.state_action == MEM_VA_COMMIT); // last byte of the chunk slot
+    }
+    CHECK(mem_release(base));
+    const MemVaEvent* released = va_latest_event((u64)base, MEM_VA_RELEASE);
+    CHECK(released != nullptr);
+    if (!released)
+        return;
+    CHECK(!mem_va_history_lookup(base, released->time_filetime100ns, &lk) &&
+          lk.status == MEM_VA_LOOKUP_NONE);
+    CHECK(mem_va_history_lookup(base, backed_time, &lk) && lk.generation == gen &&
+          lk.state_action == MEM_VA_BACKED); // history survives the release, at its own instant
+    mem_physical_free(1, &pfn);
+
+    u8* lazy = (u8*)mem_alloc_virtual(nullptr, 4 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, limits,
+                                      MEM_RANGE_LAZY | MEM_RANGE_CPU_ACCESS, 0);
+    CHECK(lazy != nullptr);
+    if (!lazy)
+        return;
+    const MemVaEvent* commit0 = va_latest_event((u64)lazy, MEM_VA_COMMIT);
+    CHECK(commit0 != nullptr);
+    if (!commit0)
+        return;
+    u64 lazy_gen = commit0->generation;
+    CHECK(mem_va_history_lookup(lazy + PAGE, commit0->time_filetime100ns, &lk) &&
+          lk.generation == lazy_gen && lk.category == MEM_VA_CAT_LAZY &&
+          lk.state_action == MEM_VA_COMMIT);
+    CHECK(mem_decommit_virtual(lazy + PAGE, PAGE));
+    const MemVaEvent* decommitted = va_latest_event((u64)lazy + PAGE, MEM_VA_DECOMMIT);
+    CHECK(decommitted != nullptr);
+    if (!decommitted)
+        return;
+    CHECK(mem_va_history_lookup(lazy + PAGE, decommitted->time_filetime100ns, &lk) &&
+          lk.generation == lazy_gen && lk.state_action == MEM_VA_DECOMMIT);
+    CHECK(mem_va_history_lookup(lazy, decommitted->time_filetime100ns, &lk) &&
+          lk.generation == lazy_gen && lk.state_action == MEM_VA_COMMIT); // page 0 untouched
+    CHECK(mem_alloc_virtual(lazy + PAGE, PAGE, MEM_COMMIT, PAGE_READWRITE, limits, 0, 0) != nullptr);
+    const MemVaEvent* recommitted = va_latest_event((u64)lazy + PAGE, MEM_VA_COMMIT);
+    CHECK(recommitted != nullptr);
+    if (recommitted)
+        CHECK(mem_va_history_lookup(lazy + PAGE, recommitted->time_filetime100ns, &lk) &&
+              lk.generation == lazy_gen && lk.state_action == MEM_VA_COMMIT);
+    CHECK(mem_release(lazy));
+
+    // A GPU section range has two lifetimes at two VAs: the title view and our host view, each with
+    // its own generation, both closed by the one release.
+    u8* sec = (u8*)mem_alloc_virtual(nullptr, 4 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, limits,
+                                     MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS, 0);
+    CHECK(sec != nullptr);
+    if (!sec)
+        return;
+    MemBlock sec_block = {};
+    CHECK(mem_backing_block(sec, &sec_block));
+    CHECK(sec_block.host != nullptr && sec_block.host != sec);
+    const MemVaEvent* sec_reserve = va_latest_event((u64)sec, MEM_VA_RESERVE, MEM_VA_CAT_SECTION);
+    const MemVaEvent* host_reserve =
+        va_latest_event((u64)sec_block.host, MEM_VA_RESERVE, MEM_VA_CAT_SECTION);
+    const MemVaEvent* host_commit =
+        va_latest_event((u64)sec_block.host, MEM_VA_COMMIT, MEM_VA_CAT_SECTION);
+    CHECK(sec_reserve != nullptr && host_reserve != nullptr && host_commit != nullptr);
+    if (!sec_reserve || !host_reserve || !host_commit)
+        return;
+    u64 sec_gen = sec_reserve->generation, host_gen = host_reserve->generation;
+    u64 host_commit_time = host_commit->time_filetime100ns;
+    CHECK(sec_gen != host_gen);
+    CHECK(mem_va_history_lookup(sec, sec_reserve->time_filetime100ns, &lk) &&
+          lk.generation == sec_gen && lk.category == MEM_VA_CAT_SECTION);
+    CHECK(mem_va_history_lookup(sec_block.host, host_reserve->time_filetime100ns, &lk) &&
+          lk.generation == host_gen && lk.category == MEM_VA_CAT_SECTION);
+    CHECK(mem_va_history_lookup(sec_block.host, host_commit_time, &lk) && lk.generation == host_gen &&
+          lk.state_action == MEM_VA_COMMIT);
+    CHECK(mem_release(sec));
+    const MemVaEvent* host_released =
+        va_latest_event((u64)sec_block.host, MEM_VA_RELEASE, MEM_VA_CAT_SECTION);
+    CHECK(host_released != nullptr);
+    if (!host_released)
+        return;
+    CHECK(!mem_va_history_lookup(sec_block.host, host_released->time_filetime100ns, &lk) &&
+          lk.status == MEM_VA_LOOKUP_NONE); // the host lifetime closed with the range
+    CHECK(mem_va_history_lookup(sec_block.host, host_commit_time, &lk) && lk.generation == host_gen &&
+          lk.state_action == MEM_VA_COMMIT);
+
+    VaDumpCapture capture = {g_va_dump_buf, sizeof(g_va_dump_buf), 0, 0};
+    g_va_dump_buf[0] = 0;
+    u64 emitted = mem_va_history_dump_csv(on_va_dump_line, &capture);
+    CHECK(emitted > 10 && capture.lines == emitted + 2); // meta + header + rows
+    CHECK(strncmp(g_va_dump_buf, "# va-history format=1", 21) == 0);
+    CHECK(strstr(g_va_dump_buf, "seq,time_filetime100ns,generation,base,size,category,action,flags") !=
+          nullptr);
+    CHECK(strstr(g_va_dump_buf, ",placeholder,map,") != nullptr);
+    CHECK(strstr(g_va_dump_buf, ",lazy,decommit,") != nullptr);
+    CHECK(mem_va_history_write_csv("va_history_test.csv"));
+    FILE* dump = fopen("va_history_test.csv", "rb");
+    CHECK(dump != nullptr);
+    if (dump) {
+        char head[32] = {};
+        CHECK(fread(head, 1, sizeof(head) - 1, dump) == sizeof(head) - 1);
+        CHECK(strncmp(head, "# va-history format=1", 21) == 0);
+        fclose(dump);
+    }
+    remove("va_history_test.csv");
+
+    // Ring wrap (last, on purpose: it floods the history for later tests, which never look up).
+    void* wrap_block = VirtualAlloc(nullptr, PAGE, MEM_COMMIT, PAGE_READWRITE);
+    CHECK(wrap_block != nullptr);
+    if (!wrap_block)
+        return;
+    for (u64 i = 0; i < MEM_VA_HISTORY_CAPACITY / 2 + 32; i++) {
+        CHECK(mem_audit_register_range(wrap_block, PAGE, MEM_AUDIT_D3D_HEAP));
+        CHECK(mem_audit_unregister_range(wrap_block));
+    }
+    MemVaHistoryInfo info;
+    mem_va_history_info(&info);
+    CHECK(info.truncated && info.events_appended > MEM_VA_HISTORY_CAPACITY && info.oldest_seq > 1);
+    CHECK(!mem_va_history_lookup(wrap_block, 1, &lk) && lk.status == MEM_VA_LOOKUP_TRUNCATED);
+    CHECK(!mem_va_history_lookup(wrap_block, mem_va_history_time_now(), &lk) &&
+          lk.status == MEM_VA_LOOKUP_NONE); // unregistered before the query instant
+    VirtualFree(wrap_block, 0, MEM_RELEASE);
+}
+
 // Fault audit classification: linear-view addresses are CHUNK, registered consumer ranges classify
 // by their kind, everything else is OTHER; unregistering restores OTHER.
 static void test_audit_classify() {
@@ -2200,6 +2444,7 @@ int main(int argc, char** argv) {
     }
     mem_add_mapping_listener(on_mapping_changed);
     test_audit_classify();
+    test_va_history();
     test_placeholder_release();
     test_runs_and_remaps();
     test_out_of_order_slices_form_one_block();

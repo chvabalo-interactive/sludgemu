@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "common/log.h"
+#include "core/memory.h"
 #include "gpu/page_tables.h"
 #include "gpu/shader_programs.h"
 #include "shader/translate.h"
@@ -167,6 +168,9 @@ void gpu_directory_init() {
     memset(copies, 0, REPORT_SLOTS * REPORT_SLOT_BYTES);
     memset(zeros, 0, REPORT_SLOT_BYTES);
     g_dir.copies = (u32*)copies;
+    // Process-lifetime CPU mappings (see page_tables.cpp): registered, never unregistered.
+    mem_audit_register_range(copies, REPORT_SLOTS * REPORT_SLOT_BYTES, MEM_AUDIT_STAGING_RING);
+    mem_audit_register_range(zeros, REPORT_SLOT_BYTES, MEM_AUDIT_STAGING_RING);
     g_dir.views_cpu = g_dir.views_heap->GetCPUDescriptorHandleForHeapStart().ptr;
     g_dir.stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     // View 0, the null view: reads through it return zeros.

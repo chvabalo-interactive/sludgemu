@@ -772,6 +772,8 @@ static bool mirror_create() {
     g_mirror.buffer = buffer;
     g_mirror.gpu_address = buffer->GetGPUVirtualAddress();
     g_mirror.memory = (volatile u32*)mapped;
+    // Process-lifetime CPU mapping (see page_tables.cpp): registered, never unregistered.
+    mem_audit_register_range(mapped, (u64)MIRROR_BLOCK * MIRROR_BLOCKS, MEM_AUDIT_STAGING_RING);
     return true;
 }
 

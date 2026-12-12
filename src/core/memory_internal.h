@@ -16,6 +16,8 @@ struct MemRegion {
 
 struct RangeSlot {
     MemRange info;
+    u64 va_generation; // ownership-history lifetime id (see memory.h, MemVaEvent)
+    u64 va_host_generation; // separate lifetime id for a section range's host view (s.host), 0 if none
     MemRegion* regions; // placeholder ranges only; sorted by first_page, regions[0].first_page == 0
     u32 region_count;
     u32 region_capacity;

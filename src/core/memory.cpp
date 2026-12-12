@@ -1,7 +1,9 @@
 #include "core/memory.h"
 
 #include <windows.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #if defined(__AVX2__)
 #include <immintrin.h>
 #endif
@@ -52,6 +54,7 @@ struct MemAuditRange {
     u64 base; // 0 = empty slot
     u64 end;
     u32 kind;
+    u64 va_generation; // ownership-history lifetime id of this registration
 };
 static MemAuditRange g_audit_ranges[MEM_AUDIT_REGISTRY_SLOTS];
 static SRWLOCK g_audit_range_lock = SRWLOCK_INIT;
@@ -71,6 +74,356 @@ static u64 g_audit_chunk_last_peak[MAX_CHUNKS];
 static u64 g_audit_chunk_seen_created[MAX_CHUNKS];
 static u32 g_audit_last_chunks;
 static u64 g_audit_last_bound;
+
+// ---------------------------------------------------------------------------------------------
+// Virtual-address ownership history (diagnostics)
+//
+// A fixed ring of lifecycle events, oldest overwritten first. Appending claims the next seq with
+// one interlocked increment and publishes the slot's seq last, so readers (lookup/copy/dump, all
+// off the fault path) validate a copied slot by re-reading its seq and skip slots a racing append
+// rewrote. The append itself takes no lock and allocates nothing: callers in the VEH (lazy commit,
+// pending backing) already hold range_lock, and every other caller is an ordinary lifecycle path.
+// The clock is anchored at mem_init (before the VEH is installed), so time reads in the handler
+// never initialize anything.
+struct MemVaSlot {
+    volatile u64 seq;
+    volatile u64 time_filetime100ns;
+    volatile u64 generation;
+    volatile u64 base;
+    volatile u64 size;
+    volatile u32 category;
+    volatile u32 action;
+    volatile u32 flags;
+};
+static MemVaSlot g_va_ring[MEM_VA_HISTORY_CAPACITY];
+static volatile LONG64 g_va_next_seq;
+static volatile LONG64 g_va_next_generation;
+static volatile long g_va_clock_state; // 0 uninit, 2 initializing, 1 ready
+static u64 g_va_clock_freq;
+static u64 g_va_anchor_qpc;
+static u64 g_va_anchor_filetime100ns;
+static u64 g_va_linear_generation; // lifetime id of the linear-view template reservation
+
+static void mem_va_clock_init() {
+    if (InterlockedCompareExchange(&g_va_clock_state, 2, 0) != 0)
+        return;
+    LARGE_INTEGER freq, now;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&now);
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    g_va_clock_freq = (u64)freq.QuadPart;
+    g_va_anchor_qpc = (u64)now.QuadPart;
+    g_va_anchor_filetime100ns = ((u64)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+    InterlockedExchange(&g_va_clock_state, 1); // publishes the anchors above
+}
+
+u64 mem_va_history_time_now() {
+    // Ready since mem_init in every real run; the spin only covers a pre-init registration racing
+    // the one initializing thread at startup, before any VEH exists.
+    while (InterlockedAdd(&g_va_clock_state, 0) != 1)
+        mem_va_clock_init();
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    u64 delta = (u64)now.QuadPart >= g_va_anchor_qpc ? (u64)now.QuadPart - g_va_anchor_qpc : 0;
+    if (!g_va_clock_freq)
+        return g_va_anchor_filetime100ns;
+    // Split so no intermediate exceeds u64: whole seconds, then the sub-second remainder.
+    u64 seconds = delta / g_va_clock_freq;
+    u64 rem = delta % g_va_clock_freq;
+    return g_va_anchor_filetime100ns + seconds * 10000000ull + rem * 10000000ull / g_va_clock_freq;
+}
+
+static u64 mem_va_next_generation() {
+    return (u64)InterlockedIncrement64(&g_va_next_generation);
+}
+
+static u32 mem_va_category_from_flags(u32 flags) {
+    if (flags & MEM_RANGE_PLACEHOLDER)
+        return MEM_VA_CAT_PLACEHOLDER;
+    if (flags & MEM_RANGE_SECTION)
+        return MEM_VA_CAT_SECTION;
+    if (flags & MEM_RANGE_LAZY)
+        return MEM_VA_CAT_LAZY;
+    return MEM_VA_CAT_VIRTUAL;
+}
+
+static void mem_va_append(u64 generation, u64 base, u64 size, u32 category, u32 action, u32 flags) {
+    if (!base || !size)
+        return;
+    u64 seq = (u64)InterlockedIncrement64(&g_va_next_seq);
+    MemVaSlot& slot = g_va_ring[(seq - 1) % MEM_VA_HISTORY_CAPACITY];
+    slot.time_filetime100ns = mem_va_history_time_now();
+    slot.generation = generation;
+    slot.base = base;
+    slot.size = size;
+    slot.category = category;
+    slot.action = action;
+    slot.flags = flags;
+    InterlockedExchange64((volatile LONG64*)&slot.seq, (LONG64)seq); // publish last
+}
+
+static u64 mem_va_first_seq() {
+    u64 appended = (u64)InterlockedAdd64(&g_va_next_seq, 0);
+    if (!appended)
+        return 0;
+    return appended > MEM_VA_HISTORY_CAPACITY ? appended - MEM_VA_HISTORY_CAPACITY + 1 : 1;
+}
+
+static bool mem_va_slot_copy(u64 seq, MemVaEvent* out) {
+    if (!seq)
+        return false;
+    const MemVaSlot& slot = g_va_ring[(seq - 1) % MEM_VA_HISTORY_CAPACITY];
+    if (InterlockedAdd64((volatile LONG64*)&slot.seq, 0) != (LONG64)seq)
+        return false;
+    MemVaEvent ev = {};
+    ev.seq = seq;
+    ev.time_filetime100ns = slot.time_filetime100ns;
+    ev.generation = slot.generation;
+    ev.base = slot.base;
+    ev.size = slot.size;
+    ev.category = slot.category;
+    ev.action = slot.action;
+    ev.flags = slot.flags;
+    MemoryBarrier();
+    if (InterlockedAdd64((volatile LONG64*)&slot.seq, 0) != (LONG64)seq)
+        return false; // overwritten while copying: torn read, caller skips this seq
+    *out = ev;
+    return true;
+}
+
+static bool mem_va_covers(const MemVaEvent& ev, u64 addr) {
+    return addr >= ev.base && addr - ev.base < ev.size;
+}
+
+void mem_va_history_info(MemVaHistoryInfo* out) {
+    if (!out)
+        return;
+    u64 appended = (u64)InterlockedAdd64(&g_va_next_seq, 0);
+    MemVaEvent ev = {};
+    *out = {};
+    out->capacity = MEM_VA_HISTORY_CAPACITY;
+    out->events_appended = appended;
+    out->truncated = appended > MEM_VA_HISTORY_CAPACITY;
+    out->oldest_seq = mem_va_first_seq();
+    out->newest_seq = appended;
+    // A slot being overwritten right now fails validation; the next retained one is close enough
+    // for the truncated-before marker (lookups scan with their own validation anyway).
+    for (u64 seq = out->oldest_seq; seq && seq <= appended && seq < out->oldest_seq + 16; seq++)
+        if (mem_va_slot_copy(seq, &ev)) {
+            out->oldest_time = ev.time_filetime100ns;
+            break;
+        }
+    for (u64 seq = appended, tries = 0; seq && tries < 16; seq--, tries++)
+        if (mem_va_slot_copy(seq, &ev)) {
+            out->newest_time = ev.time_filetime100ns;
+            break;
+        }
+}
+
+u64 mem_va_history_copy(MemVaEvent* out, u64 capacity, u64* first_seq) {
+    if (first_seq)
+        *first_seq = 0;
+    if (!out || !capacity)
+        return 0;
+    u64 last = (u64)InterlockedAdd64(&g_va_next_seq, 0);
+    u64 first = mem_va_first_seq();
+    u64 copied = 0;
+    for (u64 seq = first; seq && seq <= last && copied < capacity; seq++) {
+        MemVaEvent ev;
+        if (!mem_va_slot_copy(seq, &ev))
+            continue;
+        if (!copied && first_seq)
+            *first_seq = ev.seq;
+        out[copied++] = ev;
+    }
+    return copied;
+}
+
+bool mem_va_history_lookup(const void* addr, u64 time, MemVaLookup* out) {
+    if (!out)
+        return false;
+    *out = {};
+    out->status = MEM_VA_LOOKUP_NONE;
+    if (!addr)
+        return false;
+    u64 at = (u64)addr;
+    MemVaHistoryInfo info;
+    mem_va_history_info(&info);
+    bool have_active = false;
+    u64 active_gen = 0, second_gen = 0, candidates = 0;
+    MemVaEvent active = {};
+    u32 active_state = MEM_VA_RESERVE;
+    u64 active_state_time = 0, active_state_seq = 0;
+    bool active_orphan = false;
+    // A second overlapping lifetime is tracked fully (and promoted when the first releases), so
+    // sequential reuse resolves to the later generation while true overlap reports AMBIGUOUS.
+    bool have_second = false;
+    MemVaEvent second = {};
+    u32 second_state = MEM_VA_RESERVE;
+    u64 second_state_time = 0, second_state_seq = 0;
+    bool second_orphan = false;
+    for (u64 seq = info.oldest_seq; seq && seq <= info.newest_seq; seq++) {
+        MemVaEvent ev;
+        if (!mem_va_slot_copy(seq, &ev) || ev.time_filetime100ns > time)
+            continue; // torn slot, or an event after the query instant: not applied
+        if (!mem_va_covers(ev, at))
+            continue;
+        if (ev.action == MEM_VA_RESERVE) {
+            if (have_active && !have_second && ev.generation != active_gen) {
+                have_second = true;
+                second = ev;
+                second_gen = ev.generation;
+                second_state = MEM_VA_RESERVE;
+                second_state_time = ev.time_filetime100ns;
+                second_state_seq = ev.seq;
+                second_orphan = false;
+                candidates++;
+                continue;
+            }
+            if (have_active) {
+                candidates++; // a third (or duplicate) overlapping lifetime: counted, not tracked
+                continue;
+            }
+            have_active = true;
+            candidates = 1;
+            second_gen = 0;
+            have_second = false;
+            active = ev;
+            active_gen = ev.generation;
+            active_state = MEM_VA_RESERVE;
+            active_state_time = ev.time_filetime100ns;
+            active_state_seq = ev.seq;
+            active_orphan = false;
+        } else if (ev.action == MEM_VA_RELEASE) {
+            if (have_active && ev.generation == active_gen) {
+                if (have_second) { // promote the overlapping lifetime that is still live
+                    active = second;
+                    active_gen = second.generation;
+                    active_state = second_state;
+                    active_state_time = second_state_time;
+                    active_state_seq = second_state_seq;
+                    active_orphan = second_orphan;
+                    have_second = false;
+                    second_gen = 0;
+                    candidates = candidates > 1 ? candidates - 1 : 1;
+                } else {
+                    have_active = false;
+                    candidates = 0;
+                    second_gen = 0;
+                }
+            } else if (have_second && ev.generation == second.generation) {
+                have_second = false;
+                second_gen = 0;
+                candidates = candidates > 1 ? candidates - 1 : 1;
+            } else if (have_active) {
+                candidates++;
+                if (!second_gen)
+                    second_gen = ev.generation;
+            }
+        } else if (have_active && ev.generation == active_gen) {
+            active_state = ev.action;
+            active_state_time = ev.time_filetime100ns;
+            active_state_seq = ev.seq;
+        } else if (!have_active) {
+            // Orphan: this lifetime's RESERVE fell out of the ring, but a later in-lifetime event
+            // covering the address survived, so the lifetime was live at the query time.
+            have_active = true;
+            candidates = 1;
+            second_gen = 0;
+            have_second = false;
+            active = ev;
+            active_gen = ev.generation;
+            active_state = ev.action;
+            active_state_time = ev.time_filetime100ns;
+            active_state_seq = ev.seq;
+            active_orphan = true;
+        } else if (have_second && ev.generation == second.generation) {
+            second_state = ev.action;
+            second_state_time = ev.time_filetime100ns;
+            second_state_seq = ev.seq;
+        } else {
+            candidates++;
+            if (!second_gen)
+                second_gen = ev.generation;
+        }
+    }
+    if (candidates > 1 && have_active) {
+        out->status = MEM_VA_LOOKUP_AMBIGUOUS;
+    } else if (have_active) {
+        out->status = MEM_VA_LOOKUP_FOUND;
+    } else if (info.truncated && info.oldest_time && time < info.oldest_time) {
+        out->status = MEM_VA_LOOKUP_TRUNCATED; // the covering reserve may have been overwritten
+        return false;
+    } else {
+        return false; // NONE: no retained lifetime covers the address at that time
+    }
+    out->category = active.category;
+    out->generation = active.generation;
+    out->generation2 = second_gen;
+    out->base = active.base;
+    out->size = active.size;
+    out->start_time = active_orphan ? 0 : active.time_filetime100ns;
+    out->start_seq = active.seq;
+    out->state_action = active_state;
+    out->last_time = active_state_time;
+    out->last_seq = active_state_seq;
+    out->candidates = candidates ? candidates : 1;
+    if (active_orphan)
+        out->lookup_flags |= MEM_VA_LOOKUP_START_TRUNCATED;
+    return true;
+}
+
+static const char* const g_va_category_names[MEM_VA_CAT_COUNT] = {
+    "other", "chunk_linear", "placeholder", "lazy", "section", "virtual", "d3d_heap", "staging_ring",
+};
+static const char* const g_va_action_names[MEM_VA_ACTION_COUNT] = {
+    "reserve", "commit", "decommit", "release", "map", "unmap", "backed",
+};
+
+u64 mem_va_history_dump_csv(MemVaHistoryEmit emit, void* ctx) {
+    if (!emit)
+        return 0;
+    MemVaHistoryInfo info;
+    mem_va_history_info(&info);
+    char line[256];
+    _snprintf_s(line, sizeof(line), _TRUNCATE,
+                "# va-history format=1 capacity=%llu events_appended=%llu oldest_seq=%llu "
+                "newest_seq=%llu truncated=%d time_unit=filetime100ns qpc_freq=%llu boot_qpc=%llu "
+                "boot_filetime100ns=%llu\n",
+                info.capacity, info.events_appended, info.oldest_seq, info.newest_seq,
+                info.truncated ? 1 : 0, g_va_clock_freq, g_va_anchor_qpc, g_va_anchor_filetime100ns);
+    emit(ctx, line);
+    emit(ctx, "seq,time_filetime100ns,generation,base,size,category,action,flags\n");
+    u64 emitted = 0;
+    for (u64 seq = info.oldest_seq; seq && seq <= info.newest_seq; seq++) {
+        MemVaEvent ev;
+        if (!mem_va_slot_copy(seq, &ev))
+            continue;
+        _snprintf_s(line, sizeof(line), _TRUNCATE, "%llu,%llu,%llu,0x%llx,0x%llx,%s,%s,0x%x\n", ev.seq,
+                    ev.time_filetime100ns, ev.generation, ev.base, ev.size,
+                    ev.category < MEM_VA_CAT_COUNT ? g_va_category_names[ev.category] : "other",
+                    ev.action < MEM_VA_ACTION_COUNT ? g_va_action_names[ev.action] : "unknown", ev.flags);
+        emit(ctx, line);
+        emitted++;
+    }
+    return emitted;
+}
+
+static void mem_va_dump_line(void* ctx, const char* line) {
+    fputs(line, (FILE*)ctx);
+}
+
+bool mem_va_history_write_csv(const char* path) {
+    if (!path || !path[0])
+        return false;
+    FILE* f = nullptr;
+    if (fopen_s(&f, path, "w") != 0 || !f)
+        return false;
+    mem_va_history_dump_csv(mem_va_dump_line, f);
+    fclose(f);
+    return true;
+}
 
 u32 mem_audit_classify(const void* addr) {
     const u8* p = (const u8*)addr;
@@ -107,6 +460,10 @@ bool mem_audit_register_range(const void* base, u64 size, u32 kind) {
             g_audit_ranges[i].base = (u64)base;
             g_audit_ranges[i].end = (u64)base + size;
             g_audit_ranges[i].kind = kind;
+            g_audit_ranges[i].va_generation = mem_va_next_generation();
+            mem_va_append(g_audit_ranges[i].va_generation, (u64)base, size,
+                          kind == MEM_AUDIT_D3D_HEAP ? MEM_VA_CAT_D3D_HEAP : MEM_VA_CAT_STAGING_RING,
+                          MEM_VA_RESERVE, 0);
             ReleaseSRWLockExclusive(&g_audit_range_lock);
             return true;
         }
@@ -122,7 +479,13 @@ bool mem_audit_unregister_range(const void* base) {
     bool done = false;
     for (u32 i = 0; i != MEM_AUDIT_REGISTRY_SLOTS && !done; i++)
         if (g_audit_ranges[i].base == (u64)base) {
+            u64 generation = g_audit_ranges[i].va_generation;
+            u64 end = g_audit_ranges[i].end;
+            u32 kind = g_audit_ranges[i].kind;
             g_audit_ranges[i] = {};
+            mem_va_append(generation, (u64)base, end - (u64)base,
+                          kind == MEM_AUDIT_D3D_HEAP ? MEM_VA_CAT_D3D_HEAP : MEM_VA_CAT_STAGING_RING,
+                          MEM_VA_RELEASE, 0);
             done = true;
         }
     ReleaseSRWLockExclusive(&g_audit_range_lock);
@@ -275,6 +638,23 @@ void mem_audit_report_if_due(bool force) {
     }
     g_audit_last_chunks = created;
     g_audit_last_bound = bound;
+    MemVaHistoryInfo va_info;
+    mem_va_history_info(&va_info);
+    LOG_I("memory",
+          "audit va-history: events_appended=%llu oldest_seq=%llu newest_seq=%llu truncated=%d "
+          "capacity=%llu (SLUDGE_VA_HISTORY_DUMP=<path> writes the CSV history on each report)",
+          va_info.events_appended, va_info.oldest_seq, va_info.newest_seq, va_info.truncated ? 1 : 0,
+          va_info.capacity);
+    char va_dump_path[512];
+    if (GetEnvironmentVariableA("SLUDGE_VA_HISTORY_DUMP", va_dump_path, sizeof(va_dump_path)) > 0) {
+        if (!mem_va_history_write_csv(va_dump_path)) {
+            static bool va_dump_fail_logged; // single reporter (g_audit_reporting), plain static is safe
+            if (!va_dump_fail_logged) {
+                va_dump_fail_logged = true;
+                LOG_W("memory", "cannot write VA history dump to %s", va_dump_path);
+            }
+        }
+    }
     InterlockedExchange(&g_audit_reporting, 0);
 }
 
@@ -299,6 +679,7 @@ u64 mem_audit_chunk_bound_peak_pages(u32 chunk) {
 bool mem_init(u64 physical_bytes) {
     InitializeSRWLock(&g_mem.phys_lock);
     InitializeSRWLock(&g_mem.range_lock);
+    mem_va_clock_init(); // anchor before the VEH exists: fault-path appends only read it
 
     HMODULE kb = GetModuleHandleW(L"kernelbase.dll");
     g_mem.virtual_alloc2 = (VirtualAlloc2Fn)GetProcAddress(kb, "VirtualAlloc2");
@@ -332,6 +713,10 @@ bool mem_init(u64 physical_bytes) {
             return false;
         }
     }
+    // The whole linear view is one template reservation; each chunk's COMMIT lands inside it.
+    g_va_linear_generation = mem_va_next_generation();
+    mem_va_append(g_va_linear_generation, (u64)g_mem.linear, physical_bytes, MEM_VA_CAT_CHUNK_LINEAR,
+                  MEM_VA_RESERVE, 0);
     u64 words = (g_mem.total_pages + 63) / 64;
     u64 table_bytes = words * 8 * 3 + g_mem.total_pages * 4 * 2 + g_mem.total_pages * 8 +
                       g_mem.total_pages * sizeof(u32);
@@ -458,6 +843,8 @@ static void create_chunk(u32 index) {
     g_mem.chunks[index] = section;
     g_mem.chunks_created++;
     g_mem.chunk_created_ms[index] = GetTickCount64();
+    mem_va_append(g_va_linear_generation, (u64)(g_mem.linear + (u64)index * MEM_CHUNK_SIZE),
+                  MEM_CHUNK_SIZE, MEM_VA_CAT_CHUNK_LINEAR, MEM_VA_COMMIT, 0);
     LOG_I("memory", "physical chunk %u committed (%llu MiB) at %llu ms, bound %llu MiB", index,
           MEM_CHUNK_SIZE >> 20, g_mem.chunk_created_ms[index], g_mem.bound_real * MEM_PAGE_SIZE >> 20);
 }
@@ -1715,6 +2102,8 @@ static void add_range(u8* base, u64 size, u32 flags, u32 protect, u64 xflags, Me
     s.info.flags = flags;
     s.info.protect = protect;
     s.info.xflags = xflags;
+    s.va_generation = mem_va_next_generation();
+    s.va_host_generation = 0;
     s.regions = regions;
     s.region_count = regions ? 1 : 0;
     s.region_capacity = regions ? 1 : 0;
@@ -1730,6 +2119,27 @@ static void add_range(u8* base, u64 size, u32 flags, u32 protect, u64 xflags, Me
     s.custom_protect = false;
     if (!all_committed && initial_committed_bytes)
         range_mark_committed(&s, (u64)base, (u64)base + initial_committed_bytes);
+    // Published now: reserve (and the initial commit, where the caller committed up front) carry
+    // this lifetime's generation, still under the range lock so release cannot interleave.
+    mem_va_append(s.va_generation, (u64)base, size, mem_va_category_from_flags(flags), MEM_VA_RESERVE,
+                  flags);
+    if (all_committed)
+        mem_va_append(s.va_generation, (u64)base, size, mem_va_category_from_flags(flags), MEM_VA_COMMIT,
+                      flags);
+    else if (initial_committed_bytes)
+        mem_va_append(s.va_generation, (u64)base, initial_committed_bytes,
+                      mem_va_category_from_flags(flags), MEM_VA_COMMIT, flags);
+    if (host) {
+        // The host view is a second mapping of the same section at a different VA, with its own
+        // lifetime: pages committed through the title view are committed through it too.
+        s.va_host_generation = mem_va_next_generation();
+        mem_va_append(s.va_host_generation, (u64)host, size, MEM_VA_CAT_SECTION, MEM_VA_RESERVE, flags);
+        if (all_committed)
+            mem_va_append(s.va_host_generation, (u64)host, size, MEM_VA_CAT_SECTION, MEM_VA_COMMIT, flags);
+        else if (initial_committed_bytes)
+            mem_va_append(s.va_host_generation, (u64)host, initial_committed_bytes, MEM_VA_CAT_SECTION,
+                          MEM_VA_COMMIT, flags);
+    }
     ReleaseSRWLockExclusive(&g_mem.range_lock);
 }
 
@@ -1928,6 +2338,14 @@ void* mem_alloc_virtual(void* base, u64 size, u32 alloc_type, u32 protect, const
             u64 clamped_hi = hi < end ? hi : end;
             range_mark_committed(s, lo, clamped_hi);
             tracking_committed(s, lo, clamped_hi);
+            u64 ev_lo = lo < (u64)s->info.base ? (u64)s->info.base : lo;
+            if (clamped_hi > ev_lo) {
+                mem_va_append(s->va_generation, ev_lo, clamped_hi - ev_lo,
+                              mem_va_category_from_flags(s->info.flags), MEM_VA_COMMIT, s->info.flags);
+                if (s->host) // committing the section commits it through the host view as well
+                    mem_va_append(s->va_host_generation, (u64)s->host + (ev_lo - (u64)s->info.base),
+                                  clamped_hi - ev_lo, MEM_VA_CAT_SECTION, MEM_VA_COMMIT, s->info.flags);
+            }
         }
         ReleaseSRWLockExclusive(&g_mem.range_lock);
     } else {
@@ -2020,10 +2438,14 @@ static void back_and_map_locked(RangeSlot* s, u32 first, u32 count, const u32* i
             while (i + run < count && reals[i + run] == MEM_INVALID_PFN)
                 run++;
             unmap_run(s, first + i, run);
+            mem_va_append(s->va_generation, (u64)page_va(s, first + i), (u64)run * MEM_PAGE_SIZE,
+                          mem_va_category_from_flags(s->info.flags), MEM_VA_UNMAP, s->info.flags);
         } else {
             while (i + run < count && reals[i + run] == real + run && (real + run) % MEM_CHUNK_PAGES != 0)
                 run++;
             map_run(s, first + i, run, real);
+            mem_va_append(s->va_generation, (u64)page_va(s, first + i), (u64)run * MEM_PAGE_SIZE,
+                          mem_va_category_from_flags(s->info.flags), MEM_VA_BACKED, s->info.flags);
         }
         i += run;
     }
@@ -2089,6 +2511,13 @@ static bool commit_lazy_locked(RangeSlot* s, const u8* addr, u64 size) {
     if (VirtualAlloc(lo, (u64)(hi - lo), MEM_COMMIT, mapping_protect(s))) {
         range_mark_committed(s, (u64)lo, (u64)hi);
         tracking_committed(s, (u64)lo, (u64)hi); // committing pages already there resets their protection
+        // Reached from the VEH for a faulted granule: a fixed-array append under the range lock the
+        // handler already holds, so the fault path stays allocation/lock/I/O-free (see mem_va_append).
+        mem_va_append(s->va_generation, (u64)lo, (u64)(hi - lo), mem_va_category_from_flags(s->info.flags),
+                      MEM_VA_COMMIT, s->info.flags);
+        if (s->host) // a lazy section granule committed via the title view shows in the host view too
+            mem_va_append(s->va_host_generation, (u64)s->host + ((u64)lo - (u64)s->info.base),
+                          (u64)(hi - lo), MEM_VA_CAT_SECTION, MEM_VA_COMMIT, s->info.flags);
         return true;
     }
     LOG_E("memory", "cannot commit title memory %p+0x%llx (%lu)", lo, (u64)(hi - lo), GetLastError());
@@ -2335,6 +2764,18 @@ static bool map_span_locked(void* va, u64 count, const u64* pfns, u64* changed_f
         if (s->pending[first + i] != MEM_INVALID_PFN)
             note_mapped(s->pending[first + i], (u64)page_va(s, first + (u32)i));
     }
+    // One MAP/UNMAP event per run of mapped/unmapped pages in the changed span (pfns is the trimmed
+    // span, null when unmapping): pending until touched, BACKED events mark the materialization.
+    for (u64 i = 0; i < count;) {
+        bool mapped = entry_frame(pfns, i) != MEM_INVALID_PFN;
+        u64 run = 1;
+        while (i + run < count && (entry_frame(pfns, i + run) != MEM_INVALID_PFN) == mapped)
+            run++;
+        mem_va_append(s->va_generation, (u64)page_va(s, first + (u32)i), run * MEM_PAGE_SIZE,
+                      mem_va_category_from_flags(s->info.flags), mapped ? MEM_VA_MAP : MEM_VA_UNMAP,
+                      s->info.flags);
+        i += run;
+    }
     return true;
 }
 
@@ -2480,6 +2921,11 @@ bool mem_release(void* base) {
     free(s->gpu_read_only);
     free(s->committed);
     u64 size = s->info.size;
+    u64 va_generation = s->va_generation;
+    u32 va_category = mem_va_category_from_flags(s->info.flags);
+    u32 va_flags = s->info.flags;
+    u8* va_host = (s->info.flags & MEM_RANGE_SECTION) ? s->host : nullptr;
+    u64 va_host_generation = s->va_host_generation;
     u32 idx = (u32)(s - g_mem.ranges);
     if (idx + 1 < g_mem.range_count)
         memmove(&g_mem.ranges[idx], &g_mem.ranges[idx + 1], (g_mem.range_count - idx - 1) * sizeof(RangeSlot));
@@ -2489,6 +2935,9 @@ bool mem_release(void* base) {
     // not have counted). Bytes are the removed range's reserved size, whatever its class was.
     InterlockedAdd64(&g_audit_release_bytes, (LONG64)size);
     InterlockedIncrement64(&g_audit_release_count);
+    mem_va_append(va_generation, (u64)base, size, va_category, MEM_VA_RELEASE, va_flags);
+    if (va_host && va_host_generation) // the host view's lifetime closes with the range's
+        mem_va_append(va_host_generation, (u64)va_host, size, MEM_VA_CAT_SECTION, MEM_VA_RELEASE, va_flags);
     ReleaseSRWLockExclusive(&g_mem.range_lock);
     notify_mapping_changed((const u8*)base, size);
     // Nothing shows the owned frames any more; they're free for others once the listener let go of them.
@@ -2523,6 +2972,11 @@ bool mem_decommit_virtual(void* base, u64 size) {
             u64 lo = ALIGN_DOWN((u64)base, (u64)HOST_PAGE);
             u64 hi = size ? ALIGN_UP((u64)base + size, (u64)HOST_PAGE) : (u64)s->info.base + s->info.size;
             range_mark_decommitted(s, lo, hi);
+            u64 range_lo = (u64)s->info.base, range_hi = range_lo + s->info.size;
+            u64 ev_lo = lo < range_lo ? range_lo : lo, ev_hi = hi < range_hi ? hi : range_hi;
+            if (ev_hi > ev_lo)
+                mem_va_append(s->va_generation, ev_lo, ev_hi - ev_lo,
+                              mem_va_category_from_flags(s->info.flags), MEM_VA_DECOMMIT, s->info.flags);
         }
     }
     ReleaseSRWLockExclusive(&g_mem.range_lock);

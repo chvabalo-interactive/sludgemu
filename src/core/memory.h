@@ -139,6 +139,124 @@ bool mem_audit_snapshot(MemAuditSnapshot* out, bool drain);
 u64 mem_audit_chunk_bound_pages(u32 chunk);
 u64 mem_audit_chunk_bound_peak_pages(u32 chunk);
 
+// Virtual-address ownership history (diagnostics): a bounded ring of lifecycle events
+// (reserve/commit/decommit/release/map/unmap/backed) for tracked ranges, so a host address fault
+// recorded offline (e.g. a WPA Hard Faults VirtualAddress + timestamp) can be resolved to the
+// owner that held it at that time, address reuse included. One event is appended per lifecycle
+// change, never per fault: appending is a fixed-array write claimed with one interlocked increment
+// (no allocation, no lock, no I/O), so the lazy-commit/backing hooks it reaches from the VEH stay
+// within the handler's rules. The ring holds the newest MEM_VA_HISTORY_CAPACITY events; older
+// events are overwritten and lookups before the oldest retained event report TRUNCATED rather than
+// guessing. Timestamps are Windows FILETIME (100 ns since 1601) derived from QPC at append time
+// (see mem_va_history_time_now); the CSV dump carries the clock anchor for QPC conversion.
+// Each range lifetime keeps one generation id from its RESERVE to its RELEASE, so a reused address
+// resolves to different generations at different times; COMMIT/DECOMMIT/MAP/UNMAP/BACKED events
+// carry the lifetime's generation and only change the reported state within it. A section range
+// has two lifetimes: the title view (its range generation) and our host view at `host`, which
+// gets its own generation and RESERVE/COMMIT/RELEASE events, because faults on the host mapping
+// (mem_backing_host_ptr readers) carry that separate VA. Desktop D3D12 DEFAULT-heap resources
+// have no CPU mapping at all and are excluded by construction (no host VA can fault); title-facing
+// heaps flow through xmem into the tracked ranges above, so they are deliberately not registered
+// again here. Emulator-owned CPU mappings register through mem_audit_register_range (gpu_ring
+// upload buffers, the page-table/address-directory singletons, the gpu_window mirror) -- those
+// buffers live until process exit, so their lifetimes stay open-ended.
+// Per-frame bind/discard and low-level placeholder split/remap never emit events (churn, already
+// summarized by the audit counters); mapping events are the coalesced MAP spans a title asked
+// for and the BACKED materialization of a pending page.
+#define MEM_VA_HISTORY_CAPACITY 16384
+
+enum MemVaCategory : u32 {
+    MEM_VA_CAT_OTHER = 0,
+    MEM_VA_CAT_CHUNK_LINEAR,
+    MEM_VA_CAT_PLACEHOLDER,
+    MEM_VA_CAT_LAZY,
+    MEM_VA_CAT_SECTION,
+    MEM_VA_CAT_VIRTUAL,
+    MEM_VA_CAT_D3D_HEAP,
+    MEM_VA_CAT_STAGING_RING,
+    MEM_VA_CAT_COUNT,
+};
+
+enum MemVaAction : u32 {
+    MEM_VA_RESERVE = 0,
+    MEM_VA_COMMIT,
+    MEM_VA_DECOMMIT,
+    MEM_VA_RELEASE,
+    MEM_VA_MAP,
+    MEM_VA_UNMAP,
+    MEM_VA_BACKED,
+    MEM_VA_ACTION_COUNT,
+};
+
+struct MemVaEvent {
+    u64 seq;                 // 1-based append order (0 = never written)
+    u64 time_filetime100ns;  // event time, FILETIME 100 ns units
+    u64 generation;          // lifetime (owner) id: shared by one range's RESERVE..RELEASE
+    u64 base;
+    u64 size;
+    u32 category;            // MemVaCategory
+    u32 action;              // MemVaAction
+    u32 flags;               // MemRangeFlags of the range (0 for registered/chunk events)
+};
+
+// Current tracker-clock time (FILETIME 100 ns), for correlating lookups and tests.
+u64 mem_va_history_time_now();
+
+enum MemVaLookupStatus : u32 {
+    MEM_VA_LOOKUP_FOUND = 0,
+    MEM_VA_LOOKUP_NONE,
+    MEM_VA_LOOKUP_TRUNCATED, // query time precedes the oldest retained event of a wrapped ring
+    MEM_VA_LOOKUP_AMBIGUOUS, // more than one lifetime covered the address at that time
+};
+
+#define MEM_VA_LOOKUP_START_TRUNCATED 1u // the lifetime's RESERVE fell out of the ring
+
+struct MemVaLookup {
+    u32 status;          // MemVaLookupStatus
+    u32 category;        // MemVaCategory of the (first) covering lifetime
+    u32 state_action;    // MemVaAction: latest in-lifetime state event covering the address
+    u32 lookup_flags;    // MEM_VA_LOOKUP_* bits
+    u64 generation;      // lifetime id (first candidate when AMBIGUOUS)
+    u64 generation2;     // second candidate's lifetime id when AMBIGUOUS (0 when none)
+    u64 base;            // covering lifetime's base (first candidate when AMBIGUOUS)
+    u64 size;            // covering lifetime's size
+    u64 start_time;      // lifetime RESERVE time (0 when the start fell out of the ring)
+    u64 start_seq;
+    u64 last_time;       // time of the latest event applied for this lifetime/address
+    u64 last_seq;
+    u64 candidates;      // covering lifetimes at the query time (1 when FOUND, >1 when AMBIGUOUS)
+};
+
+// Resolves host address `addr` at FILETIME100ns `time`: the lifetime whose [RESERVE, RELEASE)
+// interval contains the address at that time (start inclusive, release exclusive; ties at one
+// timestamp resolve in seq order). Returns true when a candidate was found (FOUND or AMBIGUOUS).
+bool mem_va_history_lookup(const void* addr, u64 time, MemVaLookup* out);
+
+struct MemVaHistoryInfo {
+    u64 capacity;
+    u64 events_appended; // total appends since mem_init (the ring keeps the newest `capacity`)
+    u64 oldest_seq;      // seq of the oldest retained event (0 when empty)
+    u64 newest_seq;
+    u64 oldest_time;     // FILETIME100ns of the oldest retained event (0 when empty/unreadable)
+    u64 newest_time;
+    bool truncated;      // events_appended exceeds capacity: pre-ring history is gone
+};
+
+void mem_va_history_info(MemVaHistoryInfo* out);
+// Copies retained events, oldest first, into a caller buffer (up to `capacity`); returns the count
+// copied and, when non-null, the seq of the first copied event. Events being overwritten while a
+// dump races appends are skipped by seq validation.
+u64 mem_va_history_copy(MemVaEvent* out, u64 capacity, u64* first_seq);
+
+// Emits the retained history as CSV (comment meta lines, header, one row per event, oldest first)
+// through `emit`. Returns the number of event rows emitted. tools/correlate_va_history.py reads
+// this format and resolves WPA Hard Faults rows against it.
+typedef void (*MemVaHistoryEmit)(void* ctx, const char* line);
+u64 mem_va_history_dump_csv(MemVaHistoryEmit emit, void* ctx);
+// Writes the CSV dump to `path` (overwritten). Explicit diagnostic call only: the audit report
+// invokes it when SLUDGE_VA_HISTORY_DUMP names a path, otherwise nothing touches the filesystem.
+bool mem_va_history_write_csv(const char* path);
+
 // Virtual ranges ------------------------------------------------------------------------------
 
 // Address constraints for new reservations (0 = no constraint).

@@ -2880,6 +2880,10 @@ void gpu_page_tables_init() {
         return;
     }
     memset(zeros, 0, GPU_TILE_SIZE);
+    // Process-lifetime CPU mappings: register for fault/ownership attribution (never unregistered:
+    // these buffers are never destroyed before exit, so their lifetimes stay open-ended).
+    mem_audit_register_range(zeros, GPU_TILE_SIZE, MEM_AUDIT_STAGING_RING);
+    mem_audit_register_range(g_pt.readback_mapped, GPU_TILE_SIZE, MEM_AUDIT_STAGING_RING);
     // Without it, tiles the GPU may have written stay with their frames once nothing maps them.
     g_pt.return_buffer =
         create_buffer(D3D12_HEAP_TYPE_READBACK, (u64)RETURN_TILES * GPU_TILE_SIZE, "page tables: returns");
@@ -2887,6 +2891,9 @@ void gpu_page_tables_init() {
         g_pt.return_buffer->Release();
         g_pt.return_buffer = nullptr;
     }
+    if (g_pt.return_buffer)
+        mem_audit_register_range(g_pt.return_mapped, (u64)RETURN_TILES * GPU_TILE_SIZE,
+                                 MEM_AUDIT_STAGING_RING);
     if (!g_pt.return_buffer)
         LOG_E("gpu",
               "cannot create the page tables' return buffer; tiles nothing maps that GPU work may have "
