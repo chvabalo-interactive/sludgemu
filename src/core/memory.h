@@ -99,6 +99,46 @@ void* mem_physical_chunk(u32 index); // section HANDLE
 // other memory.
 bool mem_linear_location(const void* host, u32* chunk, u64* offset);
 
+// Fault audit (diagnostics): access faults the VEH claims or rejects are classified by address
+// consumer without allocating, locking (beyond a try-lock) or logging in the handler; the periodic
+// report (mem_audit_report_if_due) drains the counters. Categories are by host address: the linear
+// view of physical chunks, registered D3D heap mappings, registered staging/upload rings, or other.
+enum MemAuditCategory : u32 {
+    MEM_AUDIT_CHUNK = 0, // linear view of physical chunks (title physical memory template)
+    MEM_AUDIT_D3D_HEAP = 1,
+    MEM_AUDIT_STAGING_RING = 2,
+    MEM_AUDIT_OTHER = 3,
+    MEM_AUDIT_CATEGORY_COUNT = 4,
+};
+
+// Classifies a host address for fault attribution. Lock-free apart from a try-lock on the registry
+// (a contended try reports MEM_AUDIT_OTHER rather than blocking the faulting thread).
+u32 mem_audit_classify(const void* addr);
+// Registers a CPU-mapped consumer range for classification (kind is a MemAuditCategory other than
+// CHUNK/OTHER). Fixed-size table; false when full or the range is invalid. Unregister by base.
+bool mem_audit_register_range(const void* base, u64 size, u32 kind);
+bool mem_audit_unregister_range(const void* base);
+// Periodically (at most every 10 s, forced when `force`) logs committed-vs-bound bytes by consumer,
+// chunk create/bind deltas and the fault counters drained since the last report. Cheap when not due:
+// one tick read. Called from the memory report path.
+void mem_audit_report_if_due(bool force);
+// Counter snapshot for tests/diagnostics: copies the fault counters (category and outcome, total
+// and handled, plus contended classifications). With drain, the live counters are exchanged to zero
+// (the periodic report then sees only faults after the drain); without, they are read in place.
+struct MemAuditSnapshot {
+    u64 cat[MEM_AUDIT_CATEGORY_COUNT];
+    u64 cat_handled[MEM_AUDIT_CATEGORY_COUNT];
+    u64 outcome[5]; // pending-back, lazy-commit, allowed-retry, tracked, unclaimed
+    u64 outcome_handled[5];
+    u64 contended;
+};
+bool mem_audit_snapshot(MemAuditSnapshot* out, bool drain);
+// Per-chunk bound pages now / high-water (audit), updated at bind/free under phys_lock. Chunk
+// sections themselves are never released or decommitted by design, so per-chunk release/decommit
+// bytes are always zero; frame frees show up as bound_now drops.
+u64 mem_audit_chunk_bound_pages(u32 chunk);
+u64 mem_audit_chunk_bound_peak_pages(u32 chunk);
+
 // Virtual ranges ------------------------------------------------------------------------------
 
 // Address constraints for new reservations (0 = no constraint).

@@ -69,6 +69,10 @@ struct MemoryState {
     // Physical memory is a set of committed sections ("chunks") created as pages get allocated, so
     // the commit charge follows actual use.
     HANDLE chunks[MAX_CHUNKS];
+    u64 chunk_created_ms[MAX_CHUNKS]; // GetTickCount64 when each chunk was committed (audit report)
+    u64 chunk_bound_now[MAX_CHUNKS];  // pages currently bound in the chunk (audit; phys_lock held)
+    u64 chunk_bound_peak[MAX_CHUNKS]; // high-water of chunk_bound_now
+    u64 chunk_binds[MAX_CHUNKS];      // cumulative bind_frame binds in the chunk
     bool region_claimed[MAX_REGIONS]; // preferred by a slice of a placeholder range (see preferred_real)
     u32 chunk_count;                  // chunks covering all of physical memory (created or not)
     u8* linear;                       // every chunk is mapped here, real frame r at r * MEM_PAGE_SIZE
@@ -277,9 +281,10 @@ bool tracking_frame_taken(u32 id);
 // A write fault on memory tracking protects (taken pages first, then watches, then trapped stores),
 // and the single step after a trapped store. Whether the exception was handled (`*was_taken`: handled
 // as a taken-page access rather than a write watch).
-bool tracking_write_fault(EXCEPTION_POINTERS* ep, u64 addr, bool* was_taken);
+bool tracking_write_fault(EXCEPTION_POINTERS* ep, u64 addr, bool* was_taken, u32* range_flags = nullptr);
 // A fault at `addr` on a taken page: the taken listener gives it back. True if the access can retry.
-bool tracking_access_fault(u64 addr);
+// `*range_flags` (when given) receives the faulting range's flags from the lookup already done here.
+bool tracking_access_fault(u64 addr, u32* range_flags = nullptr);
 // Whether tracking protects the page at `addr` against this access (taken, or watched for a write): a
 // retried access is then tracking's to claim. Range lock held exclusively (protection settled).
 bool tracking_protects_access(const RangeSlot* s, u64 addr, bool write);

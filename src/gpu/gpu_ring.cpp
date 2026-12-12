@@ -1,6 +1,7 @@
 #include "gpu/gpu_ring.h"
 
 #include "common/log.h"
+#include "core/memory.h"
 
 #define RING_MIN_SIZE MiB(16)
 // A ring this large means the GPU is far behind the submissions using it (or blocked on later work).
@@ -66,6 +67,8 @@ static void count_buffer(ID3D12Resource* buffer, u32 kind, u64 bytes) {
 
 // Gives up a ring's buffer, once the GPU is done with it.
 static void retire_buffer(GpuRing* r) {
+    if (r->mapped)
+        mem_audit_unregister_range(r->mapped);
     InterlockedAdd64(&g_ring_current[r->upload ? 1 : 0], -(s64)r->space.size);
     gpu_retire(r->buffer);
 }
@@ -125,6 +128,8 @@ static bool create(GpuRing* r, u64 size) {
         retire_buffer(r); // what was handed out from it is kept alive by its users' references
     InterlockedAdd64(&g_ring_current[r->upload ? 1 : 0], (s64)size);
     count_buffer(buffer, r->upload ? 1 : 0, size);
+    if (mapped)
+        mem_audit_register_range(mapped, size, MEM_AUDIT_STAGING_RING);
     r->buffer = buffer;
     r->mapped = mapped;
     r->address = buffer->GetGPUVirtualAddress();

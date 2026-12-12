@@ -1626,12 +1626,14 @@ static bool page_taken(u64 key) {
     return c && (*c & TAKEN);
 }
 
-bool tracking_access_fault(u64 addr) {
+bool tracking_access_fault(u64 addr, u32* range_flags) {
     if (!g_track.taken)
         return false;
     u64 page = addr & ~(u64)(HOST_PAGE - 1);
     AcquireSRWLockShared(&g_mem.range_lock);
     const RangeSlot* s = find_range_locked((const void*)addr);
+    if (range_flags)
+        *range_flags = s ? s->info.flags : 0;
     u64 key = s ? canonical(s, page, true) : 0;
     bool taken = false;
     if (key) {
@@ -1662,7 +1664,7 @@ static void step_pages_now(const u64* pages, u64* now) {
     }
 }
 
-bool tracking_write_fault(EXCEPTION_POINTERS* ep, u64 addr, bool* was_taken) {
+bool tracking_write_fault(EXCEPTION_POINTERS* ep, u64 addr, bool* was_taken, u32* range_flags) {
     if (was_taken)
         *was_taken = false;
     if (!tracking_active())
@@ -1681,6 +1683,8 @@ bool tracking_write_fault(EXCEPTION_POINTERS* ep, u64 addr, bool* was_taken) {
 
     AcquireSRWLockShared(&g_mem.range_lock);
     const RangeSlot* s = find_range_locked((const void*)addr);
+    if (range_flags)
+        *range_flags = s ? s->info.flags : 0;
     u64 key = s ? canonical(s, page, true) : 0;
     if (key && (stepped[0] || stepped[1]))
         step_pages_now(stepped, stepped_now);

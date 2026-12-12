@@ -35,6 +35,76 @@ static bool range_is_free(const u8* base, u64 size) {
     return true;
 }
 
+static void on_audit_write(u64, u64, MemWriteKind) {}
+
+// Fault audit classification: linear-view addresses are CHUNK, registered consumer ranges classify
+// by their kind, everything else is OTHER; unregistering restores OTHER.
+static void test_audit_classify() {
+    CHECK(mem_audit_classify((const void*)mem_audit_classify) == MEM_AUDIT_OTHER);
+    void* block = VirtualAlloc(nullptr, 2 * PAGE, MEM_COMMIT, PAGE_READWRITE);
+    CHECK(block != nullptr);
+    if (!block)
+        return;
+    CHECK(mem_audit_register_range(block, 2 * PAGE, MEM_AUDIT_D3D_HEAP));
+    CHECK(mem_audit_classify((u8*)block + PAGE) == MEM_AUDIT_D3D_HEAP);
+    CHECK(mem_audit_classify((u8*)block + 2 * PAGE) == MEM_AUDIT_OTHER);
+    CHECK(mem_audit_unregister_range(block));
+    CHECK(mem_audit_classify(block) == MEM_AUDIT_OTHER);
+    CHECK(mem_audit_register_range(block, PAGE, MEM_AUDIT_STAGING_RING));
+    CHECK(mem_audit_classify(block) == MEM_AUDIT_STAGING_RING);
+    CHECK(mem_audit_unregister_range(block));
+    VirtualFree(block, 0, MEM_RELEASE);
+
+    MemAddressLimits limits = {};
+    u8* base = (u8*)mem_reserve_placeholder(2 * PAGE, limits, 0, PAGE_READWRITE, 0);
+    CHECK(base != nullptr);
+    if (!base)
+        return;
+    u64 pfn = 0;
+    CHECK(mem_physical_alloc(1, &pfn));
+    CHECK(mem_map_physical(base, 1, &pfn));
+    MemAuditSnapshot before = {}, after = {};
+    CHECK(mem_audit_snapshot(&before, true)); // drain: nothing below counts earlier noise
+    ((volatile u8*)base)[0] = 1;              // backs the pending page through the VEH
+    mem_add_write_listener(on_audit_write);
+    mem_watch_writes(base, 2 * PAGE);
+    ((volatile u8*)base)[0] = 2; // watched write: tracking claims it (TRACKED)
+    mem_remove_write_listener(on_audit_write);
+    CHECK(mem_audit_snapshot(&after, true));
+    CHECK(after.outcome[0] >= 1); // pending-back (deliberate VEH fault above)
+    CHECK(after.outcome[3] >= 1); // tracked (watched write above)
+    CHECK(after.cat_handled[MEM_AUDIT_CHUNK] >= 2);
+    u64 cat_total = 0, out_total = 0, cath_total = 0, outh_total = 0;
+    for (u32 i = 0; i != MEM_AUDIT_CATEGORY_COUNT; i++) {
+        cat_total += after.cat[i];
+        cath_total += after.cat_handled[i];
+    }
+    for (u32 i = 0; i != 5; i++) {
+        out_total += after.outcome[i];
+        outh_total += after.outcome_handled[i];
+    }
+    CHECK(cat_total == out_total && cath_total == outh_total); // every note counts once in each
+    void* linear = mem_physical_bound_ptr(pfn);
+    CHECK(linear != nullptr);
+    CHECK(mem_audit_classify(linear) == MEM_AUDIT_CHUNK);
+    u32 chunk = 0;
+    u64 off = 0;
+    CHECK(mem_linear_location((const u8*)linear, &chunk, &off));
+    CHECK(mem_audit_chunk_bound_pages(chunk) >= 1);
+    CHECK(mem_audit_chunk_bound_peak_pages(chunk) >= mem_audit_chunk_bound_pages(chunk));
+    u64 bound_sum = 0;
+    for (u32 i = 0; i != mem_physical_chunk_count(); i++)
+        bound_sum += mem_audit_chunk_bound_pages(i);
+    CHECK(bound_sum == mem_physical_bound_pages());
+    mem_audit_report_if_due(true); // exercises the gather + per-chunk rows (log level hides INFO here)
+    CHECK(mem_release(base));
+    mem_physical_free(1, &pfn);
+    u64 bound_after = 0;
+    for (u32 i = 0; i != mem_physical_chunk_count(); i++)
+        bound_after += mem_audit_chunk_bound_pages(i);
+    CHECK(bound_after + 1 == bound_sum);
+}
+
 // A placeholder range with every page state mixed in: mapped pages, a split-but-unmapped page and
 // several unsplit runs. Releasing it must free all of it, with every release succeeding once.
 static void test_placeholder_release() {
@@ -2129,6 +2199,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     mem_add_mapping_listener(on_mapping_changed);
+    test_audit_classify();
     test_placeholder_release();
     test_runs_and_remaps();
     test_out_of_order_slices_form_one_block();

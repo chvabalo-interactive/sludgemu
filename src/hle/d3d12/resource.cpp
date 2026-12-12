@@ -1735,6 +1735,7 @@ static void count_texture(ConsoleResource* r, const D3D12_RESOURCE_DESC1& deskto
 }
 
 void console_memory_check() {
+    mem_audit_report_if_due(false);
     u64 tiles = 0, tile_heaps = 0;
     gpu_tile_usage(&tiles, &tile_heaps);
     AcquireSRWLockExclusive(&g_textures.lock);
