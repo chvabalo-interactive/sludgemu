@@ -78,14 +78,17 @@ struct VaWrapWriter {
     u64 sizes[3];
     u64 cycles;
     volatile long done;
+    volatile LONG64 failures; // register/unregister calls that returned false, counted by the writer
 };
 
 static DWORD WINAPI va_wrap_writer(void* ctx) {
     VaWrapWriter* w = (VaWrapWriter*)ctx;
     for (u64 i = 0; i != w->cycles; i++) {
         for (u32 b = 0; b != 3; b++) {
-            mem_audit_register_range(w->blocks[b], w->sizes[b], MEM_AUDIT_D3D_HEAP);
-            mem_audit_unregister_range(w->blocks[b]);
+            if (!mem_audit_register_range(w->blocks[b], w->sizes[b], MEM_AUDIT_D3D_HEAP))
+                InterlockedIncrement64(&w->failures);
+            if (!mem_audit_unregister_range(w->blocks[b]))
+                InterlockedIncrement64(&w->failures);
         }
     }
     InterlockedExchange(&w->done, 1);
@@ -313,18 +316,24 @@ static void test_va_history() {
             blocks[b] = VirtualAlloc(nullptr, sizes[b], MEM_COMMIT, PAGE_READWRITE);
             CHECK(blocks[b] != nullptr);
         }
+        bool leak_blocks = false; // set only if the writer outlives its bounded wait (test already failed)
         if (blocks[0] && blocks[1] && blocks[2]) {
             MemVaHistoryInfo pre;
             mem_va_history_info(&pre);
-            VaWrapWriter w = {};
-            memcpy(w.blocks, blocks, sizeof(blocks));
-            memcpy(w.sizes, sizes, sizeof(sizes));
-            w.cycles = MEM_VA_HISTORY_CAPACITY / 2; // 3 ring wraps of events
-            HANDLE th = CreateThread(nullptr, 0, va_wrap_writer, &w, 0, nullptr);
+            VaWrapWriter* w = new VaWrapWriter();
+            memcpy(w->blocks, blocks, sizeof(blocks));
+            memcpy(w->sizes, sizes, sizeof(sizes));
+            w->cycles = MEM_VA_HISTORY_CAPACITY / 2; // 3 ring wraps of events
+            HANDLE th = CreateThread(nullptr, 0, va_wrap_writer, w, 0, nullptr);
             CHECK(th != nullptr);
             u64 failures = 0, iterations = 0;
             if (th) {
-                while (InterlockedAdd(&w.done, 0) == 0 || iterations / 10 == 0) { // until writer done and at least 10 copies
+                u64 start_ms = GetTickCount64();
+                while (InterlockedAdd(&w->done, 0) == 0 || iterations / 10 == 0) { // until writer done and at least 10 copies
+                    if (GetTickCount64() - start_ms > 120000) { // generous bound: writer normally finishes in well under a second
+                        failures++;
+                        break;
+                    }
                     u64 n = mem_va_history_copy(g_va_events, MEM_VA_HISTORY_CAPACITY, nullptr);
                     u64 prev_seq = 0, prev_gen = 0;
                     for (u64 i = 0; i != n; i++) {
@@ -346,14 +355,25 @@ static void test_va_history() {
                     if (failures != 0)
                         break;
                 }
-                WaitForSingleObject(th, INFINITE);
+                bool writer_finished = WaitForSingleObject(th, 120000) == WAIT_OBJECT_0;
+                if (!writer_finished)
+                    failures++;
                 CloseHandle(th);
+                if (writer_finished) {
+                    if (w->failures != 0)
+                        failures++;
+                    delete w;
+                } else {
+                    leak_blocks = true; // writer may still touch w and the blocks; leak both rather than free under it
+                }
+            } else {
+                delete w;
             }
             CHECK(failures == 0);
             CHECK(iterations != 0);
         }
         for (u32 b = 0; b != 3; b++)
-            if (blocks[b])
+            if (!leak_blocks && blocks[b])
                 VirtualFree(blocks[b], 0, MEM_RELEASE);
     }
 }

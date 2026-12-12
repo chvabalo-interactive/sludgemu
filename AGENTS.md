@@ -30,10 +30,10 @@ SludgeMu translates Xbox Series X\|S system, graphics and audio behavior to Wind
 -   **Automatic publishing:** a machine-local `post-commit` hook (shared common hooks directory, so it applies to every worktree of this clone) fast-forward pushes `HEAD:baseline` to `origin/baseline` after each commit on `baseline` tracking `origin/baseline`. Validation happens before the commit (mandatory self-review, checks run); the hook publishes only what was committed and never commits for you. Set `SLUDGE_NO_AUTOPUSH=1` to commit without publishing. Other non-main branches are pushed manually; the same `pre-push` guard applies.
 -   **Never:** push to `main`/`master` or any non-branch ref; force-push; delete or rewrite remote branches/commits; publish a branch under a different name than its local name. Non-fast-forward pushes are refused — if the remote diverged, fetch, stop, and report; do not reset, rebase, or amend published history to force it through. Remote `main` currently has no branch protection and this account has no admin rights to add it, so the local guard plus this workflow are the enforcement; do not claim server-side protection exists.
 -   **Never publish:** ETL/WPR/WPA artifacts and exports, PIX/RenderDoc/Nsight captures (`.wpix`, `.rdc`, `.dxdmp`, `.ngfx-*`), dumps and private logs, `pix-analysis/`, game/title/GDK material, binaries and build outputs (`.exe`, `.dll`, `.pdb`, `.obj`, `.lib`), reverse-engineering databases (`.i64`, `.idb`, …), credentials (`*.pem`/`*.key`/`*.pfx`, `.env`), or machine artifacts (`AGENTS.local.md`). `.gitignore` covers these by default, but ignore files do not stop a force-add — the `pre-push` hook scans every pushed commit for these paths/extensions and refuses the push.
--   **Hooks are machine-local:** `pre-push`/`post-commit` live in the common hooks directory (`C:/dev/sludgemu/.git/hooks/` on this machine, shared by all worktrees). They are not versioned: a fresh clone has no automatic publishing and no guard until they are installed there, which fails safe (manual pushes only).
+-   **Hooks are machine-local:** `pre-push`/`post-commit` live in the clone's common hooks directory (a machine-local configuration location, shared by all worktrees of the clone). They are not versioned: a fresh clone has no automatic publishing and no guard until they are installed there, which fails safe (manual pushes only).
 -   **Auth:** use the existing credential manager / `gh` login; never commit, store, or print tokens or credential files. If authentication fails or the remote disagrees with this policy, stop and report the exact blocker — do not work around it by changing remotes, force-pushing, or discarding local history.
 -   **After publishing, verify:** remote ref hash equals local `HEAD`, and branch tracking shows no ahead/behind.
--   **Note:** this `AGENTS.md` is locally ignored/untracked on this machine; edits to it do not publish unless explicitly force-added by decision.
+-   **This file is versioned** and publishes like any other tracked file; keep machine-specific setup out of it (see Current task and project memory above).
 
 ## Fix quality and scope
 
@@ -82,7 +82,7 @@ For high-risk changes (resource lifetime, synchronization, memory reclamation, s
 -   Before changing memory management, identify the actual allocation, ownership, lifetime and synchronization path. No arbitrary memory caps, eviction, allocator changes or resource-destruction policies without proving their safety.
 -   State measured facts, hypotheses and missing evidence separately.
 
-### Memory diagnostics procedure (validated 2026-12-13; audit in `pix-analysis/memory-diagnostics-audit-2026-12-13.md`)
+### Memory diagnostics procedure (validated 2026-12-13)
 
 -   **No speculative allocator/eviction/budget changes.** Diagnostics must never be used to justify a
     cap, eviction, granularity, or allocator change by themselves. Ownership of a faulted VA is
@@ -96,7 +96,7 @@ For high-risk changes (resource lifetime, synchronization, memory reclamation, s
 -   **Ring limits are evidence limits.** The ring keeps only the newest 16,384 events;
    `truncated=1` means pre-ring history is gone. Never resolve a fault before
    `oldest_time` on a wrapped ring: the answer is `UNKNOWN_TRUNCATED`, not NONE.
-   Consumption in a real title run is unmeasured (see audit); check the 10 s
+   Consumption in a real title run is unmeasured; check the 10 s
    `events_appended` progression in the same run's log before trusting early faults.
 -   **Dump safety.** The CSV rewrite truncates in place and is not atomic; a crash
    mid-write destroys the previous dump, and events after the last report are lost.
@@ -126,7 +126,7 @@ For high-risk changes (resource lifetime, synchronization, memory reclamation, s
    untracked scratch allocations (dstorage staging, audio, bounce buffers),
    plain small/fixed allocations outside GPU/LAZY ranges, and section or
    placeholder DECOMMIT state changes are not covered; faults there resolve
-   NONE or with stale state. See the audit for the full site list.
+   NONE or with stale state.
 -   **WPR/WPA, validated vs not.** Validated on this machine (WPT 10.0.26100):
    WPR file-mode recording (GeneralProfile plus VirtualAllocation produced the
    345.9 s reference ETL, with 6,498,857 lost events in a relogged header);
