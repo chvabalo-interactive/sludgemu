@@ -69,6 +69,28 @@ static void on_va_dump_line(void* ctx, const char* line) {
 }
 
 static char g_va_dump_buf[256 * 1024];
+// Wrap-race stress writer (see test_va_history): cycles register/unregister over three blocks of
+// distinct sizes, six events per cycle, so an event's expected base/size/action are a pure function
+// of its seq offset. 16384 % 6 != 0, so a torn copy mixing a wrapping event's fields into the
+// previous occupant's seq fails the phase check; skipped (torn) seqs are allowed and do not.
+struct VaWrapWriter {
+    void* blocks[3];
+    u64 sizes[3];
+    u64 cycles;
+    volatile long done;
+};
+
+static DWORD WINAPI va_wrap_writer(void* ctx) {
+    VaWrapWriter* w = (VaWrapWriter*)ctx;
+    for (u64 i = 0; i != w->cycles; i++) {
+        for (u32 b = 0; b != 3; b++) {
+            mem_audit_register_range(w->blocks[b], w->sizes[b], MEM_AUDIT_D3D_HEAP);
+            mem_audit_unregister_range(w->blocks[b]);
+        }
+    }
+    InterlockedExchange(&w->done, 1);
+    return 0;
+}
 
 // Ownership history: a registered range resolved at its reserve/release instants (start inclusive,
 // release exclusive), the same address re-registered afterwards resolving to the new generation
@@ -279,6 +301,61 @@ static void test_va_history() {
     CHECK(!mem_va_history_lookup(wrap_block, mem_va_history_time_now(), &lk) &&
           lk.status == MEM_VA_LOOKUP_NONE); // unregistered before the query instant
     VirtualFree(wrap_block, 0, MEM_RELEASE);
+
+    // Concurrent wrap stress: while a writer wraps the ring several times over, every copied
+    // event past the pre-writer seq must match the base/size/action its seq phase predicts, and
+    // a release immediately following its reserve (consecutive retained seqs) must share its
+    // generation. Holes from torn slots are fine; a hybrid old/new field mix is not.
+    {
+        void* blocks[3] = {nullptr, nullptr, nullptr};
+        const u64 sizes[3] = {PAGE, 2 * PAGE, 4 * PAGE};
+        for (u32 b = 0; b != 3; b++) {
+            blocks[b] = VirtualAlloc(nullptr, sizes[b], MEM_COMMIT, PAGE_READWRITE);
+            CHECK(blocks[b] != nullptr);
+        }
+        if (blocks[0] && blocks[1] && blocks[2]) {
+            MemVaHistoryInfo pre;
+            mem_va_history_info(&pre);
+            VaWrapWriter w = {};
+            memcpy(w.blocks, blocks, sizeof(blocks));
+            memcpy(w.sizes, sizes, sizeof(sizes));
+            w.cycles = MEM_VA_HISTORY_CAPACITY / 2; // 3 ring wraps of events
+            HANDLE th = CreateThread(nullptr, 0, va_wrap_writer, &w, 0, nullptr);
+            CHECK(th != nullptr);
+            u64 failures = 0, iterations = 0;
+            if (th) {
+                while (InterlockedAdd(&w.done, 0) == 0 || iterations / 10 == 0) { // until writer done and at least 10 copies
+                    u64 n = mem_va_history_copy(g_va_events, MEM_VA_HISTORY_CAPACITY, nullptr);
+                    u64 prev_seq = 0, prev_gen = 0;
+                    for (u64 i = 0; i != n; i++) {
+                        const MemVaEvent* ev = &g_va_events[i];
+                        if (ev->seq > pre.newest_seq) {
+                            u64 phase = (ev->seq - pre.newest_seq - 1) % 6;
+                            u64 blk = phase / 2;
+                            if (ev->base != (u64)blocks[blk] || ev->size != sizes[blk] ||
+                                ev->category != MEM_VA_CAT_D3D_HEAP ||
+                                ev->action != (phase % 2 == 0 ? MEM_VA_RESERVE : MEM_VA_RELEASE))
+                                failures++;
+                            if (phase % 2 == 1 && ev->seq == prev_seq + 1 && ev->generation != prev_gen)
+                                failures++;
+                        }
+                        prev_seq = ev->seq;
+                        prev_gen = ev->generation;
+                    }
+                    iterations++;
+                    if (failures != 0)
+                        break;
+                }
+                WaitForSingleObject(th, INFINITE);
+                CloseHandle(th);
+            }
+            CHECK(failures == 0);
+            CHECK(iterations != 0);
+        }
+        for (u32 b = 0; b != 3; b++)
+            if (blocks[b])
+                VirtualFree(blocks[b], 0, MEM_RELEASE);
+    }
 }
 
 // Fault audit classification: linear-view addresses are CHUNK, registered consumer ranges classify

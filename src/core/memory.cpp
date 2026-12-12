@@ -79,9 +79,10 @@ static u64 g_audit_last_bound;
 // Virtual-address ownership history (diagnostics)
 //
 // A fixed ring of lifecycle events, oldest overwritten first. Appending claims the next seq with
-// one interlocked increment and publishes the slot's seq last, so readers (lookup/copy/dump, all
-// off the fault path) validate a copied slot by re-reading its seq and skip slots a racing append
-// rewrote. The append itself takes no lock and allocates nothing: callers in the VEH (lazy commit,
+// one interlocked increment, invalidates the target slot's seq, writes the fields, then publishes
+// the new seq last, so readers (lookup/copy/dump, all off the fault path) validate a copied slot by
+// re-reading its seq and skip slots a racing append rewrote or is rewriting. The append itself takes
+// no lock and allocates nothing: callers in the VEH (lazy commit,
 // pending backing) already hold range_lock, and every other caller is an ordinary lifecycle path.
 // The clock is anchored at mem_init (before the VEH is installed), so time reads in the handler
 // never initialize anything.
@@ -153,6 +154,12 @@ static void mem_va_append(u64 generation, u64 base, u64 size, u32 category, u32 
         return;
     u64 seq = (u64)InterlockedIncrement64(&g_va_next_seq);
     MemVaSlot& slot = g_va_ring[(seq - 1) % MEM_VA_HISTORY_CAPACITY];
+    // Invalidate before rewriting: a reader copying the slot's previous occupant during wrap
+    // either still holds the old seq and rejects on its re-read (the slot now reads 0, then the
+    // new seq), or reads here and rejects at its first check. Without this the old seq stays
+    // visible while the fields change, and a reader between its two seq checks could accept a
+    // torn mix of the old and new events.
+    InterlockedExchange64((volatile LONG64*)&slot.seq, 0);
     slot.time_filetime100ns = mem_va_history_time_now();
     slot.generation = generation;
     slot.base = base;

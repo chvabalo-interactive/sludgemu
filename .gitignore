@@ -68,6 +68,14 @@ shadercache/
 *.ngfx-gputrace
 *.nvperf
 
+# --- ETW / WPR / WPA and DirectX dump artifacts (never publish) ---
+*.etl
+*.dxdmp
+*.dxdmp_preview
+/pix-analysis/
+*.hardfault*.csv
+*wpa*.csv
+
 # --- reverse engineering databases ---
 *.i64
 *.idb
@@ -77,6 +85,16 @@ shadercache/
 *.nam
 *.til
 *.$$$
+
+# --- credentials / machine-local files (never publish) ---
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+*.p12
+AGENTS.local.md
 
 # --- misc ---
 __pycache__/
