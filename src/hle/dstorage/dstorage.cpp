@@ -19,6 +19,7 @@
 
 #include "common/log.h"
 #include "core/memory.h"
+#include "gpu/gpu.h"
 #include "core/vfs.h"
 #include "hle/dstorage/bcpack.h"
 #include "hle/hle.h"
@@ -943,6 +944,56 @@ static HRESULT decode(Decoder* d, const DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST& r
     return hr;
 }
 
+// Streaming pace under memory pressure: decompressing at full rate while the title's working
+// set pages (and the GPU stalls behind upload faults) is what wedges the device at the streaming
+// peak on 16 GiB hosts, and the same wedge arrives from the other side when VRAM fills (whole
+// textures keep arriving while host RAM is still free).
+//
+// Under pressure decoders pace gently: one short sleep per batch. Waiting for pressure to pass
+// first (the earlier form) stalls every decoder for its whole cap whenever VRAM parks above the
+// exit threshold for the whole burst (measured: 1056 s of accumulated decoder waits in one 300 s
+// run, world entry delayed by minutes). Only near OOM (RAM under 512 MiB or VRAM over 95% of
+// budget) does the gate wait properly, capped at 2 s so a genuinely exhausted host still makes
+// progress (and the title's own timeouts stay out of it).
+static void dstorage_memory_gate() {
+    static volatile LONG64 avail_mib = 8192;
+    static volatile LONG64 vram_permille = 0;
+    static volatile LONG64 checked_ms = 0;
+    u64 now = GetTickCount64();
+    if (now - (u64)checked_ms >= 250) {
+        LONG64 prev = InterlockedCompareExchange64(&checked_ms, (LONG64)now, (LONG64)checked_ms);
+        if (prev == (LONG64)checked_ms || now - (u64)prev >= 250) {
+            MEMORYSTATUSEX ms = {sizeof(ms)};
+            u64 avail = GlobalMemoryStatusEx(&ms) ? ms.ullAvailPhys : 68719476736ull;
+            InterlockedExchange64(&avail_mib, (LONG64)(avail >> 20));
+            GpuVideoMemory vm = {};
+            u64 permille = 0;
+            if (gpu_video_memory(&vm) && vm.local_budget)
+                permille = vm.local_usage * 1000 / vm.local_budget;
+            InterlockedExchange64(&vram_permille, (LONG64)permille);
+        }
+    }
+    bool ram_low = 1024 > (u64)avail_mib;
+    bool vram_hot = (u64)vram_permille >= 840;
+    if (!ram_low && !vram_hot)
+        return;
+    if ((u64)avail_mib >= 512 && 950 > (u64)vram_permille) {
+        Sleep(25); // pressured, not dying: pace this batch and move on
+        return;
+    }
+    u64 deadline = now + 2000;
+    while (deadline > GetTickCount64()) {
+        Sleep(10);
+        MEMORYSTATUSEX ms = {sizeof(ms)};
+        GpuVideoMemory vm = {};
+        u64 permille = 0;
+        if (gpu_video_memory(&vm) && vm.local_budget)
+            permille = vm.local_usage * 1000 / vm.local_budget;
+        if ((!GlobalMemoryStatusEx(&ms) || ms.ullAvailPhys >= 1342177280ull) && 920 >= permille)
+            return;
+    }
+}
+
 static DWORD WINAPI decoder_thread(void*) {
     Decoder decoder = {libdeflate_alloc_decompressor(), nullptr, 0};
     if (!decoder.inflater)
@@ -953,6 +1004,7 @@ static DWORD WINAPI decoder_thread(void*) {
     for (;;) {
         WaitForSingleObject(event, INFINITE);
         for (;;) {
+            dstorage_memory_gate();
             UINT32 count = 0;
             if (FAILED(g_decompression_queue->GetRequests(ARRAY_COUNT(requests), requests, &count)) ||
                 count == 0)
