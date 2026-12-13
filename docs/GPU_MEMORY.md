@@ -23,7 +23,11 @@ has written. Memory the CPU can't reach, and physical memory nothing has written
 memory, buffers the GPU fills), goes to the page tables, as do accesses a window can't serve (frames
 mapped out of order). An access is windowed only if all of it is of the first kind. A page keeps its
 way once chosen, so every view of it sees the same memory; when the title maps other frames there, it
-is chosen again.
+is chosen again. Lazily committed virtual sections (dynamic sub-allocator pools) are windowed for
+reads as well as writes: small read-only views and UAVs share their 64 KiB pages, so tiling the
+reads first would trap later writes into copy-backs. A window still requires one contiguous
+backing block for the whole access; an access crossing into another memory range is rejected by
+the page tables rather than windowed in part.
 
 Frames nothing has written yet have no system memory. A window attempt gives them some only where
 the window is wanted whatever they hold: write-combined memory, the small values the CPU polls (see
