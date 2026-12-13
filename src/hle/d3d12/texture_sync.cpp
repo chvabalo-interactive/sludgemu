@@ -14,6 +14,7 @@
 #include "gpu/texture_untile.h"
 #include "gpu/tile_pool.h"
 #include "hle/d3d12/placed_targets.h"
+#include "hle/d3d12/reserved_pool.h"
 #include "hle/d3d12/sync_span_index.h"
 #include "hle/d3d12/texture_source_plan.h"
 
@@ -107,6 +108,8 @@ struct TextureTiles;
 struct RemovedTexture {
     ID3D12Resource* texture;
     TextureTiles* tiles;
+    bool recycle;
+    ReservedTexKey recycle_key;
 };
 
 // Tiles of a group whose title memory went away, unmapped once the work counted before that finished
@@ -1092,13 +1095,16 @@ void texture_sync_add(ConsoleResource* r) {
 
 static void free_tiles(TextureTiles* t);
 
-static void retire_tiles(ID3D12Resource* texture, TextureTiles* t);
+static void retire_tiles(ID3D12Resource* texture, TextureTiles* t, const ReservedTexKey* recycle_key,
+                         bool* park_now, bool* took_for_recycle);
 
-void texture_sync_remove(ConsoleResource* r) {
+bool texture_sync_remove(ConsoleResource* r, const ReservedTexKey* recycle_key) {
     u64 start = 0, size = 0;
     u8 removed_strips = 0;
     u8 removed_strip_shift = 0;
     bool had_tiles = false;
+    bool park_now = false;
+    bool took_for_recycle = false;
     u64 ref_base = 0, ref_size = 0;
     AcquireSRWLockExclusive(&g_sync.lock);
     bool refused_cpu = drain_inboxes_locked(&ref_base, &ref_size);
@@ -1119,7 +1125,8 @@ void texture_sync_remove(ConsoleResource* r) {
             free(e->extents);
         }
         had_tiles = e->tiles != nullptr;
-        retire_tiles(r->texture, e->tiles);
+        const ReservedTexKey* rkey = (recycle_key && r->texture && !r->host_written) ? recycle_key : nullptr;
+        retire_tiles(r->texture, e->tiles, rkey, &park_now, &took_for_recycle);
         start = e->start;
         size = e->end - start;
         removed_strips = e->strip_count;
@@ -1156,6 +1163,12 @@ void texture_sync_remove(ConsoleResource* r) {
             mem_unwatch_writes((const void*)(start + off), len, TEX_STRIP_WATCH_CLIENT);
         }
     }
+    if (park_now && recycle_key && r->texture) {
+        GpuRetirePoint pt;
+        gpu_retire_point(&pt);
+        console_reserved_texture_recycle(r->texture, *recycle_key, pt);
+    }
+    return took_for_recycle;
 }
 
 // Refills refused for textures GPU copies wrote, logged at most every 10 s, when they moved: how often title
@@ -2684,12 +2697,31 @@ static void scratch_barrier(ID3D12GraphicsCommandList8* list, ID3D12Resource* bu
 // when they run. Its tiles stay mapped until the next texture_sync_record unmaps them on the tile queue;
 // title work counted after that waits for it, so its writes go nowhere, and the tiles go back to the pool
 // once the work counted before it finished. Sync lock held.
-static void retire_tiles(ID3D12Resource* texture, TextureTiles* t) {
+static void retire_tiles(ID3D12Resource* texture, TextureTiles* t, const ReservedTexKey* recycle_key,
+                         bool* park_now, bool* took_for_recycle) {
+    *park_now = false;
+    *took_for_recycle = false;
     bool mapped = false;
-    for (u32 i = 0; t && i < t->group_count && !mapped; i++)
-        mapped = t->groups[i].mapped;
+    bool any_pending_flag = false;
+    for (u32 i = 0; t && i < t->group_count; i++) {
+        mapped |= t->groups[i].mapped;
+        any_pending_flag |= t->groups[i].unmap_pending;
+    }
+    if (recycle_key && texture && any_pending_flag) {
+        for (long i = 0; i < g_sync.pending_count; i++) {
+            const PendingUnmap& p = g_sync.pending[i];
+            if (p.texture == texture && !p.cancelled) {
+                recycle_key = nullptr;
+                break;
+            }
+        }
+    }
     if (!mapped || !texture) {
         free_tiles(t); // nothing mapped (or no texture to have mapped them)
+        if (recycle_key && texture) {
+            *park_now = true;
+            *took_for_recycle = true;
+        }
         return;
     }
     if ((u32)g_sync.removed_count == g_sync.removed_capacity) {
@@ -2702,8 +2734,14 @@ static void retire_tiles(ID3D12Resource* texture, TextureTiles* t) {
         g_sync.removed = grown;
         g_sync.removed_capacity = capacity;
     }
-    texture->AddRef();
-    g_sync.removed[g_sync.removed_count] = {texture, t};
+    if (recycle_key) {
+        // Takes ownership of ConsoleResource::texture's reference (no extra AddRef).
+        g_sync.removed[g_sync.removed_count] = {texture, t, true, *recycle_key};
+        *took_for_recycle = true;
+    } else {
+        texture->AddRef();
+        g_sync.removed[g_sync.removed_count] = {texture, t, false, {}};
+    }
     g_sync.removed_count = g_sync.removed_count + 1;
 }
 
@@ -2742,8 +2780,20 @@ static void submit_tile_changes() {
     g_sync.freed_count = 0;
     if (freed_n)
         gpu_tiles_reclaim();
-    for (long i = 0; i < g_sync.removed_count; i++)
-        gpu_retire(g_sync.removed[i].texture); // (hands over the reference retire_tiles took)
+    bool have_recycle = false;
+    GpuRetirePoint recycle_pt;
+    for (long i = 0; i < g_sync.removed_count; i++) {
+        const RemovedTexture& rm = g_sync.removed[i];
+        if (rm.recycle) {
+            if (!have_recycle) {
+                gpu_retire_point(&recycle_pt);
+                have_recycle = true;
+            }
+            console_reserved_texture_recycle(rm.texture, rm.recycle_key, recycle_pt);
+        } else {
+            gpu_retire(rm.texture); // (hands over the reference retire_tiles took)
+        }
+    }
     g_sync.removed_count = 0;
 }
 

@@ -41,9 +41,13 @@ bool texture_sync_tracks(const D3D12_RESOURCE_DESC1& desc);
 // (where desktop D3D12 allows reserved textures of its kind; see ConsoleResource::reserved).
 bool texture_sync_tiles(const D3D12_RESOURCE_DESC1& desc);
 
-void texture_sync_add(ConsoleResource* r);
-void texture_sync_remove(ConsoleResource* r);
+struct ReservedTexKey;
 
+void texture_sync_add(ConsoleResource* r);
+// Removes `r` from texture sync. When `recycle_key` is non-null (an eligible placed_view reserved texture
+// in COMMON layout), returns true if texture_sync took ownership of `r->texture` to recycle it once all
+// tiles are unmapped and GPU work completes; returns false if the caller must still retire `r->texture`.
+bool texture_sync_remove(ConsoleResource* r, const ReservedTexKey* recycle_key = nullptr);
 
 enum TextureMarkReason : u8 {
     TEX_MARK_OTHER = 0,

@@ -670,6 +670,12 @@ bool console_texture_view_listed(const ConsoleResource* resource, DXGI_FORMAT vi
 ID3D12Resource* console_resource_desktop(ConsoleResource* resource, u64* offset, GpuAccess access,
                                          bool reads_window = false);
 
+struct ReservedTexKey;
+// Parks an unmapped placed-view reserved texture (COMMON layout) for reuse once `ready_point` completes;
+// always consumes the caller's COM reference on `texture` (falling back to gpu_retire if the pool is full).
+void console_reserved_texture_recycle(ID3D12Resource* texture, const ReservedTexKey& key,
+                                      const GpuRetirePoint& ready_point);
+
 // Logs the memory desktop textures take, by what they back, next to the adapter's memory budget and
 // the title's memory. console_memory_check logs it when what they take (with reserved textures' tiles)
 // reaches each new 256 MiB high, or after one couldn't be created for lack of memory. Both take the
