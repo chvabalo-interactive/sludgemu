@@ -7,6 +7,7 @@
 #include "gpu/reuse_order.h"
 #include "gpu/ring_space.h"
 #include "hle/d3d12/queue_backlog.h"
+#include "gpu/upload_attempt.h"
 
 // A pool with a GPU that finishes `completed` submissions: entries come back only once theirs did.
 static void test_reuse_order() {
@@ -224,21 +225,28 @@ static void test_backlog_order() {
         u32 push = 5 + round * 9; // grows past 16 and 32 ops while some are held
         for (u32 i = 0; i < push; i++) {
             BacklogOp* op = backlog_push(&b);
-            CHECK(op && op->kind == BACKLOG_EXECUTE && op->count == 0 && !op->fence); // zeroed
-            if (op)
+            CHECK(op && op->kind == BACKLOG_EXECUTE && !op->internal && op->count == 0 &&
+                  op->upload_gen == 0 && !op->fence); // zeroed
+            if (op) {
                 op->number = ++pushed;
+                op->internal = (pushed & 1) != 0;
+                op->upload_gen = pushed * 17;
+            }
             CHECK(backlog_back(&b) == op);
         }
         u32 pop = push - 2;
         for (u32 i = 0; i < pop; i++) {
             BacklogOp* op = backlog_front(&b);
-            CHECK(op && op->number == ++popped);
+            u64 want = ++popped;
+            CHECK(op && op->number == want && op->internal == ((want & 1) != 0) &&
+                  op->upload_gen == want * 17);
             backlog_pop(&b);
         }
     }
     CHECK(b.count == pushed - popped);
     while (BacklogOp* op = backlog_front(&b)) {
-        CHECK(op->number == ++popped);
+        u64 want = ++popped;
+        CHECK(op->number == want && op->internal == ((want & 1) != 0) && op->upload_gen == want * 17);
         backlog_pop(&b);
     }
     CHECK(popped == pushed && b.count == 0);
@@ -320,10 +328,236 @@ static void test_backlog_holds_deferred() {
     backlog_free(&b);
 }
 
+// Simulated device for the shared upload-attempt policy (gpu/upload_attempt.h): creation and
+// Map outcomes are scripted per call, releases are counted per created resource.
+static const HRESULT kFakeDeviceLost = (HRESULT)0x887A0005u; // DXGI_ERROR_DEVICE_REMOVED
+
+struct FakeUploadDevice {
+    HRESULT create_results[3];
+    HRESULT map_results[3];
+    u32 create_calls;
+    u32 map_calls;
+    u32 release_calls;
+    u32 releases[3];
+    u32 created;
+    UploadHeapKind kinds[3];
+};
+
+static HRESULT fake_upload_create(void* ctx_v, const UploadHeapAttemptSpec& spec, void** out) {
+    FakeUploadDevice* d = (FakeUploadDevice*)ctx_v;
+    u32 call = d->create_calls;
+    d->kinds[call] = spec.kind;
+    d->create_calls = call + 1;
+    HRESULT hr = d->create_results[call];
+    if (SUCCEEDED(hr)) {
+        *out = (void*)(uintptr_t)(d->created + 1);
+        d->created += 1;
+    }
+    return hr;
+}
+
+static HRESULT fake_upload_map(void* ctx_v, void*) {
+    FakeUploadDevice* d = (FakeUploadDevice*)ctx_v;
+    HRESULT hr = d->map_results[d->map_calls];
+    d->map_calls += 1;
+    return hr;
+}
+
+static void fake_upload_release(void* ctx_v, void* resource) {
+    FakeUploadDevice* d = (FakeUploadDevice*)ctx_v;
+    u32 ordinal = (u32)(uintptr_t)resource - 1u;
+    d->releases[ordinal] += 1;
+    d->release_calls += 1;
+}
+
+static bool fake_upload_lost(HRESULT hr) {
+    return hr == kFakeDeviceLost;
+}
+
+static HRESULT run_fake_upload(FakeUploadDevice* d, bool cpu_writable, bool uma, bool supported,
+                               bool wc_fallback, void** out_res, UploadHeapAttemptSpec* chosen) {
+    UploadHeapAttemptSpec specs[3];
+    u32 n = upload_heap_attempt_specs(cpu_writable, uma, supported, wc_fallback, specs);
+    UploadHeapOps ops = {fake_upload_create, fake_upload_map, fake_upload_release, fake_upload_lost, d};
+    return run_upload_heap_attempts(specs, n, ops, out_res, chosen);
+}
+static void test_upload_heap_attempts() {
+    void* res = nullptr;
+    UploadHeapAttemptSpec chosen = {};
+    // Supported ring: first attempt (GPU_UPLOAD) wins, nothing released.
+    {
+        FakeUploadDevice d = {};
+        d.create_results[0] = S_OK;
+        d.map_results[0] = S_OK;
+        HRESULT hr = run_fake_upload(&d, true, false, true, true, &res, &chosen);
+        CHECK(SUCCEEDED(hr) && res != nullptr && chosen.kind == UPLOAD_HEAP_GPU_UPLOAD && chosen.local);
+        CHECK(d.create_calls == 1u && d.map_calls == 1u && d.release_calls == 0u);
+        CHECK(d.kinds[0] == UPLOAD_HEAP_GPU_UPLOAD);
+    }
+    // Unsupported ring: write-combined L0 is first, classed system memory.
+    {
+        FakeUploadDevice d = {};
+        d.create_results[0] = S_OK;
+        d.map_results[0] = S_OK;
+        HRESULT hr = run_fake_upload(&d, true, false, false, true, &res, &chosen);
+        CHECK(SUCCEEDED(hr) && chosen.kind == UPLOAD_HEAP_WC_L0 && !chosen.local);
+        CHECK(d.kinds[0] == UPLOAD_HEAP_WC_L0 && d.create_calls == 1u && d.release_calls == 0u);
+    }
+    // Creation failure falls back to the next heap.
+    {
+        FakeUploadDevice d = {};
+        d.create_results[0] = E_FAIL;
+        d.create_results[1] = S_OK;
+        d.map_results[0] = S_OK;
+        HRESULT hr = run_fake_upload(&d, true, false, true, true, &res, &chosen);
+        CHECK(SUCCEEDED(hr) && chosen.kind == UPLOAD_HEAP_WC_L0);
+        CHECK(d.create_calls == 2u && d.map_calls == 1u && d.release_calls == 0u);
+        CHECK(d.kinds[0] == UPLOAD_HEAP_GPU_UPLOAD && d.kinds[1] == UPLOAD_HEAP_WC_L0);
+    }
+    // Map failure releases the failed resource exactly once, then falls back.
+    {
+        FakeUploadDevice d = {};
+        d.create_results[0] = S_OK;
+        d.create_results[1] = S_OK;
+        d.map_results[0] = E_FAIL;
+        d.map_results[1] = S_OK;
+        HRESULT hr = run_fake_upload(&d, true, false, true, true, &res, &chosen);
+        CHECK(SUCCEEDED(hr) && chosen.kind == UPLOAD_HEAP_WC_L0);
+        CHECK(d.create_calls == 2u && d.map_calls == 2u && d.release_calls == 1u);
+        CHECK(d.releases[0] == 1u && d.releases[1] == 0u);
+    }
+    // Every creation fails: all attempts tried, last failure returned, nothing mapped or released.
+    {
+        FakeUploadDevice d = {};
+        d.create_results[0] = E_FAIL;
+        d.create_results[1] = E_FAIL;
+        d.create_results[2] = E_FAIL;
+        HRESULT hr = run_fake_upload(&d, true, false, true, true, &res, &chosen);
+        CHECK(hr == E_FAIL && res == nullptr);
+        CHECK(d.create_calls == 3u && d.map_calls == 0u && d.release_calls == 0u);
+    }
+    // Every Map fails: each resource released exactly once.
+    {
+        FakeUploadDevice d = {};
+        d.create_results[0] = S_OK;
+        d.create_results[1] = S_OK;
+        d.create_results[2] = S_OK;
+        d.map_results[0] = E_FAIL;
+        d.map_results[1] = E_FAIL;
+        d.map_results[2] = E_FAIL;
+        HRESULT hr = run_fake_upload(&d, true, false, true, true, &res, &chosen);
+        CHECK(hr == E_FAIL && res == nullptr);
+        CHECK(d.create_calls == 3u && d.map_calls == 3u && d.release_calls == 3u);
+        CHECK(d.releases[0] == 1u && d.releases[1] == 1u && d.releases[2] == 1u);
+    }
+    // Device loss stops the loop: no retry on creation failure...
+    {
+        FakeUploadDevice d = {};
+        d.create_results[0] = kFakeDeviceLost;
+        d.create_results[1] = S_OK;
+        HRESULT hr = run_fake_upload(&d, true, false, true, true, &res, &chosen);
+        CHECK(hr == kFakeDeviceLost && res == nullptr);
+        CHECK(d.create_calls == 1u && d.map_calls == 0u && d.release_calls == 0u);
+    }
+    // ...or on Map failure (released once, then stop).
+    {
+        FakeUploadDevice d = {};
+        d.create_results[0] = S_OK;
+        d.create_results[1] = S_OK;
+        d.map_results[0] = kFakeDeviceLost;
+        d.map_results[1] = S_OK;
+        HRESULT hr = run_fake_upload(&d, true, false, true, true, &res, &chosen);
+        CHECK(hr == kFakeDeviceLost && res == nullptr);
+        CHECK(d.create_calls == 1u && d.map_calls == 1u && d.release_calls == 1u);
+    }
+    // Shadow mode (no write-combined step), unsupported: standard upload heap only.
+    {
+        FakeUploadDevice d = {};
+        d.create_results[0] = S_OK;
+        d.map_results[0] = S_OK;
+        HRESULT hr = run_fake_upload(&d, true, false, false, false, &res, &chosen);
+        CHECK(SUCCEEDED(hr) && chosen.kind == UPLOAD_HEAP_UPLOAD && !chosen.local);
+        CHECK(d.kinds[0] == UPLOAD_HEAP_UPLOAD && d.create_calls == 1u);
+    }
+    // UMA ring: standard upload heap only, even when GPU_UPLOAD is reported supported.
+    {
+        FakeUploadDevice d = {};
+        d.create_results[0] = S_OK;
+        d.map_results[0] = S_OK;
+        HRESULT hr = run_fake_upload(&d, true, true, true, true, &res, &chosen);
+        CHECK(SUCCEEDED(hr) && chosen.kind == UPLOAD_HEAP_UPLOAD);
+        CHECK(d.kinds[0] == UPLOAD_HEAP_UPLOAD && d.create_calls == 1u);
+    }
+    // Non-writable (default heap) ring: single default attempt, local residency.
+    {
+        FakeUploadDevice d = {};
+        d.create_results[0] = S_OK;
+        d.map_results[0] = S_OK;
+        HRESULT hr = run_fake_upload(&d, false, false, true, true, &res, &chosen);
+        CHECK(SUCCEEDED(hr) && chosen.kind == UPLOAD_HEAP_DEFAULT && chosen.local);
+        CHECK(d.kinds[0] == UPLOAD_HEAP_DEFAULT && d.create_calls == 1u);
+    }
+}
+static bool fake_pending_true(void*) {
+    return true;
+}
+
+static bool fake_pending_false(void*) {
+    return false;
+}
+
+static bool counting_pending(void* ctx_v) {
+    u32* calls = (u32*)ctx_v;
+    *calls += 1;
+    return true;
+}
+
+static void test_backlog_upload_gate() {
+    BacklogOp op = {};
+    op.kind = BACKLOG_EXECUTE;
+    op.count = 1;
+    op.upload_gen = 7;
+    // Generation matches and nothing is pending: the drain already ran, skip.
+    CHECK(!backlog_op_uploads_needed(op, false, false, 7, fake_pending_false, nullptr));
+    // Generation matches but a watch mark made textures dirty meanwhile: pending decides.
+    CHECK(backlog_op_uploads_needed(op, false, false, 7, fake_pending_true, nullptr));
+    // Generation moved on (a release edge since the op was queued): upload without probing.
+    CHECK(backlog_op_uploads_needed(op, false, false, 8, fake_pending_false, nullptr));
+    // Unsynced op (generation 0) always uploads.
+    op.upload_gen = 0;
+    CHECK(backlog_op_uploads_needed(op, false, false, 8, fake_pending_false, nullptr));
+    op.upload_gen = 7;
+    // Outstanding device writes always upload first.
+    CHECK(backlog_op_uploads_needed(op, false, true, 7, fake_pending_false, nullptr));
+    // Copy queues and internal fence-write ops never upload.
+    CHECK(!backlog_op_uploads_needed(op, true, false, 8, fake_pending_true, nullptr));
+    op.internal = true;
+    CHECK(!backlog_op_uploads_needed(op, false, false, 8, fake_pending_true, nullptr));
+    op.internal = false;
+    // Only execute-with-lists and deferred ops can need uploads.
+    op.count = 0;
+    CHECK(!backlog_op_uploads_needed(op, false, false, 8, fake_pending_true, nullptr));
+    op.kind = BACKLOG_SIGNAL;
+    op.count = 1;
+    CHECK(!backlog_op_uploads_needed(op, false, false, 8, fake_pending_true, nullptr));
+    op.kind = BACKLOG_DEFERRED;
+    op.count = 0;
+    CHECK(backlog_op_uploads_needed(op, false, false, 8, fake_pending_false, nullptr));
+    // The pending probe is lazy: not called when the generation already decides.
+    op.kind = BACKLOG_EXECUTE;
+    op.count = 1;
+    u32 calls = 0;
+    CHECK(backlog_op_uploads_needed(op, false, false, 8, counting_pending, &calls));
+    CHECK(calls == 0u);
+    CHECK(backlog_op_uploads_needed(op, false, false, 7, counting_pending, &calls));
+    CHECK(calls == 1u);
+}
 void test_submission() {
     test_reuse_order();
     test_ring_space();
     test_ring_shrink();
     test_backlog_order();
     test_backlog_holds_deferred();
+    test_upload_heap_attempts();
+    test_backlog_upload_gate();
 }

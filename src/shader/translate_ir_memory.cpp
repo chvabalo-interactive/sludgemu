@@ -51,35 +51,40 @@ static IrVal uitofp(IrTranslator& x, IrVal v) {
 }
 
 // UNORM code `c` of `w` bits (1-16) as the hardware decodes it: c / (2^w - 1) rounded to the nearest float.
-// A division isn't exact in DXIL (2.5 ulp), and titles turn such values back into integers (x * 255): a
-// result just below the exact quotient truncates to the integer below. The quotient's binary fraction is
-// c's bits repeated, so they are laid out to 64 places, normalized and rounded to 24 bits, never a tie: the
-// bits past any point repeat c, which has a set bit. c = 2^w - 1 comes out as 1.0 by the same steps.
+// Split 1/(2^w - 1) into an 8-bit-mantissa `hi` (so cf * hi is exact for every c < 2^16) and residual `lo`:
+// fmad(cf, lo, fmul(cf, hi)) is bit-exact for all w = 1..16 under both unfused and fused FMA contraction.
 static IrVal exact_unorm(IrTranslator& x, IrVal c, u32 w) {
-    IrVal c64 = x.zext(c, IR_I64);
-    IrVal bits = x.k64(0);
-    for (s32 at = 64 - (s32)w; at > -(s32)w; at -= (s32)w)
-        bits = x.bor(bits, at >= 0 ? ir_binop(x.m, IR_SHL, c64, x.k64((u64)at))
-                                   : ir_binop(x.m, IR_LSHR, c64, x.k64((u64)-at)));
-    // Leading zeros of c within its w bits (FirstbitHi counts them from bit 31).
-    IrVal lz = x.sub(x.dx(DXOP_FirstbitHi, IR_I32, c), x.k(32 - w));
-    IrVal top = x.shl(bits, lz);
-    IrVal q = x.add(x.trunc(ir_binop(x.m, IR_LSHR, top, x.k64(40))),
-                    x.trunc(x.band(ir_binop(x.m, IR_LSHR, top, x.k64(39)), x.k64(1))));
-    // q (at most 2^24, exact as a float) times 2^-(24 + lz): an exact scaling.
-    IrVal scale = x.as_f(x.shli(x.sub(x.k(127 - 24), lz), 23));
-    return x.sel(x.eq(c, x.k(0)), x.kf(0.0f), x.fmul(uitofp(x, q), scale));
+    IrVal cf = uitofp(x, c);
+    if (w <= 1)
+        return cf;
+    double recip = 1.0 / (double)((1u << w) - 1u);
+    f32 rf = (f32)recip;
+    u32 bits;
+    memcpy(&bits, &rf, 4);
+    bits &= 0xFFFE0000u;
+    f32 hi;
+    memcpy(&hi, &bits, 4);
+    f32 lo = (f32)(recip - (double)hi);
+    return x.fmad(cf, x.kf(lo), x.fmul(cf, x.kf(hi)));
 }
 
 // SNORM code `c` (sign-extended) of `w` bits (2-17) as the hardware decodes it: c / (2^(w-1) - 1) rounded to
 // the nearest float, the most negative code -1.0 like the one above it.
 static IrVal exact_snorm(IrTranslator& x, IrVal c, u32 w) {
-    IrVal negative = x.icmp(IR_ICMP_SLT, c, x.k(0));
-    IrVal magnitude = x.sel(negative, x.sub(x.k(0), c), c);
-    u32 most = (1u << (w - 1)) - 1u;
-    IrVal clamped = x.sel(x.icmp(IR_ICMP_UGT, magnitude, x.k(most)), x.k(most), magnitude);
-    IrVal v = exact_unorm(x, clamped, w - 1);
-    return x.sel(negative, x.fneg(v), v);
+    s32 most = (s32)((1u << (w - 1)) - 1u);
+    IrVal clamped = x.imax(c, x.k((u32)-most));
+    IrVal cf = sitofp(x, clamped);
+    if (w <= 2)
+        return cf;
+    double recip = 1.0 / (double)most;
+    f32 rf = (f32)recip;
+    u32 bits;
+    memcpy(&bits, &rf, 4);
+    bits &= 0xFFFE0000u;
+    f32 hi;
+    memcpy(&hi, &bits, 4);
+    f32 lo = (f32)(recip - (double)hi);
+    return x.fmad(cf, x.kf(lo), x.fmul(cf, x.kf(hi)));
 }
 
 static IrVal fptoui(IrTranslator& x, IrVal v) {

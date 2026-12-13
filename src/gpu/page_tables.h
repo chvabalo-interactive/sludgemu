@@ -40,8 +40,10 @@ void gpu_page_tables_init();
 // `escape_window`: unaudited/raw VA publications (persistent state that cannot hold a window
 // reference): the windowed route additionally marks the window escaped atomically (retained until
 // mapping change). Tracked root/bundle paths leave it false and consume the lease into the segment.
+// `reads_window`: on a GPU_READ translation, CPU-accessible memory that prefers windows is routed to a
+// coherent GPU window (as for GPU_WRITE) without marking non-windowable page-table tiles writable.
 bool gpu_translate(u64 address, u64 size, GpuAccess access, GpuAddress* out, bool* out_page_table = nullptr,
-                   bool escape_window = false);
+                   bool escape_window = false, bool reads_window = false);
 
 // Translates an address whose access has no stated size (root descriptors): windows reach the rest of
 // their block anyway; through the page tables, the pages up to `reach` bytes on are mapped too, as far as
@@ -88,6 +90,11 @@ u32 gpu_page_tables_demote_generation();
 // from the next submission on: for pages only translated programs reach (gpu/address_directory.h). False if
 // it isn't graphics memory.
 bool gpu_page_tables_route(u64 address);
+
+// Hints that unrouted pages of [address, address + size) belong to a GPU-writable buffer so that a read
+// view created before the first write view routes CPU-accessible memory to a coherent GPU window instead
+// of trapping later writes on VRAM tiles. Allocates no tiles and opens no windows.
+void gpu_page_tables_prefer_window(u64 address, u64 size);
 
 // Memory reports.
 struct PageTableUsage {

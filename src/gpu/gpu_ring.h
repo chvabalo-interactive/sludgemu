@@ -10,6 +10,8 @@
 struct GpuRing {
     bool upload; // an upload heap buffer the CPU writes through `mapped`; else a default heap buffer for
                  // unordered access (set before the first gpu_ring_alloc)
+    bool in_local; // accounting placement of the current buffer: video-memory heap (default or
+                   // GPU_UPLOAD) vs system-memory heap; classifies usage counters, not residency
     ID3D12Resource* buffer;
     u8* mapped;
     u64 address; // the buffer's GPU address

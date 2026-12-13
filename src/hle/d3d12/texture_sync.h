@@ -95,6 +95,11 @@ void texture_sync_supersede(u64 start, u64 end);
 bool texture_sync_pending();
 // Whether any dirty texture is ready to upload (not blocked on active device writes).
 bool texture_sync_has_dirty();
+// Monotonic generation incremented whenever a CPU->GPU release edge (fence/counter signal, device
+// write completion, mapping change, texture add or tile removal) may publish texture updates to
+// already-submitted held-back queue work. Never 0 (0 means unsynced / force upload).
+u64 texture_sync_release_gen();
+void texture_sync_note_release();
 
 // What recorded uploads use: the textures they write, the title memory windows they read and the
 // scratch ring, each with a reference to retire (gpu_retire) once the list is submitted. Textures and

@@ -31,6 +31,20 @@ bool console_flush_needs_barrier(u32 flush_flags);
 D3D12_BARRIER_SYNC console_barrier_sync(D3D12_BARRIER_SYNC sync, D3D12_BARRIER_ACCESS access);
 // An injected texture read follows in this submission, so its preceding barrier can't promise NONE.
 void console_barrier_before_injected_read(D3D12_TEXTURE_BARRIER* barrier);
+// Layout- and queue-scoped sync and access for replacing NONE on a texture barrier without widening
+// every layout to SYNC_ALL / ACCESS_COMMON. UNDEFINED and COMMON still widen to SYNC_ALL to preserve
+// aliased-memory ordering.
+void console_barrier_layout_scope(D3D12_BARRIER_LAYOUT layout, D3D12_COMMAND_LIST_TYPE list_type,
+                                  bool allow_depth_stencil, D3D12_BARRIER_SYNC* sync,
+                                  D3D12_BARRIER_ACCESS* access);
+// Stage-accurate desktop barrier sync for a legacy console resource state on `list_type`.
+D3D12_BARRIER_SYNC console_barrier_state_sync(u32 state, D3D12_COMMAND_LIST_TYPE list_type);
+// Narrowed UAV barrier sync scope valid for `list_type`.
+D3D12_BARRIER_SYNC console_barrier_uav_sync(D3D12_COMMAND_LIST_TYPE list_type);
+// True when an enhanced barrier access mask names only non-empty read-only accesses (no writes,
+// neither COMMON nor NO_ACCESS).
+bool console_barrier_is_read_only_buffer(D3D12_BARRIER_ACCESS access);
+bool console_barrier_is_read_only_texture(D3D12_BARRIER_ACCESS access);
 
 // --- depth-stencil clears ----------------------------------------------------------------------------
 

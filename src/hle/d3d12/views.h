@@ -26,6 +26,18 @@ void write_constant_buffer_view(u64 address, u64 size, D3D12_CPU_DESCRIPTOR_HAND
 // Same as write_constant_buffer_view, using a live translated GpuAddress covering [address, address + size).
 void write_constant_buffer_view_translated(u64 address, u64 size, const GpuAddress& translated,
                                            D3D12_CPU_DESCRIPTOR_HANDLE dest);
+// Writes a raw unordered access view of [address, address + bytes) at `dest` using a live translated
+// GpuAddress; returns true if a live (non-null) view was written.
+bool write_raw_buffer_view_translated(u64 address, u64 bytes, const GpuAddress& translated,
+                                      D3D12_CPU_DESCRIPTOR_HANDLE dest);
+// Translates [address, address + bytes) for `access` (preferring windows if `reads_window`) and writes a
+// raw unordered access view at `dest`; returns true if a live (non-null) view was written.
+bool write_raw_buffer_view(u64 address, u64 bytes, GpuAccess access, bool reads_window,
+                           D3D12_CPU_DESCRIPTOR_HANDLE dest);
+// Builds a ViewKey for a native 16-byte buffer descriptor (q0, q1) so console_descriptor_cpu_handle can
+// materialize a CPU-only ViewRecord on demand (e.g. for ClearUnorderedAccessView*). If `*leased_out` is
+// non-null, the caller must Release() it after the ViewRecord takes its own reference.
+void native_buffer_view_key(u64 q0, u64 q1, ViewKey* key, ID3D12Resource** leased_out);
 // Writes the desktop view a view key describes (see view_records.h) at a desktop CPU handle.
 void write_record_view(const ViewKey& key, D3D12_CPU_DESCRIPTOR_HANDLE dest);
 // Writes a null view for a desktop heap of `type` at a desktop CPU handle: in resource heaps of `kind` (a

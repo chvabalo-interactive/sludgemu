@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include "dxil_test_gpu.h"
+#include "gpu/upload_attempt.h"
 #include "shader/dxil/dxil_bitstream.h"
 #include "shader/dxil/dxil_container.h"
 #include "shader/dxil/dxil_module.h"
@@ -1185,6 +1186,86 @@ static void test_large(Gpu* g) {
 // --- the test
 // ---------------------------------------------------------------------------------------------------
 
+static const char* upload_kind_name(UploadHeapKind kind) {
+    switch (kind) {
+    case UPLOAD_HEAP_GPU_UPLOAD:
+        return "GPU_UPLOAD";
+    case UPLOAD_HEAP_WC_L0:
+        return "WC_L0";
+    case UPLOAD_HEAP_UPLOAD:
+        return "UPLOAD";
+    case UPLOAD_HEAP_DEFAULT:
+        return "DEFAULT";
+    }
+    return "UPLOAD";
+}
+
+// The shared upload-attempt policy on the real test device: reported support and forced
+// unsupported selection (the fallback chain still ends at a standard upload heap).
+static bool real_upload_lost(HRESULT hr) {
+    return hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_HUNG ||
+           hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR;
+}
+static void test_upload_heap_real(Gpu& g) {
+    ID3D12Device13* device13 = nullptr;
+    if (FAILED(g.device->QueryInterface(IID_PPV_ARGS(&device13))) || !device13) {
+        printf("upload heap attempts: ID3D12Device13 unavailable, skipping real-device exercise\n");
+        return;
+    }
+    D3D12_FEATURE_DATA_D3D12_OPTIONS16 o16 = {};
+    bool supported =
+        SUCCEEDED(g.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, &o16, sizeof(o16))) &&
+        o16.GPUUploadHeapSupported != FALSE;
+    printf("upload heap attempts: device GPUUploadHeapSupported=%s\n", supported ? "yes" : "no");
+    D3D12_RESOURCE_DESC1 desc = {};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = KiB(64);
+    desc.Height = 1;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    struct Case {
+        const char* name;
+        bool supported;
+        bool wc_fallback;
+        bool expect_upload_only;
+    };
+    const Case cases[] = {
+        {"ring, reported support", supported, true, false},
+        {"ring, forced unsupported", false, true, false},
+        {"shadow, reported support", supported, false, false},
+        {"shadow, forced unsupported", false, false, true},
+    };
+    for (u32 c = 0; c != 4u; c++) {
+        const Case& tc = cases[c];
+        u8* mapped = nullptr;
+        UploadHeapDeviceCtx ctx = {device13, &desc, (void**)&mapped, true};
+        UploadHeapOps ops = {upload_heap_device_create, upload_heap_device_map, upload_heap_device_release,
+                             real_upload_lost, &ctx};
+        UploadHeapAttemptSpec specs[3];
+        u32 n = upload_heap_attempt_specs(true, false, tc.supported, tc.wc_fallback, specs);
+        void* resource = nullptr;
+        UploadHeapAttemptSpec chosen = specs[0];
+        HRESULT hr = run_upload_heap_attempts(specs, n, ops, &resource, &chosen);
+        printf("upload heap attempts (%s): chosen=%s local=%d hr=0x%08lx\n", tc.name,
+               upload_kind_name(chosen.kind), chosen.local ? 1 : 0, (unsigned long)hr);
+        CHECK(SUCCEEDED(hr) && resource != nullptr && mapped != nullptr);
+        if (tc.expect_upload_only)
+            CHECK(chosen.kind == UPLOAD_HEAP_UPLOAD);
+        if (!tc.supported)
+            CHECK(chosen.kind != UPLOAD_HEAP_GPU_UPLOAD);
+        if (resource) {
+            if (mapped) {
+                mapped[0] = 0xAB;
+                CHECK(mapped[0] == 0xAB);
+                ((ID3D12Resource*)resource)->Unmap(0, nullptr);
+            }
+            ((ID3D12Resource*)resource)->Release();
+        }
+    }
+    device13->Release();
+}
 void test_dxil_writer() {
     test_bit_fields();
     // Bitstream basics: VBR and fixed fields round to whole words, blocks patch their length.
@@ -1268,6 +1349,7 @@ void test_dxil_writer() {
     const char* why = "";
     bool gpu = built && gpu_init(g, &why);
     if (gpu) {
+        test_upload_heap_real(g);
         u32 out[THREADS];
         for (u32 h = 0; h < 2; h++) {
             if (h == 0 && !g.bypass) {

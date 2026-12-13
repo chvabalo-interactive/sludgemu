@@ -15,6 +15,7 @@
 #include "gpu/gpu.h"
 #include "gpu/gpu_window.h"
 #include "gpu/page_tables.h"
+#include "gpu/upload_attempt.h"
 #include "hle/d3d12/d3d12_objects.h"
 #include "hle/d3d12/d3d12_tables.h"
 #include "hle/d3d12/view_records.h"
@@ -254,6 +255,7 @@ struct WindowCacheEntry {
     ID3D12Resource* buffer;
     u32 gen;
     bool permanent;
+    bool escaped;
 };
 
 struct WindowCache {
@@ -275,6 +277,7 @@ static void window_cache_reset(WindowCache* wc) {
         wc->entries[i].end = 0;
         wc->entries[i].gen = 0;
         wc->entries[i].permanent = false;
+        wc->entries[i].escaped = false;
     }
     wc->count = 0;
     wc->evict = 0;
@@ -1329,6 +1332,53 @@ static bool slot_marker(const ConsoleDescriptorHeap* heap, const u8* console, u3
     return (u32)q0 == DESCRIPTOR_MARKER_MAGIC && (*type_word & 0xFF) == (u32)heap->desktop_type;
 }
 
+static bool native_buffer_view(const ConsoleDescriptorHeap* heap, const u8* console, u64* q0_out, u64* q1_out,
+                               u32* kind_out = nullptr) {
+    if (heap->desktop_type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+        return false;
+    u64 q0, q1;
+    memcpy(&q0, console, 8);
+    memcpy(&q1, console + 8, 8);
+    u32 kind = native_buffer_kind(q0, q1);
+    if (!kind)
+        return false;
+    *q0_out = q0;
+    *q1_out = q1;
+    if (kind_out)
+        *kind_out = kind;
+    return true;
+}
+
+static u64 acquire_or_create_record(D3D12_DESCRIPTOR_HEAP_TYPE type, const ViewKey& key, u32 hash,
+                                    RecordTable** out_table, u64* out_raw_id) {
+    u32 shard = 0;
+    RecordTable* t = record_table_for_hash(type, hash, &shard);
+    u32 rec_index;
+    u64 raw_id = view_records_acquire(&t->records, key, hash, &rec_index);
+    if (!raw_id && rec_index != VIEW_RECORD_NONE) {
+        if (record_chunk_ready(t, rec_index) && hold_payload(key)) {
+            // Made before the record can be found: whoever finds it copies a finished view.
+            // Pre-null non-image resource slots first so a 4-dword buffer write on AMD RDNA 4 can never
+            // retain a prior occupant's dwords 4-7 (image views write all 8 dwords; sampler heaps hold
+            // samplers only).
+            D3D12_CPU_DESCRIPTOR_HANDLE rec_cpu = record_descriptor(t, rec_index);
+            if (t->type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
+                !(key.type_word & DESCRIPTOR_MARKER_IMAGE))
+                gpu_device()->CopyDescriptorsSimple(1, rec_cpu, null_data_descriptor(t->type), t->type);
+            write_record_view(key, rec_cpu);
+            bool fresh;
+            raw_id = view_records_insert(&t->records, rec_index, key, hash, &fresh);
+            if (!fresh)
+                drop_payload(key, false);
+        } else {
+            view_records_unreserve(&t->records, rec_index);
+        }
+    }
+    *out_table = t;
+    *out_raw_id = raw_id;
+    return encode_record_id(type, shard, raw_id);
+}
+
 void console_descriptor_cpu_handle(const DescriptorSlot& slot, D3D12_CPU_DESCRIPTOR_HANDLE* out) {
     if (!has_records(slot.type)) {
         *out = slot.cpu;
@@ -1342,6 +1392,39 @@ void console_descriptor_cpu_handle(const DescriptorSlot& slot, D3D12_CPU_DESCRIP
         const ViewRecord* r = view_records_use(&t->records, raw_id);
         *out = r ? record_descriptor(t, view_record_index(raw_id)) : null_descriptor(slot.type, type_word);
         return;
+    }
+    u64 q0, q1;
+    u32 buf_kind = 0;
+    if (native_buffer_view(slot.heap, slot.console, &q0, &q1, &buf_kind)) {
+        bool is_uav = buf_kind == NATIVE_BUF_KIND_UAV;
+        if (slot.heap->records) {
+            u64 cached_id = *(const volatile u64*)&slot.heap->records[slot.index];
+            if (cached_id) {
+                u64 cached_raw;
+                RecordTable* ct = record_table_for_id(slot.type, cached_id, &cached_raw);
+                const ViewRecord* cr = view_records_use(&ct->records, cached_raw);
+                if (cr && cr->key.bits[0] == (u32)q0 && cr->key.bits[1] == (u32)(q0 >> 32) &&
+                    cr->key.bits[2] == (u32)q1 &&
+                    ((cr->key.type_word & DESCRIPTOR_MARKER_READ_ONLY) == 0) == is_uav) {
+                    *out = record_descriptor(ct, view_record_index(cached_raw));
+                    return;
+                }
+            }
+        }
+        ViewKey key;
+        ID3D12Resource* leased = nullptr;
+        native_buffer_view_key(q0, q1, &key, &leased);
+        u32 hash = view_key_hash(key);
+        RecordTable* t = nullptr;
+        u64 raw_id = 0;
+        u64 id = acquire_or_create_record(slot.type, key, hash, &t, &raw_id);
+        if (leased)
+            leased->Release();
+        if (id) {
+            set_record(slot.heap, slot.index, id);
+            *out = record_descriptor(t, view_record_index(raw_id));
+            return;
+        }
     }
     *out = null_data_descriptor(slot.type);
 }
@@ -1479,7 +1562,6 @@ void console_descriptor_tick() {
 // A descriptor shadow buffer of `bytes`, mapped for good (upload heap memory is write-combined: written,
 // never read back). Created zeroed: no view in any slot.
 static ID3D12Resource* create_shadow_buffer(u64 bytes, u8** mapped) {
-    D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_UPLOAD};
     D3D12_RESOURCE_DESC1 desc = {};
     desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
     desc.Width = bytes;
@@ -1488,17 +1570,15 @@ static ID3D12Resource* create_shadow_buffer(u64 bytes, u8** mapped) {
     desc.MipLevels = 1;
     desc.SampleDesc.Count = 1;
     desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    ID3D12Resource* shadow = nullptr;
-    HRESULT hr = gpu_device()->CreateCommittedResource3(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-                                                        D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, nullptr, 0,
-                                                        nullptr, IID_PPV_ARGS(&shadow));
-    if (SUCCEEDED(hr)) {
-        hr = shadow->Map(0, nullptr, (void**)mapped);
-        if (FAILED(hr)) {
-            shadow->Release();
-            shadow = nullptr;
-        }
-    }
+    // Shared attempt policy (gpu/upload_attempt.h): GPU_UPLOAD when supported, then upload heap.
+    UploadHeapAttemptSpec specs[3];
+    u32 spec_count = upload_heap_attempt_specs(true, false, gpu_upload_heap(), false, specs);
+    UploadHeapDeviceCtx ctx = {gpu_device(), &desc, (void**)mapped, true};
+    UploadHeapOps ops = {upload_heap_device_create, upload_heap_device_map, upload_heap_device_release,
+                         gpu_device_lost, &ctx};
+    void* resource = nullptr;
+    HRESULT hr = run_upload_heap_attempts(specs, spec_count, ops, &resource, nullptr);
+    ID3D12Resource* shadow = (ID3D12Resource*)resource;
     if (FAILED(hr)) {
         LOG_E("d3d12", "cannot create a %llu KiB descriptor shadow (0x%08lx)", bytes >> 10, (unsigned long)hr);
         return nullptr;
@@ -1717,9 +1797,10 @@ static bool mirror_native_constant_buffer(ConsoleDescriptorHeap* heap, u32 deskt
     u64 bytes = records * 16;
     GpuAddress w;
     bool have_window = false;
-    ID3D12Resource* escape_buffer = nullptr; // consumed by gpu_window_escape_buffer after the CBV write
+    ID3D12Resource* escape_buffer =
+        nullptr; // consumed by gpu_window_escape_buffer or Release after CBV write
     u64 escape_base = 0, escape_end = 0;
-    WindowCacheEntry* escape_entry = nullptr;
+    bool escape_release_only = false;
     if (address && bytes && gpu_page_tables_is_window(address, bytes)) {
         if (wc) {
             u32 cur_gen = gpu_window_generation();
@@ -1734,26 +1815,27 @@ static bool mirror_native_constant_buffer(ConsoleDescriptorHeap* heap, u32 deskt
                         w.available = e.end - address;
                         w.permanent = e.permanent;
                         have_window = true;
-                        if (!e.permanent) { // capture before the MRU swap moves the entry
+                        if (!e.permanent && !e.escaped) { // first escape: keep wc's own ref alive
+                            e.buffer->AddRef();
                             escape_buffer = e.buffer;
                             escape_base = e.base;
                             escape_end = e.end;
+                            e.escaped = true;
                         }
                         if (k > 0) {
                             WindowCacheEntry tmp = e;
                             e = wc->entries[0];
                             wc->entries[0] = tmp;
                         }
-                        if (escape_buffer)
-                            escape_entry = &wc->entries[0]; // hit entry sits at [0] after the swap
                         break;
                     }
                 }
             }
             if (!have_window) {
                 u64 wbase = 0, wend = 0;
+                bool w_escaped = false;
                 u32 gen_before = gpu_window_generation();
-                if (gpu_window_find_span(address, &w, &wbase, &wend)) {
+                if (gpu_window_find_span(address, &w, &wbase, &wend, &w_escaped)) {
                     u32 slot_idx = wc->count < WINDOW_CACHE_ENTRIES
                                        ? wc->count++
                                        : (wc->evict++ & (WINDOW_CACHE_ENTRIES - 1));
@@ -1768,6 +1850,7 @@ static bool mirror_native_constant_buffer(ConsoleDescriptorHeap* heap, u32 deskt
                     ne.gen =
                         (gen_before == generation && gpu_window_generation() == generation) ? generation : 0;
                     ne.permanent = w.permanent;
+                    ne.escaped = w.permanent || w_escaped;
                     wc->entries[slot_idx] = ne;
                     if (slot_idx > 0) {
                         WindowCacheEntry tmp = wc->entries[slot_idx];
@@ -1775,20 +1858,29 @@ static bool mirror_native_constant_buffer(ConsoleDescriptorHeap* heap, u32 deskt
                         wc->entries[0] = tmp;
                     }
                     have_window = bytes <= w.available;
-                    if (have_window && !w.permanent) {
+                    if (have_window && !w.permanent && !w_escaped) {
+                        w.buffer->AddRef(); // wc retains find_span's ref; escape consumes this ref
                         escape_buffer = w.buffer;
                         escape_base = wbase;
                         escape_end = wend;
-                        escape_entry = &wc->entries[slot_idx > 0 ? 0 : slot_idx];
+                        wc->entries[0].escaped = true;
                     }
                 }
             }
-        } else if (gpu_window_find(address, &w) && bytes <= w.available) {
-            have_window = true;
-            if (!w.permanent) {
-                escape_buffer = w.buffer;
-                escape_base = address;
-                escape_end = address + w.available;
+        } else {
+            bool w_escaped = false;
+            if (gpu_window_find(address, &w, &w_escaped)) {
+                if (bytes <= w.available) {
+                    have_window = true;
+                    if (!w.permanent) {
+                        escape_buffer = w.buffer;
+                        escape_base = address;
+                        escape_end = address + w.available;
+                        escape_release_only = w_escaped;
+                    }
+                } else if (!w.permanent && w.buffer) {
+                    w.buffer->Release();
+                }
             }
         }
     }
@@ -1803,11 +1895,10 @@ static bool mirror_native_constant_buffer(ConsoleDescriptorHeap* heap, u32 deskt
     if (have_window) {
         write_constant_buffer_view_translated(address, bytes, w, dst);
         if (escape_buffer) {
-            // The CBV descriptor just written is VA-only persistent state: escape the window
-            // (consumes the find/cache reference; see gpu_window.h).
-            gpu_window_escape_buffer(escape_buffer, escape_base, escape_end);
-            if (escape_entry)
-                escape_entry->buffer = nullptr;
+            if (escape_release_only)
+                escape_buffer->Release();
+            else
+                gpu_window_escape_buffer(escape_buffer, escape_base, escape_end);
         }
     } else {
         u64 viewed = address;
@@ -1825,6 +1916,158 @@ static bool mirror_native_constant_buffer(ConsoleDescriptorHeap* heap, u32 deskt
     if (seen) {
         seen->address = address;
         seen->records = records;
+        seen->tail[0] = t0;
+        seen->tail[1] = t1;
+        seen->generation = generation;
+        seen->epoch = 0;
+    }
+    return true;
+}
+
+static bool mirror_native_buffer(ConsoleDescriptorHeap* heap, u32 desktop_index, const u8* console, u64 q0,
+                                 u64 q1, u32 kind, u32 generation, DescriptorCopyBatch* batch = nullptr,
+                                 PendingShowBatch* psb = nullptr, ShowRecordBatch* sb = nullptr,
+                                 WindowCache* wc = nullptr) {
+    ConsoleDescriptorHeap::NativeView* seen = heap->native ? &heap->native[desktop_index] : nullptr;
+    u64 t0, t1;
+    memcpy(&t0, console + 16, 8);
+    memcpy(&t1, console + 24, 8);
+    if (seen && seen->generation == generation && seen->address == q0 && seen->records == q1) {
+        if (seen->tail[0] != t0 || seen->tail[1] != t1) {
+            write_shadow_tail(heap, desktop_index, console);
+            seen->tail[0] = t0;
+            seen->tail[1] = t1;
+            return true;
+        }
+        return false;
+    }
+    D3D12_CPU_DESCRIPTOR_HANDLE dst = {heap->visible_cpu_start + (u64)desktop_index * heap->desktop_stride};
+    u64 base = q0 & NATIVE_CBV_ADDRESS_MASK;
+    u32 stride = (u32)(q0 >> 48) & 0x3FFFu;
+    u32 records = (u32)q1;
+    u64 bytes = stride ? (u64)records * stride : (u64)records;
+    const u64 raw_reach = 4ull << D3D12_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP;
+    u64 translate_bytes = bytes > raw_reach ? raw_reach : bytes;
+    GpuAccess access = kind == NATIVE_BUF_KIND_UAV ? GPU_WRITE : GPU_READ;
+    bool reads_window = kind == NATIVE_BUF_KIND_SRV_WIN;
+
+    GpuAddress w;
+    bool have_window = false;
+    ID3D12Resource* escape_buffer = nullptr;
+    u64 escape_base = 0, escape_end = 0;
+    bool escape_release_only = false;
+    if (base && translate_bytes && gpu_page_tables_is_window(base, translate_bytes)) {
+        if (wc) {
+            u32 cur_gen = gpu_window_generation();
+            if (cur_gen == generation) {
+                for (u32 k = 0; k < wc->count; k++) {
+                    WindowCacheEntry& e = wc->entries[k];
+                    if (e.buffer && e.gen == generation && base >= e.base && base <= e.end &&
+                        translate_bytes <= e.end - base) {
+                        w.buffer = e.buffer;
+                        w.offset = e.buffer_offset + (base - e.base);
+                        w.desktop_address = e.desktop_address + (base - e.base);
+                        w.available = e.end - base;
+                        w.permanent = e.permanent;
+                        have_window = true;
+                        if (!e.permanent && !e.escaped) {
+                            e.buffer->AddRef();
+                            escape_buffer = e.buffer;
+                            escape_base = e.base;
+                            escape_end = e.end;
+                            e.escaped = true;
+                        }
+                        if (k > 0) {
+                            WindowCacheEntry tmp = e;
+                            e = wc->entries[0];
+                            wc->entries[0] = tmp;
+                        }
+                        break;
+                    }
+                }
+            }
+            if (!have_window) {
+                u64 wbase = 0, wend = 0;
+                bool w_escaped = false;
+                u32 gen_before = gpu_window_generation();
+                if (gpu_window_find_span(base, &w, &wbase, &wend, &w_escaped)) {
+                    u32 slot_idx = wc->count < WINDOW_CACHE_ENTRIES
+                                       ? wc->count++
+                                       : (wc->evict++ & (WINDOW_CACHE_ENTRIES - 1));
+                    if (wc->entries[slot_idx].buffer && !wc->entries[slot_idx].permanent)
+                        wc->entries[slot_idx].buffer->Release();
+                    WindowCacheEntry ne = {};
+                    ne.base = wbase;
+                    ne.end = wend;
+                    ne.buffer_offset = w.offset - (base - wbase);
+                    ne.desktop_address = w.desktop_address - (base - wbase);
+                    ne.buffer = w.buffer;
+                    ne.gen =
+                        (gen_before == generation && gpu_window_generation() == generation) ? generation : 0;
+                    ne.permanent = w.permanent;
+                    ne.escaped = w.permanent || w_escaped;
+                    wc->entries[slot_idx] = ne;
+                    if (slot_idx > 0) {
+                        WindowCacheEntry tmp = wc->entries[slot_idx];
+                        wc->entries[slot_idx] = wc->entries[0];
+                        wc->entries[0] = tmp;
+                    }
+                    have_window = translate_bytes <= w.available;
+                    if (have_window && !w.permanent && !w_escaped) {
+                        w.buffer->AddRef();
+                        escape_buffer = w.buffer;
+                        escape_base = wbase;
+                        escape_end = wend;
+                        wc->entries[0].escaped = true;
+                    }
+                }
+            }
+        } else {
+            bool w_escaped = false;
+            if (gpu_window_find(base, &w, &w_escaped)) {
+                if (translate_bytes <= w.available) {
+                    have_window = true;
+                    if (!w.permanent) {
+                        escape_buffer = w.buffer;
+                        escape_base = base;
+                        escape_end = base + w.available;
+                        escape_release_only = w_escaped;
+                    }
+                } else if (!w.permanent && w.buffer) {
+                    w.buffer->Release();
+                }
+            }
+        }
+    }
+    if ((!seen || !seen->generation || seen->records == SEEN_RECORD_IMAGE) && heap->shown &&
+        desktop_index < heap->visible_count && *(const volatile u64*)&heap->shown[desktop_index] != 0)
+        gpu_device()->CopyDescriptorsSimple(1, dst, null_data_descriptor(heap->desktop_type),
+                                            heap->desktop_type);
+    bool viewed = false;
+    if (have_window) {
+        viewed = write_raw_buffer_view_translated(base, bytes, w, dst);
+        if (escape_buffer) {
+            if (escape_release_only)
+                escape_buffer->Release();
+            else
+                gpu_window_escape_buffer(escape_buffer, escape_base, escape_end);
+        }
+    } else {
+        viewed = write_raw_buffer_view(base, bytes, access, reads_window, dst);
+    }
+    if (!viewed && records != 0) {
+        u8 shadow_console[CONSOLE_DESCRIPTOR_SIZE_RESOURCE];
+        memcpy(shadow_console, console, sizeof(shadow_console));
+        u64 zero_q1 = (u64)native_buffer_make_tag(q0, 0, kind) << 32;
+        memcpy(shadow_console + 8, &zero_q1, sizeof(zero_q1));
+        write_shadow(heap, desktop_index, shadow_console, nullptr);
+    } else {
+        write_shadow(heap, desktop_index, console, nullptr);
+    }
+    queue_show_record(heap, desktop_index, 0, 0, 0, batch, psb, sb);
+    if (seen) {
+        seen->address = q0;
+        seen->records = q1;
         seen->tail[0] = t0;
         seen->tail[1] = t1;
         seen->generation = generation;
@@ -2097,25 +2340,7 @@ void console_descriptor_write_record(const DescriptorSlot& slot, const ViewKey& 
         }
     }
     if (!reused_slot) {
-        u32 rec_index;
-        raw_id = view_records_acquire(&t->records, key, hash, &rec_index);
-        if (!raw_id && rec_index != VIEW_RECORD_NONE) {
-            if (record_chunk_ready(t, rec_index) && hold_payload(key)) {
-                // Made before the record can be found: whoever finds it copies a finished view.
-                // Pre-null the recycled CPU slot first so a rejected desktop view call can never retain an
-                // earlier occupant's hardware descriptor.
-                D3D12_CPU_DESCRIPTOR_HANDLE rec_cpu = record_descriptor(t, rec_index);
-                gpu_device()->CopyDescriptorsSimple(1, rec_cpu, null_data_descriptor(t->type), t->type);
-                write_record_view(key, rec_cpu);
-                bool fresh;
-                raw_id = view_records_insert(&t->records, rec_index, key, hash, &fresh);
-                if (!fresh)
-                    drop_payload(key, false);
-            } else {
-                view_records_unreserve(&t->records, rec_index);
-            }
-        }
-        id = encode_record_id(slot.type, shard, raw_id);
+        id = acquire_or_create_record(slot.type, key, hash, &t, &raw_id);
         if (!id) {
             LOG_E_ONCE("d3d12",
                        "no view record for a view (heap type %d, type word 0x%x): writing null views",
@@ -2232,13 +2457,25 @@ void console_descriptor_write_cbv(const DescriptorSlot& slot, u64 cbv_addr, u64 
                 gpu_device()->CopyDescriptorsSimple(1, slot.visible_cpu, null_data_descriptor(slot.type),
                                                     slot.type);
             GpuAddress w;
-            if (cbv_size && gpu_page_tables_is_window(cbv_addr, cbv_size) && gpu_window_find(cbv_addr, &w) &&
-                cbv_size <= w.available) {
-                write_constant_buffer_view_translated(cbv_addr, cbv_size, w, slot.visible_cpu);
-                if (!w.permanent)
-                    gpu_window_escape_buffer(w.buffer, cbv_addr, cbv_addr + w.available); // consumes find's ref
-            } else
+            bool w_escaped = false;
+            if (cbv_size && gpu_page_tables_is_window(cbv_addr, cbv_size) &&
+                gpu_window_find(cbv_addr, &w, &w_escaped)) {
+                if (cbv_size <= w.available) {
+                    write_constant_buffer_view_translated(cbv_addr, cbv_size, w, slot.visible_cpu);
+                    if (!w.permanent) {
+                        if (w_escaped)
+                            w.buffer->Release();
+                        else
+                            gpu_window_escape_buffer(w.buffer, cbv_addr, cbv_addr + w.available);
+                    }
+                } else {
+                    if (!w.permanent && w.buffer)
+                        w.buffer->Release();
+                    write_constant_buffer_view(cbv_addr, cbv_size, slot.visible_cpu);
+                }
+            } else {
                 write_constant_buffer_view(cbv_addr, cbv_size, slot.visible_cpu);
+            }
             write_shadow(heap, index, console_snap, nullptr);
             show_record(heap, index, 0);
             if (seen) {
@@ -2260,15 +2497,86 @@ void console_descriptor_write_cbv(const DescriptorSlot& slot, u64 cbv_addr, u64 
     ReleaseSRWLockExclusive(lock);
 }
 
+void console_descriptor_write_native_buffer(const DescriptorSlot& slot, u64 q0, u64 q1,
+                                            const GpuAddress* pretranslated, u32 pretranslated_gen) {
+    ConsoleDescriptorHeap* heap = slot.heap;
+    u32 index = slot.index;
+    u64 native[2] = {q0, q1};
+    console_descriptor_write_bytes(heap, slot.console, native, sizeof(native));
+    if (has_records(slot.type))
+        set_record(heap, index, 0);
+    if (!slot.visible_cpu.ptr)
+        return;
+    u32 window_gen = gpu_window_generation();
+    u32 kind = native_buffer_kind(q0, q1);
+    if (!kind)
+        return;
+    SRWLOCK* lock = heap_slot_lock(heap, index);
+    AcquireSRWLockExclusive(lock);
+    u8 console_snap[CONSOLE_DESCRIPTOR_SIZE_RESOURCE] = {};
+    u32 cbytes =
+        heap->stride < CONSOLE_DESCRIPTOR_SIZE_RESOURCE ? heap->stride : CONSOLE_DESCRIPTOR_SIZE_RESOURCE;
+    memcpy(console_snap, slot.console, cbytes);
+    if (memcmp(console_snap, native, sizeof(native)) == 0) {
+        ConsoleDescriptorHeap::NativeView* seen = heap->native ? &heap->native[index] : nullptr;
+        u64 t0 = 0, t1 = 0;
+        if (heap->stride >= CONSOLE_DESCRIPTOR_SIZE_RESOURCE) {
+            memcpy(&t0, console_snap + 16, 8);
+            memcpy(&t1, console_snap + 24, 8);
+        }
+        if (seen && seen->generation == window_gen && seen->address == q0 && seen->records == q1) {
+            if (heap->stride >= CONSOLE_DESCRIPTOR_SIZE_RESOURCE &&
+                (seen->tail[0] != t0 || seen->tail[1] != t1)) {
+                write_shadow_tail(heap, index, console_snap);
+                seen->tail[0] = t0;
+                seen->tail[1] = t1;
+            }
+        } else if (pretranslated && window_gen == pretranslated_gen) {
+            if ((!seen || !seen->generation || seen->records == SEEN_RECORD_IMAGE) && heap->shown &&
+                index < heap->visible_count && *(const volatile u64*)&heap->shown[index] != 0)
+                gpu_device()->CopyDescriptorsSimple(1, slot.visible_cpu, null_data_descriptor(slot.type),
+                                                    slot.type);
+            u64 base = q0 & NATIVE_CBV_ADDRESS_MASK;
+            u32 stride = (u32)(q0 >> 48) & 0x3FFFu;
+            u32 records = (u32)q1;
+            u64 bytes = stride ? (u64)records * stride : (u64)records;
+            bool viewed = write_raw_buffer_view_translated(base, bytes, *pretranslated, slot.visible_cpu);
+            if (!viewed && records != 0) {
+                u8 shadow_console[CONSOLE_DESCRIPTOR_SIZE_RESOURCE];
+                memcpy(shadow_console, console_snap, sizeof(shadow_console));
+                u64 zero_q1 = (u64)native_buffer_make_tag(q0, 0, kind) << 32;
+                memcpy(shadow_console + 8, &zero_q1, sizeof(zero_q1));
+                write_shadow(heap, index, shadow_console, nullptr);
+            } else {
+                write_shadow(heap, index, console_snap, nullptr);
+            }
+            show_record(heap, index, 0);
+            if (seen) {
+                seen->address = q0;
+                seen->records = q1;
+                seen->tail[0] = t0;
+                seen->tail[1] = t1;
+                seen->generation = window_gen;
+                seen->epoch = 0;
+            }
+        } else {
+            mirror_native_buffer(heap, index, console_snap, q0, q1, kind, window_gen);
+        }
+    }
+    ReleaseSRWLockExclusive(lock);
+}
+
 // Mirrors console slot `i` (its bytes copied to `console`) into shader-visible slot `d`.
 static bool mirror_slot(ConsoleDescriptorHeap* heap, u32 i, u32 d, const u8* console, u32 window_gen,
                         DescriptorCopyBatch* batch, PendingShowBatch* psb = nullptr,
                         ShowRecordBatch* sb = nullptr, WindowCache* wc = nullptr) {
-    u32 type_word;
-    u64 names, address, records;
+    u32 type_word, buf_kind = 0;
+    u64 names, address, records, q0, q1;
     if (native_constant_buffer(heap, console, &address, &records))
         return mirror_native_constant_buffer(heap, d, console, address, records, window_gen, batch, psb, sb,
                                              wc);
+    if (native_buffer_view(heap, console, &q0, &q1, &buf_kind))
+        return mirror_native_buffer(heap, d, console, q0, q1, buf_kind, window_gen, batch, psb, sb, wc);
     if (slot_marker(heap, console, &type_word, &names) && (type_word & DESCRIPTOR_MARKER_RECORD))
         return mirror_record_view(heap, i, d, console, type_word, names, batch, psb, sb);
     return mirror_data_slot(heap, i, d, console, batch, psb, sb);
@@ -2322,10 +2630,18 @@ bool console_descriptor_target(const ConsoleDescriptorHeap* heap, u32 slot, u64*
         return false;
     u8 console[CONSOLE_DESCRIPTOR_SIZE_RESOURCE] = {};
     memcpy(console, heap->memory + (u64)slot * heap->stride, sizeof(console));
-    u32 type_word;
-    u64 names, records;
+    u32 type_word, buf_kind = 0;
+    u64 names, records, q0, q1;
     if (native_constant_buffer(heap, console, address, &records)) {
         *kind = 'c';
+        return true;
+    }
+    if (native_buffer_view(heap, console, &q0, &q1, &buf_kind)) {
+        u64 base = q0 & NATIVE_CBV_ADDRESS_MASK;
+        if (!base || (u32)q1 == 0)
+            return false;
+        *address = base;
+        *kind = buf_kind == NATIVE_BUF_KIND_UAV ? 'w' : 'b';
         return true;
     }
     if (!slot_marker(heap, console, &type_word, &names) || !(type_word & DESCRIPTOR_MARKER_RECORD))
@@ -2394,8 +2710,8 @@ static void mirror_range(ConsoleDescriptorHeap* heap, u32 first, u32 count, u32 
 #endif
             u64 q[4];
             memcpy(q, live, 32);
-            enum : u8 { FAST_ZERO, FAST_REC, FAST_CBV, FAST_DATA } kind;
-            u32 tw = 0;
+            enum : u8 { FAST_ZERO, FAST_REC, FAST_CBV, FAST_BUF, FAST_DATA } kind;
+            u32 tw = 0, buf_kind = 0;
             u64 fp = 0, cbv_addr = 0, cbv_recs = 0;
             if ((q[0] | q[1] | q[2] | q[3]) == 0) {
                 if (seen->generation && seen->records == SEEN_DATA && seen->address == k_zero_slot_fp)
@@ -2409,6 +2725,11 @@ static void mirror_range(ConsoleDescriptorHeap* heap, u32 first, u32 count, u32 
                     seen->records == cbv_recs && seen->tail[0] == q[2] && seen->tail[1] == q[3])
                     continue;
                 kind = FAST_CBV;
+            } else if ((buf_kind = native_buffer_kind(q[0], q[1])) != 0) {
+                if (seen->generation == window_gen && seen->address == q[0] && seen->records == q[1] &&
+                    seen->tail[0] == q[2] && seen->tail[1] == q[3])
+                    continue;
+                kind = FAST_BUF;
             } else if ((u32)q[0] == DESCRIPTOR_MARKER_MAGIC &&
                        ((tw = (u32)(q[0] >> 32)) & 0xFF) == (u32)heap->desktop_type &&
                        (tw & DESCRIPTOR_MARKER_RECORD)) {
@@ -2428,6 +2749,9 @@ static void mirror_range(ConsoleDescriptorHeap* heap, u32 first, u32 count, u32 
             if (kind == FAST_CBV) {
                 did_write = mirror_native_constant_buffer(heap, d, (const u8*)q, cbv_addr, cbv_recs,
                                                           window_gen, use_batch, psb, sb, use_wc);
+            } else if (kind == FAST_BUF) {
+                did_write = mirror_native_buffer(heap, d, (const u8*)q, q[0], q[1], buf_kind, window_gen,
+                                                 use_batch, psb, sb, use_wc);
             } else if (kind == FAST_REC) {
                 did_write = mirror_record_view(heap, i, d, (const u8*)q, tw, q[1], use_batch, psb, sb);
             } else {

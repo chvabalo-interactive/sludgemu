@@ -1356,6 +1356,16 @@ static IrVal mul_legacy(IrTranslator& x, IrVal a, IrVal b) {
         ((pa & k_f32_fin_nz) == k_f32_fin_nz && (pb & IR_F32_NEVER_ZERO)) ||
         ((pb & k_f32_fin_nz) == k_f32_fin_nz && (pa & IR_F32_NEVER_ZERO)))
         return x.fmul(a, b);
+    // Finite constant with |k| >= 1.0f cannot produce 0 * Inf/NaN and cannot underflow a non-zero operand
+    // to -0.0; adding +0.0f turns -0.0 into +0.0 bit-exactly without fcmp/select.
+    auto fin_ge_one = [](bool c, u64 k) {
+        if (!c)
+            return false;
+        u32 mag = (u32)k & 0x7FFFFFFFu;
+        return mag >= 0x3F800000u && mag < 0x7F800000u;
+    };
+    if (fin_ge_one(ca, ka) || fin_ge_one(cb, kb))
+        return x.fadd(x.fmul(a, b), x.kf(0.0f));
     IrVal zero = x.kf(0.0f);
     IrVal is_z;
     if ((pa & IR_F32_NEVER_ZERO) || ((pb & k_fin_nn) == k_fin_nn && (pa & IR_F32_NEVER_NEG_ZERO)))

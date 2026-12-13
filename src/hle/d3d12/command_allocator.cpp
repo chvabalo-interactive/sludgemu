@@ -4,6 +4,7 @@
 
 #include "common/log.h"
 #include "gpu/gpu.h"
+#include "gpu/upload_attempt.h"
 #include "hle/d3d12/d3d12_objects.h"
 #include "hle/d3d12/d3d12_tables.h"
 #include "hle/xmem/xmem.h"
@@ -340,7 +341,6 @@ bool console_allocator_scratch(ConsoleCommandAllocator* self, u64 size, ID3D12Re
 #define UPLOAD_BYTES KiB(64)
 
 static ID3D12Resource* upload_buffer(u32 size, u8** cpu) {
-    D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_UPLOAD};
     D3D12_RESOURCE_DESC1 desc = {};
     desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
     desc.Width = size;
@@ -349,19 +349,16 @@ static ID3D12Resource* upload_buffer(u32 size, u8** cpu) {
     desc.MipLevels = 1;
     desc.SampleDesc.Count = 1;
     desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    ID3D12Resource* buffer = nullptr;
-    HRESULT hr = gpu_device()->CreateCommittedResource3(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-                                                        D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, nullptr, 0,
-                                                        nullptr, IID_PPV_ARGS(&buffer));
     void* mapped = nullptr;
-    if (SUCCEEDED(hr)) {
-        D3D12_RANGE none = {0, 0}; // never read by the CPU
-        hr = buffer->Map(0, &none, &mapped);
-        if (FAILED(hr)) {
-            buffer->Release();
-            buffer = nullptr;
-        }
-    }
+    // Shared attempt policy (gpu/upload_attempt.h): GPU_UPLOAD when supported, then upload heap.
+    UploadHeapAttemptSpec specs[3];
+    u32 spec_count = upload_heap_attempt_specs(true, false, gpu_upload_heap(), false, specs);
+    UploadHeapDeviceCtx ctx = {gpu_device(), &desc, &mapped, true};
+    UploadHeapOps ops = {upload_heap_device_create, upload_heap_device_map, upload_heap_device_release,
+                         gpu_device_lost, &ctx};
+    void* resource = nullptr;
+    HRESULT hr = run_upload_heap_attempts(specs, spec_count, ops, &resource, nullptr);
+    ID3D12Resource* buffer = (ID3D12Resource*)resource;
     if (FAILED(hr)) {
         if (!gpu_device_lost(hr))
             LOG_E_ONCE("d3d12", "cannot create %u KiB of command allocator upload memory (0x%08lx)",

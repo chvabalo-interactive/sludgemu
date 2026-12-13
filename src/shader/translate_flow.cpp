@@ -1299,16 +1299,18 @@ static bool flow_all_reach_exit(const Flow& f, const Program& p, bool* out_of_me
     return ok;
 }
 
-const char* flow_block_order(const Translator& t, u32* rpo, u32* count, u32* loop_caps) {
+const char* flow_block_order(const Translator& t, u32* rpo, u32* count, u32* loop_caps, bool* out_reducible) {
     const Program& p = t.program;
     Flow f;
     const char* why = nullptr;
+    bool reducible = true;
     if (!flow_alloc(f, p.block_count) || !flow_order(f, p)) {
         why = "out of memory";
     } else {
         flow_predecessors(f, p);
         flow_dominators(f);
-        if (!flow_reducible(f)) {
+        reducible = flow_reducible(f);
+        if (!reducible) {
             // Raw RDNA CFGs can appear irreducible before IR constant-branch folding and dead-edge
             // pruning (ir_optimize); allow them through with loop_caps zeroed and verify every block
             // can exit, then check reducibility on the final IR CFG (ir_is_reducible) before DXIL.
@@ -1326,6 +1328,8 @@ const char* flow_block_order(const Translator& t, u32* rpo, u32* count, u32* loo
     if (!why) {
         memcpy(rpo, f.rpo, sizeof(u32) * f.reached);
         *count = f.reached;
+        if (out_reducible)
+            *out_reducible = reducible;
     }
     flow_release(f);
     return why;

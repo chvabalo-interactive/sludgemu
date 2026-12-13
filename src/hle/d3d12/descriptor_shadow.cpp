@@ -408,9 +408,15 @@ void shadow_record(const u8* slot, const u32* view, u32 record[SHADER_SHADOW_REC
     u32 read_only = 0;
     u32 element = SHADOW_ELEMENT_FLOAT;
     u32 buffer_r32 = 0;
-    if ((q0 >> 48) == NATIVE_CBV_STRIDE_BITS && (q1 >> 32) == NATIVE_CBV_FORMAT_BITS) {
+    u32 hi1 = (u32)(q1 >> 32);
+    if ((q0 >> 48) == NATIVE_CBV_STRIDE_BITS && hi1 == NATIVE_CBV_FORMAT_BITS) {
         bias = record[0] & SHADER_RAW_VIEW_BIAS_MASK;
         read_only = SHADER_SHADOW_READ_ONLY;
+    } else if (u32 buf_kind = native_buffer_kind(q0, q1)) {
+        record[3] = (u32)NATIVE_CBV_FORMAT_BITS;
+        bias = record[0] & SHADER_RAW_VIEW_BIAS_MASK;
+        if (buf_kind != NATIVE_BUF_KIND_UAV)
+            read_only = SHADER_SHADOW_READ_ONLY;
     } else if ((u32)q0 == DESCRIPTOR_MARKER_MAGIC &&
                (type_word & 0xFF) == (u32)D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
                (type_word & DESCRIPTOR_MARKER_RECORD)) {

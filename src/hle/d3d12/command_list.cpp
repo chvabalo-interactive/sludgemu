@@ -137,7 +137,8 @@ ID3D12Resource* list_buffer_range(ConsoleCommandList* self, void* console_resour
     u64 rem = r->desc.Width - at;
     u64 bytes = (!size || size > rem) ? rem : size;
     GpuAddress a;
-    if (!gpu_translate(r->gpu_address + at, bytes, access, &a))
+    bool reads_window = (r->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
+    if (!gpu_translate(r->gpu_address + at, bytes, access, &a, nullptr, false, reads_window))
         return nullptr;
     *out_offset = a.offset;
     if (!a.permanent && a.buffer) {
@@ -814,7 +815,7 @@ static HRESULT begin_segment(ConsoleCommandList* self, u32 index) {
 
 // What the parts reference: their fences and deferred dispatches (queues holding them back keep their
 // own references).
-static void release_segment_refs(ConsoleCommandList* self) {
+static void release_segment_refs(ConsoleCommandList* self, bool free_arrays = false) {
     for (u32 i = 0; i < self->segment_count; i++) {
         ListSegment& seg = self->segments[i];
         if (seg.fence)
@@ -826,11 +827,22 @@ static void release_segment_refs(ConsoleCommandList* self) {
         // Baked-VA backing: window buffers and executed bundle lists, deferred so in-flight
         // executions of this recording finish first (fence delay covers flight, the segment
         // lifetime above covers future replay).
-        for (u32 r = 0; r < seg.ref_count; r++)
-            gpu_retire(seg.refs[r]);
-        free(seg.refs);
-        seg.refs = nullptr;
-        seg.ref_count = seg.ref_capacity = 0;
+        if (seg.ref_count) {
+            gpu_retire_batch(seg.refs, seg.ref_count);
+            seg.ref_count = 0;
+        }
+        if (free_arrays) {
+            free(seg.refs);
+            seg.refs = nullptr;
+            seg.ref_capacity = 0;
+        }
+    }
+    if (free_arrays) {
+        for (u32 i = self->segment_count; i < self->segment_capacity; i++) {
+            free(self->segments[i].refs);
+            self->segments[i].refs = nullptr;
+            self->segments[i].ref_capacity = 0;
+        }
     }
 }
 
@@ -913,7 +925,7 @@ static void list_destroy(void* object) {
             self->win_cache[k].buffer = nullptr;
         }
     }
-    release_segment_refs(self);
+    release_segment_refs(self, true);
     for (u32 i = 0; i < self->segment_capacity; i++)
         gpu_retire(self->segments[i].list);
     free(self->segments);
@@ -967,14 +979,30 @@ static HRESULT WINAPI list_reset_x(ConsoleCommandList* self, ConsoleCommandAlloc
     if (self->recording)
         self->desktop->Close();
     release_segment_refs(self);
-    // A queue may still hold the last recording back (it references the desktop lists itself); the new
-    // recording goes to new desktop lists. Resetting the old ones while they run is fine otherwise.
+    // A queue may still hold the last recording back (it references the desktop lists itself); once that
+    // submission has been handed to the desktop queue, resetting the old desktop lists in place is safe.
     if (self->held_back) {
-        for (u32 i = 0; i < self->segment_capacity; i++) {
-            gpu_retire(self->segments[i].list);
-            self->segments[i].list = nullptr;
+        bool still_held =
+            self->held_back_slot == GPU_NO_QUEUE ||
+            !gpu_queue_executed(self->held_back_slot, self->held_back_generation, self->held_back_number);
+        if (still_held) {
+            IUnknown* to_retire[16];
+            u32 n = 0;
+            for (u32 i = 0; i < self->segment_capacity; i++) {
+                if (self->segments[i].list) {
+                    to_retire[n++] = self->segments[i].list;
+                    self->segments[i].list = nullptr;
+                    if (n == ARRAY_COUNT(to_retire)) {
+                        gpu_retire_batch(to_retire, n);
+                        n = 0;
+                    }
+                }
+            }
+            if (n)
+                gpu_retire_batch(to_retire, n);
         }
         self->held_back = false;
+        self->held_back_slot = GPU_NO_QUEUE;
     }
     // A new recording: desktop D3D12 lets it run while the last one still does.
     self->submitted_slot = GPU_NO_QUEUE;
@@ -1679,6 +1707,7 @@ HRESULT console_create_closed_command_list(ConsoleDevice* device, D3D12_COMMAND_
     list->type = type;
     list->device = device->desktop;
     list->submitted_slot = GPU_NO_QUEUE;
+    list->held_back_slot = GPU_NO_QUEUE;
     return console_return(list, iid, out);
 }
 
@@ -1698,6 +1727,7 @@ HRESULT console_create_command_list(ConsoleDevice* device, const ConsoleCommandL
     list->device = device->desktop;
     list->allocator = allocator;
     list->submitted_slot = GPU_NO_QUEUE;
+    list->held_back_slot = GPU_NO_QUEUE;
     HRESULT hr = begin_segment(list, 0);
     LOG_D("d3d12", "CreateCommandListX(type %d, flags 0x%x, barrier batch %u) -> 0x%08lx", desc->type,
           desc->flags, desc->resource_barrier_batch_size, (unsigned long)hr);

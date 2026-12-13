@@ -37,7 +37,8 @@ Title GPU address space is covered by **segments**: reserved buffers of 4 GiB st
 (segment *k* covers `[k * 2 GiB, k * 2 GiB + 4 GiB)`). Desktop buffer views can't reach more than
 4 GiB into their resource, so a single buffer can't cover a large range; with overlapping segments,
 any access of up to 2 GiB starting in granule *k* lies inside segment *k*. Segments are created when
-the GPU first reaches their granule.
+the GPU first reaches their granule, or eagerly when an unordered-access buffer over the granule is
+created (the prefer-window hint; the segment is a reserved resource, tiles still allocate on use).
 
 A page the page tables serve is backed by a **tile** of video memory (`gpu/tile_pool.h`) mapped into
 the segments that reach it. The tile belongs to what backs the page, not to the address: in physical

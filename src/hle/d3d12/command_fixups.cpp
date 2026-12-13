@@ -33,6 +33,201 @@ void console_barrier_before_injected_read(D3D12_TEXTURE_BARRIER* barrier) {
     }
 }
 
+static const u32 k_compute_valid_syncs =
+    D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_COPY | D3D12_BARRIER_SYNC_RAYTRACING |
+    D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT |
+    D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE |
+    D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE;
+
+static const u32 k_console_state_present = 0x00100000u;
+static const u32 k_console_state_preserve_mask = 0x7e000000u;
+
+void console_barrier_layout_scope(D3D12_BARRIER_LAYOUT layout, D3D12_COMMAND_LIST_TYPE list_type,
+                                  bool allow_depth_stencil, D3D12_BARRIER_SYNC* sync,
+                                  D3D12_BARRIER_ACCESS* access) {
+    if (list_type == D3D12_COMMAND_LIST_TYPE_COPY) {
+        *sync = D3D12_BARRIER_SYNC_COPY;
+        switch (layout) {
+        case D3D12_BARRIER_LAYOUT_COPY_DEST:
+            *access = D3D12_BARRIER_ACCESS_COPY_DEST;
+            return;
+        case D3D12_BARRIER_LAYOUT_COPY_SOURCE:
+            *access = D3D12_BARRIER_ACCESS_COPY_SOURCE;
+            return;
+        case D3D12_BARRIER_LAYOUT_UNDEFINED:
+            *access = D3D12_BARRIER_ACCESS_NO_ACCESS;
+            return;
+        default:
+            *access = D3D12_BARRIER_ACCESS_COMMON;
+            return;
+        }
+    }
+    const bool direct = list_type == D3D12_COMMAND_LIST_TYPE_DIRECT;
+    const u32 shading = list_type == D3D12_COMMAND_LIST_TYPE_COMPUTE
+                            ? (D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_RAYTRACING)
+                            : D3D12_BARRIER_SYNC_ALL_SHADING;
+    switch (layout) {
+    case D3D12_BARRIER_LAYOUT_UNDEFINED:
+        *sync = D3D12_BARRIER_SYNC_ALL;
+        *access = D3D12_BARRIER_ACCESS_NO_ACCESS;
+        return;
+    case D3D12_BARRIER_LAYOUT_GENERIC_READ:
+    case D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_GENERIC_READ:
+        *sync = (D3D12_BARRIER_SYNC)(shading | D3D12_BARRIER_SYNC_COPY);
+        *access =
+            (D3D12_BARRIER_ACCESS)(D3D12_BARRIER_ACCESS_SHADER_RESOURCE | D3D12_BARRIER_ACCESS_COPY_SOURCE);
+        return;
+    case D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ:
+        if (direct) {
+            u32 s = shading | D3D12_BARRIER_SYNC_COPY;
+            u32 a = D3D12_BARRIER_ACCESS_SHADER_RESOURCE | D3D12_BARRIER_ACCESS_COPY_SOURCE;
+            if (allow_depth_stencil) {
+                s |= D3D12_BARRIER_SYNC_DEPTH_STENCIL;
+                a |= D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ;
+            }
+            *sync = (D3D12_BARRIER_SYNC)s;
+            *access = (D3D12_BARRIER_ACCESS)a;
+            return;
+        }
+        break;
+    case D3D12_BARRIER_LAYOUT_SHADER_RESOURCE:
+    case D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_SHADER_RESOURCE:
+    case D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_SHADER_RESOURCE:
+        *sync = (D3D12_BARRIER_SYNC)shading;
+        *access = D3D12_BARRIER_ACCESS_SHADER_RESOURCE;
+        return;
+    case D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS:
+    case D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS:
+    case D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS:
+        *sync = (D3D12_BARRIER_SYNC)(shading | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW);
+        *access = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
+        return;
+    case D3D12_BARRIER_LAYOUT_RENDER_TARGET:
+        if (direct) {
+            *sync = D3D12_BARRIER_SYNC_RENDER_TARGET;
+            *access = D3D12_BARRIER_ACCESS_RENDER_TARGET;
+            return;
+        }
+        break;
+    case D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE:
+        if (direct) {
+            *sync = D3D12_BARRIER_SYNC_DEPTH_STENCIL;
+            *access = D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE;
+            return;
+        }
+        break;
+    case D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ:
+        if (direct) {
+            *sync = D3D12_BARRIER_SYNC_DEPTH_STENCIL;
+            *access = D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ;
+            return;
+        }
+        break;
+    case D3D12_BARRIER_LAYOUT_COPY_DEST:
+        *sync = D3D12_BARRIER_SYNC_COPY;
+        *access = D3D12_BARRIER_ACCESS_COPY_DEST;
+        return;
+    case D3D12_BARRIER_LAYOUT_COPY_SOURCE:
+        *sync = D3D12_BARRIER_SYNC_COPY;
+        *access = D3D12_BARRIER_ACCESS_COPY_SOURCE;
+        return;
+    case D3D12_BARRIER_LAYOUT_RESOLVE_DEST:
+        if (direct) {
+            *sync = D3D12_BARRIER_SYNC_RESOLVE;
+            *access = D3D12_BARRIER_ACCESS_RESOLVE_DEST;
+            return;
+        }
+        break;
+    case D3D12_BARRIER_LAYOUT_RESOLVE_SOURCE:
+        if (direct) {
+            *sync = D3D12_BARRIER_SYNC_RESOLVE;
+            *access = D3D12_BARRIER_ACCESS_RESOLVE_SOURCE;
+            return;
+        }
+        break;
+    case D3D12_BARRIER_LAYOUT_SHADING_RATE_SOURCE:
+        if (direct) {
+            *sync = D3D12_BARRIER_SYNC_PIXEL_SHADING;
+            *access = D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE;
+            return;
+        }
+        break;
+    default:
+        break;
+    }
+    *sync = D3D12_BARRIER_SYNC_ALL;
+    *access = D3D12_BARRIER_ACCESS_COMMON;
+}
+
+D3D12_BARRIER_SYNC console_barrier_state_sync(u32 state, D3D12_COMMAND_LIST_TYPE list_type) {
+    state &= ~k_console_state_preserve_mask;
+    if (list_type == D3D12_COMMAND_LIST_TYPE_COPY)
+        return D3D12_BARRIER_SYNC_COPY;
+    if (state == D3D12_RESOURCE_STATE_COMMON || (state & k_console_state_present))
+        return D3D12_BARRIER_SYNC_ALL;
+    const bool compute = list_type == D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    const u32 shading = compute ? (D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_RAYTRACING)
+                                : D3D12_BARRIER_SYNC_ALL_SHADING;
+    u32 sync = 0;
+    if (state & D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER)
+        sync |= shading;
+    if (state & D3D12_RESOURCE_STATE_INDEX_BUFFER)
+        sync |= D3D12_BARRIER_SYNC_INDEX_INPUT;
+    if (state & D3D12_RESOURCE_STATE_RENDER_TARGET)
+        sync |= D3D12_BARRIER_SYNC_RENDER_TARGET;
+    if (state & D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+        sync |= shading | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW;
+    if (state & (D3D12_RESOURCE_STATE_DEPTH_WRITE | D3D12_RESOURCE_STATE_DEPTH_READ))
+        sync |= D3D12_BARRIER_SYNC_DEPTH_STENCIL;
+    if (state & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
+        sync |= D3D12_BARRIER_SYNC_PIXEL_SHADING;
+    if (state & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+        sync |= compute ? (D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_RAYTRACING)
+                        : D3D12_BARRIER_SYNC_NON_PIXEL_SHADING;
+    if (state & D3D12_RESOURCE_STATE_STREAM_OUT)
+        sync |= D3D12_BARRIER_SYNC_VERTEX_SHADING;
+    if (state & D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)
+        sync |= D3D12_BARRIER_SYNC_EXECUTE_INDIRECT;
+    if (state & (D3D12_RESOURCE_STATE_COPY_DEST | D3D12_RESOURCE_STATE_COPY_SOURCE))
+        sync |= D3D12_BARRIER_SYNC_COPY;
+    if (state & (D3D12_RESOURCE_STATE_RESOLVE_DEST | D3D12_RESOURCE_STATE_RESOLVE_SOURCE))
+        sync |= D3D12_BARRIER_SYNC_RESOLVE;
+    if (state & D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE)
+        sync |= D3D12_BARRIER_SYNC_RAYTRACING | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE |
+                D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE;
+    if (state & D3D12_RESOURCE_STATE_SHADING_RATE_SOURCE)
+        sync |= D3D12_BARRIER_SYNC_PIXEL_SHADING;
+    if (compute)
+        sync &= k_compute_valid_syncs;
+    return sync ? (D3D12_BARRIER_SYNC)sync : D3D12_BARRIER_SYNC_ALL;
+}
+
+D3D12_BARRIER_SYNC console_barrier_uav_sync(D3D12_COMMAND_LIST_TYPE list_type) {
+    if (list_type == D3D12_COMMAND_LIST_TYPE_COMPUTE)
+        return (D3D12_BARRIER_SYNC)(D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_RAYTRACING |
+                                    D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW);
+    if (list_type == D3D12_COMMAND_LIST_TYPE_DIRECT)
+        return (D3D12_BARRIER_SYNC)(D3D12_BARRIER_SYNC_ALL_SHADING |
+                                    D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW);
+    return D3D12_BARRIER_SYNC_ALL;
+}
+
+bool console_barrier_is_read_only_buffer(D3D12_BARRIER_ACCESS access) {
+    const u32 writes = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_STREAM_OUTPUT |
+                       D3D12_BARRIER_ACCESS_COPY_DEST |
+                       D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE;
+    return access != D3D12_BARRIER_ACCESS_COMMON && access != D3D12_BARRIER_ACCESS_NO_ACCESS &&
+           ((u32)access & writes) == 0;
+}
+
+bool console_barrier_is_read_only_texture(D3D12_BARRIER_ACCESS access) {
+    const u32 writes = D3D12_BARRIER_ACCESS_RENDER_TARGET | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS |
+                       D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE | D3D12_BARRIER_ACCESS_COPY_DEST |
+                       D3D12_BARRIER_ACCESS_RESOLVE_DEST;
+    return access != D3D12_BARRIER_ACCESS_COMMON && access != D3D12_BARRIER_ACCESS_NO_ACCESS &&
+           ((u32)access & writes) == 0;
+}
+
 D3D12_CLEAR_FLAGS console_clear_flags(u32 flags) {
     return (D3D12_CLEAR_FLAGS)(flags & (D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL));
 }

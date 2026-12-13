@@ -3521,7 +3521,8 @@ static bool translate_once(const void* code, u32 size, const ShaderInfo& info, c
     out->hlsl = keep;
     out->hlsl.clear();
     Translator t = {};
-    bool ok = translate_prepare(t, code, size, info, target, out, keep_exec_guards);
+    bool hlsl_keep = keep_exec_guards || (info.stage != SHADER_COMPUTE && info.stage != SHADER_MESH);
+    bool ok = translate_prepare(t, code, size, info, target, out, hlsl_keep);
     if (ok) {
         emit_program(t);
         ok = !t.failed && !t.body.failed && !out->hlsl.failed;

@@ -765,7 +765,8 @@ static void on_buf_mapping_changed(const u8*, u64) {
         InterlockedIncrement(&g_buf_map_epoch);
 }
 
-ID3D12Resource* console_resource_desktop(ConsoleResource* r, u64* offset, GpuAccess access) {
+ID3D12Resource* console_resource_desktop(ConsoleResource* r, u64* offset, GpuAccess access,
+                                         bool reads_window) {
     if (r->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
         u32 cur_map = (u32) * (const volatile long*)&g_buf_map_epoch;
         u32 seq1 = *(const volatile u32*)&r->buf_cache_seq;
@@ -793,7 +794,8 @@ ID3D12Resource* console_resource_desktop(ConsoleResource* r, u64* offset, GpuAcc
         bool page_table = false;
         bool cache_took = false;
         GpuAddress a;
-        if (!gpu_translate(r->gpu_address, r->desc.Width, access, &a, &page_table, true))
+        bool rw = reads_window || (r->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
+        if (!gpu_translate(r->gpu_address, r->desc.Width, access, &a, &page_table, true, rw))
             return nullptr;
         if (map_before == (u32) * (const volatile long*)&g_buf_map_epoch &&
             (page_table || (win_before == gpu_window_generation() &&
@@ -1075,6 +1077,9 @@ HRESULT console_create_committed_resource(ConsoleDevice* device, const D3D12_HEA
           desc->MipLevels, desc->Format, desc->Flags);
     ConsoleResource* r =
         new_resource((u64)memory, desc, *heap, heap_flags, initial_layout, clear, 0, false, info.SizeInBytes);
+    if (desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+        (desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) && desc->Width)
+        gpu_page_tables_prefer_window((u64)memory, desc->Width);
     r->owned_memory = memory;
     r->owned_attributes = attributes;
     if (written_texture(r))
@@ -1109,6 +1114,9 @@ HRESULT console_create_placed_resource(ConsoleDevice* device, u64 gpu_address,
     }
     ConsoleResource* r = new_resource(gpu_address, desc, heap, D3D12_HEAP_FLAG_NONE, initial_layout, clear, 0,
                                       false, console_bytes);
+    if (desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+        (desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) && desc->Width)
+        gpu_page_tables_prefer_window(gpu_address, desc->Width);
     if (written_texture(r)) {
         add_written_texture(r);
     } else if (texture_sync_tracks(r->desc)) {

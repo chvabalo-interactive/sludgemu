@@ -36,6 +36,7 @@ struct DeferredDispatch;
 
 struct BacklogOp {
     BacklogKind kind;
+    bool internal; // internal write_fence_value list: coherent memory only (no textures/tiles/page tables)
     u32 count; // EXECUTE: lists; PRESENT: planes
     // EXECUTE, DEFERRED: the work runs once submission `after` of queue slot `after_slot` finished
     // (GPU_NO_QUEUE: no such run); `after_generation` tells whether the slot still holds that queue.
@@ -43,6 +44,7 @@ struct BacklogOp {
     u32 after_generation;
     u64 after;
     u64 number; // EXECUTE, DEFERRED, UPLOAD, PRESENT: the queue submission reserved (gpu_queue_reserve)
+    u64 upload_gen;     // texture_sync_release_gen() captured before full drain at submit (0 = force upload)
     ID3D12Fence* fence; // SIGNAL / WAIT: referenced
     u64 value;
     DeferredDispatch* deferred; // DEFERRED: referenced
@@ -51,6 +53,24 @@ struct BacklogOp {
     ID3D12CommandList* lists[BACKLOG_LISTS]; // EXECUTE: referenced
     PresentPlane planes[PRESENT_MAX_PLANES]; // PRESENT: textures referenced
 };
+
+// Whether a held-back op may depend on texture uploads that did not already run before it was
+// queued. The release-generation comparison is the fast hint (0 means unsynced: always upload);
+// pending_fn is the ground truth behind it (dirty or removed textures, due unmaps) and is only
+// called when the hint does not already decide, so callers can pass a lazy probe.
+inline bool backlog_op_uploads_needed(const BacklogOp& op, bool copy_queue,
+                                      bool device_writes_outstanding, u64 release_gen_now,
+                                      bool (*pending_fn)(void*), void* pending_ctx) {
+    if (copy_queue || op.internal)
+        return false;
+    if (!((op.kind == BACKLOG_EXECUTE && op.count > 0) || op.kind == BACKLOG_DEFERRED))
+        return false;
+    if (device_writes_outstanding)
+        return true;
+    if (op.upload_gen == 0 || release_gen_now != op.upload_gen)
+        return true;
+    return pending_fn != nullptr && pending_fn(pending_ctx);
+}
 
 struct QueueBacklog {
     BacklogOp* ops; // circular from `first`

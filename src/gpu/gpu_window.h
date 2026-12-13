@@ -50,8 +50,9 @@ bool gpu_translate_bound_physical(u64 address, u64 size, bool allow_open_chunk, 
 // The window translation already made for `address`, without making one: false if there is none.
 // For a private (own-heap) window the result's buffer is AddRef'd for the caller (release it when
 // done unless permanent); permanent chunk windows need no release. This closes the borrowed-after-
-// snapshot race the snapshot-only lookup had.
-bool gpu_window_find(u64 address, GpuAddress* out);
+// snapshot race the snapshot-only lookup had. When `escaped_out` is non-null, it reports whether
+// the returned window is already permanent or marked escaped (skipping a redundant escape call).
+bool gpu_window_find(u64 address, GpuAddress* out, bool* escaped_out = nullptr);
 
 // VA-only publication escape (cohort B): the private window returned is marked "escaped" so its
 // baseline reference is retained until the title remaps/releases the memory (current behavior),
@@ -76,7 +77,9 @@ void gpu_window_escape_buffer(ID3D12Resource* buffer, u64 base, u64 end);
 // Like gpu_window_find, also returning the window's [base, end) span so callers can cache the span across
 // slots until gpu_window_generation() changes. When `!out->permanent` (a private window), `out->buffer` is
 // AddRef'd and the caller must Release it; permanent physical chunk windows need no AddRef/Release.
-bool gpu_window_find_span(u64 address, GpuAddress* out, u64* base_out, u64* end_out);
+// When `escaped_out` is non-null, it reports whether the window is already permanent or marked escaped.
+bool gpu_window_find_span(u64 address, GpuAddress* out, u64* base_out, u64* end_out,
+                          bool* escaped_out = nullptr);
 
 // Whether any existing window translation overlaps [address, address + size).
 bool gpu_window_overlaps(u64 address, u64 size);

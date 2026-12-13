@@ -46,10 +46,12 @@ static void stale_visit(void* context, u32 index, u32 page) {
 static void test_entry_encoding() {
     CHECK(!pt_entry_mapped(0));
     CHECK(!pt_entry_mapped(PT_ENTRY_EMPTY) && !pt_entry_mapped(PT_ENTRY_EMPTY | PT_ENTRY_WRITABLE));
-    CHECK(!pt_entry_mapped(PT_ENTRY_STALE | PT_ENTRY_WRITABLE) && !pt_entry_mapped(PT_ENTRY_WINDOW));
+    CHECK(!pt_entry_mapped(PT_ENTRY_STALE | PT_ENTRY_WRITABLE) && !pt_entry_mapped(PT_ENTRY_WINDOW) &&
+          !pt_entry_mapped(PT_ENTRY_PREFER_WINDOW));
     CHECK(pt_entry_tile(tile_entry(0, false)) == 0 && pt_entry_tile(tile_entry(41, true)) == 41);
     CHECK(pt_entry_tile(tile_entry(41, true) | PT_ENTRY_PARTIAL_WRITE) == 41);
-    CHECK(pt_entry_tile(PT_ENTRY_STALE) == PT_NO_TILE && pt_entry_tile(0) == PT_NO_TILE);
+    CHECK(pt_entry_tile(PT_ENTRY_STALE) == PT_NO_TILE &&
+          pt_entry_tile(PT_ENTRY_PREFER_WINDOW) == PT_NO_TILE && pt_entry_tile(0) == PT_NO_TILE);
 }
 
 // A page in granule 1 lies in segment 1 and in segment 0 (which reaches 4 GiB): both entries count. An
@@ -67,9 +69,16 @@ static void test_counts_across_segments_and_aliases() {
     // Writability changes nothing; empty, window and stale entries count nothing.
     CHECK(page_entries_set(&e, 0, page_in(0, b), tile_entry(3, true)) == tile_entry(3, false));
     CHECK(page_entries_refs(&e, 3) == 3);
+    page_entries_set(&e, 0, 6, PT_ENTRY_PREFER_WINDOW);
     page_entries_set(&e, 0, 7, PT_ENTRY_EMPTY);
     page_entries_set(&e, 0, 8, PT_ENTRY_WINDOW);
     page_entries_set(&e, 0, 9, PT_ENTRY_STALE);
+    CHECK(page_entries_set(&e, 0, 6, tile_entry(4, false)) == PT_ENTRY_PREFER_WINDOW);
+    CHECK(page_entries_refs(&e, 4) == 1);
+    CHECK(page_entries_set(&e, 0, 6, PT_ENTRY_WINDOW) == tile_entry(4, false));
+    CHECK(page_entries_refs(&e, 4) == 0);
+    u32 tmp[4];
+    CHECK(drain_unmapped(&e, tmp, 4) == 1 && tmp[0] == 4);
     CHECK(page_entries_refs(&e, 3) == 3);
     for (u32 t = 0; t < 16; t++)
         CHECK(page_entries_refs(&e, t) == count_entries(&e, t));

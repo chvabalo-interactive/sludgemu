@@ -177,6 +177,119 @@ static void test_barrier_scopes() {
     b.AccessAfter = srv;
     console_barrier_before_injected_read(&b);
     CHECK(b.SyncAfter == D3D12_BARRIER_SYNC_PIXEL_SHADING && b.AccessAfter == srv);
+
+    // Layout- and queue-scoped narrowing: zero graphics-only sync bits on COMPUTE or COPY lists.
+    const u32 gfx_only_syncs = D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_VERTEX_SHADING |
+                               D3D12_BARRIER_SYNC_PIXEL_SHADING | D3D12_BARRIER_SYNC_RENDER_TARGET |
+                               D3D12_BARRIER_SYNC_DEPTH_STENCIL | D3D12_BARRIER_SYNC_RESOLVE |
+                               D3D12_BARRIER_SYNC_INDEX_INPUT | D3D12_BARRIER_SYNC_NON_PIXEL_SHADING;
+    D3D12_BARRIER_SYNC s = none;
+    D3D12_BARRIER_ACCESS a = no_access;
+
+    console_barrier_layout_scope(D3D12_BARRIER_LAYOUT_UNDEFINED, D3D12_COMMAND_LIST_TYPE_DIRECT, false, &s,
+                                 &a);
+    CHECK(s == all && a == no_access);
+    console_barrier_layout_scope(D3D12_BARRIER_LAYOUT_COMMON, D3D12_COMMAND_LIST_TYPE_DIRECT, false, &s, &a);
+    CHECK(s == all && a == common);
+    console_barrier_layout_scope(D3D12_BARRIER_LAYOUT_GENERIC_READ, D3D12_COMMAND_LIST_TYPE_DIRECT, false, &s,
+                                 &a);
+    CHECK(s == (D3D12_BARRIER_SYNC_ALL_SHADING | copy) && a == (srv | D3D12_BARRIER_ACCESS_COPY_SOURCE));
+    console_barrier_layout_scope(D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ,
+                                 D3D12_COMMAND_LIST_TYPE_DIRECT, true, &s, &a);
+    CHECK(s == (D3D12_BARRIER_SYNC_ALL_SHADING | copy | D3D12_BARRIER_SYNC_DEPTH_STENCIL) &&
+          a == (srv | D3D12_BARRIER_ACCESS_COPY_SOURCE | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ));
+    console_barrier_layout_scope(D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ,
+                                 D3D12_COMMAND_LIST_TYPE_DIRECT, false, &s, &a);
+    CHECK(s == (D3D12_BARRIER_SYNC_ALL_SHADING | copy) && a == (srv | D3D12_BARRIER_ACCESS_COPY_SOURCE));
+    console_barrier_layout_scope(D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_COMMAND_LIST_TYPE_DIRECT, false,
+                                 &s, &a);
+    CHECK(s == D3D12_BARRIER_SYNC_RENDER_TARGET && a == D3D12_BARRIER_ACCESS_RENDER_TARGET);
+    console_barrier_layout_scope(D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                 true, &s, &a);
+    CHECK(s == D3D12_BARRIER_SYNC_DEPTH_STENCIL && a == D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE);
+    console_barrier_layout_scope(D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_COMMAND_LIST_TYPE_DIRECT, false,
+                                 &s, &a);
+    CHECK(s == (D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW) &&
+          a == D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
+    console_barrier_layout_scope(D3D12_BARRIER_LAYOUT_COPY_DEST, D3D12_COMMAND_LIST_TYPE_DIRECT, false, &s,
+                                 &a);
+    CHECK(s == copy && a == D3D12_BARRIER_ACCESS_COPY_DEST);
+
+    // Compute list never gets graphics-only sync bits.
+    const D3D12_BARRIER_LAYOUT check_layouts[] = {
+        D3D12_BARRIER_LAYOUT_UNDEFINED,       D3D12_BARRIER_LAYOUT_COMMON,
+        D3D12_BARRIER_LAYOUT_GENERIC_READ,    D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ,
+        D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+        D3D12_BARRIER_LAYOUT_RENDER_TARGET,   D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE,
+        D3D12_BARRIER_LAYOUT_COPY_DEST,       D3D12_BARRIER_LAYOUT_COPY_SOURCE,
+    };
+    for (u32 i = 0; i < ARRAY_COUNT(check_layouts); i++) {
+        console_barrier_layout_scope(check_layouts[i], D3D12_COMMAND_LIST_TYPE_COMPUTE, true, &s, &a);
+        CHECK(((u32)s & gfx_only_syncs) == 0);
+        console_barrier_layout_scope(check_layouts[i], D3D12_COMMAND_LIST_TYPE_COPY, true, &s, &a);
+        CHECK(s == copy);
+    }
+
+    // Legacy state -> sync mapping across DIRECT, COMPUTE, and COPY.
+    CHECK(console_barrier_state_sync(D3D12_RESOURCE_STATE_COMMON, D3D12_COMMAND_LIST_TYPE_DIRECT) == all);
+    CHECK(console_barrier_state_sync(0x00100000u, D3D12_COMMAND_LIST_TYPE_DIRECT) == all); // console PRESENT
+    CHECK(console_barrier_state_sync(D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_COMMAND_LIST_TYPE_DIRECT) ==
+          D3D12_BARRIER_SYNC_RENDER_TARGET);
+    CHECK(console_barrier_state_sync(D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_COMMAND_LIST_TYPE_DIRECT) ==
+          D3D12_BARRIER_SYNC_DEPTH_STENCIL);
+    CHECK(console_barrier_state_sync(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                     D3D12_COMMAND_LIST_TYPE_DIRECT) == D3D12_BARRIER_SYNC_PIXEL_SHADING);
+    CHECK(console_barrier_state_sync(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                     D3D12_COMMAND_LIST_TYPE_DIRECT) == D3D12_BARRIER_SYNC_NON_PIXEL_SHADING);
+    CHECK(console_barrier_state_sync(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                     D3D12_COMMAND_LIST_TYPE_COMPUTE) ==
+          (D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_RAYTRACING));
+    CHECK(console_barrier_state_sync(D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                                     D3D12_COMMAND_LIST_TYPE_DIRECT) == D3D12_BARRIER_SYNC_ALL_SHADING);
+    CHECK(console_barrier_state_sync(D3D12_RESOURCE_STATE_INDEX_BUFFER, D3D12_COMMAND_LIST_TYPE_DIRECT) ==
+          D3D12_BARRIER_SYNC_INDEX_INPUT);
+    CHECK(console_barrier_state_sync(D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                                     D3D12_COMMAND_LIST_TYPE_DIRECT) == D3D12_BARRIER_SYNC_EXECUTE_INDIRECT);
+    CHECK(console_barrier_state_sync(D3D12_RESOURCE_STATE_COPY_DEST, D3D12_COMMAND_LIST_TYPE_DIRECT) == copy);
+    CHECK(console_barrier_state_sync(D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+                                     D3D12_COMMAND_LIST_TYPE_COMPUTE) ==
+          (D3D12_BARRIER_SYNC_RAYTRACING | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE |
+           D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE));
+    CHECK(console_barrier_state_sync(D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_COMMAND_LIST_TYPE_COPY) ==
+          copy);
+    CHECK(
+        ((u32)console_barrier_state_sync(D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_COMMAND_LIST_TYPE_COMPUTE) &
+         gfx_only_syncs) == 0);
+
+    // Narrowed UAV syncs.
+    CHECK(console_barrier_uav_sync(D3D12_COMMAND_LIST_TYPE_DIRECT) ==
+          (D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW));
+    CHECK(console_barrier_uav_sync(D3D12_COMMAND_LIST_TYPE_COMPUTE) ==
+          (D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_RAYTRACING |
+           D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW));
+    CHECK(((u32)console_barrier_uav_sync(D3D12_COMMAND_LIST_TYPE_COMPUTE) & gfx_only_syncs) == 0);
+
+    // Read-only classification for buffer and texture no-op elimination.
+    CHECK(console_barrier_is_read_only_buffer(srv));
+    CHECK(console_barrier_is_read_only_buffer(
+        (D3D12_BARRIER_ACCESS)(D3D12_BARRIER_ACCESS_VERTEX_BUFFER | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER |
+                               D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT | D3D12_BARRIER_ACCESS_COPY_SOURCE)));
+    CHECK(!console_barrier_is_read_only_buffer(common));
+    CHECK(!console_barrier_is_read_only_buffer(no_access));
+    CHECK(!console_barrier_is_read_only_buffer(D3D12_BARRIER_ACCESS_UNORDERED_ACCESS));
+    CHECK(!console_barrier_is_read_only_buffer((D3D12_BARRIER_ACCESS)(srv | D3D12_BARRIER_ACCESS_COPY_DEST)));
+    CHECK(!console_barrier_is_read_only_buffer(D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE));
+
+    CHECK(console_barrier_is_read_only_texture(srv));
+    CHECK(console_barrier_is_read_only_texture(
+        (D3D12_BARRIER_ACCESS)(D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ | D3D12_BARRIER_ACCESS_COPY_SOURCE)));
+    CHECK(!console_barrier_is_read_only_texture(common));
+    CHECK(!console_barrier_is_read_only_texture(no_access));
+    CHECK(!console_barrier_is_read_only_texture(D3D12_BARRIER_ACCESS_RENDER_TARGET));
+    CHECK(!console_barrier_is_read_only_texture(D3D12_BARRIER_ACCESS_UNORDERED_ACCESS));
+    CHECK(!console_barrier_is_read_only_texture(D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE));
+    CHECK(!console_barrier_is_read_only_texture(D3D12_BARRIER_ACCESS_COPY_DEST));
+    CHECK(!console_barrier_is_read_only_texture(D3D12_BARRIER_ACCESS_RESOLVE_DEST));
 }
 
 void test_command_fixups() {

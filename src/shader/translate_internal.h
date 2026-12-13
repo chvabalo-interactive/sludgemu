@@ -550,7 +550,8 @@ void emit_control_flow(Translator& t);
 // SHADER_LOOP_CAP_PIXEL): the most runs of the body of the loop it heads per entry, 0 for blocks heading no
 // loop and for loops whose trip count the program fixes within SHADER_LOOP_CAP_FIXED, which need no
 // counter. translate_flow.cpp
-const char* flow_block_order(const Translator& t, u32* rpo, u32* count, u32* loop_caps = nullptr);
+const char* flow_block_order(const Translator& t, u32* rpo, u32* count, u32* loop_caps = nullptr,
+                             bool* out_reducible = nullptr);
 // Join conversions on the edge to block `next` (see translate_flow.cpp); with `emitting` false, only
 // whether there are any.
 bool emit_join_conversions(Translator& t, s32 next, bool emitting);

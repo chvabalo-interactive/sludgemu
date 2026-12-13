@@ -523,6 +523,9 @@ static VectorWrite destination_write(const RdnaInst& in) {
     case OP_V_MOVRELS_B32:
     case OP_V_MOVRELSD_B32:
     case OP_V_MOVRELSD_2_B32:
+    case OP_V_INTERP_P1LL_F16:
+    case OP_V_INTERP_P1LV_F16:
+    case OP_V_INTERP_P2_F16:
         return WRITE_OTHER;
     default:
         break;
@@ -594,6 +597,19 @@ static void mark_range(u8* regs, u32 first, u32 count) {
 
 // The vector registers an instruction reads (destinations counted where vector_write says so).
 static void vector_reads(const RdnaInst& in, VectorWrite write, u8* regs) {
+    if (in.enc == ENC_EXP) {
+        if (in.exp.compressed) {
+            if (in.exp.enable & 3u)
+                regs[in.src[0].reg & 255] = 1;
+            if (in.exp.enable & 0xCu)
+                regs[in.src[1].reg & 255] = 1;
+        } else {
+            for (u32 j = 0; j < 4; j++)
+                if (in.exp.enable & (1u << j))
+                    regs[in.src[j].reg & 255] = 1;
+        }
+        return;
+    }
     for (u32 j = 0; j < in.num_src; j++)
         if (in.src[j].kind == OPND_VGPR)
             mark_range(regs, in.src[j].reg, in.src[j].count ? in.src[j].count : 1u);
@@ -731,7 +747,8 @@ static bool forward(const Translator& t, LaneAnalysis& a) {
     const Program& p = t.program;
     u32 held_slots = active_held_slots(t);
     ExecState start = {};
-    bool whole_waves = t.exact && t.wave_threads % (t.wave32 ? 32u : 64u) == 0;
+    bool whole_waves =
+        (t.exact && t.wave_threads % (t.wave32 ? 32u : 64u) == 0) || t.info->stage == SHADER_VERTEX;
     start.chain.version[0] = whole_waves ? ALL_VERSION : START_VERSION;
     start.chain.depth = 1;
     ExecState* s = (ExecState*)malloc(sizeof(ExecState) * 2);
@@ -1027,9 +1044,9 @@ bool analyze_lane_writes(Translator& t) {
     // Ray tracing programs keep the analysis for the traversal lifting (see exec_nesting_inside), with
     // or without the writes it decides.
     bool keep = t.ray_tracing && t.exact;
-    // Graphics programs are short and compile quickly as they are; there, the guarded writes compile to
-    // fewer instructions (branches on EXEC the desktop compiler merges into larger ones).
-    if ((t.keep_exec_guards || !t.exact) && !keep)
+    // The HLSL front end sets keep_exec_guards for graphics stages (where DXC merges branches on EXEC);
+    // the IR front end runs the analysis on all stages to eliminate EXEC-masked selects.
+    if (t.keep_exec_guards && !keep)
         return true;
     for (u32 i = 0; i < p.count; i++)
         if (picks_registers_at_run_time(p.insts[i].op))
@@ -1051,7 +1068,7 @@ bool analyze_lane_writes(Translator& t) {
     // Out of memory, or an analysis that doesn't settle: every write keeps its guard.
     bool ok = a.exit && a.entry && a.reached && a.chains && a.chain_before && a.chain_after && a.live &&
               find_predecessors(p, a) && forward(t, a) && backward(t, a);
-    if (!ok || t.keep_exec_guards || !t.exact)
+    if (!ok || t.keep_exec_guards)
         memset(t.lane_write, 0, p.count + 1);
     if (ok && keep) {
         // The states where blocks start and end aren't needed after.

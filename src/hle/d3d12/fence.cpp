@@ -12,6 +12,7 @@
 #include "core/memory.h"
 #include "hle/d3d12/d3d12_objects.h"
 #include "hle/d3d12/d3d12_tables.h"
+#include "hle/d3d12/texture_sync.h"
 #include "hle/xmem/xmem.h"
 
 #define FENCE_BLOCK_SIZE  MEM_PAGE_SIZE
@@ -31,6 +32,7 @@ static FenceBlock* g_blocks[FENCE_MAX_BLOCKS];
 static void release_cpu_writes() {
     console_descriptor_sync_written();
     gpu_page_tables_release();
+    texture_sync_note_release();
 }
 
 static u64 fence_memory_attributes() {

@@ -28,6 +28,7 @@ static bool g_typed_uav_load[256]; // by DXGI format
 static bool g_texture_view[256];   // by DXGI format
 static bool g_relaxed_format_casting = false;
 static bool g_aniso_point_mip = false;
+static bool g_gpu_upload_heap = false;
 
 void gpu_set_options(const GpuOptions& options) {
     g_options = options;
@@ -93,6 +94,13 @@ static bool check_features(ID3D12Device* device) {
     D3D12_FEATURE_DATA_D3D12_OPTIONS19 o19 = {};
     g_aniso_point_mip = SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS19, &o19, sizeof(o19))) &&
                         o19.AnisoFilterWithPointMipSupported;
+    // Optional: CPU-writable video memory (ReBAR) for write-only, GPU-read-hot buffers (descriptor shadow,
+    // indirect-check batch tables). Never CPU-read from GPU_UPLOAD heaps.
+    D3D12_FEATURE_DATA_D3D12_OPTIONS16 o16 = {};
+    g_gpu_upload_heap =
+        SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, &o16, sizeof(o16))) &&
+        o16.GPUUploadHeapSupported != FALSE;
+    LOG_I("gpu", "GPU upload heap (ReBAR): %s", g_gpu_upload_heap ? "yes" : "no");
     return true;
 }
 
@@ -114,6 +122,10 @@ bool gpu_relaxed_format_casting() {
 
 bool gpu_aniso_point_mip() {
     return g_aniso_point_mip;
+}
+
+bool gpu_upload_heap() {
+    return g_gpu_upload_heap;
 }
 
 // The wave sizes the device runs, for shader translation: compute programs run console waves lane for
@@ -1295,6 +1307,16 @@ bool gpu_queue_reached(u32 slot, u32 generation, u64 number) {
     bool reached = !q.queue || q.generation != generation || q.fence->GetCompletedValue() >= number;
     ReleaseSRWLockShared(&g_submit_lock);
     return reached;
+}
+
+bool gpu_queue_executed(u32 slot, u32 generation, u64 number) {
+    if (slot >= GPU_MAX_QUEUES)
+        return true;
+    AcquireSRWLockShared(&g_submit_lock);
+    const GpuQueueSlot& q = g_queues[slot];
+    bool done = !q.queue || q.generation != generation || q.executed >= number;
+    ReleaseSRWLockShared(&g_submit_lock);
+    return done;
 }
 
 void gpu_queue_wait(u32 slot, u64 number) {

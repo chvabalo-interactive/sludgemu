@@ -43,6 +43,9 @@ bool gpu_format_texture_viewable(DXGI_FORMAT format);
 bool gpu_relaxed_format_casting();
 // Whether the device has anisotropic filters with point mip filtering (D3D12 OPTIONS19; after gpu_device()).
 bool gpu_aniso_point_mip();
+// Whether the device supports CPU-writable video memory (D3D12_HEAP_TYPE_GPU_UPLOAD / ReBAR,
+// D3D12 OPTIONS16; after gpu_device()).
+bool gpu_upload_heap();
 
 // The device's driver: a hash of the adapter's model (vendor, device, subsystem, revision) and the user
 // mode driver's version, which changes with every driver update (after gpu_device(); 0 without one).
@@ -108,6 +111,9 @@ u32 gpu_queue_generation(u32 slot);
 // Whether the queue that held the slot as `generation` finished submission `number` (or left the slot,
 // which drains its work). Doesn't wait.
 bool gpu_queue_reached(u32 slot, u32 generation, u64 number);
+// Whether the queue that held the slot as `generation` has handed submission `number` to desktop
+// ExecuteCommandLists (or left the slot). Doesn't wait for GPU completion.
+bool gpu_queue_executed(u32 slot, u32 generation, u64 number);
 
 // Blocks until the queue finished submission `number`. Never from a title's submission paths: GPU work
 // may wait for work that thread submits later.

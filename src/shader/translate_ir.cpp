@@ -1685,6 +1685,564 @@ static void emit_feed_jump(IrTranslator& x, u32 b, IrVal cond) {
     edge_done(x, out);
 }
 
+// --- irreducible control flow ------------------------------------------------------------------------
+//
+// Some console shaders contain multi-entry (irreducible) loops from loop rotation / peeling. DXIL requires
+// reducible control flow (ir_is_reducible). Each irreducible SCC with m >= 2 entries is wrapped in one
+// synthetic dispatch header H with an i32 selector variable: every incoming edge to an entry block t_j
+// runs join_conversions(t_j), sets H.sel = j, and jumps to H, which dispatches to t_0..t_{m-1}. Only the
+// irreducible SCC is wrapped (zero whole-shader switch/PHI blowup).
+
+#define IRRED_MAX_HEADERS 64u
+#define IRRED_NONE        0xFFFFFFFFu
+
+struct IrredEdge {
+    u32 header;   // index into IrredPlan::headers, or IRRED_NONE
+    u32 sel;      // selector value for header dispatch
+    u32 orig_blk; // original Program block index (for join_conversions)
+};
+
+struct IrredHeader {
+    u32* targets;    // real Program block indices
+    u32* target_hdr; // if target was later redirected into an inner header, its index (else IRRED_NONE)
+    u32* target_sel; // selector for target_hdr
+    u32 target_count;
+    IrBlock ir_block;
+    IrVar sel_var;
+    IrVar loop_counter;
+    u32 loop_cap;
+    u32 site_offset;
+};
+
+struct IrredPlan {
+    u32 real_count;
+    u32 node_count;
+    u32 header_count;
+    u32 entry_node;
+    u32 entry_sel;
+    IrredHeader headers[IRRED_MAX_HEADERS];
+    IrredEdge* redirect; // [real_count * 2]
+    u32* final_rpo;
+    u32* final_rpo_pos;
+    u32 final_reached;
+};
+
+static void irred_release(IrredPlan* plan) {
+    if (!plan)
+        return;
+    for (u32 h = 0; h < plan->header_count; h++) {
+        free(plan->headers[h].targets);
+        free(plan->headers[h].target_hdr);
+        free(plan->headers[h].target_sel);
+    }
+    free(plan->redirect);
+    free(plan->final_rpo);
+    free(plan->final_rpo_pos);
+    free(plan);
+}
+
+static u32 irred_node_succs(const Program& p, const IrredPlan& plan, u32 n, u32* out, u32 cap) {
+    u32 count = 0;
+    if (n < plan.real_count) {
+        const Block& blk = p.blocks[n];
+        for (u32 k = 0; k < 2; k++) {
+            if (blk.next[k] < 0)
+                continue;
+            const IrredEdge& e = plan.redirect[n * 2 + k];
+            u32 dst = e.header != IRRED_NONE ? (plan.real_count + e.header) : (u32)blk.next[k];
+            if (count == 1 && out[0] == dst)
+                continue;
+            if (count < cap)
+                out[count++] = dst;
+        }
+    } else {
+        const IrredHeader& hdr = plan.headers[n - plan.real_count];
+        for (u32 k = 0; k < hdr.target_count && count < cap; k++) {
+            u32 dst =
+                hdr.target_hdr[k] != IRRED_NONE ? (plan.real_count + hdr.target_hdr[k]) : hdr.targets[k];
+            bool dup = false;
+            for (u32 j = 0; j < count; j++)
+                dup = dup || out[j] == dst;
+            if (!dup)
+                out[count++] = dst;
+        }
+    }
+    return count;
+}
+
+static bool irred_dom(const u32* idom, u32 a, u32 b, u32 entry) {
+    while (b != a && b != entry && b != IRRED_NONE)
+        b = idom[b];
+    return b == a;
+}
+
+static bool irred_compute_rpo_dom(const Program& p, const IrredPlan& plan, u32* rpo, u32* rpo_pos, u32* idom,
+                                  u32* out_reached) {
+    u32 N = plan.node_count;
+    u32* stk = (u32*)malloc(sizeof(u32) * (N + 1));
+    u32* ci = (u32*)calloc(N + 1, sizeof(u32));
+    u8* vis = (u8*)calloc(N + 1, 1);
+    u32* succ = (u32*)malloc(sizeof(u32) * (N + 1));
+    u32* pred_at = (u32*)calloc(N + 2, sizeof(u32));
+    u32* preds = nullptr;
+    u32* fill = nullptr;
+    if (!stk || !ci || !vis || !succ || !pred_at) {
+        free(stk);
+        free(ci);
+        free(vis);
+        free(succ);
+        free(pred_at);
+        return false;
+    }
+    for (u32 i = 0; i < N; i++) {
+        rpo_pos[i] = IRRED_NONE;
+        idom[i] = IRRED_NONE;
+    }
+    u32 sp = 0, post = 0;
+    vis[plan.entry_node] = 1;
+    stk[sp++] = plan.entry_node;
+    while (sp) {
+        u32 u = stk[sp - 1];
+        u32 sc = irred_node_succs(p, plan, u, succ, N);
+        if (sc == 2 && succ[0] < succ[1]) {
+            u32 tmp = succ[0];
+            succ[0] = succ[1];
+            succ[1] = tmp;
+        }
+        if (ci[u] >= sc) {
+            sp--;
+            rpo[post++] = u;
+            continue;
+        }
+        u32 v = succ[ci[u]++];
+        if (!vis[v]) {
+            vis[v] = 1;
+            stk[sp++] = v;
+        }
+    }
+    for (u32 i = 0; i < post / 2; i++) {
+        u32 tmp = rpo[i];
+        rpo[i] = rpo[post - 1 - i];
+        rpo[post - 1 - i] = tmp;
+    }
+    for (u32 i = 0; i < post; i++)
+        rpo_pos[rpo[i]] = i;
+    *out_reached = post;
+
+    u32 total_edges = 0;
+    for (u32 i = 0; i < post; i++) {
+        u32 sc = irred_node_succs(p, plan, rpo[i], succ, N);
+        for (u32 k = 0; k < sc; k++) {
+            pred_at[succ[k] + 1]++;
+            total_edges++;
+        }
+    }
+    for (u32 i = 0; i < N; i++)
+        pred_at[i + 1] += pred_at[i];
+    preds = (u32*)malloc(sizeof(u32) * (total_edges + 1));
+    fill = (u32*)malloc(sizeof(u32) * (N + 1));
+    if (!preds || !fill) {
+        free(stk);
+        free(ci);
+        free(vis);
+        free(succ);
+        free(pred_at);
+        free(preds);
+        free(fill);
+        return false;
+    }
+    memcpy(fill, pred_at, sizeof(u32) * (N + 1));
+    for (u32 i = 0; i < post; i++) {
+        u32 u = rpo[i];
+        u32 sc = irred_node_succs(p, plan, u, succ, N);
+        for (u32 k = 0; k < sc; k++)
+            preds[fill[succ[k]]++] = u;
+    }
+
+    idom[plan.entry_node] = plan.entry_node;
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (u32 i = 1; i < post; i++) {
+            u32 b = rpo[i];
+            u32 dom = IRRED_NONE;
+            for (u32 k = pred_at[b]; k < pred_at[b + 1]; k++) {
+                u32 q = preds[k];
+                if (idom[q] == IRRED_NONE)
+                    continue;
+                if (dom == IRRED_NONE) {
+                    dom = q;
+                    continue;
+                }
+                u32 a = q;
+                while (a != dom) {
+                    while (rpo_pos[a] > rpo_pos[dom])
+                        a = idom[a];
+                    while (rpo_pos[dom] > rpo_pos[a])
+                        dom = idom[dom];
+                }
+            }
+            if (idom[b] != dom) {
+                idom[b] = dom;
+                changed = true;
+            }
+        }
+    }
+    free(stk);
+    free(ci);
+    free(vis);
+    free(succ);
+    free(pred_at);
+    free(preds);
+    free(fill);
+    return true;
+}
+
+static IrredPlan* plan_irreducible(const Translator& t) {
+    const Program& p = t.program;
+    u32 max_nodes = p.block_count + IRRED_MAX_HEADERS;
+    IrredPlan* plan = (IrredPlan*)calloc(1, sizeof(IrredPlan));
+    if (!plan)
+        return nullptr;
+    plan->real_count = p.block_count;
+    plan->node_count = p.block_count;
+    plan->redirect = (IrredEdge*)malloc(sizeof(IrredEdge) * (p.block_count * 2 + 1));
+    plan->final_rpo = (u32*)malloc(sizeof(u32) * (max_nodes + 1));
+    plan->final_rpo_pos = (u32*)malloc(sizeof(u32) * (max_nodes + 1));
+    u32* idom = (u32*)malloc(sizeof(u32) * (max_nodes + 1));
+    u32* succ = (u32*)malloc(sizeof(u32) * (max_nodes + 1));
+    u8* peeled = (u8*)malloc(max_nodes + 1);
+    u32* t_index = (u32*)malloc(sizeof(u32) * (max_nodes + 1));
+    u32* t_low = (u32*)malloc(sizeof(u32) * (max_nodes + 1));
+    u8* t_on_stk = (u8*)malloc(max_nodes + 1);
+    u32* t_stk = (u32*)malloc(sizeof(u32) * (max_nodes + 1));
+    u32* dfs_u = (u32*)malloc(sizeof(u32) * (max_nodes + 1));
+    u32* dfs_ci = (u32*)malloc(sizeof(u32) * (max_nodes + 1));
+    u32* scc_id = (u32*)malloc(sizeof(u32) * (max_nodes + 1));
+    u32* scc_nodes = (u32*)malloc(sizeof(u32) * (max_nodes + 1));
+    u32* entries = (u32*)malloc(sizeof(u32) * (max_nodes + 1));
+    u32* t_sel = (u32*)malloc(sizeof(u32) * (max_nodes + 1));
+    auto free_scratch = [&]() {
+        free(idom);
+        free(succ);
+        free(peeled);
+        free(t_index);
+        free(t_low);
+        free(t_on_stk);
+        free(t_stk);
+        free(dfs_u);
+        free(dfs_ci);
+        free(scc_id);
+        free(scc_nodes);
+        free(entries);
+        free(t_sel);
+    };
+    if (!plan->redirect || !plan->final_rpo || !plan->final_rpo_pos || !idom || !succ || !peeled ||
+        !t_index || !t_low || !t_on_stk || !t_stk || !dfs_u || !dfs_ci || !scc_id || !scc_nodes || !entries ||
+        !t_sel) {
+        free_scratch();
+        irred_release(plan);
+        return nullptr;
+    }
+    for (u32 i = 0; i < p.block_count * 2; i++)
+        plan->redirect[i] = {IRRED_NONE, 0, 0};
+
+    bool ok = false;
+    for (u32 iter = 0; iter <= IRRED_MAX_HEADERS; iter++) {
+        if (!irred_compute_rpo_dom(p, *plan, plan->final_rpo, plan->final_rpo_pos, idom,
+                                   &plan->final_reached))
+            break;
+        bool reducible = true;
+        for (u32 i = 0; i < plan->final_reached && reducible; i++) {
+            u32 u = plan->final_rpo[i];
+            u32 sc = irred_node_succs(p, *plan, u, succ, max_nodes);
+            for (u32 k = 0; k < sc; k++) {
+                u32 v = succ[k];
+                if (plan->final_rpo_pos[v] <= plan->final_rpo_pos[u] &&
+                    !irred_dom(idom, v, u, plan->entry_node)) {
+                    reducible = false;
+                    break;
+                }
+            }
+        }
+        if (reducible) {
+            ok = true;
+            break;
+        }
+        if (plan->header_count == IRRED_MAX_HEADERS)
+            break;
+
+        // Peel single-entry reducible loop headers until an SCC with >= 2 external entries is exposed.
+        u32 N = plan->node_count;
+        memset(peeled, 0, N);
+        u32 found_count = 0;
+        for (u32 peel_round = 0; peel_round < N && !found_count; peel_round++) {
+            for (u32 i = 0; i < N; i++) {
+                t_index[i] = IRRED_NONE;
+                t_on_stk[i] = 0;
+                scc_id[i] = IRRED_NONE;
+            }
+            u32 next_idx = 0, t_sp = 0, scc_num = 0;
+            bool peeled_any = false;
+            for (u32 ri = 0; ri < plan->final_reached && !found_count; ri++) {
+                u32 start = plan->final_rpo[ri];
+                if (peeled[start] || t_index[start] != IRRED_NONE)
+                    continue;
+                u32 d_sp = 0;
+                t_index[start] = t_low[start] = next_idx++;
+                t_stk[t_sp++] = start;
+                t_on_stk[start] = 1;
+                dfs_u[d_sp] = start;
+                dfs_ci[d_sp] = 0;
+                d_sp++;
+                while (d_sp && !found_count) {
+                    u32 u = dfs_u[d_sp - 1];
+                    u32 sc = irred_node_succs(p, *plan, u, succ, max_nodes);
+                    if (dfs_ci[d_sp - 1] < sc) {
+                        u32 v = succ[dfs_ci[d_sp - 1]++];
+                        if (peeled[v])
+                            continue;
+                        if (t_index[v] == IRRED_NONE) {
+                            t_index[v] = t_low[v] = next_idx++;
+                            t_stk[t_sp++] = v;
+                            t_on_stk[v] = 1;
+                            dfs_u[d_sp] = v;
+                            dfs_ci[d_sp] = 0;
+                            d_sp++;
+                        } else if (t_on_stk[v] && t_index[v] < t_low[u]) {
+                            t_low[u] = t_index[v];
+                        }
+                        continue;
+                    }
+                    d_sp--;
+                    if (d_sp) {
+                        u32 parent = dfs_u[d_sp - 1];
+                        if (t_low[u] < t_low[parent])
+                            t_low[parent] = t_low[u];
+                    }
+                    if (t_low[u] == t_index[u]) {
+                        u32 sz = 0;
+                        u32 cur_scc = scc_num++;
+                        for (;;) {
+                            u32 w = t_stk[--t_sp];
+                            t_on_stk[w] = 0;
+                            scc_id[w] = cur_scc;
+                            scc_nodes[sz++] = w;
+                            if (w == u)
+                                break;
+                        }
+                        if (sz < 2)
+                            continue;
+                        // Collect entries of this SCC: nodes with an incoming edge from outside the SCC.
+                        u32 ec = 0;
+                        for (u32 j = 0; j < sz; j++)
+                            t_sel[scc_nodes[j]] = 0;
+                        if (scc_id[plan->entry_node] == cur_scc)
+                            t_sel[plan->entry_node] = 1;
+                        for (u32 bi = 0; bi < plan->final_reached; bi++) {
+                            u32 src = plan->final_rpo[bi];
+                            if (scc_id[src] == cur_scc)
+                                continue;
+                            u32 esc = irred_node_succs(p, *plan, src, succ, max_nodes);
+                            for (u32 ek = 0; ek < esc; ek++) {
+                                u32 dst = succ[ek];
+                                if (scc_id[dst] == cur_scc)
+                                    t_sel[dst] = 1;
+                            }
+                        }
+                        for (u32 j = 0; j < sz; j++)
+                            if (t_sel[scc_nodes[j]])
+                                entries[ec++] = scc_nodes[j];
+                        if (ec == 1) {
+                            peeled[entries[0]] = 1;
+                            peeled_any = true;
+                        } else if (ec >= 2) {
+                            found_count = ec;
+                        }
+                    }
+                }
+            }
+            if (!found_count && !peeled_any)
+                break;
+        }
+        if (found_count < 2)
+            break;
+
+        // Sort entries by RPO position; bail safely if an existing synthetic header is itself an entry.
+        for (u32 a = 0; a < found_count; a++)
+            for (u32 b = a + 1; b < found_count; b++)
+                if (plan->final_rpo_pos[entries[b]] < plan->final_rpo_pos[entries[a]]) {
+                    u32 tmp = entries[a];
+                    entries[a] = entries[b];
+                    entries[b] = tmp;
+                }
+        bool all_real = true;
+        for (u32 a = 0; a < found_count; a++)
+            if (entries[a] >= plan->real_count)
+                all_real = false;
+        if (!all_real)
+            break;
+
+        u32 h = plan->header_count++;
+        u32 h_node = plan->node_count++;
+        IrredHeader& hdr = plan->headers[h];
+        hdr.targets = (u32*)malloc(sizeof(u32) * found_count);
+        hdr.target_hdr = (u32*)malloc(sizeof(u32) * found_count);
+        hdr.target_sel = (u32*)calloc(found_count, sizeof(u32));
+        if (!hdr.targets || !hdr.target_hdr || !hdr.target_sel)
+            break;
+        hdr.target_count = found_count;
+        hdr.site_offset = p.insts[p.blocks[entries[0]].first].offset;
+        for (u32 i = 0; i < plan->real_count; i++)
+            t_sel[i] = IRRED_NONE;
+        for (u32 j = 0; j < found_count; j++) {
+            hdr.targets[j] = entries[j];
+            hdr.target_hdr[j] = IRRED_NONE;
+            t_sel[entries[j]] = j;
+        }
+        if (plan->entry_node < plan->real_count && t_sel[plan->entry_node] != IRRED_NONE) {
+            plan->entry_sel = t_sel[plan->entry_node];
+            plan->entry_node = h_node;
+        }
+        for (u32 b = 0; b < plan->real_count; b++) {
+            const Block& blk = p.blocks[b];
+            for (u32 k = 0; k < 2; k++) {
+                if (blk.next[k] < 0)
+                    continue;
+                if (plan->redirect[b * 2 + k].header == IRRED_NONE && t_sel[(u32)blk.next[k]] != IRRED_NONE)
+                    plan->redirect[b * 2 + k] = {h, t_sel[(u32)blk.next[k]], (u32)blk.next[k]};
+            }
+        }
+        for (u32 ph = 0; ph < h; ph++) {
+            IrredHeader& prev = plan->headers[ph];
+            for (u32 k = 0; k < prev.target_count; k++) {
+                if (prev.target_hdr[k] == IRRED_NONE && t_sel[prev.targets[k]] != IRRED_NONE) {
+                    prev.target_hdr[k] = h;
+                    prev.target_sel[k] = t_sel[prev.targets[k]];
+                }
+            }
+        }
+    }
+    free_scratch();
+    if (!ok) {
+        irred_release(plan);
+        return nullptr;
+    }
+    return plan;
+}
+
+static u32 default_stage_loop_cap(ShaderStage stage) {
+    if (stage == SHADER_PIXEL)
+        return SHADER_LOOP_CAP_PIXEL;
+    if (stage == SHADER_COMPUTE)
+        return SHADER_LOOP_CAP_COMPUTE;
+    return SHADER_LOOP_CAP_VERTEX;
+}
+
+static void emit_irred_hdr_latch(IrTranslator& x, IrredHeader& hdr) {
+    IrVal runs = x.add(ir_var_read(x.m, hdr.loop_counter), x.k(1));
+    ir_var_write(x.m, hdr.loop_counter, runs);
+    ir_var_write(x.m, x.capped_site, x.k(hdr.site_offset));
+    ir_var_write(x.m, x.capped_info, x.k(loop_cap_info(x.t, hdr.loop_cap)));
+    ir_var_write(x.m, x.capped_compare[0], x.k(0));
+    ir_var_write(x.m, x.capped_compare[1], x.k(0));
+    ir_var_write(x.m, x.capped_compare[2], x.k(0));
+    ir_cbr(x.m, x.icmp(IR_ICMP_ULT, runs, x.k(hdr.loop_cap)), hdr.ir_block, capped_block(x));
+}
+
+static void emit_irred_arm(IrTranslator& x, IrredPlan& plan, u32 b, u32 arm) {
+    const Block& blk = x.t.program.blocks[b];
+    s32 next = blk.next[arm];
+    if (next < 0) {
+        if (x.ends_at_exit)
+            ir_br(x.m, exit_block(x));
+        else
+            ir_ret(x.m);
+        return;
+    }
+    const IrredEdge& e = plan.redirect[b * 2 + arm];
+    if (e.header == IRRED_NONE) {
+        join_conversions(x, next, true);
+        if (!x.break_at_cap && capped_back_edge(x, b, next)) {
+            emit_latch(x, b, next);
+        } else {
+            if (x.loop_cap[next] && !capped_back_edge(x, b, next))
+                ir_var_write(x.m, x.loop_counter[next], x.k(0));
+            ir_br(x.m, x.block_ir[next]);
+        }
+        return;
+    }
+    IrredHeader& hdr = plan.headers[e.header];
+    u32 h_node = plan.real_count + e.header;
+    join_conversions(x, (s32)e.orig_blk, true);
+    ir_var_write(x.m, hdr.sel_var, x.k(e.sel));
+    bool back = plan.final_rpo_pos[h_node] <= plan.final_rpo_pos[b];
+    if (back && hdr.loop_cap) {
+        emit_irred_hdr_latch(x, hdr);
+    } else {
+        if (!back && hdr.loop_cap)
+            ir_var_write(x.m, hdr.loop_counter, x.k(0));
+        ir_br(x.m, hdr.ir_block);
+    }
+}
+
+static void emit_irred_jump(IrTranslator& x, IrredPlan& plan, u32 b) {
+    const Program& p = x.t.program;
+    const Block& blk = p.blocks[b];
+    const RdnaInst& last = p.insts[blk.end - 1];
+    s32 taken = blk.next[0], other = blk.next[1];
+    bool conditional = last.op >= OP_S_CBRANCH_SCC0 && last.op <= OP_S_CBRANCH_EXECNZ && taken != other;
+    if (!conditional) {
+        emit_irred_arm(x, plan, b, 0);
+        return;
+    }
+    IrVal cond = branch_taken(x, last);
+    IrBlock e0 = ir_block(x.m), e1 = ir_block(x.m);
+    ir_cbr(x.m, cond, e0, e1);
+    ir_seal(x.m, e0);
+    ir_set_block(x.m, e0);
+    emit_irred_arm(x, plan, b, 0);
+    ir_seal(x.m, e1);
+    ir_set_block(x.m, e1);
+    emit_irred_arm(x, plan, b, 1);
+}
+
+static void emit_irred_header(IrTranslator& x, IrredPlan& plan, u32 h) {
+    IrredHeader& hdr = plan.headers[h];
+    u32 h_node = plan.real_count + h;
+    ir_set_block(x.m, hdr.ir_block);
+    IrVal sel = ir_var_read(x.m, hdr.sel_var);
+    auto arm_block = [&](u32 j) -> IrBlock {
+        if (hdr.target_hdr[j] == IRRED_NONE)
+            return x.block_ir[hdr.targets[j]];
+        IrBlock edge = ir_block(x.m);
+        IrBlock saved = ir_current_block(x.m);
+        ir_seal(x.m, edge);
+        ir_set_block(x.m, edge);
+        IrredHeader& sub = plan.headers[hdr.target_hdr[j]];
+        u32 sub_node = plan.real_count + hdr.target_hdr[j];
+        ir_var_write(x.m, sub.sel_var, x.k(hdr.target_sel[j]));
+        bool back = plan.final_rpo_pos[sub_node] <= plan.final_rpo_pos[h_node];
+        if (back && sub.loop_cap)
+            emit_irred_hdr_latch(x, sub);
+        else {
+            if (!back && sub.loop_cap)
+                ir_var_write(x.m, sub.loop_counter, x.k(0));
+            ir_br(x.m, sub.ir_block);
+        }
+        ir_set_block(x.m, saved);
+        return edge;
+    };
+    for (u32 j = 0; j + 1 < hdr.target_count; j++) {
+        IrBlock t_blk = arm_block(j);
+        IrBlock f_blk = (j + 2 == hdr.target_count) ? arm_block(j + 1) : ir_block(x.m);
+        ir_cbr(x.m, x.eq(sel, x.k(j)), t_blk, f_blk);
+        if (j + 2 < hdr.target_count) {
+            ir_seal(x.m, f_blk);
+            ir_set_block(x.m, f_blk);
+        }
+    }
+}
+
 // --- flat programs -----------------------------------------------------------------------------------
 //
 // The driver compiler's analyses of control flow keep dense sets per block, which grow with the square of
@@ -2374,23 +2932,38 @@ static bool build(IrTranslator& x) {
         return false;
     }
     u32 reached = 0;
+    bool cfg_reducible = true;
     ti_rt_redirect(x);
-    const char* why = flow_block_order(t, rpo, &reached, x.loop_cap);
+    const char* why = flow_block_order(t, rpo, &reached, x.loop_cap, &cfg_reducible);
     if (why) {
         free(rpo);
         translator_fail(t, "IR: control flow with %s", why);
         return false;
     }
+    IrredPlan* irred = nullptr;
+    if (!cfg_reducible) {
+        irred = plan_irreducible(t);
+        if (irred) {
+            for (u32 b = 0; b < p.block_count; b++)
+                x.rpo_index[b] = irred->final_rpo_pos[b] == IRRED_NONE ? 0u : irred->final_rpo_pos[b];
+        }
+    }
     ti_rt_cap_feeds(x);
     bool capped = false;
-    for (u32 i = 0; i < reached; i++) {
-        x.rpo_index[rpo[i]] = i;
-        capped |= x.loop_cap[rpo[i]] != 0;
+    if (!irred) {
+        for (u32 i = 0; i < reached; i++) {
+            x.rpo_index[rpo[i]] = i;
+            capped |= x.loop_cap[rpo[i]] != 0;
+        }
+    } else {
+        for (u32 i = 0; i < reached; i++)
+            capped |= x.loop_cap[rpo[i]] != 0;
     }
     t.uses_lds = t.exact && program_uses_lds(t);
     plan_memory_ordering(x);
     // (Mesh shaders' smaller limit is check_mesh_program's, after building, as in the HLSL.)
     if (t.info->stage != SHADER_MESH && program_lds_bytes(t) > DESKTOP_MAX_LDS_BYTES) {
+        irred_release(irred);
         free(rpo);
         translator_fail(t, "%u bytes of LDS, more than a desktop group has", program_lds_bytes(t));
         return false;
@@ -2438,19 +3011,57 @@ static bool build(IrTranslator& x) {
         ti_mesh_outputs(x);
     // Flat programs are compute programs (the only ones that get near the size) whose waves never break out
     // of capped loops (whose ways out the flat order doesn't have).
-    x.flat = t.info->stage == SHADER_COMPUTE && reached > FLAT_MIN_BLOCKS && !x.break_at_cap;
+    x.flat = !irred && t.info->stage == SHADER_COMPUTE && reached > FLAT_MIN_BLOCKS && !x.break_at_cap;
     FlatBlock* flat = x.flat ? plan_flat(x, rpo, reached) : nullptr;
     if (x.flat && !flat) {
+        irred_release(irred);
         free(rpo);
         translator_fail(t, "out of memory");
         return false;
     }
     IrBlock prologue = ir_block(m);
+    if (irred) {
+        u32 cap_val = x.break_at_cap ? 0u : default_stage_loop_cap(t.info->stage);
+        for (u32 h = 0; h < irred->header_count; h++) {
+            irred->headers[h].ir_block = ir_block(m);
+            irred->headers[h].sel_var = ir_var(m, IR_I32);
+            irred->headers[h].loop_cap = cap_val;
+            if (cap_val) {
+                irred->headers[h].loop_counter = ir_var(m, IR_I32);
+                capped = true;
+            }
+        }
+        // Cap any reducible back-edges between real blocks in an irreducible shader too.
+        if (cap_val) {
+            for (u32 i = 0; i < irred->final_reached; i++) {
+                u32 u = irred->final_rpo[i];
+                if (u >= p.block_count)
+                    continue;
+                const Block& blk = p.blocks[u];
+                for (u32 k = 0; k < 2; k++) {
+                    if (blk.next[k] >= 0 && irred->redirect[u * 2 + k].header == IRRED_NONE) {
+                        u32 v = (u32)blk.next[k];
+                        if (irred->final_rpo_pos[v] <= irred->final_rpo_pos[u] && !x.loop_cap[v]) {
+                            x.loop_cap[v] = cap_val;
+                            x.loop_counter[v] = ir_var(m, IR_I32);
+                            capped = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
     for (u32 b = 0; b < p.block_count; b++)
         x.block_ir[b] = IR_NO_BLOCK;
-    for (u32 i = 0; i < reached; i++)
-        if (!flat || i == 0 || flat[i].header)
-            x.block_ir[rpo[i]] = ir_block(m);
+    if (irred) {
+        for (u32 i = 0; i < irred->final_reached; i++)
+            if (irred->final_rpo[i] < p.block_count)
+                x.block_ir[irred->final_rpo[i]] = ir_block(m);
+    } else {
+        for (u32 i = 0; i < reached; i++)
+            if (!flat || i == 0 || flat[i].header)
+                x.block_ir[rpo[i]] = ir_block(m);
+    }
     x.edges_expected[0] = 1; // from the prologue
     for (u32 i = 0; i < reached; i++) {
         const Block& blk = p.blocks[rpo[i]];
@@ -2474,6 +3085,13 @@ static bool build(IrTranslator& x) {
     for (u32 i = 0; i < reached; i++)
         if (x.loop_cap[rpo[i]])
             write_var(x, x.loop_counter[rpo[i]], x.k(0));
+    if (irred) {
+        for (u32 h = 0; h < irred->header_count; h++) {
+            write_var(x, irred->headers[h].sel_var, x.k(0));
+            if (irred->headers[h].loop_cap)
+                write_var(x, irred->headers[h].loop_counter, x.k(0));
+        }
+    }
     if (x.break_at_cap)
         write_var(x, x.capped_hit, x.kbool(false));
     plan_lds_fences(x, rpo, reached); // (once the prologue made the LDS)
@@ -2486,6 +3104,37 @@ static bool build(IrTranslator& x) {
         ir_br(m, x.block_ir[0]);
         emit_flat(x, rpo, reached, flat);
         free(flat);
+    } else if (irred) {
+        if (irred->entry_node < p.block_count) {
+            ir_br(m, x.block_ir[irred->entry_node]);
+        } else {
+            IrredHeader& eh = irred->headers[irred->entry_node - p.block_count];
+            ir_var_write(m, eh.sel_var, x.k(irred->entry_sel));
+            ir_br(m, eh.ir_block);
+        }
+        for (u32 i = 0; i < irred->final_reached && !t.failed; i++) {
+            u32 n = irred->final_rpo[i];
+            if (n >= p.block_count) {
+                emit_irred_header(x, *irred, n - p.block_count);
+                continue;
+            }
+            ir_set_block(m, x.block_ir[n]);
+            u32 query;
+            if (ti_rt_lifted_header(x, n, &query)) {
+                IrVal fed = ti_rt_emit(x, query);
+                if (!t.failed && fed != IR_NONE)
+                    emit_feed_jump(x, n, fed);
+                else if (!t.failed)
+                    emit_lifted_jump(x, n);
+                continue;
+            }
+            if (ti_rt_fed_block(x, n, &query))
+                ti_rt_feed_enter(x, query);
+            emit_block_body(x, n);
+            if (!t.failed)
+                emit_irred_jump(x, *irred, n);
+        }
+        irred_release(irred);
     } else {
         ir_br(m, x.block_ir[0]);
         edge_done(x, 0);

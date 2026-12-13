@@ -23,13 +23,15 @@
 #define PT_MAX_SEGMENTS  512 // a graphics address space of 1 TiB
 #define PT_NO_TILE       0xFFFFFFFFu
 
-// A segment page's entry: 0 until routed, then the tile + 1, or EMPTY where the title maps nothing, or
-// WINDOW where windows over title memory serve the GPU. STALE: the title changed what is mapped there;
-// resolved again before the GPU next runs title work. The top bit caches that what backs the page is
-// writable (for EMPTY and STALE: that the views there write it), or that views writing the page are served
-// as it is (the title made it GPU read-only: they read it). PARTIAL_WRITE marks a writable tile whose GPU
-// write views cover only a subset of its 4 KiB host sub-pages, so subsequent GPU writes check whether they
-// widen the unit's write sub-page mask.
+// A segment page's entry: 0 until routed, or PREFER_WINDOW when an unrouted page has a hint to prefer a
+// coherent GPU window on first GPU translation (no tile allocated and no window opened yet), then the
+// tile + 1, or EMPTY where the title maps nothing, or WINDOW where windows over title memory serve the GPU.
+// STALE: the title changed what is mapped there; resolved again before the GPU next runs title work. The top
+// bit caches that what backs the page is writable (for EMPTY and STALE: that the views there write it), or
+// that views writing the page are served as it is (the title made it GPU read-only: they read it).
+// PARTIAL_WRITE marks a writable tile whose GPU write views cover only a subset of its 4 KiB host sub-pages,
+// so subsequent GPU writes check whether they widen the unit's write sub-page mask.
+#define PT_ENTRY_PREFER_WINDOW 0x3FFFFFFCu
 #define PT_ENTRY_WINDOW        0x3FFFFFFDu
 #define PT_ENTRY_EMPTY         0x3FFFFFFEu
 #define PT_ENTRY_STALE         0x3FFFFFFFu
@@ -40,7 +42,7 @@
 // Whether an entry maps a tile.
 inline bool pt_entry_mapped(u32 entry) {
     u32 value = entry & PT_ENTRY_VALUE;
-    return entry && value != PT_ENTRY_EMPTY && value != PT_ENTRY_STALE && value != PT_ENTRY_WINDOW;
+    return entry && value < PT_ENTRY_PREFER_WINDOW;
 }
 
 // The tile an entry maps, or PT_NO_TILE.

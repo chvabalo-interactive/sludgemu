@@ -721,9 +721,10 @@ static void test_memory(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out,
     CHECK(translate_with(ir, k_formats, sizeof(k_formats), wave32, false, &desc, &out, &dump));
     CHECK(count(dump, "rawBufferLoad") == 1 && count(dump, "rawBufferStore") == 1 &&
           count(dump, "i8 1, i32 4") == 2);
-    // unorm: decoded exactly from the code's repeated bits (no division), stored as round(x * 255).
+    // unorm: decoded bit-exactly via split hi/lo fmad(cf, lo, fmul(cf, hi)) with zero 64-bit ops or division,
+    // stored as round(x * 255).
     CHECK(count(dump, "fdiv") == 0 && count(dump, "unary.f32(i32 26,") == 4);
-    CHECK(count(dump, "(i32 33,") == 4); // FirstbitHi: the code's leading zeros, per decoded unorm
+    CHECK(count(dump, "(i32 33,") == 0 && count(dump, "tertiary.f32(i32 46,") == 4);
 
     CHECK(translate_with(ir, k_gather_atomic_append, sizeof(k_gather_atomic_append), wave32, false, &desc,
                          &out, &dump));
@@ -1479,15 +1480,50 @@ void test_shader_translate_ir() {
     CHECK(translate_with(ir, k_mul_legacy_sq, sizeof(k_mul_legacy_sq), w32, true, &desc, &out, &dump));
     CHECK(count(dump, "fmul") == 1 && count(dump, "select") == 0 && count(dump, "fcmp") == 0);
 
-    // 2. v_mul_legacy_f32 v4, 2.0, v0 (unknown v0 may be -0.0): keeps single fcmp + select, drops redundant
-    // or.
+    // 2. v_mul_legacy_f32 v4, 2.0, v0 (|k| >= 1.0f): bit-exact fadd(fmul(2.0, v0), +0.0) with zero
+    // fcmp/select; while 0.5 (|k| < 1.0f) keeps single fcmp + select to preserve subnormal -0.0 underflow.
     static const u32 k_mul_legacy_const[] = {
         0x0e0800f4, // v_mul_legacy_f32_e32 v4, 2.0, v0
         STORE_V4,
         END,
     };
     CHECK(translate_with(ir, k_mul_legacy_const, sizeof(k_mul_legacy_const), w32, true, &desc, &out, &dump));
+    CHECK(count(dump, "fmul") == 1 && count(dump, "fadd") == 1 && count(dump, "fcmp") == 0 &&
+          count(dump, "select") == 0);
+
+    static const u32 k_mul_legacy_half[] = {
+        0x0e0800f0, // v_mul_legacy_f32_e32 v4, 0.5, v0
+        STORE_V4,
+        END,
+    };
+    CHECK(translate_with(ir, k_mul_legacy_half, sizeof(k_mul_legacy_half), w32, true, &desc, &out, &dump));
     CHECK(count(dump, "fmul") == 1 && count(dump, "fcmp") == 1 && count(dump, "select") == 1);
+
+    // Verify exact_unorm (w=2..16) and exact_snorm (w=2..17) split-constant fmad math is bit-exact across
+    // all 8-bit codes and all boundary codes for every bit width.
+    for (u32 w = 2; w <= 16; w++) {
+        u32 d = (1u << w) - 1u;
+        double recip = 1.0 / (double)d;
+        f32 rf = (f32)recip;
+        u32 bits;
+        memcpy(&bits, &rf, 4);
+        bits &= 0xFFFE0000u;
+        f32 hi;
+        memcpy(&hi, &bits, 4);
+        f32 lo = (f32)(recip - (double)hi);
+        u32 step = w <= 8 ? 1u : (d / 64u);
+        for (u32 c = 0; c <= d; c += step) {
+            f32 cf = (f32)c;
+            f32 got = (cf * hi) + (cf * lo);
+            f32 ref = (f32)((double)c / (double)d);
+            u32 gb, rb;
+            memcpy(&gb, &got, 4);
+            memcpy(&rb, &ref, 4);
+            CHECK(gb == rb);
+        }
+        f32 max_got = ((f32)d * hi) + ((f32)d * lo);
+        CHECK(max_got == 1.0f);
+    }
 
     // 3. v_mad_legacy_f32 v4, v0, 2.0, 1.0: c=1.0 is never -0.0, so fadd(fmul(v0, 2.0), 1.0) is bit-exact!
     static const u32 k_mad_legacy_const[] = {

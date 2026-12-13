@@ -371,9 +371,12 @@ struct ConsoleCommandList {
     u32 submitted_slot;
     u32 submitted_generation; // of the slot
     u64 submitted_number;
-    // A queue holds the desktop lists back (queue_backlog.h): a Reset records into new ones, since
-    // resetting these would lose the held-back recording.
+    // A queue holds the desktop lists back (queue_backlog.h): a Reset records into new ones while the
+    // held-back submission has not yet been handed to the desktop queue.
     bool held_back;
+    u32 held_back_slot;
+    u32 held_back_generation;
+    u64 held_back_number;
     ConsoleCommandAllocator* allocator; // the allocator of the current recording
     ID3D12Device13* device;
     bool recording;
@@ -664,7 +667,8 @@ bool console_texture_view_listed(const ConsoleResource* resource, DXGI_FORMAT vi
 // The desktop resource backing `resource` (created on first use) and the offset of the title
 // resource's first byte in it; `access` says whether the GPU work at hand may write a buffer. nullptr
 // if it can't be created.
-ID3D12Resource* console_resource_desktop(ConsoleResource* resource, u64* offset, GpuAccess access);
+ID3D12Resource* console_resource_desktop(ConsoleResource* resource, u64* offset, GpuAccess access,
+                                         bool reads_window = false);
 
 // Logs the memory desktop textures take, by what they back, next to the adapter's memory budget and
 // the title's memory. console_memory_check logs it when what they take (with reserved textures' tiles)
@@ -849,6 +853,12 @@ void console_descriptor_write_record(const DescriptorSlot& slot, const ViewKey& 
 // slot.visible_cpu/shadow/native directly without mirroring into slot.cpu or double-translating.
 void console_descriptor_write_cbv(const DescriptorSlot& slot, u64 cbv_addr, u64 cbv_size,
                                   u64 native_addr, u64 native_records);
+
+// Unified raw/structured buffer view write: writes the native 16-byte buffer descriptor via writable alias,
+// drops any prior record, and updates slot.visible_cpu/shadow/native directly without using ViewRecords.
+void console_descriptor_write_native_buffer(const DescriptorSlot& slot, u64 q0, u64 q1,
+                                            const GpuAddress* pretranslated = nullptr,
+                                            u32 pretranslated_gen = 0);
 
 // Before publishing `count` descriptors copied from `src` to `dest` (console slots already copied): the
 // copies take references to the records their markers name (skipping refcount churn on same-record slots),
