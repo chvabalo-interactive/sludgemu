@@ -124,6 +124,77 @@ static DWORD WINAPI va_wrap_writer(void* ctx) {
     return 0;
 }
 
+// Concurrent reader for the streaming test: snapshots and lookups race the producer and the
+// streamer thread; every copied event past min_seq must be this test producer's block with a
+// consistent size/category/action, and seqs within one snapshot must strictly increase.
+struct VaStreamReader {
+    void* block;
+    u64 size;
+    u64 min_seq;
+    volatile long stop;
+    volatile LONG64 failures;
+    MemVaEvent* buf;
+};
+
+static DWORD WINAPI va_stream_reader(void* ctx) {
+    VaStreamReader* r = (VaStreamReader*)ctx;
+    MemVaLookup lk = {};
+    u64 iterations = 0;
+    while (InterlockedAdd(&r->stop, 0) == 0 && iterations != 100000) {
+        u64 n = mem_va_history_copy(r->buf, MEM_VA_HISTORY_CAPACITY, nullptr);
+        u64 prev_seq = 0;
+        for (u64 i = 0; i != n; i++) {
+            const MemVaEvent* ev = &r->buf[i];
+            if (prev_seq >= ev->seq)
+                InterlockedIncrement64(&r->failures);
+            prev_seq = ev->seq;
+            if (ev->seq > r->min_seq &&
+                (ev->base != (u64)r->block || ev->size != r->size ||
+                 ev->category != MEM_VA_CAT_D3D_HEAP ||
+                 (ev->action != MEM_VA_RESERVE && ev->action != MEM_VA_RELEASE)))
+                InterlockedIncrement64(&r->failures);
+        }
+        mem_va_history_lookup(r->block, mem_va_history_time_now(), &lk);
+        iterations++;
+    }
+    return 0;
+}
+
+// Concurrent producer for the slot try-lock stress: appends race on the ring while the
+// streamer runs; torn or stale overwrites would show up as mismatched base/size rows.
+struct VaConcurrentWriter {
+    void* block;
+    u64 size;
+    u64 cycles;
+    volatile long done;
+    volatile LONG64 failures;
+};
+
+static DWORD WINAPI va_concurrent_writer(void* ctx) {
+    VaConcurrentWriter* w = (VaConcurrentWriter*)ctx;
+    for (u64 i = 0; i != w->cycles; i++) {
+        if (!mem_audit_register_range(w->block, w->size, MEM_AUDIT_D3D_HEAP))
+            InterlockedIncrement64(&w->failures);
+        if (!mem_audit_unregister_range(w->block))
+            InterlockedIncrement64(&w->failures);
+    }
+    InterlockedExchange(&w->done, 1);
+    return 0;
+}
+// Waits until the streamer has durably written every seq up to target_seq (bounded).
+static bool va_stream_wait_drained(u64 target_seq) {
+    u64 deadline = GetTickCount64() + 120000;
+    while (deadline > GetTickCount64()) {
+        MemVaHistoryInfo w;
+        mem_va_history_info(&w);
+        if (w.streamed_seq >= target_seq)
+            return true;
+        Sleep(10);
+    }
+    MemVaHistoryInfo w;
+    mem_va_history_info(&w);
+    return w.streamed_seq >= target_seq;
+}
 // Ownership history: a registered range resolved at its reserve/release instants (start inclusive,
 // release exclusive), the same address re-registered afterwards resolving to the new generation
 // while the old instant still resolves to the old one (address reuse); placeholder map/backed and
@@ -300,8 +371,11 @@ static void test_va_history() {
     VaDumpCapture capture = {g_va_dump_buf, sizeof(g_va_dump_buf), 0, 0};
     g_va_dump_buf[0] = 0;
     u64 emitted = mem_va_history_dump_csv(on_va_dump_line, &capture);
-    CHECK(emitted > 10 && capture.lines == emitted + 3); // meta + header + rows + trailer
+    CHECK(emitted > 10 && capture.lines == emitted + 4); // 2 meta lines + header + rows + trailer
     CHECK(strncmp(g_va_dump_buf, "# va-history format=1", 21) == 0);
+    // The 256-byte meta truncation is gone for good: anchors present, column header not glued.
+    CHECK(strstr(g_va_dump_buf, "boot_filetime100ns=") != nullptr);
+    CHECK(strstr(g_va_dump_buf, "bootseq,") == nullptr);
     CHECK(strstr(g_va_dump_buf, "seq,time_filetime100ns,generation,base,size,category,action,flags") !=
           nullptr);
     CHECK(strstr(g_va_dump_buf, ",placeholder,map,") != nullptr);
@@ -318,6 +392,24 @@ static void test_va_history() {
         CHECK(strstr(meta.meta, "lost_since_previous_dump=") != nullptr);
         u64 snapshot_time = 0;
         CHECK(va_meta_u64(meta.meta, "snapshot_time_filetime100ns=", &snapshot_time) && snapshot_time != 0);
+        u64 boot_qpc = 0, boot_ft = 0, qpc_freq = 0;
+        CHECK(va_meta_u64(meta.meta, "boot_qpc=", &boot_qpc) && boot_qpc != 0);
+        CHECK(va_meta_u64(meta.meta, "boot_filetime100ns=", &boot_ft) && boot_ft != 0);
+        CHECK(va_meta_u64(meta.meta, "qpc_freq=", &qpc_freq) && qpc_freq != 0);
+        CHECK(snapshot_time >= boot_ft);
+        // Anchor consistency: time_now must agree with QPC before/after it, converted through
+        // the dumped anchors, within a generous 200 ms anchor-pairing tolerance.
+        LARGE_INTEGER qpc_before, qpc_after;
+        QueryPerformanceCounter(&qpc_before);
+        u64 now_ft = mem_va_history_time_now();
+        QueryPerformanceCounter(&qpc_after);
+        if (boot_qpc != 0 && qpc_freq != 0 && (u64)qpc_before.QuadPart > boot_qpc) {
+            u64 lo = boot_ft + ((u64)qpc_before.QuadPart - boot_qpc) * 10000000ull / qpc_freq;
+            u64 hi = boot_ft + ((u64)qpc_after.QuadPart - boot_qpc) * 10000000ull / qpc_freq;
+            s64 diff_lo = (s64)now_ft - (s64)lo;
+            s64 diff_hi = (s64)now_ft - (s64)hi;
+            CHECK(diff_lo >= -2000000 && 2000000 >= diff_hi);
+        }
     }
     // Overlong destination: "<path>.tmp" cannot fit, so the dump refuses instead of truncating.
     {
@@ -380,6 +472,410 @@ static void test_va_history() {
         }
     }
 
+    // Overlapping lifetimes of one address resolve AMBIGUOUS with both generations.
+    {
+        void* ov_block = VirtualAlloc(nullptr, PAGE, MEM_COMMIT, PAGE_READWRITE);
+        CHECK(ov_block != nullptr);
+        if (ov_block) {
+            CHECK(mem_audit_register_range(ov_block, PAGE, MEM_AUDIT_D3D_HEAP));
+            CHECK(mem_audit_register_range(ov_block, PAGE, MEM_AUDIT_STAGING_RING));
+            CHECK(mem_va_history_lookup(ov_block, mem_va_history_time_now(), &lk) &&
+                  lk.status == MEM_VA_LOOKUP_AMBIGUOUS && lk.candidates == 2 &&
+                  lk.generation != lk.generation2 && lk.generation2 != 0);
+            CHECK(mem_audit_unregister_range(ov_block));
+            CHECK(mem_audit_unregister_range(ov_block));
+            VirtualFree(ov_block, 0, MEM_RELEASE);
+        }
+    }
+
+    // Incremental streaming: over 250,000 events with concurrent readers, the streamed file
+    // must retain every event the producer appended (rows + chunk holes == streamed span,
+    // strictly increasing seqs, complete chunks, clean trailer) with no dropped overflow
+    // while the test keeps the streamer caught up well inside one ring. The file lives in an
+    // isolated test directory and is removed at the end, except under the explicit
+    // SLUDGE_VA_TEST_KEEP_STREAM_CSV opt-in used for correlator parse verification.
+    {
+        CreateDirectoryA("va_history_stream_test_dir", nullptr);
+        const char* stream_path = "va_history_stream_test_dir/stream.csv";
+        remove(stream_path);
+        void* stream_block = VirtualAlloc(nullptr, PAGE, MEM_COMMIT, PAGE_READWRITE);
+        CHECK(stream_block != nullptr);
+        if (stream_block) {
+            MemVaHistoryInfo stream_before;
+            mem_va_history_info(&stream_before);
+            u64 dropped_before = stream_before.dropped_overflow;
+            CHECK(mem_va_history_stream_start(stream_path));
+            CHECK(mem_va_history_stream_start(stream_path)); // idempotent for the same path
+            CHECK(!mem_va_history_stream_start("va_history_other_test.csv")); // refused while running
+            // Drain the pre-start ring backlog first: producers starting against a full ring
+            // would (correctly, counted) drop until the streamer passes their victims.
+            CHECK(va_stream_wait_drained(stream_before.newest_seq));
+            // Matched append-only observer cost: the same 20,000 events streaming-on vs off,
+            // no readers and no sleeps inside either timed interval (backlogs drained outside).
+            LARGE_INTEGER qpc_freq_li, on_q1, on_q2, off_q1, off_q2;
+            QueryPerformanceFrequency(&qpc_freq_li);
+            QueryPerformanceCounter(&on_q1);
+            for (u64 i = 0; i != 10000; i++) {
+                CHECK(mem_audit_register_range(stream_block, PAGE, MEM_AUDIT_D3D_HEAP));
+                CHECK(mem_audit_unregister_range(stream_block));
+            }
+            QueryPerformanceCounter(&on_q2);
+            double on_ms = (double)(on_q2.QuadPart - on_q1.QuadPart) * 1000.0 /
+                           (double)qpc_freq_li.QuadPart;
+            {
+                MemVaHistoryInfo budget_info;
+                mem_va_history_info(&budget_info);
+                u64 expected_budget =
+                    (stream_before.oldest_seq != 0 ? stream_before.oldest_seq - 1 : 0) + 2000000;
+                CHECK(budget_info.stream_budget_end == expected_budget);
+                CHECK(!budget_info.stream_truncated);
+            }
+            mem_va_history_stream_stop();
+            QueryPerformanceCounter(&off_q1);
+            for (u64 i = 0; i != 10000; i++) {
+                CHECK(mem_audit_register_range(stream_block, PAGE, MEM_AUDIT_D3D_HEAP));
+                CHECK(mem_audit_unregister_range(stream_block));
+            }
+            QueryPerformanceCounter(&off_q2);
+            double off_ms = (double)(off_q2.QuadPart - off_q1.QuadPart) * 1000.0 /
+                            (double)qpc_freq_li.QuadPart;
+            CHECK(mem_va_history_stream_start(stream_path));
+            MemVaHistoryInfo restart_info;
+            mem_va_history_info(&restart_info);
+            CHECK(va_stream_wait_drained(restart_info.newest_seq));
+            VaStreamReader* readers[2] = {nullptr, nullptr};
+            HANDLE reader_threads[2] = {nullptr, nullptr};
+            for (u32 r = 0; r != 2; r++) {
+                readers[r] = new VaStreamReader();
+                readers[r]->block = stream_block;
+                readers[r]->size = PAGE;
+                readers[r]->min_seq = stream_before.newest_seq;
+                readers[r]->stop = 0;
+                readers[r]->failures = 0;
+                readers[r]->buf = new MemVaEvent[MEM_VA_HISTORY_CAPACITY];
+                reader_threads[r] =
+                    CreateThread(nullptr, 0, va_stream_reader, readers[r], 0, nullptr);
+                CHECK(reader_threads[r] != nullptr);
+            }
+            LARGE_INTEGER gen_q1, gen_q2;
+            QueryPerformanceFrequency(&qpc_freq_li);
+            QueryPerformanceCounter(&gen_q1);
+            const u64 cycles = 125001; // 250,002 events: at least 250,000 retained by the stream
+            for (u64 i = 0; i != cycles; i++) {
+                CHECK(mem_audit_register_range(stream_block, PAGE, MEM_AUDIT_D3D_HEAP));
+                CHECK(mem_audit_unregister_range(stream_block));
+                if (i % 1024 == 1023) {
+                    MemVaHistoryInfo w;
+                    mem_va_history_info(&w);
+                    u64 lag_deadline = GetTickCount64() + 120000;
+                    while (w.newest_seq > w.streamed_seq + MEM_VA_HISTORY_CAPACITY / 2) {
+                        if (GetTickCount64() >= lag_deadline) {
+                            CHECK(false); // bounded: fail instead of spinning forever
+                            break;
+                        }
+                        Sleep(1);
+                        mem_va_history_info(&w);
+                    }
+                }
+            }
+            QueryPerformanceCounter(&gen_q2);
+            double gen_ms = (double)(gen_q2.QuadPart - gen_q1.QuadPart) * 1000.0 /
+                            (double)qpc_freq_li.QuadPart;
+            MemVaHistoryInfo gen_end;
+            mem_va_history_info(&gen_end);
+            for (u32 r = 0; r != 2; r++) {
+                if (readers[r])
+                    InterlockedExchange(&readers[r]->stop, 1);
+                bool reader_finished = true; // a reader that never started owns nothing live
+                if (reader_threads[r]) {
+                    reader_finished = WaitForSingleObject(reader_threads[r], 120000) == WAIT_OBJECT_0;
+                    CHECK(reader_finished);
+                    CloseHandle(reader_threads[r]);
+                    reader_threads[r] = nullptr;
+                }
+                if (readers[r]) {
+                    if (reader_finished) {
+                        CHECK(readers[r]->failures == 0);
+                        delete[] readers[r]->buf;
+                        delete readers[r];
+                    }
+                    // else intentionally leaked: the reader may still touch buf/struct, and
+                    // freeing them here would be a use-after-free (the CHECK already failed).
+                    readers[r] = nullptr;
+                }
+            }
+            LARGE_INTEGER drain_q1, drain_q2;
+            QueryPerformanceCounter(&drain_q1);
+            CHECK(va_stream_wait_drained(gen_end.newest_seq));
+            QueryPerformanceCounter(&drain_q2);
+            double drain_ms = (double)(drain_q2.QuadPart - drain_q1.QuadPart) * 1000.0 /
+                              (double)qpc_freq_li.QuadPart;
+            mem_va_history_stream_stop();
+            MemVaHistoryInfo stream_after;
+            mem_va_history_info(&stream_after);
+            CHECK(!stream_after.streaming);
+            CHECK(stream_after.dropped_overflow == dropped_before);
+            CHECK(stream_after.streamed_seq >= gen_end.newest_seq);
+            if (GetEnvironmentVariableA("SLUDGE_VA_TEST_TIMING", nullptr, 0) != 0)
+                printf("[va-observer] append-only on 20000 in %.2f ms; off 20000 in %.2f ms; "
+                       "retention+readers 250002 in %.2f ms; final drain wait %.2f ms\n",
+                       on_ms, off_ms, gen_ms, drain_ms);
+            u64 first_streamed = stream_before.oldest_seq != 0 ? stream_before.oldest_seq : 1;
+            FILE* sf = fopen(stream_path, "rb");
+            CHECK(sf != nullptr);
+            u64 file_rows = 0, chunk_holes = 0, prev_seq = 0, last_seq = 0;
+            bool monotonic = true, saw_chunk = false, saw_end = false;
+            if (sf) {
+                char fline[1024];
+                while (fgets(fline, sizeof(fline), sf) != nullptr) {
+                    if (fline[0] == '#') {
+                        if (strncmp(fline, "# va-history-chunk ", 19) == 0 &&
+                            strstr(fline, "complete=1") != nullptr) {
+                            u64 h = 0;
+                            saw_chunk = true;
+                            if (va_meta_u64(fline, "holes=", &h))
+                                chunk_holes += h;
+                        }
+                        if (strstr(fline, "stream_complete=1") != nullptr)
+                            saw_end = true;
+                        continue;
+                    }
+                    if (fline[0] == 's')
+                        continue; // column header
+                    u64 seq = strtoull(fline, nullptr, 10);
+                    if (seq != 0) {
+                        if (prev_seq >= seq)
+                            monotonic = false;
+                        prev_seq = seq;
+                        last_seq = seq;
+                        file_rows++;
+                    }
+                }
+                fclose(sf);
+            }
+            CHECK(saw_chunk && saw_end && monotonic);
+            CHECK(file_rows >= 250000);
+            CHECK(last_seq == stream_after.streamed_seq);
+            CHECK(file_rows + chunk_holes == last_seq - first_streamed + 1);
+            if (GetEnvironmentVariableA("SLUDGE_VA_TEST_KEEP_STREAM_CSV", nullptr, 0) == 0) {
+                remove(stream_path);
+                RemoveDirectoryA("va_history_stream_test_dir"); // recreated by later blocks
+            }
+            VirtualFree(stream_block, 0, MEM_RELEASE);
+        }
+    }
+    // Interrupted-batch recovery and stall loss: a torn tail appended after a clean stop is
+    // truncated on restart (never parsed, never kept), and events appended past a full ring
+    // while the streamer is stopped surface as counted chunk holes on resume, not silent gaps.
+    {
+        CreateDirectoryA("va_history_stream_test_dir", nullptr);
+        const char* rec_path = "va_history_stream_test_dir/recover.csv";
+        remove(rec_path);
+        void* rec_block = VirtualAlloc(nullptr, PAGE, MEM_COMMIT, PAGE_READWRITE);
+        CHECK(rec_block != nullptr);
+        if (rec_block) {
+            CHECK(mem_va_history_stream_start(rec_path));
+            MemVaHistoryInfo rec_backlog;
+            mem_va_history_info(&rec_backlog);
+            CHECK(va_stream_wait_drained(rec_backlog.newest_seq));
+            for (u64 i = 0; i != 10; i++) {
+                CHECK(mem_audit_register_range(rec_block, PAGE, MEM_AUDIT_D3D_HEAP));
+                CHECK(mem_audit_unregister_range(rec_block));
+            }
+            MemVaHistoryInfo rec_mid;
+            mem_va_history_info(&rec_mid);
+            CHECK(va_stream_wait_drained(rec_mid.newest_seq));
+            mem_va_history_stream_stop();
+            FILE* rf = fopen(rec_path, "ab");
+            CHECK(rf != nullptr);
+            if (rf) {
+                fputs("9999999,1,1,0x1,0x1,virtual,reserve,0x0-PARTIALGARBAGE\n"
+                      "# va-history-chunk first_seq=9999999 last_seq=9999999 rows=1 holes=0 ",
+                      rf);
+                fclose(rf);
+            }
+            CHECK(mem_va_history_stream_start(rec_path));
+            for (u64 i = 0; i != 10; i++) {
+                CHECK(mem_audit_register_range(rec_block, PAGE, MEM_AUDIT_D3D_HEAP));
+                CHECK(mem_audit_unregister_range(rec_block));
+            }
+            MemVaHistoryInfo rec_resumed;
+            mem_va_history_info(&rec_resumed);
+            CHECK(va_stream_wait_drained(rec_resumed.newest_seq));
+            mem_va_history_stream_stop();
+            MemVaHistoryInfo rec_stalled_base;
+            mem_va_history_info(&rec_stalled_base);
+            // Stall with the streamer stopped: more than a full ring of events appends, so the
+            // first few unstreamed seqs are overwritten before the streamer ever resumes.
+            for (u64 i = 0; i != MEM_VA_HISTORY_CAPACITY / 2 + 4; i++) {
+                CHECK(mem_audit_register_range(rec_block, PAGE, MEM_AUDIT_D3D_HEAP));
+                CHECK(mem_audit_unregister_range(rec_block));
+            }
+            CHECK(mem_va_history_stream_start(rec_path));
+            MemVaHistoryInfo rec_end_target;
+            mem_va_history_info(&rec_end_target);
+            CHECK(va_stream_wait_drained(rec_end_target.newest_seq));
+            mem_va_history_stream_stop();
+            MemVaHistoryInfo rec_final;
+            mem_va_history_info(&rec_final);
+            FILE* vf = fopen(rec_path, "rb");
+            CHECK(vf != nullptr);
+            bool saw_garbage = false, saw_end = false, monotonic = true;
+            u64 chunk_holes = 0, prev_seq = 0, last_seq = 0, file_rows = 0;
+            if (vf) {
+                char fline[1024];
+                while (fgets(fline, sizeof(fline), vf) != nullptr) {
+                    if (strstr(fline, "PARTIALGARBAGE") != nullptr)
+                        saw_garbage = true;
+                    if (fline[0] == '#') {
+                        if (strncmp(fline, "# va-history-chunk ", 19) == 0 &&
+                            strstr(fline, "complete=1") != nullptr) {
+                            u64 h = 0;
+                            if (va_meta_u64(fline, "holes=", &h))
+                                chunk_holes += h;
+                        }
+                        if (strstr(fline, "stream_complete=1") != nullptr)
+                            saw_end = true;
+                        continue;
+                    }
+                    if (fline[0] == 's')
+                        continue;
+                    u64 seq = strtoull(fline, nullptr, 10);
+                    if (seq != 0) {
+                        if (prev_seq >= seq)
+                            monotonic = false;
+                        prev_seq = seq;
+                        last_seq = seq;
+                        file_rows++;
+                    }
+                }
+                fclose(vf);
+            }
+            CHECK(!saw_garbage); // torn tail truncated away on restart, never re-emitted
+            CHECK(saw_end && monotonic);
+            CHECK(chunk_holes >= 8); // stall-overwritten seqs counted in chunk holes
+            CHECK(last_seq == rec_final.streamed_seq);
+            CHECK(file_rows >= 8);
+            remove(rec_path);
+            VirtualFree(rec_block, 0, MEM_RELEASE);
+        }
+    }
+    // Concurrent producers: four writer threads race appends on the ring (exercising the
+    // per-slot try-lock and stale-publisher abort) while the streamer persists. Every row
+    // past the pre-test seq must pair its writer block base with that block's exact size,
+    // seqs must strictly increase, and rows + chunk holes must account for the whole span.
+    {
+        CreateDirectoryA("va_history_stream_test_dir", nullptr);
+        const char* conc_path = "va_history_stream_test_dir/concurrent.csv";
+        remove(conc_path);
+        void* conc_blocks[4] = {nullptr, nullptr, nullptr, nullptr};
+        const u64 conc_sizes[4] = {PAGE, 2 * PAGE, 3 * PAGE, 5 * PAGE};
+        for (u32 b = 0; b != 4; b++) {
+            conc_blocks[b] = VirtualAlloc(nullptr, conc_sizes[b], MEM_COMMIT, PAGE_READWRITE);
+            CHECK(conc_blocks[b] != nullptr);
+        }
+        bool conc_ok = conc_blocks[0] && conc_blocks[1] && conc_blocks[2] && conc_blocks[3];
+        if (conc_ok) {
+            MemVaHistoryInfo conc_before;
+            mem_va_history_info(&conc_before);
+            CHECK(mem_va_history_stream_start(conc_path));
+            CHECK(va_stream_wait_drained(conc_before.newest_seq));
+            VaConcurrentWriter* writers[4] = {nullptr, nullptr, nullptr, nullptr};
+            HANDLE writer_threads[4] = {nullptr, nullptr, nullptr, nullptr};
+            for (u32 b = 0; b != 4; b++) {
+                writers[b] = new VaConcurrentWriter();
+                writers[b]->block = conc_blocks[b];
+                writers[b]->size = conc_sizes[b];
+                writers[b]->cycles = 5000;
+                writers[b]->done = 0;
+                writers[b]->failures = 0;
+                writer_threads[b] = CreateThread(nullptr, 0, va_concurrent_writer, writers[b], 0, nullptr);
+                CHECK(writer_threads[b] != nullptr);
+            }
+            bool conc_finished = true;
+            for (u32 b = 0; b != 4; b++) {
+                if (writer_threads[b]) {
+                    bool done_b = WaitForSingleObject(writer_threads[b], 120000) == WAIT_OBJECT_0;
+                    CHECK(done_b);
+                    conc_finished = conc_finished && done_b;
+                    CloseHandle(writer_threads[b]);
+                    writer_threads[b] = nullptr;
+                }
+            }
+            MemVaHistoryInfo conc_end;
+            mem_va_history_info(&conc_end);
+            CHECK(va_stream_wait_drained(conc_end.newest_seq));
+            mem_va_history_stream_stop();
+            MemVaHistoryInfo conc_final;
+            mem_va_history_info(&conc_final);
+            for (u32 b = 0; b != 4; b++) {
+                if (writers[b]) {
+                    if (conc_finished) {
+                        CHECK(writers[b]->failures == 0);
+                        delete writers[b];
+                    }
+                    // else intentionally leaked with its block: writer may still touch both.
+                    writers[b] = nullptr;
+                }
+            }
+            FILE* cf = fopen(conc_path, "rb");
+            CHECK(cf != nullptr);
+            u64 conc_rows = 0, conc_holes = 0, conc_prev = 0, conc_last = 0;
+            bool conc_mono = true, conc_rows_ok = true;
+            if (cf) {
+                char fline[1024];
+                while (fgets(fline, sizeof(fline), cf) != nullptr) {
+                    if (fline[0] == '#') {
+                        if (strncmp(fline, "# va-history-chunk ", 19) == 0 &&
+                            strstr(fline, "complete=1") != nullptr) {
+                            u64 h = 0;
+                            if (va_meta_u64(fline, "holes=", &h))
+                                conc_holes += h;
+                        }
+                        continue;
+                    }
+                    if (fline[0] == 's')
+                        continue;
+                    u64 seq = strtoull(fline, nullptr, 10);
+                    if (seq == 0)
+                        continue;
+                    if (conc_prev >= seq)
+                        conc_mono = false;
+                    conc_prev = seq;
+                    conc_last = seq;
+                    conc_rows++;
+                    if (seq > conc_before.newest_seq) {
+                        u64 rbase = 0, rsize = 0;
+                        const char* comma = strchr(fline, ',');
+                        const char* pbase = comma ? strstr(comma, ",0x") : nullptr;
+                        bool paired = false;
+                        if (pbase) {
+                            rbase = strtoull(pbase + 1, nullptr, 0);
+                            const char* pnext = strchr(pbase + 1, ',');
+                            if (pnext) {
+                                rsize = strtoull(pnext + 1, nullptr, 0);
+                                for (u32 b = 0; b != 4; b++)
+                                    if (rbase == (u64)conc_blocks[b] && rsize == conc_sizes[b])
+                                        paired = true;
+                            }
+                        }
+                        if (!paired)
+                            conc_rows_ok = false;
+                    }
+                }
+                fclose(cf);
+            }
+            u64 conc_first = conc_before.oldest_seq != 0 ? conc_before.oldest_seq : 1;
+            CHECK(conc_mono && conc_rows_ok);
+            CHECK(conc_last >= conc_first && conc_final.streamed_seq >= conc_last);
+            CHECK(conc_rows + conc_holes == conc_final.streamed_seq - conc_first + 1);
+            remove(conc_path);
+            RemoveDirectoryA("va_history_stream_test_dir");
+            for (u32 b = 0; b != 4; b++)
+                if (conc_finished && conc_blocks[b])
+                    VirtualFree(conc_blocks[b], 0, MEM_RELEASE);
+        }
+    }
     // Ring wrap (last, on purpose: it floods the history for later tests, which never look up).
     void* wrap_block = VirtualAlloc(nullptr, PAGE, MEM_COMMIT, PAGE_READWRITE);
     CHECK(wrap_block != nullptr);

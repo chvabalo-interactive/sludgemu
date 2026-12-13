@@ -150,15 +150,150 @@ def read_history(path):
     meta = {}
     rows = []
     with open(path, newline="", encoding="utf-8-sig", errors="replace") as fh:
-        lines = []
+        # Stream dumps (SLUDGE_VA_HISTORY_DUMP) append batches closed by complete=1 chunk
+        # lines: only rows up to the last complete chunk are committed. Rows after it are an
+        # interrupted tail (crash mid-batch) and are dropped here, flagged in meta, so the
+        # Resolver never answers from them. Snapshot dumps have no chunk lines and every row
+        # is kept, exactly as before.
+        header_line = None
+        pending = []
+        committed = []
+        saw_chunk = False
+        stream_complete = False
+        frozen = False  # corrupt/interrupted chunk or trailer seen: nothing further commits
+        corrupt = False
+        chunk_holes = 0
+        chunk_dropped = 0  # chunk dropped_overflow is cumulative: max, never sum
+        checkpoint_time = None
+        saw_complete_chunk = False
+        expected_next = None
         for line in fh:
+            if line.startswith("# va-history-chunk"):
+                saw_chunk = True
+                fields = {}
+                for token in line[1:].split():
+                    if "=" in token:
+                        key, value = token.split("=", 1)
+                        fields[key] = value
+                try:
+                    if frozen or not line.endswith("\n") or fields.get("complete") != "1":
+                        raise ValueError("uncommitted chunk")
+                    first_seq = int(fields["first_seq"])
+                    last_seq = int(fields["last_seq"])
+                    chunk_rows = int(fields["rows"])
+                    holes = int(fields["holes"])
+                    dropped = int(fields.get("dropped_overflow", "0") or "0")
+                    span = last_seq - first_seq + 1
+                    if expected_next is None and "ring_overwritten" in meta:
+                        try:
+                            expected_next = int(meta["ring_overwritten"]) + 1
+                        except ValueError:
+                            expected_next = None
+                    seqs = []
+                    for prow in pending:
+                        if not prow.endswith("\n"):
+                            raise ValueError("torn row")
+                        seqs.append(parse_int(prow.split(",", 1)[0]))
+                    if (span != chunk_rows + holes or len(seqs) != chunk_rows
+                            or chunk_rows != abs(chunk_rows) or holes != abs(holes)
+                            or span != abs(span)
+                            or (expected_next is not None and first_seq != expected_next)
+                            or any(s > last_seq or first_seq > s for s in seqs)
+                            or any(a >= b for a, b in zip(seqs, seqs[1:]))):
+                        raise ValueError("chunk span mismatch")
+                except (KeyError, TypeError, ValueError):
+                    frozen = True
+                    corrupt = True
+                    continue
+                committed.extend(pending)
+                pending = []
+                chunk_holes += holes
+                chunk_dropped = max(chunk_dropped, dropped)
+                saw_complete_chunk = True
+                expected_next = last_seq + 1
+                if "checkpoint_time_filetime100ns" in fields:
+                    try:
+                        checkpoint_time = int(fields["checkpoint_time_filetime100ns"])
+                    except ValueError:
+                        pass
+                continue
+            if line.startswith("# va-history-end") and "stream_complete=1" in line:
+                # The footer never commits pending rows: a clean trailer follows the final
+                # committed chunk with nothing pending, is newline-terminated, and parses.
+                trailer_ok = not frozen and line.endswith("\n") and not pending
+                tfields = {}
+                for token in line[1:].split():
+                    if "=" in token:
+                        key, value = token.split("=", 1)
+                        tfields[key] = value
+                try:
+                    for tkey in ("holes", "dropped_overflow", "events_appended"):
+                        if tkey in tfields:
+                            int(tfields[tkey])
+                except ValueError:
+                    trailer_ok = False
+                if trailer_ok:
+                    stream_complete = True
+                    for key, value in tfields.items():
+                        meta[key] = value
+                else:
+                    frozen = True
+                    corrupt = True
+                continue
+            if line.startswith("# va-history-end"):
+                # Snapshot trailer: only a newline-terminated trailer with every expected
+                # field merges. A torn trailer must not sneak holes/snapshot bounds in
+                # through the generic comment path.
+                efields = {}
+                for token in line[1:].split():
+                    if "=" in token:
+                        key, value = token.split("=", 1)
+                        efields[key] = value
+                end_keys = ("rows_emitted", "first_emitted_seq", "last_emitted_seq",
+                            "holes", "events_after_snapshot", "newest_seq_at_end")
+                end_ok = line.endswith("\n") and all(k in efields for k in end_keys)
+                if end_ok:
+                    try:
+                        for ekey in end_keys:
+                            int(efields[ekey])
+                    except ValueError:
+                        end_ok = False
+                if end_ok:
+                    for key, value in efields.items():
+                        meta[key] = value
+                continue
             if line.startswith("#"):
+                if not line.endswith("\n"):
+                    continue  # torn final comment: merge nothing from it
                 for token in line[1:].split():
                     if "=" in token:
                         key, value = token.split("=", 1)
                         meta[key] = value
                 continue
-            lines.append(line)
+            if line.startswith("seq,time_filetime100ns"):
+                if header_line is None and not pending and not committed:
+                    header_line = line
+                else:
+                    pending.append(line)
+                continue
+            pending.append(line)
+        is_stream = saw_chunk or stream_complete or corrupt or meta.get("stream") == "1"
+        if is_stream:
+            meta["stream_tail_dropped"] = str(len(pending))
+            incomplete = pending or corrupt or (not stream_complete and not saw_complete_chunk)
+            meta["stream_incomplete_tail"] = "1" if incomplete else "0"
+            if corrupt:
+                meta["stream_corrupt_tail"] = "1"
+            meta["chunk_holes_total"] = str(chunk_holes)
+            meta["dropped_overflow_total"] = str(chunk_dropped)
+            if checkpoint_time is not None:
+                meta["checkpoint_time_filetime100ns"] = str(checkpoint_time)
+            if not stream_complete:
+                meta["holes"] = str(chunk_holes)
+            data_lines = committed
+        else:
+            data_lines = pending
+        lines = ([header_line] if header_line is not None else []) + data_lines
     reader = csv.DictReader(lines)
     required = {"seq", "time_filetime100ns", "generation", "base", "size", "category", "action"}
     if reader.fieldnames is None or not required.issubset(set(reader.fieldnames)):
@@ -225,19 +360,40 @@ class Resolver:
         self.lost_since_previous_dump = meta_int("lost_since_previous_dump", 0) or 0
         self.holes_meta = meta_int("holes", 0) or 0
         self.events_after_snapshot = meta_int("events_after_snapshot", 0) or 0
+        dropped = meta_int("dropped_overflow_total")
+        if dropped is None:
+            dropped = meta_int("dropped_overflow", 0) or 0
+        self.dropped_overflow = dropped
+        self.stream_incomplete_tail = meta.get("stream_incomplete_tail") == "1"
+        self.stream_truncated = meta.get("stream_truncated") == "1"
         # Pre-window loss: events before the retained window may be missing entirely.
         self.truncated = (
             meta.get("truncated", "0") == "1"
             or appended > len(events)
             or self.ring_overwritten > 0
             or self.lost_since_previous_dump > 0
+            or self.dropped_overflow != 0
+            or self.stream_incomplete_tail
+            or self.stream_truncated
         )
         self.oldest_time = events[0]["time"] if events else None
         self.newest_time = events[-1]["time"] if events else None
         # Provable end of this dump: its snapshot instant when recorded, else the newest
         # retained event (conservative fallback for dumps predating snapshot_time).
         snapshot_time = meta_int("snapshot_time_filetime100ns")
+        if snapshot_time == 0:
+            snapshot_time = None  # 0 records "not caught up" in stream trailers
         self.provably_until = snapshot_time if snapshot_time is not None else self.newest_time
+        checkpoint_time = meta_int("checkpoint_time_filetime100ns")
+        if checkpoint_time == 0:
+            checkpoint_time = None
+        if checkpoint_time is not None and not self.stream_incomplete_tail:
+            if self.provably_until is None or checkpoint_time > self.provably_until:
+                self.provably_until = checkpoint_time
+        if self.stream_truncated:
+            self.provably_until = self.newest_time
+        if self.stream_incomplete_tail:
+            self.provably_until = self.newest_time
         # Missing seqs inside the snapshot span [oldest_seq, newest_seq]: seq gaps between
         # retained rows (time bracket [prev_time, next_time]), plus snapshot head/tail seqs
         # that were not retained. Trailer holes beyond the accounted gaps are unaccounted.
@@ -253,6 +409,10 @@ class Resolver:
                     accounted += cur["seq"] - prev["seq"] - 1
             snap_oldest = meta_int("oldest_seq")
             snap_newest = meta_int("newest_seq")
+            if snap_oldest == 0:
+                snap_oldest = None
+            if snap_newest == 0:
+                snap_newest = None
             if snap_oldest is not None and events[0]["seq"] > snap_oldest:
                 self.head_missing = True
                 accounted += events[0]["seq"] - snap_oldest
@@ -281,6 +441,8 @@ class Resolver:
             if (self.truncated or self.appended > 0 or self.holes_meta > 0
                     or self.events_after_snapshot > 0):
                 return "UNKNOWN_TRUNCATED", None, [], ["history_no_retained_events_but_loss_recorded"]
+            if self.provably_until is not None and t > self.provably_until:
+                return "UNKNOWN_TRUNCATED", None, [], ["after_history_snapshot"]
             return "NONE", None, [], notes
         found = [lt for lt in self._lifetimes
                  if lt.base <= addr < lt.base + lt.size and lt.covers_time(t)]

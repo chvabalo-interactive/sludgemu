@@ -114,25 +114,32 @@ the dump copy run even when the emulator exits normally **or crashes**
 PowerShell host itself can skip it — then run `wpr -stop $Etl ...`
 manually).
 
-Dump behavior to plan around (see `AGENTS.md`): every ~10 s report writes
+Dump behavior to plan around (see `AGENTS.md`): a background streamer thread (started
+from the env var at launch, independent of the ~10 s submit-driven report) appends
+bounded batches directly to the path; each batch closes with a complete=1 chunk line
+and a flush before producers may reuse those slots, so a reader or crash sees rows
+only up to the last complete chunk. The old per-report rewrite wrote
 `<path>.tmp` in the same directory and renames it over `<path>`, so a
 reader or a crash sees the previous complete dump or the new one, never a
 half-written file, and a failed write leaves the previous dump intact.
-Each successful report still *replaces* the previous snapshot, so copy
-the final file in the `finally` block before anything rewrites it. The
-header meta line carries `events_appended`, `oldest_seq`, `newest_seq`,
-`truncated`, `ring_overwritten`, `lost_since_previous_dump` (lifetimes
-overwritten between dumps, e.g. during a submission stall — counted, not
-recoverable) and `snapshot_time_filetime100ns` (the dump's provable end);
-a `# va-history-end` trailer carries `rows_emitted`, `holes` (snapshot
-seqs lost to the dump racing appends) and `events_after_snapshot`. The
+The snapshot rewrite is retained only as an explicit API the report no longer calls; the streamed file grows monotonically between restarts, so copy
+the final file in the `finally` block before any later run reuses the path. The stream header carries stream=1, capacity, ring_overwritten at start, and the
+qpc_freq/boot_qpc/boot_filetime100ns anchors; each chunk line carries its seq span,
+rows, holes and dropped_overflow with complete=1, and the stream_complete trailer
+carries run totals. Snapshot dumps (explicit API only) keep the older header/trailer
+shape with lost_since_previous_dump and snapshot_time_filetime100ns. An interrupted
+stream tail after the last complete chunk is dropped and flagged by the correlator
+(stream_incomplete_tail); rows are never used half-committed. Idle checkpoint chunks bound
+provable time during no-allocation periods, and each session stops at a 2,000,000-seq
+budget (stream_truncated=1, 140 MiB class, not a hard byte maximum: row width varies,
+checkpoints add more) with explicit truncation. The
 correlator reports FOUND/NONE only inside provably retained intervals;
 holes, lost counts, and queries after the snapshot resolve
 `UNKNOWN_TRUNCATED` by design — that is an evidence limit, not an
 attribution.
 
 ```powershell
-$VaCsv = "$Out\va-history-$Stamp.csv"   # live dump path (atomically replaced per report)
+$VaCsv = "$Out\va-history-$Stamp.csv"   # live stream path (incrementally appended per chunk; copy after exit as below)
 $env:SLUDGE_VA_HISTORY_DUMP = $VaCsv     # must be set before launch
 wpr -start $Prof -filemode -recordtempto $Temp
 if ($LASTEXITCODE -ne 0) { throw "wpr -start failed ($LASTEXITCODE)" }
@@ -216,9 +223,13 @@ rows above (columns `VirtualAddress`, `TimestampNs`,
   address/time parsing and timebase conversion on real rows.
 - With a **synthetic** one-lifetime history covering the first extracted
   VA (`synthetic_plumbing_only`, harness only, not a title-run dump):
-  `FOUND=1 NONE=185` — proves the FOUND path plumbing only. **No real
-  title-run VA-history dump exists yet, so no real ownership resolution
-  has happened**; end-to-end correlation still requires a same-run pair
+  `FOUND=1 NONE=185` — proves the FOUND path plumbing only. **A real
+  title-run VA dump now exists (2026-12-13 run-20261213-032224, used for
+  the rate measurements in AGENTS.md; its pre-fix 256-byte header lacks
+  QPC anchors); end-to-end same-run correlation with a repaired header and a
+  paired same-run export resolved 16,179 faults as 16,066 UNKNOWN_TRUNCATED,
+  113 NONE and 0 FOUND**;
+  a successful correlation still requires a same-run pair
   (VA dump + hard-fault export) from the full capture above, plus the
   two-anchor clock sanity check in `AGENTS.md`.
 

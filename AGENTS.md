@@ -88,13 +88,23 @@ For high-risk changes (resource lifetime, synchronization, memory reclamation, s
     cap, eviction, granularity, or allocator change by themselves. Ownership of a faulted VA is
     evidence about attribution only; any behavior change needs its own safety proof (lifetime,
     synchronization, GPU visibility) and a separate decision.
--   **VA ownership tracker (commit `103b24d`):** fixed 16,384-event ring in `src/core/memory.cpp`
+-   **VA ownership tracker (commit `103b24d`):** fixed 65,536-event ring in `src/core/memory.cpp`
     (`mem_va_append`); per-lifetime generations; FILETIME-100ns times from a QPC anchor taken in
     `mem_init`. The 10 s audit report (`mem_audit_report_if_due`, submit-driven cadence) logs
-    `audit va-history: events_appended=... oldest_seq=... newest_seq=... truncated=... capacity=16384`
-    and, when the `SLUDGE_VA_HISTORY_DUMP` env var names a path, atomically replaces that CSV on
-    each report (temp file + rename, below).
--   **Ring limits are evidence limits.** The ring keeps only the newest 16,384 events;
+    `audit va-history: events_appended=... oldest_seq=... newest_seq=... truncated=... capacity=65536 streamed_seq=... dropped_overflow=... streaming=...`
+    and, when the `SLUDGE_VA_HISTORY_DUMP` env var names a path, streams that CSV incrementally
+    from a background thread in bounded batches (below). The periodic full-rewrite snapshot API
+    (`mem_va_history_write_csv`, temp file + rename) remains for explicit calls; the audit
+    report no longer uses it. Rates measured on the 2026-12-13 run (raw CSV/audit deltas, not
+    trace-start stamps): 5,806 events/s peak over 1 s inside the retained 6.62 s window only
+    (full-run instantaneous peak unknown), 53,687 events in one audit interval
+    (about 5,270/s), run average about 1,100/s (212,936 events in about 194 s). Five minutes
+    at that peak is 1,741,800 events (about 93 MiB of ring slots), so retention past
+    the ring is the streamer's job: the 65,536-slot ring (56 B/slot, 3.5 MiB) is only its
+    lag tolerance, about 11 s at peak rate and about 60 s at the run average. Disabled (no
+    env var) there is no thread and no file, and appends cost one extra atomic load plus one
+    try-lock CAS on the target slot (abort on contention, counted as a hole).
+-   **Ring limits are evidence limits.** The ring keeps only the newest 65,536 events (about 11 s at the measured peak rate, about 60 s at the run average; the streamed file, below, is what retains five minutes);
     `truncated=1` means pre-ring history is gone. Never resolve a fault before
     `oldest_time` on a wrapped ring: the answer is `UNKNOWN_TRUNCATED`, not NONE.
     The same applies inside/after the retained window wherever the dump meta/trailer records
@@ -102,29 +112,53 @@ For high-risk changes (resource lifetime, synchronization, memory reclamation, s
     resolves FOUND/NONE only inside provably retained intervals and reports
     `UNKNOWN_TRUNCATED` for faults before the window, at/after a missing seq, in a lifetime
     whose reserve was overwritten, or after `snapshot_time_filetime100ns`.
-    Consumption in a real title run is unmeasured; check the 10 s
+    Rate claims are from the 2026-12-13 run only; check the 10 s
     `events_appended` progression in the same run's log before trusting early faults.
--   **Dump safety.** The CSV is written to `<path>.tmp` in the same directory and renamed over
+    With the streamer enabled, producers refuse to overwrite a slot the streamer has not
+    persisted yet, so a submission stall keeps early events (the streamer drains
+    independently of submissions) and a streamer lagging a full ring drops new appends
+    counted as `dropped_overflow` with flagged seq holes, never a silent overwrite.
+    Events appended while the streamer is stopped and overwritten in the ring surface
+    the same way as counted chunk holes on resume.
+-   **Dump safety (streaming).** The env-named CSV is appended incrementally in bounded batches (at most 16,384 rows per flush), each closed by a complete=1 chunk line and flushed before producers may reuse those slots, so a crash or reader sees rows only up to the last complete chunk, never a half-committed batch. The snapshot API still writes its CSV to `<path>.tmp` in the same directory and renamed over
     `<path>`, so a crash or reader sees the previous complete dump or the new one, never a
-    half-written file; a failed write leaves the previous dump intact. Each successful report
-    still replaces the previous snapshot, and events after the last report are lost — copy the
-    CSV to a run-unique name outside the source tree immediately after the run. The header meta
+    half-written file; a failed write leaves the previous dump intact. The snapshot rewrite
+    is invoked only explicitly now; the streamed file instead grows monotonically between restarts, and events land in it within one poll cycle of append rather than at the next report — copy the
+    CSV to a run-unique name outside the source tree immediately after the run. Restarting
+    the streamer on the same path in the same process truncates the file back to the last
+    complete chunk (interrupted-batch recovery) and resumes; a file from another run
+    (different clock anchors) is refused untouched, so keep run-unique paths. The correlator
+    drops rows after the last complete chunk and flags them (`stream_incomplete_tail`,
+    `stream_tail_dropped`); a write failure stops the streamer and unguards producers
+    (`stream_error` in the audit line) instead of blocking appends. Idle checkpoint chunks
+    (rows=0, captured before the seq read that proved caught-up, at most one per second)
+    bound provable time during no-allocation periods, and each stream session stops at a
+    2,000,000-seq budget (over five minutes at the measured peak; `stream_truncated=1` in
+    the trailer and audit info) bounding the file to the 140 MiB class (not a hard byte
+    maximum: row width varies and checkpoint lines add more). The header meta
     (`events_appended`, `truncated`, `ring_overwritten`, `lost_since_previous_dump`,
     `snapshot_time_filetime100ns`) and `# va-history-end` trailer (`rows_emitted`, `holes`,
-    `events_after_snapshot`) state exactly what the file provably contains.
+    `events_after_snapshot`) state exactly what a snapshot provably contains; stream files
+    instead carry per-chunk first/last seq, rows, holes and dropped_overflow, plus a
+    `stream_complete` trailer with run totals.
 -   **Clock.** Tracker times are FILETIME-100ns derived from QPC deltas against a
    wall-clock anchor sampled once in `mem_init` (CSV meta `boot_qpc` /
    `boot_filetime100ns` are that mem_init anchor, not OS boot). Anchor pairing error
    is unmeasured (expected at most a few ms); mid-run wall-clock adjustments are not
    tracked. Sanity-check two anchors (e.g. successive chunk-commit log lines vs
-   their COMMIT events) in both clocks before correlating.
+   their COMMIT events) in both clocks before correlating. (The pre-fix 256-byte snapshot
+   header silently truncated the boot anchors off the 2026-12-13 dump, column header glued
+   to the meta line; headers are now two size-checked lines, and that older file still
+   refuses QPC conversion in the correlator for lack of anchors.)
 -   **VA correlation workflow.** Export per-row hard faults (VA plus timestamp) for the
    title pid, then run the correlator with the history CSV and the hard-fault CSV
     as its two positional arguments, stating the timebase explicitly.
     Statuses are FOUND, NONE, AMBIGUOUS, UNKNOWN_TRUNCATED, UNKNOWN_TIMEBASE.
     FOUND/NONE are reported only inside provably retained intervals (complete seq span, at/before
     `snapshot_time_filetime100ns`, reserve retained); holes, pre-window loss, overwritten
-    reserves, and post-snapshot queries are UNKNOWN_TRUNCATED.
+    reserves, and post-snapshot queries are UNKNOWN_TRUNCATED. Stream files have no
+    `snapshot_time_filetime100ns`: their provable end is the newest committed event, and
+    after an incomplete tail everything past it is UNKNOWN_TRUNCATED.
     NONE/UNKNOWN rows are absence of evidence, never an attribution. Relative
    WPA/ETW-MCP timestamps (s/ms/us/ns since trace start; ETW MCP uses
    trace-relative Nanoseconds) require the trace-start FILETIME-100ns
@@ -154,13 +188,15 @@ For high-risk changes (resource lifetime, synchronization, memory reclamation, s
    (targeted providers, stack scoping, larger buffers, separate disk, marks).
    Label each accordingly in reports; never present a recommendation as run.
 -   **Evidence requirements.** A memory claim needs: the exact artifact opened
-   (ETL/CSV/log), pid and trace-relative windows, lost-event counts, the VA dump meta (`truncated`, `events_appended`, `ring_overwritten`,
+   (ETL/CSV/log), pid and trace-relative windows, lost-event counts, the VA dump meta (`truncated`, `events_appended`, `ring_overwritten`, streamed/chunk `holes`/`dropped_overflow`/`stream_incomplete_tail` for stream files,
     `lost_since_previous_dump`, `snapshot_time_filetime100ns`, trailer `holes` /
     `events_after_snapshot`), the hard-fault export header and
    stated timebase, and the anchor sanity check. Keep captures outside the
    source tree in dated `pix-analysis` run folders, as with prior runs.
-   End-to-end VA correlation against a real hard-fault export and a real
-   title-run VA dump has not happened yet; say so until it has.
+   End-to-end same-run correlation was run on the 2026-12-13 title-run dump
+   with a repaired CSV header and a paired same-run hard-fault export:
+   16,179 faults resolved 16,066 UNKNOWN_TRUNCATED, 113 NONE and 0 FOUND;
+   say so until a same-run FOUND is recorded.
 
 ## Tool choice and installed graphics tooling
 

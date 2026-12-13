@@ -8,6 +8,7 @@
 #include <immintrin.h>
 #endif
 
+#include "io.h" // _chsize_s for stream recovery truncation (system header)
 #include "common/log.h"
 #include "common/profile.h"
 #include "common/thread_slot.h"
@@ -95,6 +96,7 @@ struct MemVaSlot {
     volatile u32 category;
     volatile u32 action;
     volatile u32 flags;
+    volatile long lock; // per-slot publisher try-lock (see mem_va_append); pads slot to 56 B
 };
 static MemVaSlot g_va_ring[MEM_VA_HISTORY_CAPACITY];
 static volatile LONG64 g_va_next_seq;
@@ -104,6 +106,14 @@ static u64 g_va_clock_freq;
 static u64 g_va_anchor_qpc;
 static u64 g_va_anchor_filetime100ns;
 static u64 g_va_linear_generation; // lifetime id of the linear-view template reservation
+// Incremental streamer state (see mem_va_history_stream_start): producers read the enabled flag
+// and the streamed watermark on every append. Disabled costs exactly that one atomic load; the
+// flag is only ever set while the streamer thread is alive and writing successfully.
+static volatile long g_va_stream_enabled;
+static volatile LONG64 g_va_streamed_seq;
+static volatile LONG64 g_va_dropped_overflow;
+static volatile long g_va_stream_error;
+static volatile LONG64 g_va_stream_budget_end; // seq budget of current/last stream session
 
 static void mem_va_clock_init() {
     if (InterlockedCompareExchange(&g_va_clock_state, 2, 0) != 0)
@@ -153,7 +163,38 @@ static void mem_va_append(u64 generation, u64 base, u64 size, u32 category, u32 
     if (!base || !size)
         return;
     u64 seq = (u64)InterlockedIncrement64(&g_va_next_seq);
+    bool streaming = InterlockedAdd(&g_va_stream_enabled, 0) != 0;
+    if (streaming) {
+        // Streaming: never overwrite a slot whose occupant the streamer has not persisted yet.
+        // The victim of seq's slot is seq - CAPACITY; while it is past the streamed watermark,
+        // drop this append instead (counted, and its seq surfaces as a flagged stream hole).
+        // The watermark only advances, so a victim drained by the time of the write below stays
+        // drained; a racing producer that claimed a later seq checks the same watermark.
+        u64 victim = seq > MEM_VA_HISTORY_CAPACITY ? seq - MEM_VA_HISTORY_CAPACITY : 0;
+        if (victim > (u64)InterlockedAdd64(&g_va_streamed_seq, 0)) {
+            InterlockedIncrement64(&g_va_dropped_overflow);
+            return;
+        }
+    }
     MemVaSlot& slot = g_va_ring[(seq - 1) % MEM_VA_HISTORY_CAPACITY];
+    // Nonblocking per-slot claim: try-lock only, abort (never spin or block in the VEH) when a
+    // racing publisher holds this slot. Under the lock, a stale publisher that claimed its seq
+    // long ago and was preempted sees the newer occupant seq already published by S+CAPACITY
+    // and aborts instead of overwriting it; a live publisher publishes only under the lock, so
+    // field writes of two generations can never interleave. An aborted seq is a flagged hole
+    // (counted in dropped_overflow while streaming). A holder preempted mid-write merely makes
+    // later same-slot publishers abort the same way; it always resumes and unlocks.
+    if (InterlockedCompareExchange(&slot.lock, 1, 0) != 0) {
+        if (streaming)
+            InterlockedIncrement64(&g_va_dropped_overflow);
+        return;
+    }
+    if ((u64)InterlockedAdd64((volatile LONG64*)&slot.seq, 0) > seq) {
+        InterlockedExchange(&slot.lock, 0); // a newer generation already owns this slot
+        if (streaming)
+            InterlockedIncrement64(&g_va_dropped_overflow);
+        return;
+    }
     // Invalidate before rewriting: a reader copying the slot's previous occupant during wrap
     // either still holds the old seq and rejects on its re-read (the slot now reads 0, then the
     // new seq), or reads here and rejects at its first check. Without this the old seq stays
@@ -167,7 +208,8 @@ static void mem_va_append(u64 generation, u64 base, u64 size, u32 category, u32 
     slot.category = category;
     slot.action = action;
     slot.flags = flags;
-    InterlockedExchange64((volatile LONG64*)&slot.seq, (LONG64)seq); // publish last
+    InterlockedExchange64((volatile LONG64*)&slot.seq, (LONG64)seq); // publish last, still locked
+    InterlockedExchange(&slot.lock, 0);
 }
 
 static u64 mem_va_first_seq() {
@@ -212,6 +254,14 @@ void mem_va_history_info(MemVaHistoryInfo* out) {
     out->capacity = MEM_VA_HISTORY_CAPACITY;
     out->events_appended = appended;
     out->truncated = appended > MEM_VA_HISTORY_CAPACITY;
+    out->streamed_seq = (u64)InterlockedAdd64(&g_va_streamed_seq, 0);
+    out->dropped_overflow = (u64)InterlockedAdd64(&g_va_dropped_overflow, 0);
+    out->streaming = InterlockedAdd(&g_va_stream_enabled, 0) != 0;
+    out->stream_error = InterlockedAdd(&g_va_stream_error, 0) != 0;
+    out->stream_budget_end = (u64)InterlockedAdd64(&g_va_stream_budget_end, 0);
+    out->stream_truncated = out->stream_budget_end != 0 &&
+                            out->streamed_seq >= out->stream_budget_end &&
+                            appended >= out->stream_budget_end;
     out->oldest_seq = mem_va_first_seq();
     out->newest_seq = appended;
     // A slot being overwritten right now fails validation; the next retained one is close enough
@@ -412,17 +462,34 @@ u64 mem_va_history_dump_csv(MemVaHistoryEmit emit, void* ctx) {
     u64 ring_overwritten = info.newest_seq > info.capacity ? info.newest_seq - info.capacity : 0;
     u64 lost_since_previous_dump =
         info.oldest_seq > prev_dump_newest + 1 ? info.oldest_seq - 1 - prev_dump_newest : 0;
-    char line[256];
-    _snprintf_s(line, sizeof(line), _TRUNCATE,
-                "# va-history format=1 capacity=%llu events_appended=%llu oldest_seq=%llu "
-                "newest_seq=%llu truncated=%d ring_overwritten=%llu lost_since_previous_dump=%llu "
-                "snapshot_time_filetime100ns=%llu "
-                "time_unit=filetime100ns qpc_freq=%llu boot_qpc=%llu "
-                "boot_filetime100ns=%llu\n",
-                info.capacity, info.events_appended, info.oldest_seq, info.newest_seq,
-                info.truncated ? 1 : 0, ring_overwritten, lost_since_previous_dump, snapshot_time,
-                g_va_clock_freq, g_va_anchor_qpc, g_va_anchor_filetime100ns);
-    emit(ctx, line);
+    // The meta header is emitted as two lines, each provably under the 512-byte buffer even with
+    // every number at its 20-digit worst case (~250 bytes each): the previous single 256-byte
+    // buffer silently truncated the tail (boot_qpc/boot_filetime100ns anchors lost, column
+    // header glued onto the meta line) on the real 2026-12-13 dump. Every emit below checks the
+    // _snprintf_s result; a truncated line is never emitted half-written.
+    char line[512];
+    int line_len = _snprintf_s(line, sizeof(line), _TRUNCATE,
+                               "# va-history format=1 capacity=%llu events_appended=%llu "
+                               "oldest_seq=%llu newest_seq=%llu truncated=%d "
+                               "ring_overwritten=%llu lost_since_previous_dump=%llu\n",
+                               info.capacity, info.events_appended, info.oldest_seq,
+                               info.newest_seq, info.truncated ? 1 : 0, ring_overwritten,
+                               lost_since_previous_dump);
+    if (line_len >= 0)
+        emit(ctx, line);
+    else
+        emit(ctx, "# va-history-meta-truncated=1\n"); // unreachable by the sizing above; explicit
+    line_len = _snprintf_s(line, sizeof(line), _TRUNCATE,
+                           "# snapshot_time_filetime100ns=%llu time_unit=filetime100ns "
+                           "qpc_freq=%llu boot_qpc=%llu boot_filetime100ns=%llu "
+                           "streamed_seq=%llu dropped_overflow=%llu streaming=%d\n",
+                           snapshot_time, g_va_clock_freq, g_va_anchor_qpc,
+                           g_va_anchor_filetime100ns, info.streamed_seq, info.dropped_overflow,
+                           info.streaming ? 1 : 0);
+    if (line_len >= 0)
+        emit(ctx, line);
+    else
+        emit(ctx, "# va-history-meta-truncated=1\n"); // unreachable by the sizing above; explicit
     emit(ctx, "seq,time_filetime100ns,generation,base,size,category,action,flags\n");
     u64 emitted = 0, holes = 0, first_emitted = 0, last_emitted = 0;
     for (u64 seq = info.oldest_seq; seq && seq <= info.newest_seq; seq++) {
@@ -431,10 +498,11 @@ u64 mem_va_history_dump_csv(MemVaHistoryEmit emit, void* ctx) {
             holes++; // overwritten/torn while this dump raced appends: counted, never guessed
             continue;
         }
-        _snprintf_s(line, sizeof(line), _TRUNCATE, "%llu,%llu,%llu,0x%llx,0x%llx,%s,%s,0x%x\n", ev.seq,
+        line_len = _snprintf_s(line, sizeof(line), _TRUNCATE, "%llu,%llu,%llu,0x%llx,0x%llx,%s,%s,0x%x\n", ev.seq,
                     ev.time_filetime100ns, ev.generation, ev.base, ev.size,
                     ev.category < MEM_VA_CAT_COUNT ? g_va_category_names[ev.category] : "other",
                     ev.action < MEM_VA_ACTION_COUNT ? g_va_action_names[ev.action] : "unknown", ev.flags);
+        if (line_len == -1) { holes++; continue; }
         emit(ctx, line);
         if (!emitted)
             first_emitted = ev.seq;
@@ -445,11 +513,11 @@ u64 mem_va_history_dump_csv(MemVaHistoryEmit emit, void* ctx) {
     // events_after_snapshot counts appends that landed during (and are excluded from) this dump.
     u64 newest_at_end = (u64)InterlockedAdd64(&g_va_next_seq, 0);
     u64 after_snapshot = newest_at_end > info.newest_seq ? newest_at_end - info.newest_seq : 0;
-    _snprintf_s(line, sizeof(line), _TRUNCATE,
+    line_len = _snprintf_s(line, sizeof(line), _TRUNCATE,
                 "# va-history-end rows_emitted=%llu first_emitted_seq=%llu last_emitted_seq=%llu "
                 "holes=%llu events_after_snapshot=%llu newest_seq_at_end=%llu\n",
                 emitted, first_emitted, last_emitted, holes, after_snapshot, newest_at_end);
-    emit(ctx, line);
+    emit(ctx, line_len == -1 ? "# va-history-end-truncated=1\n" : line);
     InterlockedExchange64(&g_va_last_dump_newest_seq, (LONG64)info.newest_seq);
     return emitted;
 }
@@ -497,6 +565,390 @@ bool mem_va_history_write_csv(const char* path) {
     }
     InterlockedExchange(&g_va_dump_writing, 0);
     return ok;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Incremental VA-history streamer
+//
+// A background thread drains the ring in bounded batches off the fault path and appends each
+// batch to the dump path, closing it with a complete=1 chunk line and flushing before the
+// streamed watermark advances (see the header contract). Producers refuse to overwrite slots
+// past the watermark, so the stream is a gap-flagged prefix record, never a torn one: a seq
+// whose slot does not validate is retried for one poll cycle (a producer may be mid-publish),
+// then counted as a hole. Thread-confined state is only touched by the streamer thread while
+// it runs; start/stop synchronize through g_va_stream_lock and the thread handle join.
+#define MEM_VA_STREAM_BATCH_ROWS 16384
+#define MEM_VA_STREAM_POLL_MS 100
+#define MEM_VA_STREAM_MAX_SEQ_BUDGET 2000000ull // seqs per session: over 5 min even at the 5,806/s retained-window peak
+#define MEM_VA_STREAM_PATH_MAX 1024
+
+static SRWLOCK g_va_stream_lock = SRWLOCK_INIT;
+static HANDLE g_va_stream_thread;
+static HANDLE g_va_stream_stop_event;
+static FILE* g_va_stream_file;
+static u64 g_va_stream_watermark;
+static u64 g_va_stream_rows_total;
+static u64 g_va_stream_holes_total;
+static u64 g_va_stream_hole_candidate;
+static u64 g_va_stream_hole_candidate_ms;
+static char g_va_stream_path[MEM_VA_STREAM_PATH_MAX];
+static bool g_va_stream_atexit_registered;
+
+static bool mem_va_stream_write(const char* text) {
+    return fputs(text, g_va_stream_file) != EOF && ferror(g_va_stream_file) == 0;
+}
+
+static bool mem_va_stream_token_u64(const char* line, const char* key, u64* out) {
+    const char* p = strstr(line, key);
+    if (p == nullptr)
+        return false;
+    *out = strtoull(p + strlen(key), nullptr, 10);
+    return true;
+}
+
+// Recovery scan of an existing stream file: the resume offset is just past the last complete
+// chunk line (or just past the column header when no chunk completed), and the clock anchors in
+// the header must match this process or the file belongs to another run and is left untouched.
+static bool mem_va_stream_scan(FILE* f, bool* anchors_ok, u64* resume_offset, u64* last_complete_seq) {
+    *anchors_ok = false;
+    *resume_offset = 0;
+    *last_complete_seq = 0;
+    if (_fseeki64(f, 0, SEEK_SET) != 0)
+        return false;
+    char buf[1024];
+    bool anchors_checked = false;
+    while (fgets(buf, sizeof(buf), f) != nullptr) {
+        s64 after = _ftelli64(f);
+        if (after == -1)
+            return false;
+        bool terminated = strchr(buf, '\n') != nullptr; // partial final line never resumes
+        if (strstr(buf, "boot_qpc=") != nullptr) {
+            u64 qpc = 0, ft = 0;
+            if (mem_va_stream_token_u64(buf, "boot_qpc=", &qpc) &&
+                mem_va_stream_token_u64(buf, "boot_filetime100ns=", &ft)) {
+                *anchors_ok = qpc == g_va_anchor_qpc && ft == g_va_anchor_filetime100ns;
+                anchors_checked = true;
+            }
+        }
+        if (terminated && strncmp(buf, "seq,time_filetime100ns", 22) == 0)
+            *resume_offset = (u64)after;
+        if (terminated && strncmp(buf, "# va-history-chunk ", 19) == 0 &&
+            strstr(buf, "complete=1") != nullptr) {
+            u64 last = 0;
+            if (mem_va_stream_token_u64(buf, "last_seq=", &last))
+                *last_complete_seq = last;
+            *resume_offset = (u64)after;
+        }
+    }
+    if (!anchors_checked)
+        *anchors_ok = false;
+    return ferror(f) == 0;
+}
+
+// Drains one bounded batch: rows are written, then the chunk line, then fflush; only then does
+// the watermark (and with it the producers' overwrite guard) advance past the batch. Returns
+// true when the watermark advanced. A write failure sets *error and advances nothing: rows
+// already written stay uncommitted (no chunk line) for the reader to drop as a torn tail.
+static bool mem_va_stream_drain_batch(bool final, bool* error, u64 target_cap) {
+    *error = false;
+    u64 target = (u64)InterlockedAdd64(&g_va_next_seq, 0);
+    if (target_cap != 0 && target > target_cap)
+        target = target_cap; // stopped drains run to a bounded target captured at stop time
+    u64 budget_end = (u64)InterlockedAdd64(&g_va_stream_budget_end, 0);
+    if (budget_end != 0 && target > budget_end)
+        target = budget_end; // session seq budget bounds disk growth (explicit truncation)
+    if (g_va_stream_watermark >= target)
+        return false;
+    u64 first = g_va_stream_watermark + 1;
+    u64 rows = 0, holes = 0, advanced = g_va_stream_watermark;
+    bool hole_confirmed = false;
+    u64 now_ms = GetTickCount64();
+    char line[512];
+    for (u64 seq = first;; seq++) {
+        if (rows + holes == MEM_VA_STREAM_BATCH_ROWS)
+            break;
+        MemVaEvent ev;
+        if (mem_va_slot_copy(seq, &ev)) {
+            int len = _snprintf_s(line, sizeof(line), _TRUNCATE,
+                                  "%llu,%llu,%llu,0x%llx,0x%llx,%s,%s,0x%x\n", ev.seq,
+                                  ev.time_filetime100ns, ev.generation, ev.base, ev.size,
+                                  ev.category >= MEM_VA_CAT_COUNT
+                                      ? "other"
+                                      : g_va_category_names[ev.category],
+                                  ev.action >= MEM_VA_ACTION_COUNT
+                                      ? "unknown"
+                                      : g_va_action_names[ev.action],
+                                  ev.flags);
+            if (len == -1 || !mem_va_stream_write(line)) {
+                *error = true;
+                break;
+            }
+            rows++;
+            advanced = seq;
+        } else {
+            // Invalid slot: dropped overflow, overwritten while stalled, or a producer still
+            // mid-publish. Only a seq already sighted invalid one poll cycle ago (or a hole
+            // confirmed earlier in this batch, or the final pass) may be counted as a hole;
+            // anything else stops the batch here and is retried next cycle. This applies to
+            // the newest seq too: a dropped tail seq must not wedge the watermark forever.
+            bool confirmed = hole_confirmed || final ||
+                             (g_va_stream_hole_candidate == seq &&
+                              now_ms - g_va_stream_hole_candidate_ms >= MEM_VA_STREAM_POLL_MS);
+            if (!confirmed) {
+                if (g_va_stream_hole_candidate != seq) {
+                    g_va_stream_hole_candidate = seq;
+                    g_va_stream_hole_candidate_ms = now_ms;
+                }
+                break;
+            }
+            hole_confirmed = true;
+            holes++;
+            advanced = seq;
+        }
+        if (seq == target)
+            break;
+    }
+    if (*error || advanced == g_va_stream_watermark)
+        return false;
+    int len = _snprintf_s(line, sizeof(line), _TRUNCATE,
+                          "# va-history-chunk first_seq=%llu last_seq=%llu rows=%llu holes=%llu "
+                          "dropped_overflow=%llu complete=1\n",
+                          first, advanced, rows, holes,
+                          (u64)InterlockedAdd64(&g_va_dropped_overflow, 0));
+    if (len == -1 || !mem_va_stream_write(line) || fflush(g_va_stream_file) != 0) {
+        *error = true;
+        return false;
+    }
+    g_va_stream_watermark = advanced;
+    InterlockedExchange64(&g_va_streamed_seq, (LONG64)advanced);
+    g_va_stream_rows_total += rows;
+    g_va_stream_holes_total += holes;
+    if (g_va_stream_hole_candidate != 0 && advanced >= g_va_stream_hole_candidate)
+        g_va_stream_hole_candidate = 0;
+    return true;
+}
+
+#define MEM_VA_STREAM_CHECKPOINT_MS 1000
+
+// Idle bound: only when the watermark equals the newest seq read after the timestamp was
+// captured. Every seq up to that read is persisted or hole-counted in committed chunks, and
+// any later seq is claimed after the capture, so its event time is at/after the bound.
+static bool mem_va_stream_checkpoint(bool* error) {
+    *error = false;
+    u64 checkpoint_time = mem_va_history_time_now(); // before the seq read, conservative
+    u64 newest = (u64)InterlockedAdd64(&g_va_next_seq, 0);
+    if (g_va_stream_watermark != newest)
+        return false; // not caught up at the seq read (budget-clamped caught-up excluded
+                      // seqs exist past the cap): no idle bound to claim
+    char line[512];
+    int len = _snprintf_s(line, sizeof(line), _TRUNCATE,
+                          "# va-history-chunk first_seq=%llu last_seq=%llu rows=0 holes=0 "
+                          "dropped_overflow=%llu checkpoint_time_filetime100ns=%llu complete=1\n",
+                          newest + 1, newest,
+                          (u64)InterlockedAdd64(&g_va_dropped_overflow, 0), checkpoint_time);
+    if (len == -1 || !mem_va_stream_write(line) || fflush(g_va_stream_file) != 0) {
+        *error = true;
+        return false;
+    }
+    return true;
+}
+static DWORD WINAPI mem_va_stream_thread_fn(void*) {
+    bool failed = false;
+    u64 last_checkpoint_ms = 0;
+    for (;;) {
+        bool error = false;
+        bool progressed = mem_va_stream_drain_batch(false, &error, 0);
+        if (error) {
+            InterlockedExchange(&g_va_stream_error, 1);
+            failed = true; // no final drain: rows of the failed batch may already be in the
+            break;         // file uncommitted and must not be emitted a second time
+        }
+        u64 budget_end = (u64)InterlockedAdd64(&g_va_stream_budget_end, 0);
+        if (budget_end != 0 && g_va_stream_watermark >= budget_end)
+            break; // session seq budget reached: finalize with explicit truncation
+        if (WaitForSingleObject(g_va_stream_stop_event, 0) == WAIT_OBJECT_0)
+            break; // poll stop even while continuously progressed, not only when idle
+        if (progressed)
+            continue;
+        if (GetTickCount64() - last_checkpoint_ms >= MEM_VA_STREAM_CHECKPOINT_MS) {
+            bool cp_error = false;
+            if (mem_va_stream_checkpoint(&cp_error)) {
+                last_checkpoint_ms = GetTickCount64();
+            } else if (cp_error) {
+                InterlockedExchange(&g_va_stream_error, 1);
+                failed = true;
+                break;
+            }
+        }
+        if (WaitForSingleObject(g_va_stream_stop_event, MEM_VA_STREAM_POLL_MS) == WAIT_OBJECT_0)
+            break;
+    }
+    // Final pass on clean stop only: drain to a target captured once here, so stop terminates
+    // even while producers keep appending; holes confirmed immediately.
+    u64 final_target = (u64)InterlockedAdd64(&g_va_next_seq, 0);
+    for (;;) {
+        if (failed)
+            break;
+        bool error = false;
+        bool progressed = mem_va_stream_drain_batch(true, &error, final_target);
+        if (error) {
+            InterlockedExchange(&g_va_stream_error, 1);
+            break;
+        }
+        if (!progressed)
+            break;
+    }
+    if (InterlockedAdd(&g_va_stream_error, 0) == 0) {
+        char line[512];
+        u64 bound_time = mem_va_history_time_now(); // before the seq read, as checkpoints
+        u64 newest = (u64)InterlockedAdd64(&g_va_next_seq, 0);
+        u64 budget_end = (u64)InterlockedAdd64(&g_va_stream_budget_end, 0);
+        if (g_va_stream_watermark != newest)
+            bound_time = 0; // not caught up (incl. seqs excluded past the budget cap, which
+                            // would otherwise extend the bound to trailer time): no bound
+        int truncated = budget_end != 0 && g_va_stream_watermark >= budget_end ? 1 : 0;
+        int len = _snprintf_s(line, sizeof(line), _TRUNCATE,
+                              "# va-history-end stream_complete=1 rows_emitted=%llu holes=%llu "
+                              "dropped_overflow=%llu events_appended=%llu newest_seq_at_end=%llu "
+                              "snapshot_time_filetime100ns=%llu stream_truncated=%d "
+                              "stream_budget_end=%llu\n",
+                              g_va_stream_rows_total, g_va_stream_holes_total,
+                              (u64)InterlockedAdd64(&g_va_dropped_overflow, 0), newest, newest,
+                              bound_time, truncated, budget_end);
+        bool trailer_ok = len != -1 && mem_va_stream_write(line) && fflush(g_va_stream_file) == 0;
+        if (!trailer_ok)
+            InterlockedExchange(&g_va_stream_error, 1); // final I/O failure is reported, not hidden
+    }
+    if (g_va_stream_file != nullptr) {
+        if (fclose(g_va_stream_file) != 0)
+            InterlockedExchange(&g_va_stream_error, 1);
+        g_va_stream_file = nullptr;
+    }
+    InterlockedExchange(&g_va_stream_enabled, 0); // unguard producers however the thread ends
+    return 0;
+}
+
+bool mem_va_history_stream_start(const char* path) {
+    if (path == nullptr || path[0] == 0 || strlen(path) >= sizeof(g_va_stream_path))
+        return false;
+    AcquireSRWLockExclusive(&g_va_stream_lock);
+    bool ok = false;
+    if (g_va_stream_thread != nullptr) {
+        ok = strcmp(path, g_va_stream_path) == 0; // already running: only for this same path
+    } else {
+        FILE* f = nullptr;
+        HANDLE stop_event = nullptr;
+        do {
+            if (fopen_s(&f, path, "a+b") != 0 || f == nullptr)
+                break;
+            if (_fseeki64(f, 0, SEEK_END) != 0)
+                break;
+            s64 size = _ftelli64(f);
+            if (size == -1)
+                break;
+            bool fresh = size == 0;
+            u64 resume_offset = 0, last_complete = 0;
+            bool anchors_ok = true;
+            if (!fresh) {
+                if (!mem_va_stream_scan(f, &anchors_ok, &resume_offset, &last_complete) || !anchors_ok)
+                    break; // another run's file: left byte-for-byte untouched
+                if (_chsize_s(_fileno(f), (long long)resume_offset) != 0)
+                    break; // drop the uncommitted tail (interrupted batch), keep complete chunks
+                if (_fseeki64(f, (s64)resume_offset, SEEK_SET) != 0)
+                    break;
+            }
+            u64 watermark = 0, pre_overwritten = 0;
+            if (!fresh && last_complete != 0) {
+                watermark = last_complete;
+            } else {
+                u64 first = mem_va_first_seq();
+                watermark = first != 0 ? first - 1 : 0;
+                pre_overwritten = watermark;
+            }
+            if (fresh) {
+                char line[512];
+                int len = _snprintf_s(line, sizeof(line), _TRUNCATE,
+                                      "# va-history format=1 stream=1 capacity=%llu "
+                                      "ring_overwritten=%llu\n",
+                                      (u64)MEM_VA_HISTORY_CAPACITY, pre_overwritten);
+                if (len == -1)
+                    break;
+                g_va_stream_file = f;
+                if (!mem_va_stream_write(line))
+                    break;
+                len = _snprintf_s(line, sizeof(line), _TRUNCATE,
+                                  "# time_unit=filetime100ns qpc_freq=%llu boot_qpc=%llu "
+                                  "boot_filetime100ns=%llu stream_started_filetime100ns=%llu\n",
+                                  g_va_clock_freq, g_va_anchor_qpc, g_va_anchor_filetime100ns,
+                                  mem_va_history_time_now());
+                if (len == -1 || !mem_va_stream_write(line))
+                    break;
+                if (!mem_va_stream_write(
+                        "seq,time_filetime100ns,generation,base,size,category,action,flags\n"))
+                    break;
+                if (fflush(f) != 0)
+                    break;
+            }
+            strcpy_s(g_va_stream_path, path);
+            g_va_stream_file = f;
+            g_va_stream_watermark = watermark;
+            g_va_stream_rows_total = 0;
+            g_va_stream_holes_total = 0;
+            g_va_stream_hole_candidate = 0;
+            InterlockedExchange64(&g_va_streamed_seq, (LONG64)watermark);
+            InterlockedExchange64(&g_va_stream_budget_end,
+                                  (LONG64)(watermark + MEM_VA_STREAM_MAX_SEQ_BUDGET));
+            InterlockedExchange(&g_va_stream_error, 0);
+            stop_event = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+            if (stop_event == nullptr)
+                break;
+            g_va_stream_stop_event = stop_event;
+            InterlockedExchange(&g_va_stream_enabled, 1);
+            g_va_stream_thread = CreateThread(nullptr, 0, mem_va_stream_thread_fn, nullptr, 0, nullptr);
+            if (g_va_stream_thread == nullptr) {
+                InterlockedExchange(&g_va_stream_enabled, 0);
+                g_va_stream_stop_event = nullptr;
+                break;
+            }
+            if (!g_va_stream_atexit_registered) {
+                atexit(mem_va_history_stream_stop);
+                g_va_stream_atexit_registered = true;
+            }
+            ok = true;
+        } while (false);
+        if (!ok) {
+            InterlockedExchange(&g_va_stream_enabled, 0);
+            if (g_va_stream_file == f)
+                g_va_stream_file = nullptr;
+            if (stop_event != nullptr) {
+                if (g_va_stream_stop_event == stop_event)
+                    g_va_stream_stop_event = nullptr;
+                CloseHandle(stop_event);
+            }
+            if (f != nullptr)
+                fclose(f);
+        }
+    }
+    ReleaseSRWLockExclusive(&g_va_stream_lock);
+    return ok;
+}
+
+void mem_va_history_stream_stop() {
+    AcquireSRWLockExclusive(&g_va_stream_lock);
+    if (g_va_stream_thread != nullptr) {
+        SetEvent(g_va_stream_stop_event);
+        WaitForSingleObject(g_va_stream_thread, INFINITE);
+        CloseHandle(g_va_stream_thread);
+        g_va_stream_thread = nullptr;
+        CloseHandle(g_va_stream_stop_event);
+        g_va_stream_stop_event = nullptr;
+    }
+    ReleaseSRWLockExclusive(&g_va_stream_lock);
+}
+
+static bool mem_va_stream_env_path(char* out, usize out_size) {
+    DWORD n = GetEnvironmentVariableA("SLUDGE_VA_HISTORY_DUMP", out, (DWORD)out_size);
+    return n != 0 && out_size > (u64)n;
 }
 
 u32 mem_audit_classify(const void* addr) {
@@ -716,17 +1168,16 @@ void mem_audit_report_if_due(bool force) {
     mem_va_history_info(&va_info);
     LOG_I("memory",
           "audit va-history: events_appended=%llu oldest_seq=%llu newest_seq=%llu truncated=%d "
-          "capacity=%llu (SLUDGE_VA_HISTORY_DUMP=<path> writes the CSV history on each report)",
+          "capacity=%llu streamed_seq=%llu dropped_overflow=%llu streaming=%d (SLUDGE_VA_HISTORY_DUMP streams the CSV history incrementally; see docs/wpr/README.md)",
           va_info.events_appended, va_info.oldest_seq, va_info.newest_seq, va_info.truncated ? 1 : 0,
-          va_info.capacity);
-    char va_dump_path[512];
-    if (GetEnvironmentVariableA("SLUDGE_VA_HISTORY_DUMP", va_dump_path, sizeof(va_dump_path)) > 0) {
-        if (!mem_va_history_write_csv(va_dump_path)) {
-            static bool va_dump_fail_logged; // single reporter (g_audit_reporting), plain static is safe
-            if (!va_dump_fail_logged) {
-                va_dump_fail_logged = true;
-                LOG_W("memory", "cannot write VA history dump to %s", va_dump_path);
-            }
+          va_info.capacity, va_info.streamed_seq, va_info.dropped_overflow, va_info.streaming ? 1 : 0);
+    char va_dump_path[MEM_VA_STREAM_PATH_MAX];
+    if (mem_va_stream_env_path(va_dump_path, sizeof(va_dump_path)) &&
+        !mem_va_history_stream_start(va_dump_path)) {
+        static bool va_dump_fail_logged; // single reporter (g_audit_reporting), plain static is safe
+        if (!va_dump_fail_logged) {
+            va_dump_fail_logged = true;
+            LOG_W("memory", "cannot start VA history stream to %s", va_dump_path);
         }
     }
     InterlockedExchange(&g_audit_reporting, 0);
@@ -828,6 +1279,12 @@ bool mem_init(u64 physical_bytes) {
         return false;
     }
 
+    {
+        char va_stream_path[MEM_VA_STREAM_PATH_MAX];
+        if (mem_va_stream_env_path(va_stream_path, sizeof(va_stream_path)) &&
+            !mem_va_history_stream_start(va_stream_path))
+            LOG_W("memory", "cannot start VA history stream to %s", va_stream_path);
+    }
     LOG_I("memory", "physical memory: %llu MiB (%llu pages), linear view at %p", physical_bytes >> 20,
           g_mem.total_pages, g_mem.linear);
     return true;

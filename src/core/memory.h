@@ -144,7 +144,9 @@ u64 mem_audit_chunk_bound_peak_pages(u32 chunk);
 // recorded offline (e.g. a WPA Hard Faults VirtualAddress + timestamp) can be resolved to the
 // owner that held it at that time, address reuse included. One event is appended per lifecycle
 // change, never per fault: appending is a fixed-array write claimed with one interlocked increment
-// (no allocation, no lock, no I/O), so the lazy-commit/backing hooks it reaches from the VEH stay
+// plus a nonblocking try-lock and monotonic-seq check on the target slot (try-only, abort on
+// contention: still no allocation, no blocking lock, no I/O), so the lazy-commit/backing hooks
+// it reaches from the VEH stay
 // within the handler's rules. The ring holds the newest MEM_VA_HISTORY_CAPACITY events; older
 // events are overwritten and lookups before the oldest retained event report TRUNCATED rather than
 // guessing. Timestamps are Windows FILETIME (100 ns since 1601) derived from QPC at append time
@@ -163,7 +165,17 @@ u64 mem_audit_chunk_bound_peak_pages(u32 chunk);
 // Per-frame bind/discard and low-level placeholder split/remap never emit events (churn, already
 // summarized by the audit counters); mapping events are the coalesced MAP spans a title asked
 // for and the BACKED materialization of a pending page.
-#define MEM_VA_HISTORY_CAPACITY 16384
+// Ring sizing, measured on the 2026-12-13 title run (run-20261213-032224, raw CSV deltas):
+// peak 5,806 events/s over a 1 s sliding window inside the retained 6.62 s window only (the
+// full-run instantaneous peak is unknown), 53,687 events in one ~10.2 s audit interval
+// (~5,270/s); the whole run appended 212,936 events in ~194 s (~1,100/s average). A ring alone
+// covering 5 minutes at that peak needs 5,806 * 300 = 1,741,800 events (about 93 MiB of
+// slots), so retention past the ring comes from the incremental streamer below instead: this
+// 65,536-slot ring (65,536 * 56 B = 3.5 MiB, touched only as appends reach it) is the streamer's
+// lag tolerance -- ~11 s at the measured peak rate, ~60 s at the run average -- not the total
+// retention. With the streamer disabled the ring keeps only the newest 65,536 events, exactly as
+// before; the append path then costs one extra atomic load of the stream-enabled flag.
+#define MEM_VA_HISTORY_CAPACITY 65536
 
 enum MemVaCategory : u32 {
     MEM_VA_CAT_OTHER = 0,
@@ -240,6 +252,15 @@ struct MemVaHistoryInfo {
     u64 oldest_time;     // FILETIME100ns of the oldest retained event (0 when empty/unreadable)
     u64 newest_time;
     bool truncated;      // events_appended exceeds capacity: pre-ring history is gone
+    u64 streamed_seq;    // newest seq durably written to the stream file (0 = nothing streamed)
+    u64 dropped_overflow; // appends refused because the streamer had not drained their slot yet
+    bool streaming;      // the incremental streamer is running (producers refuse to overwrite
+                         // slots past `streamed_seq`, so an unstreamed event is never silently
+                         // overwritten; the refused append is counted in dropped_overflow and
+                         // its seq appears as a flagged hole in the stream)
+    bool stream_error;   // the streamer stopped on a write failure (producers no longer guarded)
+    u64 stream_budget_end; // seq limit of the current/last stream session (0 = none started)
+    bool stream_truncated; // the stream stopped at its seq budget; later events are not in it
 };
 
 void mem_va_history_info(MemVaHistoryInfo* out);
@@ -267,6 +288,32 @@ u64 mem_va_history_copy(MemVaEvent* out, u64 capacity, u64* first_seq);
 // as the previous dump for the next dump's lost_since_previous_dump.
 typedef void (*MemVaHistoryEmit)(void* ctx, const char* line);
 u64 mem_va_history_dump_csv(MemVaHistoryEmit emit, void* ctx);
+// Incremental persistence (the SLUDGE_VA_HISTORY_DUMP path): a background thread drains the ring
+// in bounded batches (at most 16,384 rows per flush) off the fault path and
+// appends them to `path`, each batch closed by a "# va-history-chunk ... complete=1" line and
+// flushed before the streamed watermark advances. When caught up and idle the streamer also
+// writes checkpoint chunks (rows=0) carrying checkpoint_time_filetime100ns, captured before
+// the seq read that proved caught-up, so idle periods still bound provable time. A session
+// stops at a documented seq budget (2,000,000 seqs, over five minutes at the measured peak
+// rate) with stream_truncated set in its trailer, bounding disk growth to the 140 MiB class
+// (not a hard byte maximum: row width varies and checkpoint lines add more).
+// Producers meanwhile refuse to overwrite a slot
+// whose occupant has not been streamed yet (see MemVaHistoryInfo::streaming), so a submission
+// stall cannot lose early events the way the periodic full rewrite could: the streamer keeps
+// draining while submissions stall, and if it ever falls a whole ring behind, appends are
+// dropped and counted (dropped_overflow / stream holes) instead of silently overwriting. A
+// reader therefore sees rows only up to the last complete chunk; a torn tail after it (crash
+// mid-batch) is uncommitted and the correlator drops and flags it. Restarting the streamer on
+// the same path in the same process truncates the file back to the last complete chunk
+// (interrupted-batch recovery) and resumes; a file left by another run (different clock
+// anchors) is refused rather than appended to -- use a run-unique path. The thread starts
+// lazily from mem_audit_report_if_due when the env var names a path (and at mem_init), runs
+// until mem_va_history_stream_stop (also registered with atexit), and a write failure stops it
+// and unguards producers instead of blocking them. When never started, nothing touches the
+// filesystem and the append path stays one interlocked increment plus an enabled-flag load.
+bool mem_va_history_stream_start(const char* path);
+void mem_va_history_stream_stop();
+
 // Writes the CSV dump to `path`, replacing any previous dump atomically: the dump is written to
 // "<path>.tmp" in the same directory and renamed over `path`, so a reader or a crash sees the
 // previous complete dump or the new one, never a half-truncated rewrite; on any failure the temp
