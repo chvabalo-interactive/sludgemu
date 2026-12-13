@@ -96,7 +96,8 @@ bool console_texture_loses_uav(const D3D12_RESOURCE_DESC1& desc) {
 }
 
 // The desktop description of a console texture.
-static D3D12_RESOURCE_DESC1 desktop_texture_desc(const D3D12_RESOURCE_DESC1& console, u32 first_mip) {
+static D3D12_RESOURCE_DESC1 desktop_texture_desc(const D3D12_RESOURCE_DESC1& console, u32 first_mip,
+                                                 bool placed_view = false) {
     D3D12_RESOURCE_DESC1 desc = console;
     desc.Alignment = 0;
     if (first_mip) { // from that mip on (see ConsoleResource::first_mip; 2D textures only)
@@ -105,6 +106,11 @@ static D3D12_RESOURCE_DESC1 desktop_texture_desc(const D3D12_RESOURCE_DESC1& con
         desc.MipLevels = (u16)(desc.MipLevels - first_mip);
     }
     desc.Format = format_desktop_target(console.Format, console.Flags);
+    if (placed_view && texture_sync_tracks(console)) {
+        DXGI_FORMAT typeless = format_srgb_pair_typeless(console.Format);
+        if (typeless != DXGI_FORMAT_UNKNOWN)
+            desc.Format = typeless;
+    }
     desc.Layout = desktop_texture_layout(desc.Layout);
     desc.Flags = (D3D12_RESOURCE_FLAGS)(desc.Flags & k_desktop_resource_flags);
     if (console_texture_loses_uav(console)) {
@@ -532,7 +538,7 @@ static ID3D12Resource* create_target_texture(ConsoleResource* r, const D3D12_RES
 }
 
 static ID3D12Resource* create_texture(ConsoleResource* r) {
-    D3D12_RESOURCE_DESC1 desc = desktop_texture_desc(r->desc, r->first_mip);
+    D3D12_RESOURCE_DESC1 desc = desktop_texture_desc(r->desc, r->first_mip, r->placed_view);
     if (desc.Format == DXGI_FORMAT_UNKNOWN) {
         LOG_E("d3d12", "texture at 0x%llx has format %d, which desktop D3D12 has no equivalent for",
               r->gpu_address, r->desc.Format);
@@ -1481,6 +1487,17 @@ static void list_title_texture(ConsoleResource* r) {
         LOG_W_ONCE("d3d12", "out of memory listing a texture for views of its memory; they get their own");
 }
 
+// Read-only placed-view textures in sRGB/UNORM sibling families are created typeless so views of
+// both formats share one desktop texture, its VRAM tiles, and its uploads.
+static bool placed_format_matches(const ConsoleResource* r, const D3D12_RESOURCE_DESC1& b) {
+    if (r->desc.Format == b.Format)
+        return true;
+    if (!r->placed_view || !texture_sync_tracks(r->desc) || !texture_sync_tracks(b))
+        return false;
+    DXGI_FORMAT family = format_srgb_pair_typeless(r->desc.Format);
+    return family != DXGI_FORMAT_UNKNOWN && family == format_srgb_pair_typeless(b.Format);
+}
+
 // Whether two descriptions lay out the same texture (the placement alignment doesn't matter). Layouts
 // compare by the swizzle they resolve to: a layout left to the runtime and the one it picks (as a
 // placement description reports it) are the same texture. Row-major ones also make row-major desktop
@@ -1488,9 +1505,9 @@ static void list_title_texture(ConsoleResource* r) {
 static bool same_texture(const ConsoleResource* r, const D3D12_RESOURCE_DESC1& b, u32 b_swizzle) {
     const D3D12_RESOURCE_DESC1& a = r->desc;
     return a.Dimension == b.Dimension && a.Width == b.Width && a.Height == b.Height &&
-           a.DepthOrArraySize == b.DepthOrArraySize && a.MipLevels == b.MipLevels && a.Format == b.Format &&
-           a.SampleDesc.Count == b.SampleDesc.Count && a.SampleDesc.Quality == b.SampleDesc.Quality &&
-           a.Flags == b.Flags &&
+           a.DepthOrArraySize == b.DepthOrArraySize && a.MipLevels == b.MipLevels &&
+           placed_format_matches(r, b) && a.SampleDesc.Count == b.SampleDesc.Count &&
+           a.SampleDesc.Quality == b.SampleDesc.Quality && a.Flags == b.Flags &&
            (a.Layout == D3D12_TEXTURE_LAYOUT_ROW_MAJOR) == (b.Layout == D3D12_TEXTURE_LAYOUT_ROW_MAJOR) &&
            r->swizzle == b_swizzle;
 }

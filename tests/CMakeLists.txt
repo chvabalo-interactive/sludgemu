@@ -38,6 +38,7 @@ add_executable(sludgemu_tests
     sync_span_index_test.cpp
     depth_twins_test.cpp
     srgb_uav_test.cpp
+    placed_srgb_test.cpp
     pipeline_admission_test.cpp
     static_samplers_test.cpp
     dlss_params_test.cpp

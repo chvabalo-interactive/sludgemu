@@ -3253,6 +3253,8 @@ void test_placed_targets();
 void test_sync_span_index();
 void test_depth_twins();
 void test_srgb_uav();
+void test_placed_srgb();
+void test_placed_srgb_gpu();
 void test_pipeline_admission();
 void test_static_samplers();
 void test_dlss_params();
@@ -3344,10 +3346,12 @@ int main(int argc, char** argv) {
     test_game_save();
     test_profile();
     test_placed_targets();
+    test_placed_srgb();
     test_sync_span_index();
     if (!cpu_only) {
         test_depth_twins();
         test_srgb_uav();
+        test_placed_srgb_gpu();
     }
     test_pipeline_admission();
     test_static_samplers();

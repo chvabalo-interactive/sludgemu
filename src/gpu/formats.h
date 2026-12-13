@@ -69,6 +69,10 @@ bool format_srgb_typeless(DXGI_FORMAT format, u32 resource_flags);
 // Whether a desktop format is an sRGB one, and its UNORM sibling (`format` itself for the others).
 bool format_is_srgb(DXGI_FORMAT format);
 DXGI_FORMAT format_srgb_linear(DXGI_FORMAT format);
+// The typeless family of a console format belonging to an sRGB/UNORM sibling pair (without a
+// stand-in), so read-only placed textures viewed as either UNORM or UNORM_SRGB share one desktop
+// texture; DXGI_FORMAT_UNKNOWN for all other formats.
+DXGI_FORMAT format_srgb_pair_typeless(DXGI_FORMAT format);
 
 // The desktop format of an unordered access view made in desktop format `view`: UAVs can't be sRGB, so an
 // sRGB view becomes its UNORM sibling.
