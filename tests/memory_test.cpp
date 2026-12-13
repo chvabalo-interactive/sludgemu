@@ -68,6 +68,35 @@ static void on_va_dump_line(void* ctx, const char* line) {
     }
 }
 
+// Meta-only dump capture: keeps just the '#' lines (header + trailer), so a full-ring dump's
+// loss/snapshot counts can be asserted without storing every row.
+struct VaMetaCapture {
+    char meta[4096];
+    usize len;
+    u64 lines;
+};
+
+static void on_va_meta_line(void* ctx, const char* line) {
+    VaMetaCapture* capture = (VaMetaCapture*)ctx;
+    capture->lines++;
+    if (line[0] != '#')
+        return;
+    usize n = strlen(line);
+    if (capture->len + n < sizeof(capture->meta)) {
+        memcpy(capture->meta + capture->len, line, n);
+        capture->len += n;
+        capture->meta[capture->len] = 0;
+    }
+}
+
+static bool va_meta_u64(const char* meta, const char* key, u64* out) {
+    const char* p = strstr(meta, key);
+    if (!p)
+        return false;
+    *out = strtoull(p + strlen(key), nullptr, 10);
+    return true;
+}
+
 static char g_va_dump_buf[256 * 1024];
 // Wrap-race stress writer (see test_va_history): cycles register/unregister over three blocks of
 // distinct sizes, six events per cycle, so an event's expected base/size/action are a pure function
@@ -271,13 +300,34 @@ static void test_va_history() {
     VaDumpCapture capture = {g_va_dump_buf, sizeof(g_va_dump_buf), 0, 0};
     g_va_dump_buf[0] = 0;
     u64 emitted = mem_va_history_dump_csv(on_va_dump_line, &capture);
-    CHECK(emitted > 10 && capture.lines == emitted + 2); // meta + header + rows
+    CHECK(emitted > 10 && capture.lines == emitted + 3); // meta + header + rows + trailer
     CHECK(strncmp(g_va_dump_buf, "# va-history format=1", 21) == 0);
     CHECK(strstr(g_va_dump_buf, "seq,time_filetime100ns,generation,base,size,category,action,flags") !=
           nullptr);
     CHECK(strstr(g_va_dump_buf, ",placeholder,map,") != nullptr);
     CHECK(strstr(g_va_dump_buf, ",lazy,decommit,") != nullptr);
+    // Quiescent dump: the trailer must account for every row, with no holes or tail appends.
+    {
+        VaMetaCapture meta = {};
+        u64 meta_rows = mem_va_history_dump_csv(on_va_meta_line, &meta);
+        u64 rows_emitted = 0, holes = 1, after_snapshot = 1;
+        CHECK(meta_rows > 10 && strstr(meta.meta, "# va-history-end ") != nullptr);
+        CHECK(va_meta_u64(meta.meta, "rows_emitted=", &rows_emitted) && rows_emitted == meta_rows);
+        CHECK(va_meta_u64(meta.meta, "holes=", &holes) && holes == 0);
+        CHECK(va_meta_u64(meta.meta, "events_after_snapshot=", &after_snapshot) && after_snapshot == 0);
+        CHECK(strstr(meta.meta, "lost_since_previous_dump=") != nullptr);
+        u64 snapshot_time = 0;
+        CHECK(va_meta_u64(meta.meta, "snapshot_time_filetime100ns=", &snapshot_time) && snapshot_time != 0);
+    }
+    // Overlong destination: "<path>.tmp" cannot fit, so the dump refuses instead of truncating.
+    {
+        char long_path[1200];
+        memset(long_path, 'a', sizeof(long_path) - 1);
+        long_path[sizeof(long_path) - 1] = 0;
+        CHECK(!mem_va_history_write_csv(long_path));
+    }
     CHECK(mem_va_history_write_csv("va_history_test.csv"));
+    CHECK(GetFileAttributesA("va_history_test.csv.tmp") == INVALID_FILE_ATTRIBUTES); // temp renamed away
     FILE* dump = fopen("va_history_test.csv", "rb");
     CHECK(dump != nullptr);
     if (dump) {
@@ -286,7 +336,49 @@ static void test_va_history() {
         CHECK(strncmp(head, "# va-history format=1", 21) == 0);
         fclose(dump);
     }
+    // Atomic replace: a temp that cannot be opened (a directory squatting on the temp name) fails
+    // the dump and leaves the previous complete dump untouched.
+    RemoveDirectoryA("va_history_test.csv.tmp");
+    CHECK(CreateDirectoryA("va_history_test.csv.tmp", nullptr) != 0);
+    CHECK(!mem_va_history_write_csv("va_history_test.csv"));
+    CHECK(RemoveDirectoryA("va_history_test.csv.tmp") != 0);
+    FILE* kept = fopen("va_history_test.csv", "rb");
+    CHECK(kept != nullptr);
+    if (kept) {
+        char head[32] = {};
+        CHECK(fread(head, 1, sizeof(head) - 1, kept) == sizeof(head) - 1);
+        CHECK(strncmp(head, "# va-history format=1", 21) == 0);
+        fclose(kept);
+    }
     remove("va_history_test.csv");
+
+    // Dump-gap loss: events appended between two dumps and overwritten in the ring before the
+    // second dump (a stall with no report longer than the ring) are counted in the second dump's
+    // meta, not silently absent. Exactly capacity+2 appends (register+unregister cycles) after a
+    // dump overwrite exactly 2 events no dump ever emitted.
+    {
+        void* gap_block = VirtualAlloc(nullptr, PAGE, MEM_COMMIT, PAGE_READWRITE);
+        CHECK(gap_block != nullptr);
+        if (gap_block) {
+            VaMetaCapture before = {};
+            CHECK(mem_va_history_dump_csv(on_va_meta_line, &before) != 0);
+            u64 prev_newest = 0;
+            CHECK(va_meta_u64(before.meta, "newest_seq=", &prev_newest) && prev_newest != 0);
+            for (u64 i = 0; i < MEM_VA_HISTORY_CAPACITY / 2 + 1; i++) {
+                CHECK(mem_audit_register_range(gap_block, PAGE, MEM_AUDIT_D3D_HEAP));
+                CHECK(mem_audit_unregister_range(gap_block));
+            }
+            VaMetaCapture after = {};
+            CHECK(mem_va_history_dump_csv(on_va_meta_line, &after) == MEM_VA_HISTORY_CAPACITY);
+            u64 lost = 0, ring_overwritten = 0, newest_after = 0;
+            CHECK(va_meta_u64(after.meta, "lost_since_previous_dump=", &lost) && lost == 2);
+            CHECK(va_meta_u64(after.meta, "newest_seq=", &newest_after) &&
+                  newest_after == prev_newest + MEM_VA_HISTORY_CAPACITY + 2);
+            CHECK(va_meta_u64(after.meta, "ring_overwritten=", &ring_overwritten) &&
+                  ring_overwritten == newest_after - MEM_VA_HISTORY_CAPACITY);
+            VirtualFree(gap_block, 0, MEM_RELEASE);
+        }
+    }
 
     // Ring wrap (last, on purpose: it floods the history for later tests, which never look up).
     void* wrap_block = VirtualAlloc(nullptr, PAGE, MEM_COMMIT, PAGE_READWRITE);
@@ -352,6 +444,22 @@ static void test_va_history() {
                         prev_gen = ev->generation;
                     }
                     iterations++;
+                    // Snapshot consistency under the same wrap race: every seq in the dump's
+                    // snapshot span is emitted or counted as a hole (rows + holes == span), and
+                    // the trailer's rows_emitted agrees with the returned count.
+                    if (iterations % 4 == 3) {
+                        VaMetaCapture meta = {};
+                        u64 rows = mem_va_history_dump_csv(on_va_meta_line, &meta);
+                        u64 snap_rows = 0, hole_count = 0, snap_oldest = 0, snap_newest = 0;
+                        bool consistent =
+                            va_meta_u64(meta.meta, "rows_emitted=", &snap_rows) && snap_rows == rows &&
+                            va_meta_u64(meta.meta, "holes=", &hole_count) &&
+                            va_meta_u64(meta.meta, "oldest_seq=", &snap_oldest) && snap_oldest != 0 &&
+                            va_meta_u64(meta.meta, "newest_seq=", &snap_newest) &&
+                            snap_newest - snap_oldest + 1 == rows + hole_count;
+                        if (!consistent)
+                            failures++;
+                    }
                     if (failures != 0)
                         break;
                 }

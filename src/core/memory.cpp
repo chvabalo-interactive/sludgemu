@@ -387,33 +387,70 @@ static const char* const g_va_category_names[MEM_VA_CAT_COUNT] = {
 static const char* const g_va_action_names[MEM_VA_ACTION_COUNT] = {
     "reserve", "commit", "decommit", "release", "map", "unmap", "backed",
 };
+// Newest seq handed to a completed dump_csv. The gap between it and the next dump's oldest retained
+// seq measures events appended after the previous dump and overwritten in the ring before any dump
+// could emit them (e.g. a submission stall longer than the ring): those lifetimes are unrecoverable,
+// and the dump meta reports the count instead of silently omitting them. Updated only at the end of a
+// dump (write_csv rolls it back when its file/replace fails so a failed dump cannot hide that loss).
+static volatile LONG64 g_va_last_dump_newest_seq;
+// Single-writer guard for write_csv (the audit report is already single-reporter; this keeps two
+// direct callers from sharing the temp file). Try-only: a concurrent dump is skipped (false).
+static volatile long g_va_dump_writing;
 
 u64 mem_va_history_dump_csv(MemVaHistoryEmit emit, void* ctx) {
     if (!emit)
         return 0;
+    // Snapshot instant, captured BEFORE the seq snapshot below: an append excluded from this dump
+    // claimed its seq after the snapshot counter read, hence reads its timestamp after this time,
+    // so no excluded event hides inside the provable interval [.., snapshot_time]. Queries at/before
+    // it may resolve from retained rows even when they postdate the newest retained event; queries
+    // after it are unknown to this dump (later appends are counted as events_after_snapshot).
+    u64 snapshot_time = mem_va_history_time_now();
     MemVaHistoryInfo info;
     mem_va_history_info(&info);
+    u64 prev_dump_newest = (u64)InterlockedAdd64(&g_va_last_dump_newest_seq, 0);
+    u64 ring_overwritten = info.newest_seq > info.capacity ? info.newest_seq - info.capacity : 0;
+    u64 lost_since_previous_dump =
+        info.oldest_seq > prev_dump_newest + 1 ? info.oldest_seq - 1 - prev_dump_newest : 0;
     char line[256];
     _snprintf_s(line, sizeof(line), _TRUNCATE,
                 "# va-history format=1 capacity=%llu events_appended=%llu oldest_seq=%llu "
-                "newest_seq=%llu truncated=%d time_unit=filetime100ns qpc_freq=%llu boot_qpc=%llu "
+                "newest_seq=%llu truncated=%d ring_overwritten=%llu lost_since_previous_dump=%llu "
+                "snapshot_time_filetime100ns=%llu "
+                "time_unit=filetime100ns qpc_freq=%llu boot_qpc=%llu "
                 "boot_filetime100ns=%llu\n",
                 info.capacity, info.events_appended, info.oldest_seq, info.newest_seq,
-                info.truncated ? 1 : 0, g_va_clock_freq, g_va_anchor_qpc, g_va_anchor_filetime100ns);
+                info.truncated ? 1 : 0, ring_overwritten, lost_since_previous_dump, snapshot_time,
+                g_va_clock_freq, g_va_anchor_qpc, g_va_anchor_filetime100ns);
     emit(ctx, line);
     emit(ctx, "seq,time_filetime100ns,generation,base,size,category,action,flags\n");
-    u64 emitted = 0;
+    u64 emitted = 0, holes = 0, first_emitted = 0, last_emitted = 0;
     for (u64 seq = info.oldest_seq; seq && seq <= info.newest_seq; seq++) {
         MemVaEvent ev;
-        if (!mem_va_slot_copy(seq, &ev))
+        if (!mem_va_slot_copy(seq, &ev)) {
+            holes++; // overwritten/torn while this dump raced appends: counted, never guessed
             continue;
+        }
         _snprintf_s(line, sizeof(line), _TRUNCATE, "%llu,%llu,%llu,0x%llx,0x%llx,%s,%s,0x%x\n", ev.seq,
                     ev.time_filetime100ns, ev.generation, ev.base, ev.size,
                     ev.category < MEM_VA_CAT_COUNT ? g_va_category_names[ev.category] : "other",
                     ev.action < MEM_VA_ACTION_COUNT ? g_va_action_names[ev.action] : "unknown", ev.flags);
         emit(ctx, line);
+        if (!emitted)
+            first_emitted = ev.seq;
+        last_emitted = ev.seq;
         emitted++;
     }
+    // Trailer: emitted + holes is exactly the snapshot span [oldest_seq, newest_seq], and
+    // events_after_snapshot counts appends that landed during (and are excluded from) this dump.
+    u64 newest_at_end = (u64)InterlockedAdd64(&g_va_next_seq, 0);
+    u64 after_snapshot = newest_at_end > info.newest_seq ? newest_at_end - info.newest_seq : 0;
+    _snprintf_s(line, sizeof(line), _TRUNCATE,
+                "# va-history-end rows_emitted=%llu first_emitted_seq=%llu last_emitted_seq=%llu "
+                "holes=%llu events_after_snapshot=%llu newest_seq_at_end=%llu\n",
+                emitted, first_emitted, last_emitted, holes, after_snapshot, newest_at_end);
+    emit(ctx, line);
+    InterlockedExchange64(&g_va_last_dump_newest_seq, (LONG64)info.newest_seq);
     return emitted;
 }
 
@@ -424,12 +461,42 @@ static void mem_va_dump_line(void* ctx, const char* line) {
 bool mem_va_history_write_csv(const char* path) {
     if (!path || !path[0])
         return false;
-    FILE* f = nullptr;
-    if (fopen_s(&f, path, "w") != 0 || !f)
+    if (InterlockedCompareExchange(&g_va_dump_writing, 1, 0))
+        return false; // another dump is writing: skip rather than share/truncate its temp
+    // Write to "<path>.tmp" in the same directory and rename over `path`: a reader (or a crash)
+    // sees either the previous complete dump or the new one, never a half-truncated rewrite.
+    // Any failure removes the temp and leaves the previous dump byte-for-byte intact.
+    char tmp_path[1024];
+    bool ok = false;
+    bool dumped = false;
+    LONG64 prev_dump_newest = InterlockedAdd64(&g_va_last_dump_newest_seq, 0);
+    char* tmp = nullptr;
+    // Explicit length guard: "<path>.tmp" must fit whole (no silent truncation to a wrong temp).
+    if (strlen(path) + 4 >= sizeof(tmp_path)) {
+        InterlockedExchange(&g_va_dump_writing, 0);
         return false;
-    mem_va_history_dump_csv(mem_va_dump_line, f);
-    fclose(f);
-    return true;
+    }
+    int tmp_len = _snprintf_s(tmp_path, sizeof(tmp_path), _TRUNCATE, "%s.tmp", path);
+    FILE* f = nullptr;
+    if (tmp_len >= 0 && fopen_s(&f, tmp_path, "w") == 0 && f) {
+        tmp = tmp_path;
+        mem_va_history_dump_csv(mem_va_dump_line, f);
+        dumped = true;
+        bool flushed = !ferror(f) && fflush(f) == 0;
+        if (fclose(f) != 0)
+            flushed = false;
+        f = nullptr;
+        if (flushed && MoveFileExA(tmp_path, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+            ok = true;
+    }
+    if (!ok) {
+        if (tmp)
+            remove(tmp); // only a temp this call created; never the destination
+        if (dumped)
+            InterlockedExchange64(&g_va_last_dump_newest_seq, prev_dump_newest);
+    }
+    InterlockedExchange(&g_va_dump_writing, 0);
+    return ok;
 }
 
 u32 mem_audit_classify(const void* addr) {

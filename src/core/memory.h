@@ -245,16 +245,35 @@ struct MemVaHistoryInfo {
 void mem_va_history_info(MemVaHistoryInfo* out);
 // Copies retained events, oldest first, into a caller buffer (up to `capacity`); returns the count
 // copied and, when non-null, the seq of the first copied event. Events being overwritten while a
-// dump races appends are skipped by seq validation.
+// dump races appends are skipped by seq validation. When `capacity` is smaller than the retained
+// count the OLDEST retained events are copied and the newest retained ones are omitted (compare
+// `first_seq` against mem_va_history_info to tell).
 u64 mem_va_history_copy(MemVaEvent* out, u64 capacity, u64* first_seq);
 
 // Emits the retained history as CSV (comment meta lines, header, one row per event, oldest first)
 // through `emit`. Returns the number of event rows emitted. tools/correlate_va_history.py reads
-// this format and resolves WPA Hard Faults rows against it.
+// this format and resolves WPA Hard Faults rows against it. The dump is a snapshot
+// [oldest_seq, newest_seq] taken at emit start: the header meta additionally reports
+// ring_overwritten (events already overwritten before the snapshot window) and
+// lost_since_previous_dump (events appended after the previous completed dump and overwritten
+// before this one -- e.g. a submission stall with no report longer than the ring; those lifetimes
+// are unrecoverable and are counted rather than silently omitted). The header also carries
+// snapshot_time_filetime100ns, the dump's provable end: queries at/before it may resolve from
+// retained rows even when they postdate the newest retained event, and queries after it are
+// unknown to this dump. A "# va-history-end" trailer
+// reports rows_emitted/first/last emitted seq, holes (snapshot seqs overwritten or torn while the
+// dump raced appends; rows_emitted + holes is exactly the snapshot span), and
+// events_after_snapshot (appends during the dump, excluded from it). A completed dump_csv counts
+// as the previous dump for the next dump's lost_since_previous_dump.
 typedef void (*MemVaHistoryEmit)(void* ctx, const char* line);
 u64 mem_va_history_dump_csv(MemVaHistoryEmit emit, void* ctx);
-// Writes the CSV dump to `path` (overwritten). Explicit diagnostic call only: the audit report
-// invokes it when SLUDGE_VA_HISTORY_DUMP names a path, otherwise nothing touches the filesystem.
+// Writes the CSV dump to `path`, replacing any previous dump atomically: the dump is written to
+// "<path>.tmp" in the same directory and renamed over `path`, so a reader or a crash sees the
+// previous complete dump or the new one, never a half-truncated rewrite; on any failure the temp
+// is removed, the previous dump is left intact, and false is returned (a concurrent call also
+// returns false immediately instead of sharing the temp). Explicit diagnostic call only: the
+// audit report invokes it when SLUDGE_VA_HISTORY_DUMP names a path, otherwise nothing touches
+// the filesystem.
 bool mem_va_history_write_csv(const char* path);
 
 // Virtual ranges ------------------------------------------------------------------------------

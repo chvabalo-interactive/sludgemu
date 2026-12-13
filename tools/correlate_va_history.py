@@ -21,15 +21,28 @@ Output CSV (stdout, or --out FILE) is the WPA input with extra columns:
     va_candidates     for AMBIGUOUS: "gen:category:0xbase+0xsize@<start>..<end>;..." per candidate
     va_detail         notes (truncated start, history truncation, time-base problems)
 
-Resolution semantics (mirrored by mem_va_history_lookup in core/memory):
-a lifetime covers an address at time T when its RESERVE time is <= T < its
-RELEASE time (start inclusive, release exclusive; section ranges and other
-lifetimes without a retained RESERVE are derived from their first retained
-event and flagged start_truncated). COMMIT/DECOMMIT/MAP/UNMAP/BACKED events
-only refine the reported state inside a lifetime. Two lifetimes covering the
-same address at T resolve as AMBIGUOUS, never a guess. When the bounded ring
-has wrapped (history meta truncated=1) and T precedes the oldest retained
-event, the answer is UNKNOWN_TRUNCATED: the covering RESERVE may be gone.
+Resolution semantics (mirrored by mem_va_history_lookup in core/memory, but
+stricter offline): a lifetime covers an address at time T when its RESERVE
+time is <= T < its RELEASE time (start inclusive, release exclusive).
+COMMIT/DECOMMIT/MAP/UNMAP/BACKED events only refine the reported state inside
+a lifetime. Two lifetimes covering the same address at T resolve as
+AMBIGUOUS, never a guess. FOUND/NONE are only reported inside intervals the
+dump provably retained; anything else is UNKNOWN_TRUNCATED, never a guess:
+  * T before the oldest retained event when pre-window history is missing
+    (meta truncated=1, ring_overwritten>0, lost_since_previous_dump>0, or
+    events_appended exceeding the retained rows): the covering RESERVE may
+    be gone.
+  * T after the provable end of the dump -- the meta
+    snapshot_time_filetime100ns when present, else the newest retained
+    event time (older dumps): events after the snapshot (see trailer
+    events_after_snapshot) are not in this file.
+  * A missing seq (hole) at or before T -- detected from seq gaps between
+    retained rows, snapshot head/tail seqs that were not retained, or a
+    trailer holes count exceeding the accounted gaps: the missing event
+    could be a RESERVE/RELEASE/state event for this address.
+  * A lifetime whose RESERVE was not retained (orphan, derived from its
+    first retained event): its start is unprovable, so it never resolves
+    FOUND here (detail start_truncated).
 
 Timestamp handling: history times are FILETIME in 100 ns units since 1601.
 WPA timestamps are converted to that unit per --time-unit (default auto):
@@ -107,7 +120,11 @@ class Lifetime:
         self.events = [ev]
 
     def covers_time(self, t):
-        if self.start_time is not None and self.start_time > t:
+        if self.orphan:
+            # Reserve lost: provable only from the first retained event onward.
+            if self.events and t < self.events[0]["time"]:
+                return False
+        elif self.start_time is not None and self.start_time > t:
             return False
         if self.end_time is not None and t >= self.end_time:
             return False
@@ -190,26 +207,103 @@ class Resolver:
     def __init__(self, meta, lifetimes, events):
         self.meta = meta
         self._lifetimes = lifetimes
-        appended = int(meta.get("events_appended", len(events) or 0))
-        self.truncated = meta.get("truncated", "0") == "1" or appended > len(events)
+        self._events = events
+
+        def meta_int(name, default=None):
+            if name not in meta:
+                return default
+            try:
+                return int(meta[name])
+            except (TypeError, ValueError):
+                return default
+
+        appended = meta_int("events_appended", len(events) or 0)
+        if appended is None:
+            appended = len(events)
+        self.appended = appended
+        self.ring_overwritten = meta_int("ring_overwritten", 0) or 0
+        self.lost_since_previous_dump = meta_int("lost_since_previous_dump", 0) or 0
+        self.holes_meta = meta_int("holes", 0) or 0
+        self.events_after_snapshot = meta_int("events_after_snapshot", 0) or 0
+        # Pre-window loss: events before the retained window may be missing entirely.
+        self.truncated = (
+            meta.get("truncated", "0") == "1"
+            or appended > len(events)
+            or self.ring_overwritten > 0
+            or self.lost_since_previous_dump > 0
+        )
         self.oldest_time = events[0]["time"] if events else None
+        self.newest_time = events[-1]["time"] if events else None
+        # Provable end of this dump: its snapshot instant when recorded, else the newest
+        # retained event (conservative fallback for dumps predating snapshot_time).
+        snapshot_time = meta_int("snapshot_time_filetime100ns")
+        self.provably_until = snapshot_time if snapshot_time is not None else self.newest_time
+        # Missing seqs inside the snapshot span [oldest_seq, newest_seq]: seq gaps between
+        # retained rows (time bracket [prev_time, next_time]), plus snapshot head/tail seqs
+        # that were not retained. Trailer holes beyond the accounted gaps are unaccounted.
+        self.gaps = []
+        self.head_missing = False
+        self.tail_missing = False
+        self.unaccounted_holes = False
+        if events:
+            accounted = 0
+            for prev, cur in zip(events, events[1:]):
+                if cur["seq"] > prev["seq"] + 1:
+                    self.gaps.append((prev["time"], cur["time"]))
+                    accounted += cur["seq"] - prev["seq"] - 1
+            snap_oldest = meta_int("oldest_seq")
+            snap_newest = meta_int("newest_seq")
+            if snap_oldest is not None and events[0]["seq"] > snap_oldest:
+                self.head_missing = True
+                accounted += events[0]["seq"] - snap_oldest
+            if snap_newest is not None and events[-1]["seq"] < snap_newest:
+                self.tail_missing = True
+                accounted += snap_newest - events[-1]["seq"]
+            self.unaccounted_holes = self.holes_meta > accounted
+            if self.head_missing:
+                self.truncated = True
+
+    def _missing_at_or_before(self, t):
+        """True when a missing seq could carry an event at or before t (unknown time in its bracket)."""
+        if self.unaccounted_holes or self.head_missing:
+            return True
+        for lo_time, _hi_time in self.gaps:
+            if lo_time <= t:
+                return True
+        if self.tail_missing and self.newest_time is not None and self.newest_time <= t:
+            return True
+        return False
 
     def resolve(self, addr, t):
         """Return (status, lifetime-or-None, candidates, detail-notes)."""
         notes = []
+        if not self._events:
+            if (self.truncated or self.appended > 0 or self.holes_meta > 0
+                    or self.events_after_snapshot > 0):
+                return "UNKNOWN_TRUNCATED", None, [], ["history_no_retained_events_but_loss_recorded"]
+            return "NONE", None, [], notes
         found = [lt for lt in self._lifetimes
                  if lt.base <= addr < lt.base + lt.size and lt.covers_time(t)]
-        # An orphan lifetime (reserve lost to ring wrap) is only evidence from its
-        # first retained event onward; before the oldest retained event nothing
+        # After the dump's provable end (snapshot instant / newest retained event): later
+        # events -- including any RESERVE/RELEASE for a covering lifetime -- are not in
+        # this file, so neither FOUND nor NONE is provable.
+        if self.provably_until is not None and t > self.provably_until:
+            return "UNKNOWN_TRUNCATED", None, found, ["after_history_snapshot"]
+        # Before the oldest retained event with pre-window history missing, nothing
         # retained can prove or disprove ownership.
-        if self.truncated and self.oldest_time is not None and t < self.oldest_time:
+        if self.truncated and t < self.oldest_time:
             return "UNKNOWN_TRUNCATED", None, found, ["history_truncated_before_query"]
+        # A missing seq at or before t could be this address's RESERVE/RELEASE/state.
+        if self._missing_at_or_before(t):
+            return "UNKNOWN_TRUNCATED", None, found, ["history_gap_before_query"]
         if len(found) > 1:
             return "AMBIGUOUS", found[0], found, notes
         if len(found) == 1:
             lt = found[0]
             if lt.orphan:
-                notes.append("start_truncated")
+                # Reserve lost: the lifetime provably existed from its first retained
+                # event, but its interval start is unprovable -- never FOUND offline.
+                return "UNKNOWN_TRUNCATED", None, found, ["start_truncated"]
             if self.truncated:
                 notes.append("history_wrapped")
             return "FOUND", lt, found, notes

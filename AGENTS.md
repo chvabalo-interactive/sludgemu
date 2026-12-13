@@ -92,15 +92,26 @@ For high-risk changes (resource lifetime, synchronization, memory reclamation, s
     (`mem_va_append`); per-lifetime generations; FILETIME-100ns times from a QPC anchor taken in
     `mem_init`. The 10 s audit report (`mem_audit_report_if_due`, submit-driven cadence) logs
     `audit va-history: events_appended=... oldest_seq=... newest_seq=... truncated=... capacity=16384`
-    and, when the `SLUDGE_VA_HISTORY_DUMP` env var names a path, rewrites that CSV on each report.
+    and, when the `SLUDGE_VA_HISTORY_DUMP` env var names a path, atomically replaces that CSV on
+    each report (temp file + rename, below).
 -   **Ring limits are evidence limits.** The ring keeps only the newest 16,384 events;
-   `truncated=1` means pre-ring history is gone. Never resolve a fault before
-   `oldest_time` on a wrapped ring: the answer is `UNKNOWN_TRUNCATED`, not NONE.
-   Consumption in a real title run is unmeasured; check the 10 s
-   `events_appended` progression in the same run's log before trusting early faults.
--   **Dump safety.** The CSV rewrite truncates in place and is not atomic; a crash
-   mid-write destroys the previous dump, and events after the last report are lost.
-   Copy the CSV to a run-unique name outside the source tree immediately after the run.
+    `truncated=1` means pre-ring history is gone. Never resolve a fault before
+    `oldest_time` on a wrapped ring: the answer is `UNKNOWN_TRUNCATED`, not NONE.
+    The same applies inside/after the retained window wherever the dump meta/trailer records
+    loss (`ring_overwritten`, `lost_since_previous_dump`, trailer `holes`): the correlator
+    resolves FOUND/NONE only inside provably retained intervals and reports
+    `UNKNOWN_TRUNCATED` for faults before the window, at/after a missing seq, in a lifetime
+    whose reserve was overwritten, or after `snapshot_time_filetime100ns`.
+    Consumption in a real title run is unmeasured; check the 10 s
+    `events_appended` progression in the same run's log before trusting early faults.
+-   **Dump safety.** The CSV is written to `<path>.tmp` in the same directory and renamed over
+    `<path>`, so a crash or reader sees the previous complete dump or the new one, never a
+    half-written file; a failed write leaves the previous dump intact. Each successful report
+    still replaces the previous snapshot, and events after the last report are lost — copy the
+    CSV to a run-unique name outside the source tree immediately after the run. The header meta
+    (`events_appended`, `truncated`, `ring_overwritten`, `lost_since_previous_dump`,
+    `snapshot_time_filetime100ns`) and `# va-history-end` trailer (`rows_emitted`, `holes`,
+    `events_after_snapshot`) state exactly what the file provably contains.
 -   **Clock.** Tracker times are FILETIME-100ns derived from QPC deltas against a
    wall-clock anchor sampled once in `mem_init` (CSV meta `boot_qpc` /
    `boot_filetime100ns` are that mem_init anchor, not OS boot). Anchor pairing error
@@ -109,9 +120,12 @@ For high-risk changes (resource lifetime, synchronization, memory reclamation, s
    their COMMIT events) in both clocks before correlating.
 -   **VA correlation workflow.** Export per-row hard faults (VA plus timestamp) for the
    title pid, then run the correlator with the history CSV and the hard-fault CSV
-   as its two positional arguments, stating the timebase explicitly.
-   Statuses are FOUND, NONE, AMBIGUOUS, UNKNOWN_TRUNCATED, UNKNOWN_TIMEBASE.
-   NONE/UNKNOWN rows are absence of evidence, never an attribution. Relative
+    as its two positional arguments, stating the timebase explicitly.
+    Statuses are FOUND, NONE, AMBIGUOUS, UNKNOWN_TRUNCATED, UNKNOWN_TIMEBASE.
+    FOUND/NONE are reported only inside provably retained intervals (complete seq span, at/before
+    `snapshot_time_filetime100ns`, reserve retained); holes, pre-window loss, overwritten
+    reserves, and post-snapshot queries are UNKNOWN_TRUNCATED.
+    NONE/UNKNOWN rows are absence of evidence, never an attribution. Relative
    WPA/ETW-MCP timestamps (s/ms/us/ns since trace start; ETW MCP uses
    trace-relative Nanoseconds) require the trace-start FILETIME-100ns
    (`--trace-start-filetime100ns`, from the ETL header Start time UTC);
@@ -140,8 +154,9 @@ For high-risk changes (resource lifetime, synchronization, memory reclamation, s
    (targeted providers, stack scoping, larger buffers, separate disk, marks).
    Label each accordingly in reports; never present a recommendation as run.
 -   **Evidence requirements.** A memory claim needs: the exact artifact opened
-   (ETL/CSV/log), pid and trace-relative windows, lost-event counts, the VA
-   dump meta (`truncated`, `events_appended`), the hard-fault export header and
+   (ETL/CSV/log), pid and trace-relative windows, lost-event counts, the VA dump meta (`truncated`, `events_appended`, `ring_overwritten`,
+    `lost_since_previous_dump`, `snapshot_time_filetime100ns`, trailer `holes` /
+    `events_after_snapshot`), the hard-fault export header and
    stated timebase, and the anchor sanity check. Keep captures outside the
    source tree in dated `pix-analysis` run folders, as with prior runs.
    End-to-end VA correlation against a real hard-fault export and a real
