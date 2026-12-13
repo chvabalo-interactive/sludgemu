@@ -160,6 +160,11 @@ IrModule* ir_create();
 void ir_destroy(IrModule* m);
 // Empties the module for the next program, keeping its pools' memory.
 void ir_reset(IrModule* m);
+// Frees every pool's capacity (what ir_reset keeps), allocating nothing, and returns the capacity
+// freed (counted in the same pass). The module must be ir_reset before reuse (the next translation
+// always does); destroying or releasing again after this is safe and returns 0. For a worker going
+// idle, so a finished program's high-water pools do not stay committed for the process's life.
+u64 ir_release_pools(IrModule* m);
 // The first building error (wrong operand types, an instruction after a terminator, ...), or nullptr.
 // Building goes on after one (results are undef), so a front end can check once at the end.
 const char* ir_error(const IrModule* m);

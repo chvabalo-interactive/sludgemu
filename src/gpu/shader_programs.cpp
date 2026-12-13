@@ -71,6 +71,7 @@ struct Worker {
     SRWLOCK lock;
     u32 ticket; // counts the jobs started; with the index it names the running job (job_token)
     bool busy;
+    bool ir_populated; // own thread only: the IR pools hold a translated program
 };
 
 // Requested work: what a draw or dispatch waits for, or a program a waiting thread needs, in the order
@@ -87,6 +88,7 @@ static ShaderSchedule g_schedule;
 static u32 g_worker_count;
 static u32 g_active;            // workers running a job (under g_job_lock)
 static u64 g_compile_in_flight; // the estimated memory of the compiles running (under g_job_lock)
+static volatile LONG64 g_ir_released_bytes; // IR pool capacity released at worker idle transitions
 static bool g_ready;
 
 // The title's waits (gpu/shader_schedule.h has the budget) and GPU work held back for pipelines being
@@ -1046,6 +1048,7 @@ static DxilBuild build_dxil(Worker& w, const ShaderProgram* p, TranslatedShader*
         u64 t0 = prof_now_qpc();
         bool ok = shader_translate_ir(p->code, p->code_size, p->info, g_target, w.ir, w.ir_desc, t);
         prof_record(PROF_SHADER_IR_LIFT, prof_qpc_to_us(prof_now_qpc() - t0), p->key, "shader", "ir_lift");
+        w.ir_populated = true;
         if (!ok) {
             note_fallback(p, "IR front end", t->error);
             return DXIL_REFUSED;
@@ -1215,6 +1218,7 @@ static void report_drained(const LARGE_INTEGER& start) {
     ReleaseSRWLockExclusive(&g_job_lock);
     if (!report)
         return;
+    u64 ir_released = (u64)InterlockedExchange64(&g_ir_released_bytes, 0);
     LARGE_INTEGER now, frequency;
     QueryPerformanceCounter(&now);
     QueryPerformanceFrequency(&frequency);
@@ -1222,10 +1226,10 @@ static void report_drained(const LARGE_INTEGER& start) {
           "shader queue drained (busy %.1f s): %ld programs since the last report; in all %ld from the disk "
           "cache, %ld translated (%ld written as DXIL directly, %ld through HLSL after the DXIL path refused "
           "them), %ld failed; %ld compiles waited for memory, at most %llu MiB of compiles estimated at "
-          "once; %ld DXIL payloads shared (%ld KiB not duplicated)",
+          "once; %ld DXIL payloads shared (%ld KiB not duplicated); %llu MiB of IR pools released at idle",
           (f64)(now.QuadPart - start.QuadPart) / (f64)frequency.QuadPart, since, cached, built, g_stats.dxil,
           g_stats.fallbacks, failed, compile_waits, (unsigned long long)(compile_peak >> 20),
-          g_stats.interned, g_stats.interned_bytes);
+          g_stats.interned, g_stats.interned_bytes, (unsigned long long)(ir_released >> 20));
     // Bounded retained DXIL: at most every 15 s, let go of stored payloads idle for 30 s
     // (variant creation reloads them from the disk cache under binary_lock).
     static volatile LONG64 last_shrink_ms = 0;
@@ -1247,8 +1251,23 @@ static DWORD WINAPI worker_main(void* param) {
         ShaderPick pick;
         // Compiles waiting for memory are looked at again now and then: commit other processes and
         // the title give back wakes no one.
-        while ((pick = take_job(&job)) == PICK_NOTHING)
+        while ((pick = take_job(&job)) == PICK_NOTHING) {
+            if (w.ir_populated) {
+                // This worker is about to sleep (or keep waiting out a compiles backlog). Let go of
+                // its IR pools, used only by this thread inside jobs. Unlocked before the release,
+                // then the pick is rechecked under the lock, so a job queued meanwhile is taken
+                // here instead of slept through; the flag clears, so a later empty wake cannot
+                // release again.
+                ReleaseSRWLockExclusive(&g_job_lock);
+                u64 released = ir_release_pools(w.ir);
+                w.ir_populated = false;
+                if (released)
+                    InterlockedAdd64(&g_ir_released_bytes, (LONG64)released);
+                AcquireSRWLockExclusive(&g_job_lock);
+                continue;
+            }
             SleepConditionVariableSRW(&g_job_ready, &g_job_lock, g_compiles.count ? 500 : INFINITE, 0);
+        }
         g_active++;
         // Queuing wakes one thread, and the end of a job brings back only the thread that ran it: one
         // that finds more work than its own wakes the next.

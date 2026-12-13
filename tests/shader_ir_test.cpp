@@ -1957,6 +1957,52 @@ static void measure_speed(u32 straight, u64 seed, const char* what) {
     CHECK(best_build + best_opt < 5.0); // the target is well under 2 ms; this only catches regressions
 }
 
+static void test_pool_release() {
+    IrModule* m = g_m;
+    auto build = [&]() {
+        begin(m);
+        IrVal acc = thread_id(m, 0);
+        for (u32 i = 1; i <= 8192; i++)
+            acc = ir_binop(m, IR_ADD, acc, i32c(i));
+        CHECK(acc != IR_NONE);
+        IrBlock then_b = ir_block(m), else_b = ir_block(m), join = ir_block(m);
+        ir_cbr(m, ir_icmp(m, IR_ICMP_NE, acc, i32c(0)), then_b, else_b);
+        ir_seal(m, then_b);
+        ir_seal(m, else_b);
+        ir_set_block(m, then_b);
+        ir_br(m, join);
+        ir_set_block(m, else_b);
+        ir_br(m, join);
+        ir_seal(m, join);
+        ir_set_block(m, join);
+        ir_ret(m);
+    };
+    ir_release_pools(m); // both arms start from empty, whatever earlier tests populated
+    build();
+    CHECK(verifies(m));
+    ir_optimize(m);
+    CHECK(verifies(m));
+    Text before;
+    ir_dump(m, &before);
+    ir_reset(m); // capacities survive reset: the release below measures exactly what reset retained
+    u64 released1 = ir_release_pools(m);
+    CHECK(released1 != 0);
+    CHECK(ir_release_pools(m) == 0);
+    build();
+    CHECK(verifies(m));
+    ir_optimize(m);
+    CHECK(verifies(m));
+    Text after;
+    ir_dump(m, &after);
+    CHECK(before.data && after.data && !strcmp(before.data, after.data));
+    u64 released2 = ir_release_pools(m);
+    CHECK(released2 == released1);
+    printf("IR pool release: identical workload retained %llu bytes across ir_reset, rebuilt released %llu bytes\n",
+           (unsigned long long)released1, (unsigned long long)released2);
+    before.release();
+    after.release();
+}
+
 static void test_speed() {
     measure_speed(90, 0x57A1647ull, "straight");
     measure_speed(0, 0xFA57C0DEull, "branchy");
@@ -1978,6 +2024,7 @@ void test_shader_ir() {
     test_dump();
     test_random_programs();
     test_cfg_cleanup();
+    test_pool_release();
     test_speed();
     ir_destroy(g_m);
     g_m = nullptr;

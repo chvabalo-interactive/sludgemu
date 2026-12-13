@@ -700,35 +700,52 @@ static void release_dominators(Dominators& d) {
     d.stack.release();
 }
 
-void ir_destroy(IrModule* m) {
+static u64 release_module_pools(IrModule* m) {
     if (!m)
-        return;
+        return 0;
+    u64 bytes = 0;
+    auto release = [&](auto& a) {
+        bytes += (u64)a.capacity * (u64)sizeof(a.data[0]);
+        a.release();
+    };
     for (u32 i = 0; i < m->blocks_initialized; i++) {
-        m->blocks.data[i].phis.release();
-        m->blocks.data[i].body.release();
+        release(m->blocks.data[i].phis);
+        release(m->blocks.data[i].body);
     }
-    m->values.release();
-    m->insts.release();
-    m->operands.release();
-    m->blocks.release();
-    m->pred_links.release();
-    m->incomplete.release();
-    m->vars.release();
-    m->predicated.release();
-    m->arrays.release();
-    m->array_data.release();
-    m->defs.slots.release();
-    m->consts.slots.release();
-    m->numbered.slots.release();
-    release_dominators(m->dom);
-    m->work.release();
-    m->remap.release();
-    m->marks.release();
-    m->values_scratch.release();
-    m->blocks_scratch.release();
-    m->read_frames.release();
-    m->read_chain.release();
-    free(m);
+    release(m->values);
+    release(m->insts);
+    release(m->operands);
+    release(m->blocks);
+    release(m->pred_links);
+    release(m->incomplete);
+    release(m->vars);
+    release(m->predicated);
+    release(m->arrays);
+    release(m->array_data);
+    release(m->defs.slots);
+    m->defs.used = 0;
+    release(m->consts.slots);
+    m->consts.used = 0;
+    release(m->numbered.slots);
+    m->numbered.used = 0;
+    release(m->dom.rpo_index);
+    release(m->dom.order);
+    release(m->dom.idom);
+    release(m->dom.pre);
+    release(m->dom.post);
+    release(m->dom.first_child);
+    release(m->dom.next_sibling);
+    release(m->dom.preorder);
+    release(m->dom.stack);
+    release(m->work);
+    release(m->remap);
+    release(m->marks);
+    release(m->values_scratch);
+    release(m->blocks_scratch);
+    release(m->read_frames);
+    release(m->read_chain);
+    m->blocks_initialized = 0;
+    return bytes;
 }
 
 void ir_reset(IrModule* m) {
@@ -759,6 +776,19 @@ void ir_reset(IrModule* m) {
     Inst* none = m->insts.grow(1);
     memset(none, 0, sizeof *none);
     none->flags = INST_DEAD;
+}
+
+void ir_destroy(IrModule* m) {
+    if (!m)
+        return;
+    release_module_pools(m);
+    free(m);
+}
+
+u64 ir_release_pools(IrModule* m) {
+    // The module must be ir_reset before reuse (the next translation always does); destroying or
+    // releasing again after this is safe and returns 0.
+    return release_module_pools(m);
 }
 
 void ir_set_fast_math(IrModule* m, bool fast) {
