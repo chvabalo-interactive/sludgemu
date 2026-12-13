@@ -95,6 +95,11 @@ shadercache/
 *.pfx
 *.p12
 AGENTS.local.md
+/AGENTS.md
+va-history*.csv
+va-history*.csv.tmp
+va-correlated*.csv
+va-correlated*.csv.tmp
 
 # --- misc ---
 __pycache__/
