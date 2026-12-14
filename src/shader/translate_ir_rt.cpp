@@ -372,7 +372,10 @@ void ti_rt_feed_enter(IrTranslator& x, u32 index) {
     IrVal has = ir_var_read(m, f.has);
     IrVal instance = ir_var_read(m, f.instance);
     // The lanes fed a node run the walk; an instance node starts from the walk's base and ray as they were.
-    ir_var_write(m, x.sgpr_var[SRC_EXEC_LO], x.mask_of(has));
+    IrVal exec = x.mask_of(has);
+    ir_var_write(m, x.sgpr_var[SRC_EXEC_LO], exec);
+    if (!x.t.wave32)
+        ir_var_write(m, x.sgpr_var[SRC_EXEC_HI], exec);
     u32 node = q.feed_node - REG_VGPR(0);
     ir_var_write(m, x.vgpr_var[node][0], x.sel(has, ir_var_read(m, f.node), ti_vgpr(x, node)));
     for (u32 k = 0; k < 2; k++) {

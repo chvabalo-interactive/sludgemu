@@ -1227,6 +1227,99 @@ static void test_native_wave64(IrModule* ir, IrShaderDesc* desc, TranslatedShade
 
     check_case("w64_count_exec", k_count_exec, sizeof(k_count_exec), wave64_info(), 64);
 
+    // 4b. Native Wave64 ShortStack fed RT walk: ti_rt_feed_enter must update BOTH SRC_EXEC_LO and
+    // SRC_EXEC_HI so saving/restoring EXEC (s_mov_b64 s[20:21], exec; ...; s_mov_b64 exec, s[20:21])
+    // inside the fed block does not merge stale pre-loop SRC_EXEC_HI into lanes 32..63 via ti_lane_half.
+    static const u32 k_w64_rt_feed[] = {
+        0x34040082, // v_lshlrev_b32_e32 v2, 2, v0
+        0xbe830380, // s_mov_b32 s3, 0
+        0xf4080301,
+        0xfa000020, // s_load_dwordx4 s[12:15], s[2:3], 0x20 (TLAS descriptor)
+        0xbf8cc07f, // s_waitcnt lgkmcnt(0)
+        0x9090880c, // s_lshr_b64 s[16:17], s[12:13], 8 (TLAS address >> 8)
+        0xbeac0380, // s_mov_b32 s44, 0
+        0xbead0b81, // s_brev_b32 s45, 1
+        0xbeae03c1, // s_mov_b32 s46, -1
+        0xbeaf03ff,
+        0x890003ff, // s_mov_b32 s47, 0x890003ff
+        0x7e1c02f2, // v_mov_b32_e32 v14, 1.0 (tmax)
+        0x7e1e0280, // v_mov_b32_e32 v15, 0 (origin.x)
+        0x7e200280, // v_mov_b32_e32 v16, 0 (origin.y)
+        0x7e220280, // v_mov_b32_e32 v17, 0 (origin.z)
+        0x7e2402f2, // v_mov_b32_e32 v18, 1.0 (dir.x)
+        0x7e260280, // v_mov_b32_e32 v19, 0 (dir.y)
+        0x7e280280, // v_mov_b32_e32 v20, 0 (dir.z)
+        0x7e2a02f2, // v_mov_b32_e32 v21, 1.0 (inv_dir.x)
+        0x7e2c0280, // v_mov_b32_e32 v22, 0 (inv_dir.y)
+        0x7e2e0280, // v_mov_b32_e32 v23, 0 (inv_dir.z)
+        0x7e300210, // v_mov_b32_e32 v24, s16 (tlas base lo)
+        0x7e320211, // v_mov_b32_e32 v25, s17 (tlas base hi)
+        0x7e340280, // v_mov_b32_e32 v26, 0 (node ptr)
+        0x7e100280, // v_mov_b32_e32 v8, 0
+        0xbe9e047e, // s_mov_b64 s[30:31], exec
+        0x7da800b0, // v_cmpx_gt_u32_e32 exec, 48, v0
+        // header:
+        0xbf880014, // s_cbranch_execz +20 (to exit)
+        // feed_block:
+        0xd6ff000a,
+        0x00023085, // v_lshlrev_b64 v[10:11], 5, v[24:25]
+        0xd70f6a0c,
+        0x0002350a, // v_add_co_u32 v12, vcc, v10, v26
+        0xd5286a0d,
+        0x01a9010b, // v_add_co_ci_u32 v13, vcc, v11, 0, vcc
+        0xf19c9f01,
+        0x000b040c, // image_bvh64_intersect_ray v[4:7], v[12:23], s[44:47]
+        0xbe94047e, // s_mov_b64 s[20:21], exec
+        0x7dac0080, // v_cmpx_ne_u32_e32 exec, 0, v0
+        0xe0301000,
+        0x80000802, // buffer_load_dword v8, v2, s[0:3], 0 offen
+        0xbf8c3f70, // s_waitcnt vmcnt(0)
+        0xbefe0414, // s_mov_b64 exec, s[20:21]
+        0x7e125505, // v_rcp_f32_e32 v9, v5
+        0x10121304, // v_mul_f32_e32 v9, v4, v9
+        0x7c021280, // v_cmp_lt_f32_e32 vcc, 0, v9
+        0x021c130e, // v_cndmask_b32_e32 v14, v14, v9, vcc
+        0x87fe7e6a, // s_and_b64 exec, exec, vcc
+        0xbf82ffeb, // s_branch -21 (to header)
+        // exit:
+        0xbefe041e, // s_mov_b64 exec, s[30:31]
+        0x4a1c1d08, // v_add_nc_u32_e32 v14, v8, v14
+        0xe0701000,
+        0x80000e02, // buffer_store_dword v14, v2, s[0:3], 0 offen
+        END,
+    };
+    {
+        ShaderInfo rt_info = memory_info(64);
+        check_case("w64_rt_feed_exec", k_w64_rt_feed, sizeof(k_w64_rt_feed), rt_info, 64);
+        CHECK(strstr(dump->data, "rayQuery_CommitNonOpaqueTriangleHit") != nullptr);
+        // Without updating SRC_EXEC_HI in ti_rt_feed_enter, restoring s[20:21] emits ti_lane_half
+        // (icmp ult i32 <lane>, 32) to splice stale pre-loop SRC_EXEC_HI onto lanes 32..63.
+        bool has_lane_half = false;
+        for (const char* p = dump->data; p && *p;) {
+            const char* nl = strchr(p, '\n');
+            usize len = nl ? (usize)(nl - p) : strlen(p);
+            const char* cmp = strstr(p, "icmp ult i32");
+            if (cmp && (usize)(cmp - p) < len) {
+                const char* c32 = strstr(cmp, ", 32");
+                if (c32 && (usize)(c32 - p) < len && (c32[4] == '\n' || c32[4] == '\0'))
+                    has_lane_half = true;
+            }
+            p = nl ? nl + 1 : nullptr;
+        }
+        CHECK(!has_lane_half);
+        // Also verify 2-lane {32, 32} (non-fed) path translates and validates cleanly.
+        CHECK(translate_with(ir, k_w64_rt_feed, sizeof(k_w64_rt_feed), rt_info, false, desc, out, dump));
+        DxilBytes bytes = {};
+        char err[256] = {};
+        if (!dxil_from_ir(lowering, ir, desc->desc, DXIL_HASH_BYPASS, &bytes, err, sizeof(err))) {
+            printf("FAIL w64_rt_feed_exec 2x32: dxil_from_ir: %s\n", err);
+            g_failures++;
+        } else if (validator && !dxil_validate(validator, "w64_rt_feed_exec_2x32", bytes)) {
+            g_failures++;
+        }
+        bytes.release();
+    }
+
     // 5. Verify {32, 32} target still emits wave_size == 32, numthreads == 32.
     CHECK(translate(ir, k_full_exec, sizeof(k_full_exec), true, desc, out, dump));
     CHECK(desc->desc.wave_size == 32 && desc->desc.numthreads[0] == 32);
