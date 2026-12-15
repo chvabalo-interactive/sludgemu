@@ -438,12 +438,13 @@ void mem_wc_fence();
 // Copies [src, src + size) of title memory into `dst` in coalesced contiguous runs: pending unbound
 // frames read as zero without backing them, pending bound non-taken frames copy directly from physical
 // memory without backing them, unmapped bytes are zeroed when `zero_unmapped` is true (left untouched
-// otherwise), and memory locks are never held across faults or title-address reads.
-void mem_copy_mapped(u8* dst, const void* src, u64 size, bool zero_unmapped);
+// otherwise), and memory locks are never held across faults or title-address reads. With `fence = false`,
+// callers batching multiple WC copies must issue mem_wc_fence() before GPU submission.
+void mem_copy_mapped(u8* dst, const void* src, u64 size, bool zero_unmapped, bool fence = true);
 
 // 2D strided variant of mem_copy_mapped: resolves source runs across all rows in batched lock acquisitions.
 void mem_copy_mapped_2d(u8* dst, u64 dst_pitch, const void* src, u64 src_pitch, u64 row_bytes, u32 rows,
-                        bool zero_unmapped);
+                        bool zero_unmapped, bool fence = true);
 
 // Whether any page of [addr, addr + size) shows a frame that isn't bound to memory yet (see
 // mem_map_physical): nothing has written it through any address, so it reads as zero. Readers that only need its contents (texture uploads)

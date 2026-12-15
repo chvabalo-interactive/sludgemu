@@ -1,5 +1,10 @@
 // Per-subresource source selection for detiled uploads (hle/d3d12/texture_source_plan.h).
 
+#include <stdlib.h>
+#include <string.h>
+#include <windows.h>
+
+#include "core/memory.h"
 #include "hle/d3d12/texture_source_plan.h"
 #include "test.h"
 
@@ -223,10 +228,107 @@ static void test_dirty_subresource_mask() {
     CHECK(tx_dirty_subresource_mask(exts, 65, base, base + span, base, base + 0x10000) == ~0ull);
 }
 
+static void test_copy_mapped_batched_fence() {
+    // 6 MiB placeholder (96 x 64 KiB pages) exceeds the 4 MiB collect_copy_runs threshold, exercising
+    // multi-batch run collection, unmapped-gap zeroing/skipping, and unfenced WC copy + mem_wc_fence().
+    const u32 total_pages = 96;
+    const u32 gap_first = 40;
+    const u32 gap_count = 8;
+    const u32 mapped_pages = total_pages - gap_count;
+    const u64 total_bytes = (u64)total_pages * MEM_PAGE_SIZE;
+
+    MemAddressLimits limits = {0, 0, MEM_PAGE_SIZE};
+    u8* va = (u8*)mem_reserve_placeholder(
+        total_bytes, limits, MEM_RANGE_GPU | MEM_RANGE_PLACEHOLDER | MEM_RANGE_CPU_ACCESS, PAGE_READWRITE, 0);
+    CHECK(va != nullptr);
+    u64 pfns[total_pages];
+    CHECK(mem_physical_alloc(mapped_pages, pfns));
+    CHECK(mem_map_physical(va, gap_first, pfns));
+    CHECK(mem_map_physical(va + (u64)(gap_first + gap_count) * MEM_PAGE_SIZE,
+                           total_pages - (gap_first + gap_count), pfns + gap_first));
+
+    // Write deterministic per-page patterns across both mapped halves.
+    for (u32 p = 0; p < total_pages; p++) {
+        if (p >= gap_first && p < gap_first + gap_count)
+            continue;
+        u8* dst_p = va + (u64)p * MEM_PAGE_SIZE;
+        u8 tag = (u8)((p * 37u + 13u) & 0xFFu);
+        if (!tag)
+            tag = 0x5Au;
+        memset(dst_p, tag, MEM_PAGE_SIZE);
+        dst_p[0] = (u8)(p & 0xFFu);
+        dst_p[MEM_PAGE_SIZE - 1] = (u8)((p ^ 0xA5u) & 0xFFu);
+    }
+
+    u8* out = (u8*)malloc(total_bytes);
+    CHECK(out != nullptr);
+
+    // 1. 1D zero_unmapped=true, fence=false + mem_wc_fence().
+    memset(out, 0xCC, total_bytes);
+    mem_copy_mapped(out, va, total_bytes, true, false);
+    mem_wc_fence();
+    for (u32 p = 0; p < total_pages; p++) {
+        const u8* blk = out + (u64)p * MEM_PAGE_SIZE;
+        if (p >= gap_first && p < gap_first + gap_count) {
+            CHECK(blk[0] == 0 && blk[MEM_PAGE_SIZE / 2] == 0 && blk[MEM_PAGE_SIZE - 1] == 0);
+        } else {
+            u8 tag = (u8)((p * 37u + 13u) & 0xFFu);
+            if (!tag)
+                tag = 0x5Au;
+            CHECK(blk[0] == (u8)(p & 0xFFu));
+            CHECK(blk[1234] == tag);
+            CHECK(blk[MEM_PAGE_SIZE - 1] == (u8)((p ^ 0xA5u) & 0xFFu));
+        }
+    }
+
+    // 2. 1D zero_unmapped=false, fence=false + mem_wc_fence(): unmapped gap retains sentinel.
+    memset(out, 0xCC, total_bytes);
+    mem_copy_mapped(out, va, total_bytes, false, false);
+    mem_wc_fence();
+    for (u32 p = gap_first; p < gap_first + gap_count; p++) {
+        const u8* blk = out + (u64)p * MEM_PAGE_SIZE;
+        CHECK(blk[0] == 0xCC && blk[MEM_PAGE_SIZE - 1] == 0xCC);
+    }
+    CHECK(out[0] == 0 && out[(u64)(total_pages - 1) * MEM_PAGE_SIZE] == (u8)(total_pages - 1));
+
+    // 3. 2D strided copy with dst_pitch != src_pitch and row_bytes < src_pitch across mapped + gap pages.
+    const u64 src_pitch = 4096;
+    const u64 dst_pitch = 4352;
+    const u64 row_bytes = 3072;
+    const u32 rows = 800; // 800 * 4096 = 3.125 MiB, crosses gap pages 40..47 (rows 640..767)
+    u8* out2d = (u8*)malloc((usize)(rows * dst_pitch));
+    CHECK(out2d != nullptr);
+    memset(out2d, 0xEE, (usize)(rows * dst_pitch));
+    mem_copy_mapped_2d(out2d, dst_pitch, va, src_pitch, row_bytes, rows, true, false);
+    mem_wc_fence();
+    for (u32 r = 0; r < rows; r++) {
+        u32 p = (u32)(((u64)r * src_pitch) >> MEM_PAGE_SHIFT);
+        const u8* row_out = out2d + (u64)r * dst_pitch;
+        if (p >= gap_first && p < gap_first + gap_count) {
+            CHECK(row_out[0] == 0 && row_out[row_bytes - 1] == 0);
+        } else {
+            u8 tag = (u8)((p * 37u + 13u) & 0xFFu);
+            if (!tag)
+                tag = 0x5Au;
+            u64 off_in_page = ((u64)r * src_pitch) & (MEM_PAGE_SIZE - 1);
+            CHECK(row_out[0] == (off_in_page == 0 ? (u8)(p & 0xFFu) : tag));
+            CHECK(row_out[row_bytes - 1] == tag);
+        }
+        // Padding past row_bytes must remain untouched.
+        CHECK(row_out[row_bytes] == 0xEE && row_out[dst_pitch - 1] == 0xEE);
+    }
+
+    free(out2d);
+    free(out);
+    CHECK(mem_release(va));
+    mem_physical_free(mapped_pages, pfns);
+}
+
 void test_texture_source_plan() {
     test_extents();
     test_kinds();
     test_staged_packing();
     test_groups();
     test_dirty_subresource_mask();
+    test_copy_mapped_batched_fence();
 }

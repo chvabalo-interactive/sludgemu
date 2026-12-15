@@ -1,5 +1,6 @@
 #include "hle/d3d12/texture_sync.h"
 
+#include <intrin.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,6 +20,8 @@
 #include "hle/d3d12/texture_source_plan.h"
 
 struct TextureTiles;
+struct LinearPlan;
+struct AddrTemplateEntry;
 
 #define LINEAR_MIN_STRIP_SHIFT MEM_PAGE_SHIFT // 64 KiB (1 physical frame -> single-page watch fast path)
 #define LINEAR_MAX_STRIP_SHIFT 19u            // 512 KiB (up to 32 MiB across 64 strips)
@@ -34,6 +37,8 @@ struct SyncEntry {
     // How its subresources are laid out, for detiling (made at the first upload; plan order).
     ConsoleSubresourceAddressing* addressing;
     SubresourceExtent* extents; // cached console_subresource_extent() per subresource
+    AddrTemplateEntry* addr_entry; // non-owning pointer into g_addr_cache (nullptr when addressing_owned)
+    LinearPlan* lin_plan;          // lazily built layout + window cache for linear textures (owned)
     bool addressing_owned;      // true if addressing/extents were malloc'd per entry rather than cached
     TextureTiles* tiles; // reserved desktop textures: their tiles (made at the first upload)
     bool loaded;         // a load from title memory was recorded (zeros included)
@@ -46,11 +51,13 @@ struct SyncEntry {
     SyncEntry* pool_next; // freelist link when pooled
     u32 no_direct_map_epoch; // g_sync.map_epoch when plan_copy_from_title_memory failed with df=7/8
     u32 no_direct_win_gen;   // gpu_window_generation() at that failure (required for df=8 closed chunk)
+    u32 all_mapped_epoch;    // g_sync.map_epoch when [start, end) was verified all-mapped (0 = unknown)
     u32 tiles_view_first_mip; // cached view_first_mip at last clean update_tiles()
     u32 tiled_idx;            // index in g_sync.tiled_entries, or 0xFFFFFFFFu if absent
     u32 dirty_gen;            // bumped on every mark_entry_dirty_locked (pending compaction validates it)
     u8 no_direct_fail;        // 7 (scattered frames) or 8 (closed physical chunk), else 0
     bool tiles_dirty;         // true when reserved tile mappings need re-checking in update_tiles()
+    bool tiles_all_mapped;    // true when last clean update_tiles() ran with all_mapped == true
     bool tiles_any_mapped;    // cached return value of last clean update_tiles()
     bool dormant_dirty;       // placed_view parked with view_slot_refs == 0; wake-up queues full upload
     bool map_pending;         // a TEX_MARK_MAP arrived whose tile unmapping no submit has processed yet
@@ -888,11 +895,13 @@ static bool try_park_dormant_locked(SyncEntry& e) {
         return false;
     if (e.dormant_dirty) {
         e.tiles_dirty = true;
+        e.tiles_all_mapped = false;
         g_sync.stats.dormant_parked++;
         return true;
     }
     e.dormant_dirty = true;
     e.tiles_dirty = true;
+    e.tiles_all_mapped = false;
     e.dirty_gen++;
     long st = (e.loaded ? TEX_SYNC_STATE_LOADED : 0L) | TEX_SYNC_STATE_DORMANT;
     InterlockedExchange(&r->sync_state, st);
@@ -975,8 +984,10 @@ static bool mark_entry_dirty_locked(SyncEntry& e, TextureMarkReason reason = TEX
     if (e.dormant_dirty && reason != TEX_MARK_MAP)
         return false;
     e.dirty_gen++;
-    if (reason == TEX_MARK_MAP || reason == TEX_MARK_MIPS || reason == TEX_MARK_ADD)
+    if (reason == TEX_MARK_MAP || reason == TEX_MARK_MIPS || reason == TEX_MARK_ADD) {
         e.tiles_dirty = true;
+        e.tiles_all_mapped = false;
+    }
     if (reason == TEX_MARK_MAP)
         e.map_pending = true;
     if (reason != TEX_MARK_MAP)
@@ -1062,9 +1073,11 @@ static void push_entry_watches(const SyncEntry& e, u64 dirty_strips, u32* watch_
                                u32* strip_watch_count) {
     u64 size = e.end - e.start;
     if (!e.strip_count) {
-        // Device writes through another view can leave this watch intact. Query the tracker:
-        // a fault or remap may already have removed it before its notification reaches us.
-        if (e.last_mark_reason == TEX_MARK_DEV && mem_write_watch_armed((const void*)e.start, size))
+        // Device writes and placed/mip marks on already-loaded textures can leave this watch intact.
+        // Query the tracker: a fault or remap may already have removed it before its notification arrives.
+        if ((e.last_mark_reason == TEX_MARK_DEV ||
+             (e.loaded && (e.last_mark_reason == TEX_MARK_PLACED || e.last_mark_reason == TEX_MARK_MIPS))) &&
+            mem_write_watch_armed((const void*)e.start, size))
             return;
         push_watch_op(&s_watch_ops, &s_watch_ops_cap, watch_count, e.start, size);
         return;
@@ -1374,6 +1387,9 @@ TextureRemoveResult texture_sync_remove(ConsoleResource* r) {
             free(e->addressing);
             free(e->extents);
         }
+        free(e->lin_plan);
+        e->lin_plan = nullptr;
+        e->addr_entry = nullptr;
         had_tiles = e->tiles != nullptr;
         // A pending compaction batch naming this entry must never dereference its pooled storage
         // afterwards (by execution time it may serve another texture): invalidate the batch here,
@@ -2076,80 +2092,242 @@ static void note_pt_source(PtDependency* dependency, bool needs_flush) {
         *dependency = needs_flush ? PtDependency::Flush : PtDependency::Wait;
 }
 
+struct LinearMipSpec {
+    u32 subresource; // m - first_mip
+    u32 width;       // bw * block_width
+    u32 height;      // bh * block_height
+    u32 src_pitch;   // mip.pitch_bytes
+    u32 row_pitch;   // ALIGN_UP(row_bytes, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT)
+    u32 row_bytes;   // bw * bytes_per_element
+    u32 block_rows;  // bh
+    u64 src_offset;  // p.base_offset + mip.offset
+};
+
+struct LinearPlan {
+    u32 layout_gen;
+    DXGI_FORMAT desktop_fmt;
+    u16 mip_count;
+    u8 block_width;
+    u8 block_height;
+    u8 direct_fail; // layout-invariant failure: 0 (ok), 1 (dim/array), 2 (fmt), 3 (layout), 5 (swizzle/pitch)
+    bool staged_ok; // all mips valid for plan_staged_linear
+    bool strip_eligible; // layout.mip_levels == 1 && first_mip == 0 && staged_ok
+    // Permanent physical chunk window cache (ONLY when window.permanent == true — NEVER private own_heap!):
+    ID3D12Resource* perm_buffer;
+    u64 perm_offset;
+    u32 perm_map_epoch;
+    u32 perm_win_gen;
+    bool has_open_window;
+    LinearMipSpec mips[1];
+};
+
+// Computes and caches layout-derived linear copy specs on `e` once per console_layout_generation(),
+// avoiding repeated 7 KiB ConsoleTextureLayout stack copies and layout-cache locks on hot linear uploads.
+// Sync lock held.
+static LinearPlan* ensure_linear_plan(SyncEntry& e) {
+    u32 gen = console_layout_generation();
+    if (e.lin_plan && e.lin_plan->layout_gen == gen)
+        return e.lin_plan;
+    free(e.lin_plan);
+    e.lin_plan = nullptr;
+
+    auto alloc_fail = [&](u8 code) -> LinearPlan* {
+        LinearPlan* lp = (LinearPlan*)calloc(1, sizeof(LinearPlan));
+        if (!lp)
+            return nullptr;
+        lp->layout_gen = gen;
+        lp->direct_fail = code;
+        e.lin_plan = lp;
+        return lp;
+    };
+
+    const ConsoleResource* r = e.resource;
+    const D3D12_RESOURCE_DESC1& d = r->desc;
+    if (d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D || d.DepthOrArraySize != 1)
+        return alloc_fail(1);
+    DXGI_FORMAT desktop_fmt = format_desktop_resource(d.Format);
+    FormatInfo console = format_info(d.Format);
+    FormatInfo desktop = format_info(desktop_fmt);
+    if (!console.bytes_per_element || console.bytes_per_element != desktop.bytes_per_element ||
+        console.block_width != desktop.block_width)
+        return alloc_fail(2);
+    ConsoleTextureLayout layout;
+    if (!console_texture_layout(layout_desc(d), &layout) || layout.plane_count != 1)
+        return alloc_fail(3);
+    u32 num_mips = layout.mip_levels > r->first_mip ? layout.mip_levels - r->first_mip : 0;
+    if (!num_mips)
+        return alloc_fail(3);
+
+    usize alloc_size = sizeof(LinearPlan) + (usize)(num_mips - 1) * sizeof(LinearMipSpec);
+    LinearPlan* lp = (LinearPlan*)calloc(1, alloc_size);
+    if (!lp)
+        return nullptr;
+    lp->layout_gen = gen;
+    lp->desktop_fmt = desktop_fmt;
+    lp->mip_count = (u16)num_mips;
+    lp->block_width = (u8)console.block_width;
+    lp->block_height = (u8)console.block_height;
+
+    const ConsolePlaneLayout& p = layout.planes[0];
+    u64 size = e.end - e.start;
+    bool unrestricted = unrestricted_copy_pitch();
+    bool staged_ok = true;
+    u8 direct_fail = 0;
+    for (u32 m = r->first_mip; m < layout.mip_levels; m++) {
+        const ConsoleMipLayout& mip = p.mips[m];
+        u32 w = (u32)(d.Width >> m), h = d.Height >> m;
+        u32 bw = ((w ? w : 1) + console.block_width - 1) / console.block_width;
+        u32 bh = ((h ? h : 1) + console.block_height - 1) / console.block_height;
+        u64 row_bytes = (u64)bw * console.bytes_per_element;
+        u64 src_off = p.base_offset + mip.offset;
+        if (mip.swizzle_mode != 0) {
+            direct_fail = 5;
+            staged_ok = false;
+        } else if (!unrestricted && (mip.pitch_bytes % D3D12_TEXTURE_DATA_PITCH_ALIGNMENT) != 0) {
+            direct_fail = 5;
+        }
+        if (staged_ok) {
+            if (!bh || mip.pitch_bytes < row_bytes ||
+                src_off + (u64)(bh - 1) * mip.pitch_bytes + row_bytes > size)
+                staged_ok = false;
+        }
+        LinearMipSpec& ms = lp->mips[m - r->first_mip];
+        ms.subresource = m - r->first_mip;
+        ms.width = bw * console.block_width;
+        ms.height = bh * console.block_height;
+        ms.src_pitch = mip.pitch_bytes;
+        ms.row_pitch = (u32)ALIGN_UP(row_bytes, (u64)D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+        ms.row_bytes = (u32)row_bytes;
+        ms.block_rows = bh;
+        ms.src_offset = src_off;
+    }
+    lp->direct_fail = direct_fail;
+    lp->staged_ok = staged_ok;
+    lp->strip_eligible = layout.mip_levels == 1 && r->first_mip == 0 && staged_ok;
+    e.lin_plan = lp;
+    return lp;
+}
+
 // Plans a linear texture of one array slice to be copied by the GPU straight from title memory through its
 // window (batched later so all direct-linear copies in a submission share pre/post barriers).
-static bool plan_copy_from_title_memory(ConsoleResource* r, u64 size, TextureUploadSources* sources,
-                                        PtDependency* dependency, DirectLinearLoad* out,
-                                        LinearMipCopy* mips_buf, u32 mips_cap, u32* mips_count,
-                                        u8* fail_reason = nullptr, ConsoleTextureLayout* layout_out = nullptr,
-                                        bool* layout_valid = nullptr, bool* pt_out = nullptr) {
+static bool plan_copy_from_title_memory(SyncEntry& e, u64 size, u32 cur_map_epoch, u32 cur_win_gen,
+                                        TextureUploadSources* sources, PtDependency* dependency,
+                                        DirectLinearLoad* out, LinearMipCopy* mips_buf, u32 mips_cap,
+                                        u32* mips_count, bool* pt_newer_checked_io, bool* pt_has_newer_io,
+                                        u8* fail_reason = nullptr, bool* pt_out = nullptr) {
     auto fail = [&](u8 code) -> bool {
         if (fail_reason)
             *fail_reason = code;
         return false;
     };
-    const D3D12_RESOURCE_DESC1& d = r->desc;
-    if (d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D || d.DepthOrArraySize != 1)
-        return fail(1);
-    FormatInfo console = format_info(d.Format);
-    FormatInfo desktop = format_info(format_desktop_resource(d.Format));
-    if (!console.bytes_per_element || console.bytes_per_element != desktop.bytes_per_element ||
-        console.block_width != desktop.block_width)
-        return fail(2);
-    ConsoleTextureDesc t = layout_desc(d);
-    ConsoleTextureLayout layout;
-    if (!console_texture_layout(t, &layout) || layout.plane_count != 1)
+    ConsoleResource* r = e.resource;
+    LinearPlan* lp = ensure_linear_plan(e);
+    if (!lp)
         return fail(3);
-    if (layout_out) {
-        *layout_out = layout;
-        if (layout_valid)
-            *layout_valid = true;
-    }
-    const ConsolePlaneLayout& p = layout.planes[0];
-    u32 num_mips = layout.mip_levels > r->first_mip ? layout.mip_levels - r->first_mip : 0;
+    if (lp->direct_fail)
+        return fail(lp->direct_fail);
+    u32 num_mips = lp->mip_count;
     if (!num_mips || *mips_count + num_mips > mips_cap)
         return fail(3);
-    bool unrestricted = unrestricted_copy_pitch();
-    GpuAddress window;
+
+    GpuAddress window = {};
     bool is_pt = false;
     bool pt_needs_flush = false;
-    if (!gpu_translate_current(r->gpu_address, size, &window, &is_pt, false, &pt_needs_flush))
-        return fail(4); // not one block of memory for the GPU
-    for (u32 m = r->first_mip; m < layout.mip_levels; m++) {
-        u64 at = window.offset + p.base_offset + p.mips[m].offset;
-        if (p.mips[m].swizzle_mode != 0 ||
-            (!unrestricted && (at % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT ||
-                               p.mips[m].pitch_bytes % D3D12_TEXTURE_DATA_PITCH_ALIGNMENT))) {
-            if (!window.permanent && window.buffer)
-                window.buffer->Release();
-            return fail(5);
+    bool have_window = false;
+    auto release_win = [&]() {
+        if (!window.permanent && window.buffer) {
+            window.buffer->Release();
+            window.buffer = nullptr;
+        }
+    };
+
+    if (lp->has_open_window && cur_map_epoch && lp->perm_map_epoch == cur_map_epoch) {
+        bool has_newer = *pt_newer_checked_io ? *pt_has_newer_io
+                                              : gpu_page_tables_any_gpu_newer_tile(r->gpu_address, size);
+        *pt_newer_checked_io = true;
+        *pt_has_newer_io = has_newer;
+        if (!has_newer) {
+            if (lp->perm_buffer && cur_win_gen && lp->perm_win_gen == cur_win_gen) {
+                window.buffer = lp->perm_buffer;
+                window.offset = lp->perm_offset;
+                window.available = size;
+                window.permanent = true;
+                have_window = true;
+            } else if (gpu_window_find(r->gpu_address, &window)) {
+                if (window.available >= size) {
+                    have_window = true;
+                    if (window.permanent && cur_win_gen &&
+                        (u32) * (const volatile long*)&g_sync.map_epoch == cur_map_epoch &&
+                        gpu_window_generation() == cur_win_gen) {
+                        lp->perm_buffer = window.buffer;
+                        lp->perm_offset = window.offset;
+                        lp->perm_win_gen = cur_win_gen;
+                    }
+                } else {
+                    release_win();
+                }
+            }
         }
     }
-    u64 unused;
-    ID3D12Resource* texture = console_resource_desktop(r, &unused, GPU_READ);
+    if (!have_window) {
+        if (!gpu_translate_current(r->gpu_address, size, &window, &is_pt, false, &pt_needs_flush)) {
+            lp->has_open_window = false;
+            lp->perm_buffer = nullptr;
+            return fail(4); // not one block of memory for the GPU
+        }
+        if (!is_pt && cur_map_epoch && cur_win_gen &&
+            (u32) * (const volatile long*)&g_sync.map_epoch == cur_map_epoch &&
+            gpu_window_generation() == cur_win_gen) {
+            lp->has_open_window = true;
+            lp->perm_map_epoch = cur_map_epoch;
+            lp->perm_win_gen = cur_win_gen;
+            if (window.permanent) {
+                lp->perm_buffer = window.buffer;
+                lp->perm_offset = window.offset;
+            } else {
+                lp->perm_buffer = nullptr;
+                lp->perm_offset = 0;
+            }
+        } else if (is_pt) {
+            lp->has_open_window = false;
+            lp->perm_buffer = nullptr;
+        }
+    }
+
+    if (!unrestricted_copy_pitch()) {
+        for (u32 k = 0; k < num_mips; k++) {
+            u64 at = window.offset + lp->mips[k].src_offset;
+            if ((at % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT) != 0) {
+                release_win();
+                return fail(5);
+            }
+        }
+    }
+    ID3D12Resource* texture = *(ID3D12Resource* const volatile*)&r->texture;
+    _ReadBarrier();
+    if (!texture) {
+        u64 unused;
+        texture = console_resource_desktop(r, &unused, GPU_READ);
+    }
     if (!texture || sources->count + 2 >= TEXTURE_UPLOAD_SOURCES) {
-        if (!window.permanent && window.buffer)
-            window.buffer->Release();
+        release_win();
         return fail(6);
     }
     if (is_pt)
         note_pt_source(dependency, pt_needs_flush);
     if (pt_out)
         *pt_out = is_pt; // stats count on Close success, not at plan time (see rollback)
-    keep_source(sources, window.buffer);
-    if (!window.permanent && window.buffer)
-        window.buffer->Release(); // keep_source holds its own reference
+    ID3D12Resource* src_buffer = window.buffer;
+    keep_source(sources, src_buffer);
+    release_win(); // keep_source holds its own reference
     keep_source(sources, texture);
     u32 first = *mips_count;
-    for (u32 m = r->first_mip; m < layout.mip_levels; m++) {
-        const ConsoleMipLayout& mip = p.mips[m];
-        u32 w = (u32)(d.Width >> m), h = d.Height >> m;
-        u32 bw = ((w ? w : 1) + console.block_width - 1) / console.block_width;
-        u32 bh = ((h ? h : 1) + console.block_height - 1) / console.block_height;
-        mips_buf[(*mips_count)++] = {m - r->first_mip, bw * console.block_width, bh * console.block_height,
-                                     mip.pitch_bytes, window.offset + p.base_offset + mip.offset};
+    for (u32 k = 0; k < num_mips; k++) {
+        const LinearMipSpec& ms = lp->mips[k];
+        mips_buf[(*mips_count)++] = {ms.subresource, ms.width, ms.height, ms.src_pitch,
+                                     window.offset + ms.src_offset};
     }
-    *out = {texture, window.buffer, format_desktop_resource(d.Format), first, num_mips};
+    *out = {texture, src_buffer, lp->desktop_fmt, first, num_mips};
     return true;
 }
 
@@ -2157,56 +2335,28 @@ static bool plan_copy_from_title_memory(ConsoleResource* r, u64 size, TextureUpl
 // and GPU compute untile) for a single-slice linear texture whose pages aren't contiguous in one GPU window.
 // When `e.loaded` and `dirty_strips` is a strict subset of a strip-watched single-mip texture, only the
 // block rows overlapping dirty strips are staged and copied at `dst_y`.
-static bool plan_staged_linear(const SyncEntry& e, u64 dirty_strips, SubresourceCopy* copies, u32 cap,
-                               u32* count, u64* staged_offset,
-                               const ConsoleTextureLayout* cached_layout = nullptr) {
+static bool plan_staged_linear(SyncEntry& e, u64 dirty_strips, SubresourceCopy* copies, u32 cap, u32* count,
+                               u64* staged_offset) {
     const ConsoleResource* r = e.resource;
-    const D3D12_RESOURCE_DESC1& d = r->desc;
-    if (!e.linear || r->reserved || d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ||
-        d.DepthOrArraySize != 1)
+    if (!e.linear || r->reserved)
         return false;
-    FormatInfo console = format_info(d.Format);
-    FormatInfo desktop = format_info(format_desktop_resource(d.Format));
-    if (!console.bytes_per_element || console.bytes_per_element != desktop.bytes_per_element ||
-        console.block_width != desktop.block_width)
+    const LinearPlan* lp = ensure_linear_plan(e);
+    if (!lp || !lp->staged_ok || !lp->mip_count)
         return false;
-    ConsoleTextureLayout local_layout;
-    const ConsoleTextureLayout* layout_p = cached_layout;
-    if (!layout_p) {
-        if (!console_texture_layout(layout_desc(d), &local_layout))
-            return false;
-        layout_p = &local_layout;
-    }
-    if (layout_p->plane_count != 1)
-        return false;
-    const ConsoleTextureLayout& layout = *layout_p;
-    const ConsolePlaneLayout& p = layout.planes[0];
     u64 size = e.end - e.start;
     u64 off = *staged_offset;
     u32 n = 0;
 
-    if (e.loaded && e.strip_count > 0 && dirty_strips != ~0ull && layout.mip_levels == 1 &&
-        r->first_mip == 0) {
-        const ConsoleMipLayout& mip = p.mips[0];
-        if (mip.swizzle_mode != 0)
-            return false;
-        u32 w = (u32)d.Width, h = d.Height;
-        u32 bw = ((w ? w : 1) + console.block_width - 1) / console.block_width;
-        u32 bh = ((h ? h : 1) + console.block_height - 1) / console.block_height;
-        u64 row_bytes = (u64)bw * console.bytes_per_element;
-        if (!bh || mip.pitch_bytes < row_bytes)
-            return false;
-        u64 mip_base = p.base_offset + mip.offset;
-        u64 mip_end = mip_base + (u64)(bh - 1) * mip.pitch_bytes + row_bytes;
-        if (mip_end > size)
-            return false;
+    if (e.loaded && e.strip_count > 0 && dirty_strips != ~0ull && lp->strip_eligible) {
+        const LinearMipSpec& ms = lp->mips[0];
+        u64 mip_base = ms.src_offset;
         u64 all_mask = e.strip_count >= 64 ? ~0ull : ((1ull << e.strip_count) - 1ull);
         u64 m = dirty_strips & all_mask;
         if (m && m != all_mask) {
             u32 runs_lo[LINEAR_MAX_STRIPS];
             u32 runs_hi[LINEAR_MAX_STRIPS];
             u32 run_n = 0;
-            u64 mip_span_end = mip_base + (u64)bh * mip.pitch_bytes;
+            u64 mip_span_end = mip_base + (u64)ms.block_rows * ms.src_pitch;
             u32 s = 0;
             while (s < e.strip_count) {
                 if (!((m >> s) & 1ull)) {
@@ -2227,10 +2377,10 @@ static bool plan_staged_linear(const SyncEntry& e, u64 dirty_strips, Subresource
                     b_hi = mip_span_end;
                 if (b_lo >= b_hi)
                     continue;
-                u32 y_first = (u32)((b_lo - mip_base) / mip.pitch_bytes);
-                u32 y_last = (u32)((b_hi - mip_base + mip.pitch_bytes - 1) / mip.pitch_bytes);
-                if (y_last > bh)
-                    y_last = bh;
+                u32 y_first = (u32)((b_lo - mip_base) / ms.src_pitch);
+                u32 y_last = (u32)((b_hi - mip_base + ms.src_pitch - 1) / ms.src_pitch);
+                if (y_last > ms.block_rows)
+                    y_last = ms.block_rows;
                 if (y_first >= y_last)
                     continue;
                 if (run_n && y_first <= runs_hi[run_n - 1]) {
@@ -2243,7 +2393,6 @@ static bool plan_staged_linear(const SyncEntry& e, u64 dirty_strips, Subresource
                 }
             }
             if (run_n > 0 && run_n <= cap) {
-                u64 row_pitch = ALIGN_UP(row_bytes, (u64)D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
                 for (u32 i = 0; i < run_n; i++) {
                     u32 y0 = runs_lo[i], y1 = runs_hi[i];
                     u32 rows = y1 - y0;
@@ -2251,16 +2400,16 @@ static bool plan_staged_linear(const SyncEntry& e, u64 dirty_strips, Subresource
                     SubresourceCopy& c = copies[n++];
                     c.mip = 0;
                     c.slice = 0;
-                    c.width = bw * console.block_width;
-                    c.height = rows * console.block_height;
+                    c.width = ms.width;
+                    c.height = rows * lp->block_height;
                     c.depth = 1;
-                    c.dst_y = y0 * console.block_height;
-                    c.row_pitch = row_pitch;
-                    c.slice_pitch = row_pitch * rows;
+                    c.dst_y = y0 * lp->block_height;
+                    c.row_pitch = ms.row_pitch;
+                    c.slice_pitch = (u64)ms.row_pitch * rows;
                     c.offset = off;
-                    c.src_offset = mip_base + (u64)y0 * mip.pitch_bytes;
-                    c.src_pitch = mip.pitch_bytes;
-                    c.row_bytes = (u32)row_bytes;
+                    c.src_offset = mip_base + (u64)y0 * ms.src_pitch;
+                    c.src_pitch = ms.src_pitch;
+                    c.row_bytes = ms.row_bytes;
                     c.block_rows = rows;
                     off += c.slice_pitch;
                 }
@@ -2271,42 +2420,27 @@ static bool plan_staged_linear(const SyncEntry& e, u64 dirty_strips, Subresource
         }
     }
 
-    for (u32 m = r->first_mip; m < layout.mip_levels; m++) {
-        if (n == cap)
-            return false;
-        const ConsoleMipLayout& mip = p.mips[m];
-        if (mip.swizzle_mode != 0)
-            return false;
-        u32 w = (u32)(d.Width >> m), h = d.Height >> m;
-        u32 bw = ((w ? w : 1) + console.block_width - 1) / console.block_width;
-        u32 bh = ((h ? h : 1) + console.block_height - 1) / console.block_height;
-        u64 row_bytes = (u64)bw * console.bytes_per_element;
-        if (!bh || mip.pitch_bytes < row_bytes)
-            return false;
-        u64 src_off = p.base_offset + mip.offset;
-        u64 src_end = src_off + (u64)(bh - 1) * mip.pitch_bytes + row_bytes;
-        if (src_end > size)
-            return false;
-        u64 row_pitch = ALIGN_UP(row_bytes, (u64)D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+    if (lp->mip_count > cap)
+        return false;
+    for (u32 k = 0; k < lp->mip_count; k++) {
+        const LinearMipSpec& ms = lp->mips[k];
         off = ALIGN_UP(off, (u64)D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
         SubresourceCopy& c = copies[n++];
-        c.mip = m - r->first_mip;
+        c.mip = ms.subresource;
         c.slice = 0;
-        c.width = bw * console.block_width;
-        c.height = bh * console.block_height;
+        c.width = ms.width;
+        c.height = ms.height;
         c.depth = 1;
         c.dst_y = 0;
-        c.row_pitch = row_pitch;
-        c.slice_pitch = row_pitch * bh;
+        c.row_pitch = ms.row_pitch;
+        c.slice_pitch = (u64)ms.row_pitch * ms.block_rows;
         c.offset = off;
-        c.src_offset = src_off;
-        c.src_pitch = mip.pitch_bytes;
-        c.row_bytes = (u32)row_bytes;
-        c.block_rows = bh;
+        c.src_offset = ms.src_offset;
+        c.src_pitch = ms.src_pitch;
+        c.row_bytes = ms.row_bytes;
+        c.block_rows = ms.block_rows;
         off += c.slice_pitch;
     }
-    if (!n)
-        return false;
     *count = n;
     *staged_offset = ALIGN_UP(off, (u64)D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
     return true;
@@ -2417,11 +2551,15 @@ struct AddrTemplateKey {
     u32 layout_gen;
 };
 
+struct TileTemplate;
+
 struct AddrTemplateEntry {
     AddrTemplateKey key;
     ConsoleSubresourceAddressing* addressing;
     SubresourceExtent* extents;
+    TileTemplate* tile_tmpl;
     bool valid;
+    bool tile_tmpl_failed;
     AddrTemplateEntry* next;
 };
 
@@ -2473,8 +2611,11 @@ static bool addr_template_equal(const AddrTemplateKey& a, const AddrTemplateKey&
 // The addressing of every subresource of a texture, in plan order (slice by slice, mip by mip);
 // nullptr (logged) if its layout can't be detiled.
 static ConsoleSubresourceAddressing* make_addressing(const ConsoleResource* r, u32 count,
-                                                     SubresourceExtent** extents_out, bool* owned_out) {
+                                                     SubresourceExtent** extents_out, bool* owned_out,
+                                                     AddrTemplateEntry** entry_out = nullptr) {
     *owned_out = false;
+    if (entry_out)
+        *entry_out = nullptr;
     ConsoleTextureDesc t = layout_desc(r->desc);
     AddrTemplateKey key = {};
     key.dimension = t.dimension;
@@ -2490,10 +2631,12 @@ static ConsoleSubresourceAddressing* make_addressing(const ConsoleResource* r, u
     key.subresources = count;
     key.layout_gen = console_layout_generation();
     u32 bucket = (u32)(addr_template_hash(key) >> 32) & (ADDR_CACHE_BUCKETS - 1);
-    for (const AddrTemplateEntry* e = g_addr_cache.buckets[bucket]; e; e = e->next) {
+    for (AddrTemplateEntry* e = g_addr_cache.buckets[bucket]; e; e = e->next) {
         if (addr_template_equal(e->key, key)) {
             *extents_out = e->extents;
             *owned_out = false;
+            if (entry_out)
+                *entry_out = e->valid ? e : nullptr;
             return e->valid ? e->addressing : nullptr;
         }
     }
@@ -2524,7 +2667,7 @@ static ConsoleSubresourceAddressing* make_addressing(const ConsoleResource* r, u
         if (g_addr_cache.count < ADDR_CACHE_MAX) {
             AddrTemplateEntry* entry = (AddrTemplateEntry*)malloc(sizeof(AddrTemplateEntry));
             if (entry) {
-                *entry = {key, nullptr, nullptr, false, g_addr_cache.buckets[bucket]};
+                *entry = {key, nullptr, nullptr, nullptr, false, false, g_addr_cache.buckets[bucket]};
                 g_addr_cache.buckets[bucket] = entry;
                 g_addr_cache.count++;
             }
@@ -2540,11 +2683,13 @@ static ConsoleSubresourceAddressing* make_addressing(const ConsoleResource* r, u
     if (g_addr_cache.count < ADDR_CACHE_MAX) {
         AddrTemplateEntry* entry = (AddrTemplateEntry*)malloc(sizeof(AddrTemplateEntry));
         if (entry) {
-            *entry = {key, a, ext, true, g_addr_cache.buckets[bucket]};
+            *entry = {key, a, ext, nullptr, true, false, g_addr_cache.buckets[bucket]};
             g_addr_cache.buckets[bucket] = entry;
             g_addr_cache.count++;
             *extents_out = ext;
             *owned_out = false;
+            if (entry_out)
+                *entry_out = entry;
             return a;
         }
     }
@@ -2560,25 +2705,37 @@ static ConsoleSubresourceAddressing* make_addressing(const ConsoleResource* r, u
 // another mip (small ones, those in the console's mip tail) reads the mip's memory as a whole, and the
 // tiles of a slice's packed mips, which desktop D3D12 maps together, read those of all of them.
 
-struct TileGroup {
+#define TILE_GROUP_MAPPED        1u
+#define TILE_GROUP_UNMAP_PENDING 2u
+
+struct TileGroupTemplate {
     D3D12_TILED_RESOURCE_COORDINATE at; // its first tile
     u32 count;                          // 1, or the tiles of a slice's packed mips
     u32 first;                          // its tiles in TextureTiles::tiles
     u64 source;                         // title memory its texels come from, from the texture's start
     u64 source_size;
-    bool mapped;
-    bool unmap_pending; // its old tiles may still wait in g_sync.pending (see defer_unmap)
+};
+
+struct TileTemplate {
+    u32 group_count;
+    u32 total_tiles;
+    u32 mips;
+    u32 standard_mips; // the desktop texture's: the mips after them are packed
+    D3D12_TILE_SHAPE tile_shape;
+    TileGroupTemplate groups[1];
 };
 
 struct TextureTiles {
+    const TileTemplate* tmpl; // cached in AddrTemplateEntry (shared) or owned when tmpl_owned is true
+    bool tmpl_owned;
     u32 group_count;
     u32 mips;
     u32 standard_mips; // the desktop texture's: the mips after them are packed
     D3D12_TILE_SHAPE tile_shape;
-    u32* tiles;        // per tile: the pool tile of a mapped group, GPU_NO_TILE otherwise
-    u32* mapped;       // per subresource: how many of its groups are mapped
-    void* coverage; // cached page bitmap after mapped[], compared bytewise (may be unaligned)
-    TileGroup groups[1];
+    u32* tiles;      // per tile: the pool tile of a mapped group, GPU_NO_TILE otherwise
+    u32* mapped;     // per subresource: how many of its groups are mapped
+    u8* group_flags; // per group: TILE_GROUP_MAPPED | TILE_GROUP_UNMAP_PENDING
+    void* coverage;  // cached page bitmap after group_flags[], compared bytewise (may be unaligned)
 };
 
 // Tiles a texture lets go of: still mapped until the tile queue runs the unmapping just added, so they go
@@ -2604,8 +2761,10 @@ static void free_tiles(TextureTiles* t) {
     if (!t)
         return;
     for (u32 i = 0; i < t->group_count; i++)
-        if (t->groups[i].mapped)
-            gpu_tiles_free(t->groups[i].count, &t->tiles[t->groups[i].first]);
+        if (t->group_flags[i] & TILE_GROUP_MAPPED)
+            gpu_tiles_free(t->tmpl->groups[i].count, &t->tiles[t->tmpl->groups[i].first]);
+    if (t->tmpl_owned)
+        free((void*)t->tmpl);
     free(t);
 }
 
@@ -2615,16 +2774,24 @@ static void subresource_memory(const ConsolePlaneLayout& p, u32 mip, u32 slice, 
     *end = *start + p.mips[mip].size;
 }
 
-// The tile groups of a reserved texture, none mapped yet; nullptr (logged) if it can't have any.
-static TextureTiles* make_tiles(const SyncEntry& e, ID3D12Resource* texture) {
+// Builds the immutable tile-group template for a reserved texture shape (cached in AddrTemplateEntry).
+static TileTemplate* build_tile_template(const SyncEntry& e, ID3D12Resource* texture) {
     const D3D12_RESOURCE_DESC1& d = e.resource->desc;
     u32 mips = desktop_mips(e.resource), base_mip = e.resource->first_mip; // desktop mip m: console base_mip + m
     u32 slices = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : d.DepthOrArraySize;
     u32 subresources = mips * slices;
     ConsoleTextureLayout layout;
-    D3D12_SUBRESOURCE_TILING* tilings = (D3D12_SUBRESOURCE_TILING*)malloc(subresources * sizeof(*tilings));
+    D3D12_SUBRESOURCE_TILING stack_tilings[32];
+    D3D12_SUBRESOURCE_TILING* tilings =
+        subresources <= ARRAY_COUNT(stack_tilings)
+            ? stack_tilings
+            : (D3D12_SUBRESOURCE_TILING*)malloc(subresources * sizeof(*tilings));
+    auto free_tilings = [&]() {
+        if (tilings != stack_tilings)
+            free(tilings);
+    };
     if (!tilings || !console_texture_layout(layout_desc(d), &layout) || layout.plane_count != 1) {
-        free(tilings);
+        free_tilings();
         LOG_W_ONCE("d3d12", "a reserved texture (format %d) can't have its tiles mapped; it reads zeros",
                    d.Format);
         return nullptr;
@@ -2643,25 +2810,18 @@ static TextureTiles* make_tiles(const SyncEntry& e, ID3D12Resource* texture) {
         }
         group_count += standard < mips ? 1 : 0;
     }
-    u64 pages = ((e.end - 1) >> MEM_PAGE_SHIFT) - (e.start >> MEM_PAGE_SHIFT) + 1;
-    usize coverage_bytes = pages <= TILE_BITMAP_WORDS * 64 ? ((pages + 63) / 64) * sizeof(u64) : 0;
-    usize size = coverage_bytes + sizeof(TextureTiles) + (group_count ? group_count - 1 : 0) * sizeof(TileGroup) +
-                 (total + subresources) * sizeof(u32);
-    TextureTiles* t = (TextureTiles*)malloc(size);
-    if (!t) {
-        free(tilings);
+    usize tmpl_size = sizeof(TileTemplate) + (group_count ? group_count - 1 : 0) * sizeof(TileGroupTemplate);
+    TileTemplate* tmpl = (TileTemplate*)malloc(tmpl_size);
+    if (!tmpl) {
+        free_tilings();
         LOG_E("d3d12", "out of memory for the tiles of a texture at 0x%llx", e.start);
         return nullptr;
     }
-    t->group_count = group_count;
-    t->mips = mips;
-    t->standard_mips = standard;
-    t->tile_shape = shape;
-    t->tiles = (u32*)&t->groups[group_count ? group_count : 1];
-    t->mapped = t->tiles + total;
-    t->coverage = t->mapped + subresources;
-    memset(t->tiles, 0xff, total * sizeof(u32));
-    memset(t->mapped, 0, subresources * sizeof(u32));
+    tmpl->group_count = group_count;
+    tmpl->total_tiles = total;
+    tmpl->mips = mips;
+    tmpl->standard_mips = standard;
+    tmpl->tile_shape = shape;
 
     // The tile's shape in elements.
     FormatInfo f = format_info(d.Format);
@@ -2682,11 +2842,10 @@ static TextureTiles* make_tiles(const SyncEntry& e, ID3D12Resource* texture) {
             for (u32 z = 0; z < st.DepthInTiles; z++) {
                 for (u32 y = 0; y < st.HeightInTiles; y++) {
                     for (u32 x = 0; x < st.WidthInTiles; x++) {
-                        TileGroup& tg = t->groups[g++];
+                        TileGroupTemplate& tg = tmpl->groups[g++];
                         tg.at = {x, y, z, sub};
                         tg.count = 1;
                         tg.first = first++;
-                        tg.mapped = tg.unmap_pending = false;
                         if (paged) {
                             u64 at = console_subresource_offset(a, x * tw, y * th, z * td);
                             tg.source = ALIGN_DOWN(at, GPU_TILE_SIZE);
@@ -2707,22 +2866,71 @@ static TextureTiles* make_tiles(const SyncEntry& e, ID3D12Resource* texture) {
                 lo = start < lo ? start : lo;
                 hi = end > hi ? end : hi;
             }
-            TileGroup& tg = t->groups[g++];
+            TileGroupTemplate& tg = tmpl->groups[g++];
             tg.at = {0, 0, 0, s * mips + standard};
             tg.count = packed.NumTilesForPackedMips;
             tg.first = first;
-            tg.mapped = tg.unmap_pending = false;
             tg.source = lo;
             tg.source_size = hi - lo;
             first += packed.NumTilesForPackedMips;
         }
     }
-    free(tilings);
+    free_tilings();
     if (first > total) {
         LOG_E("d3d12", "tiles of a texture at 0x%llx don't add up (%u of %u)", e.start, first, total);
-        free(t);
+        free(tmpl);
         return nullptr;
     }
+    return tmpl;
+}
+
+// The tile groups of a reserved texture, none mapped yet; nullptr (logged) if it can't have any.
+static TextureTiles* make_tiles(SyncEntry& e, ID3D12Resource* texture) {
+    const TileTemplate* tmpl = e.addr_entry ? e.addr_entry->tile_tmpl : nullptr;
+    bool owned = false;
+    if (!tmpl) {
+        if (e.addr_entry && e.addr_entry->tile_tmpl_failed)
+            return nullptr;
+        TileTemplate* built = build_tile_template(e, texture);
+        if (!built) {
+            if (e.addr_entry)
+                e.addr_entry->tile_tmpl_failed = true;
+            return nullptr;
+        }
+        if (e.addr_entry) {
+            e.addr_entry->tile_tmpl = built;
+        } else {
+            owned = true;
+        }
+        tmpl = built;
+    }
+    const D3D12_RESOURCE_DESC1& d = e.resource->desc;
+    u32 slices = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : d.DepthOrArraySize;
+    u32 subresources = tmpl->mips * slices;
+    u64 pages = ((e.end - 1) >> MEM_PAGE_SHIFT) - (e.start >> MEM_PAGE_SHIFT) + 1;
+    usize coverage_bytes = pages <= TILE_BITMAP_WORDS * 64 ? ((pages + 63) / 64) * sizeof(u64) : 0;
+    usize size = sizeof(TextureTiles) + (usize)(tmpl->total_tiles + subresources) * sizeof(u32) +
+                 (usize)tmpl->group_count + coverage_bytes;
+    TextureTiles* t = (TextureTiles*)malloc(size);
+    if (!t) {
+        if (owned)
+            free((void*)tmpl);
+        LOG_E("d3d12", "out of memory for the tiles of a texture at 0x%llx", e.start);
+        return nullptr;
+    }
+    t->tmpl = tmpl;
+    t->tmpl_owned = owned;
+    t->group_count = tmpl->group_count;
+    t->mips = tmpl->mips;
+    t->standard_mips = tmpl->standard_mips;
+    t->tile_shape = tmpl->tile_shape;
+    t->tiles = (u32*)(t + 1);
+    t->mapped = t->tiles + tmpl->total_tiles;
+    t->group_flags = (u8*)(t->mapped + subresources);
+    t->coverage = t->group_flags + tmpl->group_count;
+    memset(t->tiles, 0xff, (usize)tmpl->total_tiles * sizeof(u32));
+    memset(t->mapped, 0, (usize)subresources * sizeof(u32));
+    memset(t->group_flags, 0, (usize)tmpl->group_count);
     return t;
 }
 
@@ -2763,7 +2971,7 @@ static void flush_tiles(ID3D12Resource* texture, TileBatch* b) {
 
 // Adds a group to a batch: mapped to `tiles` of `heap`, or unmapped (heap nullptr). The tiles of all
 // regions go to those of all ranges in order, so tiles following each other in a heap share a range.
-static void add_group(ID3D12Resource* texture, TileBatch* b, ID3D12Heap* heap, const TileGroup& g,
+static void add_group(ID3D12Resource* texture, TileBatch* b, ID3D12Heap* heap, const TileGroupTemplate& g,
                       const u32* tiles) {
     if (b->regions && (b->heap != heap || b->regions == TILE_BATCH || b->ranges + g.count > TILE_BATCH))
         flush_tiles(texture, b);
@@ -2790,7 +2998,8 @@ static void add_group(ID3D12Resource* texture, TileBatch* b, ID3D12Heap* heap, c
 // then (issue_unmaps), on the tile queue like every mapping change: the tile queue itself never waits for
 // title queues. Later work reads the old texels meanwhile, where the console would read memory the title
 // no longer uses. False if there was no memory to note it (the caller unmaps it now). Sync lock held.
-static bool defer_unmap(ID3D12Resource* texture, const TileGroup& g, const u32* tiles, const GpuRetirePoint& point) {
+static bool defer_unmap(ID3D12Resource* texture, const TileGroupTemplate& g, const u32* tiles,
+                        const GpuRetirePoint& point) {
     if ((u32)g_sync.pending_count == g_sync.pending_capacity) {
         u32 capacity = g_sync.pending_capacity ? g_sync.pending_capacity * 2 : 64;
         PendingUnmap* grown = (PendingUnmap*)realloc(g_sync.pending, capacity * sizeof(PendingUnmap));
@@ -2827,8 +3036,8 @@ static bool defer_unmap(ID3D12Resource* texture, const TileGroup& g, const u32* 
 // it to, so work that may still run keeps reading them, and the upload refills them in queue order. The
 // unmapping is dropped (it would undo the mapping). False if it has none left (issued already): the
 // caller maps new tiles. Sync lock held.
-static bool take_back_unmap(ID3D12Resource* texture, TileGroup& g, u32* tiles) {
-    g.unmap_pending = false;
+static bool take_back_unmap(ID3D12Resource* texture, const TileGroupTemplate& g, u8& flags, u32* tiles) {
+    flags &= (u8)~TILE_GROUP_UNMAP_PENDING;
     for (long i = 0; i < g_sync.pending_count; i++) {
         PendingUnmap& p = g_sync.pending[i];
         if (p.texture != texture || p.cancelled || p.issued || p.at.Subresource != g.at.Subresource ||
@@ -2866,7 +3075,7 @@ static void issue_unmaps() {
         if (batched && batched != p.texture)
             flush_tiles(batched, b); // batches hold one texture
         batched = p.texture;
-        TileGroup g = {};
+        TileGroupTemplate g = {};
         g.at = p.at;
         g.count = p.count;
         add_group(p.texture, b, nullptr, g, g_sync.pending_tiles + p.first);
@@ -2901,7 +3110,7 @@ static void drop_unmaps() {
     g_sync.pending_tiles_count = tiles_kept;
 }
 
-static void count_mapped(TextureTiles* t, const TileGroup& g, s32 change, u64* newly_mapped) {
+static void count_mapped(TextureTiles* t, const TileGroupTemplate& g, s32 change, u64* newly_mapped) {
     auto update = [&](u32 sub) {
         t->mapped[sub] += change;
         if (change > 0 && newly_mapped)
@@ -2953,7 +3162,9 @@ static bool update_tiles(TextureUploadSources* sources, SyncEntry& e, ID3D12Reso
         e.tiles_view_first_mip = e.resource->view_first_mip;
     u32 first_mip = e.tiles_view_first_mip == 0xFFFFFFFFu ? 0 : e.tiles_view_first_mip;
     for (u32 i = 0; i < t->group_count; i++) {
-        TileGroup& g = t->groups[i];
+        const TileGroupTemplate& g = t->tmpl->groups[i];
+        u8& gf = t->group_flags[i];
+        bool is_mapped = (gf & TILE_GROUP_MAPPED) != 0;
         bool packed = g.count > 1 || g.at.Subresource % t->mips >= t->standard_mips;
         bool viewed = packed || e.resource->first_mip + g.at.Subresource % t->mips >= first_mip;
         bool group_mapped = all_mapped;
@@ -2971,12 +3182,12 @@ static bool update_tiles(TextureUploadSources* sources, SyncEntry& e, ID3D12Reso
             }
         }
         bool want = viewed && any_mapped && group_mapped;
-        if (unmap_only && want && !g.mapped)
+        if (unmap_only && want && !is_mapped)
             continue; // dormant: unmap only, never allocate backing (wake-up allocates)
-        if (want != g.mapped) {
+        if (want != is_mapped) {
             u32* tiles = &t->tiles[g.first];
             if (want) {
-                if (g.unmap_pending && take_back_unmap(texture, g, tiles)) {
+                if ((gf & TILE_GROUP_UNMAP_PENDING) && take_back_unmap(texture, g, gf, tiles)) {
                     // mapped to them still: no change
                 } else {
                     if (g.count > TILE_BATCH || !gpu_tiles_alloc_class(g.count, tiles, GPU_TILE_TEXTURE)) {
@@ -2986,13 +3197,14 @@ static bool update_tiles(TextureUploadSources* sources, SyncEntry& e, ID3D12Reso
                     }
                     add_group(texture, &s_map_batch, gpu_tile_heap(tiles[0]), g, tiles);
                 }
+                gf |= TILE_GROUP_MAPPED;
             } else {
                 if (!point_taken) {
                     gpu_retire_point(&point);
                     point_taken = true;
                 }
                 if (defer_unmap(texture, g, tiles, point)) {
-                    g.unmap_pending = true;
+                    gf |= TILE_GROUP_UNMAP_PENDING;
                 } else {
                     LOG_E_ONCE("d3d12", "out of memory deferring tile unmappings; work still running may "
                                         "read zeros from such textures");
@@ -3001,12 +3213,13 @@ static bool update_tiles(TextureUploadSources* sources, SyncEntry& e, ID3D12Reso
                 }
                 for (u32 k = 0; k < g.count; k++)
                     tiles[k] = GPU_NO_TILE;
+                gf &= (u8)~TILE_GROUP_MAPPED;
             }
-            g.mapped = want;
+            is_mapped = want;
             count_mapped(t, g, want ? 1 : -1, newly_mapped_subs);
             changed = true;
         }
-        any |= g.mapped;
+        any |= is_mapped;
     }
     flush_tiles(texture, &s_map_batch);
     flush_tiles(texture, &s_unmap_batch);
@@ -3087,7 +3300,7 @@ static void scratch_barrier(ID3D12GraphicsCommandList8* list, ID3D12Resource* bu
 static TextureTilesRetire retire_tiles(ID3D12Resource* texture, TextureTiles* t, bool recycle) {
     bool mapped = false;
     for (u32 i = 0; t && i < t->group_count && !mapped; i++)
-        mapped = t->groups[i].mapped;
+        mapped = (t->group_flags[i] & TILE_GROUP_MAPPED) != 0;
     if (!mapped || !texture) {
         free_tiles(t); // nothing mapped (or no texture to have mapped them)
         return TEX_TILES_NONE;
@@ -3117,34 +3330,33 @@ static void unmap_removed() {
         if (!r.tiles)
             continue; // unmapped already
         for (u32 k = 0; k < r.tiles->group_count; k++) {
-            TileGroup& g = r.tiles->groups[k];
-            if (!g.mapped)
+            if (!(r.tiles->group_flags[k] & TILE_GROUP_MAPPED))
                 continue;
+            const TileGroupTemplate& g = r.tiles->tmpl->groups[k];
             u32* tiles = &r.tiles->tiles[g.first];
             add_group(r.texture, &s_unmap_batch, nullptr, g, tiles);
             add_freed(tiles, g.count);
-            g.mapped = false;
+            r.tiles->group_flags[k] &= (u8)~TILE_GROUP_MAPPED;
         }
         flush_tiles(r.texture, &s_unmap_batch);
+        if (r.tiles->tmpl_owned)
+            free((void*)r.tiles->tmpl);
         free(r.tiles);
         r.tiles = nullptr;
     }
 }
 
-// Counts the tile mapping changes made on the tile queue, so title submissions counted after this wait
-// for them (gpu_queue_follow_tiles), then lets go of what they unmapped: the tiles go back to the pool
-// and removed textures are retired, each reused or released once the work counted until now finished.
+// Lets go of unmapped tiles and removed textures once the tile-queue submission that unmapped them
+// has been counted (via submit_tile_changes or the upload list's own gpu_queue_execute on tile_queue).
 // Sync lock held.
-static void submit_tile_changes() {
-    if (g_sync.tiles_changed)
-        gpu_queue_execute(g_sync.tile_queue, g_sync.tile_slot, 0, nullptr);
+static void finish_tile_changes_locked() {
     g_sync.tiles_changed = false;
     u32 freed_n = g_sync.freed_count;
     gpu_tiles_free(freed_n, g_sync.freed);
     g_sync.freed_count = 0;
     if (freed_n)
         gpu_tiles_reclaim();
-    // The tile-queue submission above counted this pass's unmaps, so a point taken now covers
+    // The tile-queue submission counted this pass's unmaps, so a point taken now covers
     // them (and every submission numbered before the removals). One point serves the whole pass.
     GpuRetirePoint point;
     bool have_point = false;
@@ -3169,6 +3381,16 @@ static void submit_tile_changes() {
         }
     }
     g_sync.removed_count = 0;
+}
+
+// Counts the tile mapping changes made on the tile queue, so title submissions counted after this wait
+// for them (gpu_queue_follow_tiles), then lets go of what they unmapped: the tiles go back to the pool
+// and removed textures are retired, each reused or released once the work counted until now finished.
+// Sync lock held.
+static void submit_tile_changes() {
+    if (g_sync.tiles_changed)
+        gpu_queue_execute(g_sync.tile_queue, g_sync.tile_slot, 0, nullptr);
+    finish_tile_changes_locked();
 }
 
 struct DemotedStrip {
@@ -3473,7 +3695,8 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
 // `src_tex` into `dst_tex` (both created with identical D3D12_RESOURCE_DESC in COMMON layout).
 static void compact_group_copy_record(ID3D12GraphicsCommandList8* list, ID3D12Resource* dst_tex,
                                       ID3D12Resource* src_tex, const D3D12_RESOURCE_DESC& desc,
-                                      DXGI_FORMAT console_format, const TextureTiles* t, const TileGroup& g) {
+                                      DXGI_FORMAT console_format, const TextureTiles* t,
+                                      const TileGroupTemplate& g) {
     bool packed = g.count > 1 || g.at.Subresource % t->mips >= t->standard_mips;
     if (!packed) {
         u32 mip = g.at.Subresource % t->mips;
@@ -3516,7 +3739,7 @@ static void compact_abort_pending() {
         CompactedTex& c = g_sync.compact_batch[i];
         for (u32 m = c.first_group; m != c.first_group + c.group_count; m++) {
             const CompactMovedGroup& mg = g_sync.compact_groups[m];
-            TileGroup g = {};
+            TileGroupTemplate g = {};
             g.at = mg.at;
             g.count = mg.count;
             add_group(c.tmp, &s_unmap_batch, nullptr, g, nullptr);
@@ -3556,8 +3779,10 @@ static bool compact_validate_pending() {
         TextureTiles* t = c.tiles;
         for (u32 m = c.first_group; m != c.first_group + c.group_count; m++) {
             const CompactMovedGroup& mg = g_sync.compact_groups[m];
-            const TileGroup& tg = t->groups[mg.group_idx];
-            if (!tg.mapped || tg.unmap_pending || tg.count != mg.count)
+            const TileGroupTemplate& tg = t->tmpl->groups[mg.group_idx];
+            if ((t->group_flags[mg.group_idx] & (TILE_GROUP_MAPPED | TILE_GROUP_UNMAP_PENDING)) !=
+                    TILE_GROUP_MAPPED ||
+                tg.count != mg.count)
                 return false;
             for (u32 k = 0; k != mg.count; k++)
                 if (t->tiles[tg.first + k] != g_sync.compact_old_tiles[mg.tile_offset + k])
@@ -3581,12 +3806,12 @@ static u64 compact_execute_pending() {
         TextureTiles* t = c.entry->tiles;
         for (u32 m = c.first_group; m != c.first_group + c.group_count; m++) {
             const CompactMovedGroup& mg = g_sync.compact_groups[m];
-            add_group(c.tmp, &s_unmap_batch, nullptr, t->groups[mg.group_idx], nullptr);
+            add_group(c.tmp, &s_unmap_batch, nullptr, t->tmpl->groups[mg.group_idx], nullptr);
         }
         flush_tiles(c.tmp, &s_unmap_batch);
         for (u32 m = c.first_group; m != c.first_group + c.group_count; m++) {
             const CompactMovedGroup& mg = g_sync.compact_groups[m];
-            const TileGroup& tg = t->groups[mg.group_idx];
+            const TileGroupTemplate& tg = t->tmpl->groups[mg.group_idx];
             const u32* nt = &g_sync.compact_new_tiles[mg.tile_offset];
             add_group(c.tex, &s_map_batch, gpu_tile_heap(nt[0]), tg, nt);
             for (u32 k = 0; k != tg.count; k++)
@@ -3657,8 +3882,8 @@ static u64 compact_draining_tiles_locked() {
         const TextureTiles* t = e->tiles;
         bool has_draining = false;
         for (u32 g = 0; g != t->group_count; g++) {
-            const TileGroup& tg = t->groups[g];
-            if (tg.mapped && !tg.unmap_pending && gpu_tile_is_draining(t->tiles[tg.first])) {
+            if ((t->group_flags[g] & (TILE_GROUP_MAPPED | TILE_GROUP_UNMAP_PENDING)) == TILE_GROUP_MAPPED &&
+                gpu_tile_is_draining(t->tiles[t->tmpl->groups[g].first])) {
                 has_draining = true;
                 break;
             }
@@ -3668,8 +3893,10 @@ static u64 compact_draining_tiles_locked() {
         u32 first_group = moved_n;
         u32 first_tile = new_tiles_n;
         for (u32 g = 0; g != t->group_count && moved_n != COMPACT_BUF_TILES; g++) {
-            const TileGroup& tg = t->groups[g];
-            if (!tg.mapped || tg.unmap_pending || !gpu_tile_is_draining(t->tiles[tg.first]))
+            if ((t->group_flags[g] & (TILE_GROUP_MAPPED | TILE_GROUP_UNMAP_PENDING)) != TILE_GROUP_MAPPED)
+                continue;
+            const TileGroupTemplate& tg = t->tmpl->groups[g];
+            if (!gpu_tile_is_draining(t->tiles[tg.first]))
                 continue;
             if (tg.count > TILE_BATCH) {
                 // Standard groups hold one tile; only a packed group can pass a batch. Packed mips
@@ -3711,7 +3938,7 @@ static u64 compact_draining_tiles_locked() {
         tex->AddRef();
         for (u32 m = first_group; m != moved_n; m++) {
             const CompactMovedGroup& mg = g_sync.compact_groups[m];
-            TileGroup tg = {};
+            TileGroupTemplate tg = {};
             tg.at = mg.at;
             tg.count = mg.count;
             const u32* nt = &g_sync.compact_new_tiles[mg.tile_offset];
@@ -3725,7 +3952,7 @@ static u64 compact_draining_tiles_locked() {
                 // Roll this texture back alone: unmap its clone (counted) before freeing its tiles.
                 for (u32 m = first_group; m != moved_n; m++) {
                     const CompactMovedGroup& mg = g_sync.compact_groups[m];
-                    TileGroup tg = {};
+                    TileGroupTemplate tg = {};
                     tg.at = mg.at;
                     tg.count = mg.count;
                     add_group(tmp, &s_unmap_batch, nullptr, tg, nullptr);
@@ -3742,7 +3969,7 @@ static u64 compact_draining_tiles_locked() {
         }
         for (u32 m = first_group; m != moved_n; m++) {
             const CompactMovedGroup& mg = g_sync.compact_groups[m];
-            TileGroup tg = {};
+            TileGroupTemplate tg = {};
             tg.at = mg.at;
             tg.count = mg.count;
             compact_group_copy_record(compact_list, tmp, tex, desc, e->resource->desc.Format, t, tg);
@@ -3909,11 +4136,15 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, GpuLi
                                        &hit_limit, pending, &pending_n, ARRAY_COUNT(pending),
                                        &s_rollback);
     u64 ts4 = prof ? prof_now_qpc() : 0;
-    submit_tile_changes(); // on the same queue: the mappings run before the uploads
-    drop_unmaps();
-    u64 ts5 = prof ? prof_now_qpc() : 0;
     ID3D12GraphicsCommandList8* list = acq.list;
     bool close_failed = false;
+    u64 unmap_post_ticks = 0;
+    if (queue != g_sync.tile_queue) {
+        submit_tile_changes(); // tile queue mappings counted before another queue's uploads
+        drop_unmaps();
+        if (prof)
+            unmap_post_ticks = prof_now_qpc() - ts4;
+    }
     if (list) {
         HRESULT hr = list->Close();
         if (FAILED(hr)) {
@@ -3937,9 +4168,10 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, GpuLi
         apply_recorded_stats_locked(&s_rollback);
     }
     // Submitted before other threads go on: memory of a texture let go of meanwhile (texture_sync_remove
-    // waits for the lock) is retired against a point that includes these uploads. No number is reserved
-    // ahead: the queue has other users, whose submissions would be counted before an unfinished one.
-    if (recorded || sources->count) {
+    // waits for the lock) is retired against a point that includes these uploads. On the tile queue,
+    // one gpu_queue_execute counts both queued UpdateTileMappings and the upload list together.
+    bool on_tile_queue = queue == g_sync.tile_queue;
+    if (recorded || sources->count || (on_tile_queue && g_sync.tiles_changed)) {
         if (recorded) {
             if (dependency == PtDependency::Flush) {
                 u64 pt0 = prof ? prof_now_qpc() : 0;
@@ -3957,11 +4189,18 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, GpuLi
         if (recorded)
             gpu_list_pool_submitted(lists, acq.entry, exec_num);
     }
+    if (on_tile_queue) {
+        u64 fin0 = prof ? prof_now_qpc() : 0;
+        finish_tile_changes_locked();
+        drop_unmaps();
+        if (prof)
+            unmap_post_ticks = prof_now_qpc() - fin0;
+    }
     u64 pass = g_sync.passes + 1;
     g_sync.pass_numbers[pass % FILL_PASSES] =
         *number ? *number : g_sync.pass_numbers[(pass - 1) % FILL_PASSES];
     g_sync.passes = pass;
-    if (queue == g_sync.tile_queue) {
+    if (on_tile_queue) {
         u64 compact_num = compact_draining_tiles_locked();
         if (compact_num > *number)
             *number = compact_num;
@@ -3987,8 +4226,8 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, GpuLi
     if (prof) {
         u64 ts6 = prof_now_qpc();
         prof_record(PROF_TS_LOCK_WAIT, prof_qpc_to_us(ts2 - ts1));
-        prof_record(PROF_TS_UNMAPS, prof_qpc_to_us((ts3 - ts2) + (ts5 - ts4)));
-        prof_record(PROF_TS_EXEC_CLOSE, prof_qpc_to_us(ts6 - ts5), sources->count);
+        prof_record(PROF_TS_UNMAPS, prof_qpc_to_us((ts3 - ts2) + unmap_post_ticks));
+        prof_record(PROF_TS_EXEC_CLOSE, prof_qpc_to_us((ts6 - ts4) - unmap_post_ticks), sources->count);
     }
     return recorded;
 }
@@ -4051,6 +4290,7 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
                              nullptr, true);
                 e.map_pending = false;
                 e.tiles_dirty = true;
+                e.tiles_all_mapped = false;
                 if (prof)
                     scan_tiles += prof_now_qpc() - t0;
                 clear_entry_dirty_locked(e);
@@ -4094,14 +4334,26 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
         u64 mapped_bm[TILE_BITMAP_WORDS];
         const u64* bm_ptr = nullptr;
         bool mapped, any_mapped;
-        if (bm_pages && bm_pages <= ARRAY_COUNT(mapped_bm) * 64) {
+        u32 cur_map_epoch = (u32) * (const volatile long*)&g_sync.map_epoch;
+        if (cur_map_epoch && e.all_mapped_epoch == cur_map_epoch) {
+            mapped = true;
+            any_mapped = true;
+        } else if (bm_pages && bm_pages <= ARRAY_COUNT(mapped_bm) * 64) {
             u64 mapped_count = mem_mapped_pages((const void*)e.start, e_size, mapped_bm);
             mapped = mapped_count == bm_pages;
             any_mapped = mapped_count != 0;
             bm_ptr = mapped_bm;
+            if (mapped && cur_map_epoch && (u32) * (const volatile long*)&g_sync.map_epoch == cur_map_epoch)
+                e.all_mapped_epoch = cur_map_epoch;
+            else
+                e.all_mapped_epoch = 0;
         } else {
             mapped = mem_is_mapped((const void*)e.start, e_size);
             any_mapped = mapped || mem_any_mapped((const void*)e.start, e_size);
+            if (mapped && cur_map_epoch && (u32) * (const volatile long*)&g_sync.map_epoch == cur_map_epoch)
+                e.all_mapped_epoch = cur_map_epoch;
+            else
+                e.all_mapped_epoch = 0;
         }
         // Never filled, and a GPU copy into it is coming: loaded anyway, with zeros for memory that isn't
         // mapped, so what the copy doesn't write isn't what its place in the tile pool held (reserved
@@ -4113,12 +4365,9 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
         u64 entry_dirty_subs = e.loaded ? e.dirty_subs : ~0ull;
         bool entry_wake_urgent = e.wake_urgent; // captured before any clear below (rollback/retry)
         u8 dir_fail = 0;
-        ConsoleTextureLayout cached_layout;
-        bool cached_layout_valid = false;
         bool pt_newer_checked = false;
         bool pt_has_newer = false;
         if (mapped && e.linear) {
-            u32 cur_map_epoch = (u32) * (const volatile long*)&g_sync.map_epoch;
             u32 cur_win_gen = gpu_window_generation();
             bool skip_direct = false;
             if (!e.resource->reserved && cur_map_epoch && e.no_direct_map_epoch == cur_map_epoch &&
@@ -4146,10 +4395,10 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
                 }
                 u32 saved_mip_count = direct_linear_mip_count;
                 bool direct_pt = false;
-                if (plan_copy_from_title_memory(e.resource, e_size, sources, dependency,
+                if (plan_copy_from_title_memory(e, e_size, cur_map_epoch, cur_win_gen, sources, dependency,
                                                 &direct_linear[direct_linear_count], s_linear_mips,
                                                 ARRAY_COUNT(s_linear_mips), &direct_linear_mip_count,
-                                                &dir_fail, &cached_layout, &cached_layout_valid, &direct_pt)) {
+                                                &pt_newer_checked, &pt_has_newer, &dir_fail, &direct_pt)) {
                     if (!upload_list_get(acq)) {
                         direct_linear_mip_count = saved_mip_count;
                         if (hit_limit)
@@ -4227,14 +4476,19 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
                 u64 t0 = prof ? prof_now_qpc() : 0;
                 update_tiles(sources, e, e.resource->texture, false, false);
                 e.tiles_dirty = true;
+                e.tiles_all_mapped = false;
                 if (prof)
                     scan_tiles += prof_now_qpc() - t0;
             }
             continue;
         }
         u64 t_res = prof ? prof_now_qpc() : 0;
-        u64 unused;
-        ID3D12Resource* texture = console_resource_desktop(e.resource, &unused, GPU_READ);
+        ID3D12Resource* texture = *(ID3D12Resource* const volatile*)&e.resource->texture;
+        _ReadBarrier();
+        if (!texture) {
+            u64 unused;
+            texture = console_resource_desktop(e.resource, &unused, GPU_READ);
+        }
         if (!texture) {
             if (prof)
                 scan_res += prof_now_qpc() - t_res;
@@ -4253,8 +4507,7 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
             u64 lin_start = ALIGN_UP(staged_total, (u64)D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
             u64 lin_end = lin_start;
             if (plan_staged_linear(e, entry_dirty_strips, &s_copies[copy_count],
-                                   ARRAY_COUNT(s_copies) - copy_count, &lin_count, &lin_end,
-                                   cached_layout_valid ? &cached_layout : nullptr)) {
+                                   ARRAY_COUNT(s_copies) - copy_count, &lin_count, &lin_end)) {
                 if (prof)
                     scan_res += prof_now_qpc() - t_res;
                 keep_source(sources, texture);
@@ -4267,7 +4520,8 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
             }
         }
         if (!e.addressing)
-            e.addressing = make_addressing(e.resource, subresources, &e.extents, &e.addressing_owned);
+            e.addressing =
+                make_addressing(e.resource, subresources, &e.extents, &e.addressing_owned, &e.addr_entry);
         if (prof)
             scan_res += prof_now_qpc() - t_res;
         if (!e.addressing) {
@@ -4285,11 +4539,13 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
                 if (e.tiles)
                     tiled_entries_add_locked(&e);
                 e.tiles_dirty = true;
+                e.tiles_all_mapped = false;
             }
             if (e.tiles) {
                 // Equal page counts can describe different groups while a map notification waits.
-                if (!e.tiles_dirty && e.tiles_view_first_mip == e.resource->view_first_mip && bm_ptr &&
-                    !memcmp(e.tiles->coverage, bm_ptr, coverage_bytes)) {
+                if (!e.tiles_dirty && e.tiles_view_first_mip == e.resource->view_first_mip &&
+                    ((e.tiles_all_mapped && mapped) ||
+                     (bm_ptr && !e.tiles_all_mapped && !memcmp(e.tiles->coverage, bm_ptr, coverage_bytes)))) {
                     tiles_ok = e.tiles_any_mapped;
                 } else {
                     u64 newly_mapped = 0;
@@ -4297,8 +4553,9 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
                     tiles_ok = update_tiles(sources, e, texture, mapped, any_mapped, bm_ptr, bm_base,
                                             bm_pages, &newly_mapped, &alloc_failed);
                     entry_dirty_subs |= newly_mapped;
-                    e.tiles_dirty = alloc_failed || !bm_ptr;
-                    if (!e.tiles_dirty)
+                    e.tiles_all_mapped = !alloc_failed && mapped;
+                    e.tiles_dirty = alloc_failed || (!bm_ptr && !mapped);
+                    if (!e.tiles_dirty && bm_ptr && !e.tiles_all_mapped)
                         memcpy(e.tiles->coverage, bm_ptr, coverage_bytes);
                     e.tiles_any_mapped = tiles_ok;
                 }
@@ -4505,10 +4762,11 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
                     // Through mem_copy_mapped only: memory may be unmapped meanwhile, and pages never
                     // written read as zeros without being backed.
                     if (c.src_pitch == c.row_pitch) {
-                        mem_copy_mapped(dst, src, (u64)(c.block_rows - 1) * c.src_pitch + c.row_bytes, true);
+                        mem_copy_mapped(dst, src, (u64)(c.block_rows - 1) * c.src_pitch + c.row_bytes, true,
+                                        false);
                     } else {
                         mem_copy_mapped_2d(dst, c.row_pitch, src, c.src_pitch, c.row_bytes, c.block_rows,
-                                           true);
+                                           true, false);
                     }
                 }
             } else {
@@ -4518,10 +4776,11 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
                     if (c.src_len && c.staged_off != ~0ull)
                         mem_copy_mapped(staging->mapped + staged_base + c.staged_off,
                                         (const void*)(ld.entry->start + c.src_off), c.src_len,
-                                        !ld.entry->resource->reserved);
+                                        !ld.entry->resource->reserved, false);
                 }
             }
         }
+        mem_wc_fence();
     }
     u64 r_copy = prof ? prof_now_qpc() : 0;
 

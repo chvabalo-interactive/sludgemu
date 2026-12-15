@@ -2231,7 +2231,7 @@ static u32 collect_copy_runs(const u8* start_ptr, const u8** at_io, const u8* en
                         }
                         at = p_stop;
                         direct_bytes += chunk;
-                        if (direct_bytes >= MiB(1)) {
+                        if (direct_bytes >= MiB(4)) {
                             full = true;
                             break;
                         }
@@ -2282,7 +2282,7 @@ static u32 collect_copy_runs(const u8* start_ptr, const u8** at_io, const u8* en
                         }
                         at = p_stop;
                         direct_bytes += chunk;
-                        if (direct_bytes >= MiB(1)) {
+                        if (direct_bytes >= MiB(4)) {
                             full = true;
                             break;
                         }
@@ -2402,7 +2402,7 @@ void mem_copy_wc(void* dst, const void* src, u64 size) {
         mem_wc_fence();
 }
 
-void mem_copy_mapped(u8* dst, const void* src, u64 size, bool zero_unmapped) {
+void mem_copy_mapped(u8* dst, const void* src, u64 size, bool zero_unmapped, bool fence) {
     if (!size)
         return;
     const u8* start_ptr = (const u8*)src;
@@ -2434,21 +2434,22 @@ void mem_copy_mapped(u8* dst, const void* src, u64 size, bool zero_unmapped) {
         }
     }
 #if defined(__AVX2__)
-    if (used_nt)
+    if (fence && used_nt)
         _mm_sfence();
 #else
+    (void)fence;
     (void)used_nt;
 #endif
 }
 
 void mem_copy_mapped_2d(u8* dst, u64 dst_pitch, const void* src, u64 src_pitch, u64 row_bytes, u32 rows,
-                        bool zero_unmapped) {
+                        bool zero_unmapped, bool fence) {
     if (!rows || !row_bytes || !src_pitch)
         return;
     if (row_bytes > src_pitch)
         row_bytes = src_pitch;
     if (src_pitch == dst_pitch && row_bytes == src_pitch) {
-        mem_copy_mapped(dst, src, (u64)rows * src_pitch, zero_unmapped);
+        mem_copy_mapped(dst, src, (u64)rows * src_pitch, zero_unmapped, fence);
         return;
     }
     const u8* start_ptr = (const u8*)src;
@@ -2530,9 +2531,10 @@ void mem_copy_mapped_2d(u8* dst, u64 dst_pitch, const void* src, u64 src_pitch, 
         }
     }
 #if defined(__AVX2__)
-    if (used_nt)
+    if (fence && used_nt)
         _mm_sfence();
 #else
+    (void)fence;
     (void)used_nt;
 #endif
 }
