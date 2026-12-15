@@ -766,6 +766,235 @@ static void test_list_tail_trim() {
     CHECK(list_tail_trim_on_reset(&s, 0) == 1);
 }
 
+struct CoalesceFakeCtx {
+    bool stop_at_number_enabled;
+    u64 stop_at_number;
+    u32 batch_calls;
+    u32 batch_op_counts[16];
+    u32 batch_list_counts[16];
+    u64 batch_final_numbers[16];
+    u32 other_calls;
+    u64 other_numbers[16];
+    BacklogKind other_kinds[16];
+    u32 popped_total;
+    u32 event_order_count;
+    u64 event_order[32]; // positive = final number of batch or single op
+};
+
+static bool coalesce_fake_ready(const BacklogOp& op, void* ctx_v) {
+    const CoalesceFakeCtx* c = (const CoalesceFakeCtx*)ctx_v;
+    if (c->stop_at_number_enabled && op.number == c->stop_at_number)
+        return false;
+    return true;
+}
+
+static void coalesce_fake_exec_batch(BacklogOp* const* ops, u32 op_count, void* ctx_v) {
+    CoalesceFakeCtx* c = (CoalesceFakeCtx*)ctx_v;
+    u32 lists = 0;
+    for (u32 i = 0; i < op_count; i++)
+        lists += ops[i]->count;
+    if (c->batch_calls < ARRAY_COUNT(c->batch_op_counts)) {
+        c->batch_op_counts[c->batch_calls] = op_count;
+        c->batch_list_counts[c->batch_calls] = lists;
+        c->batch_final_numbers[c->batch_calls] = ops[op_count - 1]->number;
+    }
+    c->batch_calls++;
+    if (c->event_order_count < ARRAY_COUNT(c->event_order))
+        c->event_order[c->event_order_count++] = ops[op_count - 1]->number;
+}
+
+static void coalesce_fake_run(BacklogOp& op, void* ctx_v) {
+    CoalesceFakeCtx* c = (CoalesceFakeCtx*)ctx_v;
+    if (c->other_calls < ARRAY_COUNT(c->other_numbers)) {
+        c->other_numbers[c->other_calls] = op.number;
+        c->other_kinds[c->other_calls] = op.kind;
+    }
+    c->other_calls++;
+    if (c->event_order_count < ARRAY_COUNT(c->event_order))
+        c->event_order[c->event_order_count++] = op.number;
+}
+
+static void coalesce_fake_on_pop(u32 count, void* ctx_v) {
+    CoalesceFakeCtx* c = (CoalesceFakeCtx*)ctx_v;
+    c->popped_total += count;
+}
+
+static ID3D12CommandList* fake_list_ptr(uintptr_t id) {
+    return (ID3D12CommandList*)(id * 0x100u);
+}
+
+static void test_backlog_coalesce_execute() {
+    // 1. Consecutive ready BACKLOG_EXECUTE ops (mixed internal/empty) coalesce; non-execute ops split runs.
+    {
+        QueueBacklog b = {};
+        CoalesceFakeCtx c = {};
+        auto push_exec = [&](u64 num, bool internal, u32 list_count, uintptr_t base_id) {
+            BacklogOp* op = backlog_push(&b);
+            CHECK(op);
+            op->kind = BACKLOG_EXECUTE;
+            op->internal = internal;
+            op->number = num;
+            op->count = list_count;
+            for (u32 i = 0; i < list_count; i++)
+                op->lists[i] = fake_list_ptr(base_id + i);
+        };
+        auto push_other = [&](BacklogKind kind, u64 num) {
+            BacklogOp* op = backlog_push(&b);
+            CHECK(op);
+            op->kind = kind;
+            op->number = num;
+        };
+
+        push_exec(1, false, 2, 1);
+        push_exec(2, true, 1, 10);
+        push_exec(3, false, 0, 0);
+        push_other(BACKLOG_SIGNAL, 4);
+        push_exec(5, false, 1, 20);
+        push_exec(6, false, 2, 30);
+        push_other(BACKLOG_WAIT, 7);
+        push_other(BACKLOG_DEFERRED, 8);
+        push_other(BACKLOG_PRESENT, 9);
+        push_other(BACKLOG_UPLOAD, 10);
+        push_exec(11, false, 1, 40);
+
+        CHECK(backlog_coalesce_execute_count(&b, coalesce_fake_ready, &c) == 3u);
+        CHECK(!backlog_run_ready_batched(&b, coalesce_fake_ready, coalesce_fake_exec_batch, coalesce_fake_run,
+                                         coalesce_fake_on_pop, &c));
+        CHECK(b.count == 0 && c.popped_total == 11u);
+        CHECK(c.batch_calls == 3u && c.other_calls == 5u);
+        CHECK(c.batch_op_counts[0] == 3u && c.batch_list_counts[0] == 3u && c.batch_final_numbers[0] == 3u);
+        CHECK(c.batch_op_counts[1] == 2u && c.batch_list_counts[1] == 3u && c.batch_final_numbers[1] == 6u);
+        CHECK(c.batch_op_counts[2] == 1u && c.batch_list_counts[2] == 1u && c.batch_final_numbers[2] == 11u);
+        CHECK(c.other_kinds[0] == BACKLOG_SIGNAL && c.other_numbers[0] == 4u);
+        CHECK(c.other_kinds[1] == BACKLOG_WAIT && c.other_numbers[1] == 7u);
+        CHECK(c.other_kinds[2] == BACKLOG_DEFERRED && c.other_numbers[2] == 8u);
+        CHECK(c.other_kinds[3] == BACKLOG_PRESENT && c.other_numbers[3] == 9u);
+        CHECK(c.other_kinds[4] == BACKLOG_UPLOAD && c.other_numbers[4] == 10u);
+        const u64 want_order[] = {3, 4, 6, 7, 8, 9, 10, 11};
+        CHECK(c.event_order_count == ARRAY_COUNT(want_order));
+        for (u32 i = 0; i < ARRAY_COUNT(want_order); i++)
+            CHECK(c.event_order[i] == want_order[i]);
+        backlog_free(&b);
+    }
+
+    // 2. Stops at unready BACKLOG_EXECUTE op and returns it; resumes once ready.
+    {
+        QueueBacklog b = {};
+        CoalesceFakeCtx c = {};
+        c.stop_at_number_enabled = true;
+        c.stop_at_number = 3;
+        for (u32 i = 1; i <= 4; i++) {
+            BacklogOp* op = backlog_push(&b);
+            CHECK(op);
+            op->kind = BACKLOG_EXECUTE;
+            op->number = i;
+            op->count = 1;
+            op->lists[0] = fake_list_ptr(i);
+        }
+        BacklogOp* stopped = backlog_run_ready_batched(&b, coalesce_fake_ready, coalesce_fake_exec_batch,
+                                                       coalesce_fake_run, coalesce_fake_on_pop, &c);
+        CHECK(stopped && stopped->number == 3u && b.count == 2u && c.popped_total == 2u);
+        CHECK(c.batch_calls == 1u && c.batch_op_counts[0] == 2u && c.batch_final_numbers[0] == 2u);
+        c.stop_at_number_enabled = false;
+        CHECK(!backlog_run_ready_batched(&b, coalesce_fake_ready, coalesce_fake_exec_batch, coalesce_fake_run,
+                                         coalesce_fake_on_pop, &c));
+        CHECK(b.count == 0u && c.popped_total == 4u && c.batch_calls == 2u && c.batch_op_counts[1] == 2u &&
+              c.batch_final_numbers[1] == 4u);
+        backlog_free(&b);
+    }
+
+    // 3. Enforces BACKLOG_LISTS combined list limit.
+    {
+        QueueBacklog b = {};
+        CoalesceFakeCtx c = {};
+        const u32 counts[] = {40, 24, 1};
+        uintptr_t next_id = 1;
+        for (u32 i = 0; i < ARRAY_COUNT(counts); i++) {
+            BacklogOp* op = backlog_push(&b);
+            CHECK(op);
+            op->kind = BACKLOG_EXECUTE;
+            op->number = i + 1;
+            op->count = counts[i];
+            for (u32 j = 0; j < counts[i]; j++)
+                op->lists[j] = fake_list_ptr(next_id++);
+        }
+        CHECK(backlog_coalesce_execute_count(&b, coalesce_fake_ready, &c) == 2u);
+        CHECK(!backlog_run_ready_batched(&b, coalesce_fake_ready, coalesce_fake_exec_batch, coalesce_fake_run,
+                                         coalesce_fake_on_pop, &c));
+        CHECK(c.batch_calls == 2u && c.batch_op_counts[0] == 2u && c.batch_list_counts[0] == BACKLOG_LISTS &&
+              c.batch_op_counts[1] == 1u && c.batch_list_counts[1] == 1u);
+        backlog_free(&b);
+    }
+
+    // 4. Stops before duplicate ID3D12CommandList* pointer across ops.
+    {
+        QueueBacklog b = {};
+        CoalesceFakeCtx c = {};
+        BacklogOp* op1 = backlog_push(&b);
+        op1->kind = BACKLOG_EXECUTE;
+        op1->number = 1;
+        op1->count = 2;
+        op1->lists[0] = fake_list_ptr(100);
+        op1->lists[1] = fake_list_ptr(101);
+        BacklogOp* op2 = backlog_push(&b);
+        op2->kind = BACKLOG_EXECUTE;
+        op2->number = 2;
+        op2->count = 2;
+        op2->lists[0] = fake_list_ptr(102);
+        op2->lists[1] = fake_list_ptr(100); // duplicate of op1->lists[0]
+        CHECK(backlog_coalesce_execute_count(&b, coalesce_fake_ready, &c) == 1u);
+        CHECK(!backlog_run_ready_batched(&b, coalesce_fake_ready, coalesce_fake_exec_batch, coalesce_fake_run,
+                                         coalesce_fake_on_pop, &c));
+        CHECK(c.batch_calls == 2u && c.batch_op_counts[0] == 1u && c.batch_op_counts[1] == 1u);
+        backlog_free(&b);
+    }
+
+    // 5. Stops before non-monotonic op.number < prev_number.
+    {
+        QueueBacklog b = {};
+        CoalesceFakeCtx c = {};
+        const u64 nums[] = {10, 12, 11, 13};
+        for (u32 i = 0; i < ARRAY_COUNT(nums); i++) {
+            BacklogOp* op = backlog_push(&b);
+            op->kind = BACKLOG_EXECUTE;
+            op->number = nums[i];
+            op->count = 1;
+            op->lists[0] = fake_list_ptr(200 + i);
+        }
+        CHECK(backlog_coalesce_execute_count(&b, coalesce_fake_ready, &c) == 2u);
+        CHECK(!backlog_run_ready_batched(&b, coalesce_fake_ready, coalesce_fake_exec_batch, coalesce_fake_run,
+                                         coalesce_fake_on_pop, &c));
+        CHECK(c.batch_calls == 2u && c.batch_final_numbers[0] == 12u && c.batch_final_numbers[1] == 13u);
+        backlog_free(&b);
+    }
+
+    // 6. Works cleanly across circular ring wrap-around.
+    {
+        QueueBacklog b = {};
+        CoalesceFakeCtx c = {};
+        for (u32 i = 0; i < 12; i++) {
+            BacklogOp* op = backlog_push(&b);
+            op->kind = BACKLOG_EXECUTE;
+            op->number = i + 1;
+            backlog_pop(&b);
+        }
+        CHECK(b.first == 12u && b.capacity == 16u && b.count == 0u);
+        for (u32 i = 0; i < 8; i++) { // wraps across index 15 -> 0..3
+            BacklogOp* op = backlog_push(&b);
+            op->kind = BACKLOG_EXECUTE;
+            op->number = 100 + i;
+            op->count = 1;
+            op->lists[0] = fake_list_ptr(300 + i);
+        }
+        CHECK(backlog_coalesce_execute_count(&b, coalesce_fake_ready, &c) == 8u);
+        CHECK(!backlog_run_ready_batched(&b, coalesce_fake_ready, coalesce_fake_exec_batch, coalesce_fake_run,
+                                         coalesce_fake_on_pop, &c));
+        CHECK(b.count == 0u && c.batch_calls == 1u && c.batch_op_counts[0] == 8u &&
+              c.batch_list_counts[0] == 8u && c.batch_final_numbers[0] == 107u && c.popped_total == 8u);
+        backlog_free(&b);
+    }
+}
+
 void test_submission() {
     test_reuse_order();
     test_reuse_drop_oldest();
@@ -773,6 +1002,7 @@ void test_submission() {
     test_ring_shrink();
     test_backlog_order();
     test_backlog_holds_deferred();
+    test_backlog_coalesce_execute();
     test_upload_heap_attempts();
     test_backlog_upload_gate();
     test_allocator_spill_tier();

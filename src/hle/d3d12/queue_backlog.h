@@ -90,17 +90,40 @@ inline BacklogOp* backlog_front(QueueBacklog* b) {
     return b->count ? &b->ops[b->first] : nullptr;
 }
 
+inline BacklogOp* backlog_peek(QueueBacklog* b, u32 offset) {
+    return offset < b->count ? &b->ops[(b->first + offset) % b->capacity] : nullptr;
+}
+
+inline const BacklogOp* backlog_peek(const QueueBacklog* b, u32 offset) {
+    return offset < b->count ? &b->ops[(b->first + offset) % b->capacity] : nullptr;
+}
+
 inline BacklogOp* backlog_back(QueueBacklog* b) {
     return b->count ? &b->ops[(b->first + b->count - 1) % b->capacity] : nullptr;
 }
 
 void backlog_pop(QueueBacklog* b);
 
+// Counts consecutive ready BACKLOG_EXECUTE ops from the front of `b` that can be submitted in one
+// desktop ExecuteCommandLists call (at most BACKLOG_LISTS combined lists, monotonic submission
+// numbers, and no duplicate desktop command-list pointers). Returns 0 if the front is not a ready
+// BACKLOG_EXECUTE op.
+u32 backlog_coalesce_execute_count(const QueueBacklog* b, bool (*ready)(const BacklogOp& op, void* context),
+                                   void* context);
+
 // Runs the ops from the front, in order, while `ready` says the front one may go, and pops each after
 // `run`; stops at the first that may not: everything after it waits too, ready or not (a later signal
 // or present never passes held work). Returns the op it stopped at, or nullptr once the backlog is empty.
 BacklogOp* backlog_run_ready(QueueBacklog* b, bool (*ready)(const BacklogOp& op, void* context),
                              void (*run)(BacklogOp& op, void* context), void* context);
+
+// Like backlog_run_ready, but coalesces consecutive ready BACKLOG_EXECUTE ops through
+// `run_execute_batch` and reports the popped op count to `on_pop` (if non-null) after popping.
+BacklogOp* backlog_run_ready_batched(QueueBacklog* b, bool (*ready)(const BacklogOp& op, void* context),
+                                     void (*run_execute_batch)(BacklogOp* const* ops, u32 op_count,
+                                                               void* context),
+                                     void (*run)(BacklogOp& op, void* context),
+                                     void (*on_pop)(u32 count, void* context), void* context);
 
 // Frees the op storage (the ops must have been run or released).
 void backlog_free(QueueBacklog* b);
