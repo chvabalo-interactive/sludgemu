@@ -4,7 +4,7 @@
 #include "core/memory.h"
 #include "gpu/upload_attempt.h"
 
-#define RING_MIN_SIZE MiB(16)
+#define RING_MIN_SIZE MiB(4)
 // A ring this large means the GPU is far behind the submissions using it (or blocked on later work).
 #define RING_LARGE_SIZE MiB(256)
 
@@ -173,17 +173,13 @@ bool gpu_ring_alloc(GpuRing* r, u64 bytes, u64 alignment, u64* offset) {
 }
 
 bool gpu_ring_alloc_serial_scratch(GpuRing* r, u64 bytes, u64 alignment, u64* offset) {
+    r->serial = true;
     if (!r->buffer || bytes > r->space.size) {
-        // One batch exceeds the buffer (or there is none): grow to it, doubling the current
-        // size (speculative growth respects the ring's soft cap, the required size never does)
-        // so a rising peak takes few steps; the old buffer retires through create (its previous
-        // batch's list and recorded references keep it alive until consumed).
-        u64 size = r->buffer ? r->space.size * 2 : RING_MIN_SIZE;
-        if (r->soft_cap && size > r->soft_cap)
-            size = r->soft_cap;
-        u64 least = ALIGN_UP(bytes, MiB(1));
-        if (least > size)
-            size = least;
+        // One batch exceeds the buffer (or there is none): grow to 1.5x bytes (speculative
+        // headroom respects soft_cap, the required batch size never does); the old buffer
+        // retires through create (its previous batch's references keep it alive until consumed).
+        u64 raw = ring_space_serial_grown_size(bytes, RING_MIN_SIZE, r->soft_cap);
+        u64 size = raw > ~0ull - (MiB(1) - 1) ? ~0ull : ALIGN_UP(raw, MiB(1));
         if (!create(r, size))
             return false;
     }
@@ -202,7 +198,8 @@ void gpu_ring_trim(GpuRing* r) {
         return;
     r->look_at = now + GPU_RING_LOOK_PERIOD_MS;
     ring_space_reclaim(&r->space, gpu_queue_completed(r->slot));
-    u64 size = ring_space_look(&r->space, RING_MIN_SIZE);
+    u64 size = r->serial ? ring_space_look_serial(&r->space, RING_MIN_SIZE)
+                         : ring_space_look(&r->space, RING_MIN_SIZE);
     if (size == RING_SPACE_IDLE) {
         LOG_I("gpu", "an idle GPU ring of %llu MiB goes", r->space.size >> 20);
         gpu_ring_release(r);

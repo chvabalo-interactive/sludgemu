@@ -15,6 +15,8 @@ struct GpuRing {
                  // unordered access (set before the first gpu_ring_alloc)
     bool in_local; // accounting placement of the current buffer: video-memory heap (default or
                    // GPU_UPLOAD) vs system-memory heap; classifies usage counters, not residency
+    bool serial;   // set by gpu_ring_alloc_serial_scratch: single-batch reuse at offset 0 (trim uses
+                   // ring_space_look_serial instead of multi-submission 2x/4x hysteresis)
     ID3D12Resource* buffer;
     u8* mapped;
     u64 address; // the buffer's GPU address
@@ -34,18 +36,19 @@ bool gpu_ring_alloc(GpuRing* ring, u64 bytes, u64 alignment, u64* offset);
 // Allocates a whole serialized batch at offset 0 of the ring buffer, growing it (retiring the old
 // buffer through the usual references) only when one batch exceeds it: for GPU-only scratch whose
 // contents die at the end of each batch on a single queue (the tile queue's detile scratch, one
-// ExecuteCommandLists per batch), where queue order alone ends each batch's lifetime. The caller
-// must guarantee that serialization; host-staging and own-queue rings keep gpu_ring_alloc.
+// ExecuteCommandLists per batch), where queue order alone ends each batch's lifetime. Marks the
+// ring `serial` so gpu_ring_trim uses single-batch sizing. The caller must guarantee that
+// serialization; host-staging and own-queue rings keep gpu_ring_alloc.
 bool gpu_ring_alloc_serial_scratch(GpuRing* ring, u64 bytes, u64 alignment, u64* offset);
 
 // The regions handed out since the last call are used by submission `number` of the ring's queue.
 void gpu_ring_submitted(GpuRing* ring, u64 number);
 
 // Gives back what a burst of work grew the ring to: every few seconds it is recreated at twice what it
-// held at most since the last look, when that is a quarter of it or less, and released altogether when
-// nothing was taken from it meanwhile. The owner calls it often (once per submission is fine: it is a
-// clock read until a look is due), never between a gpu_ring_alloc and gpu_ring_submitted of regions
-// whose buffer it hasn't kept a reference to.
+// held at most since the last look when that is a quarter of it or less (or 1.25x at half or less for
+// serial scratch rings), and released altogether when nothing was taken from it meanwhile. The owner
+// calls it often (once per submission is fine: it is a clock read until a look is due), never between
+// a gpu_ring_alloc and gpu_ring_submitted of regions whose buffer it hasn't kept a reference to.
 void gpu_ring_trim(GpuRing* ring);
 
 void gpu_ring_release(GpuRing* ring);

@@ -253,8 +253,10 @@ static bool run_uploads_on_tile_queue(bool try_only = false, bool* ran = nullptr
     g_uploads.lists.name = "texture uploads";
     g_uploads.scratch.slot = g_uploads.staging.slot = slot;
     g_uploads.staging.upload = true;
-    g_uploads.scratch.soft_cap = MiB(256);
-    g_uploads.staging.soft_cap = MiB(256);
+    // Tight caps around UPLOAD_BUDGET (32 MiB): scratch holds one serialized batch at offset 0,
+    // staging holds two upload lists plus single-texture overshoot for double-buffered DMA overlap.
+    g_uploads.scratch.soft_cap = MiB(48);
+    g_uploads.staging.soft_cap = MiB(80);
     // One list takes so many textures and bytes; the work submitted next may sample any of them, so as many
     // lists go as it takes.
     TextureUploadSources sources;

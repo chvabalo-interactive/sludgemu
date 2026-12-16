@@ -3476,7 +3476,8 @@ void gpu_page_tables_init() {
     g_pt.fence = gpu_queue_fence(g_pt.slot);
     g_pt.staging.upload = true;
     g_pt.staging.slot = g_pt.slot;
-    g_pt.staging.soft_cap = MiB(128);
+    // Two full PT_STAGING_CHUNK (32 MiB) slices in flight before waiting on the oldest submission.
+    g_pt.staging.soft_cap = MiB(64);
 
     D3D12_RESOURCE_DESC desc = {};
     desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;

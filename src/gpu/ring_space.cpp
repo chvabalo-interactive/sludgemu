@@ -110,6 +110,15 @@ u64 ring_space_grown_size(const RingSpace* s, u64 bytes, u64 soft_cap) {
     return grown > need ? grown : need;
 }
 
+u64 ring_space_serial_grown_size(u64 bytes, u64 least, u64 soft_cap) {
+    u64 half = bytes >> 1;
+    u64 grown = bytes > ~0ull - half ? ~0ull : bytes + half;
+    if (soft_cap && grown > soft_cap)
+        grown = soft_cap;
+    u64 floor = bytes > least ? bytes : least;
+    return grown > floor ? grown : floor;
+}
+
 u64 ring_space_look(RingSpace* s, u64 least) {
     bool idle = s->takes == 0;
     u64 want = ALIGN_UP(s->peak * 2, MiB(1));
@@ -123,6 +132,20 @@ u64 ring_space_look(RingSpace* s, u64 least) {
     // have its buffer replaced under it. The hold lasts until the next successful submit
     // stamps them, or the owner shuts the ring down after a recording failure. Submitted-
     // but-unreclaimed regions do not hold it (they live in the retired buffer, ring_space.h).
+    if (s->count && s->uses[(s->first + s->count - 1) % RING_SPACE_MAX_USES].submission == 0)
+        return 0;
+    return idle ? RING_SPACE_IDLE : shrink ? want : 0;
+}
+
+u64 ring_space_look_serial(RingSpace* s, u64 least) {
+    bool idle = s->takes == 0;
+    u64 slack = s->peak >> 2;
+    u64 padded = s->peak > ~0ull - slack ? ~0ull : s->peak + slack;
+    u64 want = padded > ~0ull - (MiB(1) - 1) ? ~0ull : ALIGN_UP(padded, MiB(1));
+    want = want > least ? want : least;
+    bool shrink = s->peak <= s->size / 2 && want < s->size;
+    s->peak = ring_space_in_use(s);
+    s->takes = 0;
     if (s->count && s->uses[(s->first + s->count - 1) % RING_SPACE_MAX_USES].submission == 0)
         return 0;
     return idle ? RING_SPACE_IDLE : shrink ? want : 0;

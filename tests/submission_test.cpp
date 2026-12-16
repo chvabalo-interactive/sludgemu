@@ -284,6 +284,53 @@ static void test_ring_shrink() {
     CHECK(ring_space_in_use(&s) == 1000 - 300 + 250);
 }
 
+static void test_ring_serial() {
+    // Serial growth: 1.5x bytes capped by soft_cap on speculative slack, never below max(bytes, least).
+    CHECK(ring_space_serial_grown_size(MiB(2), MiB(4), MiB(48)) == MiB(4));
+    CHECK(ring_space_serial_grown_size(MiB(12), MiB(4), MiB(48)) == MiB(18));
+    CHECK(ring_space_serial_grown_size(MiB(34), MiB(4), MiB(48)) == MiB(48));
+    CHECK(ring_space_serial_grown_size(MiB(66), MiB(4), MiB(48)) == MiB(66));
+    CHECK(ring_space_serial_grown_size(MiB(66), MiB(4), 0) == MiB(99));
+    CHECK(ring_space_serial_grown_size(~0ull, MiB(4), MiB(48)) == ~0ull);
+    CHECK(ring_space_serial_grown_size(~0ull - 10, MiB(4), 0) == ~0ull);
+
+    RingSpace s;
+    u64 at = 0;
+
+    // Idle serial ring goes.
+    ring_space_reset(&s, MiB(64));
+    CHECK(ring_space_look_serial(&s, MiB(4)) == RING_SPACE_IDLE);
+
+    // Shrinks once peak <= size / 2 to ALIGN_UP(peak * 1.25, 1 MiB).
+    ring_space_reset(&s, MiB(66));
+    CHECK(ring_space_reuse(&s, MiB(30), 256, &at) && at == 0);
+    ring_space_submitted(&s, 1);
+    ring_space_reclaim(&s, 1);
+    CHECK(ring_space_look_serial(&s, MiB(4)) == MiB(38));
+
+    // Oscillation-free hysteresis: same 30 MiB peak in a 38 MiB buffer stays (30 > 38 / 2).
+    ring_space_reset(&s, MiB(38));
+    CHECK(ring_space_reuse(&s, MiB(30), 256, &at) && at == 0);
+    ring_space_submitted(&s, 2);
+    ring_space_reclaim(&s, 2);
+    CHECK(ring_space_look_serial(&s, MiB(4)) == 0);
+
+    // Never shrinks below least.
+    ring_space_reset(&s, MiB(48));
+    CHECK(ring_space_reuse(&s, 4096, 256, &at) && at == 0);
+    ring_space_submitted(&s, 3);
+    ring_space_reclaim(&s, 3);
+    CHECK(ring_space_look_serial(&s, MiB(4)) == MiB(4));
+
+    // Unsubmitted (submission 0) region holds against both shrink and idle release.
+    ring_space_reset(&s, MiB(64));
+    CHECK(ring_space_reuse(&s, 4096, 256, &at) && at == 0);
+    CHECK(ring_space_look_serial(&s, MiB(4)) == 0);
+    CHECK(ring_space_look_serial(&s, MiB(4)) == 0);
+    ring_space_submitted(&s, 4);
+    CHECK(ring_space_look_serial(&s, MiB(4)) == RING_SPACE_IDLE);
+}
+
 static void test_backlog_order() {
     QueueBacklog b = {};
     CHECK(!backlog_front(&b) && !backlog_back(&b));
@@ -1001,6 +1048,7 @@ void test_submission() {
     test_reuse_drop_oldest();
     test_ring_space();
     test_ring_shrink();
+    test_ring_serial();
     test_backlog_order();
     test_backlog_holds_deferred();
     test_backlog_coalesce_execute();

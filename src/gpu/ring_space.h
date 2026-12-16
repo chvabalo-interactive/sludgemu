@@ -65,6 +65,11 @@ u64 ring_space_in_use(const RingSpace* s);
 // sizes the growth instead of the span, which also counts alignment padding between regions.
 u64 ring_space_grown_size(const RingSpace* s, u64 bytes, u64 soft_cap);
 
+// Size to allocate or grow a serial-scratch ring (ring_space_reuse, one batch at offset 0 at a time)
+// for a single batch of `bytes`: 1.5x `bytes` (speculative headroom capped by `soft_cap` when
+// non-zero), never below `max(bytes, least)`. Saturates at ~0.
+u64 ring_space_serial_grown_size(u64 bytes, u64 least, u64 soft_cap);
+
 // A ring grows instead of waiting for the GPU, so a burst of work leaves it far larger than the work
 // after needs, and its memory counts against the system's commit for as long as it lives. Its owner
 // looks now and then, after ring_space_reclaim: this returns the size to recreate the ring at when the
@@ -76,3 +81,8 @@ u64 ring_space_grown_size(const RingSpace* s, u64 bytes, u64 soft_cap);
 // starts a new period whose peak is what is in use now.
 #define RING_SPACE_IDLE ~0ull
 u64 ring_space_look(RingSpace* s, u64 least);
+
+// Trim decision for a serial-scratch ring (ring_space_reuse): with no wrap-around or concurrent
+// in-flight accumulation, shrinks once `peak <= size / 2` to 1.25x `peak` (MiB-aligned, at least
+// `least`), returns RING_SPACE_IDLE when idle, and preserves the unsubmitted (submission 0) hold.
+u64 ring_space_look_serial(RingSpace* s, u64 least);
