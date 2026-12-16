@@ -3747,7 +3747,7 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
 
 // --- lossless live GPU_TILE_TEXTURE compaction -------------------------------------------------------
 //
-// Sparse 64 MiB GPU_TILE_TEXTURE heaps pin whole heaps for a handful of live tiles. Compaction moves
+// Sparse GPU_TILE_TEXTURE heaps pin whole heaps for a handful of live tiles. Compaction moves
 // live tiles off a heap marked draining (tile_pool) into dense non-draining heaps, losslessly and
 // without evicting anything: copy each moving tile box (and packed mip) into a temporary reserved
 // clone on the tile queue, then remap the live texture onto the clone's tiles group by group on the
@@ -4124,8 +4124,7 @@ static u64 compact_draining_tiles_locked() {
         // no movable tiles (e.g. only host_written or dirty tiles remain), back off to COMPACT_CHECK_MS.
         g_sync.compact_pace_ms = (LONG64)(stop_alloc ? COMPACT_PACE_MS : COMPACT_CHECK_MS);
         compact_clear_pending();
-        if (stop_alloc)
-            gpu_tiles_reclaim();
+        gpu_tiles_reclaim();
         return 0;
     }
     g_sync.compact_pace_ms = (LONG64)COMPACT_PACE_MS;

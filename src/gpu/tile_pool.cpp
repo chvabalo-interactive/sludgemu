@@ -15,13 +15,14 @@
 struct TileHeap {
     ID3D12Heap* heap; // nullptr: an empty slot
     u32 serial;       // of the heap, counting every heap made
+    u32 capacity;     // tiles in this heap (GPU_TEX_HEAP_TILES for textures, GPU_TILE_HEAP_TILES for pinned)
     u32 free;
-    u8 kind;       // GpuTileClass
-    bool viewed;   // a pool view maps it (gpu_tile_heap_view); pinned heaps only
-    bool retiring; // empty and released once no view maps it; no tiles are handed out from it
+    u8 kind;                // GpuTileClass
+    bool viewed;            // a pool view maps it (gpu_tile_heap_view); pinned heaps only
+    bool retiring;          // empty and released once no view maps it; no tiles are handed out from it
     volatile LONG draining; // sparse GPU_TILE_TEXTURE heap being compacted; new allocs avoid it (atomic:
                             // gpu_tile_is_draining reads it lock-free, set_draining_locked writes it)
-    u64 taken[HEAP_WORDS]; // a bit per tile: handed out, or freed and not reclaimed yet
+    u64 taken[HEAP_WORDS];  // a bit per tile: handed out, or freed and not reclaimed yet
 };
 
 // Tiles freed together: reusable once the GPU reached `point`.
@@ -34,9 +35,11 @@ static struct {
     SRWLOCK lock;
     TileHeap heaps[MAX_TILE_HEAPS];
     u32 heap_count;
-    u32 taken;          // tiles taken in all heaps
-    u32 tex_taken;      // tiles taken in GPU_TILE_TEXTURE heaps
-    u32 tex_heaps;      // live GPU_TILE_TEXTURE heaps
+    u32 reserved_tiles;     // total tile capacity across all live heaps
+    u32 taken;              // tiles taken in all heaps
+    u32 tex_taken;          // tiles taken in GPU_TILE_TEXTURE heaps
+    u32 tex_heaps;          // live GPU_TILE_TEXTURE heaps
+    u32 tex_reserved_tiles; // total tile capacity across live GPU_TILE_TEXTURE heaps
     u32 tex_draining_count; // live GPU_TILE_TEXTURE heaps marked draining
     u32 heaps_released;     // total empty heaps released back to D3D12
     // Freed tiles in order: the sealed batches' first, then those freed since the last seal.
@@ -110,8 +113,12 @@ static void release_heap_locked(TileHeap& h) {
     if (h.kind == GPU_TILE_PINNED)
         InterlockedIncrement(&g_pinned_view_gen);
     set_draining_locked(h, false);
-    if (h.kind == GPU_TILE_TEXTURE)
+    g_pool.reserved_tiles -= h.capacity;
+    if (h.kind == GPU_TILE_TEXTURE) {
         g_pool.tex_heaps--;
+        g_pool.tex_reserved_tiles -= h.capacity;
+    }
+    h.capacity = 0;
     g_pool.heap_count--;
     g_pool.heaps_released++;
 }
@@ -136,7 +143,7 @@ static void reclaim_locked() {
     u32 empty_pinned = 0;
     for (u32 i = 0; i < MAX_TILE_HEAPS; i++) {
         TileHeap& h = g_pool.heaps[i];
-        if (!h.heap || h.retiring || h.kind != GPU_TILE_PINNED || h.free != GPU_TILE_HEAP_TILES ||
+        if (!h.heap || h.retiring || h.kind != GPU_TILE_PINNED || h.free != h.capacity ||
             ++empty_pinned <= SPARE_HEAPS_PER_CLASS)
             continue;
         if (h.viewed) {
@@ -150,7 +157,7 @@ static void reclaim_locked() {
     u32 empty_tex = 0;
     for (u32 i = MAX_TILE_HEAPS; i-- > 0;) {
         TileHeap& h = g_pool.heaps[i];
-        if (!h.heap || h.retiring || h.kind != GPU_TILE_TEXTURE || h.free != GPU_TILE_HEAP_TILES)
+        if (!h.heap || h.retiring || h.kind != GPU_TILE_TEXTURE || h.free != h.capacity)
             continue;
         if (++empty_tex <= SPARE_HEAPS_PER_CLASS) {
             set_draining_locked(h, false); // an empty spare has nothing to drain
@@ -164,7 +171,8 @@ static void reclaim_locked() {
 }
 
 // Marks sparse GPU_TILE_TEXTURE heaps draining when free headroom exceeds GPU_TEX_COMPACT_HEADROOM_TILES,
-// and cancels draining on fullest draining heaps if headroom drops below one heap. Lock held.
+// and cancels draining on fullest draining heaps if headroom drops below
+// GPU_TEX_COMPACT_CANCEL_HEADROOM_TILES. Lock held.
 static void update_compaction_locked() {
     while (g_pool.tex_draining_count > 0) {
         u64 non_draining_free = 0;
@@ -172,11 +180,16 @@ static void update_compaction_locked() {
         u32 fullest_slot = MAX_TILE_HEAPS;
         u32 fullest_used = 0;
         for (u32 i = 0; i < MAX_TILE_HEAPS; i++) {
-            const TileHeap& h = g_pool.heaps[i];
+            TileHeap& h = g_pool.heaps[i];
             if (!h.heap || h.retiring || h.kind != GPU_TILE_TEXTURE)
                 continue;
             if (h.draining) {
-                u32 u = GPU_TILE_HEAP_TILES - h.free;
+                u32 u = h.capacity - h.free;
+                if (!u) {
+                    set_draining_locked(h, false);
+                    non_draining_free += h.free;
+                    continue;
+                }
                 draining_used += u;
                 if (fullest_slot == MAX_TILE_HEAPS || u >= fullest_used) {
                     fullest_used = u;
@@ -186,9 +199,9 @@ static void update_compaction_locked() {
                 non_draining_free += h.free;
             }
         }
-        if (non_draining_free >= draining_used + GPU_TEX_COMPACT_HEADROOM_TILES ||
+        if (non_draining_free >= draining_used + GPU_TEX_COMPACT_CANCEL_HEADROOM_TILES ||
             fullest_slot == MAX_TILE_HEAPS)
-            break; // cancelling keeps the 2-heap headroom the selector promises
+            break; // hysteresis floor prevents cancel/restart oscillation during small bursts
         set_draining_locked(g_pool.heaps[fullest_slot], false);
     }
     while (g_pool.tex_draining_count < GPU_TEX_COMPACT_MAX_DRAINING) {
@@ -199,7 +212,7 @@ static void update_compaction_locked() {
             const TileHeap& h = g_pool.heaps[i];
             if (!h.heap || h.retiring || h.kind != GPU_TILE_TEXTURE)
                 continue;
-            u32 u = GPU_TILE_HEAP_TILES - h.free;
+            u32 u = h.capacity - h.free;
             if (h.draining) {
                 draining_used += u;
             } else {
@@ -208,7 +221,7 @@ static void update_compaction_locked() {
             }
         }
         u32 pick =
-            gpu_tile_pick_draining_heap(used, eligible, MAX_TILE_HEAPS, GPU_TILE_HEAP_TILES, draining_used,
+            gpu_tile_pick_draining_heap(used, eligible, MAX_TILE_HEAPS, GPU_TEX_HEAP_TILES, draining_used,
                                         GPU_TEX_COMPACT_MAX_USED, GPU_TEX_COMPACT_HEADROOM_TILES);
         if (pick == MAX_TILE_HEAPS)
             break;
@@ -217,15 +230,17 @@ static void update_compaction_locked() {
 }
 
 static bool create_heap_locked(u32 slot, GpuTileClass kind) {
+    const u32 cap = (kind == GPU_TILE_TEXTURE) ? GPU_TEX_HEAP_TILES : GPU_TILE_HEAP_TILES;
+    const u64 bytes = (u64)cap * GPU_TILE_SIZE;
     // Video memory counts towards the system's commit too: without room for it, tiles go without.
-    if (!mem_commit_available(GPU_TILE_HEAP_TILES * GPU_TILE_SIZE)) {
+    if (!mem_commit_available(bytes)) {
         static volatile long logged = 0;
         if (log_once_flag(&logged))
             LOG_E("gpu", "the system is out of commit; textures go without memory for some tiles");
         return false;
     }
     D3D12_HEAP_DESC desc = {};
-    desc.SizeInBytes = GPU_TILE_HEAP_TILES * GPU_TILE_SIZE;
+    desc.SizeInBytes = bytes;
     desc.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
     desc.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
     // Tiles back buffers (page tables) and textures alike, which heaps allow from resource heap tier 2
@@ -257,23 +272,30 @@ static bool create_heap_locked(u32 slot, GpuTileClass kind) {
     TileHeap& h = g_pool.heaps[slot];
     h.kind = (u8)kind;
     h.serial = ++g_pool.serial;
-    h.free = GPU_TILE_HEAP_TILES;
+    h.capacity = cap;
+    h.free = cap;
     h.viewed = h.retiring = false;
     InterlockedExchange(&h.draining, 0); // a fresh slot was never draining: no count to adjust
     InterlockedAnd64(&g_tex_draining_mask[slot >> 6], (LONG64) ~(1ull << (slot & 63u)));
     memset(h.taken, 0, sizeof(h.taken));
+    for (u32 w = cap / 64u; w < HEAP_WORDS; w++)
+        h.taken[w] = ~0ull;
     MemoryBarrier();
     h.heap = heap;
     if (kind == GPU_TILE_PINNED)
         InterlockedIncrement(&g_pinned_view_gen);
     g_pool.heap_count++;
-    if (kind == GPU_TILE_TEXTURE)
+    g_pool.reserved_tiles += cap;
+    if (kind == GPU_TILE_TEXTURE) {
         g_pool.tex_heaps++;
+        g_pool.tex_reserved_tiles += cap;
+    }
     return true;
 }
 
 bool gpu_tiles_alloc_class(u32 count, u32* tiles, GpuTileClass kind) {
-    if (!count || count > GPU_TILE_HEAP_TILES)
+    const u32 max_tiles = (kind == GPU_TILE_TEXTURE) ? GPU_TEX_HEAP_TILES : GPU_TILE_HEAP_TILES;
+    if (!count || count > max_tiles)
         return false;
     AcquireSRWLockExclusive(&g_pool.lock);
     seal_locked();
@@ -344,7 +366,7 @@ void gpu_tiles_reclaim() {
 }
 
 bool gpu_tiles_alloc_compact(u32 count, u32* tiles) {
-    if (!count || count > GPU_TILE_HEAP_TILES)
+    if (!count || count > GPU_TEX_HEAP_TILES)
         return false;
     AcquireSRWLockExclusive(&g_pool.lock);
     // No seal/reclaim here: compaction calls this per tile group in paced batches, and the periodic
@@ -687,7 +709,7 @@ void gpu_slots_free(const GpuSlots& slots) {
 void gpu_tile_usage(u64* used, u64* reserved) {
     AcquireSRWLockShared(&g_pool.lock);
     *used = (u64)g_pool.taken * GPU_TILE_SIZE;
-    *reserved = (u64)g_pool.heap_count * GPU_TILE_HEAP_TILES * GPU_TILE_SIZE;
+    *reserved = (u64)g_pool.reserved_tiles * GPU_TILE_SIZE;
     ReleaseSRWLockShared(&g_pool.lock);
 }
 
@@ -696,7 +718,7 @@ void gpu_tile_class_usage(u64* tex_used, u64* tex_reserved, u32* heaps_released)
     if (tex_used)
         *tex_used = (u64)g_pool.tex_taken * GPU_TILE_SIZE;
     if (tex_reserved)
-        *tex_reserved = (u64)g_pool.tex_heaps * GPU_TILE_HEAP_TILES * GPU_TILE_SIZE;
+        *tex_reserved = (u64)g_pool.tex_reserved_tiles * GPU_TILE_SIZE;
     if (heaps_released)
         *heaps_released = g_pool.heaps_released;
     ReleaseSRWLockShared(&g_pool.lock);

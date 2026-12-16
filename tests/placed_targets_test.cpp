@@ -450,6 +450,29 @@ static void test_placed_resource_backing_sharing() {
     CHECK(!placed_resource_can_share_backing(false, false, false, 0, false));
 }
 
+static void test_placed_array_prefer_whole() {
+    const u64 tile = KiB(64);
+    // Small-slice Texture2DArray shapes that bloat 8x-16x under 1-tile-per-slice reserved tiling.
+    CHECK(placed_array_prefer_whole(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 156, KiB(640), tile));
+    CHECK(placed_array_prefer_whole(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 53, KiB(256), tile));
+    CHECK(placed_array_prefer_whole(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 32, KiB(256), tile));
+    // Single-slice Texture2D and non-Texture2D dimensions keep reserved tiling.
+    CHECK(!placed_array_prefer_whole(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1, KiB(16), tile));
+    CHECK(!placed_array_prefer_whole(D3D12_RESOURCE_DIMENSION_TEXTURE1D, 64, KiB(64), tile));
+    CHECK(!placed_array_prefer_whole(D3D12_RESOURCE_DIMENSION_TEXTURE3D, 64, KiB(64), tile));
+    CHECK(!placed_array_prefer_whole(D3D12_RESOURCE_DIMENSION_BUFFER, 64, KiB(64), tile));
+    // Exact 2x savings boundary: 8 slices * 64 KiB = 512 KiB -> <= 256 KiB prefers whole.
+    CHECK(placed_array_prefer_whole(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 8, KiB(256), tile));
+    CHECK(!placed_array_prefer_whole(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 8, KiB(256) + 1, tile));
+    // Exact 4 MiB cap: large streamable arrays stay reserved.
+    CHECK(placed_array_prefer_whole(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 200, MiB(4), tile));
+    CHECK(!placed_array_prefer_whole(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 200, MiB(4) + 1, tile));
+    // Invalid / zero inputs.
+    CHECK(!placed_array_prefer_whole(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 64, 0, tile));
+    CHECK(!placed_array_prefer_whole(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 64, UINT64_MAX, tile));
+    CHECK(!placed_array_prefer_whole(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 64, KiB(64), 0));
+}
+
 void test_placed_targets() {
     test_cast_families();
     test_cast_lists();
@@ -459,4 +482,5 @@ void test_placed_targets() {
     test_placed_copies();
     test_placed_coarser_mip_reuse();
     test_placed_resource_backing_sharing();
+    test_placed_array_prefer_whole();
 }

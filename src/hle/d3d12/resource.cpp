@@ -258,12 +258,19 @@ void console_reserved_texture_retire(ID3D12Resource* texture, const GpuRetirePoi
         gpu_retire((IUnknown*)overflow); // the oldest pending entry, released against its own point
 }
 
+static D3D12_RESOURCE_ALLOCATION_INFO cached_allocation_info(const D3D12_RESOURCE_DESC1& desc);
+
 // Textures following the title's mappings get reserved desktop textures (see texture_sync): their
 // tiles get VRAM only where the title mapped memory. nullptr where that can't be.
 static ID3D12Resource* create_reserved_texture(ConsoleResource* r, const D3D12_RESOURCE_DESC1& desc,
                                                D3D12_BARRIER_LAYOUT layout, bool whole_fallback) {
     if (!texture_sync_tiles(r->desc) || !reserved_texture_supported(desc))
         return nullptr;
+    if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.DepthOrArraySize > 1) {
+        D3D12_RESOURCE_ALLOCATION_INFO info = cached_allocation_info(desc);
+        if (placed_array_prefer_whole(desc.Dimension, desc.DepthOrArraySize, info.SizeInBytes, GPU_TILE_SIZE))
+            return nullptr;
+    }
     if (r->placed_view && layout == D3D12_BARRIER_LAYOUT_COMMON) {
         if (ID3D12Resource* reused = acquire_reserved_texture(desc)) {
             r->reserved = true;

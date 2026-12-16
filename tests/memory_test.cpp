@@ -2810,7 +2810,7 @@ static void test_rt_structures_reclaim() {
 }
 
 static void test_tile_pool_compaction() {
-    const u32 H = GPU_TILE_HEAP_TILES;
+    const u32 H = GPU_TEX_HEAP_TILES;
     const u32 MAX_U = GPU_TEX_COMPACT_MAX_USED;
     const u32 HEAD = GPU_TEX_COMPACT_HEADROOM_TILES;
 
@@ -2820,23 +2820,30 @@ static void test_tile_pool_compaction() {
         const bool elig[2] = {true, true};
         CHECK(gpu_tile_pick_draining_heap(used, elig, 2, H, 0, MAX_U, HEAD) == 2);
     }
-    // All heaps above max_used: none picked.
+    // All heaps above max_used (384 tiles = 75% of 512): none picked.
     {
-        const u32 used[5] = {600, 700, 800, 900, 1024};
+        const u32 used[5] = {385, 400, 450, 500, 512};
         const bool elig[5] = {true, true, true, true, true};
         CHECK(gpu_tile_pick_draining_heap(used, elig, 5, H, 0, MAX_U, HEAD) == 5);
     }
+    // Heap exactly at max_used (75% = 384 tiles) is eligible when headroom permits.
+    {
+        // other_free = 112 + 112 + 512 * 3 = 1760 >= 384 + 1024 = 1408.
+        const u32 used[6] = {384, 400, 400, 0, 0, 0};
+        const bool elig[6] = {true, true, true, true, true, true};
+        CHECK(gpu_tile_pick_draining_heap(used, elig, 6, H, 0, MAX_U, HEAD) == 0);
+    }
     // Insufficient headroom: other_free < draining_used + used + 2*H -> none picked.
     {
-        const u32 used[4] = {100, 700, 700, 700}; // other_free = 324+324+324 = 972 < 100 + 2048
+        const u32 used[4] = {100, 350, 350, 350}; // other_free = 162*3 = 486 < 100 + 1024
         const bool elig[4] = {true, true, true, true};
         CHECK(gpu_tile_pick_draining_heap(used, elig, 4, H, 0, MAX_U, HEAD) == 4);
     }
     // Sufficient headroom: picks sparsest live (>0) heap, tie-breaking by lowest slot.
     {
-        const u32 used[7] = {43, 1, 2, 1, 210, 800, 1024};
+        const u32 used[7] = {43, 1, 2, 1, 210, 400, 512};
         const bool elig[7] = {true, true, true, true, true, true, true};
-        // other_free excluding slot 1 = (1024-43)+(1024-2)+(1024-1)+(1024-210)+(1024-800)+0 = 4064 >= 1+2048
+        // other_free excluding slot 1 = (512-43)+(512-2)+(512-1)+(512-210)+(512-400)+0 = 1904 >= 1+1024
         CHECK(gpu_tile_pick_draining_heap(used, elig, 7, H, 0, MAX_U, HEAD) == 1);
         // Once slot 1 is marked draining (elig[1]=false, draining_used=1), next pick is slot 3 (also 1 tile).
         const bool elig2[7] = {true, false, true, true, true, true, true};
@@ -2844,16 +2851,16 @@ static void test_tile_pool_compaction() {
     }
     // Respects draining_used at the headroom boundary.
     {
-        // 4 heaps: slot 0 has 100 used; slots 1..3 have 200 used each -> other_free = 3 * 824 = 2472.
-        // 2472 >= draining_used + 100 + 2048 iff draining_used <= 324.
-        const u32 used[4] = {100, 200, 200, 200};
+        // 4 heaps: slot 0 has 100 used; slots 1..3 have 100 used each -> other_free = 3 * 412 = 1236.
+        // 1236 >= draining_used + 100 + 1024 iff draining_used <= 112.
+        const u32 used[4] = {100, 100, 100, 100};
         const bool elig[4] = {true, true, true, true};
-        CHECK(gpu_tile_pick_draining_heap(used, elig, 4, H, 324, MAX_U, HEAD) == 0);
-        CHECK(gpu_tile_pick_draining_heap(used, elig, 4, H, 325, MAX_U, HEAD) == 4);
+        CHECK(gpu_tile_pick_draining_heap(used, elig, 4, H, 112, MAX_U, HEAD) == 0);
+        CHECK(gpu_tile_pick_draining_heap(used, elig, 4, H, 113, MAX_U, HEAD) == 4);
     }
     // Empty heaps (used==0) are skipped (already handled by empty-heap reclaim).
     {
-        const u32 used[5] = {0, 50, 200, 200, 200};
+        const u32 used[5] = {0, 50, 100, 100, 100};
         const bool elig[5] = {true, true, true, true, true};
         CHECK(gpu_tile_pick_draining_heap(used, elig, 5, H, 0, MAX_U, HEAD) == 1);
     }

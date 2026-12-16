@@ -10,12 +10,15 @@
 // in it. Thread safe.
 
 #define GPU_TILE_SIZE            KiB(64)
-#define GPU_TILE_HEAP_TILES      1024u // 64 MiB heaps
-#define GPU_TILE_MAX_HEAPS       256u  // 16 GiB of tiles
+#define GPU_TILE_HEAP_TILES      1024u // 64 MiB pinned heaps and tile-ID slot stride
+#define GPU_TEX_HEAP_TILES       512u  // 32 MiB heaps for streaming GPU_TILE_TEXTURE
+#define GPU_TILE_MAX_HEAPS       256u  // up to 256 tile heaps
 #define GPU_TILE_HEAP_MASK_WORDS (GPU_TILE_MAX_HEAPS / 64u)
 #define GPU_NO_TILE              0xffffffffu
 
 static_assert((GPU_TILE_MAX_HEAPS % 64u) == 0, "GPU_TILE_MAX_HEAPS must be a multiple of 64");
+static_assert(GPU_TEX_HEAP_TILES <= GPU_TILE_HEAP_TILES && (GPU_TEX_HEAP_TILES % 64u) == 0,
+              "GPU_TEX_HEAP_TILES must be a multiple of 64 and <= GPU_TILE_HEAP_TILES");
 
 struct GpuTileHeapMask {
     u64 words[GPU_TILE_HEAP_MASK_WORDS];
@@ -64,13 +67,16 @@ bool gpu_tiles_alloc_class(u32 count, u32* tiles, GpuTileClass kind);
 // Seals pending freed tiles and reclaims completed batches, releasing empty heaps beyond spares.
 void gpu_tiles_reclaim();
 
-// Live GPU_TILE_TEXTURE heap compaction policy:
-// - Only mark a heap draining when its used tiles are <= MAX_USED (guaranteed >= 2x return per MiB copied),
-// - Keep at least HEADROOM_TILES (2 x 64 MiB = 128 MiB) of free tiles across the remaining non-draining
-//   heaps after absorbing all draining heaps' tiles, so compaction never forces a new heap allocation.
-#define GPU_TEX_COMPACT_MAX_DRAINING   4u
-#define GPU_TEX_COMPACT_MAX_USED       (GPU_TILE_HEAP_TILES / 2u) // <= 512 tiles (32 MiB)
-#define GPU_TEX_COMPACT_HEADROOM_TILES (2u * GPU_TILE_HEAP_TILES) // 128 MiB headroom
+// Live GPU_TILE_TEXTURE heap compaction policy (scaled to GPU_TEX_HEAP_TILES = 32 MiB):
+// - Only mark a heap draining when its used tiles are <= MAX_USED (75% occupancy; sparsest heaps drain
+//   first via gpu_tile_pick_draining_heap),
+// - Keep at least HEADROOM_TILES (2 x 32 MiB = 64 MiB) of free tiles across the remaining non-draining
+//   heaps when starting a drain, and cancel draining only if headroom drops below CANCEL_HEADROOM_TILES
+//   (1 x 32 MiB = 32 MiB hysteresis floor), so compaction avoids churn without forcing new heap allocations.
+#define GPU_TEX_COMPACT_MAX_DRAINING          4u
+#define GPU_TEX_COMPACT_MAX_USED              ((GPU_TEX_HEAP_TILES * 3u) / 4u) // <= 384 tiles (24 MiB)
+#define GPU_TEX_COMPACT_HEADROOM_TILES        (2u * GPU_TEX_HEAP_TILES)        // 64 MiB headroom to start
+#define GPU_TEX_COMPACT_CANCEL_HEADROOM_TILES GPU_TEX_HEAP_TILES               // 32 MiB cancel floor
 
 // Pure selector for the next GPU_TILE_TEXTURE heap to mark draining. `used[i]` is used tiles (0..heap_tiles),
 // `eligible[i]` is true iff slot `i` is a live, non-retiring, non-draining GPU_TILE_TEXTURE heap.

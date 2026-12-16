@@ -119,3 +119,15 @@ inline bool placed_resource_can_share_backing(bool candidate_placed_view, bool c
     return !candidate_placed_view && !candidate_is_alias && !candidate_host_written &&
            candidate_first_mip == 0 && same_desc_and_swizzle;
 }
+
+// Whether a multi-slice Texture2DArray is far smaller as a committed whole texture than as a
+// D3D12 reserved texture (which allocates at least one 64 KiB tile per array slice). Capped at
+// 4 MiB so large streamable texture arrays keep demand-paged reserved tiles.
+inline bool placed_array_prefer_whole(D3D12_RESOURCE_DIMENSION dimension, u32 depth_or_array, u64 whole_bytes,
+                                      u64 tile_size) {
+    if (dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || depth_or_array <= 1 || !tile_size)
+        return false;
+    if (!whole_bytes || whole_bytes > MiB(4))
+        return false;
+    return whole_bytes * 2ull <= (u64)depth_or_array * tile_size;
+}
