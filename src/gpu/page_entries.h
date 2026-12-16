@@ -414,3 +414,43 @@ inline bool pt_returns_actionable(u32 return_count, u64 return_submission, u64 c
 inline bool pt_flush_needed(bool flush_watches, bool watches_pending, bool work_pending, bool report_due) {
     return work_pending || report_due || (flush_watches && watches_pending);
 }
+
+struct PtAliasInfo {
+    u64 va;
+    bool gpu_accessible;
+    bool untracked;
+    bool window_overlaps;
+    u32 entry0; // page_entry in segment (va >> PT_SEGMENT_SHIFT), or 0
+    u32 entry1; // page_entry in overlapping segment ((va >> PT_SEGMENT_SHIFT) - 1), or 0
+};
+
+// Returns the unique GPU virtual address mapping `tile` when a physical frame has one active GPU
+// mapping (even if also mapped in CPU-only ranges or unrouted GPU pools), or 0 when eager promotion
+// would be unsafe (no mapped GPU alias, 2+ mapped GPU aliases, any GPU alias untracked, or any other
+// GPU alias routed/windowed).
+inline u64 pt_eager_gpu_va(u32 tile, const PtAliasInfo* aliases, u32 count) {
+    if (tile == PT_NO_TILE || !aliases || !count)
+        return 0;
+    u64 mapped_va = 0;
+    for (u32 i = 0; i < count; i++) {
+        const PtAliasInfo& a = aliases[i];
+        if (!a.gpu_accessible)
+            continue;
+        if (a.untracked)
+            return 0;
+        u32 t0 = pt_entry_tile(a.entry0);
+        u32 t1 = pt_entry_tile(a.entry1);
+        bool other_entry0 = a.entry0 != 0 && t0 != tile;
+        bool other_entry1 = a.entry1 != 0 && t1 != tile;
+        if (other_entry0 || other_entry1)
+            return 0;
+        if (t0 == tile || t1 == tile) {
+            if (mapped_va && mapped_va != a.va)
+                return 0;
+            mapped_va = a.va;
+        } else if (a.window_overlaps) {
+            return 0;
+        }
+    }
+    return mapped_va;
+}

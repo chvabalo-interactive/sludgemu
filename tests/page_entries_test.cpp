@@ -816,6 +816,84 @@ static void test_flush_and_return_predicates() {
     CHECK(pt_flush_needed(true, false, false, true));
 }
 
+static void test_eager_gpu_va() {
+    const u32 tile = 42;
+    const u32 mapped = tile_entry(tile, true);
+    const u32 other_tile = tile_entry(99, true);
+
+    // Invalid inputs rejected.
+    CHECK(pt_eager_gpu_va(PT_NO_TILE, nullptr, 0) == 0);
+    CHECK(pt_eager_gpu_va(tile, nullptr, 0) == 0);
+
+    // Single GPU alias mapped to tile succeeds (even if window_overlaps is already true on itself).
+    PtAliasInfo single = {0x1c02c0000ull, true, false, true, mapped, 0};
+    CHECK(pt_eager_gpu_va(tile, &single, 1) == 0x1c02c0000ull);
+
+    // 3-alias pattern: unrouted GPU page pool + mapped GPU VA + CPU-only alias.
+    PtAliasInfo triple[3] = {
+        {0x648460000ull, true, false, false, 0, 0},
+        {0x1c02c0000ull, true, false, false, mapped, 0},
+        {0x2ab532c0000ull, false, true, true, PT_ENTRY_WINDOW, 0}, // CPU-only ignored
+    };
+    CHECK(pt_eager_gpu_va(tile, triple, 3) == 0x1c02c0000ull);
+
+    // Same GPU VA mapped in both overlapping segments still counts as one unique GPU VA.
+    PtAliasInfo dual_seg[2] = {
+        {0x648460000ull, true, false, false, 0, 0},
+        {0x1c02c0000ull, true, false, false, mapped, mapped},
+    };
+    CHECK(pt_eager_gpu_va(tile, dual_seg, 2) == 0x1c02c0000ull);
+
+    // Two distinct mapped GPU aliases -> rejected.
+    PtAliasInfo two_gpu[2] = {
+        {0x648460000ull, true, false, false, mapped, 0},
+        {0x1c02c0000ull, true, false, false, mapped, 0},
+    };
+    CHECK(pt_eager_gpu_va(tile, two_gpu, 2) == 0);
+
+    // Another GPU alias has WINDOW / PREFER_WINDOW / STALE / EMPTY / other tile -> rejected.
+    const u32 bad_entries[] = {PT_ENTRY_WINDOW, PT_ENTRY_PREFER_WINDOW, PT_ENTRY_STALE, PT_ENTRY_EMPTY,
+                               other_tile};
+    for (u32 i = 0; i < sizeof(bad_entries) / sizeof(bad_entries[0]); i++) {
+        PtAliasInfo conflict0[2] = {
+            {0x648460000ull, true, false, false, bad_entries[i], 0},
+            {0x1c02c0000ull, true, false, false, mapped, 0},
+        };
+        CHECK(pt_eager_gpu_va(tile, conflict0, 2) == 0);
+        PtAliasInfo conflict1[2] = {
+            {0x648460000ull, true, false, false, 0, bad_entries[i]},
+            {0x1c02c0000ull, true, false, false, mapped, 0},
+        };
+        CHECK(pt_eager_gpu_va(tile, conflict1, 2) == 0);
+    }
+
+    // Another unrouted GPU alias overlaps an open GPU window -> rejected.
+    PtAliasInfo win_alias[2] = {
+        {0x648460000ull, true, false, true, 0, 0},
+        {0x1c02c0000ull, true, false, false, mapped, 0},
+    };
+    CHECK(pt_eager_gpu_va(tile, win_alias, 2) == 0);
+
+    // Any GPU alias marked untracked -> rejected.
+    PtAliasInfo untracked_mapped[2] = {
+        {0x648460000ull, true, false, false, 0, 0},
+        {0x1c02c0000ull, true, true, false, mapped, 0},
+    };
+    CHECK(pt_eager_gpu_va(tile, untracked_mapped, 2) == 0);
+    PtAliasInfo untracked_other[2] = {
+        {0x648460000ull, true, true, false, 0, 0},
+        {0x1c02c0000ull, true, false, false, mapped, 0},
+    };
+    CHECK(pt_eager_gpu_va(tile, untracked_other, 2) == 0);
+
+    // Tile not mapped at any GPU alias -> rejected.
+    PtAliasInfo unmapped[2] = {
+        {0x648460000ull, true, false, false, 0, 0},
+        {0x2ab532c0000ull, false, false, false, 0, 0},
+    };
+    CHECK(pt_eager_gpu_va(tile, unmapped, 2) == 0);
+}
+
 void test_page_entries() {
     test_copyback_source();
     test_page_diff();
@@ -826,6 +904,7 @@ void test_page_entries() {
     test_pt_pin_batch();
     test_pt_subpage_mask_4k();
     test_flush_and_return_predicates();
+    test_eager_gpu_va();
     test_counts_across_segments_and_aliases();
     test_moves_and_replacements();
     test_visit_geometry();

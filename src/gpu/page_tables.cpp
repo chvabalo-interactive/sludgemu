@@ -592,13 +592,28 @@ static void drop_snapshot(Unit* u) {
     g_pt.snapshots--;
 }
 
+#define PT_EAGER_SLOTS 1024u
+
+// Eager GPU VA registered with gpu_eager_add() for each live eager slot (indexed by u->eager - 1),
+// maintained exclusively under g_pt.lock so aliased frames whose u->va is a CPU-only alias still
+// match their exact eager GPU VA on resolve_page() and stale_page().
+static u64 g_eager_va[PT_EAGER_SLOTS];
+
+static inline u64 eager_va(const Unit* u) {
+    u32 s = u->eager;
+    return s && s <= PT_EAGER_SLOTS ? g_eager_va[s - 1u] : ALIGN_DOWN(u->va, MEM_PAGE_SIZE);
+}
+
 // A unit made lazy again: its slot carries what work submitted until now writes, until that work is done
 // (gpu_eager_remove), and the page tables take it again from the next submission (callers list it).
 // Page tables lock held.
 static void demote_eager(Unit* u) {
     if (!u->eager)
         return;
-    gpu_eager_remove(u->eager - 1u);
+    u32 slot = u->eager - 1u;
+    if (slot < PT_EAGER_SLOTS)
+        g_eager_va[slot] = 0;
+    gpu_eager_remove(slot);
     u->eager = 0;
     u->copybacks = 0;
 }
@@ -804,8 +819,8 @@ static bool resolve_page(u32 index, u32 page, bool writable, u32 route_reason = 
         if ((u->flags & UNIT_CPU) && !(u->flags & UNIT_WATCHED))
             list_unit(u, key); // its watch ended unseen (other frames were mapped where it was): armed again
     }
-    if (u->eager && (key & FRAME_KEY) && u->va && ALIGN_DOWN(u->va, MEM_PAGE_SIZE) != va) {
-        // The frame shows at another address too: writes there find no eager entry.
+    if (u->eager && (key & FRAME_KEY) && eager_va(u) != va) {
+        // The frame shows at another GPU address too: writes there find no eager entry.
         demote_eager(u);
         list_unit(u, key);
     }
@@ -1688,14 +1703,24 @@ static void stale_page(void* context, u32 index, u32 page) {
     } else {
         u64 key = g_pt.tile_owner[value - 1];
         Unit* u = key ? unit_of(key) : nullptr;
-        if (u && u->va >= r->base && u->va < r->base + r->size) {
-            demote_eager(u); // its entry names this address
-            if (u->flags & UNIT_WATCHED)
-                watched_take(u->va);
-            u->flags &= ~UNIT_WATCHED;
-            u->va = 0; // another address is found for it
-            if (u->flags & UNIT_CPU)
-                list_unit(u, key);
+        if (u) {
+            if (u->eager) {
+                u64 eva = eager_va(u);
+                if (eva >= r->base && eva < r->base + r->size) {
+                    demote_eager(u); // its eager entry names this address
+                    if (u->flags & UNIT_CPU)
+                        list_unit(u, key);
+                }
+            }
+            if (u->va >= r->base && u->va < r->base + r->size) {
+                demote_eager(u); // its entry names this address
+                if (u->flags & UNIT_WATCHED)
+                    watched_take(u->va);
+                u->flags &= ~UNIT_WATCHED;
+                u->va = 0; // another address is found for it
+                if (u->flags & UNIT_CPU)
+                    list_unit(u, key);
+            }
         }
     }
     // The unit keeps its tile until the flush: resolved again then, the page may show it again.
@@ -3151,27 +3176,75 @@ struct OnTakenProfScope {
 };
 
 // Makes a unit just copied back eager (`contents`: what was copied back, all title memory holds of it now),
-// where every GPU write that may reach it notes its dwords: a page of one address (a frame shown at one
-// only), reached by no write that notes nothing. Page tables and download locks held.
-static void make_eager(Unit* u, u64 key, const void* contents) {
-    if (u->eager || !gpu_eager_available() || u->tile == GPU_NO_TILE || !(u->flags & UNIT_HOST) || !u->va)
+// where every GPU write that may reach it notes its dwords: a page with one active GPU mapping (even if the
+// physical frame also has CPU-only aliases or unrouted GPU pool aliases), reached by no write that notes
+// nothing. Page tables and download locks held.
+static void make_eager(Unit* u, u64 key, u64 fault_va, void* host_ptr, const void* contents) {
+    if (u->eager || !gpu_eager_available() || u->tile == GPU_NO_TILE || !(u->flags & UNIT_HOST))
         return;
-    u64 page = ALIGN_DOWN(u->va, MEM_PAGE_SIZE);
-    if (untracked_page(page))
-        return;
+    u64 page = 0;
+    u64 window_va = 0;
     if (key & FRAME_KEY) {
-        u64 vas[2];
-        if (mem_frame_addresses((key & ~FRAME_KEY) << MEM_PAGE_NUMBER_SHIFT, vas, 2) != 1)
+        u64 vas[16];
+        u32 n = mem_frame_addresses((key & ~FRAME_KEY) << MEM_PAGE_NUMBER_SHIFT, vas, ARRAY_COUNT(vas));
+        if (!n || n > ARRAY_COUNT(vas))
             return;
+        PtAliasInfo info[16];
+        for (u32 k = 0; k < n; k++) {
+            u64 v = vas[k];
+            MemRange mr = {};
+            bool gpu = mem_query_range((const void*)v, &mr) && (mr.flags & MEM_RANGE_GPU) != 0;
+            u32 entry0 = 0;
+            u32 entry1 = 0;
+            bool untracked = false;
+            bool win_ov = false;
+            if (gpu) {
+                u64 seg0 = v >> PT_SEGMENT_SHIFT;
+                if (seg0 < PT_MAX_SEGMENTS && g_pt.entries.segments[seg0]) {
+                    u32 pg0 = (u32)((v - (seg0 << PT_SEGMENT_SHIFT)) >> MEM_PAGE_SHIFT);
+                    entry0 = page_entry(&g_pt.entries, (u32)seg0, pg0);
+                }
+                if (seg0 > 0 && seg0 - 1 < PT_MAX_SEGMENTS && g_pt.entries.segments[seg0 - 1]) {
+                    u64 off1 = v - ((seg0 - 1) << PT_SEGMENT_SHIFT);
+                    if (off1 < PT_SEGMENT_SIZE)
+                        entry1 = page_entry(&g_pt.entries, (u32)(seg0 - 1), (u32)(off1 >> MEM_PAGE_SHIFT));
+                }
+                untracked = untracked_page(v);
+                win_ov = gpu_window_overlaps(v, MEM_PAGE_SIZE);
+            }
+            info[k] = {v, gpu, untracked, win_ov, entry0, entry1};
+        }
+        page = pt_eager_gpu_va(u->tile, info, n);
+        if (!page)
+            return;
+        MemRange fmr = {};
+        if (fault_va && mem_query_range((const void*)fault_va, &fmr) && (fmr.flags & MEM_RANGE_CPU_ACCESS) &&
+            !(fmr.flags & MEM_RANGE_GPU))
+            window_va = fault_va;
+        else
+            window_va = page;
+    } else {
+        if (!u->va)
+            return;
+        page = ALIGN_DOWN(u->va, MEM_PAGE_SIZE);
+        if (untracked_page(page))
+            return;
+        window_va = page;
     }
     u64 offset = 0;
     ID3D12Resource* view = pool_tile(u->tile, &offset);
+    if (!view)
+        return;
     GpuAddress w;
-    if (!view || !gpu_window_translate_escaped(page, MEM_PAGE_SIZE, true, &w))
+    bool has_window = (key & FRAME_KEY) ? gpu_window_physical_page(host_ptr, window_va, &w)
+                                        : gpu_window_translate_escaped(window_va, MEM_PAGE_SIZE, true, &w);
+    if (!has_window)
         return;
     u32 slot = gpu_eager_add(page, view, offset, w.buffer, w.offset, !w.permanent ? w.buffer : nullptr, contents);
     if (slot) {
         u->eager = (u16)slot;
+        if (slot <= PT_EAGER_SLOTS)
+            g_eager_va[slot - 1u] = page;
         return;
     }
     // Every slot is taken: the page the CPU left alone the longest gives its slot up. It is free once the
@@ -3311,7 +3384,7 @@ static void on_taken(const void* addr) {
         // Work still running may write the tile after the copy: the slot syncs the page once it is done.
         u16 writable = u->write_4k ? u->write_4k : 0xFFFFu;
         if (++u->copybacks >= EAGER_COPYBACKS && cur_host && (taken_mask & writable) == writable)
-            make_eager(u, key, g_pt.readback_mapped);
+            make_eager(u, key, va, cur_host, g_pt.readback_mapped);
     }
     if (!u || !(u->flags & UNIT_TAKEN))
         give_subpages(va, give_mask);

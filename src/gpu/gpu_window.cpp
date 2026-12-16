@@ -1044,6 +1044,46 @@ bool gpu_window_translate_escaped(u64 address, u64 size, bool bind, GpuAddress* 
     return InterlockedCompareExchange(&g_open_heap_unsupported, 0, 0) && mirror_translate(address, size, out);
 }
 
+bool gpu_window_physical_page(void* host, u64 fallback_va, GpuAddress* out) {
+    if (!host)
+        return false;
+    if (InterlockedCompareExchange(&g_open_heap_unsupported, 0, 0))
+        return fallback_va && mirror_translate(fallback_va, MEM_PAGE_SIZE, out);
+    u32 chunk = 0;
+    u64 chunk_offset = 0;
+    if (!mem_linear_location(host, &chunk, &chunk_offset))
+        return false;
+    if (const ChunkWindow* cw = chunk_window(chunk, (u8*)host - chunk_offset, false)) {
+        out->buffer = cw->buffer;
+        out->offset = chunk_offset;
+        out->desktop_address = cw->desktop_address + chunk_offset;
+        out->available = MEM_CHUNK_SIZE - chunk_offset;
+        out->permanent = true;
+        return true;
+    }
+    ID3D12Heap* heap = nullptr;
+    HRESULT hr = gpu_device()->OpenExistingHeapFromAddress1(host, MEM_PAGE_SIZE, IID_PPV_ARGS(&heap));
+    if (FAILED(hr)) {
+        if (heap_open_failed(hr))
+            return fallback_va && mirror_translate(fallback_va, MEM_PAGE_SIZE, out);
+        gpu_device_lost(hr);
+        LOG_E("gpu", "cannot open a 64 KiB eager window heap over chunk %u+0x%llx (0x%08lx)", chunk,
+              chunk_offset, (unsigned long)hr);
+        return false;
+    }
+    gpu_set_name(heap, "eager page heap chunk %u+0x%llx", chunk, chunk_offset);
+    ID3D12Resource* buffer = place_window(heap, 0, MEM_PAGE_SIZE);
+    if (!buffer)
+        return false;
+    gpu_set_name(buffer, "eager page buffer chunk %u+0x%llx", chunk, chunk_offset);
+    out->buffer = buffer;
+    out->offset = 0;
+    out->desktop_address = buffer->GetGPUVirtualAddress();
+    out->available = MEM_PAGE_SIZE;
+    out->permanent = false;
+    return true;
+}
+
 bool gpu_translate_open(u64 address, u64 size, GpuAddress* out) {
     return translate(address, size, true, false, false, false, out);
 }
