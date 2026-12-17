@@ -12,7 +12,7 @@
 
 #include "hle/dstorage/bcpack.h"
 
-#include <emmintrin.h>
+#include <immintrin.h>
 #include <intrin.h>
 #include <string.h>
 
@@ -115,18 +115,10 @@ static inline u32 unzigzag(u32 v) {
     return (v >> 1) ^ (0u - (v & 1));
 }
 
-// Spreads 8 bits to the even bit positions of 16.
-static inline u32 spread_bits(u32 v) {
-    v = (v | v << 4) & 0x0F0F;
-    v = (v | v << 2) & 0x3333;
-    v = (v | v << 1) & 0x5555;
-    return v;
-}
-
 // Wide fields are split over two symbols of narrower lanes: the first symbol
 // supplies the even bits, the second the odd bits.
 static inline u32 merge_bits(u32 even, u32 odd) {
-    return spread_bits(even) | spread_bits(odd) << 1;
+    return _pdep_u32(even, 0x5555u) | _pdep_u32(odd, 0xAAAAu);
 }
 
 // Adds two words lane by lane, each lane wrapping on its own; `high` marks the
@@ -201,49 +193,57 @@ static inline References references_split(const u8* r) {
 
 // --- multiplexed rANS reader ------------------------------------------------
 
-// Compact per-bucket rANS lookup built once from k_rans_rows: 160 bytes/row (20 KiB total, fits
-// inside L1D). Single _mm_cmpgt_epi16 finds the bucket across all 8 thresholds at once, and
-// packing (freq[0] - 1, recip[0] = 0, start_adj[0] = 1) folds the k==0 special case and collapses
-// the state update to one multiply: ((x >> 16) - r) * freq + offset_adj.
-struct RansBucket {
-    u64 recip;     // 0 for k == 0 (r is always 0), else ceil(2^32 / freq)
-    u32 freq;      // freq[0] - 1 for k == 0, else freq[k]
-    u16 start_adj; // 1 for k == 0, else start[k]
-    u16 sym_base;  // (1u << k) >> 1
-};
-static_assert(sizeof(RansBucket) == 16, "RansBucket must stay 16 bytes");
-
-struct alignas(16) RansFastRow {
-    s16 thresh[8];   // (s16)((start[j + 1] - 1) - 0x8000) for signed 16-bit cmpgt
-    RansBucket b[9]; // max active bucket across all 128 rows is 8
-};
-
+// Compact per-bucket rANS tables built once from k_rans_rows:
+//   - thresh[128][8]: (s16)((start[j + 1] - 1) - 0x8000) for signed 16-bit cmpgt
+//   - b64[128 * 16]:  packed 64-bit bucket entry for vpgatherdq + vpmuludq (16 KiB, L1D-resident):
+//       bits  0..31: recip31 = 0 for k == 0, else ceil(2^31 / freq)  (0x10000 .. 0x80000000)
+//       bits 32..47: start_adj = 1 for k == 0, else start[k]
+//       bits 48..63: freq = freq[0] - 1 for k == 0, else freq[k]
+// Packing (freq[0] - 1, recip31 = 0, start_adj = 1) folds the k == 0 special case into one
+// branchless 64-bit multiply-add: ((x >> 16) - r_q) * freq + offset_adj.
 struct FastRansTables {
-    RansFastRow rows[128];
+    alignas(64) s16 thresh[128][8];
+    alignas(64) u64 b64[128 * 16];
 };
 
 static FastRansTables make_fast_rans_tables() {
     FastRansTables t = {};
     for (u32 idx = 0; idx < 128; idx++) {
         const RansRow& src = k_rans_rows[idx];
-        RansFastRow& dst = t.rows[idx];
         for (u32 j = 0; j < 8; j++)
-            dst.thresh[j] = (s16)((int)(src.start[j + 1] - 1u) - 0x8000);
-        dst.b[0].recip = 0;
-        dst.b[0].freq = src.freq[0] - 1u;
-        dst.b[0].start_adj = 1u;
-        dst.b[0].sym_base = 0u;
+            t.thresh[idx][j] = (s16)((int)(src.start[j + 1] - 1u) - 0x8000);
+        u32 base = idx << 4;
+        t.b64[base] = ((u64)1u << 32) | ((u64)(src.freq[0] - 1u) << 48);
         for (u32 k = 1; k < 9; k++) {
-            dst.b[k].recip = src.recip[k];
-            dst.b[k].freq = src.freq[k];
-            dst.b[k].start_adj = (u16)src.start[k];
-            dst.b[k].sym_base = (u16)(1u << (k - 1u));
+            if (src.start[k] < 0x10000u) {
+                u32 f = src.freq[k];
+                u32 recip31 = (u32)((0x80000000ull + f - 1u) / f);
+                t.b64[base + k] = (u64)recip31 | ((u64)src.start[k] << 32) | ((u64)f << 48);
+            }
         }
     }
     return t;
 }
 
 static const FastRansTables k_fast_rans = make_fast_rans_tables();
+
+// 2 KiB pshufb/pblendvb LUT mapping an 8-bit bitmask of receiving lanes to sequential source byte
+// indices (0..7) with bit 7 set (0x80) on non-receiving lanes so blendv preserves their input byte.
+struct ScatterLut {
+    alignas(64) s8 shuf[256][8];
+};
+
+static constexpr ScatterLut make_scatter_lut() {
+    ScatterLut t = {};
+    for (u32 m = 0; m < 256; m++) {
+        s8 rank = 0;
+        for (u32 i = 0; i < 8; i++)
+            t.shuf[m][i] = ((m >> i) & 1u) ? rank++ : (s8)-128;
+    }
+    return t;
+}
+
+static constexpr ScatterLut k_scatter_lut = make_scatter_lut();
 
 enum : u8 {
     PHASE_HEADER,      // next byte is a fragment header
@@ -252,21 +252,16 @@ enum : u8 {
     PHASE_DATA,        // fragment payload
 };
 
-struct RansLane {
-    const RansFastRow* row; // distribution of the current fragment
-    u32 state;
-    u32 frag_left; // payload bytes not yet taken into the state
-    u32 syms_left; // symbols still owed; keeps counting below zero
-    u8 input;      // byte handed to the lane
-    u8 symbol;     // decoded symbol waiting to be stored
-    u8 phase;
-    u8 lane_class;  // symbol class of this lane (symbols have class + 1 bits)
-    u8 long_length; // fragment header flags
-    u8 reset_state;
-};
-
-struct SymbolReader {
-    RansLane lane[k_lane_max];
+struct alignas(32) SymbolReader {
+    alignas(32) s16 thresh_t[8][k_lane_max]; // transposed row thresholds: thresh_t[j][lane]
+    alignas(32) u32 state[k_lane_max];
+    alignas(32) u32 frag_left[k_lane_max]; // payload bytes not yet taken into the state
+    alignas(32) u32 syms_left[k_lane_max]; // symbols still owed; keeps counting below zero
+    alignas(32) u32 row_base[k_lane_max];  // current row_id << 4 into k_fast_rans.b64
+    alignas(16) u8 input[k_lane_max];      // byte handed to each lane
+    alignas(16) u8 symbol[k_lane_max];     // decoded symbol waiting to be stored
+    u8 phase[k_lane_max];
+    u8 lane_class[k_lane_max]; // symbol class of this lane (symbols have class + 1 bits)
     const u8* src;
     u64 src_size;
     u64 src_pos;
@@ -281,6 +276,8 @@ struct SymbolReader {
     u32 stored_mask;     // lanes that delivered the symbol for `position`
     u32 symbol_mask;     // lanes holding a decoded symbol
     u32 full_mask;
+    u32 long_length_mask; // fragment header flags per lane
+    u32 reset_state_mask;
 };
 
 static void reader_init(SymbolReader* r, const u8* lane_class, u32 lane_count, u32 per_block_shift,
@@ -296,54 +293,97 @@ static void reader_init(SymbolReader* r, const u8* lane_class, u32 lane_count, u
     u32 syms_init = (u32)(block_count << per_block_shift);
     r->owing_mask = syms_init ? r->full_mask : 0u;
     for (u32 i = 0; i < lane_count; i++) {
-        RansLane* l = &r->lane[i];
-        l->phase = PHASE_HEADER;
-        l->lane_class = lane_class[i];
+        r->phase[i] = PHASE_HEADER;
+        r->lane_class[i] = lane_class[i];
         // the reference keeps this count in 32 bits
-        l->syms_left = syms_init;
+        r->syms_left[i] = syms_init;
     }
 }
 
 // Header and length bytes of a fragment. Returns true if the lane entered PHASE_DATA.
-static inline bool lane_take_header_byte(RansLane* l) {
-    u32 b = l->input;
-    if (l->phase == PHASE_HEADER) {
+static inline bool lane_take_header_byte(SymbolReader* r, u32 idx, u32 b) {
+    u32 bit = 1u << idx;
+    u8 ph = r->phase[idx];
+    if (ph == PHASE_HEADER) {
         // bits 0-3: distribution, 4: reset state afterwards, 5: two length
         // bytes, 6-7: how many bits the symbols are narrower than the lane's
-        u32 symbol_class = l->lane_class - (b >> 6);
-        l->row = &k_fast_rans.rows[symbol_class * 16 + (b & 15)];
-        l->reset_state = (u8)((b >> 4) & 1);
-        l->long_length = (u8)((b >> 5) & 1);
-        l->frag_left = 0;
-        l->phase = PHASE_LENGTH;
+        u32 symbol_class = r->lane_class[idx] - (b >> 6);
+        u32 row_id = symbol_class * 16u + (b & 15u);
+        r->row_base[idx] = row_id << 4;
+        const s16* th = k_fast_rans.thresh[row_id];
+        for (u32 j = 0; j < 8; j++)
+            r->thresh_t[j][idx] = th[j];
+        if ((b >> 4) & 1u)
+            r->reset_state_mask |= bit;
+        else
+            r->reset_state_mask &= ~bit;
+        if ((b >> 5) & 1u)
+            r->long_length_mask |= bit;
+        else
+            r->long_length_mask &= ~bit;
+        r->frag_left[idx] = 0;
+        r->phase[idx] = PHASE_LENGTH;
         return false;
     }
-    if (l->phase == PHASE_LENGTH) {
-        if (l->long_length) {
-            l->frag_left = b;
-            l->phase = PHASE_LENGTH_HIGH;
+    if (ph == PHASE_LENGTH) {
+        if (r->long_length_mask & bit) {
+            r->frag_left[idx] = b;
+            r->phase[idx] = PHASE_LENGTH_HIGH;
             return false;
         }
-        l->frag_left = b + 1;
-        l->phase = PHASE_DATA;
+        r->frag_left[idx] = b + 1u;
+        r->phase[idx] = PHASE_DATA;
         return true;
     }
-    l->frag_left = (l->frag_left | (b << 8)) + 257;
-    l->phase = PHASE_DATA;
+    r->frag_left[idx] = (r->frag_left[idx] | (b << 8)) + 257u;
+    r->phase[idx] = PHASE_DATA;
     return true;
 }
 
-template <bool k_near_end>
-static bool read_records_loop(SymbolReader* r, u8* records, u64 first, u64 end, u32* io_idle_rounds) {
-    RansLane* lanes = r->lane;
+static inline __m256i mask8_to_epi32(u32 m) {
+    const __m256i bits = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
+    return _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_set1_epi32((int)m), bits), bits);
+}
+
+static inline __m128i mask16_to_epi8(u32 m) {
+    const __m128i shuf = _mm_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1);
+    const __m128i bits = _mm_setr_epi8(1, 2, 4, 8, 16, 32, 64, (s8)-128, 1, 2, 4, 8, 16, 32, 64, (s8)-128);
+    __m128i v = _mm_shuffle_epi8(_mm_set1_epi16((s16)m), shuf);
+    return _mm_cmpeq_epi8(_mm_and_si128(v, bits), bits);
+}
+
+static inline void decode_group4(__m128i x4, __m128i idx4, __m128i dec4, __m256i* out_ns64,
+                                 __m256i* out_rq64) {
+    const __m256i zero = _mm256_setzero_si256();
+    const __m256i mask16 = _mm256_set1_epi64x(0xFFFF);
+    __m256i m64 = _mm256_cvtepi32_epi64(dec4);
+    __m256i b64 = _mm256_mask_i32gather_epi64(zero, (const long long*)k_fast_rans.b64, idx4, m64, 8);
+    __m256i x64 = _mm256_cvtepu32_epi64(x4);
+    __m256i slot64 = _mm256_and_si256(x64, mask16);
+    __m256i start64 = _mm256_and_si256(_mm256_srli_epi64(b64, 32), mask16);
+    __m256i freq64 = _mm256_srli_epi64(b64, 48);
+    __m256i off64 = _mm256_sub_epi64(slot64, start64);
+    __m256i rq64 = _mm256_srli_epi64(_mm256_mul_epu32(off64, b64), 31);
+    __m256i q64 = _mm256_sub_epi64(_mm256_srli_epi64(x64, 16), rq64);
+    *out_ns64 = _mm256_add_epi64(_mm256_mul_epu32(q64, freq64), off64);
+    *out_rq64 = rq64;
+}
+
+static inline __m256i pack_u64_lo32(__m256i a64, __m256i b64) {
+    __m256 shuf = _mm256_shuffle_ps(_mm256_castsi256_ps(a64), _mm256_castsi256_ps(b64), 0x88);
+    return _mm256_permute4x64_epi64(_mm256_castps_si256(shuf), 0xD8);
+}
+
+template <bool k_near_end, u32 k_shift>
+static bool read_records_loop(SymbolReader* r, u8* records, u64 first, u64 end, u32* io_idle_rounds,
+                              __m128i* io_out_cur, __m128i* io_out_even) {
     const u8* src = r->src;
     const u64 src_size = r->src_size;
     u64 src_pos = r->src_pos;
     u64 pos = r->position;
-    const u32 shift = r->per_block_shift;
     const u32 record_size = r->record_size;
     const u32 full_mask = r->full_mask;
-    const u32 shift_mask = (1u << shift) - 1u;
+    u8* block_out = records + ((pos - first) >> k_shift) * record_size;
 
     u32 wants_mask = r->wants_mask;
     u32 has_input_mask = r->has_input_mask;
@@ -353,13 +393,29 @@ static bool read_records_loop(SymbolReader* r, u8* records, u64 first, u64 end, 
     u32 symbols = r->symbol_mask;
     u32 idle_rounds = *io_idle_rounds;
 
+    __m256i v_state_lo = _mm256_load_si256((const __m256i*)&r->state[0]);
+    __m256i v_state_hi = _mm256_load_si256((const __m256i*)&r->state[8]);
+    __m256i v_frag_lo = _mm256_load_si256((const __m256i*)&r->frag_left[0]);
+    __m256i v_frag_hi = _mm256_load_si256((const __m256i*)&r->frag_left[8]);
+    __m128i v_input = _mm_load_si128((const __m128i*)r->input);
+    __m128i v_symbol = _mm_load_si128((const __m128i*)r->symbol);
+    __m128i v_out_cur = *io_out_cur;
+    __m128i v_out_even = _mm_setzero_si128();
+    if constexpr (k_shift == 1)
+        v_out_even = *io_out_even;
+
+    const __m256i zero = _mm256_setzero_si256();
+    const __m256i mask16_32 = _mm256_set1_epi32(0xFFFF);
+    const __m256i sign_flip32 = _mm256_set1_epi32((int)0x80000000u);
+    const __m256i thresh24 = _mm256_set1_epi32((int)0x81000000u);
+    const __m256i sign_flip16 = _mm256_set1_epi16((s16)0x8000);
+    const __m128i sym_base_lut = _mm_setr_epi8(0, 1, 2, 4, 8, 16, 32, 64, (s8)128, 0, 0, 0, 0, 0, 0, 0);
+
     while (pos < end) {
         if constexpr (!k_near_end) {
             if (src_size - src_pos < k_round_bytes)
                 break;
         }
-        u64 rel = pos - first;
-        u8* out = records + (rel >> shift) * record_size + (rel & shift_mask);
         const u8* in = src + src_pos;
 
         // Phase A: compute active lanes for this round and hand out up to 8 input bytes.
@@ -367,110 +423,254 @@ static bool read_records_loop(SymbolReader* r, u8* records, u64 first, u64 end, 
         u32 run_mask = active;
         u32 w = active & wants_mask;
         u32 used = 0;
-        while (w) {
-            if (used >= k_round_bytes) {
-                run_mask &= ~w;
-                break;
+        if constexpr (!k_near_end) {
+            if (__builtin_expect((w & ~owing_mask) == 0, 1)) {
+                u32 w_give = _pdep_u32(0xFFu, w);
+                run_mask &= ~(w ^ w_give);
+                used = __popcnt(w_give);
+                has_input_mask |= w_give;
+                u32 lo = w_give & 0xFFu;
+                u32 hi = w_give >> 8;
+                u32 n_lo = __popcnt(lo);
+                __m128i vin = _mm_loadl_epi64((const __m128i*)in);
+                __m128i s_lo = _mm_loadl_epi64((const __m128i*)k_scatter_lut.shuf[lo]);
+                __m128i s_hi = _mm_loadl_epi64((const __m128i*)k_scatter_lut.shuf[hi]);
+                __m128i shuf = _mm_unpacklo_epi64(s_lo, _mm_add_epi8(s_hi, _mm_set1_epi8((s8)n_lo)));
+                v_input = _mm_blendv_epi8(_mm_shuffle_epi8(vin, shuf), v_input, shuf);
+            } else {
+                alignas(16) u8 in_tmp[16];
+                _mm_store_si128((__m128i*)in_tmp, v_input);
+                while (w) {
+                    if (used >= k_round_bytes) {
+                        run_mask &= ~w;
+                        break;
+                    }
+                    unsigned long idx;
+                    _BitScanForward(&idx, w);
+                    u32 bit = 1u << idx;
+                    w &= w - 1;
+                    if (owing_mask & bit) {
+                        in_tmp[idx] = in[used++];
+                        has_input_mask |= bit;
+                    }
+                }
+                v_input = _mm_load_si128((const __m128i*)in_tmp);
             }
-            unsigned long idx;
-            _BitScanForward(&idx, w);
-            u32 bit = 1u << idx;
-            w &= w - 1;
-            if (owing_mask & bit) {
-                if constexpr (k_near_end) {
+        } else {
+            alignas(16) u8 in_tmp[16];
+            _mm_store_si128((__m128i*)in_tmp, v_input);
+            while (w) {
+                if (used >= k_round_bytes) {
+                    run_mask &= ~w;
+                    break;
+                }
+                unsigned long idx;
+                _BitScanForward(&idx, w);
+                u32 bit = 1u << idx;
+                w &= w - 1;
+                if (owing_mask & bit) {
                     if (src_pos + used >= src_size)
                         return false;
+                    in_tmp[idx] = in[used++];
+                    has_input_mask |= bit;
                 }
-                lanes[idx].input = in[used++];
-                has_input_mask |= bit;
             }
+            v_input = _mm_load_si128((const __m128i*)in_tmp);
         }
 
-        // Phase B: deliver pending symbols without read-modify-write traffic.
+        // Phase B: deliver pending symbols into register-resident output accumulator.
         u32 deliver = run_mask & symbols;
         if (deliver) {
             stored |= deliver;
             symbols &= ~deliver;
-            u32 s = deliver;
-            while (s) {
-                unsigned long idx;
-                _BitScanForward(&idx, s);
-                s &= s - 1;
-                out[idx << shift] = lanes[idx].symbol;
-            }
+            v_out_cur = _mm_blendv_epi8(v_out_cur, v_symbol, mask16_to_epi8(deliver));
         }
 
-        // Phase C: advance header/length lanes (rare) and PHASE_DATA lanes (hot). The data
-        // set is taken before header lanes are advanced: a lane that enters PHASE_DATA from
-        // its length byte this round is not stepped until the next round, exactly as the
-        // reference visits each lane once per round.
+        // Phase C: advance header/length lanes (rare) and PHASE_DATA lanes (hot, 16-lane AVX2).
+        // The data set is taken before header lanes are advanced so a lane entering PHASE_DATA
+        // this round is not stepped until the next round.
         u32 d = run_mask & data_phase_mask;
         u32 hdr = run_mask & ~data_phase_mask;
-        if (hdr) {
+        if (__builtin_expect(hdr != 0, 0)) {
             u32 h = hdr & has_input_mask;
-            while (h) {
-                unsigned long idx;
-                _BitScanForward(&idx, h);
-                u32 bit = 1u << idx;
-                h &= h - 1;
-                has_input_mask &= ~bit;
-                wants_mask |= bit;
-                if (lane_take_header_byte(&lanes[idx]))
-                    data_phase_mask |= bit;
+            if (h) {
+                alignas(16) u8 in_tmp[16];
+                _mm_store_si128((__m128i*)in_tmp, v_input);
+                _mm256_store_si256((__m256i*)&r->frag_left[0], v_frag_lo);
+                _mm256_store_si256((__m256i*)&r->frag_left[8], v_frag_hi);
+                while (h) {
+                    unsigned long idx;
+                    _BitScanForward(&idx, h);
+                    u32 bit = 1u << idx;
+                    h &= h - 1;
+                    has_input_mask &= ~bit;
+                    wants_mask |= bit;
+                    if (lane_take_header_byte(r, idx, in_tmp[idx]))
+                        data_phase_mask |= bit;
+                }
+                v_frag_lo = _mm256_load_si256((const __m256i*)&r->frag_left[0]);
+                v_frag_hi = _mm256_load_si256((const __m256i*)&r->frag_left[8]);
             }
         }
 
-        u32 decoded = 0;
-        while (d) {
-            unsigned long idx;
-            _BitScanForward(&idx, d);
-            u32 bit = 1u << idx;
-            d &= d - 1;
-            RansLane* l = &lanes[idx];
-            u32 old_state = l->state;
-            u32 has_in = (has_input_mask >> idx) & 1u;
-            u32 take = (old_state < (1u << 24)) & has_in;
-            u32 x = take ? ((old_state << 8) | l->input) : old_state;
-            u32 frag = l->frag_left - take;
-            l->frag_left = frag;
-            has_in ^= take;
-            has_input_mask ^= (take << idx);
-            u32 wants = (frag != 0) & (has_in ^ 1u);
-            wants_mask = (wants_mask & ~bit) | (wants << idx);
-            if (x > (1u << 24)) {
-                u32 syms_left = l->syms_left - 1u;
-                l->syms_left = syms_left;
-                owing_mask = (owing_mask & ~bit) | ((u32)(syms_left != 0) << idx);
-                u32 slot = x & 0xFFFFu;
-                const RansFastRow* row = l->row;
-                __m128i bslot = _mm_set1_epi16((s16)((int)slot - 0x8000));
-                __m128i cmp = _mm_cmpgt_epi16(bslot, _mm_load_si128((const __m128i*)row->thresh));
-                u32 mask = (u32)_mm_movemask_epi8(cmp);
-                unsigned long k2;
-                _BitScanForward(&k2, ~mask);
-                const RansBucket& b = row->b[k2 >> 1];
-                u32 offset_adj = slot - b.start_adj;
-                u32 r_q = (u32)(((u64)offset_adj * b.recip) >> 32);
-                l->symbol = (u8)(b.sym_base + r_q);
-                l->state = ((x >> 16) - r_q) * b.freq + offset_adj;
-                symbols |= bit;
-                decoded = 1u;
-            } else if (frag != 0) {
-                l->state = x;
-            } else {
-                // Fragment exhausted: next byte is a new header. The state carries over unchanged
-                // (a byte just shifted in is dropped) unless the header asked for a restart.
-                l->phase = PHASE_HEADER;
-                data_phase_mask &= ~bit;
-                wants_mask |= bit;
-                if (l->reset_state)
-                    l->state = 0;
+        u32 decode_mask = 0;
+        if (__builtin_expect(d != 0, 1)) {
+            __m256i lt24_lo = _mm256_cmpeq_epi32(_mm256_srli_epi32(v_state_lo, 24), zero);
+            __m256i lt24_hi = _mm256_cmpeq_epi32(_mm256_srli_epi32(v_state_hi, 24), zero);
+            u32 lt24_mask = (u32)_mm256_movemask_ps(_mm256_castsi256_ps(lt24_lo)) |
+                            ((u32)_mm256_movemask_ps(_mm256_castsi256_ps(lt24_hi)) << 8);
+            u32 take_mask = d & has_input_mask & lt24_mask;
+            has_input_mask ^= take_mask;
+
+            __m256i m_take_lo = mask8_to_epi32(take_mask & 0xFFu);
+            __m256i m_take_hi = mask8_to_epi32(take_mask >> 8);
+            __m256i in_lo = _mm256_cvtepu8_epi32(v_input);
+            __m256i in_hi = _mm256_cvtepu8_epi32(_mm_srli_si128(v_input, 8));
+            __m256i shifted_lo = _mm256_or_si256(_mm256_slli_epi32(v_state_lo, 8), in_lo);
+            __m256i shifted_hi = _mm256_or_si256(_mm256_slli_epi32(v_state_hi, 8), in_hi);
+            __m256i x_lo = _mm256_blendv_epi8(v_state_lo, shifted_lo, m_take_lo);
+            __m256i x_hi = _mm256_blendv_epi8(v_state_hi, shifted_hi, m_take_hi);
+
+            v_frag_lo = _mm256_add_epi32(v_frag_lo, m_take_lo);
+            v_frag_hi = _mm256_add_epi32(v_frag_hi, m_take_hi);
+            __m256i fz_lo = _mm256_cmpeq_epi32(v_frag_lo, zero);
+            __m256i fz_hi = _mm256_cmpeq_epi32(v_frag_hi, zero);
+            u32 frag_zero_mask = (u32)_mm256_movemask_ps(_mm256_castsi256_ps(fz_lo)) |
+                                 ((u32)_mm256_movemask_ps(_mm256_castsi256_ps(fz_hi)) << 8);
+
+            __m256i gt24_lo = _mm256_cmpgt_epi32(_mm256_xor_si256(x_lo, sign_flip32), thresh24);
+            __m256i gt24_hi = _mm256_cmpgt_epi32(_mm256_xor_si256(x_hi, sign_flip32), thresh24);
+            u32 gt24_mask = (u32)_mm256_movemask_ps(_mm256_castsi256_ps(gt24_lo)) |
+                            ((u32)_mm256_movemask_ps(_mm256_castsi256_ps(gt24_hi)) << 8);
+
+            decode_mask = d & gt24_mask;
+            u32 exhaust_mask = d & ~gt24_mask & frag_zero_mask;
+            wants_mask = (wants_mask & ~d) | (d & ~frag_zero_mask & ~has_input_mask) | exhaust_mask;
+
+            // Keep shifted state only for non-decoded lanes that still have fragment bytes left;
+            // exhausted lanes keep old_state (shifted byte dropped) unless reset_state is set.
+            __m256i m_keep_lo = _mm256_andnot_si256(gt24_lo, _mm256_andnot_si256(fz_lo, m_take_lo));
+            __m256i m_keep_hi = _mm256_andnot_si256(gt24_hi, _mm256_andnot_si256(fz_hi, m_take_hi));
+            v_state_lo = _mm256_blendv_epi8(v_state_lo, shifted_lo, m_keep_lo);
+            v_state_hi = _mm256_blendv_epi8(v_state_hi, shifted_hi, m_keep_hi);
+
+            if (__builtin_expect(exhaust_mask != 0, 0)) {
+                data_phase_mask &= ~exhaust_mask;
+                u32 ex = exhaust_mask;
+                while (ex) {
+                    unsigned long idx;
+                    _BitScanForward(&idx, ex);
+                    ex &= ex - 1;
+                    r->phase[idx] = PHASE_HEADER;
+                }
+                u32 reset_now = exhaust_mask & r->reset_state_mask;
+                if (reset_now) {
+                    v_state_lo = _mm256_andnot_si256(mask8_to_epi32(reset_now & 0xFFu), v_state_lo);
+                    v_state_hi = _mm256_andnot_si256(mask8_to_epi32(reset_now >> 8), v_state_hi);
+                }
+            }
+
+            if (__builtin_expect(decode_mask != 0, 1)) {
+                symbols |= decode_mask;
+                __m256i m_dec_lo = mask8_to_epi32(decode_mask & 0xFFu);
+                __m256i m_dec_hi = mask8_to_epi32(decode_mask >> 8);
+
+                __m256i syms_lo =
+                    _mm256_add_epi32(_mm256_load_si256((const __m256i*)&r->syms_left[0]), m_dec_lo);
+                __m256i syms_hi =
+                    _mm256_add_epi32(_mm256_load_si256((const __m256i*)&r->syms_left[8]), m_dec_hi);
+                _mm256_store_si256((__m256i*)&r->syms_left[0], syms_lo);
+                _mm256_store_si256((__m256i*)&r->syms_left[8], syms_hi);
+                __m256i sz_lo = _mm256_cmpeq_epi32(syms_lo, zero);
+                __m256i sz_hi = _mm256_cmpeq_epi32(syms_hi, zero);
+                u32 syms_zero_mask = (u32)_mm256_movemask_ps(_mm256_castsi256_ps(sz_lo)) |
+                                     ((u32)_mm256_movemask_ps(_mm256_castsi256_ps(sz_hi)) << 8);
+                owing_mask = full_mask & ~syms_zero_mask;
+
+                // Bucket index k (0..8) for all 16 lanes in parallel via transposed thresholds.
+                __m256i slo = _mm256_and_si256(x_lo, mask16_32);
+                __m256i shi = _mm256_and_si256(x_hi, mask16_32);
+                __m256i slots16 = _mm256_permute4x64_epi64(_mm256_packus_epi32(slo, shi), 0xD8);
+                __m256i bslot = _mm256_xor_si256(slots16, sign_flip16);
+                __m256i c0 = _mm256_cmpgt_epi16(bslot, _mm256_load_si256((const __m256i*)r->thresh_t[0]));
+                __m256i c1 = _mm256_cmpgt_epi16(bslot, _mm256_load_si256((const __m256i*)r->thresh_t[1]));
+                __m256i c2 = _mm256_cmpgt_epi16(bslot, _mm256_load_si256((const __m256i*)r->thresh_t[2]));
+                __m256i c3 = _mm256_cmpgt_epi16(bslot, _mm256_load_si256((const __m256i*)r->thresh_t[3]));
+                __m256i c4 = _mm256_cmpgt_epi16(bslot, _mm256_load_si256((const __m256i*)r->thresh_t[4]));
+                __m256i c5 = _mm256_cmpgt_epi16(bslot, _mm256_load_si256((const __m256i*)r->thresh_t[5]));
+                __m256i c6 = _mm256_cmpgt_epi16(bslot, _mm256_load_si256((const __m256i*)r->thresh_t[6]));
+                __m256i c7 = _mm256_cmpgt_epi16(bslot, _mm256_load_si256((const __m256i*)r->thresh_t[7]));
+                __m256i s01 = _mm256_add_epi16(c0, c1);
+                __m256i s23 = _mm256_add_epi16(c2, c3);
+                __m256i s45 = _mm256_add_epi16(c4, c5);
+                __m256i s67 = _mm256_add_epi16(c6, c7);
+                __m256i k16 = _mm256_sub_epi16(
+                    zero, _mm256_add_epi16(_mm256_add_epi16(s01, s23), _mm256_add_epi16(s45, s67)));
+
+                __m128i k16_lo = _mm256_castsi256_si128(k16);
+                __m128i k16_hi = _mm256_extracti128_si256(k16, 1);
+                __m256i idx_lo = _mm256_add_epi32(_mm256_load_si256((const __m256i*)&r->row_base[0]),
+                                                  _mm256_cvtepu16_epi32(k16_lo));
+                __m256i idx_hi = _mm256_add_epi32(_mm256_load_si256((const __m256i*)&r->row_base[8]),
+                                                  _mm256_cvtepu16_epi32(k16_hi));
+
+                __m256i ns0, rq0, ns1, rq1, ns2, rq2;
+                __m256i ns3 = zero, rq3 = zero;
+                decode_group4(_mm256_castsi256_si128(x_lo), _mm256_castsi256_si128(idx_lo),
+                              _mm256_castsi256_si128(m_dec_lo), &ns0, &rq0);
+                decode_group4(_mm256_extracti128_si256(x_lo, 1), _mm256_extracti128_si256(idx_lo, 1),
+                              _mm256_extracti128_si256(m_dec_lo, 1), &ns1, &rq1);
+                decode_group4(_mm256_castsi256_si128(x_hi), _mm256_castsi256_si128(idx_hi),
+                              _mm256_castsi256_si128(m_dec_hi), &ns2, &rq2);
+                if (full_mask & 0xF000u) {
+                    decode_group4(_mm256_extracti128_si256(x_hi, 1), _mm256_extracti128_si256(idx_hi, 1),
+                                  _mm256_extracti128_si256(m_dec_hi, 1), &ns3, &rq3);
+                }
+
+                __m256i ns_lo = pack_u64_lo32(ns0, ns1);
+                __m256i ns_hi = pack_u64_lo32(ns2, ns3);
+                v_state_lo = _mm256_blendv_epi8(v_state_lo, ns_lo, m_dec_lo);
+                v_state_hi = _mm256_blendv_epi8(v_state_hi, ns_hi, m_dec_hi);
+
+                __m128i k_u8 = _mm_packus_epi16(k16_lo, k16_hi);
+                __m128i sym_base = _mm_shuffle_epi8(sym_base_lut, k_u8);
+                __m256i rq_lo = pack_u64_lo32(rq0, rq1);
+                __m256i rq_hi = pack_u64_lo32(rq2, rq3);
+                __m256i rq16 = _mm256_permute4x64_epi64(_mm256_packus_epi32(rq_lo, rq_hi), 0xD8);
+                __m128i rq_u8 =
+                    _mm_packus_epi16(_mm256_castsi256_si128(rq16), _mm256_extracti128_si256(rq16, 1));
+                __m128i new_sym = _mm_add_epi8(sym_base, rq_u8);
+                v_symbol = _mm_blendv_epi8(v_symbol, new_sym, mask16_to_epi8(decode_mask));
             }
         }
 
         src_pos += used;
-        u32 progress = used | decoded | deliver;
+        u32 progress = used | decode_mask | deliver;
         if (stored == full_mask) {
+            if constexpr (k_shift == 0) {
+                store_u64(block_out, (u64)_mm_cvtsi128_si64(v_out_cur));
+                store_u32(block_out + 8, (u32)_mm_extract_epi32(v_out_cur, 2));
+                block_out += 12;
+            } else {
+                if (((pos - first) & 1u) == 0) {
+                    v_out_even = v_out_cur;
+                } else {
+                    __m128i lo16 = _mm_unpacklo_epi8(v_out_even, v_out_cur);
+                    __m128i hi16 = _mm_unpackhi_epi8(v_out_even, v_out_cur);
+                    _mm_storeu_si128((__m128i*)block_out, lo16);
+                    if (record_size == 32) {
+                        _mm_storeu_si128((__m128i*)(block_out + 16), hi16);
+                    } else if (record_size == 24) {
+                        _mm_storel_epi64((__m128i*)(block_out + 16), hi16);
+                    } else {
+                        _mm_storel_epi64((__m128i*)(block_out + 16), hi16);
+                        store_u32(block_out + 24, (u32)_mm_extract_epi32(hi16, 2));
+                        u16 tail16 = (u16)_mm_extract_epi16(hi16, 6);
+                        memcpy(block_out + 28, &tail16, 2);
+                    }
+                    block_out += record_size;
+                }
+            }
             pos++;
             stored = 0;
         }
@@ -480,6 +680,16 @@ static bool read_records_loop(SymbolReader* r, u8* records, u64 first, u64 end, 
             return false;
         }
     }
+
+    _mm256_store_si256((__m256i*)&r->state[0], v_state_lo);
+    _mm256_store_si256((__m256i*)&r->state[8], v_state_hi);
+    _mm256_store_si256((__m256i*)&r->frag_left[0], v_frag_lo);
+    _mm256_store_si256((__m256i*)&r->frag_left[8], v_frag_hi);
+    _mm_store_si128((__m128i*)r->input, v_input);
+    _mm_store_si128((__m128i*)r->symbol, v_symbol);
+    *io_out_cur = v_out_cur;
+    if constexpr (k_shift == 1)
+        *io_out_even = v_out_even;
 
     r->src_pos = src_pos;
     r->position = pos;
@@ -493,21 +703,28 @@ static bool read_records_loop(SymbolReader* r, u8* records, u64 first, u64 end, 
     return true;
 }
 
-// Runs rounds until the next `block_count` blocks have all their symbols, and
-// writes them as records (record_size bytes per block, lane-major).
-static bool read_records(SymbolReader* r, u8* records, u32 block_count) {
+template <u32 k_shift> static bool read_records_t(SymbolReader* r, u8* records, u32 block_count) {
     u64 first = r->position;
-    u64 end = first + ((u64)block_count << r->per_block_shift);
+    u64 end = first + ((u64)block_count << k_shift);
     u32 idle_rounds = 0;
+    __m128i out_cur = _mm_setzero_si128();
+    __m128i out_even = _mm_setzero_si128();
     if (r->position < end && r->src_size - r->src_pos >= k_round_bytes) {
-        if (!read_records_loop<false>(r, records, first, end, &idle_rounds))
+        if (!read_records_loop<false, k_shift>(r, records, first, end, &idle_rounds, &out_cur, &out_even))
             return false;
     }
     if (r->position < end) {
-        if (!read_records_loop<true>(r, records, first, end, &idle_rounds))
+        if (!read_records_loop<true, k_shift>(r, records, first, end, &idle_rounds, &out_cur, &out_even))
             return false;
     }
     return true;
+}
+
+// Runs rounds until the next `block_count` blocks have all their symbols, and
+// writes them as records (record_size bytes per block, lane-major).
+static bool read_records(SymbolReader* r, u8* records, u32 block_count) {
+    return r->per_block_shift ? read_records_t<1>(r, records, block_count)
+                              : read_records_t<0>(r, records, block_count);
 }
 
 // --- BC1 ---------------------------------------------------------------------
@@ -732,16 +949,15 @@ static void add_index_set(s8* out, const u8* first_six, const u8* last_two, u32 
     __m128i sign = _mm_sub_epi8(_mm_setzero_si128(), _mm_and_si128(n, _mm_set1_epi8(1)));
     __m128i cur = _mm_xor_si128(half, sign);
     __m128i r = _mm_loadu_si128((const __m128i*)ref);
-    // sign-extend bytes to 16 bits: duplicate each byte, arithmetic shift down
-    __m128i cur_lo = _mm_srai_epi16(_mm_unpacklo_epi8(cur, cur), 8);
-    __m128i cur_hi = _mm_srai_epi16(_mm_unpackhi_epi8(cur, cur), 8);
-    __m128i ref_lo = _mm_srai_epi16(_mm_unpacklo_epi8(r, r), 8);
-    __m128i ref_hi = _mm_srai_epi16(_mm_unpackhi_epi8(r, r), 8);
+    // sign-extend bytes to 16 bits, align to top of 16 bits, add, and shift back
+    __m256i cur16 = _mm256_cvtepi8_epi16(cur);
+    __m256i ref16 = _mm256_cvtepi8_epi16(r);
     __m128i up = _mm_cvtsi32_si128((int)(16 - bits));
     __m128i ref_up = _mm_cvtsi32_si128((int)(16 - ref_bits));
-    __m128i lo = _mm_sra_epi16(_mm_add_epi16(_mm_sll_epi16(cur_lo, up), _mm_sll_epi16(ref_lo, ref_up)), up);
-    __m128i hi = _mm_sra_epi16(_mm_add_epi16(_mm_sll_epi16(cur_hi, up), _mm_sll_epi16(ref_hi, ref_up)), up);
-    _mm_storeu_si128((__m128i*)out, _mm_packs_epi16(lo, hi));
+    __m256i res16 =
+        _mm256_sra_epi16(_mm256_add_epi16(_mm256_sll_epi16(cur16, up), _mm256_sll_epi16(ref16, ref_up)), up);
+    _mm_storeu_si128((__m128i*)out,
+                     _mm_packs_epi16(_mm256_castsi256_si128(res16), _mm256_extracti128_si256(res16, 1)));
 }
 
 // Packs 16 index values of `bits` bits (low bits of each byte after adding
