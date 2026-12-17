@@ -6,6 +6,7 @@
 
 #include <windows.h>
 #include <math.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "hle/audio/apu.h"
@@ -262,6 +263,92 @@ void test_buffer() {
     CHECK(same);
 }
 
+bool make_frame_seeded(TestFrame* f, u32 channels, bool small_blocks, u32* seed) {
+    XmaDecoder d;
+    s16 out[XMA_FRAME_SAMPLES * 2];
+    auto next_u32 = [&]() -> u32 {
+        *seed = *seed * 1664525u + 1013904223u;
+        return *seed;
+    };
+    for (u32 attempt = 0; attempt < 200000; attempt++) {
+        memset(f, 0, sizeof(*f));
+        for (u32 i = 0; i < 256; i++)
+            f->data[i] = (u8)(next_u32() >> 24);
+        f->bits = 256 * 8;
+        put15(f->data, 0, f->bits);
+        if (small_blocks)
+            put15(f->data, 15, 0x7F00);
+        xma_decoder_reset(&d, channels, 3);
+        if (!xma_decoder_frame(&d, f->data, 0, f->bits, out))
+            continue;
+        bool starts = false, ends = false;
+        for (u32 i = 0; i < 64; i++) {
+            starts |= out[i * channels] > 100;
+            ends |= d.channel[0].out[192 + i] > 100.0f;
+        }
+        if (starts && ends)
+            return true;
+    }
+    return false;
+}
+
+void test_xma_bench() {
+    u32 seed = 0x51A7BEEFu;
+    TestFrame stereo_frames[2], mono_frames[2];
+    CHECK(make_frame_seeded(&stereo_frames[0], 2, false, &seed));
+    CHECK(make_frame_seeded(&stereo_frames[1], 2, false, &seed));
+    CHECK(make_frame_seeded(&mono_frames[0], 1, true, &seed));
+    CHECK(make_frame_seeded(&mono_frames[1], 1, true, &seed));
+
+    XmaDecoder d;
+    s16 out[XMA_FRAME_SAMPLES * 2];
+    u64 hash = 14695981039346656037ull;
+    u64 abs_sum = 0;
+    auto mix_pcm = [&](const s16* pcm, u32 count) {
+        const u8* bytes = (const u8*)pcm;
+        for (u32 i = 0; i < count * 2; i++) {
+            hash ^= bytes[i];
+            hash *= 1099511628211ull;
+        }
+        for (u32 i = 0; i < count; i++)
+            abs_sum += (u64)(pcm[i] < 0 ? -(s32)pcm[i] : (s32)pcm[i]);
+    };
+
+    xma_decoder_reset(&d, 2, 3);
+    CHECK(xma_decoder_frame(&d, stereo_frames[0].data, 0, stereo_frames[0].bits, out));
+    mix_pcm(out, XMA_FRAME_SAMPLES * 2);
+    CHECK(xma_decoder_frame(&d, stereo_frames[1].data, 0, stereo_frames[1].bits, out));
+    mix_pcm(out, XMA_FRAME_SAMPLES * 2);
+
+    xma_decoder_reset(&d, 1, 3);
+    CHECK(xma_decoder_frame(&d, mono_frames[0].data, 0, mono_frames[0].bits, out));
+    mix_pcm(out, XMA_FRAME_SAMPLES);
+    CHECK(xma_decoder_frame(&d, mono_frames[1].data, 0, mono_frames[1].bits, out));
+    mix_pcm(out, XMA_FRAME_SAMPLES);
+
+    CHECK(hash == 0x918b0a8cf7c78d4cull);
+    CHECK(abs_sum == 43449045ull);
+
+    const u32 iters = 2000;
+    LARGE_INTEGER freq, t0, t1;
+    QueryPerformanceFrequency(&freq);
+    xma_decoder_reset(&d, 2, 3);
+    QueryPerformanceCounter(&t0);
+    for (u32 i = 0; i < iters; i++) {
+        const TestFrame& f = stereo_frames[i & 1];
+        CHECK(xma_decoder_frame(&d, f.data, 0, f.bits, out));
+    }
+    xma_decoder_reset(&d, 1, 3);
+    for (u32 i = 0; i < iters; i++) {
+        const TestFrame& f = mono_frames[i & 1];
+        CHECK(xma_decoder_frame(&d, f.data, 0, f.bits, out));
+    }
+    QueryPerformanceCounter(&t1);
+    double ms = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)freq.QuadPart;
+    printf("xma bench (%u frames, stereo+mono): %.2f ms (%.2f us/frame)\n", iters * 2, ms,
+           ms * 1000.0 / (double)(iters * 2));
+}
+
 } // namespace
 
 void* apu_ptr(u32 address) {
@@ -275,4 +362,5 @@ void test_xma() {
     test_decoder_fuzz();
     test_frame_overlap();
     test_buffer();
+    test_xma_bench();
 }

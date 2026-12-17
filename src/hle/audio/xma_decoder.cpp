@@ -29,6 +29,7 @@
 // inverse MDCT and overlap-added with the previous block through a sine window.
 
 #include <windows.h>
+#include <immintrin.h>
 #include <intrin.h>
 #include <math.h>
 #include <string.h>
@@ -62,9 +63,9 @@ struct Bits {
 
 // The next 64 bits, MSB first. Positions past the padding (only reachable through corrupt data)
 // read as zeros.
-static u64 peek(const Bits& b) {
+static inline u64 peek(const Bits& b) {
     u32 byte = b.pos >> 3;
-    if (byte + 8 > b.size)
+    if (__builtin_expect(byte + 8 > b.size, 0))
         return 0;
     u64 v;
     memcpy(&v, b.data + byte, 8);
@@ -109,13 +110,20 @@ static u32 get_large_value(Bits& b) {
 // a binary search does the rest.
 
 #define VLC_MAX   272
-#define VLC_INDEX 9
+#define VLC_INDEX 10
+
+struct VlcFast {
+    s16 sym; // decoded symbol on direct hit (len > 0)
+    s8 len;  // >0: code length (1..VLC_INDEX), 0: slow path (>VLC_INDEX), -1: invalid (>= end)
+    u8 _pad;
+};
 
 struct Vlc {
+    VlcFast fast[1 << VLC_INDEX]; // 10-bit direct-lookup table (4 KiB)
     u32 code[VLC_MAX];
     s32 symbol[VLC_MAX];
     u8 len[VLC_MAX];
-    u16 first[1 << VLC_INDEX]; // candidate range per 9-bit prefix
+    u16 first[1 << VLC_INDEX]; // candidate range per prefix (slow path)
     u16 last[1 << VLC_INDEX];
     u64 end; // first value past the last code
 };
@@ -141,15 +149,20 @@ static void vlc_init(Vlc* v, u32 count, const u8* lens, u32 lens_stride, const u
             hi++;
         v->first[p] = (u16)lo;
         v->last[p] = (u16)hi;
+        if ((u64)first >= v->end) {
+            v->fast[p] = {-1, -1, 0};
+        } else if (lo == hi && v->len[lo] <= VLC_INDEX && (u64)last < v->end) {
+            v->fast[p] = {(s16)v->symbol[lo], (s8)v->len[lo], 0};
+        } else {
+            v->fast[p] = {0, 0, 0};
+        }
     }
 }
 
-// Returns the symbol, or -1 for bits that are no code (consuming nothing).
-static s32 vlc_get(Bits& b, const Vlc& v) {
-    u32 bits = (u32)(peek(b) >> 32);
-    if (bits >= v.end)
+static s32 vlc_get_slow(Bits& b, const Vlc& v, u32 bits, u32 p, s8 fast_len) {
+    if (fast_len < 0 || (u64)bits >= v.end)
         return -1;
-    u32 lo = v.first[bits >> (32 - VLC_INDEX)], hi = v.last[bits >> (32 - VLC_INDEX)];
+    u32 lo = v.first[p], hi = v.last[p];
     while (lo < hi) {
         u32 mid = (lo + hi + 1) / 2;
         if (v.code[mid] <= bits)
@@ -161,19 +174,41 @@ static s32 vlc_get(Bits& b, const Vlc& v) {
     return v.symbol[lo];
 }
 
+// Returns the symbol, or -1 for bits that are no code (consuming nothing).
+static inline s32 vlc_get(Bits& b, const Vlc& v) {
+    u32 bits = (u32)(peek(b) >> 32);
+    u32 p = bits >> (32 - VLC_INDEX);
+    VlcFast f = v.fast[p];
+    if (__builtin_expect(f.len > 0, 1)) {
+        b.pos += (u32)f.len;
+        return f.sym;
+    }
+    return vlc_get_slow(b, v, bits, p, f.len);
+}
+
 static Vlc g_sf_vlc, g_sf_rl_vlc, g_coef_vlc[2], g_vec4_vlc, g_vec2_vlc, g_vec1_vlc;
+
+static constexpr s32 kPow10Min = -256;
+static constexpr s32 kPow10Max = 256;
+static f32 g_pow10_20[kPow10Max - kPow10Min + 1];
 
 // --- inverse MDCT ----------------------------------------------------------------------------------
 //
 // The half inverse MDCT of n coefficients (n output samples: the middle half of the full 2n, the
 // rest follows by symmetry), through an n/4-point complex FFT between two rotations.
 
-struct Imdct {
+struct alignas(32) Imdct {
     u32 n;
     f32 scale;
     u16 rev[FRAME / 2];
-    f32 tcos[FRAME / 2], tsin[FRAME / 2];
-    f32 wre[FRAME / 4], wim[FRAME / 4];
+    alignas(32) f32 tcos[FRAME / 2];
+    alignas(32) f32 tsin[FRAME / 2];
+    alignas(32) f32 pcos[FRAME / 2]; // tcos * scale (fused post-rotation + scale)
+    alignas(32) f32 psin[FRAME / 2]; // tsin * scale
+    alignas(32) f32 w8_re[8];        // stage size=8 twiddles duplicated {w0..w3, w0..w3}
+    alignas(32) f32 w8_im[8];
+    alignas(32) f32 stage_wre[FRAME / 2]; // contiguous twiddles for size >= 16 at offset (half - 8)
+    alignas(32) f32 stage_wim[FRAME / 2];
 };
 
 static Imdct g_imdct[BLOCK_SIZES];       // by log2(n) - 7
@@ -192,26 +227,94 @@ static void imdct_init(Imdct* t, u32 n) {
         f64 alpha = 2.0 * pi * ((f64)k + 0.125) / (2.0 * n);
         t->tcos[k] = (f32)-cos(alpha);
         t->tsin[k] = (f32)-sin(alpha);
+        t->pcos[k] = t->tcos[k] * t->scale;
+        t->psin[k] = t->tsin[k] * t->scale;
     }
-    for (u32 k = 0; k < m / 2; k++) {
-        t->wre[k] = (f32)cos(2.0 * pi * k / m);
-        t->wim[k] = (f32)sin(2.0 * pi * k / m);
+    for (u32 k = 0; k < 4; k++) {
+        f64 ang = 2.0 * pi * (f64)k / 8.0;
+        t->w8_re[k] = t->w8_re[k + 4] = (f32)cos(ang);
+        t->w8_im[k] = t->w8_im[k + 4] = (f32)sin(ang);
+    }
+    for (u32 size = 16; size <= m; size *= 2) {
+        u32 half = size / 2;
+        u32 off = half - 8;
+        for (u32 k = 0; k < half; k++) {
+            f64 ang = 2.0 * pi * (f64)k / (f64)size;
+            t->stage_wre[off + k] = (f32)cos(ang);
+            t->stage_wim[off + k] = (f32)sin(ang);
+        }
     }
 }
 
-// In-place radix-2 FFT (positive exponent) of m points given in bit-reversed order.
+// In-place radix-2 FFT (positive exponent) of m (64, 128, or 256) points in bit-reversed order.
 static void fft(const Imdct& t, f32* re, f32* im, u32 m) {
-    for (u32 size = 2; size <= m; size *= 2) {
-        u32 half = size / 2, step = m / size;
+    // Fused stages size=2 and size=4 (positive exponent +j), 8 floats per iteration.
+    const __m256 sign_odd = _mm256_setr_ps(0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f);
+    const __m256 sign_hi2 = _mm256_setr_ps(0.0f, 0.0f, -0.0f, -0.0f, 0.0f, 0.0f, -0.0f, -0.0f);
+    const __m256 neg_all = _mm256_set1_ps(-0.0f);
+    for (u32 start = 0; start < m; start += 8) {
+        __m256 vr = _mm256_load_ps(re + start);
+        __m256 vi = _mm256_load_ps(im + start);
+        vr = _mm256_add_ps(_mm256_moveldup_ps(vr), _mm256_xor_ps(_mm256_movehdup_ps(vr), sign_odd));
+        vi = _mm256_add_ps(_mm256_moveldup_ps(vi), _mm256_xor_ps(_mm256_movehdup_ps(vi), sign_odd));
+
+        __m256 r_lo = _mm256_permute_ps(vr, 0x44);
+        __m256 r_hi = _mm256_permute_ps(vr, 0xEE);
+        __m256 i_lo = _mm256_permute_ps(vi, 0x44);
+        __m256 i_hi = _mm256_permute_ps(vi, 0xEE);
+        __m256 br = _mm256_blend_ps(r_hi, _mm256_xor_ps(i_hi, neg_all), 0xAA);
+        __m256 bi = _mm256_blend_ps(i_hi, r_hi, 0xAA);
+        _mm256_store_ps(re + start, _mm256_add_ps(r_lo, _mm256_xor_ps(br, sign_hi2)));
+        _mm256_store_ps(im + start, _mm256_add_ps(i_lo, _mm256_xor_ps(bi, sign_hi2)));
+    }
+
+    // Stage size=8: 2 butterflies (16 floats) per iteration using duplicated 4-element twiddles.
+    const __m256 wr8 = _mm256_load_ps(t.w8_re);
+    const __m256 wi8 = _mm256_load_ps(t.w8_im);
+    for (u32 start = 0; start < m; start += 16) {
+        __m256 r0 = _mm256_load_ps(re + start);
+        __m256 r1 = _mm256_load_ps(re + start + 8);
+        __m256 i0 = _mm256_load_ps(im + start);
+        __m256 i1 = _mm256_load_ps(im + start + 8);
+        __m256 ra = _mm256_permute2f128_ps(r0, r1, 0x20);
+        __m256 rb = _mm256_permute2f128_ps(r0, r1, 0x31);
+        __m256 ia = _mm256_permute2f128_ps(i0, i1, 0x20);
+        __m256 ib = _mm256_permute2f128_ps(i0, i1, 0x31);
+        __m256 br = _mm256_fmsub_ps(rb, wr8, _mm256_mul_ps(ib, wi8));
+        __m256 bi = _mm256_fmadd_ps(rb, wi8, _mm256_mul_ps(ib, wr8));
+        __m256 ora = _mm256_add_ps(ra, br);
+        __m256 orb = _mm256_sub_ps(ra, br);
+        __m256 oia = _mm256_add_ps(ia, bi);
+        __m256 oib = _mm256_sub_ps(ia, bi);
+        _mm256_store_ps(re + start, _mm256_permute2f128_ps(ora, orb, 0x20));
+        _mm256_store_ps(re + start + 8, _mm256_permute2f128_ps(ora, orb, 0x31));
+        _mm256_store_ps(im + start, _mm256_permute2f128_ps(oia, oib, 0x20));
+        _mm256_store_ps(im + start + 8, _mm256_permute2f128_ps(oia, oib, 0x31));
+    }
+
+    // Stages size >= 16: half is a multiple of 8, contiguous aligned twiddles.
+    for (u32 size = 16; size <= m; size *= 2) {
+        u32 half = size / 2;
+        const f32* swr = t.stage_wre + (half - 8);
+        const f32* swi = t.stage_wim + (half - 8);
         for (u32 start = 0; start < m; start += size) {
-            for (u32 k = 0; k < half; k++) {
-                f32 wr = t.wre[k * step], wi = t.wim[k * step];
-                u32 a = start + k, b = a + half;
-                f32 br = re[b] * wr - im[b] * wi, bi = re[b] * wi + im[b] * wr;
-                re[b] = re[a] - br;
-                im[b] = im[a] - bi;
-                re[a] += br;
-                im[a] += bi;
+            f32* ra_p = re + start;
+            f32* ia_p = im + start;
+            f32* rb_p = ra_p + half;
+            f32* ib_p = ia_p + half;
+            for (u32 k = 0; k < half; k += 8) {
+                __m256 wr = _mm256_load_ps(swr + k);
+                __m256 wi = _mm256_load_ps(swi + k);
+                __m256 ra = _mm256_load_ps(ra_p + k);
+                __m256 ia = _mm256_load_ps(ia_p + k);
+                __m256 rb = _mm256_load_ps(rb_p + k);
+                __m256 ib = _mm256_load_ps(ib_p + k);
+                __m256 br = _mm256_fmsub_ps(rb, wr, _mm256_mul_ps(ib, wi));
+                __m256 bi = _mm256_fmadd_ps(rb, wi, _mm256_mul_ps(ib, wr));
+                _mm256_store_ps(ra_p + k, _mm256_add_ps(ra, br));
+                _mm256_store_ps(ia_p + k, _mm256_add_ps(ia, bi));
+                _mm256_store_ps(rb_p + k, _mm256_sub_ps(ra, br));
+                _mm256_store_ps(ib_p + k, _mm256_sub_ps(ia, bi));
             }
         }
     }
@@ -219,28 +322,67 @@ static void fft(const Imdct& t, f32* re, f32* im, u32 m) {
 
 static void imdct_half(const Imdct& t, f32* out, const f32* in) {
     u32 n = t.n, m = n / 2, m2 = n / 4;
-    f32 re[FRAME / 2], im[FRAME / 2];
-    for (u32 k = 0; k < m; k++) {
-        f32 a = in[n - 1 - 2 * k], b = in[2 * k];
-        u32 j = t.rev[k];
-        re[j] = a * t.tcos[k] - b * t.tsin[k];
-        im[j] = a * t.tsin[k] + b * t.tcos[k];
+    alignas(32) f32 re[FRAME / 2], im[FRAME / 2];
+
+    // Pre-rotation + bit-reversal scatter, 8 elements per iteration.
+    for (u32 k = 0; k < m; k += 8) {
+        __m256 v0 = _mm256_loadu_ps(in + 2 * k);
+        __m256 v1 = _mm256_loadu_ps(in + 2 * k + 8);
+        __m256 b = _mm256_castsi256_ps(
+            _mm256_permute4x64_epi64(_mm256_castps_si256(_mm256_shuffle_ps(v0, v1, 0x88)), 0xD8));
+
+        u32 base = n - 16 - 2 * k;
+        __m256 r0 = _mm256_loadu_ps(in + base);
+        __m256 r1 = _mm256_loadu_ps(in + base + 8);
+        __m256 a = _mm256_castsi256_ps(
+            _mm256_permute4x64_epi64(_mm256_castps_si256(_mm256_shuffle_ps(r1, r0, 0x77)), 0x72));
+
+        __m256 tc = _mm256_load_ps(t.tcos + k);
+        __m256 ts = _mm256_load_ps(t.tsin + k);
+        alignas(32) f32 pr[8], pi[8];
+        _mm256_store_ps(pr, _mm256_fmsub_ps(a, tc, _mm256_mul_ps(b, ts)));
+        _mm256_store_ps(pi, _mm256_fmadd_ps(a, ts, _mm256_mul_ps(b, tc)));
+        for (u32 i = 0; i < 8; i++) {
+            u32 j = t.rev[k + i];
+            re[j] = pr[i];
+            im[j] = pi[i];
+        }
     }
+
     fft(t, re, im, m);
-    for (u32 k = 0; k < m2; k++) {
-        u32 a = m2 - k - 1, b = m2 + k;
-        f32 r0 = im[a] * t.tsin[a] - re[a] * t.tcos[a];
-        f32 i1 = im[a] * t.tcos[a] + re[a] * t.tsin[a];
-        f32 r1 = im[b] * t.tsin[b] - re[b] * t.tcos[b];
-        f32 i0 = im[b] * t.tcos[b] + re[b] * t.tsin[b];
-        re[a] = r0;
-        im[a] = i0;
-        re[b] = r1;
-        im[b] = i1;
-    }
-    for (u32 k = 0; k < m; k++) {
-        out[2 * k] = re[k] * t.scale;
-        out[2 * k + 1] = im[k] * t.scale;
+
+    // Fused post-rotation, output scaling (via pre-scaled pcos/psin), and direct interleave into out.
+    const __m256i rev8 = _mm256_setr_epi32(7, 6, 5, 4, 3, 2, 1, 0);
+    for (u32 k = 0; k < m2; k += 8) {
+        u32 idx_a = m2 - 8 - k;
+        u32 idx_b = m2 + k;
+        __m256 re_a = _mm256_load_ps(re + idx_a);
+        __m256 im_a = _mm256_load_ps(im + idx_a);
+        __m256 pc_a = _mm256_load_ps(t.pcos + idx_a);
+        __m256 ps_a = _mm256_load_ps(t.psin + idx_a);
+
+        __m256 re_b = _mm256_load_ps(re + idx_b);
+        __m256 im_b = _mm256_load_ps(im + idx_b);
+        __m256 pc_b = _mm256_load_ps(t.pcos + idx_b);
+        __m256 ps_b = _mm256_load_ps(t.psin + idx_b);
+
+        __m256 r_a = _mm256_fmsub_ps(im_a, ps_a, _mm256_mul_ps(re_a, pc_a));
+        __m256 i1_a = _mm256_fmadd_ps(im_a, pc_a, _mm256_mul_ps(re_a, ps_a));
+        __m256 r_b = _mm256_fmsub_ps(im_b, ps_b, _mm256_mul_ps(re_b, pc_b));
+        __m256 i0_b = _mm256_fmadd_ps(im_b, pc_b, _mm256_mul_ps(re_b, ps_b));
+
+        __m256 im_out_a = _mm256_permutevar8x32_ps(i0_b, rev8);
+        __m256 im_out_b = _mm256_permutevar8x32_ps(i1_a, rev8);
+
+        __m256 alo = _mm256_unpacklo_ps(r_a, im_out_a);
+        __m256 ahi = _mm256_unpackhi_ps(r_a, im_out_a);
+        _mm256_storeu_ps(out + 2 * idx_a, _mm256_permute2f128_ps(alo, ahi, 0x20));
+        _mm256_storeu_ps(out + 2 * idx_a + 8, _mm256_permute2f128_ps(alo, ahi, 0x31));
+
+        __m256 blo = _mm256_unpacklo_ps(r_b, im_out_b);
+        __m256 bhi = _mm256_unpackhi_ps(r_b, im_out_b);
+        _mm256_storeu_ps(out + 2 * idx_b, _mm256_permute2f128_ps(blo, bhi, 0x20));
+        _mm256_storeu_ps(out + 2 * idx_b + 8, _mm256_permute2f128_ps(blo, bhi, 0x31));
     }
 }
 
@@ -255,6 +397,9 @@ struct XmaRateTables {
 static XmaRateTables g_rates[4];
 
 static void rate_init(XmaRateTables* r, s32 rate) {
+    for (s32 e = kPow10Min; e <= kPow10Max; e++)
+        g_pow10_20[e - kPow10Min] = (f32)pow(10.0, (f64)e / 20.0);
+
     for (u32 i = 0; i < BLOCK_SIZES; i++) {
         s32 len = FRAME >> i, band = 1;
         r->sfb_offsets[i][0] = 0;
@@ -268,6 +413,9 @@ static void rate_init(XmaRateTables* r, s32 rate) {
         r->sfb_offsets[i][band - 1] = (s16)len;
         r->num_sfb[i] = band - 1;
     }
+    for (s32 e = kPow10Min; e <= kPow10Max; e++)
+        g_pow10_20[e - kPow10Min] = (f32)pow(10.0, (f64)e / 20.0);
+
     for (u32 i = 0; i < BLOCK_SIZES; i++) {
         for (s32 b = 0; b < r->num_sfb[i]; b++) {
             s32 offset = ((r->sfb_offsets[i][b] + r->sfb_offsets[i][b + 1] - 1) << i) >> 1;
@@ -294,6 +442,9 @@ static BOOL CALLBACK init_tables(PINIT_ONCE, void*, void**) {
     vlc_init(&g_vec4_vlc, HUFF_VEC4_SIZE, vec4_lens, 1, nullptr, vec4_syms, 1, -1);
     vlc_init(&g_vec2_vlc, HUFF_VEC2_SIZE, &vec2_table[0][1], 2, &vec2_table[0][0], nullptr, 2, -1);
     vlc_init(&g_vec1_vlc, HUFF_VEC1_SIZE, &vec1_table[0][1], 2, &vec1_table[0][0], nullptr, 2, 0);
+
+    for (s32 e = kPow10Min; e <= kPow10Max; e++)
+        g_pow10_20[e - kPow10Min] = (f32)pow(10.0, (f64)e / 20.0);
 
     for (u32 i = 0; i < BLOCK_SIZES; i++) {
         u32 n = MIN_BLOCK << i;
@@ -428,7 +579,31 @@ static void decode_run_level(Subframe& s, const Vlc& vlc, const f32* level_table
                              f32* coeffs, s32 offset) {
     const s32 mask = s.len - 1;
     for (; offset < s.len; offset++) {
-        s32 code = vlc_get(s.b, vlc);
+        u64 w = peek(s.b);
+        u32 bits = (u32)(w >> 32);
+        u32 p = bits >> (32 - VLC_INDEX);
+        VlcFast f = vlc.fast[p];
+        s32 code;
+        if (__builtin_expect(f.len > 0, 1)) {
+            code = f.sym;
+            if (code > 1) {
+                offset += run_table[code];
+                f32 level = level_table[code];
+                u32 sign_bit;
+                if (__builtin_expect((s.b.pos >> 3) + 10 <= s.b.size, 1)) {
+                    sign_bit = (u32)((w << (u32)f.len) >> 63);
+                    s.b.pos += (u32)f.len + 1u;
+                } else {
+                    s.b.pos += (u32)f.len;
+                    sign_bit = get_bit(s.b);
+                }
+                coeffs[offset & mask] = sign_bit ? level : -level;
+                continue;
+            }
+            s.b.pos += (u32)f.len;
+        } else {
+            code = vlc_get_slow(s.b, vlc, bits, p, f.len);
+        }
         if (code > 1) {
             offset += run_table[code];
             f32 level = level_table[code];
@@ -561,25 +736,39 @@ static bool decode_scale_factors(XmaDecoder* d, Subframe& s) {
 }
 
 // Mid/side back to left/right in the bands that use it; other bands of a coded pair are scaled
-// by 181/128 (about sqrt(2)).
+// by 181/128 (about sqrt(2)). Band starts and len are always multiples of 4.
 static void inverse_channel_transform(XmaDecoder* d, Subframe& s) {
     if (!s.transform)
         return;
     f32* a = d->channel[s.channel_index[0]].coeffs;
     f32* b = d->channel[s.channel_index[1]].coeffs;
+    const __m256 scale8 = _mm256_set1_ps(181.0f / 128.0f);
+    const __m128 scale4 = _mm_set1_ps(181.0f / 128.0f);
     for (s32 band = 0; band < s.num_bands; band++) {
         s32 start = s.sfb_offsets[band];
         s32 end = s.sfb_offsets[band + 1] < s.len ? s.sfb_offsets[band + 1] : s.len;
+        s32 y = start;
         if (s.transform_band[band] == 1) {
-            for (s32 y = start; y < end; y++) {
-                f32 m = a[y], n = b[y];
-                a[y] = m - n;
-                b[y] = m + n;
+            for (; y + 8 <= end; y += 8) {
+                __m256 m = _mm256_loadu_ps(a + y);
+                __m256 n = _mm256_loadu_ps(b + y);
+                _mm256_storeu_ps(a + y, _mm256_sub_ps(m, n));
+                _mm256_storeu_ps(b + y, _mm256_add_ps(m, n));
+            }
+            for (; y + 4 <= end; y += 4) {
+                __m128 m = _mm_loadu_ps(a + y);
+                __m128 n = _mm_loadu_ps(b + y);
+                _mm_storeu_ps(a + y, _mm_sub_ps(m, n));
+                _mm_storeu_ps(b + y, _mm_add_ps(m, n));
             }
         } else {
-            for (s32 y = start; y < end; y++) {
-                a[y] *= 181.0f / 128.0f;
-                b[y] *= 181.0f / 128.0f;
+            for (; y + 8 <= end; y += 8) {
+                _mm256_storeu_ps(a + y, _mm256_mul_ps(_mm256_loadu_ps(a + y), scale8));
+                _mm256_storeu_ps(b + y, _mm256_mul_ps(_mm256_loadu_ps(b + y), scale8));
+            }
+            for (; y + 4 <= end; y += 4) {
+                _mm_storeu_ps(a + y, _mm_mul_ps(_mm_loadu_ps(a + y), scale4));
+                _mm_storeu_ps(b + y, _mm_mul_ps(_mm_loadu_ps(b + y), scale4));
             }
         }
     }
@@ -587,6 +776,7 @@ static void inverse_channel_transform(XmaDecoder* d, Subframe& s) {
 
 // Overlap-add with the previous block through a sine window as long as the shorter of the two.
 static void window_blocks(XmaDecoder* d, Subframe& s) {
+    const __m256i rev8 = _mm256_setr_epi32(7, 6, 5, 4, 3, 2, 1, 0);
     for (s32 i = 0; i < s.channels; i++) {
         XmaChannel* ch = &d->channel[s.channel_index[i]];
         s32 winlen = ch->prev_block_len;
@@ -596,15 +786,19 @@ static void window_blocks(XmaDecoder* d, Subframe& s) {
             winlen = s.len;
         }
         const f32* win = g_window[log2_floor((u32)winlen) - 7];
-        s32 half = winlen >> 1;
+        s32 half = winlen >> 1; // 64, 128, or 256 (multiple of 8)
         f32* dst = start + half;
-        const f32* src0 = start + half;
-        const f32* src1 = start + half;
         const f32* w = win + half;
-        for (s32 k = -half, j = half - 1; k < 0; k++, j--) {
-            f32 s0 = src0[k], s1 = src1[j], wi = w[k], wj = w[j];
-            dst[k] = s0 * wj - s1 * wi;
-            dst[j] = s0 * wi + s1 * wj;
+        for (s32 k = -half; k < 0; k += 8) {
+            s32 j_base = -k - 8;
+            __m256 s0 = _mm256_loadu_ps(dst + k);
+            __m256 wi = _mm256_loadu_ps(w + k);
+            __m256 s1 = _mm256_permutevar8x32_ps(_mm256_loadu_ps(dst + j_base), rev8);
+            __m256 wj = _mm256_permutevar8x32_ps(_mm256_loadu_ps(w + j_base), rev8);
+            __m256 d_lo = _mm256_fmsub_ps(s0, wj, _mm256_mul_ps(s1, wi));
+            __m256 d_hi = _mm256_fmadd_ps(s0, wi, _mm256_mul_ps(s1, wj));
+            _mm256_storeu_ps(dst + k, d_lo);
+            _mm256_storeu_ps(dst + j_base, _mm256_permutevar8x32_ps(d_hi, rev8));
         }
         ch->prev_block_len = (s16)s.len;
     }
@@ -720,15 +914,22 @@ static bool decode_subframe(XmaDecoder* d, Subframe& s) {
         inverse_channel_transform(d, s);
         for (s32 i = 0; i < s.channels; i++) {
             XmaChannel* ch = &d->channel[s.channel_index[i]];
-            f32 tmp[FRAME];
+            alignas(32) f32 tmp[FRAME];
+            const f32* src_c = ch->coeffs;
             for (s32 b = 0; b < s.num_bands; b++) {
                 s32 start = s.sfb_offsets[b];
                 s32 end = s.sfb_offsets[b + 1] < len ? s.sfb_offsets[b + 1] : len;
                 s32 exp =
                     ch->quant_step - (ch->max_scale_factor - ch->scale_factors[b]) * ch->scale_factor_step;
-                f32 quant = (f32)pow(10.0, exp / 20.0);
-                for (s32 k = start; k < end; k++)
-                    tmp[k] = ch->coeffs[k] * quant;
+                f32 quant = ((u32)(exp - kPow10Min) <= (u32)(kPow10Max - kPow10Min))
+                                ? g_pow10_20[exp - kPow10Min]
+                                : (f32)pow(10.0, (f64)exp / 20.0);
+                __m256 q8 = _mm256_set1_ps(quant);
+                s32 k = start;
+                for (; k + 8 <= end; k += 8)
+                    _mm256_storeu_ps(tmp + k, _mm256_mul_ps(_mm256_loadu_ps(src_c + k), q8));
+                if (k + 4 <= end)
+                    _mm_storeu_ps(tmp + k, _mm_mul_ps(_mm_loadu_ps(src_c + k), _mm256_castps256_ps128(q8)));
             }
             imdct_half(t, ch->coeffs, tmp);
         }
@@ -743,11 +944,6 @@ static bool decode_subframe(XmaDecoder* d, Subframe& s) {
         ++ch->cur_subframe;
     }
     return true;
-}
-
-static s16 to_s16(f32 v) {
-    s32 i = (s32)lrintf(v);
-    return (s16)(i < -32768 ? -32768 : i > 32767 ? 32767 : i);
 }
 
 bool xma_decoder_frame(XmaDecoder* d, const u8* data, u32 start_bit, u32 bits, s16* out) {
@@ -790,12 +986,34 @@ bool xma_decoder_frame(XmaDecoder* d, const u8* data, u32 start_bit, u32 bits, s
         return false;
     }
 
+    const __m256 v_min = _mm256_set1_ps(-32768.0f);
+    const __m256 v_max = _mm256_set1_ps(32767.0f);
+    if (d->channels == 2) {
+        const f32* p0 = d->channel[0].out + FRAME_OUTPUT;
+        const f32* p1 = d->channel[1].out + FRAME_OUTPUT;
+        for (u32 i = 0; i < FRAME; i += 8) {
+            __m256i l =
+                _mm256_cvtps_epi32(_mm256_min_ps(_mm256_max_ps(_mm256_loadu_ps(p0 + i), v_min), v_max));
+            __m256i r =
+                _mm256_cvtps_epi32(_mm256_min_ps(_mm256_max_ps(_mm256_loadu_ps(p1 + i), v_min), v_max));
+            __m256i lo = _mm256_unpacklo_epi32(l, r);
+            __m256i hi = _mm256_unpackhi_epi32(l, r);
+            _mm256_storeu_si256((__m256i*)(out + 2 * i), _mm256_packs_epi32(lo, hi));
+        }
+    } else {
+        const f32* p0 = d->channel[0].out + FRAME_OUTPUT;
+        for (u32 i = 0; i < FRAME; i += 16) {
+            __m256i a =
+                _mm256_cvtps_epi32(_mm256_min_ps(_mm256_max_ps(_mm256_loadu_ps(p0 + i), v_min), v_max));
+            __m256i b =
+                _mm256_cvtps_epi32(_mm256_min_ps(_mm256_max_ps(_mm256_loadu_ps(p0 + i + 8), v_min), v_max));
+            __m256i packed = _mm256_permute4x64_epi64(_mm256_packs_epi32(a, b), 0xD8);
+            _mm256_storeu_si256((__m256i*)(out + i), packed);
+        }
+    }
     for (u32 c = 0; c < d->channels; c++) {
-        XmaChannel* ch = &d->channel[c];
-        for (u32 i = 0; i < FRAME; i++)
-            out[i * d->channels + c] = to_s16(ch->out[FRAME_OUTPUT + i]);
         // The second half of the last block overlaps the next frame.
-        memcpy(ch->out, ch->out + FRAME, sizeof(f32) * FRAME / 2);
+        memcpy(d->channel[c].out, d->channel[c].out + FRAME, sizeof(f32) * FRAME / 2);
     }
     return true;
 }
