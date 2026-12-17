@@ -5,6 +5,7 @@
 #include <windows.h>
 
 #include "core/memory.h"
+#include "hle/d3d12/sync_span_index.h"
 #include "hle/d3d12/texture_source_plan.h"
 #include "test.h"
 
@@ -324,6 +325,264 @@ static void test_copy_mapped_batched_fence() {
     mem_physical_free(mapped_pages, pfns);
 }
 
+static void verify_span_meta_invariants(const SyncSpanIndex* idx, u32 expected_count) {
+    CHECK(idx->count == expected_count);
+    u32 total = 0;
+    u64 running_max = 0;
+    u64 prev_last_start = 0;
+    bool have_prev = false;
+    for (u32 bi = 0; bi < idx->block_count; bi++) {
+        const SyncSpanBlock* b = idx->blocks[bi];
+        const SyncSpanBlockMeta& m = idx->meta[bi];
+        CHECK(b != nullptr);
+        CHECK(b->count >= 1 && b->count <= SYNC_SPAN_BLOCK_CAP);
+        CHECK(b->min_start == b->items[0].start);
+        CHECK(m.min_start == b->min_start);
+        CHECK(m.last_start == b->items[b->count - 1].start);
+        if (have_prev)
+            CHECK(prev_last_start <= m.min_start);
+        u64 max_e = 0;
+        for (u32 i = 0; i < b->count; i++) {
+            if (i > 0)
+                CHECK(b->items[i - 1].start <= b->items[i].start);
+            if (b->items[i].end > max_e)
+                max_e = b->items[i].end;
+        }
+        CHECK(b->max_end == max_e);
+        CHECK(m.max_end == max_e);
+        if (max_e > running_max)
+            running_max = max_e;
+        CHECK(m.prefix_max_end == running_max);
+        prev_last_start = m.last_start;
+        have_prev = true;
+        total += b->count;
+    }
+    CHECK(total == expected_count);
+}
+
+static u64 span_test_rng(u64* state) {
+    u64 x = *state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    return x;
+}
+
+static void test_sync_span_prefix_meta() {
+    // 1. Empty index & O(1) out-of-range overlap/at-start queries.
+    {
+        SyncSpanIndex idx = {};
+        verify_span_meta_invariants(&idx, 0);
+        u32 hits = 0;
+        sync_span_index_for_each_overlap(&idx, 0, 0x1000, [&](const SyncSpanItem&) { hits++; });
+        sync_span_index_for_each_at_start(&idx, 0x1000, [&](const SyncSpanItem&) { hits++; });
+        CHECK(hits == 0);
+
+        CHECK(sync_span_index_insert(&idx, 0x100000ull, 0x101000ull, (void*)1));
+        verify_span_meta_invariants(&idx, 1);
+        sync_span_index_for_each_overlap(&idx, 0, 0x100000ull, [&](const SyncSpanItem&) { hits++; });
+        sync_span_index_for_each_overlap(&idx, 0x101000ull, 0x102000ull,
+                                         [&](const SyncSpanItem&) { hits++; });
+        sync_span_index_for_each_at_start(&idx, 0x101000ull, [&](const SyncSpanItem&) { hits++; });
+        CHECK(hits == 0);
+        sync_span_index_for_each_overlap(&idx, 0x100800ull, 0x102000ull,
+                                         [&](const SyncSpanItem&) { hits++; });
+        CHECK(hits == 1);
+        sync_span_index_free(&idx);
+    }
+
+    // 2. Huge-span insert then remove across 4096 small spans: prefix_max_end shrinks immediately.
+    {
+        SyncSpanIndex idx = {};
+        const u64 base = 0x10000000ull;
+        const u32 n_small = 4096;
+        for (u32 i = 0; i < n_small; i++) {
+            u64 s = base + (u64)i * 0x10000ull; // spread across [0x10000000, 0x20000000)
+            CHECK(sync_span_index_insert(&idx, s, s + 0x1000ull, (void*)(uptr)(i + 1)));
+        }
+        CHECK(idx.block_count >= 16);
+        verify_span_meta_invariants(&idx, n_small);
+
+        u64 huge_end = base + 0x10000000ull;
+        CHECK(sync_span_index_insert(&idx, base, huge_end, (void*)(uptr)0x999999));
+        verify_span_meta_invariants(&idx, n_small + 1);
+        for (u32 bi = 0; bi < idx.block_count; bi++)
+            CHECK(idx.meta[bi].prefix_max_end == huge_end);
+
+        CHECK(sync_span_index_remove(&idx, base, (void*)(uptr)0x999999));
+        verify_span_meta_invariants(&idx, n_small);
+        CHECK(idx.meta[0].prefix_max_end < huge_end);
+        CHECK(idx.meta[idx.block_count - 1].prefix_max_end ==
+              base + (u64)(n_small - 1) * 0x10000ull + 0x1000ull);
+
+        u32 high_hits = 0;
+        u64 qstart = base + (u64)(n_small - 1) * 0x10000ull;
+        sync_span_index_for_each_overlap(&idx, qstart, qstart + 0x2000ull, [&](const SyncSpanItem& it) {
+            CHECK(it.start == qstart);
+            high_hits++;
+        });
+        CHECK(high_hits == 1);
+        sync_span_index_free(&idx);
+    }
+
+    // 3. Split with dominating earlier block prefix_max_end (both left-half and right-half inserts).
+    {
+        SyncSpanIndex idx = {};
+        // Fill block 0 to cap with low starts and one dominating max_end, then split to create block 1.
+        const u64 dom_end = 0x90000000ull;
+        CHECK(sync_span_index_insert(&idx, 0x1000000ull, dom_end, (void*)(uptr)1));
+        for (u32 i = 1; i < SYNC_SPAN_BLOCK_CAP; i++) {
+            u64 s = 0x1000000ull + (u64)i * 0x1000ull;
+            CHECK(sync_span_index_insert(&idx, s, s + 0x1000ull, (void*)(uptr)(i + 1)));
+        }
+        // Force split into block 0 + block 1, then fill block 1 to SYNC_SPAN_BLOCK_CAP.
+        u64 next_id = 1000;
+        u64 b1_start = 0x2000000ull;
+        CHECK(sync_span_index_insert(&idx, b1_start, b1_start + 0x1000ull, (void*)(uptr)(next_id++)));
+        CHECK(idx.block_count == 2);
+        verify_span_meta_invariants(&idx, SYNC_SPAN_BLOCK_CAP + 1);
+        while (idx.blocks[1]->count < SYNC_SPAN_BLOCK_CAP) {
+            u64 s = b1_start + (u64)idx.blocks[1]->count * 0x2000ull;
+            CHECK(sync_span_index_insert(&idx, s, s + 0x1000ull, (void*)(uptr)(next_id++)));
+        }
+        // Trigger split on block 1 inserting into LEFT half while block 0 dominates prefix_max_end.
+        CHECK(
+            sync_span_index_insert(&idx, b1_start + 0x100ull, b1_start + 0x800ull, (void*)(uptr)(next_id++)));
+        CHECK(idx.block_count == 3);
+        verify_span_meta_invariants(&idx, idx.count);
+
+        // Fill block 2 to cap and trigger split inserting into RIGHT half while block 0 dominates.
+        u64 b2_tail = idx.meta[2].last_start;
+        while (idx.blocks[2]->count < SYNC_SPAN_BLOCK_CAP) {
+            b2_tail += 0x2000ull;
+            CHECK(sync_span_index_insert(&idx, b2_tail, b2_tail + 0x1000ull, (void*)(uptr)(next_id++)));
+        }
+        CHECK(
+            sync_span_index_insert(&idx, b2_tail + 0x2000ull, b2_tail + 0x3000ull, (void*)(uptr)(next_id++)));
+        CHECK(idx.block_count == 4);
+        verify_span_meta_invariants(&idx, idx.count);
+
+        // Now remove the dominating span in block 0 and verify all 4 blocks drop prefix_max_end.
+        CHECK(sync_span_index_remove(&idx, 0x1000000ull, (void*)(uptr)1));
+        verify_span_meta_invariants(&idx, idx.count);
+        for (u32 bi = 0; bi < idx.block_count; bi++)
+            CHECK(idx.meta[bi].prefix_max_end < dom_end);
+        sync_span_index_free(&idx);
+    }
+
+    // 4. Empty-block deletion propagation: removing all items in a block holding the unique global max_end.
+    {
+        SyncSpanIndex idx = {};
+        // Create 3 blocks by inserting 600 items in increasing order.
+        const u32 n = 600;
+        for (u32 i = 0; i < n; i++) {
+            u64 s = 0x10000000ull + (u64)i * 0x10000ull;
+            CHECK(sync_span_index_insert(&idx, s, s + 0x1000ull, (void*)(uptr)(i + 1)));
+        }
+        CHECK(idx.block_count >= 3);
+        // Insert a unique global max_end span into block 1.
+        u64 b1_mid_start = idx.meta[1].min_start;
+        const u64 global_max = 0xF0000000ull;
+        CHECK(sync_span_index_insert(&idx, b1_mid_start, global_max, (void*)(uptr)0xABCDEF));
+        verify_span_meta_invariants(&idx, n + 1);
+        CHECK(idx.meta[1].prefix_max_end == global_max);
+        CHECK(idx.meta[2].prefix_max_end == global_max);
+
+        // Snapshot all items in block 1 and delete them all so block 1 is freed and block 2 shifts down.
+        u32 b1_count = idx.blocks[1]->count;
+        SyncSpanItem saved[SYNC_SPAN_BLOCK_CAP];
+        memcpy(saved, idx.blocks[1]->items, b1_count * sizeof(SyncSpanItem));
+        u32 expected_blocks = idx.block_count - 1;
+        for (u32 i = 0; i < b1_count; i++)
+            CHECK(sync_span_index_remove(&idx, saved[i].start, saved[i].payload));
+        CHECK(idx.block_count == expected_blocks);
+        verify_span_meta_invariants(&idx, n + 1 - b1_count);
+        CHECK(idx.meta[1].prefix_max_end < global_max);
+        sync_span_index_free(&idx);
+    }
+
+    // 5. Randomized 5,000-step oracle equivalence verifying exact meta[] invariants at every step.
+    {
+        struct SpanOracle {
+            u64 start;
+            u64 end;
+            void* payload;
+        };
+        SyncSpanIndex idx = {};
+        const u32 max_live = 1600;
+        SpanOracle* oracle = (SpanOracle*)malloc(max_live * sizeof(SpanOracle));
+        CHECK(oracle != nullptr);
+        if (!oracle)
+            return;
+        u32 live = 0;
+        u64 next_id = 1;
+        u64 rng = 0x9E3779B97F4A7C15ull;
+
+        for (u32 step = 0; step < 5000; step++) {
+            u64 r = span_test_rng(&rng);
+            u32 op = (u32)(r % 10);
+            if ((op < 4 && live < max_live) || live == 0) {
+                u64 start = (((r >> 8) & 0x3FFull) << 12) + 0x20000000ull;
+                u64 len = (((r >> 20) & 0x1Full) + 1ull) << 12;
+                if ((r >> 36) % 23 == 0)
+                    len = 0x400000ull;
+                void* p = (void*)(uptr)(next_id++);
+                CHECK(sync_span_index_insert(&idx, start, start + len, p));
+                oracle[live++] = {start, start + len, p};
+                verify_span_meta_invariants(&idx, live);
+            } else if (op < 7) {
+                u32 victim = (u32)((r >> 8) % live);
+                SpanOracle e = oracle[victim];
+                CHECK(sync_span_index_remove(&idx, e.start, e.payload));
+                CHECK(!sync_span_index_remove(&idx, e.start, e.payload));
+                oracle[victim] = oracle[--live];
+                verify_span_meta_invariants(&idx, live);
+            } else if (op < 8) {
+                u64 qstart = (r & 1) ? oracle[(u32)((r >> 8) % live)].start
+                                     : ((((r >> 12) & 0x3FFull) << 12) + 0x20000000ull);
+                u32 got_n = 0, exp_n = 0;
+                u64 got_xor = 0, exp_xor = 0;
+                sync_span_index_for_each_at_start(&idx, qstart, [&](const SyncSpanItem& it) {
+                    got_n++;
+                    got_xor ^= (u64)(uptr)it.payload ^ it.end;
+                });
+                for (u32 i = 0; i < live; i++) {
+                    if (oracle[i].start == qstart) {
+                        exp_n++;
+                        exp_xor ^= (u64)(uptr)oracle[i].payload ^ oracle[i].end;
+                    }
+                }
+                CHECK(got_n == exp_n && got_xor == exp_xor);
+            } else {
+                u64 qstart = (((r >> 8) & 0x5FFull) << 12) + 0x1FF00000ull;
+                u64 qlen = (((r >> 24) & 0xFFull) + 1ull) << 12;
+                u64 qend = qstart + qlen;
+                u32 got_n = 0, exp_n = 0;
+                u64 got_xor = 0, exp_xor = 0;
+                sync_span_index_for_each_overlap(&idx, qstart, qend, [&](const SyncSpanItem& it) {
+                    got_n++;
+                    got_xor ^= (u64)(uptr)it.payload ^ it.start ^ it.end;
+                });
+                for (u32 i = 0; i < live; i++) {
+                    if (oracle[i].start < qend && oracle[i].end > qstart) {
+                        exp_n++;
+                        exp_xor ^= (u64)(uptr)oracle[i].payload ^ oracle[i].start ^ oracle[i].end;
+                    }
+                }
+                CHECK(got_n == exp_n && got_xor == exp_xor);
+            }
+        }
+        while (live > 0) {
+            SpanOracle e = oracle[--live];
+            CHECK(sync_span_index_remove(&idx, e.start, e.payload));
+        }
+        verify_span_meta_invariants(&idx, 0);
+        free(oracle);
+        sync_span_index_free(&idx);
+    }
+}
+
 void test_texture_source_plan() {
     test_extents();
     test_kinds();
@@ -331,4 +590,5 @@ void test_texture_source_plan() {
     test_groups();
     test_dirty_subresource_mask();
     test_copy_mapped_batched_fence();
+    test_sync_span_prefix_meta();
 }
