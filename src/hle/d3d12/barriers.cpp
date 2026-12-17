@@ -658,7 +658,7 @@ static bool add_transition(BarrierBatch* b, const D3D12_RESOURCE_TRANSITION_BARR
     o.LayoutBefore = console_texture_layout(r, before);
     o.LayoutAfter = console_texture_layout(r, after);
     if (r->target)
-        target_tiles_touch(r);
+        target_tiles_touch_barrier(r, after);
     check_depth_read_queue(b->self, o.LayoutBefore, o.LayoutAfter);
     o.AccessBefore = texture_access(r, narrowed_access(t.StateBefore, k_texture_access));
     o.AccessAfter = texture_access(r, narrowed_access(t.StateAfter, k_texture_access));
@@ -916,7 +916,7 @@ void console_record_barrier_groups(ConsoleCommandList* self, u32 count, const D3
                 b.LayoutBefore = console_texture_layout(r, title_before);
                 b.LayoutAfter = console_texture_layout(r, title_after);
                 if (r->target)
-                    target_tiles_touch(r);
+                    target_tiles_touch_barrier(r, title_after);
                 if (!direct)
                     check_depth_read_queue(self, b.LayoutBefore, b.LayoutAfter);
                 b.AccessBefore = texture_access(r, b.AccessBefore);

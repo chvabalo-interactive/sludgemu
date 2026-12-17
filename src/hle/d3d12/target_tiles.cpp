@@ -27,6 +27,15 @@ struct TileRun {
     u32 count;
 };
 
+// Two-phase reclamation of idle active target textures whose physical pages have been overwritten
+// by active different-class targets aliasing the same memory. Epoch ticks once per second in
+// target_tiles_submit so hot-path touches stay lock-free and read-only on steady-state frames.
+#define TARGET_EPOCH_MS            1000u
+#define RECLAIM_SWEEP_EPOCHS       5u
+#define RECLAIM_ALIAS_AGE_EPOCHS   60u
+#define RECLAIM_YOUNG_WRITE_EPOCHS 15u
+#define RECLAIM_CONFIRM_EPOCHS     2u
+
 struct TargetTexture {
     ConsoleResource* resource;
     ID3D12Resource* texture; // our reference
@@ -43,8 +52,14 @@ struct TargetTexture {
     bool stale;                  // tiles to resolve before the next submission
     bool initialized;            // resolved once (render target and depth: fresh regions discarded)
     bool resolved;               // resolved once: its keys are known
+    bool reclaim_pending;        // Phase 1 armed: active cleared, tiles still mapped until Phase 2 confirms
+    bool was_reclaimed;          // deactivated once by Phase 2 (for reactivation telemetry)
     u32 id;
+    u32 last_epoch;       // g_targets.epoch on last touch
+    u32 last_write_epoch; // g_targets.epoch on last GPU write touch
+    u32 reclaim_epoch;    // g_targets.epoch when Phase 1 armed reclaim_pending
     u64 klass;
+    GpuRetirePoint reclaim_retire; // GPU retire point captured at Phase 1
     TargetRegion* regions;
     u64* keys;  // per tile: what names it (SHARED_TILE_PRIVATE: its own)
     u32* tiles; // per tile: the pool tile, or GPU_NO_TILE (no VRAM for it: reads zero)
@@ -98,12 +113,24 @@ static struct {
     u32 zeroed_capacity;
     TileClassMap ids; // key: id, class 0, value: the TargetTexture
     u32 next_id;
+    u64 epoch_ms;                        // GetTickCount64() of last epoch increment
+    volatile u32 epoch;                  // monotonic 1 s tick (starts at 1 in target_tiles_init)
+    u32 last_sweep_epoch;                // epoch of last Phase 1 sweep
+    u32 last_confirm_epoch;              // epoch of last Phase 2 confirm check
+    volatile long reclaim_pending_count; // textures currently in Phase 1 (reclaim_pending == true)
+    u32 reclaimed_textures;              // cumulative Phase 2 unmaps
+    u32 reactivated_textures;            // cumulative reactivations after Phase 2 unmap
 } g_targets = {SRWLOCK_INIT};
 
-// Lock-free fast-path bitsets of activated and SRV-checked target IDs.
+// Lock-free fast-path bitsets of activated and SRV-checked target IDs, plus per-ID touch epochs.
 #define ACTIVE_ID_BITS 16384u
 static volatile long g_active_ids[ACTIVE_ID_BITS / 32];
 static volatile long g_srv_checked_ids[ACTIVE_ID_BITS / 32];
+struct TargetIdEpoch {
+    u32 touch;
+    u32 write;
+};
+static TargetIdEpoch g_id_epochs[ACTIVE_ID_BITS];
 // The single bit naming `id` in its bitset word.
 static long active_id_bit(u32 id) {
     return (long)(1u << (id % 32));
@@ -627,6 +654,12 @@ static TargetTexture* make_texture(ConsoleResource* r, ID3D12Resource* texture, 
     t->srv_checked = false;
     t->stale = false;
     t->resolved = false;
+    t->reclaim_pending = false;
+    t->was_reclaimed = false;
+    t->last_epoch = 0;
+    t->last_write_epoch = 0;
+    t->reclaim_epoch = 0;
+    t->reclaim_retire = {};
     t->regions = (TargetRegion*)(t + 1);
     t->keys = (u64*)(t->regions + region_count);
     t->tiles = (u32*)(t->keys + total);
@@ -667,11 +700,24 @@ static TargetTexture* make_texture(ConsoleResource* r, ID3D12Resource* texture, 
 static void activate_one_locked(TargetTexture* t) {
     if (t->active)
         return;
-    g_targets.active_count++;
+    bool was_pending = t->reclaim_pending;
+    if (was_pending) {
+        t->reclaim_pending = false;
+        InterlockedDecrement(&g_targets.reclaim_pending_count);
+    } else {
+        g_targets.active_count++;
+        if (t->was_reclaimed) {
+            t->was_reclaimed = false;
+            g_targets.reactivated_textures++;
+        }
+    }
     if (!t->stale) {
         t->stale = true;
         InterlockedIncrement(&g_targets.stale);
     }
+    u32 ep = g_targets.epoch;
+    if (t->last_epoch < ep)
+        t->last_epoch = ep;
     // Publish active only after the stale count above: lock-free touches that see `active` or the
     // id bitset must already be guaranteed a later target_tiles_submit resolves this texture (it
     // reads the stale count without the lock first). Interlocked ops are not reordered.
@@ -709,6 +755,8 @@ bool target_tiles_add(ConsoleResource* r, ID3D12Resource* texture, const D3D12_R
     if (g_targets.next_id < 2)
         g_targets.next_id = 2;
     t->id = g_targets.next_id++;
+    if (t->id < ACTIVE_ID_BITS)
+        g_id_epochs[t->id] = {};
     if (g_targets.count == g_targets.capacity) {
         u32 capacity = g_targets.capacity ? g_targets.capacity * 2 : 256;
         TargetTexture** grown =
@@ -747,15 +795,36 @@ bool target_tiles_add(ConsoleResource* r, ID3D12Resource* texture, const D3D12_R
     return true;
 }
 
-void target_tiles_touch(const ConsoleResource* r) {
+static void target_tiles_touch_impl(const ConsoleResource* r, bool is_write) {
     TargetTexture* t = r ? *(TargetTexture* const volatile*)&r->target : nullptr;
-    if (!t || t->active)
+    if (!t)
+        return;
+    u32 ep = *(const volatile u32*)&g_targets.epoch;
+    if (t->last_epoch != ep)
+        t->last_epoch = ep;
+    if (is_write && t->last_write_epoch != ep)
+        t->last_write_epoch = ep;
+    if (t->active)
         return;
     AcquireSRWLockExclusive(&g_targets.lock);
     t = r->target;
-    if (t && !t->active)
-        activate_locked(t);
+    if (t) {
+        u32 cur = g_targets.epoch;
+        t->last_epoch = cur;
+        if (is_write)
+            t->last_write_epoch = cur;
+        if (!t->active)
+            activate_locked(t);
+    }
     ReleaseSRWLockExclusive(&g_targets.lock);
+}
+
+void target_tiles_touch(const ConsoleResource* r) {
+    target_tiles_touch_impl(r, true);
+}
+
+void target_tiles_touch_read(const ConsoleResource* r) {
+    target_tiles_touch_impl(r, false);
 }
 
 static TargetTexture* find_live(u32 id);
@@ -763,24 +832,47 @@ static TargetTexture* find_live(u32 id);
 void target_tiles_touch_id(u32 id) {
     if (!id)
         return;
-    if (id < ACTIVE_ID_BITS && (g_active_ids[id / 32] & active_id_bit(id)))
+    if (id < ACTIVE_ID_BITS && (g_active_ids[id / 32] & active_id_bit(id))) {
+        u32 ep = *(const volatile u32*)&g_targets.epoch;
+        if (g_id_epochs[id].touch != ep)
+            g_id_epochs[id].touch = ep;
+        if (g_id_epochs[id].write != ep)
+            g_id_epochs[id].write = ep;
         return;
+    }
     AcquireSRWLockExclusive(&g_targets.lock);
     TargetTexture* t = find_live(id);
-    if (t && !t->active)
-        activate_locked(t);
+    if (t) {
+        u32 ep = g_targets.epoch;
+        t->last_epoch = ep;
+        t->last_write_epoch = ep;
+        if (id < ACTIVE_ID_BITS) {
+            g_id_epochs[id].touch = ep;
+            g_id_epochs[id].write = ep;
+        }
+        if (!t->active)
+            activate_locked(t);
+    }
     ReleaseSRWLockExclusive(&g_targets.lock);
 }
 
 void target_tiles_touch_srv_id(u32 id) {
     if (!id)
         return;
-    if (id < ACTIVE_ID_BITS && ((g_active_ids[id / 32] | g_srv_checked_ids[id / 32]) & active_id_bit(id)))
+    if (id < ACTIVE_ID_BITS && ((g_active_ids[id / 32] | g_srv_checked_ids[id / 32]) & active_id_bit(id))) {
+        u32 ep = *(const volatile u32*)&g_targets.epoch;
+        if (g_id_epochs[id].touch != ep)
+            g_id_epochs[id].touch = ep;
         return;
+    }
     AcquireSRWLockExclusive(&g_targets.lock);
     TargetTexture* t = find_live(id);
     if (t && !t->active && !t->srv_checked) {
-        if (!g_targets.tier2_zero_reads || has_live_class_tile_locked(t)) {
+        if (!g_targets.tier2_zero_reads || has_live_class_tile_locked(t) || t->reclaim_pending) {
+            u32 ep = g_targets.epoch;
+            t->last_epoch = ep;
+            if (id < ACTIVE_ID_BITS)
+                g_id_epochs[id].touch = ep;
             activate_locked(t);
         } else {
             // Publish `srv_checked` before the lock-free id bit (InterlockedOr is a full barrier)
@@ -789,6 +881,11 @@ void target_tiles_touch_srv_id(u32 id) {
             if (ACTIVE_ID_BITS > t->id)
                 InterlockedOr(&g_srv_checked_ids[t->id / 32], active_id_bit(t->id));
         }
+    } else if (t && t->active) {
+        u32 ep = g_targets.epoch;
+        t->last_epoch = ep;
+        if (id < ACTIVE_ID_BITS)
+            g_id_epochs[id].touch = ep;
     }
     ReleaseSRWLockExclusive(&g_targets.lock);
 }
@@ -806,12 +903,17 @@ void target_tiles_remove(ConsoleResource* r) {
         g_targets.count--;
         break;
     }
-    if (t->active)
+    if (t->active || t->reclaim_pending)
         g_targets.active_count--;
+    if (t->reclaim_pending) {
+        t->reclaim_pending = false;
+        InterlockedDecrement(&g_targets.reclaim_pending_count);
+    }
     if (ACTIVE_ID_BITS > t->id) {
         long mask = ~active_id_bit(t->id);
         InterlockedAnd(&g_active_ids[t->id / 32], mask);
         InterlockedAnd(&g_srv_checked_ids[t->id / 32], mask);
+        g_id_epochs[t->id] = {};
     }
     if (t->stale) {
         t->stale = false;
@@ -840,8 +942,9 @@ void target_tiles_remove(ConsoleResource* r) {
     ReleaseSRWLockExclusive(&g_targets.lock);
 }
 
-// Unmaps the tiles of a removed texture on the tile queue and lets go of them. Lock held.
-static void unmap_removed(TargetTexture* t) {
+// Unmaps every mapped tile of `t` on the tile queue and releases its pool/shared references. Lock held.
+static u32 unmap_tiles_locked(TargetTexture* t) {
+    u32 unmapped = 0;
     for (u32 ri = 0; ri < t->region_count; ri++) {
         const TargetRegion& r = t->regions[ri];
         for (u32 n = r.first; n < r.first + r.count; n++) {
@@ -850,9 +953,245 @@ static void unmap_removed(TargetTexture* t) {
             add_tile(t->texture, &s_unmap, r, n, nullptr, GPU_NO_TILE);
             release_tile(t->keys[n], t->tiles[n]);
             t->tiles[n] = GPU_NO_TILE;
+            t->keys[n] = SHARED_TILE_PRIVATE;
+            unmapped++;
         }
     }
     flush_batch(t->texture, &s_unmap);
+    return unmapped;
+}
+
+// --- two-phase reclamation ---------------------------------------------------------------------------
+
+struct ReclaimKeyTable {
+    u64* keys;
+    u64* vals;
+    u32 mask;
+};
+
+static u32 reclaim_pow2(u32 min_cap) {
+    u32 cap = 4096u;
+    while (cap < min_cap && cap < (1u << 24))
+        cap <<= 1;
+    return cap;
+}
+
+static bool reclaim_table_init(ReclaimKeyTable* tbl, u32 cap, bool with_vals) {
+    tbl->keys = (u64*)calloc(cap, sizeof(u64));
+    tbl->vals = with_vals ? (u64*)calloc(cap, sizeof(u64)) : nullptr;
+    tbl->mask = cap - 1;
+    return tbl->keys && (!with_vals || tbl->vals);
+}
+
+static void reclaim_table_free(ReclaimKeyTable* tbl) {
+    free(tbl->keys);
+    free(tbl->vals);
+    tbl->keys = nullptr;
+    tbl->vals = nullptr;
+}
+
+static void reclaim_set_add(ReclaimKeyTable* tbl, u64 key) {
+    if (!key)
+        return;
+    u32 h = (u32)((key * 0x9E3779B97F4A7C15ull) >> 32) & tbl->mask;
+    for (u32 i = 0; i <= tbl->mask; i++) {
+        u32 idx = (h + i) & tbl->mask;
+        if (tbl->keys[idx] == key)
+            return;
+        if (tbl->keys[idx] == 0) {
+            tbl->keys[idx] = key;
+            return;
+        }
+    }
+}
+
+static bool reclaim_set_has(const ReclaimKeyTable* tbl, u64 key) {
+    if (!key)
+        return false;
+    u32 h = (u32)((key * 0x9E3779B97F4A7C15ull) >> 32) & tbl->mask;
+    for (u32 i = 0; i <= tbl->mask; i++) {
+        u32 idx = (h + i) & tbl->mask;
+        if (tbl->keys[idx] == key)
+            return true;
+        if (tbl->keys[idx] == 0)
+            return false;
+    }
+    return false;
+}
+
+static void reclaim_map_note_klass(ReclaimKeyTable* tbl, u64 key, u64 klass) {
+    if (!key)
+        return;
+    u32 h = (u32)((key * 0x9E3779B97F4A7C15ull) >> 32) & tbl->mask;
+    for (u32 i = 0; i <= tbl->mask; i++) {
+        u32 idx = (h + i) & tbl->mask;
+        if (tbl->keys[idx] == key) {
+            if (tbl->vals[idx] != klass)
+                tbl->vals[idx] = 0; // multiple classes wrote this physical page
+            return;
+        }
+        if (tbl->keys[idx] == 0) {
+            tbl->keys[idx] = key;
+            tbl->vals[idx] = klass;
+            return;
+        }
+    }
+}
+
+static bool reclaim_map_other_klass(const ReclaimKeyTable* tbl, u64 key, u64 klass) {
+    if (!key)
+        return false;
+    u32 h = (u32)((key * 0x9E3779B97F4A7C15ull) >> 32) & tbl->mask;
+    for (u32 i = 0; i <= tbl->mask; i++) {
+        u32 idx = (h + i) & tbl->mask;
+        if (tbl->keys[idx] == key)
+            return tbl->vals[idx] != klass;
+        if (tbl->keys[idx] == 0)
+            return false;
+    }
+    return false;
+}
+
+static void reclaim_sweep_locked(bool do_phase1, u32* batch_tex_out, u64* batch_tiles_out) {
+    u32 ep = g_targets.epoch;
+
+    // Phase 2: confirm and unmap textures armed in Phase 1 that remained untouched across the grace
+    // window and whose prior GPU work has retired.
+    if (g_targets.reclaim_pending_count > 0) {
+        for (u32 i = 0; i < g_targets.count; i++) {
+            TargetTexture* t = g_targets.entries[i];
+            if (!t->reclaim_pending)
+                continue;
+            TargetIdEpoch ide = t->id < ACTIVE_ID_BITS ? g_id_epochs[t->id] : TargetIdEpoch{0, 0};
+            u32 touch_ep = t->last_epoch > ide.touch ? t->last_epoch : ide.touch;
+            // Any touch at or within one epoch before Phase 1 may have raced past the lock-free active
+            // check before Phase 1 cleared it; resurrect in O(1) without unmapping.
+            if (touch_ep + 1 >= t->reclaim_epoch) {
+                t->last_epoch = touch_ep;
+                if (ide.write > t->last_write_epoch)
+                    t->last_write_epoch = ide.write;
+                activate_one_locked(t);
+                continue;
+            }
+            if (ep >= t->reclaim_epoch + RECLAIM_CONFIRM_EPOCHS &&
+                gpu_retire_point_reached(t->reclaim_retire)) {
+                u32 freed_tiles = unmap_tiles_locked(t);
+                t->reclaim_pending = false;
+                t->was_reclaimed = true;
+                t->srv_checked = false;
+                InterlockedDecrement(&g_targets.reclaim_pending_count);
+                g_targets.active_count--;
+                g_targets.reclaimed_textures++;
+                (*batch_tex_out)++;
+                *batch_tiles_out += freed_tiles;
+            }
+        }
+    }
+
+    if (!do_phase1 || !g_targets.active_count)
+        return;
+
+    // Sync lock-free ID touch epochs into active textures before classifying ages.
+    for (u32 i = 0; i < g_targets.count; i++) {
+        TargetTexture* t = g_targets.entries[i];
+        if (!t->active)
+            continue;
+        if (t->id < ACTIVE_ID_BITS) {
+            TargetIdEpoch ide = g_id_epochs[t->id];
+            if (ide.touch > t->last_epoch)
+                t->last_epoch = ide.touch;
+            if (ide.write > t->last_write_epoch)
+                t->last_write_epoch = ide.write;
+        }
+    }
+
+    u32 cap = reclaim_pow2(g_targets.shared.live * 2u + 1u);
+    ReclaimKeyTable young_class_keys = {}, young_written_phys = {};
+    if (!reclaim_table_init(&young_class_keys, cap, false) ||
+        !reclaim_table_init(&young_written_phys, cap, true)) {
+        reclaim_table_free(&young_class_keys);
+        reclaim_table_free(&young_written_phys);
+        return;
+    }
+
+    for (u32 i = 0; i < g_targets.count; i++) {
+        const TargetTexture* t = g_targets.entries[i];
+        if (!t->active)
+            continue;
+        u32 age = ep >= t->last_epoch ? ep - t->last_epoch : 0;
+        if (age < RECLAIM_ALIAS_AGE_EPOCHS) {
+            for (u32 n = 0; n < t->tile_count; n++) {
+                if (t->tiles[n] != GPU_NO_TILE && t->keys[n] != SHARED_TILE_PRIVATE)
+                    reclaim_set_add(&young_class_keys, t->keys[n]);
+            }
+        }
+        if (!t->stale && t->last_write_epoch && ep >= t->last_write_epoch &&
+            ep - t->last_write_epoch < RECLAIM_YOUNG_WRITE_EPOCHS) {
+            u32 pages = (u32)(t->size >> MEM_PAGE_SHIFT);
+            if (pages > t->tile_count)
+                pages = t->tile_count;
+            if (pages && ensure_scratch_keys(pages)) {
+                shared_tile_keys(t->start, pages, g_targets.scratch_keys);
+                for (u32 p = 0; p < pages; p++) {
+                    if (g_targets.scratch_keys[p] != SHARED_TILE_PRIVATE)
+                        reclaim_map_note_klass(&young_written_phys, g_targets.scratch_keys[p], t->klass);
+                }
+            }
+        }
+    }
+
+    // Phase 1: arm idle active textures overwritten by an active different-class target over the same
+    // physical memory, provided no young same-class sibling shares their tiles. Tiles stay mapped until
+    // Phase 2 confirms zero concurrent touches and GPU retirement.
+    for (u32 i = 0; i < g_targets.count; i++) {
+        TargetTexture* t = g_targets.entries[i];
+        if (!t->active || t->stale)
+            continue;
+        u32 age = ep >= t->last_epoch ? ep - t->last_epoch : 0;
+        if (age < RECLAIM_ALIAS_AGE_EPOCHS)
+            continue;
+        u32 pages = (u32)(t->size >> MEM_PAGE_SHIFT);
+        if (pages > t->tile_count)
+            pages = t->tile_count;
+        if (!pages || !ensure_scratch_keys(pages))
+            continue;
+        shared_tile_keys(t->start, pages, g_targets.scratch_keys);
+        u32 mapped_pages = 0, alias_pages = 0;
+        for (u32 p = 0; p < pages; p++) {
+            u64 pk = g_targets.scratch_keys[p];
+            if (pk == SHARED_TILE_PRIVATE)
+                continue;
+            mapped_pages++;
+            if (reclaim_map_other_klass(&young_written_phys, pk, t->klass))
+                alias_pages++;
+        }
+        if (!target_tiles_alias_overwritten(alias_pages, mapped_pages))
+            continue;
+        bool shared_with_young = false;
+        for (u32 n = 0; n < t->tile_count; n++) {
+            if (t->tiles[n] != GPU_NO_TILE && t->keys[n] != SHARED_TILE_PRIVATE &&
+                reclaim_set_has(&young_class_keys, t->keys[n])) {
+                shared_with_young = true;
+                break;
+            }
+        }
+        if (shared_with_young)
+            continue;
+        if (ACTIVE_ID_BITS > t->id) {
+            long mask = ~active_id_bit(t->id);
+            InterlockedAnd(&g_active_ids[t->id / 32], mask);
+            InterlockedAnd(&g_srv_checked_ids[t->id / 32], mask);
+        }
+        t->srv_checked = false;
+        InterlockedExchange(&t->active, 0);
+        t->reclaim_pending = true;
+        t->reclaim_epoch = ep;
+        gpu_retire_point(&t->reclaim_retire);
+        InterlockedIncrement(&g_targets.reclaim_pending_count);
+    }
+
+    reclaim_table_free(&young_class_keys);
+    reclaim_table_free(&young_written_phys);
 }
 
 // Textures over [base, base + size) show other memory now: resolved again before the next submission.
@@ -870,6 +1209,9 @@ static void on_mapping_changed(const u8* base, u64 size) {
                 activate_locked(t);
             continue;
         }
+        t->last_write_epoch = 0;
+        if (t->id < ACTIVE_ID_BITS)
+            g_id_epochs[t->id].write = 0;
         if (t->stale)
             continue;
         t->stale = true;
@@ -881,17 +1223,36 @@ static void on_mapping_changed(const u8* base, u64 size) {
 void target_tiles_submit() {
     if (!g_targets.queue)
         return;
-    if (g_targets.stale || g_targets.unused_count || g_targets.removed_count) {
+    u64 now = GetTickCount64();
+    bool tick_due = now - g_targets.epoch_ms >= TARGET_EPOCH_MS;
+    if (g_targets.stale || g_targets.unused_count || g_targets.removed_count || tick_due) {
         AcquireSRWLockExclusive(&g_targets.lock);
+        u32 reclaimed_batch = 0;
+        u64 reclaimed_tiles = 0;
+        if (now - g_targets.epoch_ms >= TARGET_EPOCH_MS) {
+            g_targets.epoch_ms = now;
+            g_targets.epoch = g_targets.epoch + 1;
+            u32 ep = g_targets.epoch;
+            bool do_phase1 = ep - g_targets.last_sweep_epoch >= RECLAIM_SWEEP_EPOCHS;
+            bool do_phase2 = g_targets.reclaim_pending_count > 0 &&
+                             ep - g_targets.last_confirm_epoch >= RECLAIM_CONFIRM_EPOCHS;
+            if (do_phase1 || do_phase2) {
+                reclaim_sweep_locked(do_phase1, &reclaimed_batch, &reclaimed_tiles);
+                if (do_phase1)
+                    g_targets.last_sweep_epoch = ep;
+                if (do_phase2 || do_phase1)
+                    g_targets.last_confirm_epoch = ep;
+            }
+        }
         long removed = g_targets.removed_count;
-        if (g_targets.stale || removed) {
+        if (g_targets.stale || removed || reclaimed_batch) {
             for (u32 i = 0; i < g_targets.count; i++) {
                 if (g_targets.entries[i]->stale)
                     resolve(g_targets.entries[i]);
             }
             // After resolving: a texture over the same memory took its shared tiles (and contents) again.
             for (long i = 0; i < removed; i++)
-                unmap_removed(g_targets.removed[i]);
+                unmap_tiles_locked(g_targets.removed[i]);
             flush_discards();
             ID3D12CommandList* lists[1];
             u32 count = 0;
@@ -925,6 +1286,15 @@ void target_tiles_submit() {
         for (long i = 0; i < g_targets.unused_count; i++)
             drop_unused(g_targets.unused[i]);
         g_targets.unused_count = 0;
+        if (reclaimed_batch > 0) {
+            LOG_I("d3d12",
+                  "render target tiles reclaimed: %u textures (%llu MiB), total=%u reactivated=%u; "
+                  "active=%u/%u (%llu MiB shared + %llu MiB own)",
+                  reclaimed_batch, reclaimed_tiles * GPU_TILE_SIZE / MiB(1), g_targets.reclaimed_textures,
+                  g_targets.reactivated_textures, g_targets.active_count, g_targets.count,
+                  (u64)g_targets.shared.live * GPU_TILE_SIZE / MiB(1),
+                  g_targets.own_tiles * GPU_TILE_SIZE / MiB(1));
+        }
         ReleaseSRWLockExclusive(&g_targets.lock);
     }
 }
@@ -994,5 +1364,7 @@ void target_tiles_init() {
     else
         gpu_set_name(g_targets.zeros, "render target tiles: zeros");
     mem_add_mapping_listener(on_mapping_changed);
+    g_targets.epoch = 1;
+    g_targets.epoch_ms = GetTickCount64();
     g_targets.enabled = true;
 }

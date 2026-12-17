@@ -153,7 +153,7 @@ void target_readback_register(ConsoleResource* r) {
     AcquireSRWLockExclusive(&g_rb.lock);
     u32 slot = heap_ready() && !r->readback ? take_slot() : ~0u;
     if (slot != ~0u) {
-        target_tiles_touch(r);
+        target_tiles_touch_read(r);
         D3D12_SHADER_RESOURCE_VIEW_DESC v = {};
         v.Format = view;
         v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;

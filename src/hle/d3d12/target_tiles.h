@@ -44,9 +44,42 @@ bool target_tiles_eligible(const ConsoleResource* r);
 bool target_tiles_add(ConsoleResource* r, ID3D12Resource* texture, const D3D12_RESOURCE_DESC1& desc,
                       D3D12_BARRIER_LAYOUT layout);
 
+// Whether a desktop barrier layout represents a GPU write to the texture.
+inline bool target_tiles_layout_is_write(D3D12_BARRIER_LAYOUT layout) {
+    switch (layout) {
+    case D3D12_BARRIER_LAYOUT_RENDER_TARGET:
+    case D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS:
+    case D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE:
+    case D3D12_BARRIER_LAYOUT_COPY_DEST:
+    case D3D12_BARRIER_LAYOUT_RESOLVE_DEST:
+    case D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS:
+    case D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_DEST:
+    case D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS:
+    case D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_DEST:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Whether enough of an idle target texture's mapped physical pages (>= 75%) have been
+// overwritten by active different-class targets to consider its contents dead.
+inline bool target_tiles_alias_overwritten(u32 alias_pages, u32 mapped_pages) {
+    return mapped_pages > 0 && (u64)alias_pages * 4u >= (u64)mapped_pages * 3u;
+}
+
 // Marks `r` (or target texture `id`) as used so its tiles are resolved and mapped before the next
 // submission; also activates untouched same-class siblings at the same address. Lock-free once active.
 void target_tiles_touch(const ConsoleResource* r);
+// Read-only touch: activates `r` and updates its live age without marking it as GPU-written.
+void target_tiles_touch_read(const ConsoleResource* r);
+// Barrier transition of `r` to `after`: touches as a write iff `target_tiles_layout_is_write(after)`.
+inline void target_tiles_touch_barrier(const ConsoleResource* r, D3D12_BARRIER_LAYOUT after) {
+    if (target_tiles_layout_is_write(after))
+        target_tiles_touch(r);
+    else
+        target_tiles_touch_read(r);
+}
 void target_tiles_touch_id(u32 id);
 // SRV view show for target texture `id`: activates only if Tier 2+ NULL-tile zero reads aren't
 // supported or a same-class shared tile already exists under its pages (otherwise leaves it unmapped

@@ -95,8 +95,46 @@ static void test_target_view_touches() {
     CHECK(!target_tiles_view_touches(VIEW_KEY_SAMPLER, true, false));
 }
 
+static void test_target_reclaim_helpers() {
+    // Only explicit GPU write layouts count as writes for aliased target reclamation.
+    CHECK(target_tiles_layout_is_write(D3D12_BARRIER_LAYOUT_RENDER_TARGET));
+    CHECK(target_tiles_layout_is_write(D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS));
+    CHECK(target_tiles_layout_is_write(D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE));
+    CHECK(target_tiles_layout_is_write(D3D12_BARRIER_LAYOUT_COPY_DEST));
+    CHECK(target_tiles_layout_is_write(D3D12_BARRIER_LAYOUT_RESOLVE_DEST));
+    CHECK(target_tiles_layout_is_write(D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS));
+    CHECK(target_tiles_layout_is_write(D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_DEST));
+    CHECK(target_tiles_layout_is_write(D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS));
+    CHECK(target_tiles_layout_is_write(D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_DEST));
+
+    CHECK(!target_tiles_layout_is_write(D3D12_BARRIER_LAYOUT_COMMON));
+    CHECK(!target_tiles_layout_is_write(D3D12_BARRIER_LAYOUT_PRESENT));
+    CHECK(!target_tiles_layout_is_write(D3D12_BARRIER_LAYOUT_UNDEFINED));
+    CHECK(!target_tiles_layout_is_write(D3D12_BARRIER_LAYOUT_GENERIC_READ));
+    CHECK(!target_tiles_layout_is_write(D3D12_BARRIER_LAYOUT_SHADER_RESOURCE));
+    CHECK(!target_tiles_layout_is_write(D3D12_BARRIER_LAYOUT_COPY_SOURCE));
+    CHECK(!target_tiles_layout_is_write(D3D12_BARRIER_LAYOUT_RESOLVE_SOURCE));
+    CHECK(!target_tiles_layout_is_write(D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ));
+    CHECK(!target_tiles_layout_is_write(D3D12_BARRIER_LAYOUT_SHADING_RATE_SOURCE));
+    CHECK(!target_tiles_layout_is_write(D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON));
+    CHECK(!target_tiles_layout_is_write(D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COMMON));
+    CHECK(!target_tiles_layout_is_write(D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ));
+    CHECK(!target_tiles_layout_is_write(D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_SHADER_RESOURCE));
+
+    // >= 75% aliased physical page overwrite threshold for idle target reclamation.
+    CHECK(!target_tiles_alias_overwritten(0, 0));
+    CHECK(!target_tiles_alias_overwritten(2, 4));
+    CHECK(!target_tiles_alias_overwritten(2, 3));
+    CHECK(target_tiles_alias_overwritten(3, 4));
+    CHECK(target_tiles_alias_overwritten(4, 4));
+    CHECK(!target_tiles_alias_overwritten(74, 100));
+    CHECK(target_tiles_alias_overwritten(75, 100));
+    CHECK(target_tiles_alias_overwritten(100, 100));
+}
+
 void test_tile_classes() {
     test_classes();
     test_map();
     test_target_view_touches();
+    test_target_reclaim_helpers();
 }

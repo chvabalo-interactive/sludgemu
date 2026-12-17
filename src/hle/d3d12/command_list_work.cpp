@@ -792,7 +792,7 @@ static void WINAPI list_copy_texture_region(ConsoleCommandList* self, const D3D1
     if (dst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX)
         target_tiles_touch((const ConsoleResource*)dst->pResource);
     if (src->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX)
-        target_tiles_touch((const ConsoleResource*)src->pResource);
+        target_tiles_touch_read((const ConsoleResource*)src->pResource);
     self->desktop->CopyTextureRegion(&d, x, y, z, &s, box);
     if (dst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) {
         PlacedCopy c = {PLACED_COPY_REGION, dst->SubresourceIndex, x, y, z, &s, box};
@@ -817,7 +817,7 @@ static void WINAPI list_copy_resource(ConsoleCommandList* self, void* dst, void*
     if (dr->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
         self->desktop->CopyBufferRegion(d, dst_base, s, src_base, dr->desc.Width);
     } else {
-        target_tiles_touch((const ConsoleResource*)src);
+        target_tiles_touch_read((const ConsoleResource*)src);
         target_tiles_touch((const ConsoleResource*)dst);
         self->desktop->CopyResource(d, s);
         PlacedCopy c = {PLACED_COPY_RESOURCE};
@@ -858,7 +858,7 @@ static void WINAPI list_resolve_subresource(ConsoleCommandList* self, void* dst,
     ID3D12Resource* d = list_resource(dst, &base, GPU_WRITE);
     ID3D12Resource* s = list_resource(src, &base, GPU_READ);
     if (d && s && format_desktop(format) != DXGI_FORMAT_UNKNOWN) {
-        target_tiles_touch((const ConsoleResource*)src);
+        target_tiles_touch_read((const ConsoleResource*)src);
         target_tiles_touch((const ConsoleResource*)dst);
         self->desktop->ResolveSubresource(d, dst_subresource, s, src_subresource, format_desktop(format));
         PlacedCopy c = {PLACED_RESOLVE, dst_subresource};
@@ -881,7 +881,7 @@ static void WINAPI list_resolve_subresource_region(ConsoleCommandList* self, voi
         LOG_W_ONCE("d3d12", "ResolveSubresourceRegion without desktop textures or format %d skipped", format);
         return;
     }
-    target_tiles_touch((const ConsoleResource*)src);
+    target_tiles_touch_read((const ConsoleResource*)src);
     target_tiles_touch((const ConsoleResource*)dst);
     self->desktop->ResolveSubresourceRegion(d, dst_subresource, x, y, s, src_subresource, rect,
                                             format_desktop(format), mode);
@@ -1058,7 +1058,7 @@ static void WINAPI list_discard_resource(ConsoleCommandList* self, void* resourc
     u64 base;
     ID3D12Resource* d = list_resource(resource, &base, GPU_READ);
     if (d) {
-        target_tiles_touch(r);
+        target_tiles_touch_read(r);
         self->desktop->DiscardResource(d, region);
     }
 }
