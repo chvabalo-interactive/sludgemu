@@ -131,3 +131,8 @@ add_dependencies(sludgemu_tests sludgemu) # generates shader_translator_hash.h f
 target_link_libraries(sludgemu_tests PRIVATE sludge_options sludge_shader opus addrlib agility dxc d3d12 dxgi synchronization
     hid cfgmgr32)
 add_test(NAME memory COMMAND sludgemu_tests)
+
+add_executable(gpu_submit_test gpu_submit_test.cpp)
+target_include_directories(gpu_submit_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(gpu_submit_test PRIVATE sludge_options)
+add_test(NAME gpu_submit COMMAND gpu_submit_test)

@@ -1,4 +1,5 @@
 #include "gpu/gpu.h"
+#include "gpu/gpu_submit_policy.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -859,21 +860,27 @@ struct QueueExecOp {
     bool bc_active;
 };
 
-struct GpuQueueSlot {
+struct alignas(64) GpuQueueSlot {
     ID3D12CommandQueue* queue; // nullptr: free slot
     ID3D12Fence* fence;
-    u64 submitted;      // numbers handed out
-    u64 executed;       // the last number signaled on the queue
-    u64 completed;      // cached monotonic GetCompletedValue() under g_submit_lock
-    u32 generation;     // counts the queues that held the slot
-    bool follows_tiles; // waits for the tile queue before running lists (gpu_queue_follow_tiles)
-    u64 tiles_waited;   // the tile queue submission it last waited for
-    ID3D12Fence* pt_fence; // monotonic page-table fence last waited for (identity check only)
-    u64 pt_waited;         // highest value already waited for on `pt_fence`
+    u64 submitted;         // numbers handed out (under g_submit_lock)
+    LONG64 executed;       // last number signaled on the queue (written under exec_lock)
+    LONG64 completed;      // cached monotonic GetCompletedValue() (atomic CAS)
+    u32 generation;        // counts the queues that held the slot
+    bool follows_tiles;    // waits for the tile queue before running lists (gpu_queue_follow_tiles)
+    u64 tiles_waited;      // the tile queue submission it last waited for (under exec_lock)
+    ID3D12Fence* pt_fence; // monotonic page-table fence last waited for (under exec_lock)
+    u64 pt_waited;         // highest value already waited for on `pt_fence` (under exec_lock)
     QueueFenceOp fence_hist[QUEUE_FENCE_HISTORY];
     u32 fence_hist_next;
     QueueExecOp exec_hist[QUEUE_EXEC_HISTORY];
     u32 exec_hist_next;
+};
+
+// Per-queue execution locks live outside GpuQueueSlot so unregistering a slot never overwrites
+// an active SRWLOCK. Strict lock order: g_queue_exec_locks[slot] -> g_submit_lock -> g_dred_markers_lock.
+struct alignas(64) QueueExecLock {
+    SRWLOCK lock;
 };
 
 struct RetiredObject {
@@ -883,6 +890,15 @@ struct RetiredObject {
 
 static SRWLOCK g_submit_lock = SRWLOCK_INIT;
 static GpuQueueSlot g_queues[GPU_MAX_QUEUES];
+static QueueExecLock g_queue_exec_locks[GPU_MAX_QUEUES];
+
+static inline u64 atomic_load_u64(const LONG64* p) {
+    return (u64) * (const volatile LONG64*)p;
+}
+
+static inline void atomic_store_u64(LONG64* p, u64 v) {
+    InterlockedExchange64(p, (LONG64)v);
+}
 
 // The highest signal still pending on a desktop queue for each fence, for gpu_fence_wait_covered: open
 // addressing by fence, entries holding a fence reference. A signal is pending until its queue finished
@@ -903,6 +919,22 @@ static RetiredObject* g_retired = nullptr;
 static u32 g_retired_head = 0;
 static u32 g_retired_count = 0;
 static u32 g_retired_capacity = 0; // power of two
+alignas(64) static volatile long g_retired_approx = 0;
+alignas(64) static LONG64 g_collect_next_qpc = 0;
+static LONG64 g_collect_cooldown_qpc = 0;
+
+static s64 collect_cooldown_qpc() {
+    s64 cd = *(const volatile LONG64*)&g_collect_cooldown_qpc;
+    if (cd > 0)
+        return cd;
+    LARGE_INTEGER freq = {};
+    QueryPerformanceFrequency(&freq);
+    cd = freq.QuadPart / 1000;
+    if (cd < 1)
+        cd = 1;
+    InterlockedExchange64(&g_collect_cooldown_qpc, cd);
+    return cd;
+}
 
 // Async background thread for releasing retired D3D12 COM objects whose GPU retire point is reached,
 // keeping COM destruction stalls (20-163 ms) off critical submission threads.
@@ -1026,26 +1058,34 @@ void gpu_release_completed(IUnknown* const* objs, u32 count) {
     SetEvent(g_async_rel_event);
 }
 
-// The tile queue (see gpu_tile_queue): its slot and its last counted submission. Under g_submit_lock.
+// The tile queue (see gpu_tile_queue): its slot, fence, and last counted submission.
+// g_tile_fence is published before g_tile_slot and before g_tile_last ever becomes non-zero.
 static ID3D12CommandQueue* g_tile_queue = nullptr;
-static u32 g_tile_slot = GPU_NO_QUEUE;
-static u64 g_tile_last = 0;
+static ID3D12Fence* volatile g_tile_fence = nullptr;
+static volatile u32 g_tile_slot = GPU_NO_QUEUE;
+static LONG64 g_tile_last = 0;
 static INIT_ONCE g_tile_once = INIT_ONCE_STATIC_INIT;
 
-// Before a follower runs lists: waits for the tile mapping changes counted so far (once per change: a
-// queue's later work is behind its earlier waits). The tile queue waits for nothing, so the wait ends
-// without the CPU (see gpu_fence_wait_covered). g_submit_lock held exclusively.
-static void follow_tiles_locked(GpuQueueSlot& q) {
-    if (!q.follows_tiles || g_tile_last <= q.tiles_waited)
-        return;
-    q.queue->Wait(g_queues[g_tile_slot].fence, g_tile_last);
-    q.tiles_waited = g_tile_last;
+// Submission `number` was counted and signaled on `slot`. g_submit_lock held exclusively.
+static void note_tile_submission_locked(u32 slot, u64 number) {
+    if (slot == g_tile_slot && number > atomic_load_u64(&g_tile_last))
+        atomic_store_u64(&g_tile_last, number);
 }
 
-// Submission `number` was counted on `slot`. g_submit_lock held exclusively.
-static void note_tile_submission_locked(u32 slot, u64 number) {
-    if (slot == g_tile_slot && number > g_tile_last)
-        g_tile_last = number;
+// Fast check against cached monotonic GetCompletedValue(); queries the fence COM object only when
+// `need` exceeds the cached value. Safe under g_submit_lock (shared or exclusive).
+static bool queue_fence_reached(GpuQueueSlot& q, u64 need) {
+    u64 comp = atomic_load_u64(&q.completed);
+    if (need <= comp)
+        return true;
+    u64 live = q.fence->GetCompletedValue();
+    while (live > comp) {
+        LONG64 prev = InterlockedCompareExchange64(&q.completed, (LONG64)live, (LONG64)comp);
+        if ((u64)prev == comp)
+            break;
+        comp = (u64)prev;
+    }
+    return live >= need;
 }
 
 // Ensures g_retired FIFO ring can hold `extra` more items. Caller holds g_submit_lock exclusively.
@@ -1076,8 +1116,10 @@ static bool retired_ensure_locked(u32 extra) {
 // Pops up to `cap` retired objects from the strictly FIFO-monotonic g_retired ring whose GPU retire point
 // is reached. Stops at the first unready entry (O(1) when nothing is ready). Caller holds g_submit_lock exclusively.
 static u32 collect_take_locked(IUnknown** out, u32 cap) {
-    if (!g_retired_count)
+    if (!g_retired_count) {
+        InterlockedExchange(&g_retired_approx, 0);
         return 0;
+    }
     u32 mask = g_retired_capacity - 1;
     u32 taken = 0;
     while (g_retired_count && taken < cap) {
@@ -1087,14 +1129,9 @@ static u32 collect_take_locked(IUnknown** out, u32 cap) {
             u64 need = r.point.after[q];
             if (!need || !g_queues[q].queue || g_queues[q].generation != r.point.generation[q])
                 continue;
-            if (need > g_queues[q].completed) {
-                u64 comp = g_queues[q].fence->GetCompletedValue();
-                if (comp > g_queues[q].completed)
-                    g_queues[q].completed = comp;
-                if (need > g_queues[q].completed) {
-                    done = false;
-                    break;
-                }
+            if (!queue_fence_reached(g_queues[q], need)) {
+                done = false;
+                break;
             }
         }
         if (!done)
@@ -1103,7 +1140,45 @@ static u32 collect_take_locked(IUnknown** out, u32 cap) {
         g_retired_head = (g_retired_head + 1) & mask;
         g_retired_count--;
     }
+    InterlockedExchange(&g_retired_approx, (long)g_retired_count);
     return taken;
+}
+
+// Polls the retired-object ring outside any per-queue exec lock, skipping lock acquisition when
+// empty or within the post-miss QPC cooldown.
+static void maybe_collect_retired(bool prof) {
+    long approx = *(const volatile long*)&g_retired_approx;
+    if (approx <= 0)
+        return;
+    s64 now = 0;
+    if (approx < GPU_COLLECT_FORCE_COUNT) {
+        LARGE_INTEGER qpc = {};
+        QueryPerformanceCounter(&qpc);
+        now = qpc.QuadPart;
+        s64 next = *(const volatile LONG64*)&g_collect_next_qpc;
+        if (!gpu_collect_should_poll(approx, now, next))
+            return;
+    }
+    u64 t_col0 = prof ? prof_now_qpc() : 0;
+    IUnknown* released[256];
+    AcquireSRWLockExclusive(&g_submit_lock);
+    u32 retired_before = g_retired_count;
+    u32 rel_count = collect_take_locked(released, ARRAY_COUNT(released));
+    u32 remaining = g_retired_count;
+    if (!now && !rel_count && remaining) {
+        LARGE_INTEGER qpc = {};
+        QueryPerformanceCounter(&qpc);
+        now = qpc.QuadPart;
+    }
+    s64 next_deadline = gpu_collect_next_deadline(rel_count, remaining, now, collect_cooldown_qpc());
+    InterlockedExchange64(&g_collect_next_qpc, next_deadline);
+    ReleaseSRWLockExclusive(&g_submit_lock);
+    if (rel_count)
+        gpu_release_completed(released, rel_count);
+    if (t_col0 && retired_before) {
+        u64 t_col1 = prof_now_qpc();
+        prof_record(PROF_GPU_COLLECT, prof_qpc_to_us(t_col1 - t_col0), retired_before, "gpu", "GpuCollect");
+    }
 }
 
 u32 gpu_queue_register(ID3D12CommandQueue* queue) {
@@ -1116,7 +1191,11 @@ u32 gpu_queue_register(ID3D12CommandQueue* queue) {
     u32 slot = GPU_NO_QUEUE;
     for (u32 q = 0; q < GPU_MAX_QUEUES; q++) {
         if (!g_queues[q].queue) {
-            g_queues[q] = {queue, fence, 0, 0, 0, g_queues[q].generation + 1};
+            u32 next_gen = g_queues[q].generation + 1;
+            memset(&g_queues[q], 0, sizeof(g_queues[q]));
+            g_queues[q].queue = queue;
+            g_queues[q].fence = fence;
+            g_queues[q].generation = next_gen;
             slot = q;
             break;
         }
@@ -1153,10 +1232,13 @@ bool gpu_clock_calibration(u64* gpu, u64* gpu_frequency, u64* cpu) {
 void gpu_queue_unregister(u32 slot) {
     if (slot >= GPU_MAX_QUEUES)
         return;
+    AcquireSRWLockExclusive(&g_queue_exec_locks[slot].lock);
     AcquireSRWLockExclusive(&g_submit_lock);
-    GpuQueueSlot q = g_queues[slot];
-    g_queues[slot] = {};
-    g_queues[slot].generation = q.generation;
+    ID3D12Fence* fence = g_queues[slot].fence;
+    u64 submitted = g_queues[slot].submitted;
+    u32 gen = g_queues[slot].generation;
+    memset(&g_queues[slot], 0, sizeof(g_queues[slot]));
+    g_queues[slot].generation = gen;
     // Whatever waited on this queue now only waits for it to drain, which happens below.
     if (g_retired_count) {
         u32 mask = g_retired_capacity - 1;
@@ -1164,30 +1246,40 @@ void gpu_queue_unregister(u32 slot) {
             g_retired[(g_retired_head + i) & mask].point.after[slot] = 0;
     }
     ReleaseSRWLockExclusive(&g_submit_lock);
-    if (q.fence->GetCompletedValue() < q.submitted)
-        q.fence->SetEventOnCompletion(q.submitted, nullptr); // blocks until the queue is idle
-    q.fence->Release();
+    ReleaseSRWLockExclusive(&g_queue_exec_locks[slot].lock);
+    if (fence) {
+        if (fence->GetCompletedValue() < submitted)
+            fence->SetEventOnCompletion(submitted, nullptr); // blocks until the queue is idle
+        fence->Release();
+    }
 }
 
 u64 gpu_queue_submitted(u32 slot) {
     if (slot >= GPU_MAX_QUEUES)
         return 0;
+    AcquireSRWLockExclusive(&g_queue_exec_locks[slot].lock);
     AcquireSRWLockExclusive(&g_submit_lock);
     GpuQueueSlot& q = g_queues[slot];
+    ID3D12CommandQueue* d3d_queue = q.queue;
+    ID3D12Fence* d3d_fence = q.fence;
     u64 number = ++q.submitted;
-    q.queue->Signal(q.fence, number);
-    q.executed = number;
-    note_tile_submission_locked(slot, number);
-    IUnknown* released[256];
-    u32 rel_count = collect_take_locked(released, ARRAY_COUNT(released));
+    bool is_tile = slot == g_tile_slot;
     ReleaseSRWLockExclusive(&g_submit_lock);
-    if (rel_count)
-        gpu_release_completed(released, rel_count);
+
+    d3d_queue->Signal(d3d_fence, number);
+    atomic_store_u64(&q.executed, number);
+    if (is_tile) {
+        AcquireSRWLockExclusive(&g_submit_lock);
+        note_tile_submission_locked(slot, number);
+        ReleaseSRWLockExclusive(&g_submit_lock);
+    }
+    ReleaseSRWLockExclusive(&g_queue_exec_locks[slot].lock);
+    maybe_collect_retired(false);
     return number;
 }
 
-// Caller holds g_submit_lock exclusively.
-static void record_exec_op_locked(GpuQueueSlot& q, u64 number, u32 count, ID3D12CommandList* const* lists) {
+// Caller holds g_queue_exec_locks[slot].lock exclusively.
+static void record_exec_op_slot(GpuQueueSlot& q, u64 number, u32 count, ID3D12CommandList* const* lists) {
     u32 idx = q.exec_hist_next % QUEUE_EXEC_HISTORY;
     u64 first = (count && lists) ? (u64)(uintptr_t)lists[0] : 0;
     u64 last = (count && lists) ? (u64)(uintptr_t)lists[count - 1] : 0;
@@ -1215,32 +1307,45 @@ u64 gpu_queue_execute(ID3D12CommandQueue* queue, u32 slot, u32 count, ID3D12Comm
     }
     bool prof = prof_enabled();
     u64 t_lock0 = prof ? prof_now_qpc() : 0;
+    AcquireSRWLockExclusive(&g_queue_exec_locks[slot].lock);
+    // Count the submission and snapshot g_tile_last under g_submit_lock before running D3D12 calls
+    // outside g_submit_lock: a follower either counts before the tile queue publishes g_tile_last
+    // (so retire points after the tile submission include it), or waits for that tile submission.
     AcquireSRWLockExclusive(&g_submit_lock);
-    u64 t_lock1 = prof ? prof_now_qpc() : 0;
     GpuQueueSlot& q = g_queues[slot];
-    if (count) {
-        follow_tiles_locked(q);
-        q.queue->ExecuteCommandLists(count, lists);
-    }
+    ID3D12CommandQueue* d3d_queue = q.queue;
+    ID3D12Fence* d3d_fence = q.fence;
     u64 number = ++q.submitted;
-    q.queue->Signal(q.fence, number);
-    u64 t_exec1 = prof ? prof_now_qpc() : 0;
-    q.executed = number;
-    record_exec_op_locked(q, number, count, lists);
-    note_tile_submission_locked(slot, number);
-    u32 retired_before = g_retired_count;
-    u64 t_col0 = (prof && retired_before) ? prof_now_qpc() : 0;
-    IUnknown* released[256];
-    u32 rel_count = collect_take_locked(released, ARRAY_COUNT(released));
+    u64 tile_wait =
+        gpu_tile_wait_target(q.follows_tiles, count, atomic_load_u64(&g_tile_last), q.tiles_waited);
+    ID3D12Fence* tile_fence = tile_wait ? g_tile_fence : nullptr;
+    if (tile_wait)
+        q.tiles_waited = tile_wait;
+    bool is_tile = slot == g_tile_slot;
     ReleaseSRWLockExclusive(&g_submit_lock);
-    if (rel_count)
-        gpu_release_completed(released, rel_count);
-    u64 t_col1 = t_col0 ? prof_now_qpc() : 0;
+    u64 t_lock1 = prof ? prof_now_qpc() : 0;
+
+    if (tile_wait)
+        d3d_queue->Wait(tile_fence, tile_wait);
+    if (count)
+        d3d_queue->ExecuteCommandLists(count, lists);
+    d3d_queue->Signal(d3d_fence, number);
+    u64 t_exec1 = prof ? prof_now_qpc() : 0;
+
+    atomic_store_u64(&q.executed, number);
+    record_exec_op_slot(q, number, count, lists);
+    if (is_tile) {
+        AcquireSRWLockExclusive(&g_submit_lock);
+        note_tile_submission_locked(slot, number);
+        ReleaseSRWLockExclusive(&g_submit_lock);
+    }
+    ReleaseSRWLockExclusive(&g_queue_exec_locks[slot].lock);
+
+    maybe_collect_retired(prof);
+
     if (prof) {
         prof_record(PROF_SUBMIT_LOCK, prof_qpc_to_us(t_lock1 - t_lock0), 0, "gpu", "SubmitLock");
         prof_record(PROF_D3D_EXEC, prof_qpc_to_us(t_exec1 - t_lock1), count, "gpu", "D3D12Execute");
-        if (t_col0)
-            prof_record(PROF_GPU_COLLECT, prof_qpc_to_us(t_col1 - t_col0), retired_before, "gpu", "GpuCollect");
     }
     return number;
 }
@@ -1263,31 +1368,36 @@ void gpu_queue_execute_reserved(ID3D12CommandQueue* queue, u32 slot, u64 number,
     }
     bool prof = prof_enabled();
     u64 t_lock0 = prof ? prof_now_qpc() : 0;
-    AcquireSRWLockExclusive(&g_submit_lock);
+    AcquireSRWLockExclusive(&g_queue_exec_locks[slot].lock);
     u64 t_lock1 = prof ? prof_now_qpc() : 0;
     GpuQueueSlot& q = g_queues[slot];
-    if (count) {
-        follow_tiles_locked(q);
-        q.queue->ExecuteCommandLists(count, lists);
+    ID3D12CommandQueue* d3d_queue = q.queue;
+    ID3D12Fence* d3d_fence = q.fence;
+    u64 tile_wait =
+        gpu_tile_wait_target(q.follows_tiles, count, atomic_load_u64(&g_tile_last), q.tiles_waited);
+    if (tile_wait) {
+        d3d_queue->Wait(g_tile_fence, tile_wait);
+        q.tiles_waited = tile_wait;
     }
-    q.queue->Signal(q.fence, number);
+    if (count)
+        d3d_queue->ExecuteCommandLists(count, lists);
+    d3d_queue->Signal(d3d_fence, number);
     u64 t_exec1 = prof ? prof_now_qpc() : 0;
-    q.executed = number;
-    record_exec_op_locked(q, number, count, lists);
-    note_tile_submission_locked(slot, number);
-    u32 retired_before = g_retired_count;
-    u64 t_col0 = (prof && retired_before) ? prof_now_qpc() : 0;
-    IUnknown* released[256];
-    u32 rel_count = collect_take_locked(released, ARRAY_COUNT(released));
-    ReleaseSRWLockExclusive(&g_submit_lock);
-    if (rel_count)
-        gpu_release_completed(released, rel_count);
-    u64 t_col1 = t_col0 ? prof_now_qpc() : 0;
+
+    atomic_store_u64(&q.executed, number);
+    record_exec_op_slot(q, number, count, lists);
+    if (slot == g_tile_slot) {
+        AcquireSRWLockExclusive(&g_submit_lock);
+        note_tile_submission_locked(slot, number);
+        ReleaseSRWLockExclusive(&g_submit_lock);
+    }
+    ReleaseSRWLockExclusive(&g_queue_exec_locks[slot].lock);
+
+    maybe_collect_retired(prof);
+
     if (prof) {
         prof_record(PROF_SUBMIT_LOCK, prof_qpc_to_us(t_lock1 - t_lock0), 0, "gpu", "SubmitLock");
         prof_record(PROF_D3D_EXEC, prof_qpc_to_us(t_exec1 - t_lock1), count, "gpu", "D3D12Execute");
-        if (t_col0)
-            prof_record(PROF_GPU_COLLECT, prof_qpc_to_us(t_col1 - t_col0), retired_before, "gpu", "GpuCollect");
     }
 }
 
@@ -1314,8 +1424,8 @@ bool gpu_queue_reached(u32 slot, u32 generation, u64 number) {
     if (slot >= GPU_MAX_QUEUES)
         return true;
     AcquireSRWLockShared(&g_submit_lock);
-    const GpuQueueSlot& q = g_queues[slot];
-    bool reached = !q.queue || q.generation != generation || q.fence->GetCompletedValue() >= number;
+    GpuQueueSlot& q = g_queues[slot];
+    bool reached = !q.queue || q.generation != generation || queue_fence_reached(q, number);
     ReleaseSRWLockShared(&g_submit_lock);
     return reached;
 }
@@ -1325,7 +1435,7 @@ bool gpu_queue_executed(u32 slot, u32 generation, u64 number) {
         return true;
     AcquireSRWLockShared(&g_submit_lock);
     const GpuQueueSlot& q = g_queues[slot];
-    bool done = !q.queue || q.generation != generation || q.executed >= number;
+    bool done = !q.queue || q.generation != generation || atomic_load_u64(&q.executed) >= number;
     ReleaseSRWLockShared(&g_submit_lock);
     return done;
 }
@@ -1372,6 +1482,7 @@ static BOOL CALLBACK create_tile_queue(PINIT_ONCE, void*, void**) {
     }
     AcquireSRWLockExclusive(&g_submit_lock);
     g_tile_queue = queue;
+    g_tile_fence = g_queues[slot].fence;
     g_tile_slot = slot;
     ReleaseSRWLockExclusive(&g_submit_lock);
     return TRUE;
@@ -1390,9 +1501,11 @@ u32 gpu_tile_queue_slot() {
 void gpu_queue_follow_tiles(u32 slot) {
     if (slot >= GPU_MAX_QUEUES)
         return;
+    AcquireSRWLockExclusive(&g_queue_exec_locks[slot].lock);
     AcquireSRWLockExclusive(&g_submit_lock);
     g_queues[slot].follows_tiles = true;
     ReleaseSRWLockExclusive(&g_submit_lock);
+    ReleaseSRWLockExclusive(&g_queue_exec_locks[slot].lock);
 }
 
 // Caller holds g_submit_lock (any mode).
@@ -1402,6 +1515,26 @@ static u32 slot_of(ID3D12CommandQueue* queue) {
             return q;
     }
     return GPU_NO_QUEUE;
+}
+
+// Finds `queue`'s slot and acquires g_queue_exec_locks[slot].lock exclusively, verifying the slot
+// still holds `queue` against a concurrent gpu_queue_unregister. Returns GPU_NO_QUEUE unlocked if
+// `queue` is not registered.
+static u32 lock_queue_slot(ID3D12CommandQueue* queue) {
+    for (;;) {
+        AcquireSRWLockShared(&g_submit_lock);
+        u32 slot = slot_of(queue);
+        ReleaseSRWLockShared(&g_submit_lock);
+        if (slot == GPU_NO_QUEUE)
+            return GPU_NO_QUEUE;
+        AcquireSRWLockExclusive(&g_queue_exec_locks[slot].lock);
+        AcquireSRWLockShared(&g_submit_lock);
+        bool match = g_queues[slot].queue == queue;
+        ReleaseSRWLockShared(&g_submit_lock);
+        if (match)
+            return slot;
+        ReleaseSRWLockExclusive(&g_queue_exec_locks[slot].lock);
+    }
 }
 
 static u32 queued_signal_home(ID3D12Fence* fence) {
@@ -1419,8 +1552,8 @@ static QueuedSignal* queued_signal_slot(ID3D12Fence* fence) {
 // Whether the signal may not have run yet. Conservative: it ran once its queue finished the submission
 // after it, or once another queue took the slot. g_submit_lock held.
 static bool signal_pending(const QueuedSignal& s) {
-    const GpuQueueSlot& q = g_queues[s.slot];
-    return q.queue && q.generation == s.generation && q.fence->GetCompletedValue() < s.before;
+    GpuQueueSlot& q = g_queues[s.slot];
+    return q.queue && q.generation == s.generation && !queue_fence_reached(q, s.before);
 }
 
 // Drops the entries of signals that ran. g_submit_lock held exclusively.
@@ -1475,21 +1608,23 @@ bool gpu_fence_wait_covered(ID3D12Fence* fence, u64 value) {
     return queued;
 }
 
-// Caller holds g_submit_lock exclusively.
-static void record_fence_op_locked(u32 slot, ID3D12Fence* fence, u64 value, bool is_wait) {
+// Caller holds g_queue_exec_locks[slot].lock exclusively.
+static void record_fence_op_slot(u32 slot, ID3D12Fence* fence, u64 value, bool is_wait) {
     if (slot == GPU_NO_QUEUE)
         return;
     GpuQueueSlot& q = g_queues[slot];
     u32 idx = q.fence_hist_next % QUEUE_FENCE_HISTORY;
-    q.fence_hist[idx] = {(u64)(uintptr_t)fence, value, q.executed, is_wait};
+    q.fence_hist[idx] = {(u64)(uintptr_t)fence, value, atomic_load_u64(&q.executed), is_wait};
     q.fence_hist_next++;
 }
 
 void gpu_queue_wait_on(ID3D12CommandQueue* queue, ID3D12Fence* fence, u64 value) {
+    u32 slot = lock_queue_slot(queue);
     queue->Wait(fence, value);
-    AcquireSRWLockExclusive(&g_submit_lock);
-    record_fence_op_locked(slot_of(queue), fence, value, true);
-    ReleaseSRWLockExclusive(&g_submit_lock);
+    if (slot != GPU_NO_QUEUE) {
+        record_fence_op_slot(slot, fence, value, true);
+        ReleaseSRWLockExclusive(&g_queue_exec_locks[slot].lock);
+    }
 }
 
 void gpu_queue_wait_pt(ID3D12CommandQueue* queue, ID3D12Fence* fence, u64 value) {
@@ -1497,41 +1632,43 @@ void gpu_queue_wait_pt(ID3D12CommandQueue* queue, ID3D12Fence* fence, u64 value)
         return;
     if (fence->GetCompletedValue() >= value)
         return;
-    AcquireSRWLockShared(&g_submit_lock);
-    u32 slot = slot_of(queue);
-    bool covered =
-        slot != GPU_NO_QUEUE && g_queues[slot].pt_fence == fence && value <= g_queues[slot].pt_waited;
-    ReleaseSRWLockShared(&g_submit_lock);
-    if (covered)
-        return;
-    queue->Wait(fence, value);
-    AcquireSRWLockExclusive(&g_submit_lock);
-    slot = slot_of(queue);
+    u32 slot = lock_queue_slot(queue);
     if (slot != GPU_NO_QUEUE) {
-        if (g_queues[slot].pt_fence != fence || value > g_queues[slot].pt_waited) {
-            g_queues[slot].pt_fence = fence;
-            g_queues[slot].pt_waited = value;
+        GpuQueueSlot& q = g_queues[slot];
+        if (q.pt_fence == fence && value <= q.pt_waited) {
+            ReleaseSRWLockExclusive(&g_queue_exec_locks[slot].lock);
+            return;
         }
+        queue->Wait(fence, value);
+        if (q.pt_fence != fence || value > q.pt_waited) {
+            q.pt_fence = fence;
+            q.pt_waited = value;
+        }
+        record_fence_op_slot(slot, fence, value, true);
+        ReleaseSRWLockExclusive(&g_queue_exec_locks[slot].lock);
+        return;
     }
-    record_fence_op_locked(slot, fence, value, true);
-    ReleaseSRWLockExclusive(&g_submit_lock);
+    queue->Wait(fence, value);
 }
 
-// Under the lock, so the signal's place among the queue's submissions is the one noted. Signals of
-// queues without a slot cover nothing: waits on their fences wait for the fence itself.
+// Per-queue exec lock orders the Signal relative to the queue's submissions without holding
+// g_submit_lock across the D3D12 call. Signals of queues without a slot cover nothing: waits on
+// their fences wait for the fence itself.
 void gpu_queue_signal_on(ID3D12CommandQueue* queue, ID3D12Fence* fence, u64 value) {
-    AcquireSRWLockExclusive(&g_submit_lock);
-    u32 slot = slot_of(queue);
+    u32 slot = lock_queue_slot(queue);
     u64 prev = fence->GetCompletedValue();
     if (prev != UINT64_MAX && value < prev)
         LOG_W("gpu", "queue slot=%u signaled fence 0x%llx backwards: %llu -> %llu", slot,
               (unsigned long long)(uintptr_t)fence, (unsigned long long)prev, (unsigned long long)value);
     queue->Signal(fence, value);
     if (slot != GPU_NO_QUEUE) {
-        note_queued_signal(fence, value, slot, g_queues[slot].executed + 1);
-        record_fence_op_locked(slot, fence, value, false);
+        u64 before = atomic_load_u64(&g_queues[slot].executed) + 1;
+        record_fence_op_slot(slot, fence, value, false);
+        AcquireSRWLockExclusive(&g_submit_lock);
+        note_queued_signal(fence, value, slot, before);
+        ReleaseSRWLockExclusive(&g_submit_lock);
+        ReleaseSRWLockExclusive(&g_queue_exec_locks[slot].lock);
     }
-    ReleaseSRWLockExclusive(&g_submit_lock);
 }
 
 void gpu_set_name(ID3D12Object* object, const char* format, ...) {
@@ -1583,6 +1720,7 @@ void gpu_retire_batch(IUnknown* const* objects, u32 count) {
         r.point = point;
         g_retired_count++;
     }
+    InterlockedExchange(&g_retired_approx, (long)g_retired_count);
     IUnknown* released[64];
     u32 rel_count = 0;
     if (g_retired_count >= 1024)
@@ -1612,9 +1750,9 @@ bool gpu_retire_point_reached(const GpuRetirePoint& point) {
     AcquireSRWLockShared(&g_submit_lock);
     bool reached = true;
     for (u32 q = 0; q < GPU_MAX_QUEUES && reached; q++) {
-        const GpuQueueSlot& slot = g_queues[q];
-        reached = !slot.queue || slot.generation != point.generation[q] ||
-                  point.after[q] <= slot.fence->GetCompletedValue();
+        GpuQueueSlot& slot = g_queues[q];
+        reached = !slot.queue || slot.generation != point.generation[q] || !point.after[q] ||
+                  queue_fence_reached(slot, point.after[q]);
     }
     ReleaseSRWLockShared(&g_submit_lock);
     return reached;
@@ -1623,7 +1761,7 @@ bool gpu_retire_point_reached(const GpuRetirePoint& point) {
 void gpu_handed_point(GpuRetirePoint* out) {
     AcquireSRWLockShared(&g_submit_lock);
     for (u32 q = 0; q < GPU_MAX_QUEUES; q++) {
-        out->after[q] = g_queues[q].queue ? g_queues[q].executed : 0;
+        out->after[q] = g_queues[q].queue ? atomic_load_u64(&g_queues[q].executed) : 0;
         out->generation[q] = g_queues[q].generation;
     }
     ReleaseSRWLockShared(&g_submit_lock);
@@ -1635,9 +1773,9 @@ bool gpu_retire_point_wait(const GpuRetirePoint& point, u32 timeout_ms) {
     ID3D12Fence* fences[GPU_MAX_QUEUES];
     AcquireSRWLockShared(&g_submit_lock);
     for (u32 q = 0; q < GPU_MAX_QUEUES; q++) {
-        const GpuQueueSlot& slot = g_queues[q];
-        bool waits = slot.queue && slot.generation == point.generation[q] &&
-                     point.after[q] > slot.fence->GetCompletedValue();
+        GpuQueueSlot& slot = g_queues[q];
+        bool waits = slot.queue && slot.generation == point.generation[q] && point.after[q] > 0 &&
+                     !queue_fence_reached(slot, point.after[q]);
         fences[q] = waits ? slot.fence : nullptr;
         if (fences[q])
             fences[q]->AddRef();
@@ -1721,18 +1859,19 @@ void gpu_dump_queues() {
     bool locked = TryAcquireSRWLockShared(&g_submit_lock) != 0;
     HRESULT dev_rem = g_device ? g_device->GetDeviceRemovedReason() : S_OK;
     LOG_I("gpu", "---- GPU queue state%s: tile_slot=%u tile_last=%llu retired=%u dev_removed=0x%08lx ----",
-          locked ? "" : " (g_submit_lock held)", g_tile_slot, (unsigned long long)g_tile_last,
-          g_retired_count, (unsigned long)dev_rem);
+          locked ? "" : " (g_submit_lock held)", g_tile_slot,
+          (unsigned long long)atomic_load_u64(&g_tile_last), g_retired_count, (unsigned long)dev_rem);
     for (u32 q = 0; q < GPU_MAX_QUEUES; q++) {
         const GpuQueueSlot& s = g_queues[q];
         if (!s.queue)
             continue;
         u64 comp = s.fence ? s.fence->GetCompletedValue() : 0;
+        u64 exec = atomic_load_u64(&s.executed);
         LOG_I("gpu",
               "  slot=%u submitted=%llu executed=%llu completed=%llu follows_tiles=%d tiles_waited=%llu", q,
-              (unsigned long long)s.submitted, (unsigned long long)s.executed, (unsigned long long)comp,
+              (unsigned long long)s.submitted, (unsigned long long)exec, (unsigned long long)comp,
               (int)s.follows_tiles, (unsigned long long)s.tiles_waited);
-        if (comp < s.executed) {
+        if (comp < exec) {
             if (s.exec_hist_next > 0) {
                 u32 ecount = s.exec_hist_next < QUEUE_EXEC_HISTORY ? s.exec_hist_next : QUEUE_EXEC_HISTORY;
                 u32 estart = s.exec_hist_next - ecount;
