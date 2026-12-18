@@ -8,10 +8,11 @@
 // needs; a write ends exactly the watches covering the page written. A taken page allows no access
 // at all whatever its count, until it is given back.
 //
-// Lock order: range lock, then phys lock (briefly, to find frames), then the tracking lock.
-// VirtualProtect runs outside the tracking lock under per-64 KiB stripe locks while range_lock is
-// still held (never hold g_track.lock and any stripe lock together; multi-stripe coalescing acquires
-// stripe locks strictly in ascending stripe-index order).
+// Lock order: range lock, then phys lock (briefly, to find frames), then g_multi.lock (only for
+// multi-granule watches), then at most one g_shards[s].lock at a time.
+// VirtualProtect runs outside all tracking locks under per-64 KiB stripe locks while range_lock is
+// still held (never hold g_multi.lock or any shard lock together with any stripe lock; multi-stripe
+// coalescing acquires stripe locks strictly in ascending stripe-index order).
 // Listeners are called with no locks held.
 
 #include <intrin.h>
@@ -29,10 +30,29 @@
 #define VA_BUCKET_SHIFT  20 // 1 MiB buckets for reported VA overlap queries
 #define NO_NODE          0xFFFFFFFFu
 #define MAX_REPORTS      16
+#define TRACK_SHARDS     16u
+#define SHARD_VA_BUCKETS 128u
+#define SHARD_VA_MASK    (SHARD_VA_BUCKETS - 1u)
 
-// A host page's count: the watches and traps covering it, and above them whether it is taken.
-#define TAKEN      0x8000u
-#define COUNT_MASK 0x7FFFu
+// A host page's count: single-granule watches (bits 0..7), multi-granule watches (bits 8..14),
+// and above them whether the page is taken (bit 15).
+#define TAKEN       0x8000u
+#define COUNT_MASK  0x7FFFu
+#define SINGLE_ONE  0x0001u
+#define SINGLE_MASK 0x00FFu
+#define MULTI_SHIFT 8u
+#define MULTI_ONE   0x0100u
+#define MULTI_MASK  0x7F00u
+
+static inline u32 granule_shard(u64 granule) {
+    return (u32)(((granule ^ (granule >> 11)) * 0x9E3779B97F4A7C15ull) >> 60);
+}
+
+static inline bool is_single_granule_va(u64 start, u64 size) {
+    u64 va0 = start & ~(u64)(HOST_PAGE - 1);
+    u64 va1 = ALIGN_UP(start + size, (u64)HOST_PAGE) - 1;
+    return (va0 >> GRANULE_SHIFT) == (va1 >> GRANULE_SHIFT);
+}
 
 // What the CPU may do on a page.
 enum Level { LEVEL_WRITE, LEVEL_READ, LEVEL_NONE };
@@ -47,6 +67,26 @@ struct Span {
     u64 end;
 };
 
+// Single-granule watch stored inline in its granule's shard: fits in one 64-byte cache line with all
+// three intrusive hash links (base, canonical granule, 1 MiB VA bucket) and zero auxiliary node pools.
+struct SingleWatch {
+    u64 base;         // what is reported
+    u64 size;         // 0: free slot
+    u64 span_start;   // single canonical span start (host page aligned)
+    u64 span_end;     // single canonical span end (host page aligned)
+    u32 client;       // who armed it
+    u32 next_base;    // next in base_buckets (or next_free when size == 0)
+    u32 prev_base;    // prev in base_buckets
+    u32 next_granule; // next in granule_buckets
+    u32 prev_granule; // prev in granule_buckets
+    u32 next_va;      // next in va_buckets
+    u32 prev_va;      // prev in va_buckets
+    u8 trap;          // 1: store trap (stays and reports every store)
+    u8 pad[3];
+};
+static_assert(sizeof(SingleWatch) == 64, "SingleWatch must fit in one cache line");
+
+// Multi-granule watch stored in g_multi (rare <3% path, e.g. multi-page texture watches/traps).
 struct Watch {
     u64 base, size; // what is reported; size 0: a free slot
     Span* spans;    // sorted, disjoint (nullptr when span_count <= 1; uses inline_span)
@@ -57,8 +97,8 @@ struct Watch {
     u32 next_free;
     u32 next_base;
     u32 prev_base;
-    u32 first_node;    // head of this watch's nodes in g_track.nodes
-    u32 first_va_node; // head of this watch's nodes in g_track.va_nodes
+    u32 first_node;    // head of this watch's nodes in g_multi.nodes
+    u32 first_va_node; // head of this watch's nodes in g_multi.va_nodes
 };
 
 static const Span* watch_spans(const Watch& w) {
@@ -169,17 +209,29 @@ struct WriteListenerEntry {
     u32 client; // MEM_WRITE_ALL_CLIENTS: receives all clients' watch reports
 };
 
+struct alignas(64) TrackShard {
+    SRWLOCK lock;
+    u64 va_nonempty_bits[SHARD_VA_BUCKETS / 64u]; // 1 bit per fixed VA bucket: non-empty iff bit is set
+    SingleWatch* watches;
+    u32 watch_slots, watch_capacity, free_watch;
+    u32 live_count;
+    u32* base_buckets;
+    u32 base_bucket_mask;
+    u32* granule_buckets;
+    u32 granule_bucket_mask;
+    u32* va_buckets; // fixed SHARD_VA_BUCKETS entries (never rehashed)
+    const RangeSlot* last_range;
+    bool live_published;
+};
+
+static TrackShard g_shards[TRACK_SHARDS];
+
 static struct {
     SRWLOCK lock;
-    volatile long live;  // watches and traps there are: none means no fault can be ours
-    volatile long taken; // host pages taken
-    WriteListenerEntry write_listeners[8];
-    MemStoreListener store_listener;
-    MemTakenListener taken_listener;
-    u16* frame_counts; // per host page of every frame ID: what protects it
     Watch* watches;
     u32 watch_slots, watch_capacity, free_watch;
     u32 live_count;
+    u32 trap_count;
     u32* base_buckets; // live watches hashed by reported base, chained via Watch::next_base
     u32 base_bucket_mask;
     u32* va_buckets; // live watches indexed by 1 MiB reported VA buckets
@@ -190,7 +242,19 @@ static struct {
     u32 bucket_mask;
     GranuleNode* nodes;
     u32 node_slots, node_capacity, free_node, node_count;
-} g_track = {SRWLOCK_INIT};
+    const RangeSlot* last_range;
+    bool live_published;
+    bool has_single_overflow;
+} g_multi = {SRWLOCK_INIT};
+
+static struct {
+    alignas(64) volatile long live;  // number of non-empty watch containers (shards + g_multi): 0 means none
+    alignas(64) volatile long taken; // host pages taken
+    WriteListenerEntry write_listeners[8];
+    MemStoreListener store_listener;
+    MemTakenListener taken_listener;
+    u16* frame_counts; // per host page of every frame ID: what protects it
+} g_track = {};
 
 static void record_track_prof(u32 client, u32 span_count, u32 live_count, u64 rlock_ticks,
                               u64 spans_ticks, u64 tlock_ticks, u64 idx_ticks, u64 apply_ticks) {
@@ -217,18 +281,42 @@ void tracking_init() {
     g_track.frame_counts = (u16*)VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!g_track.frame_counts)
         FATAL("out of memory for write tracking");
-    g_track.bucket_mask = 4095;
-    g_track.buckets = (u32*)malloc((g_track.bucket_mask + 1) * sizeof(u32));
-    g_track.base_bucket_mask = 4095;
-    g_track.base_buckets = (u32*)malloc((g_track.base_bucket_mask + 1) * sizeof(u32));
-    g_track.va_bucket_mask = 4095;
-    g_track.va_buckets = (u32*)malloc((g_track.va_bucket_mask + 1) * sizeof(u32));
-    if (!g_track.buckets || !g_track.base_buckets || !g_track.va_buckets)
+    InitializeSRWLock(&g_multi.lock);
+    g_multi.bucket_mask = 511;
+    g_multi.buckets = (u32*)malloc((g_multi.bucket_mask + 1) * sizeof(u32));
+    g_multi.base_bucket_mask = 511;
+    g_multi.base_buckets = (u32*)malloc((g_multi.base_bucket_mask + 1) * sizeof(u32));
+    g_multi.va_bucket_mask = 511;
+    g_multi.va_buckets = (u32*)malloc((g_multi.va_bucket_mask + 1) * sizeof(u32));
+    if (!g_multi.buckets || !g_multi.base_buckets || !g_multi.va_buckets)
         FATAL("out of memory for write tracking");
-    memset(g_track.buckets, 0xFF, (g_track.bucket_mask + 1) * sizeof(u32));
-    memset(g_track.base_buckets, 0xFF, (g_track.base_bucket_mask + 1) * sizeof(u32));
-    memset(g_track.va_buckets, 0xFF, (g_track.va_bucket_mask + 1) * sizeof(u32));
-    g_track.free_watch = g_track.free_node = g_track.va_free_node = NO_NODE;
+    memset(g_multi.buckets, 0xFF, (g_multi.bucket_mask + 1) * sizeof(u32));
+    memset(g_multi.base_buckets, 0xFF, (g_multi.base_bucket_mask + 1) * sizeof(u32));
+    memset(g_multi.va_buckets, 0xFF, (g_multi.va_bucket_mask + 1) * sizeof(u32));
+    g_multi.free_watch = g_multi.free_node = g_multi.va_free_node = NO_NODE;
+    g_multi.live_count = g_multi.trap_count = 0;
+    g_multi.last_range = nullptr;
+    g_multi.live_published = false;
+    g_multi.has_single_overflow = false;
+    for (u32 s = 0; s < TRACK_SHARDS; s++) {
+        TrackShard& sh = g_shards[s];
+        InitializeSRWLock(&sh.lock);
+        memset(sh.va_nonempty_bits, 0, sizeof(sh.va_nonempty_bits));
+        sh.base_bucket_mask = 255;
+        sh.granule_bucket_mask = 255;
+        sh.base_buckets = (u32*)malloc((sh.base_bucket_mask + 1) * sizeof(u32));
+        sh.granule_buckets = (u32*)malloc((sh.granule_bucket_mask + 1) * sizeof(u32));
+        sh.va_buckets = (u32*)malloc(SHARD_VA_BUCKETS * sizeof(u32));
+        if (!sh.base_buckets || !sh.granule_buckets || !sh.va_buckets)
+            FATAL("out of memory for write tracking");
+        memset(sh.base_buckets, 0xFF, (sh.base_bucket_mask + 1) * sizeof(u32));
+        memset(sh.granule_buckets, 0xFF, (sh.granule_bucket_mask + 1) * sizeof(u32));
+        memset(sh.va_buckets, 0xFF, SHARD_VA_BUCKETS * sizeof(u32));
+        sh.free_watch = NO_NODE;
+        sh.live_count = 0;
+        sh.last_range = nullptr;
+        sh.live_published = false;
+    }
     for (u32 i = 0; i < PROTECT_STRIPES; i++) {
         InitializeSRWLock(&g_protect_locks[i].lock);
         g_protect_locks[i].in_flight_tighten = 0;
@@ -400,22 +488,30 @@ static inline u16* page_count_in_range(const RangeSlot* s, u64 key) {
 }
 
 // The protection count of the host page at canonical address `key`; nullptr if it has none and
-// `create` is false. Range lock held; tracking lock held (exclusively to change counts or create).
+// `create` is false. Range lock held; owning shard lock held (exclusively to change counts).
 static u16* page_count(u64 key, bool create) {
     if (key & CANON_FRAME)
         return &g_track.frame_counts[(key & ~CANON_FRAME) / HOST_PAGE];
     RangeSlot* s = find_range_locked((const void*)key);
     if (!s)
         return nullptr;
-    if (!s->watch_counts) {
+    u16* wc = (u16*)*(void* volatile*)&s->watch_counts;
+    if (!wc) {
         if (!create)
             return nullptr;
-        u16* wc = (u16*)calloc(s->info.size / HOST_PAGE, sizeof(u16));
-        if (!wc)
+        u16* fresh = (u16*)calloc(s->info.size / HOST_PAGE, sizeof(u16));
+        if (!fresh)
             FATAL("out of memory for write tracking");
-        InterlockedExchangePointer((void* volatile*)&s->watch_counts, wc);
+        u16* prev =
+            (u16*)InterlockedCompareExchangePointer((void* volatile*)&s->watch_counts, fresh, nullptr);
+        if (prev) {
+            free(fresh);
+            wc = prev;
+        } else {
+            wc = fresh;
+        }
     }
-    return &s->watch_counts[(key - (u64)s->info.base) / HOST_PAGE];
+    return &wc[(key - (u64)s->info.base) / HOST_PAGE];
 }
 
 // Title memory the CPU can't write needs no write protection: GPU-only memory, and read-only memory.
@@ -523,10 +619,9 @@ struct VaRun {
 
 using VaRunList = SmallList<VaRun, 32>;
 
-// The range holding `va`; consecutive lookups mostly hit the same range. Range lock held, tracking lock
-// held exclusively.
-static const RangeSlot* range_of(u64 va) {
-    static const RangeSlot* last;
+// The range holding `va`; consecutive lookups mostly hit the same range. Range lock held; caller
+// owns `last` (per-shard or stack-local).
+static const RangeSlot* range_of(u64 va, const RangeSlot*& last) {
     if (last && last >= g_mem.ranges && last < g_mem.ranges + g_mem.range_count &&
         va >= (u64)last->info.base && va < (u64)last->info.base + last->info.size)
         return last;
@@ -558,15 +653,16 @@ static bool va_range_has_in_flight(u64 start, u64 end, bool tighten) {
 // The addresses showing canonical pages [key, key + size), as runs, where ranges protect pages at
 // `level`; giving pages back (`give`), every range that took them. When `only_in_flight` is set, only
 // pushes runs touching a stripe with an in-flight VirtualProtect of the requested direction (handles
-// multi-frame CANON_FRAME spans). Range lock held, tracking lock held exclusively.
+// multi-frame CANON_FRAME spans). Range lock held, owning shard lock held exclusively.
 static void add_addresses(u64 key, u64 size, u32 level, bool give, VaRunList* runs,
-                          bool only_in_flight = false, bool in_flight_tighten = true) {
+                          const RangeSlot*& last_range, bool only_in_flight = false,
+                          bool in_flight_tighten = true) {
     if (!size)
         return;
     auto maybe_push = [&](u64 start, u64 end, u64 canon_start, u64 range_va) {
         if (only_in_flight && !va_range_has_in_flight(start, end, in_flight_tighten))
             return;
-        const RangeSlot* s = range_of(range_va);
+        const RangeSlot* s = range_of(range_va, last_range);
         if (s && (give ? takeable(s) : protects(s, level)))
             runs->push({start, end, canon_start, s, give});
     };
@@ -611,17 +707,16 @@ static inline void dec_stripe_in_flight(u32 s, u8 kind) {
         InterlockedDecrement(&g_protect_locks[s].in_flight_relax);
 }
 
-// Marks all stripes touched by `runs` as having a pending VirtualProtect while g_track.lock is still
-// held, so concurrent callers whose logical page level did not transition know to synchronize those
-// stripes before returning.
-static void mark_runs_in_flight(const VaRunList& runs, StripeTrack* track, InFlightKind kind) {
-    if (!runs.count) {
-        track->count = 0;
-        track->kind = 0;
+// Incrementally marks all stripes touched by `runs[start_idx .. runs.count)` as having a pending
+// VirtualProtect while the owning shard lock is still held, so concurrent callers whose logical page
+// level did not transition know to synchronize those stripes before returning. Caller initializes
+// `track->count = 0; track->kind = 0;` once before the first call.
+static void mark_runs_in_flight_range(const VaRunList& runs, u32 start_idx, StripeTrack* track,
+                                      InFlightKind kind) {
+    if (start_idx >= runs.count)
         return;
-    }
-    if (runs.count == 1) {
-        const VaRun& r = runs.items[0];
+    if (track->count == 0 && runs.count - start_idx == 1) {
+        const VaRun& r = runs.items[start_idx];
         u64 b0 = r.start >> PROTECT_STRIPE_SHIFT;
         u64 b1 = (r.end - 1) >> PROTECT_STRIPE_SHIFT;
         if (b0 == b1) {
@@ -635,29 +730,56 @@ static void mark_runs_in_flight(const VaRunList& runs, StripeTrack* track, InFli
             return;
         }
     }
-    memset(track->mask, 0, sizeof(track->mask));
+    if (track->count == 0) {
+        memset(track->mask, 0, sizeof(track->mask));
+        track->kind = (u8)kind;
+        if (kind & IN_FLIGHT_TIGHTEN)
+            InterlockedIncrement(&g_any_tighten_in_flight);
+    } else if (track->count == 1) {
+        bool same = true;
+        for (u32 i = start_idx; i < runs.count && same; i++) {
+            const VaRun& r = runs.items[i];
+            u64 b0 = r.start >> PROTECT_STRIPE_SHIFT;
+            u64 b1 = (r.end - 1) >> PROTECT_STRIPE_SHIFT;
+            for (u64 b = b0; b <= b1; b++) {
+                if (protect_stripe_index(b) != track->single_stripe) {
+                    same = false;
+                    break;
+                }
+            }
+        }
+        if (same)
+            return;
+        memset(track->mask, 0, sizeof(track->mask));
+        u32 prev = track->single_stripe;
+        track->mask[prev >> 6] |= (1ull << (prev & 63));
+        track->count = 2;
+    }
     u32 marked = 0, first_s = 0;
-    for (u32 i = 0; i < runs.count && marked < PROTECT_STRIPES; i++) {
+    for (u32 i = start_idx; i < runs.count; i++) {
         const VaRun& r = runs.items[i];
         u64 b0 = r.start >> PROTECT_STRIPE_SHIFT;
         u64 b1 = (r.end - 1) >> PROTECT_STRIPE_SHIFT;
-        for (u64 b = b0; b <= b1 && marked < PROTECT_STRIPES; b++) {
+        for (u64 b = b0; b <= b1; b++) {
             u32 s = protect_stripe_index(b);
             u64 bit = 1ull << (s & 63);
             if (!(track->mask[s >> 6] & bit)) {
                 track->mask[s >> 6] |= bit;
-                inc_stripe_in_flight(s, (u8)kind);
+                inc_stripe_in_flight(s, track->kind);
                 if (!marked)
                     first_s = s;
                 marked++;
             }
         }
     }
-    track->single_stripe = (u16)first_s;
-    track->count = marked == 1 ? 1 : 2;
-    track->kind = (u8)kind;
-    if (kind & IN_FLIGHT_TIGHTEN)
-        InterlockedIncrement(&g_any_tighten_in_flight);
+    if (track->count == 0) {
+        if (marked == 1) {
+            track->single_stripe = (u16)first_s;
+            track->count = 1;
+        } else if (marked > 1) {
+            track->count = 2;
+        }
+    }
 }
 
 static void release_runs_in_flight(const StripeTrack& track) {
@@ -680,9 +802,37 @@ static void release_runs_in_flight(const StripeTrack& track) {
         InterlockedDecrement(&g_any_tighten_in_flight);
 }
 
-static inline void publish_live_empty() {
-    if (g_track.live_count == 0 && g_track.live)
-        InterlockedExchange(&g_track.live, 0);
+static inline bool other_tighten_in_flight(const StripeTrack& track) {
+    long self = (track.count != 0 && (track.kind & IN_FLIGHT_TIGHTEN)) ? 1 : 0;
+    return *(const volatile long*)&g_any_tighten_in_flight > self;
+}
+
+static inline void publish_shard_live(TrackShard& sh) {
+    if (!sh.live_published) {
+        sh.live_published = true;
+        InterlockedIncrement(&g_track.live);
+    }
+}
+
+static inline void publish_shard_empty(TrackShard& sh) {
+    if (sh.live_count == 0 && sh.live_published) {
+        sh.live_published = false;
+        InterlockedDecrement(&g_track.live);
+    }
+}
+
+static inline void publish_multi_live() {
+    if (!g_multi.live_published) {
+        g_multi.live_published = true;
+        InterlockedIncrement(&g_track.live);
+    }
+}
+
+static inline void publish_multi_empty() {
+    if (g_multi.live_count == 0 && g_multi.live_published) {
+        g_multi.live_published = false;
+        InterlockedDecrement(&g_track.live);
+    }
 }
 
 static int compare_runs(const void* a, const void* b) {
@@ -707,6 +857,7 @@ static void sync_stripe_run_locked(const VaRun& p, u64 va_lo, const RangeSlot*& 
     if (counts && (p.start & (MEM_PAGE_SIZE - 1)) == 0 && (va_lo & (MEM_PAGE_SIZE - 1)) == 0 &&
         (p.end & (MEM_PAGE_SIZE - 1)) == 0 && (((uintptr_t)counts & 7u) == 0)) {
         const u64 k_ones = 0x0001000100010001ull;
+        const u64 k_multi_ones = 0x0100010001000100ull;
         const u64 k_taken = 0x8000800080008000ull;
         for (u64 va = va_lo; va < p.end; va += MEM_PAGE_SIZE) {
             const volatile u16* chunk = &counts[(va - p.start) / HOST_PAGE];
@@ -715,7 +866,8 @@ static void sync_stripe_run_locked(const VaRun& p, u64 va_lo, const RangeSlot*& 
             u32 uniform = 0xFFFFFFFFu;
             if ((q0 | q1 | q2 | q3) == 0)
                 uniform = LEVEL_WRITE;
-            else if (q0 == k_ones && q1 == k_ones && q2 == k_ones && q3 == k_ones)
+            else if ((q0 == k_ones && q1 == k_ones && q2 == k_ones && q3 == k_ones) ||
+                     (q0 == k_multi_ones && q1 == k_multi_ones && q2 == k_multi_ones && q3 == k_multi_ones))
                 uniform = LEVEL_READ;
             else if ((q0 & q1 & q2 & q3 & k_taken) == k_taken)
                 uniform = LEVEL_NONE;
@@ -944,120 +1096,175 @@ static void sync_va_runs(const VaRunList& raw_runs, const StripeTrack& track, bo
     release_runs_in_flight(track);
 }
 
-// Adds `delta` (+1 or -1) to the counts of a span's pages; pages whose count leaves or reaches zero
-// are collected as runs (taken ones stay as they are). A span lies in one range. Range lock held,
-// tracking lock held exclusively.
-static void count_span(const Span& sp, int delta, VaRunList* runs) {
+// Checks that every host page in single-granule span `sp` can increment SINGLE_COUNT without
+// overflowing its 8-bit field (255). Owning shard lock held exclusively.
+static bool single_span_can_add(const Span& sp) {
+    u16* counts = page_count(sp.start, false);
+    if (!counts)
+        return true;
+    if ((sp.start & (MEM_PAGE_SIZE - 1)) == 0 && sp.end == sp.start + MEM_PAGE_SIZE) {
+        u64 q[4];
+        memcpy(q, counts, sizeof(q));
+        if (((q[0] | q[1] | q[2] | q[3]) & 0x0080008000800080ull) == 0)
+            return true;
+    }
+    u32 n = (u32)((sp.end - sp.start) / HOST_PAGE);
+    for (u32 hp = 0; hp < n; hp++) {
+        if ((counts[hp] & SINGLE_MASK) == SINGLE_MASK)
+            return false;
+    }
+    return true;
+}
+
+// Adds `delta` (+1 or -1) * `step` (SINGLE_ONE or MULTI_ONE) to the counts of a single-granule span's
+// host pages; pages whose level changes are collected as runs (taken ones stay as they are). Range
+// lock held, owning shard lock held exclusively.
+static void count_span_granule(const Span& sp, int delta, u16 step, VaRunList* runs,
+                               const RangeSlot*& last_range, bool other_tighten) {
     u16* counts = page_count(sp.start, true);
     if (!counts)
         return;
     u32 level = delta > 0 ? LEVEL_READ : LEVEL_WRITE;
-    bool check_in_flight = delta > 0 && g_any_tighten_in_flight != 0;
-    if ((sp.start & (MEM_PAGE_SIZE - 1)) == 0 && (sp.end & (MEM_PAGE_SIZE - 1)) == 0) {
-        const u64 k_ones = 0x0001000100010001ull;
-        bool is_frame = (sp.start & CANON_FRAME) != 0;
-        u64 run_start = 0, run_end = 0;
-        for (u64 page_key = sp.start; page_key < sp.end; page_key += MEM_PAGE_SIZE) {
-            u16* pc = &counts[(page_key - sp.start) / HOST_PAGE];
-            u64 q[4];
-            memcpy(q, pc, sizeof(q));
-            if (delta > 0 && (q[0] | q[1] | q[2] | q[3]) == 0) {
-                u64 ones[4] = {k_ones, k_ones, k_ones, k_ones};
-                memcpy(pc, ones, sizeof(ones));
-                if (is_frame) {
-                    if (run_end) {
-                        add_addresses(run_start, run_end - run_start, level, false, runs);
-                        run_end = 0;
-                    }
-                    add_addresses(page_key, MEM_PAGE_SIZE, LEVEL_READ, false, runs);
-                } else if (run_end == page_key) {
-                    run_end = page_key + MEM_PAGE_SIZE;
-                } else {
-                    if (run_end)
-                        add_addresses(run_start, run_end - run_start, level, false, runs);
-                    run_start = page_key;
-                    run_end = page_key + MEM_PAGE_SIZE;
-                }
-                continue;
+    bool check_in_flight = delta > 0 && other_tighten;
+    if ((sp.start & (MEM_PAGE_SIZE - 1)) == 0 && sp.end == sp.start + MEM_PAGE_SIZE) {
+        u64 k_step = step == SINGLE_ONE ? 0x0001000100010001ull : 0x0100010001000100ull;
+        u64 q[4];
+        memcpy(q, counts, sizeof(q));
+        if (delta > 0 && (q[0] | q[1] | q[2] | q[3]) == 0) {
+            u64 ones[4] = {k_step, k_step, k_step, k_step};
+            memcpy(counts, ones, sizeof(ones));
+            add_addresses(sp.start, MEM_PAGE_SIZE, LEVEL_READ, false, runs, last_range);
+            return;
+        }
+        if (delta > 0 && !check_in_flight) {
+            const u64 k_taken = 0x8000800080008000ull;
+            if (step == SINGLE_ONE && (q[0] & q[1] & q[2] & q[3] & k_taken) == k_taken) {
+                q[0] += k_step;
+                q[1] += k_step;
+                q[2] += k_step;
+                q[3] += k_step;
+                memcpy(counts, q, sizeof(q));
+                return;
             }
-            if (delta < 0 && q[0] == k_ones && q[1] == k_ones && q[2] == k_ones && q[3] == k_ones) {
-                memset(pc, 0, sizeof(q));
-                if (is_frame) {
-                    if (run_end) {
-                        add_addresses(run_start, run_end - run_start, level, false, runs);
-                        run_end = 0;
-                    }
-                    add_addresses(page_key, MEM_PAGE_SIZE, LEVEL_WRITE, false, runs);
-                } else if (run_end == page_key) {
-                    run_end = page_key + MEM_PAGE_SIZE;
-                } else {
-                    if (run_end)
-                        add_addresses(run_start, run_end - run_start, level, false, runs);
-                    run_start = page_key;
-                    run_end = page_key + MEM_PAGE_SIZE;
-                }
-                continue;
-            }
-            for (u32 hp = 0; hp < FRAME_HOST_PAGES; hp++) {
-                u64 key = page_key + (u64)hp * HOST_PAGE;
-                u16 before = pc[hp];
-                pc[hp] = (u16)(delta > 0 ? before + 1 : before - 1);
-                if (level_of(before) == level_of(pc[hp])) {
-                    if (check_in_flight)
-                        add_addresses(key, HOST_PAGE, level_of(pc[hp]), false, runs, true, true);
-                    continue;
-                }
-                bool continues = run_end == key && (!is_frame || hp != 0);
-                if (continues) {
-                    run_end = key + HOST_PAGE;
-                    continue;
-                }
-                if (run_end)
-                    add_addresses(run_start, run_end - run_start, level, false, runs);
-                run_start = key;
-                run_end = key + HOST_PAGE;
+            if (q[0] == k_step && q[1] == k_step && q[2] == k_step && q[3] == k_step) {
+                u64 twos = k_step * 2;
+                u64 out[4] = {twos, twos, twos, twos};
+                memcpy(counts, out, sizeof(out));
+                return;
             }
         }
+        if (delta < 0 && q[0] == k_step && q[1] == k_step && q[2] == k_step && q[3] == k_step) {
+            memset(counts, 0, sizeof(q));
+            add_addresses(sp.start, MEM_PAGE_SIZE, LEVEL_WRITE, false, runs, last_range);
+            return;
+        }
+        u64 run_start = 0, run_end = 0;
+        for (u32 hp = 0; hp < FRAME_HOST_PAGES; hp++) {
+            u64 key = sp.start + (u64)hp * HOST_PAGE;
+            u16 before = counts[hp];
+            counts[hp] = (u16)(delta > 0 ? before + step : before - step);
+            if (level_of(before) == level_of(counts[hp])) {
+                if (check_in_flight)
+                    add_addresses(key, HOST_PAGE, level_of(counts[hp]), false, runs, last_range, true, true);
+                continue;
+            }
+            if (run_end == key) {
+                run_end = key + HOST_PAGE;
+                continue;
+            }
+            if (run_end)
+                add_addresses(run_start, run_end - run_start, level, false, runs, last_range);
+            run_start = key;
+            run_end = key + HOST_PAGE;
+        }
         if (run_end)
-            add_addresses(run_start, run_end - run_start, level, false, runs);
+            add_addresses(run_start, run_end - run_start, level, false, runs, last_range);
         return;
     }
     u64 run_start = 0, run_end = 0;
     for (u64 key = sp.start; key < sp.end; key += HOST_PAGE) {
         u16* c = &counts[(key - sp.start) / HOST_PAGE];
         u16 before = *c;
-        *c = (u16)(delta > 0 ? before + 1 : before - 1);
+        *c = (u16)(delta > 0 ? before + step : before - step);
         if (level_of(before) == level_of(*c)) {
             if (check_in_flight)
-                add_addresses(key, HOST_PAGE, level_of(*c), false, runs, true, true);
+                add_addresses(key, HOST_PAGE, level_of(*c), false, runs, last_range, true, true);
             continue;
         }
-        // Runs stay within a frame: the next frame can show elsewhere.
-        bool continues = run_end == key && ((key & CANON_FRAME) == 0 || (key & (MEM_PAGE_SIZE - 1)) != 0);
-        if (continues) {
+        if (run_end == key) {
             run_end = key + HOST_PAGE;
             continue;
         }
         if (run_end)
-            add_addresses(run_start, run_end - run_start, level, false, runs);
+            add_addresses(run_start, run_end - run_start, level, false, runs, last_range);
         run_start = key;
         run_end = key + HOST_PAGE;
     }
     if (run_end)
-        add_addresses(run_start, run_end - run_start, level, false, runs);
+        add_addresses(run_start, run_end - run_start, level, false, runs, last_range);
 }
 
-// Takes a span's pages from the CPU or gives them back; pages whose level changes are collected as runs
-// (sync_va_runs restores each given-back page to its current level: read-only if watched, else writable).
-// A span lies in one range. Pages already in the target state are counted in `*unchanged`. Range lock
-// held, tracking lock held exclusively.
-static void take_span(const Span& sp, bool take, u64* unchanged, VaRunList* runs) {
+// Updates MULTI_COUNT across an arbitrary multi-granule span, locking one shard at a time and marking
+// newly emitted runs in-flight before releasing each shard lock. Range lock and g_multi.lock held.
+static void count_span_multi(const Span& sp, int delta, VaRunList* runs, StripeTrack* track,
+                             InFlightKind kind) {
+    for (u64 cur = sp.start; cur < sp.end;) {
+        u64 stop = ALIGN_DOWN(cur, MEM_PAGE_SIZE) + MEM_PAGE_SIZE;
+        if (stop > sp.end)
+            stop = sp.end;
+        TrackShard& sh = g_shards[granule_shard(cur >> GRANULE_SHIFT)];
+        u32 run_base = runs->count;
+        AcquireSRWLockExclusive(&sh.lock);
+        count_span_granule({cur, stop}, delta, MULTI_ONE, runs, sh.last_range,
+                           other_tighten_in_flight(*track));
+        mark_runs_in_flight_range(*runs, run_base, track, kind);
+        ReleaseSRWLockExclusive(&sh.lock);
+        cur = stop;
+    }
+}
+
+// Takes a single-granule span's pages from the CPU or gives them back; pages whose level changes are
+// collected as runs (sync_va_runs restores each given-back page to its current level). Range lock held,
+// owning shard lock held exclusively.
+static void take_span_granule(const Span& sp, bool take, u64* unchanged, VaRunList* runs,
+                              const RangeSlot*& last_range, bool other_tighten) {
     u16* counts = page_count(sp.start, true);
     if (!counts) {
         *unchanged += (sp.end - sp.start) / HOST_PAGE;
         return;
     }
-    bool check_in_flight = take ? (g_any_tighten_in_flight != 0) : true;
+    bool check_in_flight = take ? other_tighten : true;
+    if ((sp.start & (MEM_PAGE_SIZE - 1)) == 0 && sp.end == sp.start + MEM_PAGE_SIZE) {
+        const u64 k_taken = 0x8000800080008000ull;
+        u64 q[4];
+        memcpy(q, counts, sizeof(q));
+        if (take && ((q[0] | q[1] | q[2] | q[3]) & k_taken) == 0) {
+            q[0] |= k_taken;
+            q[1] |= k_taken;
+            q[2] |= k_taken;
+            q[3] |= k_taken;
+            memcpy(counts, q, sizeof(q));
+            InterlockedAdd(&g_track.taken, FRAME_HOST_PAGES);
+            add_addresses(sp.start, MEM_PAGE_SIZE, LEVEL_NONE, false, runs, last_range);
+            return;
+        }
+        if (take && (q[0] & q[1] & q[2] & q[3] & k_taken) == k_taken) {
+            *unchanged += FRAME_HOST_PAGES;
+            if (check_in_flight)
+                add_addresses(sp.start, MEM_PAGE_SIZE, LEVEL_NONE, false, runs, last_range, true, true);
+            return;
+        }
+        if (!take && (q[0] & q[1] & q[2] & q[3] & k_taken) == k_taken) {
+            q[0] &= ~k_taken;
+            q[1] &= ~k_taken;
+            q[2] &= ~k_taken;
+            q[3] &= ~k_taken;
+            memcpy(counts, q, sizeof(q));
+            InterlockedAdd(&g_track.taken, -(long)FRAME_HOST_PAGES);
+            add_addresses(sp.start, MEM_PAGE_SIZE, LEVEL_WRITE, true, runs, last_range);
+            return;
+        }
+    }
     u64 run_start = 0, run_end = 0;
     long taken_delta = 0;
     for (u64 key = sp.start; key < sp.end; key += HOST_PAGE) {
@@ -1065,110 +1272,337 @@ static void take_span(const Span& sp, bool take, u64* unchanged, VaRunList* runs
         if (((*c & TAKEN) != 0) == take) {
             *unchanged += 1;
             if (check_in_flight)
-                add_addresses(key, HOST_PAGE, take ? LEVEL_NONE : level_of(*c), !take, runs, true, take);
+                add_addresses(key, HOST_PAGE, take ? LEVEL_NONE : level_of(*c), !take, runs, last_range, true,
+                              take);
             continue;
         }
         *c = (u16)(take ? *c | TAKEN : *c & ~TAKEN);
         taken_delta += take ? 1 : -1;
-        bool continues = run_end == key && ((key & CANON_FRAME) == 0 || (key & (MEM_PAGE_SIZE - 1)) != 0);
-        if (continues) {
+        if (run_end == key) {
             run_end = key + HOST_PAGE;
             continue;
         }
         if (run_end)
-            add_addresses(run_start, run_end - run_start, take ? LEVEL_NONE : LEVEL_WRITE, !take, runs);
+            add_addresses(run_start, run_end - run_start, take ? LEVEL_NONE : LEVEL_WRITE, !take, runs,
+                          last_range);
         run_start = key;
         run_end = key + HOST_PAGE;
     }
     if (taken_delta)
         InterlockedAdd(&g_track.taken, taken_delta);
     if (run_end)
-        add_addresses(run_start, run_end - run_start, take ? LEVEL_NONE : LEVEL_WRITE, !take, runs);
+        add_addresses(run_start, run_end - run_start, take ? LEVEL_NONE : LEVEL_WRITE, !take, runs,
+                      last_range);
 }
 
-// --- the watch index ---------------------------------------------------------------------------------
+// Takes or gives back an arbitrary multi-granule span, locking one shard at a time and marking runs
+// in-flight before releasing each shard lock. Range lock held, no shard locks held.
+static void take_span_multi(const Span& sp, bool take, u64* unchanged, VaRunList* runs, StripeTrack* track) {
+    InFlightKind kind = take ? IN_FLIGHT_TIGHTEN : IN_FLIGHT_RELAX;
+    for (u64 cur = sp.start; cur < sp.end;) {
+        u64 stop = ALIGN_DOWN(cur, MEM_PAGE_SIZE) + MEM_PAGE_SIZE;
+        if (stop > sp.end)
+            stop = sp.end;
+        TrackShard& sh = g_shards[granule_shard(cur >> GRANULE_SHIFT)];
+        u32 run_base = runs->count;
+        AcquireSRWLockExclusive(&sh.lock);
+        take_span_granule({cur, stop}, take, unchanged, runs, sh.last_range, other_tighten_in_flight(*track));
+        mark_runs_in_flight_range(*runs, run_base, track, kind);
+        ReleaseSRWLockExclusive(&sh.lock);
+        cur = stop;
+    }
+}
+
+// --- per-shard single-granule watch index ------------------------------------------------------------
+
+static inline u32 shard_base_hash(const TrackShard& sh, u64 base) {
+    return (u32)(((base ^ (base >> 12)) * 0x9E3779B97F4A7C15ull) >> 40) & sh.base_bucket_mask;
+}
+
+static inline u32 shard_granule_hash(const TrackShard& sh, u64 granule) {
+    return (u32)((granule * 0x9E3779B97F4A7C15ull) >> 40) & sh.granule_bucket_mask;
+}
+
+static inline u32 shard_va_bucket(u64 va_bucket) {
+    return (u32)((va_bucket * 0x9E3779B97F4A7C15ull) >> 57) & SHARD_VA_MASK;
+}
+
+static void shard_base_rehash(TrackShard& sh, u32 exclude_id) {
+    u32 mask = sh.base_bucket_mask * 2 + 1;
+    u32* buckets = (u32*)malloc((usize)(mask + 1) * sizeof(u32));
+    if (!buckets)
+        FATAL("out of memory for write tracking");
+    memset(buckets, 0xFF, (usize)(mask + 1) * sizeof(u32));
+    free(sh.base_buckets);
+    sh.base_buckets = buckets;
+    sh.base_bucket_mask = mask;
+    for (u32 i = 0; i < sh.watch_slots; i++) {
+        if (i == exclude_id)
+            continue;
+        SingleWatch& w = sh.watches[i];
+        if (!w.size)
+            continue;
+        u32 b = shard_base_hash(sh, w.base);
+        u32 head = sh.base_buckets[b];
+        w.prev_base = NO_NODE;
+        w.next_base = head;
+        if (head != NO_NODE)
+            sh.watches[head].prev_base = i;
+        sh.base_buckets[b] = i;
+    }
+}
+
+static void shard_granule_rehash(TrackShard& sh, u32 exclude_id) {
+    u32 mask = sh.granule_bucket_mask * 2 + 1;
+    u32* buckets = (u32*)malloc((usize)(mask + 1) * sizeof(u32));
+    if (!buckets)
+        FATAL("out of memory for write tracking");
+    memset(buckets, 0xFF, (usize)(mask + 1) * sizeof(u32));
+    free(sh.granule_buckets);
+    sh.granule_buckets = buckets;
+    sh.granule_bucket_mask = mask;
+    for (u32 i = 0; i < sh.watch_slots; i++) {
+        if (i == exclude_id)
+            continue;
+        SingleWatch& w = sh.watches[i];
+        if (!w.size)
+            continue;
+        u32 b = shard_granule_hash(sh, w.span_start >> GRANULE_SHIFT);
+        u32 head = sh.granule_buckets[b];
+        w.prev_granule = NO_NODE;
+        w.next_granule = head;
+        if (head != NO_NODE)
+            sh.watches[head].prev_granule = i;
+        sh.granule_buckets[b] = i;
+    }
+}
+
+static u32 find_single_watch(const TrackShard& sh, u64 base, u64 size, bool trap, u32 client) {
+    u8 t = trap ? 1u : 0u;
+    for (u32 id = sh.base_buckets[shard_base_hash(sh, base)]; id != NO_NODE; id = sh.watches[id].next_base) {
+        const SingleWatch& w = sh.watches[id];
+        if (w.base == base && w.size == size && w.trap == t && w.client == client)
+            return id;
+    }
+    return NO_NODE;
+}
+
+// Adds a single-granule watch to `sh`. Returns false only if a host page's 8-bit SINGLE_COUNT is
+// saturated (255), in which case the caller falls back to g_multi. Range lock & sh.lock held.
+static bool add_single_watch_locked(TrackShard& sh, u64 base, u64 size, const Span& sp, bool trap, u32 client,
+                                    VaRunList* runs, bool other_tighten) {
+    if (!single_span_can_add(sp))
+        return false;
+    u32 id = sh.free_watch;
+    if (id != NO_NODE) {
+        sh.free_watch = sh.watches[id].next_base;
+    } else {
+        if (sh.watch_slots == sh.watch_capacity) {
+            sh.watch_capacity = sh.watch_capacity ? sh.watch_capacity * 2 : 64;
+            SingleWatch* grown =
+                (SingleWatch*)realloc(sh.watches, (usize)sh.watch_capacity * sizeof(SingleWatch));
+            if (!grown)
+                FATAL("out of memory for write tracking");
+            sh.watches = grown;
+        }
+        id = sh.watch_slots++;
+    }
+    publish_shard_live(sh);
+    SingleWatch& w = sh.watches[id];
+    w = {base,    size,    sp.start, sp.end,  client,  NO_NODE,
+         NO_NODE, NO_NODE, NO_NODE,  NO_NODE, NO_NODE, trap ? (u8)1 : (u8)0,
+         {}};
+    sh.live_count++;
+    if (sh.live_count >= (sh.base_bucket_mask + 1) * 2)
+        shard_base_rehash(sh, id);
+    {
+        u32 b = shard_base_hash(sh, base);
+        u32 head = sh.base_buckets[b];
+        w.prev_base = NO_NODE;
+        w.next_base = head;
+        if (head != NO_NODE)
+            sh.watches[head].prev_base = id;
+        sh.base_buckets[b] = id;
+    }
+    if (sh.live_count >= (sh.granule_bucket_mask + 1) * 2)
+        shard_granule_rehash(sh, id);
+    {
+        u32 b = shard_granule_hash(sh, sp.start >> GRANULE_SHIFT);
+        u32 head = sh.granule_buckets[b];
+        w.prev_granule = NO_NODE;
+        w.next_granule = head;
+        if (head != NO_NODE)
+            sh.watches[head].prev_granule = id;
+        sh.granule_buckets[b] = id;
+    }
+    {
+        u32 h = shard_va_bucket(base >> VA_BUCKET_SHIFT);
+        u32 head = sh.va_buckets[h];
+        w.prev_va = NO_NODE;
+        w.next_va = head;
+        if (head != NO_NODE)
+            sh.watches[head].prev_va = id;
+        else
+            sh.va_nonempty_bits[h >> 6] |= (1ull << (h & 63));
+        sh.va_buckets[h] = id;
+    }
+    count_span_granule(sp, +1, SINGLE_ONE, runs, sh.last_range, other_tighten);
+    return true;
+}
+
+// Ends single-granule watch `id` in `sh`. Callers must call mark_runs_in_flight_range() and
+// publish_shard_empty(sh) before releasing sh.lock.
+static void end_single_watch(TrackShard& sh, u32 id, ReportList* reports, VaRunList* runs) {
+    SingleWatch& w = sh.watches[id];
+    {
+        u32 prev = w.prev_granule, next = w.next_granule;
+        if (prev != NO_NODE)
+            sh.watches[prev].next_granule = next;
+        else
+            sh.granule_buckets[shard_granule_hash(sh, w.span_start >> GRANULE_SHIFT)] = next;
+        if (next != NO_NODE)
+            sh.watches[next].prev_granule = prev;
+    }
+    {
+        u32 prev = w.prev_va, next = w.next_va;
+        if (prev != NO_NODE) {
+            sh.watches[prev].next_va = next;
+        } else {
+            u32 h = shard_va_bucket(w.base >> VA_BUCKET_SHIFT);
+            sh.va_buckets[h] = next;
+            if (next == NO_NODE)
+                sh.va_nonempty_bits[h >> 6] &= ~(1ull << (h & 63));
+        }
+        if (next != NO_NODE)
+            sh.watches[next].prev_va = prev;
+    }
+    {
+        u32 prev = w.prev_base, next = w.next_base;
+        if (prev != NO_NODE)
+            sh.watches[prev].next_base = next;
+        else
+            sh.base_buckets[shard_base_hash(sh, w.base)] = next;
+        if (next != NO_NODE)
+            sh.watches[next].prev_base = prev;
+    }
+    sh.live_count--;
+    Span sp = {w.span_start, w.span_end};
+    u64 base = w.base, size = w.size;
+    u32 client = w.client;
+    w.size = 0;
+    w.next_base = sh.free_watch;
+    w.prev_base = NO_NODE;
+    w.next_granule = NO_NODE;
+    w.prev_granule = NO_NODE;
+    w.next_va = NO_NODE;
+    w.prev_va = NO_NODE;
+    sh.free_watch = id;
+    count_span_granule(sp, -1, SINGLE_ONE, runs, sh.last_range, false);
+    if (reports)
+        reports->push({base, size, client});
+}
+
+// Ends all non-trap single-granule watches covering `key` in `sh`. Returns number ended.
+static u32 end_single_watches_at(TrackShard& sh, u64 key, const u16* count_ptr, ReportList* reports,
+                                 VaRunList* runs) {
+    u64 granule = key >> GRANULE_SHIFT;
+    u32 ended = 0;
+    for (u32 id = sh.granule_buckets[shard_granule_hash(sh, granule)]; id != NO_NODE;) {
+        const SingleWatch& w = sh.watches[id];
+        u32 next_id = w.next_granule;
+        if (!w.trap && w.span_start <= key && key < w.span_end) {
+            end_single_watch(sh, id, reports, runs);
+            ended++;
+            if (!count_ptr || !(*count_ptr & SINGLE_MASK))
+                break;
+        }
+        id = next_id;
+    }
+    return ended;
+}
+
+// --- multi-granule watch index (g_multi) -------------------------------------------------------------
 
 static u32 granule_hash(u64 granule) {
-    return (u32)((granule * 0x9E3779B97F4A7C15ull) >> 40) & g_track.bucket_mask;
+    return (u32)((granule * 0x9E3779B97F4A7C15ull) >> 40) & g_multi.bucket_mask;
 }
 
 static void index_rehash() {
-    u32 mask = g_track.bucket_mask * 2 + 1;
+    u32 mask = g_multi.bucket_mask * 2 + 1;
     u32* buckets = (u32*)malloc((mask + 1) * sizeof(u32));
     if (!buckets)
         FATAL("out of memory for write tracking");
     memset(buckets, 0xFF, (mask + 1) * sizeof(u32));
-    free(g_track.buckets);
-    g_track.buckets = buckets;
-    g_track.bucket_mask = mask;
-    for (u32 i = 0; i < g_track.node_slots; i++) {
-        GranuleNode& n = g_track.nodes[i];
+    free(g_multi.buckets);
+    g_multi.buckets = buckets;
+    g_multi.bucket_mask = mask;
+    for (u32 i = 0; i < g_multi.node_slots; i++) {
+        GranuleNode& n = g_multi.nodes[i];
         if (n.watch == NO_NODE)
             continue;
         u32 b = granule_hash(n.granule);
-        u32 head = g_track.buckets[b];
+        u32 head = g_multi.buckets[b];
         n.prev = NO_NODE;
         n.next = head;
         if (head != NO_NODE)
-            g_track.nodes[head].prev = i;
-        g_track.buckets[b] = i;
+            g_multi.nodes[head].prev = i;
+        g_multi.buckets[b] = i;
     }
 }
 
 static void index_add(u64 granule, u32 watch) {
-    if (g_track.node_count >= (g_track.bucket_mask + 1) * 2)
+    if (g_multi.node_count >= (g_multi.bucket_mask + 1) * 2)
         index_rehash();
-    u32 n = g_track.free_node;
+    u32 n = g_multi.free_node;
     if (n != NO_NODE) {
-        g_track.free_node = g_track.nodes[n].next;
+        g_multi.free_node = g_multi.nodes[n].next;
     } else {
-        if (g_track.node_slots == g_track.node_capacity) {
-            g_track.node_capacity = g_track.node_capacity ? g_track.node_capacity * 2 : 4096;
+        if (g_multi.node_slots == g_multi.node_capacity) {
+            g_multi.node_capacity = g_multi.node_capacity ? g_multi.node_capacity * 2 : 1024;
             GranuleNode* grown =
-                (GranuleNode*)realloc(g_track.nodes, g_track.node_capacity * sizeof(GranuleNode));
+                (GranuleNode*)realloc(g_multi.nodes, g_multi.node_capacity * sizeof(GranuleNode));
             if (!grown)
                 FATAL("out of memory for write tracking");
-            g_track.nodes = grown;
+            g_multi.nodes = grown;
         }
-        n = g_track.node_slots++;
+        n = g_multi.node_slots++;
     }
     u32 b = granule_hash(granule);
-    u32 head = g_track.buckets[b];
-    g_track.nodes[n] = {granule, watch, head, NO_NODE, g_track.watches[watch].first_node};
+    u32 head = g_multi.buckets[b];
+    g_multi.nodes[n] = {granule, watch, head, NO_NODE, g_multi.watches[watch].first_node};
     if (head != NO_NODE)
-        g_track.nodes[head].prev = n;
-    g_track.buckets[b] = n;
-    g_track.watches[watch].first_node = n;
-    g_track.node_count++;
+        g_multi.nodes[head].prev = n;
+    g_multi.buckets[b] = n;
+    g_multi.watches[watch].first_node = n;
+    g_multi.node_count++;
 }
 
 static void index_remove_watch(u32 id) {
-    u32 n = g_track.watches[id].first_node;
-    g_track.watches[id].first_node = NO_NODE;
+    u32 n = g_multi.watches[id].first_node;
+    g_multi.watches[id].first_node = NO_NODE;
     while (n != NO_NODE) {
-        GranuleNode& node = g_track.nodes[n];
+        GranuleNode& node = g_multi.nodes[n];
         u32 next_in_watch = node.watch_next;
         u32 prev = node.prev;
         u32 next = node.next;
         if (prev != NO_NODE)
-            g_track.nodes[prev].next = next;
+            g_multi.nodes[prev].next = next;
         else
-            g_track.buckets[granule_hash(node.granule)] = next;
+            g_multi.buckets[granule_hash(node.granule)] = next;
         if (next != NO_NODE)
-            g_track.nodes[next].prev = prev;
+            g_multi.nodes[next].prev = prev;
         node.watch = NO_NODE;
-        node.next = g_track.free_node;
+        node.next = g_multi.free_node;
         node.prev = NO_NODE;
         node.watch_next = NO_NODE;
-        g_track.free_node = n;
-        g_track.node_count--;
+        g_multi.free_node = n;
+        g_multi.node_count--;
         n = next_in_watch;
     }
 }
 
-// Calls index_add for every granule a watch's spans touch.
 static void index_watch_add(u32 id) {
-    const Watch& w = g_track.watches[id];
+    const Watch& w = g_multi.watches[id];
     const Span* sp = watch_spans(w);
     u64 last = ~0ull;
     for (u32 i = 0; i < w.span_count; i++) {
@@ -1196,144 +1630,142 @@ static bool watch_covers(const Watch& w, u64 key) {
     return lo < w.span_count && sp[lo].start <= key;
 }
 
-// --- watches -----------------------------------------------------------------------------------------
-
 static u32 base_hash(u64 base) {
-    return (u32)(((base ^ (base >> 12)) * 0x9E3779B97F4A7C15ull) >> 40) & g_track.base_bucket_mask;
+    return (u32)(((base ^ (base >> 12)) * 0x9E3779B97F4A7C15ull) >> 40) & g_multi.base_bucket_mask;
 }
 
 static void base_index_rehash(u32 exclude_id) {
-    u32 mask = g_track.base_bucket_mask * 2 + 1;
+    u32 mask = g_multi.base_bucket_mask * 2 + 1;
     u32* buckets = (u32*)malloc((usize)(mask + 1) * sizeof(u32));
     if (!buckets)
         FATAL("out of memory for write tracking");
     memset(buckets, 0xFF, (usize)(mask + 1) * sizeof(u32));
-    free(g_track.base_buckets);
-    g_track.base_buckets = buckets;
-    g_track.base_bucket_mask = mask;
-    for (u32 i = 0; i < g_track.watch_slots; i++) {
+    free(g_multi.base_buckets);
+    g_multi.base_buckets = buckets;
+    g_multi.base_bucket_mask = mask;
+    for (u32 i = 0; i < g_multi.watch_slots; i++) {
         if (i == exclude_id)
             continue;
-        Watch& w = g_track.watches[i];
+        Watch& w = g_multi.watches[i];
         if (!w.size)
             continue;
         u32 b = base_hash(w.base);
-        u32 head = g_track.base_buckets[b];
+        u32 head = g_multi.base_buckets[b];
         w.prev_base = NO_NODE;
         w.next_base = head;
         if (head != NO_NODE)
-            g_track.watches[head].prev_base = i;
-        g_track.base_buckets[b] = i;
+            g_multi.watches[head].prev_base = i;
+        g_multi.base_buckets[b] = i;
     }
 }
 
 static void base_index_add(u32 id) {
-    if (g_track.live_count >= (g_track.base_bucket_mask + 1) * 2)
+    if (g_multi.live_count >= (g_multi.base_bucket_mask + 1) * 2)
         base_index_rehash(id);
-    Watch& w = g_track.watches[id];
+    Watch& w = g_multi.watches[id];
     u32 b = base_hash(w.base);
-    u32 head = g_track.base_buckets[b];
+    u32 head = g_multi.base_buckets[b];
     w.prev_base = NO_NODE;
     w.next_base = head;
     if (head != NO_NODE)
-        g_track.watches[head].prev_base = id;
-    g_track.base_buckets[b] = id;
+        g_multi.watches[head].prev_base = id;
+    g_multi.base_buckets[b] = id;
 }
 
 static void base_index_remove(u32 id) {
-    Watch& w = g_track.watches[id];
+    Watch& w = g_multi.watches[id];
     u32 prev = w.prev_base;
     u32 next = w.next_base;
     if (prev != NO_NODE)
-        g_track.watches[prev].next_base = next;
+        g_multi.watches[prev].next_base = next;
     else
-        g_track.base_buckets[base_hash(w.base)] = next;
+        g_multi.base_buckets[base_hash(w.base)] = next;
     if (next != NO_NODE)
-        g_track.watches[next].prev_base = prev;
+        g_multi.watches[next].prev_base = prev;
     w.prev_base = NO_NODE;
     w.next_base = NO_NODE;
 }
 
 static u32 va_hash(u64 bucket) {
-    return (u32)((bucket * 0x9E3779B97F4A7C15ull) >> 40) & g_track.va_bucket_mask;
+    return (u32)((bucket * 0x9E3779B97F4A7C15ull) >> 40) & g_multi.va_bucket_mask;
 }
 
 static void va_index_rehash() {
-    u32 mask = g_track.va_bucket_mask * 2 + 1;
+    u32 mask = g_multi.va_bucket_mask * 2 + 1;
     u32* buckets = (u32*)malloc((usize)(mask + 1) * sizeof(u32));
     if (!buckets)
         FATAL("out of memory for write tracking");
     memset(buckets, 0xFF, (usize)(mask + 1) * sizeof(u32));
-    free(g_track.va_buckets);
-    g_track.va_buckets = buckets;
-    g_track.va_bucket_mask = mask;
-    for (u32 i = 0; i < g_track.va_node_slots; i++) {
-        GranuleNode& n = g_track.va_nodes[i];
+    free(g_multi.va_buckets);
+    g_multi.va_buckets = buckets;
+    g_multi.va_bucket_mask = mask;
+    for (u32 i = 0; i < g_multi.va_node_slots; i++) {
+        GranuleNode& n = g_multi.va_nodes[i];
         if (n.watch == NO_NODE)
             continue;
         u32 b = va_hash(n.granule);
-        u32 head = g_track.va_buckets[b];
+        u32 head = g_multi.va_buckets[b];
         n.prev = NO_NODE;
         n.next = head;
         if (head != NO_NODE)
-            g_track.va_nodes[head].prev = i;
-        g_track.va_buckets[b] = i;
+            g_multi.va_nodes[head].prev = i;
+        g_multi.va_buckets[b] = i;
     }
 }
 
 static void va_index_add(u64 bucket, u32 watch) {
-    if (g_track.va_node_count >= (g_track.va_bucket_mask + 1) * 2)
+    if (g_multi.va_node_count >= (g_multi.va_bucket_mask + 1) * 2)
         va_index_rehash();
-    u32 n = g_track.va_free_node;
+    u32 n = g_multi.va_free_node;
     if (n != NO_NODE) {
-        g_track.va_free_node = g_track.va_nodes[n].next;
+        g_multi.va_free_node = g_multi.va_nodes[n].next;
     } else {
-        if (g_track.va_node_slots == g_track.va_node_capacity) {
-            g_track.va_node_capacity = g_track.va_node_capacity ? g_track.va_node_capacity * 2 : 4096;
-            GranuleNode* grown =
-                (GranuleNode*)realloc(g_track.va_nodes, (usize)g_track.va_node_capacity * sizeof(GranuleNode));
+        if (g_multi.va_node_slots == g_multi.va_node_capacity) {
+            g_multi.va_node_capacity = g_multi.va_node_capacity ? g_multi.va_node_capacity * 2 : 1024;
+            GranuleNode* grown = (GranuleNode*)realloc(g_multi.va_nodes,
+                                                       (usize)g_multi.va_node_capacity * sizeof(GranuleNode));
             if (!grown)
                 FATAL("out of memory for write tracking");
-            g_track.va_nodes = grown;
+            g_multi.va_nodes = grown;
         }
-        n = g_track.va_node_slots++;
+        n = g_multi.va_node_slots++;
     }
     u32 b = va_hash(bucket);
-    u32 head = g_track.va_buckets[b];
-    g_track.va_nodes[n] = {bucket, watch, head, NO_NODE, g_track.watches[watch].first_va_node};
+    u32 head = g_multi.va_buckets[b];
+    g_multi.va_nodes[n] = {bucket, watch, head, NO_NODE, g_multi.watches[watch].first_va_node};
     if (head != NO_NODE)
-        g_track.va_nodes[head].prev = n;
-    g_track.va_buckets[b] = n;
-    g_track.watches[watch].first_va_node = n;
-    g_track.va_node_count++;
+        g_multi.va_nodes[head].prev = n;
+    g_multi.va_buckets[b] = n;
+    g_multi.watches[watch].first_va_node = n;
+    g_multi.va_node_count++;
 }
 
 static void va_index_remove_watch(u32 id) {
-    u32 n = g_track.watches[id].first_va_node;
-    g_track.watches[id].first_va_node = NO_NODE;
+    u32 n = g_multi.watches[id].first_va_node;
+    g_multi.watches[id].first_va_node = NO_NODE;
     while (n != NO_NODE) {
-        GranuleNode& node = g_track.va_nodes[n];
+        GranuleNode& node = g_multi.va_nodes[n];
         u32 next_in_watch = node.watch_next;
         u32 prev = node.prev;
         u32 next = node.next;
         if (prev != NO_NODE)
-            g_track.va_nodes[prev].next = next;
+            g_multi.va_nodes[prev].next = next;
         else
-            g_track.va_buckets[va_hash(node.granule)] = next;
+            g_multi.va_buckets[va_hash(node.granule)] = next;
         if (next != NO_NODE)
-            g_track.va_nodes[next].prev = prev;
+            g_multi.va_nodes[next].prev = prev;
         node.watch = NO_NODE;
-        node.next = g_track.va_free_node;
+        node.next = g_multi.va_free_node;
         node.prev = NO_NODE;
         node.watch_next = NO_NODE;
-        g_track.va_free_node = n;
-        g_track.va_node_count--;
+        g_multi.va_free_node = n;
+        g_multi.va_node_count--;
         n = next_in_watch;
     }
 }
 
 static void va_index_watch_add(u32 id) {
-    const Watch& w = g_track.watches[id];
+    const Watch& w = g_multi.watches[id];
     if (!w.size)
         return;
     u64 first = w.base >> VA_BUCKET_SHIFT;
@@ -1342,35 +1774,32 @@ static void va_index_watch_add(u32 id) {
         va_index_add(b, id);
 }
 
-// The client's live watch reporting exactly [base, base + size) (a trap, or not), or NO_NODE. Tracking
-// lock held.
-static u32 find_watch(u64 base, u64 size, bool trap, u32 client) {
-    for (u32 id = g_track.base_buckets[base_hash(base)]; id != NO_NODE; id = g_track.watches[id].next_base) {
-        const Watch& w = g_track.watches[id];
+static u32 find_multi_watch(u64 base, u64 size, bool trap, u32 client) {
+    for (u32 id = g_multi.base_buckets[base_hash(base)]; id != NO_NODE; id = g_multi.watches[id].next_base) {
+        const Watch& w = g_multi.watches[id];
         if (w.base == base && w.size == size && w.trap == trap && w.client == client)
             return id;
     }
     return NO_NODE;
 }
 
-// Makes a watch over `src_spans[0..span_count)` and collects its protection runs into `runs`.
-// When `span_count == 1`, stores the span inline (no heap allocation). When `span_count > 1`,
-// takes ownership of `owned_heap_spans` if non-null, otherwise allocates a copy.
-// Range lock held, tracking lock held exclusively.
-static void add_watch_locked(u64 base, u64 size, const Span* src_spans, Span* owned_heap_spans,
-                             u32 span_count, bool trap, u32 client, VaRunList* runs) {
-    u32 id = g_track.free_watch;
+// Adds a multi-granule watch to g_multi and updates each touched shard's MULTI_COUNT one shard at a
+// time. Range lock and g_multi.lock held exclusively.
+static void add_multi_watch_locked(u64 base, u64 size, const Span* src_spans, Span* owned_heap_spans,
+                                   u32 span_count, bool trap, u32 client, VaRunList* runs,
+                                   StripeTrack* track) {
+    u32 id = g_multi.free_watch;
     if (id != NO_NODE) {
-        g_track.free_watch = g_track.watches[id].next_free;
+        g_multi.free_watch = g_multi.watches[id].next_free;
     } else {
-        if (g_track.watch_slots == g_track.watch_capacity) {
-            g_track.watch_capacity = g_track.watch_capacity ? g_track.watch_capacity * 2 : 1024;
-            Watch* grown = (Watch*)realloc(g_track.watches, (usize)g_track.watch_capacity * sizeof(Watch));
+        if (g_multi.watch_slots == g_multi.watch_capacity) {
+            g_multi.watch_capacity = g_multi.watch_capacity ? g_multi.watch_capacity * 2 : 256;
+            Watch* grown = (Watch*)realloc(g_multi.watches, (usize)g_multi.watch_capacity * sizeof(Watch));
             if (!grown)
                 FATAL("out of memory for write tracking");
-            g_track.watches = grown;
+            g_multi.watches = grown;
         }
-        id = g_track.watch_slots++;
+        id = g_multi.watch_slots++;
     }
     Span* stored_spans = nullptr;
     Span inline_span = {};
@@ -1388,130 +1817,252 @@ static void add_watch_locked(u64 base, u64 size, const Span* src_spans, Span* ow
             memcpy(stored_spans, src_spans, (usize)span_count * sizeof(Span));
         }
     }
-    // Counted live before anything is protected: a fault on its pages is tracking's from then on.
-    if (g_track.live_count == 0)
-        InterlockedExchange(&g_track.live, 1);
-    g_track.watches[id] = {base,   size,    stored_spans, inline_span, span_count, trap,
+    publish_multi_live();
+    g_multi.watches[id] = {base,   size,    stored_spans, inline_span, span_count, trap,
                            client, NO_NODE, NO_NODE,      NO_NODE,     NO_NODE,    NO_NODE};
-    g_track.live_count++;
+    g_multi.live_count++;
+    if (trap)
+        g_multi.trap_count++;
     base_index_add(id);
     va_index_watch_add(id);
     index_watch_add(id);
-    const Span* sp = watch_spans(g_track.watches[id]);
+    const Span* sp = watch_spans(g_multi.watches[id]);
     for (u32 i = 0; i < span_count; i++)
-        count_span(sp[i], +1, runs);
+        count_span_multi(sp[i], +1, runs, track, IN_FLIGHT_TIGHTEN);
 }
 
-// Ends watch `id`, collecting pages whose protection should change into `runs`, and adds it to
-// `reports` unless null. Range lock held, tracking lock held exclusively. Callers must call
-// publish_live_empty() after mark_runs_in_flight() before releasing g_track.lock.
-static void end_watch(u32 id, ReportList* reports, VaRunList* runs) {
-    Watch& w = g_track.watches[id];
+// Ends multi-granule watch `id` in g_multi and updates each touched shard's MULTI_COUNT one shard at a
+// time. Range lock and g_multi.lock held exclusively.
+static void end_multi_watch(u32 id, ReportList* reports, VaRunList* runs, StripeTrack* track) {
+    Watch& w = g_multi.watches[id];
     index_remove_watch(id);
     va_index_remove_watch(id);
     base_index_remove(id);
-    g_track.live_count--;
-    const Span* sp = watch_spans(w);
-    for (u32 i = 0; i < w.span_count; i++)
-        count_span(sp[i], -1, runs);
-    if (reports)
-        reports->push({w.base, w.size, w.client});
-    if (w.spans)
-        free(w.spans);
+    g_multi.live_count--;
+    if (w.trap)
+        g_multi.trap_count--;
+    u32 sc = w.span_count;
+    Span inline_sp = w.inline_span;
+    Span* heap_sp = w.spans;
+    u64 base = w.base, size = w.size;
+    u32 client = w.client;
     w = {};
-    w.next_free = g_track.free_watch;
+    w.next_free = g_multi.free_watch;
     w.next_base = NO_NODE;
     w.prev_base = NO_NODE;
     w.first_node = NO_NODE;
     w.first_va_node = NO_NODE;
-    g_track.free_watch = id;
+    g_multi.free_watch = id;
+    const Span* sp = sc <= 1 ? &inline_sp : heap_sp;
+    for (u32 i = 0; i < sc; i++)
+        count_span_multi(sp[i], -1, runs, track, IN_FLIGHT_RELAX);
+    if (reports)
+        reports->push({base, size, client});
+    if (heap_sp)
+        free(heap_sp);
 }
 
-// Ends the watches (not traps) covering canonical address `key`. Returns whether the page still has
-// active protection counts (i.e. store traps). Range lock held, tracking lock held exclusively.
-static bool end_watches_at(u64 key, const u16* count_ptr, ReportList* reports, VaRunList* runs) {
+// Ends all non-trap multi-granule watches covering `key`. Returns number ended. g_multi.lock held.
+static u32 end_multi_watches_at(u64 key, const u16* count_ptr, ReportList* reports, VaRunList* runs,
+                                StripeTrack* track) {
     u64 granule = key >> GRANULE_SHIFT;
-    for (u32 n = g_track.buckets[granule_hash(granule)]; n != NO_NODE;) {
-        const GranuleNode node = g_track.nodes[n];
+    u32 ended = 0;
+    for (u32 n = g_multi.buckets[granule_hash(granule)]; n != NO_NODE;) {
+        const GranuleNode node = g_multi.nodes[n];
         n = node.next;
         if (node.granule != granule)
             continue;
-        const Watch& w = g_track.watches[node.watch];
+        const Watch& w = g_multi.watches[node.watch];
         if (!w.trap && watch_covers(w, key)) {
-            end_watch(node.watch, reports, runs);
-            if (!count_ptr || !(*count_ptr & COUNT_MASK))
-                return false;
-            n = g_track.buckets[granule_hash(granule)]; // the chain changed: look again
+            end_multi_watch(node.watch, reports, runs, track);
+            ended++;
+            if (!count_ptr || !(*count_ptr & MULTI_MASK))
+                break;
+            n = g_multi.buckets[granule_hash(granule)]; // the chain changed: look again
         }
     }
-    return count_ptr && (*count_ptr & COUNT_MASK);
+    return ended;
 }
 
-// Watches ended without a write, reported as dropped once no lock is held (tracking lock held to add).
+// Watches ended without a write during range release, reported as dropped once no lock is held.
 static struct {
+    SRWLOCK lock;
     Report* items;
     u32 count, capacity;
-} g_dropped;
+} g_dropped = {SRWLOCK_INIT};
 
-static void note_dropped(const Watch& w) {
-    if (w.trap)
-        return; // traps' owners follow mappings themselves
-    if (g_dropped.count == g_dropped.capacity) {
+static void append_dropped(const ReportList& local) {
+    if (!local.count)
+        return;
+    AcquireSRWLockExclusive(&g_dropped.lock);
+    if (g_dropped.count + local.count > g_dropped.capacity) {
         u32 capacity = g_dropped.capacity ? g_dropped.capacity * 2 : 64;
-        Report* grown = (Report*)realloc(g_dropped.items, capacity * sizeof(Report));
+        while (capacity < g_dropped.count + local.count)
+            capacity *= 2;
+        Report* grown = (Report*)realloc(g_dropped.items, (usize)capacity * sizeof(Report));
         if (!grown)
             FATAL("out of memory for write tracking");
         g_dropped.items = grown;
         g_dropped.capacity = capacity;
     }
-    g_dropped.items[g_dropped.count++] = {w.base, w.size, w.client};
+    memcpy(g_dropped.items + g_dropped.count, local.items, (usize)local.count * sizeof(Report));
+    g_dropped.count += local.count;
+    ReleaseSRWLockExclusive(&g_dropped.lock);
 }
 
-// Ends the watches (traps too, with `traps`) reporting into [start, end), noted as dropped. Range lock
-// held, tracking lock held exclusively.
-static void end_watches_reporting_in(u64 start, u64 end, bool traps, VaRunList* runs) {
-    if (start >= end || !g_track.live_count)
+// Ends all watches (traps too, with `traps`) reporting into [start, end) across g_multi and all
+// shards whose per-shard VA non-empty bitmap intersects [start, end). Non-trap watches are appended
+// to `dropped_out`. Range lock held (shared or exclusive), no tracking locks held.
+static void end_all_watches_reporting_in(u64 start, u64 end, bool traps, ReportList* dropped_out,
+                                         VaRunList* runs, StripeTrack* track) {
+    if (start >= end || !g_track.live)
         return;
     u64 first = start >> VA_BUCKET_SHIFT;
     u64 last = (end - 1) >> VA_BUCKET_SHIFT;
-    if (last - first < 256) {
-        for (u64 b = first; b <= last; b++) {
-            for (u32 n = g_track.va_buckets[va_hash(b)]; n != NO_NODE;) {
-                const GranuleNode node = g_track.va_nodes[n];
-                n = node.next;
-                if (node.granule != b)
+    bool narrow = (last - first) < 64;
+
+    // 1. Check single-granule shards via each shard's lock-free 128-bit va_nonempty_bits bitmap.
+    if (narrow) {
+        if (first == last) {
+            u32 h = shard_va_bucket(first);
+            u32 widx = h >> 6;
+            u64 mask = 1ull << (h & 63);
+            for (u32 s = 0; s < TRACK_SHARDS; s++) {
+                TrackShard& sh = g_shards[s];
+                if ((*(const volatile u64*)&sh.va_nonempty_bits[widx] & mask) == 0)
                     continue;
-                u32 id = node.watch;
-                const Watch& w = g_track.watches[id];
+                u32 run_base = runs->count;
+                AcquireSRWLockExclusive(&sh.lock);
+                for (u32 id = sh.va_buckets[h]; id != NO_NODE;) {
+                    const SingleWatch& w = sh.watches[id];
+                    u32 next_id = w.next_va;
+                    if (w.base < end && w.base + w.size > start && (traps || !w.trap)) {
+                        if (!w.trap && dropped_out)
+                            dropped_out->push({w.base, w.size, w.client});
+                        end_single_watch(sh, id, nullptr, runs);
+                    }
+                    id = next_id;
+                }
+                mark_runs_in_flight_range(*runs, run_base, track, IN_FLIGHT_RELAX);
+                publish_shard_empty(sh);
+                ReleaseSRWLockExclusive(&sh.lock);
+            }
+        } else {
+            u64 qbits[SHARD_VA_BUCKETS / 64u] = {};
+            u32 unique_h[64];
+            u32 unique_n = 0;
+            for (u64 b = first; b <= last; b++) {
+                u32 h = shard_va_bucket(b);
+                u64 bit = 1ull << (h & 63);
+                if (!(qbits[h >> 6] & bit)) {
+                    qbits[h >> 6] |= bit;
+                    unique_h[unique_n++] = h;
+                }
+            }
+            for (u32 s = 0; s < TRACK_SHARDS; s++) {
+                TrackShard& sh = g_shards[s];
+                bool hit = false;
+                for (u32 w = 0; w < SHARD_VA_BUCKETS / 64u; w++) {
+                    if (qbits[w] && (*(const volatile u64*)&sh.va_nonempty_bits[w] & qbits[w])) {
+                        hit = true;
+                        break;
+                    }
+                }
+                if (!hit)
+                    continue;
+                u32 run_base = runs->count;
+                AcquireSRWLockExclusive(&sh.lock);
+                for (u32 k = 0; k < unique_n; k++) {
+                    u32 h = unique_h[k];
+                    for (u32 id = sh.va_buckets[h]; id != NO_NODE;) {
+                        const SingleWatch& w = sh.watches[id];
+                        u32 next_id = w.next_va;
+                        if (w.base < end && w.base + w.size > start && (traps || !w.trap)) {
+                            if (!w.trap && dropped_out)
+                                dropped_out->push({w.base, w.size, w.client});
+                            end_single_watch(sh, id, nullptr, runs);
+                        }
+                        id = next_id;
+                    }
+                }
+                mark_runs_in_flight_range(*runs, run_base, track, IN_FLIGHT_RELAX);
+                publish_shard_empty(sh);
+                ReleaseSRWLockExclusive(&sh.lock);
+            }
+        }
+    } else {
+        for (u32 s = 0; s < TRACK_SHARDS; s++) {
+            TrackShard& sh = g_shards[s];
+            if (*(const volatile u32*)&sh.live_count == 0)
+                continue;
+            u32 run_base = runs->count;
+            AcquireSRWLockExclusive(&sh.lock);
+            for (u32 id = 0; id < sh.watch_slots; id++) {
+                const SingleWatch& w = sh.watches[id];
+                if (!w.size)
+                    continue;
                 if (w.base < end && w.base + w.size > start && (traps || !w.trap)) {
-                    note_dropped(w);
-                    end_watch(id, nullptr, runs);
-                    n = g_track.va_buckets[va_hash(b)]; // the chain changed: look again
+                    if (!w.trap && dropped_out)
+                        dropped_out->push({w.base, w.size, w.client});
+                    end_single_watch(sh, id, nullptr, runs);
+                }
+            }
+            mark_runs_in_flight_range(*runs, run_base, track, IN_FLIGHT_RELAX);
+            publish_shard_empty(sh);
+            ReleaseSRWLockExclusive(&sh.lock);
+        }
+    }
+
+    // 2. Check g_multi only if any multi-granule watch is live.
+    if (*(const volatile u32*)&g_multi.live_count == 0)
+        return;
+    AcquireSRWLockExclusive(&g_multi.lock);
+    if (g_multi.live_count) {
+        if (narrow) {
+            for (u64 b = first; b <= last; b++) {
+                for (u32 n = g_multi.va_buckets[va_hash(b)]; n != NO_NODE;) {
+                    const GranuleNode node = g_multi.va_nodes[n];
+                    n = node.next;
+                    if (node.granule != b)
+                        continue;
+                    u32 id = node.watch;
+                    const Watch& w = g_multi.watches[id];
+                    if (w.base < end && w.base + w.size > start && (traps || !w.trap)) {
+                        if (!w.trap && dropped_out)
+                            dropped_out->push({w.base, w.size, w.client});
+                        end_multi_watch(id, nullptr, runs, track);
+                        n = g_multi.va_buckets[va_hash(b)]; // the chain changed: look again
+                    }
+                }
+            }
+        } else {
+            for (u32 id = 0; id < g_multi.watch_slots; id++) {
+                const Watch& w = g_multi.watches[id];
+                if (!w.size)
+                    continue;
+                if (w.base < end && w.base + w.size > start && (traps || !w.trap)) {
+                    if (!w.trap && dropped_out)
+                        dropped_out->push({w.base, w.size, w.client});
+                    end_multi_watch(id, nullptr, runs, track);
                 }
             }
         }
-        return;
+        publish_multi_empty();
     }
-    for (u32 id = 0; id < g_track.watch_slots; id++) {
-        const Watch& w = g_track.watches[id];
-        if (!w.size)
-            continue;
-        if (w.base < end && w.base + w.size > start && (traps || !w.trap)) {
-            note_dropped(w);
-            end_watch(id, nullptr, runs);
-        }
-    }
+    ReleaseSRWLockExclusive(&g_multi.lock);
 }
 
 // Reports the dropped watches noted so far. No locks held.
 static void report_dropped() {
-    if (!g_dropped.count)
+    if (!*(const volatile u32*)&g_dropped.count)
         return;
-    AcquireSRWLockExclusive(&g_track.lock);
+    AcquireSRWLockExclusive(&g_dropped.lock);
     Report* items = g_dropped.items;
     u32 count = g_dropped.count;
-    g_dropped = {};
-    ReleaseSRWLockExclusive(&g_track.lock);
+    g_dropped.items = nullptr;
+    g_dropped.count = 0;
+    g_dropped.capacity = 0;
+    ReleaseSRWLockExclusive(&g_dropped.lock);
     for (u32 i = 0; i < count; i++)
         notify_write(items[i].base, items[i].size, MEM_WATCH_DROPPED, items[i].client);
     free(items);
@@ -1544,22 +2095,67 @@ static void watch_or_trap(const void* base, u64 size, bool trap, u32 client) {
     u64 t2 = prof ? prof_now_qpc() : 0;
     VaRunList runs;
     StripeTrack stripe_track;
-    AcquireSRWLockExclusive(&g_track.lock);
-    u64 t3 = prof ? prof_now_qpc() : 0;
+    stripe_track.count = 0;
+    stripe_track.kind = 0;
+    u64 t3 = t2, t4 = t2;
+    u32 live_count = 0;
     if (count) {
-        if (find_watch(start, size, trap, client) == NO_NODE) {
-            Span* owned = count > 1 ? spans.detach_heap() : nullptr;
-            add_watch_locked(start, size, owned ? owned : spans.items, owned, count, trap, client, &runs);
-        } else if (g_any_tighten_in_flight != 0) {
-            for (u32 i = 0; i < count; i++)
-                add_addresses(spans.items[i].start, spans.items[i].end - spans.items[i].start, LEVEL_READ,
-                              false, &runs, true, true);
+        bool single = is_single_granule_va(start, size) && count == 1 &&
+                      (spans.items[0].start >> GRANULE_SHIFT) == ((spans.items[0].end - 1) >> GRANULE_SHIFT);
+        bool fell_back_multi = false;
+        if (single) {
+            TrackShard& sh = g_shards[granule_shard(spans.items[0].start >> GRANULE_SHIFT)];
+            AcquireSRWLockExclusive(&sh.lock);
+            t3 = prof ? prof_now_qpc() : 0;
+            bool other_tighten = other_tighten_in_flight(stripe_track);
+            if (find_single_watch(sh, start, size, trap, client) == NO_NODE) {
+                if (!add_single_watch_locked(sh, start, size, spans.items[0], trap, client, &runs,
+                                             other_tighten))
+                    fell_back_multi = true;
+            } else if (other_tighten) {
+                add_addresses(spans.items[0].start, spans.items[0].end - spans.items[0].start, LEVEL_READ,
+                              false, &runs, sh.last_range, true, true);
+            }
+            mark_runs_in_flight_range(runs, 0, &stripe_track, IN_FLIGHT_TIGHTEN);
+            live_count = sh.live_count;
+            t4 = prof ? prof_now_qpc() : 0;
+            ReleaseSRWLockExclusive(&sh.lock);
+        }
+        if (!single || fell_back_multi) {
+            AcquireSRWLockExclusive(&g_multi.lock);
+            if (!single)
+                t3 = prof ? prof_now_qpc() : 0;
+            if (fell_back_multi)
+                g_multi.has_single_overflow = true;
+            if (find_multi_watch(start, size, trap, client) == NO_NODE) {
+                Span* owned = count > 1 ? spans.detach_heap() : nullptr;
+                add_multi_watch_locked(start, size, owned ? owned : spans.items, owned, count, trap, client,
+                                       &runs, &stripe_track);
+            } else if (other_tighten_in_flight(stripe_track)) {
+                for (u32 i = 0; i < count; i++) {
+                    const Span& sp = spans.items[i];
+                    for (u64 cur = sp.start; cur < sp.end;) {
+                        u64 stop = ALIGN_DOWN(cur, MEM_PAGE_SIZE) + MEM_PAGE_SIZE;
+                        if (stop > sp.end)
+                            stop = sp.end;
+                        if (other_tighten_in_flight(stripe_track)) {
+                            TrackShard& sh = g_shards[granule_shard(cur >> GRANULE_SHIFT)];
+                            u32 run_base = runs.count;
+                            AcquireSRWLockExclusive(&sh.lock);
+                            add_addresses(cur, stop - cur, LEVEL_READ, false, &runs, sh.last_range, true,
+                                          true);
+                            mark_runs_in_flight_range(runs, run_base, &stripe_track, IN_FLIGHT_TIGHTEN);
+                            ReleaseSRWLockExclusive(&sh.lock);
+                        }
+                        cur = stop;
+                    }
+                }
+            }
+            live_count = g_multi.live_count;
+            t4 = prof ? prof_now_qpc() : 0;
+            ReleaseSRWLockExclusive(&g_multi.lock);
         }
     }
-    mark_runs_in_flight(runs, &stripe_track, IN_FLIGHT_TIGHTEN);
-    u32 live_count = g_track.live_count;
-    u64 t4 = prof ? prof_now_qpc() : 0;
-    ReleaseSRWLockExclusive(&g_track.lock);
     u64 a0 = (prof && runs.count) ? prof_now_qpc() : 0;
     sync_va_runs(runs, stripe_track);
     u64 apply_ticks = a0 ? prof_now_qpc() - a0 : 0;
@@ -1569,9 +2165,30 @@ static void watch_or_trap(const void* base, u64 size, bool trap, u32 client) {
 }
 
 bool mem_write_watch_armed(const void* base, u64 size, u32 client) {
-    AcquireSRWLockShared(&g_track.lock);
-    bool armed = !g_any_tighten_in_flight && find_watch((u64)base, size, false, client) != NO_NODE;
-    ReleaseSRWLockShared(&g_track.lock);
+    if (!size || !g_track.live || g_any_tighten_in_flight)
+        return false;
+    u64 start = (u64)base, end = start + size;
+    if (end < start)
+        return false;
+    if (is_single_granule_va(start, size)) {
+        AcquireSRWLockShared(&g_mem.range_lock);
+        const RangeSlot* s = find_range_locked(base);
+        u64 va0 = start & ~(u64)(HOST_PAGE - 1);
+        u64 key = (s && (const u8*)end <= s->info.base + s->info.size) ? canonical(s, va0, false) : 0;
+        bool armed = false;
+        if (key) {
+            TrackShard& sh = g_shards[granule_shard(key >> GRANULE_SHIFT)];
+            AcquireSRWLockShared(&sh.lock);
+            armed = !g_any_tighten_in_flight && find_single_watch(sh, start, size, false, client) != NO_NODE;
+            ReleaseSRWLockShared(&sh.lock);
+        }
+        ReleaseSRWLockShared(&g_mem.range_lock);
+        if (armed || !*(const volatile bool*)&g_multi.has_single_overflow)
+            return armed;
+    }
+    AcquireSRWLockShared(&g_multi.lock);
+    bool armed = !g_any_tighten_in_flight && find_multi_watch(start, size, false, client) != NO_NODE;
+    ReleaseSRWLockShared(&g_multi.lock);
     return armed;
 }
 
@@ -1584,27 +2201,87 @@ void mem_trap_stores(const void* base, u64 size) {
 }
 
 static void end_armed(const void* base, u64 size, bool trap, u32 client) {
-    if (!g_track.live)
+    if (!size || !g_track.live)
         return;
+    u64 start = (u64)base, end = start + size;
     bool prof = prof_enabled();
     u64 t0 = prof ? prof_now_qpc() : 0;
     AcquireSRWLockShared(&g_mem.range_lock);
     u64 t1 = prof ? prof_now_qpc() : 0;
     VaRunList runs;
     StripeTrack stripe_track;
-    AcquireSRWLockExclusive(&g_track.lock);
-    u64 t2 = prof ? prof_now_qpc() : 0;
+    stripe_track.count = 0;
+    stripe_track.kind = 0;
+    u64 t2 = t1, t3 = t1;
     u32 span_count = 0;
-    u32 id = find_watch((u64)base, size, trap, client);
-    if (id != NO_NODE) {
-        span_count = g_track.watches[id].span_count;
-        end_watch(id, nullptr, &runs);
+    u32 live_count = 0;
+    if (is_single_granule_va(start, size)) {
+        const RangeSlot* s = find_range_locked(base);
+        u64 va0 = start & ~(u64)(HOST_PAGE - 1);
+        u64 key = (s && end >= start && (const u8*)end <= s->info.base + s->info.size)
+                      ? canonical(s, va0, false)
+                      : 0;
+        bool found = false;
+        if (key) {
+            TrackShard& sh = g_shards[granule_shard(key >> GRANULE_SHIFT)];
+            AcquireSRWLockExclusive(&sh.lock);
+            t2 = prof ? prof_now_qpc() : 0;
+            u32 id = find_single_watch(sh, start, size, trap, client);
+            if (id != NO_NODE) {
+                span_count = 1;
+                end_single_watch(sh, id, nullptr, &runs);
+                mark_runs_in_flight_range(runs, 0, &stripe_track, IN_FLIGHT_RELAX);
+                publish_shard_empty(sh);
+                found = true;
+            }
+            live_count = sh.live_count;
+            t3 = prof ? prof_now_qpc() : 0;
+            ReleaseSRWLockExclusive(&sh.lock);
+        }
+        // A store trap on a placeholder page survives remaps, so its canonical frame (and shard) may
+        // have changed since it was armed: scan shards only in that rare case.
+        if (!found && trap) {
+            for (u32 si = 0; si < TRACK_SHARDS && !found; si++) {
+                TrackShard& sh = g_shards[si];
+                if (*(const volatile u32*)&sh.live_count == 0)
+                    continue;
+                u32 run_base = runs.count;
+                AcquireSRWLockExclusive(&sh.lock);
+                u32 id = find_single_watch(sh, start, size, true, client);
+                if (id != NO_NODE) {
+                    span_count = 1;
+                    end_single_watch(sh, id, nullptr, &runs);
+                    mark_runs_in_flight_range(runs, run_base, &stripe_track, IN_FLIGHT_RELAX);
+                    publish_shard_empty(sh);
+                    found = true;
+                }
+                ReleaseSRWLockExclusive(&sh.lock);
+            }
+        }
+        if (!found && ((trap && *(const volatile u32*)&g_multi.trap_count != 0) ||
+                       *(const volatile bool*)&g_multi.has_single_overflow)) {
+            AcquireSRWLockExclusive(&g_multi.lock);
+            u32 id = find_multi_watch(start, size, trap, client);
+            if (id != NO_NODE) {
+                span_count = g_multi.watches[id].span_count;
+                end_multi_watch(id, nullptr, &runs, &stripe_track);
+                publish_multi_empty();
+            }
+            ReleaseSRWLockExclusive(&g_multi.lock);
+        }
+    } else if (*(const volatile u32*)&g_multi.live_count != 0) {
+        AcquireSRWLockExclusive(&g_multi.lock);
+        t2 = prof ? prof_now_qpc() : 0;
+        u32 id = find_multi_watch(start, size, trap, client);
+        if (id != NO_NODE) {
+            span_count = g_multi.watches[id].span_count;
+            end_multi_watch(id, nullptr, &runs, &stripe_track);
+            publish_multi_empty();
+        }
+        live_count = g_multi.live_count;
+        t3 = prof ? prof_now_qpc() : 0;
+        ReleaseSRWLockExclusive(&g_multi.lock);
     }
-    mark_runs_in_flight(runs, &stripe_track, IN_FLIGHT_RELAX);
-    publish_live_empty();
-    u32 live_count = g_track.live_count;
-    u64 t3 = prof ? prof_now_qpc() : 0;
-    ReleaseSRWLockExclusive(&g_track.lock);
     u64 a0 = (prof && runs.count) ? prof_now_qpc() : 0;
     sync_va_runs(runs, stripe_track);
     u64 apply_ticks = a0 ? prof_now_qpc() - a0 : 0;
@@ -1643,14 +2320,27 @@ static bool take_or_give(const void* base, u64 size, bool take) {
     u64 t2 = prof ? prof_now_qpc() : 0;
     VaRunList runs;
     StripeTrack stripe_track;
-    AcquireSRWLockExclusive(&g_track.lock);
-    u64 t3 = prof ? prof_now_qpc() : 0;
-    for (u32 i = 0; i < spans.count; i++)
-        take_span(spans.items[i], take, &unchanged, &runs);
-    mark_runs_in_flight(runs, &stripe_track, take ? IN_FLIGHT_TIGHTEN : IN_FLIGHT_RELAX);
-    u32 live_count = g_track.live_count;
-    u64 t4 = prof ? prof_now_qpc() : 0;
-    ReleaseSRWLockExclusive(&g_track.lock);
+    stripe_track.count = 0;
+    stripe_track.kind = 0;
+    u64 t3 = t2, t4 = t2;
+    u32 live_count = 0;
+    if (spans.count == 1 &&
+        (spans.items[0].start >> GRANULE_SHIFT) == ((spans.items[0].end - 1) >> GRANULE_SHIFT)) {
+        TrackShard& sh = g_shards[granule_shard(spans.items[0].start >> GRANULE_SHIFT)];
+        AcquireSRWLockExclusive(&sh.lock);
+        t3 = prof ? prof_now_qpc() : 0;
+        take_span_granule(spans.items[0], take, &unchanged, &runs, sh.last_range,
+                          other_tighten_in_flight(stripe_track));
+        mark_runs_in_flight_range(runs, 0, &stripe_track, take ? IN_FLIGHT_TIGHTEN : IN_FLIGHT_RELAX);
+        live_count = sh.live_count;
+        t4 = prof ? prof_now_qpc() : 0;
+        ReleaseSRWLockExclusive(&sh.lock);
+    } else {
+        t3 = prof ? prof_now_qpc() : 0;
+        for (u32 i = 0; i < spans.count; i++)
+            take_span_multi(spans.items[i], take, &unchanged, &runs, &stripe_track);
+        t4 = prof ? prof_now_qpc() : 0;
+    }
     u64 a0 = (prof && runs.count) ? prof_now_qpc() : 0;
     sync_va_runs(runs, stripe_track);
     u64 apply_ticks = a0 ? prof_now_qpc() - a0 : 0;
@@ -1685,6 +2375,7 @@ void mem_watch_and_take_batch(const MemWatchTakeOp* ops, u32 count, u32 watch_cl
         u64 size;
         u32 span_first;
         u32 span_count;
+        u32 next_op;
         bool valid;
         bool watch;
         bool take;
@@ -1699,8 +2390,13 @@ void mem_watch_and_take_batch(const MemWatchTakeOp* ops, u32 count, u32 watch_cl
     }
 
     SmallList<Span, 256> spans;
+    u32 shard_head[TRACK_SHARDS];
+    u32 shard_tail[TRACK_SHARDS];
+    u32 shard_mask = 0;
+    u32 multi_head = NO_NODE, multi_tail = NO_NODE;
+    bool any_multi_take = false;
 
-    // Lock order: range_lock shared -> track.lock exclusive (frame_at_range_locked needs only range_lock).
+    // Lock order: range_lock shared -> g_multi.lock (if needed) -> one shard lock at a time.
     AcquireSRWLockShared(&g_mem.range_lock);
     u64 t1 = prof ? prof_now_qpc() : 0;
     const RangeSlot* last_range = nullptr;
@@ -1710,7 +2406,7 @@ void mem_watch_and_take_batch(const MemWatchTakeOp* ops, u32 count, u32 watch_cl
     for (u32 i = 0; i < count; i++) {
         const MemWatchTakeOp& op = ops[i];
         u64 start = (u64)op.base;
-        prep[i] = {start, op.size, spans.count, 0, false, op.watch, op.take};
+        prep[i] = {start, op.size, spans.count, 0, NO_NODE, false, op.watch, op.take};
         if (!op.watch && !op.take)
             continue;
         if (!op.size) {
@@ -1738,9 +2434,7 @@ void mem_watch_and_take_batch(const MemWatchTakeOp* ops, u32 count, u32 watch_cl
         if (!(s->info.flags & MEM_RANGE_PLACEHOLDER)) {
             spans.push({aligned_start, aligned_end});
             prep[i].span_count = 1;
-            continue;
-        }
-        if ((aligned_start >> MEM_PAGE_SHIFT) == ((aligned_end - 1) >> MEM_PAGE_SHIFT)) {
+        } else if ((aligned_start >> MEM_PAGE_SHIFT) == ((aligned_end - 1) >> MEM_PAGE_SHIFT)) {
             u32 page = (u32)((aligned_start - (u64)s->info.base) >> MEM_PAGE_SHIFT);
             u32 id = frame_at_range_locked(s, page, false);
             if (id != MEM_INVALID_PFN) {
@@ -1749,64 +2443,185 @@ void mem_watch_and_take_batch(const MemWatchTakeOp* ops, u32 count, u32 watch_cl
                 spans.push({key, key + (aligned_end - aligned_start)});
                 prep[i].span_count = 1;
             }
+        } else {
+            SpanList tmp;
+            canonical_spans(s, start, end, &tmp);
+            for (u32 k = 0; k < tmp.count; k++)
+                spans.push(tmp.items[k]);
+            prep[i].span_count = tmp.count;
+        }
+
+        if (!prep[i].span_count) {
+            if (op.take && taken_out)
+                taken_out[i] = true;
             continue;
         }
-        SpanList tmp;
-        canonical_spans(s, start, end, &tmp);
-        for (u32 k = 0; k < tmp.count; k++)
-            spans.push(tmp.items[k]);
-        prep[i].span_count = tmp.count;
+        const Span& sp0 = spans.items[prep[i].span_first];
+        bool single = prep[i].span_count == 1 &&
+                      (sp0.start >> GRANULE_SHIFT) == ((sp0.end - 1) >> GRANULE_SHIFT) &&
+                      (!op.watch || is_single_granule_va(start, op.size));
+        if (single) {
+            u32 sh_idx = granule_shard(sp0.start >> GRANULE_SHIFT);
+            u32 bit = 1u << sh_idx;
+            if (!(shard_mask & bit)) {
+                shard_mask |= bit;
+                shard_head[sh_idx] = shard_tail[sh_idx] = i;
+            } else {
+                prep[shard_tail[sh_idx]].next_op = i;
+                shard_tail[sh_idx] = i;
+            }
+        } else {
+            if (multi_head == NO_NODE)
+                multi_head = multi_tail = i;
+            else {
+                prep[multi_tail].next_op = i;
+                multi_tail = i;
+            }
+            if (op.take)
+                any_multi_take = true;
+        }
     }
 
     u64 t2 = prof ? prof_now_qpc() : 0;
-    u64 t3 = t2, t4 = t2;
-    u64 apply_ticks = 0;
+    u64 lock_wait_ticks = 0, idx_ticks = 0, apply_ticks = 0;
     u32 live_count = 0;
 
     if (any_take || any_watch) {
         VaRunList runs;
         StripeTrack stripe_track;
-        AcquireSRWLockExclusive(&g_track.lock);
-        t3 = prof ? prof_now_qpc() : 0;
-        if (any_take) {
-            // Sub-pass B1: take first so watched+taken pages transition straight to PAGE_NOACCESS once.
-            for (u32 i = 0; i < count; i++) {
+        stripe_track.count = 0;
+        stripe_track.kind = 0;
+        bool saw_single_overflow = false;
+        u64 b0 = prof ? prof_now_qpc() : 0;
+
+        // Sub-pass B0: multi-granule takes first (rare) so watched+taken pages transition to NOACCESS once.
+        if (any_multi_take) {
+            for (u32 i = multi_head; i != NO_NODE; i = prep[i].next_op) {
                 const PreparedOp& p = prep[i];
-                if (!p.valid || !p.take)
+                if (!p.take)
                     continue;
                 u64 unchanged = 0;
                 for (u32 k = 0; k < p.span_count; k++)
-                    take_span(spans.items[p.span_first + k], true, &unchanged, &runs);
+                    take_span_multi(spans.items[p.span_first + k], true, &unchanged, &runs, &stripe_track);
                 if (taken_out)
                     taken_out[i] = (unchanged == 0);
             }
         }
-        if (any_watch) {
-            // Sub-pass B2: arm watches; pages already TAKEN emit no redundant LEVEL_READ runs.
-            bool check_in_flight = g_any_tighten_in_flight != 0;
-            for (u32 i = 0; i < count; i++) {
+
+        // Sub-pass B1: single-granule ops grouped per shard — each shard lock is held only for its own
+        // handful of ops, avoiding multi-millisecond global stalls on faulting workers.
+        u32 active = shard_mask;
+        while (active) {
+            unsigned long sbit = 0;
+            _BitScanForward(&sbit, active);
+            active &= active - 1;
+            TrackShard& sh = g_shards[sbit];
+            u32 run_base = runs.count;
+            if (!TryAcquireSRWLockExclusive(&sh.lock)) {
+                u64 lw0 = prof ? prof_now_qpc() : 0;
+                AcquireSRWLockExclusive(&sh.lock);
+                if (prof)
+                    lock_wait_ticks += prof_now_qpc() - lw0;
+            }
+            bool other_tighten = other_tighten_in_flight(stripe_track);
+            if (any_take) {
+                for (u32 i = shard_head[sbit]; i != NO_NODE; i = prep[i].next_op) {
+                    const PreparedOp& p = prep[i];
+                    if (!p.take)
+                        continue;
+                    u64 unchanged = 0;
+                    take_span_granule(spans.items[p.span_first], true, &unchanged, &runs, sh.last_range,
+                                      other_tighten);
+                    if (taken_out)
+                        taken_out[i] = (unchanged == 0);
+                }
+            }
+            if (any_watch) {
+                for (u32 i = shard_head[sbit]; i != NO_NODE;) {
+                    u32 next_i = prep[i].next_op;
+                    const PreparedOp& p = prep[i];
+                    if (p.watch) {
+                        const Span& sp = spans.items[p.span_first];
+                        if (find_single_watch(sh, p.start, p.size, false, watch_client) != NO_NODE) {
+                            if (watched_out)
+                                watched_out[i] = true;
+                            if (other_tighten)
+                                add_addresses(sp.start, sp.end - sp.start, LEVEL_READ, false, &runs,
+                                              sh.last_range, true, true);
+                        } else if (!add_single_watch_locked(sh, p.start, p.size, sp, false, watch_client,
+                                                            &runs, other_tighten)) {
+                            // 8-bit SINGLE_COUNT saturated on this page: defer to g_multi.
+                            prep[i].next_op = NO_NODE;
+                            if (multi_head == NO_NODE)
+                                multi_head = multi_tail = i;
+                            else {
+                                prep[multi_tail].next_op = i;
+                                multi_tail = i;
+                            }
+                            saw_single_overflow = true;
+                        }
+                    }
+                    i = next_i;
+                }
+            }
+            mark_runs_in_flight_range(runs, run_base, &stripe_track, IN_FLIGHT_TIGHTEN);
+            live_count += sh.live_count;
+            ReleaseSRWLockExclusive(&sh.lock);
+        }
+
+        // Sub-pass B2: multi-granule watch ops (<3% of watches, e.g. multi-page textures).
+        if (any_watch && multi_head != NO_NODE) {
+            if (!TryAcquireSRWLockExclusive(&g_multi.lock)) {
+                u64 lw0 = prof ? prof_now_qpc() : 0;
+                AcquireSRWLockExclusive(&g_multi.lock);
+                if (prof)
+                    lock_wait_ticks += prof_now_qpc() - lw0;
+            }
+            if (saw_single_overflow)
+                g_multi.has_single_overflow = true;
+            for (u32 i = multi_head; i != NO_NODE; i = prep[i].next_op) {
                 const PreparedOp& p = prep[i];
-                if (!p.valid || !p.watch || !p.span_count)
+                if (!p.watch || !p.span_count)
                     continue;
-                if (find_watch(p.start, p.size, false, watch_client) != NO_NODE) {
+                if (find_multi_watch(p.start, p.size, false, watch_client) != NO_NODE) {
                     if (watched_out)
                         watched_out[i] = true;
-                    if (check_in_flight) {
+                    if (other_tighten_in_flight(stripe_track)) {
                         for (u32 k = 0; k < p.span_count; k++) {
                             const Span& sp = spans.items[p.span_first + k];
-                            add_addresses(sp.start, sp.end - sp.start, LEVEL_READ, false, &runs, true, true);
+                            for (u64 cur = sp.start; cur < sp.end;) {
+                                u64 stop = ALIGN_DOWN(cur, MEM_PAGE_SIZE) + MEM_PAGE_SIZE;
+                                if (stop > sp.end)
+                                    stop = sp.end;
+                                if (other_tighten_in_flight(stripe_track)) {
+                                    TrackShard& sh = g_shards[granule_shard(cur >> GRANULE_SHIFT)];
+                                    u32 run_base = runs.count;
+                                    AcquireSRWLockExclusive(&sh.lock);
+                                    add_addresses(cur, stop - cur, LEVEL_READ, false, &runs, sh.last_range,
+                                                  true, true);
+                                    mark_runs_in_flight_range(runs, run_base, &stripe_track,
+                                                              IN_FLIGHT_TIGHTEN);
+                                    ReleaseSRWLockExclusive(&sh.lock);
+                                }
+                                cur = stop;
+                            }
                         }
                     }
                     continue;
                 }
-                add_watch_locked(p.start, p.size, &spans.items[p.span_first], nullptr, p.span_count, false,
-                                 watch_client, &runs);
+                add_multi_watch_locked(p.start, p.size, &spans.items[p.span_first], nullptr, p.span_count,
+                                       false, watch_client, &runs, &stripe_track);
             }
+            live_count += g_multi.live_count;
+            ReleaseSRWLockExclusive(&g_multi.lock);
         }
-        mark_runs_in_flight(runs, &stripe_track, IN_FLIGHT_TIGHTEN);
-        live_count = g_track.live_count;
-        t4 = prof ? prof_now_qpc() : 0;
-        ReleaseSRWLockExclusive(&g_track.lock);
+
+        if (prof) {
+            u64 b1 = prof_now_qpc();
+            u64 total_b = b1 - b0;
+            idx_ticks = total_b > lock_wait_ticks ? total_b - lock_wait_ticks : 0;
+        }
+
         if (runs.count) {
             u64 a0 = prof ? prof_now_qpc() : 0;
             sync_va_runs(runs, stripe_track, true);
@@ -1820,11 +2635,9 @@ void mem_watch_and_take_batch(const MemWatchTakeOp* ops, u32 count, u32 watch_cl
         free(prep);
 
     if (prof && (any_take || any_watch))
-        record_track_prof(watch_client, spans.count, live_count, t1 - t0, t2 - t1, t3 - t2, t4 - t3,
+        record_track_prof(watch_client, spans.count, live_count, t1 - t0, t2 - t1, lock_wait_ticks, idx_ticks,
                           apply_ticks);
 }
-
-static bool page_taken(u64 key);
 
 void mem_end_write_watches(const void* base, u64 size) {
     if (!size || (!tracking_active() && !any_relax_in_flight()))
@@ -1842,32 +2655,73 @@ void mem_end_write_watches(const void* base, u64 size) {
         canonical_spans(s, start, end, &spans);
         VaRunList runs;
         StripeTrack stripe_track;
-        AcquireSRWLockExclusive(&g_track.lock);
-        if (g_track.live) {
-            for (u32 i = 0; i < spans.count; i++) {
-                for (u64 key = spans.items[i].start; key < spans.items[i].end; key += HOST_PAGE) {
-                    const u16* c = page_count_in_range(s, key);
-                    if (c && (*c & COUNT_MASK))
-                        (void)end_watches_at(key, c, &reports, &runs);
+        stripe_track.count = 0;
+        stripe_track.kind = 0;
+        bool hold_multi = *(const volatile u32*)&g_multi.live_count != 0;
+        if (hold_multi)
+            AcquireSRWLockExclusive(&g_multi.lock);
+        for (u32 i = 0; i < spans.count; i++) {
+            const Span& sp = spans.items[i];
+            for (u64 cur = sp.start; cur < sp.end;) {
+                u64 stop = ALIGN_DOWN(cur, MEM_PAGE_SIZE) + MEM_PAGE_SIZE;
+                if (stop > sp.end)
+                    stop = sp.end;
+                TrackShard& sh = g_shards[granule_shard(cur >> GRANULE_SHIFT)];
+                u32 run_base = runs.count;
+                bool has_multi = false;
+                AcquireSRWLockExclusive(&sh.lock);
+                if (sh.live_count || hold_multi) {
+                    for (u64 key = cur; key < stop; key += HOST_PAGE) {
+                        const u16* c = page_count_in_range(s, key);
+                        if (!c)
+                            continue;
+                        if (sh.live_count && (*c & SINGLE_MASK))
+                            (void)end_single_watches_at(sh, key, c, &reports, &runs);
+                        if (hold_multi && (*c & MULTI_MASK))
+                            has_multi = true;
+                    }
                 }
+                add_addresses(cur, stop - cur, LEVEL_WRITE, false, &runs, sh.last_range, true, false);
+                mark_runs_in_flight_range(runs, run_base, &stripe_track, IN_FLIGHT_RELAX);
+                publish_shard_empty(sh);
+                ReleaseSRWLockExclusive(&sh.lock);
+                if (has_multi) {
+                    for (u64 key = cur; key < stop; key += HOST_PAGE) {
+                        const u16* c = page_count_in_range(s, key);
+                        if (c && (*c & MULTI_MASK))
+                            (void)end_multi_watches_at(key, c, &reports, &runs, &stripe_track);
+                    }
+                }
+                cur = stop;
             }
         }
-        for (u32 i = 0; i < spans.count; i++)
-            add_addresses(spans.items[i].start, spans.items[i].end - spans.items[i].start, LEVEL_WRITE, false,
-                          &runs, true, false);
+        if (hold_multi) {
+            publish_multi_empty();
+            ReleaseSRWLockExclusive(&g_multi.lock);
+        }
         if (g_track.taken) {
-            for (u64 va = start; va < end; va += HOST_PAGE) {
-                u64 key = canonical(s, va, true);
-                if (!key || !page_taken(key))
-                    continue;
-                if (!taken && !(taken = (u64*)malloc(((end - start) / HOST_PAGE + 1) * sizeof(u64))))
-                    FATAL("out of memory for write tracking");
-                taken[taken_count++] = va;
+            for (u64 va = start; va < end;) {
+                u64 page_stop = ALIGN_DOWN(va, MEM_PAGE_SIZE) + MEM_PAGE_SIZE;
+                if (page_stop > end)
+                    page_stop = end;
+                u64 key0 = canonical(s, va, true);
+                if (key0) {
+                    TrackShard& sh = g_shards[granule_shard(key0 >> GRANULE_SHIFT)];
+                    AcquireSRWLockShared(&sh.lock);
+                    for (u64 pva = va; pva < page_stop; pva += HOST_PAGE) {
+                        u64 key = key0 + (pva - va);
+                        const u16* c = page_count_in_range(s, key);
+                        if (!c || !(*c & TAKEN))
+                            continue;
+                        if (!taken && !(taken = (u64*)malloc(((end - start) / HOST_PAGE + 1) * sizeof(u64))))
+                            FATAL("out of memory for write tracking");
+                        taken[taken_count++] = pva;
+                    }
+                    ReleaseSRWLockShared(&sh.lock);
+                }
+                va = page_stop;
             }
         }
-        mark_runs_in_flight(runs, &stripe_track, IN_FLIGHT_RELAX);
-        publish_live_empty();
-        ReleaseSRWLockExclusive(&g_track.lock);
         sync_va_runs(runs, stripe_track);
     }
     ReleaseSRWLockShared(&g_mem.range_lock);
@@ -1893,40 +2747,22 @@ void mem_flush_taken_pages(const void* base, u64 size) {
             end = range_end;
         if (end > start) {
             u64 aligned_end = ALIGN_UP(end, (u64)HOST_PAGE);
-            if (s->info.flags & MEM_RANGE_PLACEHOLDER) {
-                struct PageKey {
-                    u64 va;
-                    u64 key;
-                };
-                SmallList<PageKey, 16> pks;
-                for (u64 va = start; va < aligned_end;) {
-                    u32 page = (u32)((va - (u64)s->info.base) >> MEM_PAGE_SHIFT);
-                    u64 page_stop = ALIGN_DOWN(va, MEM_PAGE_SIZE) + MEM_PAGE_SIZE;
-                    if (page_stop > aligned_end)
-                        page_stop = aligned_end;
-                    u32 id = frame_at_range_locked(s, page, true);
-                    if (id != MEM_INVALID_PFN) {
-                        for (u64 pva = va; pva < page_stop; pva += HOST_PAGE)
-                            pks.push({pva, CANON_FRAME | ((u64)id << MEM_PAGE_SHIFT) |
-                                               (pva & (MEM_PAGE_SIZE - 1))});
+            for (u64 va = start; va < aligned_end;) {
+                u64 page_stop = ALIGN_DOWN(va, MEM_PAGE_SIZE) + MEM_PAGE_SIZE;
+                if (page_stop > aligned_end)
+                    page_stop = aligned_end;
+                u64 key0 = canonical(s, va, true);
+                if (key0) {
+                    TrackShard& sh = g_shards[granule_shard(key0 >> GRANULE_SHIFT)];
+                    AcquireSRWLockShared(&sh.lock);
+                    for (u64 pva = va; pva < page_stop; pva += HOST_PAGE) {
+                        const u16* c = page_count_in_range(s, key0 + (pva - va));
+                        if (c && (*c & TAKEN))
+                            taken.push(pva);
                     }
-                    va = page_stop;
+                    ReleaseSRWLockShared(&sh.lock);
                 }
-                if (pks.count) {
-                    AcquireSRWLockShared(&g_track.lock);
-                    for (u32 i = 0; i < pks.count; i++) {
-                        if (page_taken(pks.items[i].key))
-                            taken.push(pks.items[i].va);
-                    }
-                    ReleaseSRWLockShared(&g_track.lock);
-                }
-            } else {
-                AcquireSRWLockShared(&g_track.lock);
-                for (u64 va = start; va < aligned_end; va += HOST_PAGE) {
-                    if (page_taken(va))
-                        taken.push(va);
-                }
-                ReleaseSRWLockShared(&g_track.lock);
+                va = page_stop;
             }
         }
     }
@@ -1946,6 +2782,7 @@ static void protect_new_view(const RangeSlot* s, u64 start, u64 end, u32 level) 
                    (void*)start, end - start, GetLastError());
 }
 
+// Called under g_mem.range_lock exclusive (no concurrent tracking mutators can run).
 void tracking_view_mapped(const RangeSlot* s, u32 first_page, u32 count, u32 real) {
     if (!tracking_active() || !takeable(s))
         return;
@@ -1956,7 +2793,6 @@ void tracking_view_mapped(const RangeSlot* s, u32 first_page, u32 count, u32 rea
     for (u32 i = 0; i < count; i++)
         ids[i] = g_mem.real_to_id[real + i];
     ReleaseSRWLockShared(&g_mem.phys_lock);
-    AcquireSRWLockShared(&g_track.lock);
     u64 run_start = 0, run_end = 0;
     u32 run_level = LEVEL_WRITE;
     for (u32 i = 0; i < count; i++) {
@@ -1980,14 +2816,13 @@ void tracking_view_mapped(const RangeSlot* s, u32 first_page, u32 count, u32 rea
     }
     if (run_end)
         protect_new_view(s, run_start, run_end, run_level);
-    ReleaseSRWLockShared(&g_track.lock);
     free(ids);
 }
 
+// Called under g_mem.range_lock exclusive (no concurrent tracking mutators can run).
 void tracking_committed(const RangeSlot* s, u64 lo, u64 hi) {
     if (!tracking_active() || !s->watch_counts || !takeable(s))
         return;
-    AcquireSRWLockShared(&g_track.lock);
     u64 run_start = 0, run_end = 0;
     u32 run_level = LEVEL_WRITE;
     for (u64 va = lo; va < hi; va += HOST_PAGE) {
@@ -2006,51 +2841,77 @@ void tracking_committed(const RangeSlot* s, u64 lo, u64 hi) {
     }
     if (run_end)
         protect_va(s, run_start, run_end, run_level);
-    ReleaseSRWLockShared(&g_track.lock);
 }
 
 void tracking_mapping_changed(const u8* base, u64 size) {
+    ReportList dropped_local;
     if (g_track.live) {
         VaRunList runs;
         StripeTrack stripe_track;
+        stripe_track.count = 0;
+        stripe_track.kind = 0;
         AcquireSRWLockShared(&g_mem.range_lock);
-        AcquireSRWLockExclusive(&g_track.lock);
-        end_watches_reporting_in((u64)base, (u64)base + size, false, &runs);
-        mark_runs_in_flight(runs, &stripe_track, IN_FLIGHT_RELAX);
-        publish_live_empty();
-        ReleaseSRWLockExclusive(&g_track.lock);
+        end_all_watches_reporting_in((u64)base, (u64)base + size, false, &dropped_local, &runs,
+                                     &stripe_track);
         sync_va_runs(runs, stripe_track);
         ReleaseSRWLockShared(&g_mem.range_lock);
     }
-    report_dropped(); // these, and those of a range just released
+    report_dropped(); // those of a range just released
+    for (u32 i = 0; i < dropped_local.count; i++)
+        notify_write(dropped_local.items[i].base, dropped_local.items[i].size, MEM_WATCH_DROPPED,
+                     dropped_local.items[i].client);
 }
 
+// Called under g_mem.range_lock exclusive.
 void tracking_range_released(RangeSlot* s) {
+    ReportList dropped_local;
     if (g_track.live) {
         VaRunList runs;
         StripeTrack stripe_track;
-        AcquireSRWLockExclusive(&g_track.lock);
+        stripe_track.count = 0;
+        stripe_track.kind = 0;
         u64 base = (u64)s->info.base, end = base + s->info.size;
-        end_watches_reporting_in(base, end, true, &runs);
+        end_all_watches_reporting_in(base, end, true, &dropped_local, &runs, &stripe_track);
         // Memory of other ranges keyed by address here (none should be): gone with the range.
         if (!(s->info.flags & MEM_RANGE_PLACEHOLDER)) {
-            for (u32 id = 0; id < g_track.watch_slots; id++) {
-                const Watch& w = g_track.watches[id];
-                if (!w.size)
+            for (u32 si = 0; si < TRACK_SHARDS; si++) {
+                TrackShard& sh = g_shards[si];
+                if (!sh.live_count)
                     continue;
-                bool inside = false;
-                const Span* sp = watch_spans(w);
-                for (u32 k = 0; k < w.span_count && !inside; k++)
-                    inside = !(sp[k].start & CANON_FRAME) && sp[k].start < end && sp[k].end > base;
-                if (inside)
-                    end_watch(id, nullptr, &runs);
+                u32 run_base = runs.count;
+                AcquireSRWLockExclusive(&sh.lock);
+                for (u32 id = 0; id < sh.watch_slots; id++) {
+                    const SingleWatch& w = sh.watches[id];
+                    if (!w.size)
+                        continue;
+                    if (!(w.span_start & CANON_FRAME) && w.span_start < end && w.span_end > base)
+                        end_single_watch(sh, id, nullptr, &runs);
+                }
+                mark_runs_in_flight_range(runs, run_base, &stripe_track, IN_FLIGHT_RELAX);
+                publish_shard_empty(sh);
+                ReleaseSRWLockExclusive(&sh.lock);
+            }
+            if (g_multi.live_count) {
+                AcquireSRWLockExclusive(&g_multi.lock);
+                for (u32 id = 0; id < g_multi.watch_slots; id++) {
+                    const Watch& w = g_multi.watches[id];
+                    if (!w.size)
+                        continue;
+                    bool inside = false;
+                    const Span* sp = watch_spans(w);
+                    for (u32 k = 0; k < w.span_count && !inside; k++)
+                        inside = !(sp[k].start & CANON_FRAME) && sp[k].start < end && sp[k].end > base;
+                    if (inside)
+                        end_multi_watch(id, nullptr, &runs, &stripe_track);
+                }
+                publish_multi_empty();
+                ReleaseSRWLockExclusive(&g_multi.lock);
             }
         }
-        mark_runs_in_flight(runs, &stripe_track, IN_FLIGHT_RELAX);
-        publish_live_empty();
-        ReleaseSRWLockExclusive(&g_track.lock);
         sync_va_runs(runs, stripe_track);
     }
+    if (dropped_local.count)
+        append_dropped(dropped_local);
     if (s->watch_counts) {
         long taken = 0;
         for (u64 i = 0; i < s->info.size / HOST_PAGE; i++)
@@ -2086,18 +2947,6 @@ bool tracking_frame_taken(u32 id) {
 
 // --- faults ------------------------------------------------------------------------------------------
 
-// Whether watches or traps protect the host page at canonical address `key`. Range lock and tracking
-// lock held.
-static bool page_protected(u64 key) {
-    const u16* c = page_count(key, false);
-    return c && (*c & COUNT_MASK);
-}
-
-static bool page_taken(u64 key) {
-    const u16* c = page_count(key, false);
-    return c && (*c & TAKEN);
-}
-
 bool tracking_access_fault(u64 addr, u32* range_flags) {
     if (!g_track.taken)
         return false;
@@ -2109,10 +2958,11 @@ bool tracking_access_fault(u64 addr, u32* range_flags) {
     u64 key = s ? canonical(s, page, true) : 0;
     bool taken = false;
     if (key) {
-        AcquireSRWLockShared(&g_track.lock);
+        TrackShard& sh = g_shards[granule_shard(key >> GRANULE_SHIFT)];
+        AcquireSRWLockShared(&sh.lock);
         const u16* c = page_count_in_range(s, key);
         taken = c && (*c & TAKEN);
-        ReleaseSRWLockShared(&g_track.lock);
+        ReleaseSRWLockShared(&sh.lock);
     }
     ReleaseSRWLockShared(&g_mem.range_lock);
     if (!taken)
@@ -2125,8 +2975,8 @@ bool tracking_access_fault(u64 addr, u32* range_flags) {
     return true;
 }
 
-static void finish_trapped_pages(const u64* pages, const u64* keys, const u64* now, Report* reports,
-                                 u32* report_count, VaRunList* restore_runs);
+static void finish_trapped_pages_safe(const u64* pages, const u64* keys, const u64* now, Report* reports,
+                                      u32* report_count, VaRunList* restore_runs, StripeTrack* restore_track);
 
 // What trapped pages a store stepped over show now (their canonical addresses). Range lock held, tracking
 // lock not held (the phys lock comes before it).
@@ -2159,7 +3009,9 @@ bool tracking_write_fault(EXCEPTION_POINTERS* ep, u64 addr, bool* was_taken, u32
     u64 stepped_now[2] = {0, 0};
     u64 first_step = stepped[0];
     bool known_step = false;
-    bool restored = false; // pages of a finished trap protected again: a tightening change
+    bool finish_rep_step = false;
+    u64 rep_done[2] = {0, 0};
+    u64 rep_done_keys[2] = {0, 0};
 
     AcquireSRWLockShared(&g_mem.range_lock);
     const RangeSlot* s = find_range_locked((const void*)addr);
@@ -2173,13 +3025,13 @@ bool tracking_write_fault(EXCEPTION_POINTERS* ep, u64 addr, bool* was_taken, u32
     u32 race_stripe_idx = 0;
     bool race_relax_busy = false, race_tighten_busy = false;
     if (key) {
+        TrackShard& sh = g_shards[granule_shard(key >> GRANULE_SHIFT)];
         const u16* peek_ptr = page_count_in_range(s, key);
         u16 peek_val = peek_ptr ? *(const volatile u16*)peek_ptr : 0;
         if (peek_val == 0) {
-            // Shared-lock race check: avoid exclusive g_track.lock when another thread already
-            // cleared this page's watch count. Acquiring g_track.lock shared guarantees any prior
-            // exclusive watch-ending thread has already executed mark_runs_in_flight().
-            AcquireSRWLockShared(&g_track.lock);
+            // Shared-lock race check on this page's shard alone: acquiring sh.lock shared guarantees
+            // any prior watch-ending thread on this shard has already called mark_runs_in_flight_range().
+            AcquireSRWLockShared(&sh.lock);
             const u16* count_ptr = page_count_in_range(s, key);
             u16 count_val = count_ptr ? *count_ptr : 0;
             if (count_val == 0) {
@@ -2189,45 +3041,24 @@ bool tracking_write_fault(EXCEPTION_POINTERS* ep, u64 addr, bool* was_taken, u32
                 race_tighten_busy = g_protect_locks[race_stripe_idx].in_flight_tighten != 0;
                 need_race_check = true;
             }
-            ReleaseSRWLockShared(&g_track.lock);
+            ReleaseSRWLockShared(&sh.lock);
         }
-        if (!need_race_check) {
-            AcquireSRWLockExclusive(&g_track.lock);
+        bool need_multi = false;
+        if (!need_race_check && (peek_val & MULTI_MASK) == 0) {
+            // 97%+ fast path: only this page's shard lock is acquired; never touches g_multi.lock.
+            AcquireSRWLockExclusive(&sh.lock);
             const u16* count_ptr = page_count_in_range(s, key);
             u16 count_val = count_ptr ? *count_ptr : 0;
             if (g_track.taken && (count_val & TAKEN)) {
                 is_taken = true;
-            } else if (count_val & COUNT_MASK) {
-                trapped = end_watches_at(key, count_ptr, &reports, &runs);
+            } else if ((count_val & MULTI_MASK) != 0) {
+                need_multi = true;
+            } else if (count_val & SINGLE_MASK) {
+                (void)end_single_watches_at(sh, key, count_ptr, &reports, &runs);
+                trapped = (*count_ptr & COUNT_MASK) != 0;
                 handled = true;
-                // Only traps left: the store runs alone with the page writable (taken pages were handled
-                // above).
-                if (trapped) {
-                    known_step = first_step == page || stepped[1] == page;
-                    if (!known_step && first_step && stepped[1]) {
-                        if (ep->ContextRecord->Rip == g_step_ip.get()) {
-                            // A repeated string store (memcpy's rep movsb) moving on: it is done with the
-                            // pages before, which are protected again now.
-                            u64 done[2] = {first_step, stepped[1]};
-                            u64 done_keys[2] = {g_step_key[0].get(), g_step_key[1].get()};
-                            for (u32 k = 0; k < 2; k++) {
-                                g_step_page[k].set(0);
-                                g_step_key[k].set(0);
-                            }
-                            InterlockedAdd(&g_step_active, -2);
-                            u32 runs_before = runs.count;
-                            finish_trapped_pages(done, done_keys, stepped_now, stores, &store_count, &runs);
-                            restored = runs.count != runs_before;
-                            first_step = 0;
-                        } else {
-                            LOG_E("memory", "a store at %p reaches a third trapped page",
-                                  (void*)ep->ContextRecord->Rip);
-                            handled = false;
-                        }
-                    }
-                }
-                mark_runs_in_flight(runs, &stripe_track, restored ? IN_FLIGHT_BOTH : IN_FLIGHT_RELAX);
-                publish_live_empty();
+                mark_runs_in_flight_range(runs, 0, &stripe_track, IN_FLIGHT_RELAX);
+                publish_shard_empty(sh);
             } else {
                 race_count_ptr = count_ptr;
                 race_stripe_idx = protect_stripe_index(page >> PROTECT_STRIPE_SHIFT);
@@ -2235,7 +3066,80 @@ bool tracking_write_fault(EXCEPTION_POINTERS* ep, u64 addr, bool* was_taken, u32
                 race_tighten_busy = g_protect_locks[race_stripe_idx].in_flight_tighten != 0;
                 need_race_check = true;
             }
-            ReleaseSRWLockExclusive(&g_track.lock);
+            ReleaseSRWLockExclusive(&sh.lock);
+        } else if (!need_race_check) {
+            need_multi = true;
+        }
+        if (need_multi) {
+            // Slow path (<3%): page has (or raced with) a multi-granule watch in g_multi.
+            AcquireSRWLockExclusive(&g_multi.lock);
+            u32 ended = 0;
+            u16 count_val = 0;
+            const u16* count_ptr = nullptr;
+            {
+                u32 run_base = runs.count;
+                AcquireSRWLockExclusive(&sh.lock);
+                count_ptr = page_count_in_range(s, key);
+                count_val = count_ptr ? *count_ptr : 0;
+                if (g_track.taken && (count_val & TAKEN)) {
+                    is_taken = true;
+                } else if (count_val & SINGLE_MASK) {
+                    ended += end_single_watches_at(sh, key, count_ptr, &reports, &runs);
+                    mark_runs_in_flight_range(runs, run_base, &stripe_track, IN_FLIGHT_RELAX);
+                    publish_shard_empty(sh);
+                    count_val = *count_ptr;
+                }
+                ReleaseSRWLockExclusive(&sh.lock);
+            }
+            if (!is_taken) {
+                if (count_val & MULTI_MASK)
+                    ended += end_multi_watches_at(key, count_ptr, &reports, &runs, &stripe_track);
+                AcquireSRWLockShared(&sh.lock);
+                count_ptr = page_count_in_range(s, key);
+                count_val = count_ptr ? *count_ptr : 0;
+                if (g_track.taken && (count_val & TAKEN)) {
+                    is_taken = true;
+                } else if (count_val & COUNT_MASK) {
+                    trapped = true;
+                    handled = true;
+                } else if (ended) {
+                    handled = true;
+                } else {
+                    race_count_ptr = count_ptr;
+                    race_stripe_idx = protect_stripe_index(page >> PROTECT_STRIPE_SHIFT);
+                    race_relax_busy = g_protect_locks[race_stripe_idx].in_flight_relax != 0;
+                    race_tighten_busy = g_protect_locks[race_stripe_idx].in_flight_tighten != 0;
+                    need_race_check = true;
+                }
+                ReleaseSRWLockShared(&sh.lock);
+            }
+            publish_multi_empty();
+            ReleaseSRWLockExclusive(&g_multi.lock);
+        }
+
+        if (trapped && handled) {
+            known_step = first_step == page || stepped[1] == page;
+            if (!known_step && first_step && stepped[1]) {
+                if (ep->ContextRecord->Rip == g_step_ip.get()) {
+                    // A repeated string store (memcpy's rep movsb) moving on: it is done with the
+                    // pages before, which are protected again now.
+                    rep_done[0] = first_step;
+                    rep_done[1] = stepped[1];
+                    rep_done_keys[0] = g_step_key[0].get();
+                    rep_done_keys[1] = g_step_key[1].get();
+                    for (u32 k = 0; k < 2; k++) {
+                        g_step_page[k].set(0);
+                        g_step_key[k].set(0);
+                    }
+                    InterlockedAdd(&g_step_active, -2);
+                    finish_rep_step = true;
+                    first_step = 0;
+                } else {
+                    LOG_E("memory", "a store at %p reaches a third trapped page",
+                          (void*)ep->ContextRecord->Rip);
+                    handled = false;
+                }
+            }
         }
     }
 
@@ -2253,6 +3157,17 @@ bool tracking_write_fault(EXCEPTION_POINTERS* ep, u64 addr, bool* was_taken, u32
 
     if (runs.count)
         sync_va_runs(runs, stripe_track);
+
+    if (finish_rep_step) {
+        VaRunList restore_runs;
+        StripeTrack restore_track;
+        restore_track.count = 0;
+        restore_track.kind = 0;
+        finish_trapped_pages_safe(rep_done, rep_done_keys, stepped_now, stores, &store_count, &restore_runs,
+                                  &restore_track);
+        if (restore_runs.count)
+            sync_va_runs(restore_runs, restore_track);
+    }
 
     if (trapped && handled) {
         // The store runs alone with the page writable (single-stepped); tracking_single_step
@@ -2306,7 +3221,7 @@ bool tracking_write_fault(EXCEPTION_POINTERS* ep, u64 addr, bool* was_taken, u32
             } else {
                 g_last_fast_race_page.set(0);
                 handled = access_allowed((const void*)addr, 1);
-                // If a relaxing thread incremented in_flight_relax under g_track.lock but had not yet
+                // If a relaxing thread incremented in_flight_relax under sh.lock but had not yet
                 // entered its stripe lock when we passed through, wait briefly under range_lock shared
                 // instead of falling back to an exclusive range_lock stall in memory.cpp.
                 for (u32 tries = 0; !handled && tries < 8 && psl.in_flight_relax != 0; tries++) {
@@ -2332,10 +3247,11 @@ bool tracking_protects_access(const RangeSlot* s, u64 addr, bool write) {
     u64 key = canonical(s, addr & ~(u64)(HOST_PAGE - 1), true);
     if (!key)
         return false;
-    AcquireSRWLockShared(&g_track.lock);
-    const u16* c = page_count(key, false);
+    TrackShard& sh = g_shards[granule_shard(key >> GRANULE_SHIFT)];
+    AcquireSRWLockShared(&sh.lock);
+    const u16* c = page_count_in_range(s, key);
     bool claims = c && ((*c & TAKEN) || (write && (*c & COUNT_MASK)));
-    ReleaseSRWLockShared(&g_track.lock);
+    ReleaseSRWLockShared(&sh.lock);
     return claims;
 }
 
@@ -2361,10 +3277,14 @@ void tracking_describe_write_fault(u64 addr) {
     }
     u64 key = canonical(s, page, false);
     u64 backed_key = canonical(s, page, true);
-    AcquireSRWLockShared(&g_track.lock);
-    const u16* count = key ? page_count(key, false) : nullptr;
-    u32 n = count ? *count : 0;
-    ReleaseSRWLockShared(&g_track.lock);
+    u32 n = 0;
+    if (key) {
+        TrackShard& sh = g_shards[granule_shard(key >> GRANULE_SHIFT)];
+        AcquireSRWLockShared(&sh.lock);
+        const u16* count = page_count_in_range(s, key);
+        n = count ? *count : 0;
+        ReleaseSRWLockShared(&sh.lock);
+    }
     LOG_E(
         "memory",
         "unclaimed write fault at 0x%llx: range %p+0x%llx flags 0x%x protect 0x%x; pending frame 0x%x, frame "
@@ -2376,24 +3296,48 @@ void tracking_describe_write_fault(u64 addr) {
 
 // Collects restore runs for trapped pages a store has finished with (those still trapped and still
 // showing the memory trapped: the title may have mapped other memory there meanwhile), noting the traps
-// over them for the store listener. Range lock and tracking lock held.
-static void finish_trapped_pages(const u64* pages, const u64* keys, const u64* now, Report* reports,
-                                 u32* report_count, VaRunList* restore_runs) {
+// over them for the store listener. Range lock held, no tracking locks held.
+static void finish_trapped_pages_safe(const u64* pages, const u64* keys, const u64* now, Report* reports,
+                                      u32* report_count, VaRunList* restore_runs,
+                                      StripeTrack* restore_track) {
+    bool check_multi = *(const volatile u32*)&g_multi.trap_count != 0;
+    if (check_multi)
+        AcquireSRWLockShared(&g_multi.lock);
     for (u32 k = 0; k < 2 && pages[k]; k++) {
         const RangeSlot* s = find_range_locked((const void*)pages[k]);
-        if (!s || now[k] != keys[k] || !page_protected(keys[k]))
+        if (!s || now[k] != keys[k])
             continue;
-        restore_runs->push({pages[k], pages[k] + HOST_PAGE, keys[k], s, false});
         u64 granule = keys[k] >> GRANULE_SHIFT;
-        for (u32 n = g_track.buckets[granule_hash(granule)]; n != NO_NODE; n = g_track.nodes[n].next) {
-            const GranuleNode& node = g_track.nodes[n];
-            const Watch& w = g_track.watches[node.watch];
-            if (node.granule != granule || !w.trap || *report_count == MAX_REPORTS)
-                continue;
-            if (watch_covers(w, keys[k])) // spans are host page aligned
-                reports[(*report_count)++] = {w.base, w.size, w.client};
+        TrackShard& sh = g_shards[granule_shard(granule)];
+        u32 run_base = restore_runs->count;
+        bool prot = false;
+        AcquireSRWLockShared(&sh.lock);
+        const u16* c = page_count_in_range(s, keys[k]);
+        prot = c && (*c & COUNT_MASK);
+        if (prot) {
+            restore_runs->push({pages[k], pages[k] + HOST_PAGE, keys[k], s, false});
+            for (u32 id = sh.granule_buckets[shard_granule_hash(sh, granule)];
+                 id != NO_NODE && *report_count < MAX_REPORTS; id = sh.watches[id].next_granule) {
+                const SingleWatch& w = sh.watches[id];
+                if (w.trap && w.span_start <= keys[k] && keys[k] < w.span_end)
+                    reports[(*report_count)++] = {w.base, w.size, w.client};
+            }
+            mark_runs_in_flight_range(*restore_runs, run_base, restore_track, IN_FLIGHT_TIGHTEN);
+        }
+        ReleaseSRWLockShared(&sh.lock);
+        if (prot && check_multi) {
+            for (u32 n = g_multi.buckets[granule_hash(granule)]; n != NO_NODE; n = g_multi.nodes[n].next) {
+                const GranuleNode& node = g_multi.nodes[n];
+                const Watch& w = g_multi.watches[node.watch];
+                if (node.granule != granule || !w.trap || *report_count == MAX_REPORTS)
+                    continue;
+                if (watch_covers(w, keys[k])) // spans are host page aligned
+                    reports[(*report_count)++] = {w.base, w.size, w.client};
+            }
         }
     }
+    if (check_multi)
+        ReleaseSRWLockShared(&g_multi.lock);
 }
 
 bool tracking_single_step(EXCEPTION_POINTERS* ep) {
@@ -2422,13 +3366,12 @@ bool tracking_single_step(EXCEPTION_POINTERS* ep) {
     u32 report_count = 0;
     VaRunList restore_runs;
     StripeTrack stripe_track;
+    stripe_track.count = 0;
+    stripe_track.kind = 0;
     AcquireSRWLockShared(&g_mem.range_lock);
     u64 now[2];
     step_pages_now(pages, now);
-    AcquireSRWLockShared(&g_track.lock);
-    finish_trapped_pages(pages, keys, now, reports, &report_count, &restore_runs);
-    mark_runs_in_flight(restore_runs, &stripe_track, IN_FLIGHT_TIGHTEN);
-    ReleaseSRWLockShared(&g_track.lock);
+    finish_trapped_pages_safe(pages, keys, now, reports, &report_count, &restore_runs, &stripe_track);
     sync_va_runs(restore_runs, stripe_track);
     ReleaseSRWLockShared(&g_mem.range_lock);
     for (u32 i = 0; i < report_count && g_track.store_listener; i++)
