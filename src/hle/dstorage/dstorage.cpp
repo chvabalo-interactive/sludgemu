@@ -24,6 +24,7 @@
 #include "gpu/overlay_telemetry.h"
 #include "hle/d3d12/d3d12_objects.h"
 #include "hle/dstorage/bcpack.h"
+#include "hle/dstorage/scatter_tokens.h"
 #include "hle/dstorage/swizzle.h"
 #include "hle/hle.h"
 
@@ -336,7 +337,7 @@ struct Scatter {
 };
 
 static void scatter_free(const Scatter& s) {
-    if (s.pages)
+    if (s.pages && s.staging)
         VirtualFree(s.staging, 0, MEM_RELEASE);
     if (s.gathered)
         VirtualFree(s.gathered, 0, MEM_RELEASE);
@@ -358,12 +359,16 @@ static struct {
     SRWLOCK lock;
 } g_scatter = {nullptr, 0, 0, SRWLOCK_INIT};
 
+static u8 g_scatter_tokens[SCATTER_TOKEN_CAP];
+static ScatterTokenTable<Scatter, SCATTER_TOKEN_CAP> g_scatter_token_table = {};
+static volatile long g_scatter_other_count = 0;
+
 static u8* staging_alloc(u64 size) {
     return (u8*)VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 }
 
-// Copies between a buffer and [offset, offset + size) of the pages; false if a page isn't a frame.
-static bool copy_pages(const ULONG_PTR* pages, u16 offset, u32 size, u8* buffer, bool to_pages) {
+// Copies from `src` into [offset, offset + size) of the pages; false if a page isn't a frame.
+static bool copy_to_pages(const ULONG_PTR* pages, u16 offset, u32 size, const u8* src) {
     u64 at = offset, done = 0;
     while (done < size) {
         u64 page = at / CONSOLE_PAGE_SIZE, in_page = at % CONSOLE_PAGE_SIZE;
@@ -373,14 +378,60 @@ static bool copy_pages(const ULONG_PTR* pages, u16 offset, u32 size, u8* buffer,
         u8* frame = mem_physical_ptr(pages[page]);
         if (!frame)
             return false;
-        if (to_pages)
-            memcpy(frame + in_page, buffer + done, n);
-        else
-            memcpy(buffer + done, frame + in_page, n);
+        memcpy(frame + in_page, src + done, n);
         at += n;
         done += n;
     }
     return true;
+}
+
+// Copies between a buffer and [offset, offset + size) of the pages; false if a page isn't a frame.
+static bool copy_pages(const ULONG_PTR* pages, u16 offset, u32 size, u8* buffer, bool to_pages) {
+    if (to_pages)
+        return copy_to_pages(pages, offset, size, buffer);
+    u64 at = offset, done = 0;
+    while (done < size) {
+        u64 page = at / CONSOLE_PAGE_SIZE, in_page = at % CONSOLE_PAGE_SIZE;
+        u64 n = CONSOLE_PAGE_SIZE - in_page;
+        if (n > size - done)
+            n = size - done;
+        u8* frame = mem_physical_ptr(pages[page]);
+        if (!frame)
+            return false;
+        memcpy(buffer + done, frame + in_page, n);
+        at += n;
+        done += n;
+    }
+    return true;
+}
+
+static u8* scatter_token_add(const Scatter& s) {
+    if (s.fence)
+        s.fence->AddRef();
+    u32 slot = 0;
+    AcquireSRWLockExclusive(&g_scatter.lock);
+    g_scatter_token_table.reap(
+        [](const Scatter& old) { return old.fence && device_fence_is_done(old.fence, old.fence_value); },
+        [](const Scatter& old) { scatter_free(old); });
+    bool ok = g_scatter_token_table.alloc(s, &slot);
+    ReleaseSRWLockExclusive(&g_scatter.lock);
+    if (!ok) {
+        if (s.fence)
+            s.fence->Release();
+        return nullptr;
+    }
+    InterlockedIncrement(&g_scattered_count);
+    return &g_scatter_tokens[slot];
+}
+
+static bool scatter_token_take(const void* key, Scatter* out) {
+    u32 slot = 0;
+    if (!scatter_token_index(key, g_scatter_tokens, SCATTER_TOKEN_CAP, &slot))
+        return false;
+    AcquireSRWLockExclusive(&g_scatter.lock);
+    bool ok = g_scatter_token_table.take(slot, out);
+    ReleaseSRWLockExclusive(&g_scatter.lock);
+    return ok;
 }
 
 static void scatter_add(const Scatter& s) {
@@ -406,6 +457,7 @@ static void scatter_add(const Scatter& s) {
         g_scatter.capacity = capacity;
     }
     g_scatter.items[g_scatter.count++] = s;
+    InterlockedExchange(&g_scatter_other_count, (long)g_scatter.count);
     ReleaseSRWLockExclusive(&g_scatter.lock);
 }
 
@@ -423,6 +475,7 @@ static bool scatter_take(const void* key, Scatter* out) {
         g_scatter.items[i] = g_scatter.items[--g_scatter.count];
         found = true;
     }
+    InterlockedExchange(&g_scatter_other_count, (long)g_scatter.count);
     ReleaseSRWLockExclusive(&g_scatter.lock);
     return found;
 }
@@ -995,13 +1048,17 @@ void ConsoleQueue::send(const ConsoleRequest* r) {
 
     void* destination = r->destination;
     Scatter scatter = {};
+    bool defer_staging = false;
     if (r->options & OPT_DESTINATION_PAGES) {
         destination = contiguous_pages(r->destination_pages, r->destination_page_offset, r->destination_size);
         if (!destination) {
             scatter.pages = r->destination_pages;
-            scatter.staging = staging_alloc(r->destination_size);
             scatter.page_offset = r->destination_page_offset;
             scatter.size = r->destination_size;
+            defer_staging =
+                r->source_size <= DESKTOP_MAX_REQUEST && r->destination_size <= DESKTOP_MAX_REQUEST;
+            if (!defer_staging)
+                scatter.staging = staging_alloc(r->destination_size);
         }
     }
     // DirectStorage may write and read title memory from the kernel, which doesn't fault pages in.
@@ -1094,7 +1151,7 @@ void ConsoleQueue::send(const ConsoleRequest* r) {
     }
 
     // Scattered pages go through our decoder (see Scatter).
-    bool ok = (scatter.pages ? scatter.staging != nullptr : destination != nullptr) &&
+    bool ok = (scatter.pages ? (defer_staging || scatter.staging != nullptr) : destination != nullptr) &&
               (!(r->options & OPT_SOURCE_MEMORY) || source);
     if (ok) {
         // finish_writes() signals the next value after this request.
@@ -1102,22 +1159,36 @@ void ConsoleQueue::send(const ConsoleRequest* r) {
             r->file->add_read(m_fence, m_fence_value + 1);
         if (!scatter.pages)
             scatter.staging = (u8*)destination;
-        scatter.key = scatter.staging;
-        scatter.key_size = 1;
         scatter.size = r->destination_size;
         scatter.parts = 1;
         scatter.fence = m_fence;
         scatter.fence_value = m_fence_value + 1;
-        d.Destination.Memory.Buffer = scatter.staging;
         bool decoded = scatter.pages || scatter.gathered;
         if (decoded && d.Options.CompressionFormat == DSTORAGE_COMPRESSION_FORMAT_NONE)
             d.Options.CompressionFormat = (DSTORAGE_COMPRESSION_FORMAT)FORMAT_COPY;
-        if (r->source_size > DESKTOP_MAX_REQUEST || r->destination_size > DESKTOP_MAX_REQUEST) {
-            send_large(d, scatter);
-            return;
+        if (defer_staging) {
+            u8* token = scatter_token_add(scatter);
+            if (token) {
+                d.Destination.Memory.Buffer = token;
+                m_desktop->EnqueueRequest(&d);
+                return;
+            }
+            // Token table full: fall back to a dedicated staging buffer.
+            scatter.staging = staging_alloc(r->destination_size);
+            if (!scatter.staging)
+                ok = false;
         }
-        if (decoded)
-            scatter_add(scatter);
+        if (ok) {
+            scatter.key = scatter.staging;
+            scatter.key_size = 1;
+            d.Destination.Memory.Buffer = scatter.staging;
+            if (r->source_size > DESKTOP_MAX_REQUEST || r->destination_size > DESKTOP_MAX_REQUEST) {
+                send_large(d, scatter);
+                return;
+            }
+            if (decoded)
+                scatter_add(scatter);
+        }
     }
     if (!ok) {
         // Page numbers that aren't frames, or no memory for a staging buffer. Keep the request in
@@ -1268,16 +1339,12 @@ void ConsoleQueue::RetrieveErrorRecord(ConsoleErrorRecord* record) {
 
 static IDStorageCustomDecompressionQueue* g_decompression_queue = nullptr;
 
-struct Scratch {
-    u8* data;
-    u64 size;
-};
-
 // A decoder thread's own state: the inflater, and room for data between two decoding steps.
 struct Decoder {
     libdeflate_decompressor* inflater;
-    Scratch packed;     // inflated, but still BCPack
-    Scratch unswizzled; // decoded otherwise
+    DecoderScratch packed;      // inflated, but still BCPack
+    DecoderScratch unswizzled;  // decoded otherwise
+    DecoderScratch scatter_dst; // decoded before scattering to physical pages
 };
 
 // Inflates `src` into up to `capacity` bytes of `dst`; `*size` gets the inflated size. Zlib streams
@@ -1301,17 +1368,6 @@ static HRESULT inflate(libdeflate_decompressor* d, const void* src, u64 src_size
     return S_OK;
 }
 
-static u8* scratch_room(Scratch* s, u64 size) {
-    if (size <= s->size)
-        return s->data;
-    u8* grown = (u8*)realloc(s->data, size);
-    if (!grown)
-        return nullptr;
-    s->data = grown;
-    s->size = size;
-    return grown;
-}
-
 // BCPack data inflated first: the request doesn't carry its size here, but packed data is no larger
 // than the blocks it encodes in practice (encoders keep the blocks as they are otherwise), so room
 // for the blocks is tried first, then more.
@@ -1319,7 +1375,7 @@ static HRESULT inflate_bcpack(Decoder* d, const DSTORAGE_CUSTOM_DECOMPRESSION_RE
                               u64* packed_size) {
     u64 capacity = req.DstSize > 4096 ? req.DstSize : 4096;
     for (u32 attempt = 0; attempt < 3; attempt++, capacity *= 2) {
-        u8* scratch = scratch_room(&d->packed, capacity);
+        u8* scratch = decoder_scratch_room(&d->packed, capacity);
         if (!scratch)
             return E_OUTOFMEMORY;
         size_t size = 0;
@@ -1344,7 +1400,7 @@ static HRESULT decode_format(Decoder* d, const DSTORAGE_CUSTOM_DECOMPRESSION_REQ
     if (u32 swizzle = (format & FORMAT_SWIZZLE_MASK) >> FORMAT_SWIZZLE_SHIFT) {
         DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST plain = req;
         plain.CompressionFormat = (DSTORAGE_COMPRESSION_FORMAT)(format & ~FORMAT_SWIZZLE_MASK);
-        plain.DstBuffer = scratch_room(&d->unswizzled, req.DstSize);
+        plain.DstBuffer = decoder_scratch_room(&d->unswizzled, req.DstSize);
         if (!plain.DstBuffer)
             return E_OUTOFMEMORY;
         HRESULT hr = decode_format(d, plain);
@@ -1378,8 +1434,32 @@ static HRESULT decode_format(Decoder* d, const DSTORAGE_CUSTOM_DECOMPRESSION_REQ
 
 // Decodes a request; a scattered one is spread over its pages, before the request completes.
 static HRESULT decode(Decoder* d, const DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST& req) {
-    HRESULT hr = decode_format(d, req);
     Scatter s;
+    if (scatter_token_take(req.DstBuffer, &s)) {
+        HRESULT hr = S_OK;
+        if ((u8)req.CompressionFormat == FORMAT_COPY) {
+            if (req.SrcSize != req.DstSize)
+                hr = E_INVALIDARG;
+            else if (!copy_to_pages(s.pages, s.page_offset, s.size, (const u8*)req.SrcBuffer))
+                hr = E_INVALIDARG;
+        } else {
+            u8* tmp = decoder_scratch_room(&d->scatter_dst, req.DstSize);
+            if (!tmp) {
+                hr = E_OUTOFMEMORY;
+            } else {
+                DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST local = req;
+                local.DstBuffer = tmp;
+                hr = decode_format(d, local);
+                if (SUCCEEDED(hr) && !copy_to_pages(s.pages, s.page_offset, s.size, tmp))
+                    hr = E_INVALIDARG;
+            }
+        }
+        scatter_free(s);
+        return hr;
+    }
+    HRESULT hr = decode_format(d, req);
+    if (*(const volatile long*)&g_scatter_other_count == 0)
+        return hr;
     if (!scatter_take(req.DstBuffer, &s))
         return hr;
     if (s.source) { // a large request's last part
@@ -1391,21 +1471,30 @@ static HRESULT decode(Decoder* d, const DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST& r
         whole.DstSize = s.size;
         hr = decode_format(d, whole);
     }
-    if (s.pages && SUCCEEDED(hr) && !copy_pages(s.pages, s.page_offset, s.size, s.staging, true))
+    if (s.pages && SUCCEEDED(hr) && !copy_to_pages(s.pages, s.page_offset, s.size, s.staging))
         hr = E_INVALIDARG;
     scatter_free(s); // the desktop queue is done with its buffers
     return hr;
 }
 
 static DWORD WINAPI decoder_thread(void*) {
-    Decoder decoder = {libdeflate_alloc_decompressor(), {}, {}};
+    Decoder decoder = {libdeflate_alloc_decompressor(), {}, {}, {}};
     if (!decoder.inflater)
         FATAL("out of memory starting a DirectStorage decoder");
     HANDLE event = g_decompression_queue->GetEvent();
     DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST requests[16];
     DSTORAGE_CUSTOM_DECOMPRESSION_RESULT results[16];
     for (;;) {
-        WaitForSingleObject(event, INFINITE);
+        bool has_warm = decoder.packed.size > DECODER_SCRATCH_IDLE_KEEP ||
+                        decoder.unswizzled.size > DECODER_SCRATCH_IDLE_KEEP ||
+                        decoder.scatter_dst.size > DECODER_SCRATCH_IDLE_KEEP;
+        DWORD wait = WaitForSingleObject(event, has_warm ? DECODER_SCRATCH_IDLE_MS : INFINITE);
+        if (wait == WAIT_TIMEOUT) {
+            decoder_scratch_trim(&decoder.packed, DECODER_SCRATCH_IDLE_KEEP);
+            decoder_scratch_trim(&decoder.unswizzled, DECODER_SCRATCH_IDLE_KEEP);
+            decoder_scratch_trim(&decoder.scatter_dst, DECODER_SCRATCH_IDLE_KEEP);
+            continue;
+        }
         for (;;) {
             UINT32 count = 0;
             if (FAILED(g_decompression_queue->GetRequests(ARRAY_COUNT(requests), requests, &count)) ||
@@ -1419,6 +1508,9 @@ static DWORD WINAPI decoder_thread(void*) {
             }
             g_decompression_queue->SetRequestResults(count, results);
         }
+        decoder_scratch_trim(&decoder.packed, DECODER_SCRATCH_HARD_CAP);
+        decoder_scratch_trim(&decoder.unswizzled, DECODER_SCRATCH_HARD_CAP);
+        decoder_scratch_trim(&decoder.scatter_dst, DECODER_SCRATCH_HARD_CAP);
     }
 }
 
