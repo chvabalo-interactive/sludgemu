@@ -119,10 +119,69 @@ void gpu_page_tables_submit_pending(ID3D12CommandQueue* queue);
 // Waits `queue` on the most recent already-submitted page-table work without flushing pending work.
 void gpu_page_tables_wait_submitted(ID3D12CommandQueue* queue);
 
+// Opportunistic consolidation of frame-read page-table tiles. The pool hands tiles of pages the GPU only
+// reads out of heaps of their own (gpu/tile_pool.h), so a heap goes back to D3D12 whole once its tiles are
+// unmapped and freed. `gpu_page_tables_request_pack(heaps)` notes that `heaps` whole frame-read heaps are
+// surplus (0 cancels a pending request); `gpu_page_tables_pack()` then packs at most that many: it moves
+// their tiles into free slots of heaps that stay (GPU copies), remaps every entry that named them, and
+// gives the source tiles back. Ask when the pool reports pressure; pack from a command queue before it
+// takes a GpuPtReader/GpuPtWriter admission. The pack tries download_lock and the page tables' lock
+// exclusively and skips when either is held, when the page tables have pending maps, stale pages or freed
+// tiles, or when their queue or any queue handed work isn't complete; it never waits for a lock or the GPU.
+void gpu_page_tables_request_pack(u32 heaps);
+void gpu_page_tables_pack();
+
+// Reader admission for a submission that only reads title pages: holds download_lock shared, without
+// flushing, so on_taken()'s exclusive writer waits for it. Pair the calls around the submission.
+void gpu_page_tables_read_begin();
+void gpu_page_tables_read_end();
+
+// Reader side of on_taken()'s writer side, around one submission's execute and signal: while a CPU fault
+// copies a taken page back, a submission that may write title pages through the page tables is kept out.
+// `queue` non-null: take that admission and flush the pending preparation (re-arming pages on_taken()
+// gave back since). nullptr: the submission can't write title pages (internal fence-value lists, empty
+// counts), so nothing is held and nothing is flushed. Construct it just before the execute, destroy it
+// just after the signal.
+class GpuPtWriter {
+public:
+    explicit GpuPtWriter(ID3D12CommandQueue* queue);
+    ~GpuPtWriter();
+    GpuPtWriter(const GpuPtWriter&) = delete;
+    GpuPtWriter& operator=(const GpuPtWriter&) = delete;
+
+private:
+    bool held;
+};
+
 // The CPU is about to release GPU work waiting on it (a counter store, a fence signal). Titles fill data
 // after submitting the work that reads it, so what the CPU wrote before the release reaches the GPU's
 // copies first: returns once it has. Call right before signalling the desktop fence.
 void gpu_page_tables_release();
+
+// One contiguous read the mixed translation serves: a run of page-table tiles, or of physical memory's
+// already-open window (see gpu_translate_current_runs).
+struct GpuReadRun {
+    GpuAddress address;
+    u64 bytes;
+    bool page_table;
+};
+
+// The runs [address, address + size) is read through as it is now, when the page tables hold some of it
+// and an open chunk window holds the rest: page-table runs for pages whose frame has a tile, window runs
+// for physical memory the page tables hold no tile of. Only tiles that already exist and windows already
+// open: allocates nothing and changes nothing. On success `runs[0, *count)` covers the whole extent in
+// order, one run per contiguous backing (adjacent pages of one buffer coalesced); every run's buffer is
+// permanent (a page-table segment or a physical chunk's window) and lives for the process, so the caller
+// holds no reference. `*needs_flush` is true when a page-table run may need a flush before GPU reads.
+// Returns false, with `*count` 0 and `*needs_flush` false, when the extent isn't a physical GPU
+// placeholder inside one page-table segment and one memory range, needs more than `capacity` runs, or is
+// not held only in existing tiles and open windows (an alias or stale page falls back to the caller).
+// With `allow_window_only`, an extent held only in already-open windows is also reported (one or more
+// window runs): no page may have a tile anywhere, including through an alias, and every page's entry must
+// be unrouted or a window (nothing stale, empty or pending). `*needs_flush` is then false, since no
+// page-table run needs flushing. The default keeps the mixed-only behavior.
+bool gpu_translate_current_runs(u64 address, u64 size, GpuReadRun* runs, u32 capacity, u32* count,
+                                bool* needs_flush, bool allow_window_only = false);
 
 // Where the GPU reads [address, address + size) as it is now: through the page tables if they hold any
 // of it (GPU work may have written their copy), else through a window over title memory if it is one
@@ -169,9 +228,31 @@ struct PageTableUsage {
     u64 other_tiles; // and of pages of other graphics memory
     u64 unmapped;    // bytes of tiles nothing maps (going back to title memory; GPU-only memory between maps)
     u64 downloads;   // tiles copied back so far because the CPU touched a page GPU work may have written
-    u64 returned;    // tiles copied back so far because nothing mapped them any more
+    u64 returned; // tiles copied back so far because nothing mapped them any more
+    // Take-shadow validation (counted only, never acted on): a frame's lifetime generation changed while
+    // a take waited; the handoff found a tile owned by another key or a write/taken mask disagreement.
+    u64 waits_checked; // waits whose frame generation was revalidated after the wait
+    u64 stale_generations;
+    u64 owner_mismatches;
+    u64 mask_mismatches;
+    // Snapshots (see page_tables.cpp): units holding one (logical, bounded by SNAPSHOT_MAX), those of
+    // them sharing the zero page, the buffers the rest hold, and spare buffers cached for reuse.
+    u64 snapshots;
+    u64 snapshot_zero;
+    u64 snapshot_backing;
+    u64 snapshot_spare;
+    // Pages served as zeros while their placeholder frame has no system memory (see page_tables.cpp):
+    // entries that are PT_ENTRY_LOGICAL_ZERO right now, counted as entries, not unique frames.
+    u64 deferred_zero_pages;
+    u64 promotions; // deferred pages promoted to a tile so far
 };
 void gpu_page_tables_usage(PageTableUsage* out);
+
+#ifdef SLUDGE_ON_TAKEN_TEST
+// --fail-snapshot: drives the real materialization of a shared zero snapshot with its buffer allocation
+// made to fail, so the process must stop at that gate. Returns only if it did not.
+void gpu_page_tables_test_snapshot_oom();
+#endif
 
 // Non-blocking diagnostic dump of GPU page-table submission and fence state (for fatal crash logs).
 void gpu_page_tables_dump();

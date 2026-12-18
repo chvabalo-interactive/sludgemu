@@ -87,6 +87,10 @@ struct SyncStats {
     u64 direct_bytes;
     u64 direct_pt_loads;
     u64 direct_win_loads;
+    u64 served_win_bytes; // window-only spans: bytes read from each run's extent (all runs are windows)
+    u64 mixed_groups;     // detiled groups read from several backings at once (see MixedGroup)
+    u64 mixed_pt_bytes;   // mixed spans: bytes read from page-table runs
+    u64 mixed_win_bytes;  // mixed spans: bytes read from window runs
     u64 placed_skipped;
     u64 recycle_reject_pending;
     u64 recycle_reject_compact;
@@ -755,6 +759,10 @@ static void log_sync_stats(const SyncReportSnapshot& s) {
     u64 d_direct = (a.direct_bytes - b.direct_bytes) >> 20;
     u64 d_dir_pt = a.direct_pt_loads - b.direct_pt_loads;
     u64 d_dir_win = a.direct_win_loads - b.direct_win_loads;
+    u64 d_served_win = a.served_win_bytes - b.served_win_bytes;
+    u64 d_mix_groups = a.mixed_groups - b.mixed_groups;
+    u64 d_mix_pt = a.mixed_pt_bytes - b.mixed_pt_bytes;
+    u64 d_mix_win = a.mixed_win_bytes - b.mixed_win_bytes;
     u64 d_plc_skip = a.placed_skipped - b.placed_skipped;
     u64 d_rec_pend = a.recycle_reject_pending - b.recycle_reject_pending;
     u64 d_rec_comp = a.recycle_reject_compact - b.recycle_reject_compact;
@@ -763,15 +771,19 @@ static void log_sync_stats(const SyncReportSnapshot& s) {
     u64 d_dorm_wake = a.dormant_woken - b.dormant_woken;
     LOG_I("d3d12",
           "texture sync, last %.0f s: batches=%llu (cap=%llu), loads=%llu (res=%llu lin=%llu subs=%llu), "
-          "staged=%llu MiB direct=%llu MiB (dir_pt=%llu dir_win=%llu), plc_skip=%llu pool_rej(pend/comp)=%llu/%llu "
+          "staged=%llu MiB direct=%llu MiB (dir_pt=%llu dir_win=%llu window_only_span=%llu B), "
+          "mixed_detile_groups=%llu mixed_spans(pt=%llu B win=%llu B), "
+          "plc_skip=%llu pool_rej(pend/comp)=%llu/%llu "
           "tiles_lost=%llu dorm=%llu/%llu; "
           "marks_new(add/map/dev/wat/plc/mip/cpu=%llu/%llu/%llu/%llu/%llu/%llu/%llu); "
           "up_rsn(add/map/dev/wat/plc/mip/cpu=%llu/%llu/%llu/%llu/%llu/%llu/%llu)",
           (double)s.ms / 1000.0, (unsigned long long)d_batches, (unsigned long long)d_cap64,
           (unsigned long long)(d_loads + d_lin), (unsigned long long)d_res, (unsigned long long)d_lin,
           (unsigned long long)d_subs, (unsigned long long)d_staged, (unsigned long long)d_direct,
-          (unsigned long long)d_dir_pt, (unsigned long long)d_dir_win, (unsigned long long)d_plc_skip,
-          (unsigned long long)d_rec_pend, (unsigned long long)d_rec_comp, (unsigned long long)d_tiles_lost,
+          (unsigned long long)d_dir_pt, (unsigned long long)d_dir_win, (unsigned long long)d_served_win,
+          (unsigned long long)d_mix_groups, (unsigned long long)d_mix_pt, (unsigned long long)d_mix_win,
+          (unsigned long long)d_plc_skip, (unsigned long long)d_rec_pend,
+          (unsigned long long)d_rec_comp, (unsigned long long)d_tiles_lost,
           (unsigned long long)d_dorm_park, (unsigned long long)d_dorm_wake,
           (unsigned long long)(a.marks_new[TEX_MARK_ADD] - b.marks_new[TEX_MARK_ADD]),
           (unsigned long long)(a.marks_new[TEX_MARK_MAP] - b.marks_new[TEX_MARK_MAP]),
@@ -1965,6 +1977,7 @@ struct SubresourceCopy {
     u64 staged_off; // offset in the staging ring of src_off's bytes, or ~0ull when direct
     u64 src_off;    // its group's aligned start, from the texture's start (detile base counts from here)
     u64 src_len;    // its group's length on the lead copy only; 0 on the rest
+    u32 mixed;      // detiled: its group's MixedGroup index (several backings), else ~0u
 };
 
 // One texture's subresources and where they go in the upload buffer, from `offset` on; with `mapped`
@@ -2020,6 +2033,7 @@ static bool plan_texture(const ConsoleResource* r, const u32* mapped, u64 dirty_
             c.staged_off = ~0ull;
             c.src_off = 0;
             c.src_len = 0;
+            c.mixed = ~0u;
         }
     }
     return true;
@@ -2157,7 +2171,9 @@ struct LinearMipCopy {
     u32 subresource;
     u32 width, height;
     u32 row_pitch;
-    u64 src_offset;
+    u64 src_offset;         // placement offset in `buffer` (or the load's source)
+    u32 dst_y;              // destination Y in texels (non-zero for split run copies)
+    ID3D12Resource* buffer; // per-copy source buffer; null: the load's
 };
 
 struct DirectLinearLoad {
@@ -2204,6 +2220,94 @@ struct LinearPlan {
     bool has_open_window;
     LinearMipSpec mips[1];
 };
+
+// Mixed linear upload planning (plan_copy_from_title_memory): the runs the mixed translation lookup
+// returned, their row partitions, and the resulting copies. Under g_sync.lock.
+static GpuReadRun s_read_runs[TEXTURE_UPLOAD_SOURCES];
+static TxLinearRowRun s_tx_runs[TEXTURE_UPLOAD_SOURCES];
+static TxLinearCopy s_run_copies[TEXTURE_UPLOAD_SOURCES]; // one mip's bands, from index 0
+// A detile group read from several sources at once (gpu_untile_dispatch_mixed): the shader's run
+// cuts and which runs are page-table tiles (the rest are windows), for the upload stats.
+struct MixedGroup {
+    u32 count;
+    u32 pt_mask; // bit i: run i is page-table tiles, else a window
+    GpuUntileRun runs[TX_MIXED_RUNS];
+};
+static_assert(GPU_UNTILE_MIXED_RUNS == TX_MIXED_RUNS, "mixed detile run count");
+static MixedGroup s_mixed_groups[MAX_UPLOADS * 16]; // under g_sync.lock
+static u32 s_mixed_count;                          // under g_sync.lock
+static GpuReadRun s_group_runs[TX_MIXED_RUNS];     // one group's lookup, under g_sync.lock
+
+// Plans a detile group's mixed dispatch: the runs the mixed lookup serves it from (page-table tiles
+// that already exist and windows already open), cut at offsets where the group's element reads never
+// straddle a run (tx_mixed_runs_plan). False when the group must use the whole-span translation
+// instead: no mixed lookup, more than TX_MIXED_RUNS runs, a run whose buffer can't be held for the
+// recorded work, a cut a read would straddle, or an addressing the shader's u32 parameters can't take.
+// Sync lock held.
+static bool plan_mixed_group(const SyncEntry& e, const TxGroup& grp, const TxExtentRef* exts,
+                             const SubresourceCopy* copies, u32* out_index, bool* out_flush) {
+    if (s_mixed_count >= ARRAY_COUNT(s_mixed_groups))
+        return false;
+    u32 run_count = 0;
+    bool needs_flush = false;
+    if (!gpu_translate_current_runs(e.start + grp.off, grp.len, s_group_runs, TX_MIXED_RUNS, &run_count,
+                                    &needs_flush) ||
+        run_count < 2 || run_count > TX_MIXED_RUNS)
+        return false;
+    u64 bytes[TX_MIXED_RUNS] = {};
+    u64 expect = 0;
+    for (u32 i = 0; i < run_count; i++) {
+        const GpuReadRun& rr = s_group_runs[i];
+        // Only permanent buffers: the dispatch's SRVs must stay valid for the recorded work.
+        if (!rr.address.buffer || !rr.address.permanent || !rr.bytes || rr.address.available < rr.bytes ||
+            rr.bytes > grp.len - expect)
+            return false;
+        bytes[i] = rr.bytes;
+        expect += rr.bytes;
+    }
+    if (expect != grp.len)
+        return false;
+    u32 mips = desktop_mips(e.resource);
+    u32 align = 0;
+    for (u32 m = grp.begin; m < grp.end; m++) {
+        const SubresourceCopy& c = copies[exts[m].copy];
+        const ConsoleSubresourceAddressing& a = e.addressing[c.slice * mips + c.mip];
+        // Element reads are 4, 8 or 16 bytes (smaller elements read their enclosing dword); the shader
+        // picks the run before loading, so cuts are aligned to the widest read and every read starts
+        // on a multiple of its own width, keeping each read inside one run. Anything else falls back.
+        u32 need = a.bytes_per_element < 4 ? 4 : a.bytes_per_element;
+        if (need != 4 && need != 8 && need != 16)
+            return false;
+        if (a.base < grp.off || a.base - grp.off > 0xFFFFFFFFull || a.slice_stride > 0xFFFFFFFFull)
+            return false;
+        if ((a.base - grp.off) % need || a.slice_stride % need)
+            return false;
+        if (a.linear && (a.pitch % need || a.slice_pitch % need))
+            return false;
+        if (need > align)
+            align = need;
+    }
+    TxMixedRuns plan;
+    if (!tx_mixed_runs_plan(bytes, run_count, grp.len, align, &plan))
+        return false;
+    // The pipeline is made only for a plan already accepted: a setup failure falls back to the
+    // whole-span translation instead of recording a dispatch with no pipeline behind it.
+    if (!gpu_untile_mixed_ready())
+        return false;
+    MixedGroup& mg = s_mixed_groups[s_mixed_count];
+    mg.count = plan.count;
+    mg.pt_mask = 0;
+    for (u32 i = 0; i < plan.count; i++) {
+        mg.runs[i].source = s_group_runs[i].address.desktop_address;
+        mg.runs[i].end = i + 1 < plan.count ? plan.cut[i] : (u32)grp.len;
+        if (s_group_runs[i].page_table)
+            mg.pt_mask |= 1u << i;
+    }
+    *out_index = s_mixed_count++;
+    if (out_flush)
+        *out_flush = needs_flush;
+    return true;
+}
 
 static void linear_plan_invalidate_mapping(LinearPlan* lp) {
     lp->has_open_window = false;
@@ -2298,17 +2402,29 @@ static LinearPlan* ensure_linear_plan(SyncEntry& e) {
 }
 
 // Plans a linear texture of one array slice to be copied by the GPU straight from title memory through its
-// window (batched later so all direct-linear copies in a submission share pre/post barriers).
+// window (batched later so all direct-linear copies in a submission share pre/post barriers). When GPU
+// work may have written some of its pages, the mixed lookup first splits it across page-table tiles that
+// already exist and windows already open, so one GPU-newer tile doesn't translate (and materialize tiles
+// for) the whole span; and when a full translation fails on scattered frames, already-open windows are
+// copied directly instead (window-only split) rather than staging the texture.
 static bool plan_copy_from_title_memory(SyncEntry& e, u64 size, u32 cur_map_epoch, u32 cur_win_gen,
                                         TextureUploadSources* sources, PtDependency* dependency,
                                         DirectLinearLoad* out, LinearMipCopy* mips_buf, u32 mips_cap,
                                         u32* mips_count, bool* pt_newer_checked_io, bool* pt_has_newer_io,
-                                        u8* fail_reason = nullptr, bool* pt_out = nullptr) {
+                                        u8* fail_reason = nullptr, bool* pt_out = nullptr,
+                                        u64* served_win_bytes = nullptr, u64* mixed_pt_bytes = nullptr,
+                                        u64* mixed_win_bytes = nullptr) {
     auto fail = [&](u8 code) -> bool {
         if (fail_reason)
             *fail_reason = code;
         return false;
     };
+    if (served_win_bytes)
+        *served_win_bytes = 0;
+    if (mixed_pt_bytes)
+        *mixed_pt_bytes = 0;
+    if (mixed_win_bytes)
+        *mixed_win_bytes = 0;
     ConsoleResource* r = e.resource;
     LinearPlan* lp = ensure_linear_plan(e);
     if (!lp)
@@ -2330,38 +2446,142 @@ static bool plan_copy_from_title_memory(SyncEntry& e, u64 size, u32 cur_map_epoc
         }
     };
 
-    if (lp->has_open_window) {
-        bool has_newer = *pt_newer_checked_io ? *pt_has_newer_io
-                                              : gpu_page_tables_any_gpu_newer_tile(r->gpu_address, size);
+    // Whether any tile is newer than title memory, which is what makes the whole-span translation below
+    // materialize a page-table tile for every page. The caller may already know (its no_direct_fail retry
+    // scans once and passes the answer). A window-served range needs the full answer to know the window is
+    // safe; without an open window the answer only decides whether to try the mixed lookup first, and a
+    // newer tile there always has a mapped page-table page, so the cheap any-tiled test stands in for the
+    // full scan (the whole-span translation below scans again when it needs to).
+    bool has_newer = false;
+    if (*pt_newer_checked_io) {
+        has_newer = *pt_has_newer_io;
+    } else if (lp->has_open_window || gpu_page_tables_any_tiled(r->gpu_address, size)) {
+        has_newer = gpu_page_tables_any_gpu_newer_tile(r->gpu_address, size);
         *pt_newer_checked_io = true;
         *pt_has_newer_io = has_newer;
-        if (!has_newer) {
-            if (lp->perm_buffer && cur_win_gen && lp->perm_win_gen == cur_win_gen) {
-                window.buffer = lp->perm_buffer;
-                window.offset = lp->perm_offset;
-                window.available = size;
-                window.permanent = true;
+    }
+    if (lp->has_open_window && !has_newer) {
+        if (lp->perm_buffer && cur_win_gen && lp->perm_win_gen == cur_win_gen) {
+            window.buffer = lp->perm_buffer;
+            window.offset = lp->perm_offset;
+            window.available = size;
+            window.permanent = true;
+            have_window = true;
+        } else if (gpu_window_find(r->gpu_address, &window)) {
+            if (window.available >= size) {
                 have_window = true;
-            } else if (gpu_window_find(r->gpu_address, &window)) {
-                if (window.available >= size) {
-                    have_window = true;
-                    if (window.permanent && cur_win_gen &&
-                        map_epoch_now() == cur_map_epoch &&
-                        gpu_window_generation() == cur_win_gen) {
-                        lp->perm_buffer = window.buffer;
-                        lp->perm_offset = window.offset;
-                        lp->perm_win_gen = cur_win_gen;
-                    }
-                } else {
-                    release_win();
+                if (window.permanent && cur_win_gen &&
+                    map_epoch_now() == cur_map_epoch &&
+                    gpu_window_generation() == cur_win_gen) {
+                    lp->perm_buffer = window.buffer;
+                    lp->perm_offset = window.offset;
+                    lp->perm_win_gen = cur_win_gen;
                 }
+            } else {
+                release_win();
             }
         }
     }
+
+    bool unrestricted = unrestricted_copy_pitch();
+    // Split direct copies: the run lookup serves copies straight from each run's permanent buffer, so
+    // no copy spans a backing boundary. With window_only the lookup also accepts a span held only in
+    // already-open windows, where a full direct translation fails on scattered frames; the runs it
+    // returns are still classified by their own type below. Layouts whose rows cross a run, or whose
+    // copies don't fit the batch, fall through to the whole-span path below.
+    auto try_runs = [&](bool window_only) -> bool {
+        u32 run_count = 0;
+        bool run_flush = false;
+        u32 copies_cap = mips_cap - *mips_count;
+        // The run buffers are permanent (checked below), so only the destination needs a reference;
+        // reserve room for it and the batch's ring buffers like the whole-span path does.
+        if (!copies_cap || sources->count + 2 >= TEXTURE_UPLOAD_SOURCES ||
+            !gpu_translate_current_runs(r->gpu_address, size, s_read_runs, ARRAY_COUNT(s_read_runs),
+                                       &run_count, &run_flush, window_only) ||
+            !run_count || run_count > ARRAY_COUNT(s_read_runs))
+            return false;
+        u64 expect = 0;
+        bool runs_ok = true;
+        u64 pt_bytes = 0, win_bytes_total = 0;
+        for (u32 i = 0; i < run_count; i++) {
+            const GpuReadRun& rr = s_read_runs[i];
+            if (!rr.address.buffer || !rr.address.permanent || !rr.bytes ||
+                rr.address.available < rr.bytes || rr.bytes > size - expect) {
+                runs_ok = false;
+                break;
+            }
+            s_tx_runs[i] = {expect, rr.bytes, rr.address.offset};
+            if (rr.page_table)
+                pt_bytes += rr.bytes;
+            else
+                win_bytes_total += rr.bytes;
+            expect += rr.bytes;
+        }
+        u32 total = 0;
+        bool any_pt = false;
+        ID3D12Resource* first_buf = nullptr;
+        for (u32 k = 0; runs_ok && k < num_mips; k++) {
+            const LinearMipSpec& ms = lp->mips[k];
+            u32 room = copies_cap - total;
+            u32 mcap = room < run_count ? room : run_count; // one mip has at most run_count bands
+            u32 n = 0;
+            if (!mcap || !tx_linear_plan_rows(s_tx_runs, run_count, ms.src_offset, ms.src_pitch,
+                                              ms.row_bytes, ms.block_rows, unrestricted, s_run_copies,
+                                              mcap, &n)) {
+                runs_ok = false;
+                break;
+            }
+            for (u32 c = 0; c < n; c++) {
+                const TxLinearCopy& rc = s_run_copies[c];
+                const GpuReadRun& rr = s_read_runs[rc.run];
+                if (!first_buf)
+                    first_buf = rr.address.buffer;
+                mips_buf[*mips_count + total + c] = {
+                    ms.subresource, ms.width, rc.rows * lp->block_height, ms.src_pitch, rc.place,
+                    rc.y0 * lp->block_height, rr.address.buffer};
+                if (rr.page_table)
+                    any_pt = true;
+            }
+            total += n;
+        }
+        if (!runs_ok || expect != size || !total)
+            return false;
+        u64 unused;
+        ID3D12Resource* texture = console_resource_desktop(r, &unused, GPU_READ);
+        if (!texture)
+            return false;
+        keep_source(sources, texture);
+        if (any_pt)
+            note_pt_source(dependency, run_flush);
+        if (pt_out)
+            *pt_out = any_pt; // stats count on Close success, not at plan time (see rollback)
+        // Classify by the runs actually returned: a span served only by windows is a window-only
+        // span; any page-table run makes it mixed. Lengths are each run's extent in the span.
+        if (pt_bytes == 0) {
+            if (served_win_bytes)
+                *served_win_bytes = win_bytes_total;
+        } else {
+            if (mixed_pt_bytes)
+                *mixed_pt_bytes = pt_bytes;
+            if (mixed_win_bytes)
+                *mixed_win_bytes = win_bytes_total;
+        }
+        *out = {texture, first_buf, lp->desktop_fmt, *mips_count, total};
+        *mips_count += total;
+        return true;
+    };
+
+    if (!have_window && has_newer && try_runs(false))
+        return true;
+
     if (!have_window) {
         if (!gpu_translate_current(r->gpu_address, size, &window, &is_pt, false, &pt_needs_flush)) {
             lp->has_open_window = false;
             lp->perm_buffer = nullptr;
+            // Scattered frames: already-open windows can still be copied directly, one band per
+            // window run, instead of staging the whole texture.
+            if (try_runs(true))
+                return true;
             return fail(4); // not one block of memory for the GPU
         }
         if (!is_pt && cur_map_epoch && cur_win_gen &&
@@ -2382,7 +2602,7 @@ static bool plan_copy_from_title_memory(SyncEntry& e, u64 size, u32 cur_map_epoc
         }
     }
 
-    if (!unrestricted_copy_pitch()) {
+    if (!unrestricted) {
         for (u32 k = 0; k < num_mips; k++) {
             u64 at = window.offset + lp->mips[k].src_offset;
             if ((at % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT) != 0) {
@@ -2523,6 +2743,7 @@ static bool plan_staged_linear(SyncEntry& e, u64 dirty_strips, SubresourceCopy* 
         c.src_pitch = ms.src_pitch;
         c.row_bytes = ms.row_bytes;
         c.block_rows = ms.block_rows;
+        c.mixed = ~0u;
         off += c.slice_pitch;
     }
     *count = n;
@@ -2574,10 +2795,11 @@ static void emit_direct_linear_copies(ID3D12GraphicsCommandList8* list, const Di
                 const LinearMipCopy& mc = mips[ld.first + k];
                 D3D12_TEXTURE_COPY_LOCATION dst = {ld.texture, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
                 dst.SubresourceIndex = mc.subresource;
-                D3D12_TEXTURE_COPY_LOCATION src = {ld.src_buffer, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+                D3D12_TEXTURE_COPY_LOCATION src = {mc.buffer ? mc.buffer : ld.src_buffer,
+                                                   D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
                 src.PlacedFootprint.Offset = mc.src_offset;
                 src.PlacedFootprint.Footprint = {ld.format, mc.width, mc.height, 1, mc.row_pitch};
-                list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+                list->CopyTextureRegion(&dst, 0, mc.dst_y, 0, &src, nullptr);
             }
         }
 
@@ -2603,10 +2825,11 @@ static void emit_direct_linear_copies(ID3D12GraphicsCommandList8* list, const Di
                 const LinearMipCopy& mc = mips[ld.first + k];
                 D3D12_TEXTURE_COPY_LOCATION dst = {ld.texture, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
                 dst.SubresourceIndex = mc.subresource;
-                D3D12_TEXTURE_COPY_LOCATION src = {ld.src_buffer, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+                D3D12_TEXTURE_COPY_LOCATION src = {mc.buffer ? mc.buffer : ld.src_buffer,
+                                                   D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
                 src.PlacedFootprint.Offset = mc.src_offset;
                 src.PlacedFootprint.Footprint = {ld.format, mc.width, mc.height, 1, mc.row_pitch};
-                list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+                list->CopyTextureRegion(&dst, 0, mc.dst_y, 0, &src, nullptr);
             }
             texture_barrier(list, ld.texture, false, dedicated_queue);
         }
@@ -2846,7 +3069,8 @@ static void free_tiles(TextureTiles* t) {
         return;
     for (u32 i = 0; i < t->group_count; i++)
         if (t->group_flags[i] & TILE_GROUP_MAPPED)
-            gpu_tiles_free(t->tmpl->groups[i].count, &t->tiles[t->tmpl->groups[i].first]);
+            gpu_tiles_free(GPU_TILE_DOMAIN_TEXTURE, t->tmpl->groups[i].count,
+                           &t->tiles[t->tmpl->groups[i].first]);
     if (t->tmpl_owned)
         free((void*)t->tmpl);
     free(t);
@@ -3076,19 +3300,50 @@ static void add_group(ID3D12Resource* texture, TileBatch* b, ID3D12Heap* heap, c
     }
 }
 
+#ifdef SLUDGE_ON_TAKEN_TEST
+// Test-only injection (single-thread child): the allocation that fails next: 1 pending-unmap list,
+// 2 its tile array, 3 a group's texture tiles.
+static int g_test_oom_at = 0;
+#endif
+
+static void* sync_realloc(void* p, usize bytes, int at) {
+#ifdef SLUDGE_ON_TAKEN_TEST
+    if (g_test_oom_at == at)
+        return nullptr;
+#else
+    (void)at;
+#endif
+    return realloc(p, bytes);
+}
+
+// A group is mapped whole or not at all: leaving it unmapped would show zeros without telling anyone,
+// and a submission has no error channel.
+static void required_tiles(u32 count, u64 start, u32* tiles) {
+    if (count > TILE_BATCH)
+        FATAL("a tile group of %u tiles at 0x%llx exceeds one mapping batch (%u)", count, start,
+              (u32)TILE_BATCH);
+    bool oom = false;
+#ifdef SLUDGE_ON_TAKEN_TEST
+    oom = g_test_oom_at == 3;
+#endif
+    if (oom || !gpu_tiles_alloc(GPU_TILE_DOMAIN_TEXTURE, count, tiles))
+        FATAL("out of video memory mapping %u tiles for the texture at 0x%llx", count, start);
+}
+
 // A group whose title memory went away: the title orders such changes (ClearPageMappings,
 // CopyPageMappings) after its earlier work, which may still sample the texture there. So its tiles stay
 // mapped until the work counted until now (`point`, one per texture update) finished, and are unmapped
 // then (issue_unmaps), on the tile queue like every mapping change: the tile queue itself never waits for
 // title queues. Later work reads the old texels meanwhile, where the console would read memory the title
-// no longer uses. False if there was no memory to note it (the caller unmaps it now). Sync lock held.
-static bool defer_unmap(ID3D12Resource* texture, const TileGroupTemplate& g, const u32* tiles,
+// no longer uses. Sync lock held. Stops the process if the bookkeeping runs out of memory: unmapping now
+// would let that work read zeros, and there is no error channel on a submission.
+static void defer_unmap(ID3D12Resource* texture, const TileGroupTemplate& g, const u32* tiles,
                         const GpuRetirePoint& point) {
     if ((u32)g_sync.pending_count == g_sync.pending_capacity) {
         u32 capacity = g_sync.pending_capacity ? g_sync.pending_capacity * 2 : 64;
-        PendingUnmap* grown = (PendingUnmap*)realloc(g_sync.pending, capacity * sizeof(PendingUnmap));
+        PendingUnmap* grown = (PendingUnmap*)sync_realloc(g_sync.pending, capacity * sizeof(PendingUnmap), 1);
         if (!grown)
-            return false;
+            FATAL("out of memory deferring the unmapping of texture tiles at 0x%llx", g.source);
         g_sync.pending = grown;
         g_sync.pending_capacity = capacity;
     }
@@ -3096,9 +3351,9 @@ static bool defer_unmap(ID3D12Resource* texture, const TileGroupTemplate& g, con
         u32 capacity = g_sync.pending_tiles_capacity ? g_sync.pending_tiles_capacity : 256;
         while (capacity < g_sync.pending_tiles_count + g.count)
             capacity *= 2;
-        u32* grown = (u32*)realloc(g_sync.pending_tiles, capacity * sizeof(u32));
+        u32* grown = (u32*)sync_realloc(g_sync.pending_tiles, capacity * sizeof(u32), 2);
         if (!grown)
-            return false;
+            FATAL("out of memory deferring the unmapping of %u texture tiles", g.count);
         g_sync.pending_tiles = grown;
         g_sync.pending_tiles_capacity = capacity;
     }
@@ -3113,8 +3368,25 @@ static bool defer_unmap(ID3D12Resource* texture, const TileGroupTemplate& g, con
     memcpy(g_sync.pending_tiles + p.first, tiles, g.count * sizeof(u32));
     g_sync.pending_tiles_count += g.count;
     g_sync.pending_count = g_sync.pending_count + 1;
-    return true;
 }
+
+#ifdef SLUDGE_ON_TAKEN_TEST
+// Test-only entry point (the on_taken test's child modes): drives the required allocation named by `at`
+// in an empty state, so its FATAL is reached and checked from a child process. Never returns.
+void test_texture_oom(int at) {
+    g_test_oom_at = at;
+    if (at == 3) {
+        u32 tiles[1] = {0};
+        required_tiles(1, 0, tiles);
+        return;
+    }
+    TileGroupTemplate g = {};
+    g.count = 1;
+    u32 tiles[1] = {0};
+    GpuRetirePoint point = {};
+    defer_unmap(nullptr, g, tiles, point); // stops at the injected realloc before the texture is used
+}
+#endif
 
 // A group with an unmapping pending is mapped again: it takes its old tiles back, which the GPU still maps
 // it to, so work that may still run keeps reading them, and the upload refills them in queue order. The
@@ -3230,11 +3502,9 @@ static bool bitmap_all_set(const u64* bm, u64 lo, u64 hi) {
 static bool update_tiles(TextureUploadSources* sources, SyncEntry& e, ID3D12Resource* texture,
                          bool all_mapped, bool any_mapped, const u64* mapped_bm = nullptr,
                          u64 bm_base_page = 0, u64 bm_pages = 0, u64* newly_mapped_subs = nullptr,
-                         bool* alloc_failed = nullptr, bool unmap_only = false) {
+                         bool unmap_only = false) {
     if (newly_mapped_subs)
         *newly_mapped_subs = 0;
-    if (alloc_failed)
-        *alloc_failed = false;
     if (!unmap_only)
         e.map_pending = false; // this pass fully syncs group mapped state
     TextureTiles* t = e.tiles;
@@ -3276,11 +3546,10 @@ static bool update_tiles(TextureUploadSources* sources, SyncEntry& e, ID3D12Reso
                 if ((gf & TILE_GROUP_UNMAP_PENDING) && take_back_unmap(texture, g, gf, tiles)) {
                     // mapped to them still: no change
                 } else {
-                    if (g.count > TILE_BATCH || !gpu_tiles_alloc_class(g.count, tiles, GPU_TILE_TEXTURE)) {
-                        if (alloc_failed)
-                            *alloc_failed = true;
-                        continue; // without VRAM its texels read zero (the pool logged why)
-                    }
+                    // A group is mapped whole or not at all: leaving it unmapped would show zeros (and
+                    // skip the load of that part) without telling anyone. There is no error channel on
+                    // a submission.
+                    required_tiles(g.count, e.start, tiles);
                     add_group(texture, &s_map_batch, gpu_tile_heap(tiles[0]), g, tiles);
                 }
                 gf |= TILE_GROUP_MAPPED;
@@ -3289,14 +3558,8 @@ static bool update_tiles(TextureUploadSources* sources, SyncEntry& e, ID3D12Reso
                     gpu_retire_point(&point);
                     point_taken = true;
                 }
-                if (defer_unmap(texture, g, tiles, point)) {
-                    gf |= TILE_GROUP_UNMAP_PENDING;
-                } else {
-                    LOG_E_ONCE("d3d12", "out of memory deferring tile unmappings; work still running may "
-                                        "read zeros from such textures");
-                    add_group(texture, &s_unmap_batch, nullptr, g, tiles);
-                    add_freed(tiles, g.count); // mapped until the unmapping runs
-                }
+                defer_unmap(texture, g, tiles, point);
+                gf |= TILE_GROUP_UNMAP_PENDING;
                 for (u32 k = 0; k < g.count; k++)
                     tiles[k] = GPU_NO_TILE;
                 gf &= (u8)~TILE_GROUP_MAPPED;
@@ -3312,7 +3575,6 @@ static bool update_tiles(TextureUploadSources* sources, SyncEntry& e, ID3D12Reso
     if (e.tiled_idx != 0xFFFFFFFFu)
         g_sync.tiled_heap_masks[e.tiled_idx] = heap_mask;
     flush_tiles(texture, &s_map_batch);
-    flush_tiles(texture, &s_unmap_batch);
     if (changed)
         keep_source(sources, texture); // room was checked before
     return any;
@@ -3442,7 +3704,7 @@ static void unmap_removed() {
 static void finish_tile_changes_locked() {
     g_sync.tiles_changed = false;
     u32 freed_n = g_sync.freed_count;
-    gpu_tiles_free(freed_n, g_sync.freed);
+    gpu_tiles_free(GPU_TILE_DOMAIN_TEXTURE, freed_n, g_sync.freed);
     g_sync.freed_count = 0;
     if (freed_n)
         gpu_tiles_reclaim();
@@ -3587,6 +3849,10 @@ struct TextureUploadRollback {
         u32 subresources;
         u64 staged_bytes;
         u64 direct_bytes;
+        u64 served_win_bytes; // window-only spans: bytes read from each run's extent
+        u32 mixed_groups;     // detiled: groups read from several backings at once
+        u64 mixed_pt_bytes;   // mixed spans: bytes read from page-table runs
+        u64 mixed_win_bytes;  // mixed spans: bytes read from window runs
     };
     Entry entries[TEXTURE_UPLOAD_SOURCES];
     u32 count;
@@ -3600,7 +3866,9 @@ static TextureUploadRollback s_rollback;
 // `sources` (plan_copy_from_title_memory / the load paths), and entries are per-resource.
 static void rollback_append(TextureUploadRollback* rollback, SyncEntry& e, u64 dirty_strips,
                             u64 dirty_subs, const Load* ld = nullptr, bool direct_pt = false,
-                            u64 staged_bytes = 0, u64 direct_bytes = 0, bool wake_urgent = false) {
+                            u64 staged_bytes = 0, u64 direct_bytes = 0, bool wake_urgent = false,
+                            u64 served_win_bytes = 0, u32 mixed_groups = 0, u64 mixed_pt_bytes = 0,
+                            u64 mixed_win_bytes = 0) {
     if (!rollback)
         return;
     if (rollback->count >= TEXTURE_UPLOAD_SOURCES) {
@@ -3629,6 +3897,10 @@ static void rollback_append(TextureUploadRollback* rollback, SyncEntry& e, u64 d
         rec.pt_source = direct_pt;
     }
     rec.wake_urgent = ld ? ld->wake_urgent : wake_urgent;
+    rec.served_win_bytes = served_win_bytes;
+    rec.mixed_groups = mixed_groups;
+    rec.mixed_pt_bytes = mixed_pt_bytes;
+    rec.mixed_win_bytes = mixed_win_bytes;
     rollback->entries[rollback->count++] = rec;
 }
 
@@ -3665,6 +3937,8 @@ static void apply_recorded_stats_locked(const TextureUploadRollback* rollback) {
     u32 loads = 0;
     for (u32 i = 0; i != rollback->count; i++) {
         const TextureUploadRollback::Entry& rec = rollback->entries[i];
+        g_sync.stats.mixed_pt_bytes += rec.mixed_pt_bytes;
+        g_sync.stats.mixed_win_bytes += rec.mixed_win_bytes;
         if (rec.load) {
             loads++;
             if (rec.linear_direct)
@@ -3676,6 +3950,7 @@ static void apply_recorded_stats_locked(const TextureUploadRollback* rollback) {
                 g_sync.stats.reserved_loads++;
             g_sync.stats.staged_bytes += rec.staged_bytes;
             g_sync.stats.direct_bytes += rec.direct_bytes;
+            g_sync.stats.mixed_groups += rec.mixed_groups;
             if (rec.pt_source)
                 g_sync.stats.direct_pt_loads++;
             if (rec.win_source)
@@ -3684,6 +3959,7 @@ static void apply_recorded_stats_locked(const TextureUploadRollback* rollback) {
                 InterlockedIncrement(&g_sync.zero_filled);
         } else {
             g_sync.stats.linear_copied++;
+            g_sync.stats.served_win_bytes += rec.served_win_bytes;
             if (rec.pt_source)
                 g_sync.stats.direct_pt_loads++;
             else
@@ -3858,7 +4134,7 @@ static void compact_abort_pending() {
         gpu_retire(g_sync.compact_batch[i].tex);
     }
     if (g_sync.compact_new_tiles_n)
-        gpu_tiles_free(g_sync.compact_new_tiles_n, g_sync.compact_new_tiles);
+        gpu_tiles_free(GPU_TILE_DOMAIN_TEXTURE, g_sync.compact_new_tiles_n, g_sync.compact_new_tiles);
     compact_clear_pending();
     gpu_tiles_reclaim();
 }
@@ -3936,7 +4212,7 @@ static u64 compact_execute_pending() {
         gpu_retire(g_sync.compact_batch[i].tex);
     }
     if (g_sync.compact_new_tiles_n)
-        gpu_tiles_free(g_sync.compact_new_tiles_n, g_sync.compact_old_tiles);
+        gpu_tiles_free(GPU_TILE_DOMAIN_TEXTURE, g_sync.compact_new_tiles_n, g_sync.compact_old_tiles);
     compact_clear_pending();
     gpu_tiles_reclaim();
     return remap_num;
@@ -4054,7 +4330,8 @@ static u64 compact_draining_tiles_locked() {
                     LOG_E("d3d12",
                           "texture compaction: cannot create a clone texture (0x%08lx); batch skipped",
                           (unsigned long)hr);
-                gpu_tiles_free(new_tiles_n - first_tile, &g_sync.compact_new_tiles[first_tile]);
+                gpu_tiles_free(GPU_TILE_DOMAIN_TEXTURE, new_tiles_n - first_tile,
+                               &g_sync.compact_new_tiles[first_tile]);
                 moved_n = first_group;
                 new_tiles_n = first_tile;
                 break;
@@ -4086,7 +4363,8 @@ static u64 compact_draining_tiles_locked() {
                 submit_tile_changes();
                 GpuRetirePoint point;
                 gpu_retire_point(&point);
-                gpu_tiles_free(new_tiles_n - first_tile, &g_sync.compact_new_tiles[first_tile]);
+                gpu_tiles_free(GPU_TILE_DOMAIN_TEXTURE, new_tiles_n - first_tile,
+                               &g_sync.compact_new_tiles[first_tile]);
                 console_reserved_texture_retire(tmp, point);
                 gpu_retire(tex);
                 moved_n = first_group;
@@ -4224,6 +4502,36 @@ bool texture_sync_record(u32 slot, u64* number, ID3D12GraphicsCommandList8* list
     return recorded;
 }
 
+bool texture_sync_tile_usage(GpuTilePoolStats* pool, u64* deferred_bytes) {
+    u64 deferred = 0;
+    AcquireSRWLockShared(&g_sync.lock);
+    for (long i = 0; i < g_sync.pending_count; i++) {
+        const PendingUnmap& p = g_sync.pending[i];
+        // Cancelled ones were mapped again (live again); issued ones are already on their way to the pool.
+        if (!p.cancelled && !p.issued)
+            deferred += p.count;
+    }
+    // Under the sync lock so the sample sees these tiles in `used`: they are unmapped but not handed back.
+    gpu_tiles_pool_stats(pool);
+    // Tiles unmapped on the tile queue wait here for the submission that unmaps them to be counted, then
+    // they go to the pool as pending frees. In `used` either way, so count them as pending, not as live:
+    // the pool still has them in `live` until the deferred free is enqueued, so move them there too.
+    // The pool snapshot and `freed_count` are read under different locks, so a race can only undercount
+    // live here; the consistency check then reports the sample unavailable rather than a wrapped figure.
+    u32 waiting = g_sync.freed_count;
+    bool valid = waiting <= pool->live[GPU_TILE_DOMAIN_TEXTURE];
+    if (valid) {
+        pool->live[GPU_TILE_DOMAIN_TEXTURE] -= waiting;
+        pool->pending_free[GPU_TILE_TEXTURE] += waiting;
+    }
+    ReleaseSRWLockShared(&g_sync.lock);
+    if (deferred_bytes)
+        *deferred_bytes = deferred * GPU_TILE_SIZE;
+    // A count the pool's sample cannot cover (the snapshot and `freed_count` were read under different
+    // locks, or the pool is inconsistent) is reported as invalid, never folded into clamped stats.
+    return valid;
+}
+
 bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, GpuListPool* lists,
                          TextureUploadSources* sources, GpuRing* scratch, GpuRing* staging,
                          bool* all_drained, bool* more) {
@@ -4303,19 +4611,28 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, GpuLi
     // one gpu_queue_execute counts both queued UpdateTileMappings and the upload list together.
     bool on_tile_queue = queue == g_sync.tile_queue;
     if (recorded || sources->count || (on_tile_queue && g_sync.tiles_changed)) {
-        if (recorded) {
-            if (dependency == PtDependency::Flush) {
-                u64 pt0 = prof ? prof_now_qpc() : 0;
-                gpu_page_tables_submit_polled(queue);
-                if (prof)
-                    prof_record(PROF_UPLOADS_PT_SUBMIT, prof_qpc_to_us(prof_now_qpc() - pt0), 0, "d3d12",
-                                "UploadsPTSubmit");
-            } else if (dependency == PtDependency::Wait) {
-                gpu_page_tables_wait_submitted(queue);
-            }
+        // Uploads that read title memory through the page tables hold the remap admission from the final
+        // wait through the execute: a frame-read heap pack can't move their tiles meanwhile. The flush
+        // below is preparation (polling, locks, CPU reads) and stays outside the admission; the wait it
+        // performed is repeated inside, since a remap may have been submitted since.
+        bool read_pt = recorded && dependency != PtDependency::None;
+        if (recorded && dependency == PtDependency::Flush) {
+            u64 pt0 = prof ? prof_now_qpc() : 0;
+            gpu_page_tables_submit_polled(queue);
+            if (prof)
+                prof_record(PROF_UPLOADS_PT_SUBMIT, prof_qpc_to_us(prof_now_qpc() - pt0), 0, "d3d12",
+                            "UploadsPTSubmit");
         }
         ID3D12CommandList* cmd_lists[1] = {list};
-        u64 exec_num = gpu_queue_execute(queue, slot, recorded ? 1 : 0, cmd_lists);
+        u64 exec_num;
+        if (read_pt) {
+            gpu_page_tables_read_begin();
+            gpu_page_tables_wait_submitted(queue);
+            exec_num = gpu_queue_execute(queue, slot, 1, cmd_lists);
+            gpu_page_tables_read_end();
+        } else {
+            exec_num = gpu_queue_execute(queue, slot, recorded ? 1 : 0, cmd_lists);
+        }
         *number = exec_num;
         if (recorded)
             gpu_list_pool_submitted(lists, acq.entry, exec_num);
@@ -4373,6 +4690,7 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
         *hit_limit = false;
     if (rollback)
         rollback->count = 0;
+    s_mixed_count = 0; // MixedGroup indices live only in this recording
     watch_dedup_begin_locked();
     bool prof = prof_enabled();
     u64 r0 = prof ? prof_now_qpc() : 0;
@@ -4419,7 +4737,7 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
                 u64 t0 = prof ? prof_now_qpc() : 0;
                 update_tiles(sources, e, e.resource->texture, false,
                              mem_any_mapped((const void*)e.start, e.end - e.start), nullptr, 0, 0, nullptr,
-                             nullptr, true);
+                             true);
                 e.map_pending = false;
                 e.tiles_dirty = true;
                 e.tiles_all_mapped = false;
@@ -4497,12 +4815,15 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
         if (mapped && e.linear) {
             u32 cur_win_gen = gpu_window_generation();
             bool skip_direct = false;
-            if (!e.resource->reserved &&
-                (e.no_direct_fail == 7 || (e.no_direct_fail == 8 && e.no_direct_win_gen == cur_win_gen))) {
+            // A cached direct failure is retried when the window generation changes: newly open
+            // windows can serve the range through the window-only run split (scattered frames and a
+            // closed physical chunk alike), so only the same generation keeps the skip.
+            if (!e.resource->reserved && e.no_direct_fail && e.no_direct_win_gen == cur_win_gen) {
                 pt_newer_checked = true;
                 pt_has_newer = gpu_page_tables_any_gpu_newer_tile(e.start, e_size);
                 if (!pt_has_newer) {
                     dir_fail = e.no_direct_fail;
+                    e.no_direct_win_gen = cur_win_gen;
                     skip_direct = true;
                 } else {
                     e.no_direct_fail = 0;
@@ -4521,10 +4842,12 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
                 }
                 u32 saved_mip_count = direct_linear_mip_count;
                 bool direct_pt = false;
+                u64 direct_win_bytes = 0, direct_mixed_pt = 0, direct_mixed_win = 0;
                 if (plan_copy_from_title_memory(e, e_size, cur_map_epoch, cur_win_gen, sources, dependency,
                                                 &direct_linear[direct_linear_count], s_linear_mips,
                                                 ARRAY_COUNT(s_linear_mips), &direct_linear_mip_count,
-                                                &pt_newer_checked, &pt_has_newer, &dir_fail, &direct_pt)) {
+                                                &pt_newer_checked, &pt_has_newer, &dir_fail, &direct_pt,
+                                                &direct_win_bytes, &direct_mixed_pt, &direct_mixed_win)) {
                     if (!upload_list_get(acq)) {
                         direct_linear_mip_count = saved_mip_count;
                         if (hit_limit)
@@ -4545,7 +4868,8 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
                     push_entry_watches(e, entry_dirty_strips, &watch_count, &strip_watch_count);
                     clear_entry_dirty_locked(e);
                     rollback_append(rollback, e, entry_dirty_strips, entry_dirty_subs, nullptr,
-                                    direct_pt, 0, 0, entry_wake_urgent);
+                                    direct_pt, 0, 0, entry_wake_urgent, direct_win_bytes, 0,
+                                    direct_mixed_pt, direct_mixed_win);
                     e.loaded = true;
                     update_resource_sync_state_locked(e);
                     copied = true;
@@ -4669,12 +4993,11 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
                     tiles_ok = e.tiles_any_mapped;
                 } else {
                     u64 newly_mapped = 0;
-                    bool alloc_failed = false;
                     tiles_ok = update_tiles(sources, e, texture, mapped, any_mapped, bm_ptr, bm_base,
-                                            bm_pages, &newly_mapped, &alloc_failed);
+                                            bm_pages, &newly_mapped);
                     entry_dirty_subs |= newly_mapped;
-                    e.tiles_all_mapped = !alloc_failed && mapped;
-                    e.tiles_dirty = alloc_failed || (!bm_ptr && !mapped);
+                    e.tiles_all_mapped = mapped;
+                    e.tiles_dirty = !bm_ptr && !mapped;
                     if (!e.tiles_dirty && bm_ptr && !e.tiles_all_mapped)
                         memcpy(e.tiles->coverage, bm_ptr, coverage_bytes);
                     e.tiles_any_mapped = tiles_ok;
@@ -4737,8 +5060,19 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
         while (tx_next_group(s_extents, count, &pos, &grp)) {
             GpuAddress w = {};
             bool is_pt = false, pt_needs_flush = false, tok = false, keep_ok = false;
-            if (any_mapped)
-                tok = gpu_translate_current(e.start + grp.off, grp.len, &w, &is_pt, true, &pt_needs_flush);
+            u32 mixed_index = ~0u;
+            if (any_mapped) {
+                // One GPU-newer tile forces the whole-span translation below to materialize tiles for
+                // every page of the group, untouched neighbours included. Where the newer pages already
+                // sit in tiles that exist and the rest is already open windows, read each backing as it
+                // is instead (mixed detile); anything else falls through to the whole-span path.
+                if (gpu_page_tables_any_tiled(e.start + grp.off, grp.len))
+                    plan_mixed_group(e, grp, s_extents, &s_copies[copy_count], &mixed_index,
+                                     &pt_needs_flush);
+                if (mixed_index == ~0u)
+                    tok = gpu_translate_current(e.start + grp.off, grp.len, &w, &is_pt, true,
+                                                &pt_needs_flush);
+            }
             if (tok && !w.permanent) {
                 // Permanent translations need no held reference. A window's is held in sources
                 // (its own released here), only while the two ring slots taken at batch end stay
@@ -4747,6 +5081,15 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
                 w.buffer->Release();
             }
             u64 group_addr = 0, group_staged = ~0ull;
+            if (mixed_index != ~0u) {
+                const MixedGroup& mg = s_mixed_groups[mixed_index];
+                if (mg.pt_mask) {
+                    used_pt_local = true;
+                    note_pt_source(dependency, pt_needs_flush);
+                }
+                if (mg.pt_mask != (1u << mg.count) - 1)
+                    used_win_local = true;
+            } else
             switch (tx_source_kind(tok, is_pt, w.permanent, keep_ok)) {
             case TX_SRC_PT_DIRECT:
                 group_addr = w.desktop_address;
@@ -4770,6 +5113,7 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
                 c.src_addr = group_addr;
                 c.staged_off = group_staged;
                 c.src_len = s_extents[m].copy == grp.lead_copy ? grp.len : 0;
+                c.mixed = mixed_index;
             }
         }
         if (prof)
@@ -4849,12 +5193,31 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
         update_resource_sync_state_locked(*ld.entry);
         u64 ld_staged_bytes = 0;
         u64 ld_direct_bytes = 0;
+        u32 ld_mixed_groups = 0;
+        u64 ld_mixed_pt = 0, ld_mixed_win = 0;
         if (ld.linear_direct) {
             ld_staged_bytes = ld.lin_bytes;
         } else {
             // Group leads carry the group length: each staged or direct run is counted once.
             for (u32 k = 0; k < ld.count; k++) {
                 const SubresourceCopy& c = s_copies[ld.first + k];
+                if (c.mixed != ~0u) {
+                    // A mixed group is read in place (no staging, no whole-span translation): count
+                    // its bytes per backing once, on its lead.
+                    if (c.src_len) {
+                        const MixedGroup& mg = s_mixed_groups[c.mixed];
+                        ld_mixed_groups++;
+                        for (u32 i = 0; i < mg.count; i++) {
+                            u64 run_bytes = mg.runs[i].end - (i ? mg.runs[i - 1].end : 0);
+                            if (mg.pt_mask & (1u << i))
+                                ld_mixed_pt += run_bytes;
+                            else
+                                ld_mixed_win += run_bytes;
+                        }
+                        ld_direct_bytes += c.src_len; // mixed reads are direct, not staged
+                    }
+                    continue;
+                }
                 if (!c.src_len)
                     continue;
                 if (c.src_addr) {
@@ -4865,7 +5228,8 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
             }
         }
         rollback_append(rollback, *ld.entry, ld.dirty_strips, ld.dirty_subs, &ld, false,
-                        ld_staged_bytes, ld_direct_bytes);
+                        ld_staged_bytes, ld_direct_bytes, false, 0, ld_mixed_groups, ld_mixed_pt,
+                        ld_mixed_win);
         note_hot_up_locked(*ld.entry, ld_staged_bytes, ld.dir_fail);
     }
     if (total)
@@ -4912,6 +5276,7 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
                         D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
         if (gpu_untile_begin(list)) {
             u64 bound_source = 0;
+            bool mixed_bound = false;
             for (u32 l = 0; l < load_count; l++) {
                 const Load& ld = loads[l];
                 if (ld.linear_direct)
@@ -4920,9 +5285,30 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
                 for (u32 k = 0; k < ld.count; k++) {
                     const SubresourceCopy& c = s_copies[ld.first + k];
                     ConsoleSubresourceAddressing a = ld.entry->addressing[c.slice * mips + c.mip];
+                    a.base -= c.src_off; // the source starts there (at or before the base)
+                    if (c.mixed != ~0u) {
+                        const MixedGroup& mg = s_mixed_groups[c.mixed];
+                        // The plan validated the pipeline and the runs: either failing now is an
+                        // invariant violation, and silently dropping the copy would leave the
+                        // texture marked loaded with stale contents.
+                        if (!mixed_bound) {
+                            if (!gpu_untile_mixed_begin(list))
+                                FATAL("mixed detile pipeline unavailable after an accepted plan");
+                            mixed_bound = true;
+                        }
+                        if (!gpu_untile_dispatch_mixed(list, mg.runs, mg.count, a,
+                                                       scratch->address + base + c.offset,
+                                                       (u32)c.row_pitch, (u32)c.slice_pitch))
+                            FATAL("mixed detile rejected its planned runs");
+                        continue;
+                    }
+                    if (mixed_bound) {
+                        gpu_untile_begin(list); // the single-source pipeline and its binding
+                        bound_source = 0;
+                        mixed_bound = false;
+                    }
                     // Per-copy source: its group starts at src_off in the source its copies share.
                     u64 src_addr = c.src_addr ? c.src_addr : staging->address + staged_base + c.staged_off;
-                    a.base -= c.src_off; // the source starts there (at or before the base)
                     gpu_untile_dispatch(list, src_addr, a, scratch->address + base + c.offset, (u32)c.row_pitch,
                                         (u32)c.slice_pitch, &bound_source);
                 }

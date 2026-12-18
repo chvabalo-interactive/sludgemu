@@ -1251,7 +1251,7 @@ bool mem_init(u64 physical_bytes) {
                   MEM_VA_RESERVE, 0);
     u64 words = (g_mem.total_pages + 63) / 64;
     u64 table_bytes = words * 8 * 3 + g_mem.total_pages * 4 * 2 + g_mem.total_pages * 8 +
-                      g_mem.total_pages * sizeof(u32);
+                      g_mem.total_pages * sizeof(u32) * 2; // frame_alias_head and frame_generation
     u8* tables = (u8*)VirtualAlloc(nullptr, table_bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!tables) {
         LOG_E("memory", "cannot allocate page frame tables (%lu)", GetLastError());
@@ -1264,6 +1264,7 @@ bool mem_init(u64 physical_bytes) {
     g_mem.real_to_id = g_mem.id_to_real + g_mem.total_pages;
     g_mem.frame_va = (u64*)(g_mem.real_to_id + g_mem.total_pages);
     g_mem.frame_alias_head = (u32*)(g_mem.frame_va + g_mem.total_pages);
+    g_mem.frame_generation = (u32*)(g_mem.frame_alias_head + g_mem.total_pages);
     memset(g_mem.id_to_real, 0xFF, g_mem.total_pages * 4);
     memset(g_mem.frame_alias_head, 0xFF, g_mem.total_pages * sizeof(u32));
     g_mem.alias_free = ALIAS_NONE;
@@ -1445,6 +1446,12 @@ static u32 find_free_real() {
     FATAL("no free real page frame although allocated IDs reserve them");
 }
 
+static volatile LONG64 g_bind_generation = 1;
+
+u64 mem_physical_bind_generation() {
+    return (u64)g_bind_generation;
+}
+
 // Binds frame ID `id` to real memory, at `preferred` if that frame is free. Chunks are created as
 // needed and recycled frames are zeroed, so a frame reads as zero until written. phys_lock held.
 static u32 bind_frame(u32 id, u32 preferred) {
@@ -1457,6 +1464,7 @@ static u32 bind_frame(u32 id, u32 preferred) {
     real = usable ? preferred : find_free_real();
     bit_set(g_mem.real_bitmap, real);
     g_mem.bound_real++;
+    InterlockedIncrement64(&g_bind_generation); // readers of zeros promote what is bound now
     g_mem.id_to_real[id] = real;
     g_mem.real_to_id[real] = id;
     u32 chunk = real / (u32)MEM_CHUNK_PAGES;
@@ -1482,6 +1490,14 @@ static u32 frame_of_locked(u64 pfn) {
         !bit_get(g_mem.id_bitmap, id))
         return MEM_INVALID_PFN;
     return (u32)id;
+}
+
+u32 mem_physical_generation(u64 pfn) {
+    AcquireSRWLockShared(&g_mem.phys_lock);
+    u32 id = frame_of_locked(pfn);
+    u32 generation = id != MEM_INVALID_PFN ? g_mem.frame_generation[id] : 0;
+    ReleaseSRWLockShared(&g_mem.phys_lock);
+    return generation;
 }
 
 bool mem_physical_bound(u64 pfn) {
@@ -1529,6 +1545,12 @@ bool mem_physical_alloc(u64 count, u64* pfns) {
             i = 0;
         if (!bit_get(g_mem.id_bitmap, i)) {
             bit_set(g_mem.id_bitmap, i);
+            // A new lifetime, also when the ID is handed out again after being freed: any shadow naming
+            // the old (id, generation) can never validate against this allocation. Per ID, so another
+            // frame's value means nothing here; wrapping would hand this ID's earlier lifetime out again.
+            if (g_mem.frame_generation[i] == 0xFFFFFFFFu)
+                FATAL("frame %llu exhausted its lifetime generations", i);
+            g_mem.frame_generation[i]++;
             pfns[found++] = i << MEM_PAGE_NUMBER_SHIFT;
         }
     }
@@ -1552,6 +1574,8 @@ static void physical_free(u64 count, const u64* pfns) {
             LOG_W_ONCE("memory", "frame 0x%x freed while still mapped at 0x%llx; that address goes on showing "
                        "memory given to others", id, g_mem.frame_va[id]);
         bit_clear(g_mem.id_bitmap, id);
+        // The generation keeps its last value: frame_of_locked hides it while the ID is unallocated, and
+        // the next allocation of this ID increments it, so this ID never repeats a lifetime.
         g_mem.used_pages--;
         tracking_frame_freed(id);
         u32 real = g_mem.id_to_real[id];

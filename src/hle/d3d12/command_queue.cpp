@@ -129,8 +129,18 @@ static void run_uploads(ConsoleCommandQueue* self, u64 number) {
         if (recorded) {
             target_tiles_submit();
             gpu_page_tables_submit(self->desktop); // uploads may read title memory through the page tables
+            // The uploads read title memory through the page tables: hold the remap admission from the
+            // final wait through the execute, so a frame-read heap pack can't move their tiles meanwhile.
+            // The flush above did its polling and CPU reads outside the admission; the wait it performed
+            // is repeated here, as a remap may have been submitted since.
+            gpu_page_tables_read_begin();
+            gpu_page_tables_wait_submitted(self->desktop);
+            gpu_queue_execute_reserved(self->desktop, self->slot, number, 1, lists);
+            gpu_page_tables_read_end();
+        } else {
+            // Nothing reads the page tables: no admission needed.
+            gpu_queue_execute_reserved(self->desktop, self->slot, number, 0, lists);
         }
-        gpu_queue_execute_reserved(self->desktop, self->slot, number, recorded ? 1 : 0, lists);
         if (recorded)
             gpu_list_pool_submitted(&self->uploaders, entry, number);
         // Ring regions taken for a list that didn't close are free once this number is passed too.
@@ -363,9 +373,9 @@ static void submit_tiles_and_pt(ID3D12CommandQueue* desktop, bool* pt_synced = n
     } else {
         target_tiles_submit(); // textures recorded into the lists get their tiles first
     }
-    if (pt_synced && *pt_synced) {
-        gpu_page_tables_submit_pending(desktop);
-    } else {
+    // First preparation in a drain publishes and polls, later ones skip that; the pending flush after
+    // follow_fills is the GpuPtWriter's, so it need not be repeated here.
+    if (!pt_synced || !*pt_synced) {
         gpu_page_tables_submit(desktop);
         if (pt_synced)
             *pt_synced = true;
@@ -405,7 +415,12 @@ static void run_execute_batch(BacklogOp* const* ops, u32 op_count, void* ctx_ptr
     u64 final_number = ops[op_count - 1]->number;
     if (any_non_internal)
         submit_tiles_and_pt(self->desktop, &ctx->pt_synced);
-    gpu_queue_execute_reserved(self->desktop, self->slot, final_number, total_lists, merged);
+    {
+        // Execute and signal only (retire/report below are outside). Internal fence-value lists write
+        // through a window, not the page tables, so they take no admission.
+        GpuPtWriter writer(any_non_internal ? self->desktop : nullptr);
+        gpu_queue_execute_reserved(self->desktop, self->slot, final_number, total_lists, merged);
+    }
     if (total_lists)
         gpu_retire_batch(to_retire, total_lists);
 }
@@ -469,7 +484,11 @@ static void run_op(BacklogOp& op, void* ctx_ptr) {
         ID3D12CommandList* list = record_deferred(self, op.deferred, &entry);
         if (list)
             submit_tiles_and_pt(self->desktop, &ctx->pt_synced);
-        gpu_queue_execute_reserved(self->desktop, self->slot, op.number, list ? 1 : 0, &list);
+        {
+            // Execute and signal only.
+            GpuPtWriter writer(list ? self->desktop : nullptr);
+            gpu_queue_execute_reserved(self->desktop, self->slot, op.number, list ? 1 : 0, &list);
+        }
         if (list)
             gpu_list_pool_submitted(&self->deferred_lists, entry, op.number);
         if (op.held_since)
@@ -721,6 +740,7 @@ static u64 submit(ConsoleCommandQueue* self, u32 count, ID3D12CommandList* const
     if (!self->backlog.count && ready) {
         if (count && !internal)
             submit_tiles_and_pt(self->desktop, pt_synced);
+        GpuPtWriter writer(count && !internal ? self->desktop : nullptr);
         return gpu_queue_execute(self->desktop, self->slot, count, lists);
     }
     if (pt_synced)
@@ -731,6 +751,7 @@ static u64 submit(ConsoleCommandQueue* self, u32 count, ID3D12CommandList* const
             gpu_queue_wait(after_slot, after);
         if (count && !internal)
             submit_tiles_and_pt(self->desktop, pt_synced);
+        GpuPtWriter writer(count && !internal ? self->desktop : nullptr);
         return gpu_queue_execute(self->desktop, self->slot, count, lists);
     }
     op->kind = BACKLOG_EXECUTE;
@@ -935,6 +956,10 @@ static u64 submit_deferred(ConsoleCommandQueue* self, DeferredDispatch* d, Submi
 static void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT count,
                                                ConsoleCommandList* const* lists) {
     cpu_steer_render_thread();
+    // Opportunistic frame-read heap packing requested under memory pressure (console_memory_counters):
+    // tries the page-table locks, never waits, and does nothing when nothing is requested. Called here
+    // with no lock held, before any of this submission's own locks.
+    gpu_page_tables_pack();
     u64 exec_t0 = prof_enabled() ? prof_now_qpc() : 0;
     bool tile_uploads_done = false;
     if (exec_t0) {
@@ -971,6 +996,9 @@ static void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT c
             }
         }
     }
+    // The preparation above (uploads, console_memory_check) may have requested a pack: run it now, still
+    // with no lock held and outside any page-table admission.
+    gpu_page_tables_pack();
     if (exec_t0) {
         u64 ql0 = prof_now_qpc();
         AcquireSRWLockExclusive(&self->lock);
@@ -1286,27 +1314,62 @@ struct ConsolePresentPlane {
 };
 static_assert(sizeof(ConsolePresentPlane) == 72, "console present plane layout");
 
-// Presents per second and the longest interval between two, logged once a second (--frame-stats).
-// Called from the presenting thread only.
+// Present intervals are binned to floored whole milliseconds: bins 0..999 hold floor(exact ms), and
+// one overflow bin holds intervals of at least 1000 ms. Every printed value is a floor; the overflow
+// bin, and any percentile landing in it, is reported as a lower bound.
+static const u32 k_present_interval_overflow_ms = 1000;
+
+// The bin holding the nearest-rank `percent` percentile. Bins hold floor(exact ms); the overflow
+// bin means >= k_present_interval_overflow_ms.
+static u32 present_interval_percentile_bin(const u32* bins, u32 samples, u32 percent) {
+    u64 rank = ((u64)samples * percent + 99) / 100;
+    u32 cumulative = 0;
+    for (u32 ms = 0; ms < k_present_interval_overflow_ms; ms++) {
+        cumulative += bins[ms];
+        if (cumulative >= rank)
+            return ms;
+    }
+    return k_present_interval_overflow_ms;
+}
+
+// Presents per second, the longest interval between two and present-interval p50/p95/p99, logged
+// once a second (--frame-stats). Called from the presenting thread only.
 static void count_frame() {
     static LARGE_INTEGER frequency, last, second;
     static u32 frames;
     static u64 longest;
+    static u32 interval_bins[k_present_interval_overflow_ms + 1];
+    static u32 interval_samples;
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
     if (!frequency.QuadPart) {
         QueryPerformanceFrequency(&frequency);
         second = now;
-    } else if ((u64)(now.QuadPart - last.QuadPart) > longest) {
-        longest = (u64)(now.QuadPart - last.QuadPart);
+    } else {
+        u64 interval = (u64)(now.QuadPart - last.QuadPart);
+        if (interval > longest)
+            longest = interval;
+        u64 ms = interval * 1000 / (u64)frequency.QuadPart;
+        interval_bins[ms < k_present_interval_overflow_ms ? (u32)ms : k_present_interval_overflow_ms]++;
+        interval_samples++;
     }
     last = now;
     frames++;
     if (now.QuadPart - second.QuadPart >= frequency.QuadPart) {
-        LOG_I("present", "%u presents/s, longest interval %.1f ms", frames,
-              (double)longest * 1000.0 / (double)frequency.QuadPart);
+        // Each log follows at least one present since the second was set, so a sample exists.
+        u32 p50 = present_interval_percentile_bin(interval_bins, interval_samples, 50);
+        u32 p95 = present_interval_percentile_bin(interval_bins, interval_samples, 95);
+        u32 p99 = present_interval_percentile_bin(interval_bins, interval_samples, 99);
+        LOG_I("present",
+              "%u presents/s, longest interval %.1f ms, present interval p50 %s%u ms p95 %s%u ms p99 %s%u ms",
+              frames, (double)longest * 1000.0 / (double)frequency.QuadPart,
+              p50 >= k_present_interval_overflow_ms ? ">=" : "", p50,
+              p95 >= k_present_interval_overflow_ms ? ">=" : "", p95,
+              p99 >= k_present_interval_overflow_ms ? ">=" : "", p99);
         frames = 0;
         longest = 0;
+        memset(interval_bins, 0, sizeof(interval_bins));
+        interval_samples = 0;
         second = now;
     }
 }

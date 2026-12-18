@@ -1,0 +1,2432 @@
+// on_taken (gpu/page_tables.cpp): a CPU access of a page GPU work may write is given the GPU's copy
+// only once the work that may write it is proven done, and then only the dwords the GPU wrote are merged
+// into title memory - the rest of the page keeps what the CPU had.
+//
+// Integration test, no test doubles: the production runtime's own sources are compiled into this
+// executable (everything sludgemu links except its entry point), so the page tables, the memory model,
+// the desktop queue and its fence are the ones the emulator runs. The device is created device_only (no
+// shader workers, no removal watch) and removed at the end to prove the gate reports removal as "not
+// done" rather than as completion. Needs a D3D12 device (the Agility runtime, exported by
+// gpu/agility.cpp); without one it returns SKIP_NO_GPU, which CTest reports as skipped.
+//
+// Two scenarios:
+//   1. The copy back itself: alias, partial merges, a reserved number held back but never handed to the
+//      queue (it must not be waited for), and removal.
+//   2. A cut: while a fault on a taken page waits for its writers, unrelated queues must keep running,
+//      work handed after the cut must not extend the wait, and a prepared write that would conflict with
+//      the copy back must be kept out by the handoff's admission (GpuPtWriter) instead of racing it.
+//      The page tables call on_taken_test_boundary() (SLUDGE_ON_TAKEN_TEST) at the writer wait with the
+//      page tables lock dropped; the definition below parks the faulting thread there so this test drives
+//      the other queues at exactly that point, with no sleeps and no timing guesses.
+//   3. Zero snapshots: a page copied back as zeros takes no buffer (units share one zero page), gets a
+//      private zero-filled one only when dwords go up into it, and gives it back when the page is zeros
+//      again.
+//
+// --tile-reclaim measures the completed-slot reclaim path: one heap of each class (1024 tiles = 64 MiB
+// each) and a 4 KiB slot are taken, then freed while a reserved number is outstanding, held pending,
+// and reclaimed once an empty submission reaches that number. The slot's tile returns to the pool, the
+// pool drops from 192 to its 128 MiB spare floor (one empty heap per class), and an over-budget trim
+// gives back both empty spares (128 -> 0) while zero/equal budgets are no-ops and a held (non-empty)
+// pool is left untouched. A viewed empty spare pinned heap retires on trim and is released when its view
+// unmaps it. Frame-read heap affinity is measured too: 1024 stable page-table tiles interleaved with 1024
+// frame-read tiles fill two heaps exactly; the viewed frame-read heap holds through a pending fence,
+// retires under pressure and gives its whole 64 MiB back when its view unmaps, the stable tiles staying.
+// Pool stats are asserted exactly; DXGI local usage is sampled after allocation, after the
+// reclaim and after the trim (each after a retirement drain) and only printed - its deltas depend on the
+// driver and on UMA, so they are never assertions.
+//
+// The same mode ends with the GPU ring's drained shrink (gpu/gpu_ring.cpp): a burst grows a ring, a quiet
+// look shrinks it with nothing in flight, and the buffer is released instead of a replacement being
+// created, with the shrink target kept as the next allocation's floor for both gpu_ring_alloc and
+// gpu_ring_alloc_serial_scratch - until that allocation, an explicit release, or the look it was due at.
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "common/log.h"
+#include "common/types.h"
+#include "core/memory.h"
+#include "addrinterface.h"
+#include "gpu/console_layout.h"
+#include "gpu/gpu.h"
+#include "gpu/gpu_ring.h"
+#include "gpu/gpu_window.h"
+#include "gpu/page_tables.h"
+#include "gpu/texture_untile.h"
+#include "gpu/tile_pool.h"
+#include "test.h"
+
+int g_failures = 0;
+
+#define SKIP_NO_GPU 77
+#define PAGE_BYTES MEM_PAGE_SIZE
+#define RANGE_PAGES 4
+#define WRITE_BYTES 4096u
+#define WAIT_MS 2000
+#define CUT_WAIT_MS 30000
+
+static ID3D12Resource* make_upload(ID3D12Device* device, u64 bytes, const void* data) {
+    D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_UPLOAD};
+    D3D12_RESOURCE_DESC desc = {};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = bytes;
+    desc.Height = 1;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ID3D12Resource* resource = nullptr;
+    if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                               D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                               IID_PPV_ARGS(&resource))))
+        return nullptr;
+    void* mapped = nullptr;
+    if (FAILED(resource->Map(0, nullptr, &mapped))) {
+        resource->Release();
+        return nullptr;
+    }
+    memcpy(mapped, data, (size_t)bytes);
+    resource->Unmap(0, nullptr);
+    return resource;
+}
+
+// A default-heap buffer the GPU can copy into (the destination of work that must not touch the page).
+static ID3D12Resource* make_default(ID3D12Device* device, u64 bytes,
+                                    D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE) {
+    D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_DEFAULT};
+    D3D12_RESOURCE_DESC desc = {};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = bytes;
+    desc.Height = 1;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    desc.Flags = flags;
+    ID3D12Resource* resource = nullptr;
+    if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                               D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                               IID_PPV_ARGS(&resource))))
+        return nullptr;
+    return resource;
+}
+
+// A readback-heap buffer the GPU copies into, filled with `sentinel` first: a copy that never landed
+// cannot pass for data, and a readback heap (unlike an upload heap) is a CPU-readable copy destination.
+static ID3D12Resource* make_readback(ID3D12Device* device, u64 bytes, u8 sentinel) {
+    D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_READBACK};
+    D3D12_RESOURCE_DESC desc = {};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = bytes;
+    desc.Height = 1;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ID3D12Resource* resource = nullptr;
+    if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                               D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                               IID_PPV_ARGS(&resource))))
+        return nullptr;
+    void* mapped = nullptr;
+    if (FAILED(resource->Map(0, nullptr, &mapped))) {
+        resource->Release();
+        return nullptr;
+    }
+    memset(mapped, sentinel, (size_t)bytes);
+    resource->Unmap(0, nullptr);
+    return resource;
+}
+
+// Hands the copy of `bytes` of `upload` into the page tables' desktop copy of the page at `a` to the
+// queue through a reserved number (the held-back path the console queue backlog uses), so the page
+// tables' retire points count it. Not waited for: the CPU access below waits.
+static u64 gpu_write(ID3D12CommandAllocator* allocator, ID3D12GraphicsCommandList* list,
+                     ID3D12CommandQueue* queue, u32 slot, const GpuAddress& a,
+                     ID3D12Resource* upload, u64 bytes) {
+    u64 number = gpu_queue_reserve(slot);
+    CHECK(number != 0);
+    CHECK(SUCCEEDED(allocator->Reset()));
+    CHECK(SUCCEEDED(list->Reset(allocator, nullptr)));
+    list->CopyBufferRegion(a.buffer, a.offset, upload, 0, bytes);
+    CHECK(SUCCEEDED(list->Close()));
+    ID3D12CommandList* lists[] = {list};
+    {
+        // The production admission and final preparation: pages on_taken() gave back since are taken again
+        // here, so a write reserved before a handback and executed after it runs prepared.
+        GpuPtWriter writer(queue);
+        gpu_queue_execute_reserved(queue, slot, number, 1, lists);
+    }
+    return number;
+}
+
+// An allocator and a list of its own, for work that is still in flight while the next one is recorded.
+struct Recorder {
+    ID3D12CommandAllocator* allocator;
+    ID3D12GraphicsCommandList* list;
+};
+
+static bool make_recorder(ID3D12Device* device, Recorder* r) {
+    r->allocator = nullptr;
+    r->list = nullptr;
+    if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&r->allocator))))
+        return false;
+    if (FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, r->allocator, nullptr,
+                                         IID_PPV_ARGS(&r->list))))
+        return false;
+    return SUCCEEDED(r->list->Close());
+}
+
+static void free_recorder(Recorder* r) {
+    if (r->list)
+        r->list->Release();
+    if (r->allocator)
+        r->allocator->Release();
+    r->list = nullptr;
+    r->allocator = nullptr;
+}
+
+// Records (and closes) a copy of `bytes` of `src` to `dst` at `dst_offset`, ready to be handed to a queue
+// later: the conflicting write below is recorded before the cut and only executed after it.
+static bool record_copy(Recorder* r, ID3D12Resource* dst, u64 dst_offset, ID3D12Resource* src, u64 bytes) {
+    if (FAILED(r->allocator->Reset()) || FAILED(r->list->Reset(r->allocator, nullptr)))
+        return false;
+    r->list->CopyBufferRegion(dst, dst_offset, src, 0, bytes);
+    return SUCCEEDED(r->list->Close());
+}
+
+// --- the cut ------------------------------------------------------------------------------------------
+//
+// on_taken_test_boundary is the production hook (page_tables.cpp, SLUDGE_ON_TAKEN_TEST): it is called at
+// the writer wait once the page tables lock is dropped, so the faulting thread holds nothing and other
+// queues may run. Armed, it reports the cut and parks the faulting thread until the test releases it;
+// disarmed, it does nothing (every other fault in this test passes straight through).
+
+static HANDLE g_cut_reached;
+static HANDLE g_cut_release;
+static volatile LONG g_cut_armed;
+static volatile LONG g_cut_timed_out;
+
+void on_taken_test_boundary() {
+    if (InterlockedExchange(&g_cut_armed, 0) == 0)
+        return; // not armed: nothing to do
+    SetEvent(g_cut_reached);
+    if (WaitForSingleObject(g_cut_release, CUT_WAIT_MS) == WAIT_TIMEOUT)
+        InterlockedExchange(&g_cut_timed_out, 1);
+}
+
+// The thread whose CPU access gives the taken page back (through the taken listener: on_taken).
+struct Access {
+    u8* address;
+    HANDLE done;
+};
+
+// The CPU access: mem_flush_taken_pages gives back the taken page through the taken listener (on_taken),
+// returning once the GPU's dwords are merged and the page is the CPU's. Not a faulting read: after the
+// handoff a submission may re-take the page at once (its GpuPtWriter pending flush), and a read racing
+// that protection would fault again and wait for the submission instead of reporting the copy back.
+static DWORD WINAPI access_thread(void* context) {
+    Access* access = (Access*)context;
+    mem_flush_taken_pages(access->address, PAGE_BYTES);
+    SetEvent(access->done);
+    return 0;
+}
+
+// A prepared write of the same page, handed to the queue from its own thread: it must be kept out by the
+// handoff's admission while the CPU access is cut, and only run after the page went back to the CPU.
+struct ConflictingWriter {
+    ID3D12CommandQueue* queue;
+    u32 slot;
+    ID3D12CommandList* list;
+    HANDLE entered;
+    volatile LONG entered_flag;
+    volatile LONG granted;
+    u64 number;
+};
+
+static DWORD WINAPI conflicting_writer_thread(void* context) {
+    ConflictingWriter* writer = (ConflictingWriter*)context;
+    InterlockedExchange(&writer->entered_flag, 1);
+    SetEvent(writer->entered);
+    {
+        // The reader side of on_taken's handoff admission: while the CPU access holds it, a submission
+        // that may write title pages waits here instead of running into the copy back.
+        GpuPtWriter admission(writer->queue);
+        InterlockedExchange(&writer->granted, 1);
+        writer->number = gpu_queue_execute(writer->queue, writer->slot, 1, &writer->list);
+    }
+    return 0;
+}
+
+// --fail-page (the fail_page test): makes the page tables' next page table tile allocation fail, so a
+// real translation must stop at its gate instead of mapping a zero page.
+bool test_fail_page = false;
+
+// The other allocation-failure modes: the runtime's own test seams (SLUDGE_ON_TAKEN_TEST, defined in
+// texture_sync.cpp and target_tiles.cpp) make one required allocation fail and drive the real path that
+// needs it. Each must stop the process at its FATAL; CTest checks the exact text. Returning here means
+// the path published state on an allocation it could not satisfy, which is the failure being tested.
+extern void test_texture_oom(int which); // 3 group tiles, 1 pending-unmap record, 2 its tile array
+extern void test_target_oom();           // a render target texture's tile
+
+static bool run_failure_mode(const char* mode) {
+    if (strcmp(mode, "--fail-texture") == 0)
+        test_texture_oom(3);
+    else if (strcmp(mode, "--fail-defer") == 0)
+        test_texture_oom(1);
+    else if (strcmp(mode, "--fail-defer-tiles") == 0)
+        test_texture_oom(2);
+    else if (strcmp(mode, "--fail-target") == 0)
+        test_target_oom();
+    else if (strcmp(mode, "--fail-snapshot") == 0)
+        gpu_page_tables_test_snapshot_oom();
+    else
+        return false;
+    printf("on_taken: %s returned without stopping at its allocation failure\n", mode);
+    return true;
+}
+
+// --- --tile-reclaim -----------------------------------------------------------------------------------
+
+static u64 tile_capacity_mib(const GpuTilePoolStats* s) {
+    return ((u64)s->capacity[GPU_TILE_PINNED] + s->capacity[GPU_TILE_TEXTURE]) * GPU_TILE_SIZE >> 20;
+}
+
+// Each class's live tiles across its domains, plus the pending frees, are exactly its used tiles.
+static bool tile_domains_conserve(const GpuTilePoolStats* s) {
+    for (u32 c = 0; c < 2; c++) {
+        u64 live = 0;
+        for (u32 d = 0; d < GPU_TILE_DOMAIN_COUNT; d++)
+            if (gpu_tile_domain_class((GpuTileDomain)d) == (GpuTileClass)c)
+                live += s->live[d];
+        if (live + s->pending_free[c] != s->used[c])
+            return false;
+    }
+    return true;
+}
+
+static void trim_probe(u64 usage, u64 budget) {
+    GpuVideoMemory v = {};
+    v.local_usage = usage;
+    v.local_budget = budget;
+    gpu_tiles_trim_empty(v);
+}
+
+// --- the ring's drained shrink ------------------------------------------------------------------------
+
+// Bytes of the rings' current buffers, whichever heap they landed on (GPU_UPLOAD may be local or system
+// memory): current, not resident - a retired buffer the GPU still holds is not counted here.
+static u64 ring_current_bytes() {
+    GpuRingUsage u = {};
+    gpu_ring_usage(&u);
+    return (u.upload - u.upload_retired) + (u.local - u.local_retired);
+}
+
+// A failed ring allocation (no GPU memory) ends the case: the checks below would only report it again.
+static bool ring_alloc_or_stop(GpuRing* ring, u64 bytes, bool serial, u64* off) {
+    bool ok = serial ? gpu_ring_alloc_serial_scratch(ring, bytes, 4, off)
+                     : gpu_ring_alloc(ring, bytes, 4, off);
+    if (ok)
+        return true;
+    printf("ring-floor: skipped (ring allocation failed)\n");
+    gpu_ring_release(ring);
+    return false;
+}
+
+// Hands the regions allocated since the last submission to an empty submission of the ring's queue and
+// waits for it, so the ring's next look reclaims them.
+static void ring_submit_empty(ID3D12CommandQueue* queue, u32 slot, GpuRing* ring) {
+    u64 number = gpu_queue_reserve(slot);
+    gpu_ring_submitted(ring, number);
+    gpu_queue_execute_reserved(queue, slot, number, 0, nullptr);
+    gpu_queue_wait(slot, number);
+}
+
+// A ring grows for a burst, then a look with nothing in flight shrinks it: the buffer is released and the
+// shrink target becomes the next allocation's floor, honoured by both allocation paths until it is used,
+// explicitly released, or its look passes. Memory counters are deltas on the current bytes at entry.
+static void run_ring_floor_case(ID3D12CommandQueue* queue, u32 slot) {
+    u64 base = ring_current_bytes();
+    GpuRing ring = {};
+    ring.upload = true;
+    ring.slot = slot;
+    u64 off = 0;
+
+    // A 64 MiB burst: the ring is made that big, and the first look after it finds a peak of 64 MiB
+    // (a 128 MiB target), so nothing shrinks.
+    if (!ring_alloc_or_stop(&ring, MiB(64), false, &off))
+        return;
+    CHECK(ring.space.size == MiB(64));
+    ring_submit_empty(queue, slot, &ring);
+    ring.look_at = 0; // the look is due now, no sleeps
+    gpu_ring_trim(&ring);
+    CHECK(ring.buffer != nullptr);
+    CHECK(ring.space.size == MiB(64));
+
+    // 12 MiB more: the next look targets 24 MiB, a quarter of the ring, and nothing is in flight, so
+    // the buffer goes at once and 24 MiB is kept as the floor.
+    if (!ring_alloc_or_stop(&ring, MiB(12), false, &off))
+        return;
+    ring_submit_empty(queue, slot, &ring);
+    ring.look_at = 0;
+    gpu_ring_trim(&ring);
+    CHECK(ring.buffer == nullptr);
+    CHECK(ring.address == 0);
+    CHECK(ring.mapped == nullptr);
+    CHECK(ring.floor_size == MiB(24));
+    CHECK(ring_current_bytes() == base); // released: the rings' current bytes are back at the baseline
+    printf("ring-floor: 64 MiB drained shrink -> released, floor 24 MiB, current %llu MiB\n",
+           (unsigned long long)(ring_current_bytes() >> 20));
+
+    // The next allocation recreates at the floor, not at the minimum.
+    if (!ring_alloc_or_stop(&ring, MiB(4), false, &off))
+        return;
+    CHECK(ring.space.size == MiB(24));
+    CHECK(ring.floor_size == 0); // used
+    printf("ring-floor: gpu_ring_alloc recreated at %llu MiB\n",
+           (unsigned long long)(ring.space.size >> 20));
+
+    // Unsubmitted regions hold the ring: a look must neither release nor shrink it.
+    if (!ring_alloc_or_stop(&ring, MiB(1), false, &off))
+        return;
+    ring.look_at = 0;
+    gpu_ring_trim(&ring);
+    CHECK(ring.buffer != nullptr);
+    CHECK(ring.space.size == MiB(24));
+    ring_submit_empty(queue, slot, &ring);
+
+    // The serial-scratch path takes the same floor, on a default-heap buffer (scratch is GPU-only): grow
+    // to 64 MiB, look (nothing shrinks yet), then shrink to 24 with nothing in flight, then allocate a
+    // small batch - the buffer comes back at 24 MiB.
+    gpu_ring_release(&ring); // explicit release clears the floor before the default-heap ring starts
+    ring.upload = false;
+    if (!ring_alloc_or_stop(&ring, MiB(64), true, &off))
+        return;
+    CHECK(ring.space.size == MiB(64));
+    ring_submit_empty(queue, slot, &ring);
+    ring.look_at = 0;
+    gpu_ring_trim(&ring);
+    CHECK(ring.space.size == MiB(64)); // the burst is still the peak
+    if (!ring_alloc_or_stop(&ring, MiB(12), true, &off))
+        return;
+    ring_submit_empty(queue, slot, &ring);
+    ring.look_at = 0;
+    gpu_ring_trim(&ring);
+    CHECK(ring.buffer == nullptr);
+    CHECK(ring.floor_size == MiB(24));
+    if (!ring_alloc_or_stop(&ring, 4096, true, &off))
+        return;
+    CHECK(ring.space.size == MiB(24));
+    CHECK(ring.floor_size == 0);
+    printf("ring-floor: serial scratch recreated at %llu MiB\n",
+           (unsigned long long)(ring.space.size >> 20));
+
+    // An explicit release drops the floor with the buffer.
+    gpu_ring_release(&ring);
+    CHECK(ring.buffer == nullptr && ring.address == 0 && ring.floor_size == 0);
+    CHECK(ring_current_bytes() == base);
+
+    // A floor whose look passed is no floor: the next allocation starts at the minimum again.
+    ring.floor_size = MiB(24);
+    ring.look_at = 0;
+    if (!ring_alloc_or_stop(&ring, 4096, false, &off))
+        return;
+    CHECK(ring.space.size == MiB(16));
+    CHECK(ring.floor_size == 0);
+    printf("ring-floor: lapsed floor allocated at %llu MiB\n",
+           (unsigned long long)(ring.space.size >> 20));
+    gpu_ring_release(&ring);
+
+    gpu_wait_idle(); // retirement drain: every buffer the ring made is destroyed
+    CHECK(ring_current_bytes() == base);
+}
+
+// Completed slots are reclaimed by the normal reclaim paths (gpu_tiles_reclaim, and the periodic
+// gpu_tiles_update_compaction check): a 4 KiB slot freed while a reserved number is outstanding keeps
+// its tile pending and the pool at 192 MiB (a pinned heap for the slot, a second pinned heap and a
+// texture heap) until an empty submission reaches that number; then the slot's tile goes back to the
+// pool, the pool drops to its 128 MiB spare floor (one empty heap per class) and its backing is zero.
+// DXGI is measured again after the retirement list is drained.
+static int run_tile_reclaim(ID3D12Device13* device) {
+    D3D12_COMMAND_QUEUE_DESC qd = {D3D12_COMMAND_LIST_TYPE_DIRECT};
+    ID3D12CommandQueue* queue = nullptr;
+    CHECK(SUCCEEDED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue))));
+    u32 slot = gpu_queue_register(queue);
+    CHECK(slot != GPU_NO_QUEUE);
+    if (g_failures) {
+        if (queue)
+            queue->Release();
+        return 1;
+    }
+    // Nothing has been trimmed yet, and the counters start out agreeing with the live heaps: every
+    // create/release/trim below is then a measured delta on this baseline.
+    GpuTileHeapStats heaps0 = {};
+    gpu_tile_heap_stats(&heaps0);
+    GpuTilePoolStats start_pool = {};
+    gpu_tiles_pool_stats(&start_pool);
+    CHECK(heaps0.trims == 0);
+    for (u32 c = 0; c < 2; c++) {
+        CHECK(heaps0.trim_retired[c] == 0);
+        CHECK(heaps0.trim_released[c] == 0);
+        CHECK(heaps0.trim_view_released[c] == 0);
+        CHECK(heaps0.made[c] - heaps0.released[c] == start_pool.heaps[c]);
+    }
+
+    u32 pinned[GPU_TILE_HEAP_TILES];
+    u32 texture[GPU_TILE_HEAP_TILES];
+    GpuSlots tiny = {};
+    CHECK(gpu_slots_alloc(GPU_SLOT_SIZE, &tiny));
+    CHECK(gpu_tiles_alloc(GPU_TILE_DOMAIN_TARGET, GPU_TILE_HEAP_TILES, pinned));
+    CHECK(gpu_tiles_alloc(GPU_TILE_DOMAIN_TEXTURE, GPU_TILE_HEAP_TILES, texture));
+    GpuTilePoolStats full = {};
+    gpu_tiles_pool_stats(&full);
+    CHECK(tile_capacity_mib(&full) == 192);
+    CHECK(full.live[GPU_TILE_DOMAIN_PT] == 0);
+    CHECK(full.live[GPU_TILE_DOMAIN_TARGET] == GPU_TILE_HEAP_TILES);
+    CHECK(full.live[GPU_TILE_DOMAIN_SLOT] == 1); // the slot's backing tile
+    CHECK(full.live[GPU_TILE_DOMAIN_TEXTURE] == GPU_TILE_HEAP_TILES);
+    CHECK(tile_domains_conserve(&full));
+    GpuVideoMemory full_vm = {};
+    bool have_vm = gpu_video_memory(&full_vm);
+
+    // A number reserved for work never handed to the queue: the freeing batch takes its retire point
+    // now, so nothing may be reclaimed until this number is executed.
+    u64 held = gpu_queue_reserve(slot);
+    CHECK(held != 0);
+    gpu_tiles_free(GPU_TILE_DOMAIN_TARGET, GPU_TILE_HEAP_TILES, pinned);
+    gpu_tiles_free(GPU_TILE_DOMAIN_TEXTURE, GPU_TILE_HEAP_TILES, texture);
+    gpu_slots_free(tiny);
+    gpu_tiles_reclaim();
+    GpuTilePoolStats held_stats = {};
+    gpu_tiles_pool_stats(&held_stats);
+    u64 live = 0, pending = 0, backing = 0;
+    gpu_slot_usage(&live, &pending, &backing);
+    CHECK(tile_capacity_mib(&held_stats) == 192);
+    // The slot's tile is still its owner's until the completed-slot sweep runs; the class's pending
+    // frees are the two 1024-tile heaps plus nothing else.
+    CHECK(held_stats.live[GPU_TILE_DOMAIN_TARGET] == 0);
+    CHECK(held_stats.live[GPU_TILE_DOMAIN_SLOT] == 1);
+    CHECK(held_stats.live[GPU_TILE_DOMAIN_TEXTURE] == 0);
+    CHECK(held_stats.pending_free[GPU_TILE_PINNED] == GPU_TILE_HEAP_TILES);
+    CHECK(held_stats.pending_free[GPU_TILE_TEXTURE] == GPU_TILE_HEAP_TILES);
+    CHECK(tile_domains_conserve(&held_stats));
+    CHECK(live == 0);
+    CHECK(pending == GPU_SLOT_SIZE);
+    CHECK(backing == GPU_TILE_SIZE);
+    CHECK(gpu_queue_completed(slot) < held);
+
+    // Budget trim while tiles are live/pending: zero and equal budgets do nothing, and an exceeded
+    // budget has no empty heap to release, so the held pool is left untouched.
+    const u64 heap_bytes = (u64)GPU_TILE_HEAP_TILES * GPU_TILE_SIZE;
+    trim_probe(heap_bytes + 1, 0);
+    trim_probe(heap_bytes, heap_bytes);
+    trim_probe(heap_bytes + 1, heap_bytes);
+    GpuTilePoolStats held_trimmed = {};
+    gpu_tiles_pool_stats(&held_trimmed);
+    gpu_slot_usage(&live, &pending, &backing);
+    CHECK(tile_capacity_mib(&held_trimmed) == 192);
+    CHECK(held_trimmed.pending_free[GPU_TILE_PINNED] == GPU_TILE_HEAP_TILES);
+    CHECK(held_trimmed.pending_free[GPU_TILE_TEXTURE] == GPU_TILE_HEAP_TILES);
+    CHECK(held_trimmed.live[GPU_TILE_DOMAIN_SLOT] == 1);
+    CHECK(tile_domains_conserve(&held_trimmed));
+    CHECK(pending == GPU_SLOT_SIZE);
+    CHECK(backing == GPU_TILE_SIZE);
+    CHECK(gpu_queue_completed(slot) < held);
+    // One trim ran (the two probes at or under budget returned early), and it had no empty heap to
+    // give back: nothing was retired or released and no heap was made by it. The slot takes its own
+    // pinned heap and the 1024 target tiles need a second one (the slot's heap has 1023 free); the
+    // texture heap holds the 1024 texture tiles.
+    GpuTileHeapStats held_heaps = {};
+    gpu_tile_heap_stats(&held_heaps);
+    CHECK(held_heaps.trims == 1);
+    CHECK(held_heaps.made[GPU_TILE_PINNED] == heaps0.made[GPU_TILE_PINNED] + 2);
+    CHECK(held_heaps.made[GPU_TILE_TEXTURE] == heaps0.made[GPU_TILE_TEXTURE] + 1);
+    for (u32 c = 0; c < 2; c++) {
+        CHECK(held_heaps.trim_retired[c] == 0);
+        CHECK(held_heaps.trim_released[c] == 0);
+        CHECK(held_heaps.trim_view_released[c] == 0);
+        CHECK(held_heaps.released[c] == heaps0.released[c]);
+    }
+
+    // Hand the number over (a submission of nothing) and wait: the normal reclaim takes the slot's
+    // tile back to the pool in the same pass.
+    gpu_queue_execute_reserved(queue, slot, held, 0, nullptr);
+    gpu_queue_wait(slot, held);
+    CHECK(gpu_queue_completed(slot) >= held);
+    gpu_tiles_reclaim();
+    GpuTilePoolStats done = {};
+    gpu_tiles_pool_stats(&done);
+    gpu_slot_usage(&live, &pending, &backing);
+    CHECK(tile_capacity_mib(&done) == 128);
+    CHECK(done.pending_free[GPU_TILE_PINNED] == 0);
+    CHECK(done.pending_free[GPU_TILE_TEXTURE] == 0);
+    CHECK(done.used[GPU_TILE_PINNED] == 0);
+    CHECK(done.used[GPU_TILE_TEXTURE] == 0);
+    for (u32 d = 0; d < GPU_TILE_DOMAIN_COUNT; d++)
+        CHECK(done.live[d] == 0);
+    CHECK(tile_domains_conserve(&done));
+    CHECK(live == 0);
+    CHECK(pending == 0);
+    CHECK(backing == 0);
+    // Retirement drain after the normal reclaim, then the second DXGI sample: the pool's 128 MiB of
+    // spares is what DXGI should still show, but DXGI is reported, never asserted (driver/UMA dependent).
+    gpu_wait_idle();
+    GpuVideoMemory reclaim_vm = {};
+    bool have_reclaim_vm = have_vm && gpu_video_memory(&reclaim_vm);
+
+    // Completed and holding only the two spare heaps: zero and equal budgets keep them, an exceeded
+    // budget gives back every empty spare (capacity 128 -> 0) and touches no live or pending tile.
+    trim_probe(heap_bytes * 2 + 1, 0);
+    GpuTilePoolStats spare_zero = {};
+    gpu_tiles_pool_stats(&spare_zero);
+    CHECK(tile_capacity_mib(&spare_zero) == 128);
+    trim_probe(heap_bytes * 2, heap_bytes * 2);
+    GpuTilePoolStats spare_equal = {};
+    gpu_tiles_pool_stats(&spare_equal);
+    CHECK(tile_capacity_mib(&spare_equal) == 128);
+    CHECK(tile_domains_conserve(&spare_equal));
+
+    trim_probe(heap_bytes * 2 + 1, heap_bytes * 2);
+    GpuTilePoolStats trimmed = {};
+    gpu_tiles_pool_stats(&trimmed);
+    CHECK(tile_capacity_mib(&trimmed) == 0);
+    CHECK(trimmed.used[GPU_TILE_PINNED] == 0);
+    CHECK(trimmed.used[GPU_TILE_TEXTURE] == 0);
+    CHECK(trimmed.pending_free[GPU_TILE_PINNED] == 0);
+    CHECK(trimmed.pending_free[GPU_TILE_TEXTURE] == 0);
+    for (u32 d = 0; d < GPU_TILE_DOMAIN_COUNT; d++)
+        CHECK(trimmed.live[d] == 0);
+    CHECK(tile_domains_conserve(&trimmed));
+    // That trim found the two unviewed spares and released both at once: per class one trim_released
+    // and no retirement (nothing viewed). The release counters also hold what the reclaim before it
+    // gave back on its own: the second pinned heap (the spare floor is one per class) but not the
+    // single texture heap, which is that class's spare.
+    GpuTileHeapStats trim_heaps = {};
+    gpu_tile_heap_stats(&trim_heaps);
+    CHECK(trim_heaps.trims == held_heaps.trims + 1);
+    CHECK(trim_heaps.released[GPU_TILE_PINNED] == held_heaps.released[GPU_TILE_PINNED] + 2);
+    CHECK(trim_heaps.released[GPU_TILE_TEXTURE] == held_heaps.released[GPU_TILE_TEXTURE] + 1);
+    for (u32 c = 0; c < 2; c++) {
+        CHECK(trim_heaps.trim_released[c] == held_heaps.trim_released[c] + 1);
+        CHECK(trim_heaps.trim_retired[c] == held_heaps.trim_retired[c]);
+        CHECK(trim_heaps.trim_view_released[c] == held_heaps.trim_view_released[c]);
+        CHECK(trim_heaps.made[c] == held_heaps.made[c]);
+    }
+
+    // Same-class creation after a trim is visible in `made` and in the next sample's delta (churn is
+    // derived offline from sample-to-sample deltas, not stored in the pool).
+    u32 churn[GPU_TILE_HEAP_TILES];
+    CHECK(gpu_tiles_alloc(GPU_TILE_DOMAIN_TEXTURE, GPU_TILE_HEAP_TILES, churn));
+    GpuTileHeapStats churned = {};
+    gpu_tile_heap_stats(&churned);
+    CHECK(churned.made[GPU_TILE_TEXTURE] == trim_heaps.made[GPU_TILE_TEXTURE] + 1);
+    CHECK(churned.made[GPU_TILE_PINNED] == trim_heaps.made[GPU_TILE_PINNED]);
+    CHECK(churned.trim_released[GPU_TILE_TEXTURE] == trim_heaps.trim_released[GPU_TILE_TEXTURE]);
+    gpu_tiles_free(GPU_TILE_DOMAIN_TEXTURE, GPU_TILE_HEAP_TILES, churn);
+    gpu_tiles_reclaim();
+    // The rebuilt spare is trimmed away again: one more trim_released of that class, no retirement.
+    trim_probe(heap_bytes * 2 + 1, heap_bytes * 2);
+    GpuTilePoolStats churn_trimmed = {};
+    gpu_tiles_pool_stats(&churn_trimmed);
+    GpuTileHeapStats churn_trim_heaps = {};
+    gpu_tile_heap_stats(&churn_trim_heaps);
+    CHECK(tile_capacity_mib(&churn_trimmed) == 0);
+    CHECK(churn_trim_heaps.trims == trim_heaps.trims + 1);
+    CHECK(churn_trim_heaps.trim_released[GPU_TILE_TEXTURE] ==
+          trim_heaps.trim_released[GPU_TILE_TEXTURE] + 1);
+    CHECK(churn_trim_heaps.trim_retired[GPU_TILE_TEXTURE] == trim_heaps.trim_retired[GPU_TILE_TEXTURE]);
+    CHECK(churn_trim_heaps.made[GPU_TILE_TEXTURE] == churned.made[GPU_TILE_TEXTURE]);
+
+    gpu_wait_idle(); // trim retirement drain
+    GpuVideoMemory trim_vm = {};
+    bool have_trim_vm = have_vm && gpu_video_memory(&trim_vm);
+    printf("tile-reclaim: capacity 192 -> %llu MiB -> 0 MiB, slot backing -> %llu B\n",
+           (unsigned long long)tile_capacity_mib(&done), (unsigned long long)backing);
+    if (!have_vm || !have_reclaim_vm || !have_trim_vm)
+        printf("tile-reclaim: DXGI local: %s, %s, %s\n",
+               have_vm ? "sampled" : "unavailable", have_reclaim_vm ? "sampled" : "unavailable",
+               have_trim_vm ? "sampled" : "unavailable");
+    else
+        printf("tile-reclaim: DXGI local after alloc %llu MiB, after reclaim+drain %llu MiB, after "
+               "trim+drain %llu MiB of %llu MiB\n",
+               (unsigned long long)(full_vm.local_usage >> 20),
+               (unsigned long long)(reclaim_vm.local_usage >> 20),
+               (unsigned long long)(trim_vm.local_usage >> 20),
+               (unsigned long long)(trim_vm.local_budget >> 20));
+
+    // A viewed empty spare pinned heap is not released on trim: it retires (generation bumps) and is
+    // released once its view unmaps it.
+    u32 spare[GPU_TILE_HEAP_TILES];
+    CHECK(gpu_tiles_alloc(GPU_TILE_DOMAIN_TARGET, GPU_TILE_HEAP_TILES, spare));
+    gpu_tiles_free(GPU_TILE_DOMAIN_TARGET, GPU_TILE_HEAP_TILES, spare);
+    gpu_tiles_reclaim();
+    GpuTilePoolStats viewed_base = {};
+    gpu_tiles_pool_stats(&viewed_base);
+    CHECK(tile_capacity_mib(&viewed_base) == 64);
+    u32 viewed_slot = GPU_TILE_MAX_HEAPS, viewed_serial = 0;
+    for (u32 i = 0; i < GPU_TILE_MAX_HEAPS && viewed_slot == GPU_TILE_MAX_HEAPS; i++) {
+        u32 serial = 0;
+        if (gpu_tile_heap_view(i, &serial)) {
+            viewed_slot = i;
+            viewed_serial = serial;
+        }
+    }
+    CHECK(viewed_slot != GPU_TILE_MAX_HEAPS && viewed_serial != 0);
+    if (viewed_slot != GPU_TILE_MAX_HEAPS) {
+        u32 gen0 = gpu_tile_pinned_generation();
+        GpuTileHeapStats viewed_before_trim = {};
+        gpu_tile_heap_stats(&viewed_before_trim);
+        trim_probe(heap_bytes * 2 + 1, heap_bytes * 2);
+        // The viewed spare cannot be released under its view: the trim retires it instead, which the
+        // counters show as a retirement with no release yet.
+        GpuTileHeapStats viewed_trim_heaps = {};
+        gpu_tile_heap_stats(&viewed_trim_heaps);
+        CHECK(viewed_trim_heaps.trims == viewed_before_trim.trims + 1);
+        CHECK(viewed_trim_heaps.trim_retired[GPU_TILE_PINNED] ==
+              viewed_before_trim.trim_retired[GPU_TILE_PINNED] + 1);
+        CHECK(viewed_trim_heaps.trim_released[GPU_TILE_PINNED] ==
+              viewed_before_trim.trim_released[GPU_TILE_PINNED]);
+        CHECK(viewed_trim_heaps.trim_view_released[GPU_TILE_PINNED] ==
+              viewed_before_trim.trim_view_released[GPU_TILE_PINNED]);
+        CHECK(viewed_trim_heaps.released[GPU_TILE_PINNED] == viewed_before_trim.released[GPU_TILE_PINNED]);
+        GpuTilePoolStats viewed_trimmed = {};
+        gpu_tiles_pool_stats(&viewed_trimmed);
+        // The retiring heap is still allocated until its view unmaps it.
+        CHECK(tile_capacity_mib(&viewed_trimmed) == 64);
+        CHECK(gpu_tile_heap_retiring(viewed_slot));
+        CHECK(gpu_tile_pinned_generation() != gen0);
+        CHECK(viewed_trimmed.live[GPU_TILE_DOMAIN_TARGET] == 0);
+        CHECK(viewed_trimmed.live[GPU_TILE_DOMAIN_SLOT] == 0);
+        CHECK(viewed_trimmed.live[GPU_TILE_DOMAIN_TEXTURE] == 0);
+        CHECK(tile_domains_conserve(&viewed_trimmed));
+        gpu_tile_heap_unviewed(viewed_slot);
+        GpuTilePoolStats viewed_released = {};
+        gpu_tiles_pool_stats(&viewed_released);
+        CHECK(tile_capacity_mib(&viewed_released) == 0);
+        CHECK(tile_domains_conserve(&viewed_released));
+        // The unmap released the retired heap: the retirement is now closed as a view release.
+        GpuTileHeapStats viewed_released_heaps = {};
+        gpu_tile_heap_stats(&viewed_released_heaps);
+        CHECK(viewed_released_heaps.trim_view_released[GPU_TILE_PINNED] ==
+              viewed_trim_heaps.trim_view_released[GPU_TILE_PINNED] + 1);
+        CHECK(viewed_released_heaps.trim_retired[GPU_TILE_PINNED] ==
+              viewed_trim_heaps.trim_retired[GPU_TILE_PINNED]);
+        CHECK(viewed_released_heaps.released[GPU_TILE_PINNED] ==
+              viewed_trim_heaps.released[GPU_TILE_PINNED] + 1);
+        CHECK(viewed_released_heaps.released[GPU_TILE_TEXTURE] == viewed_trim_heaps.released[GPU_TILE_TEXTURE]);
+        gpu_wait_idle();
+    }
+    // --- frame-read heap affinity: a whole frame-read heap goes away, the stable one stays -----------
+    //
+    // Interleaved stable PT tiles and frame-read tiles fill two pinned heaps (1024 tiles each): the
+    // viewed frame-read heap holds through a pending fence, retires on pressure, and releases whole when
+    // its view unmaps, while the stable heap keeps every tile. Trim accounting is covered above.
+    GpuTilePoolStats fr_start = {};
+    gpu_tiles_pool_stats(&fr_start);
+    GpuTileHeapStats fr_base = {};
+    gpu_tile_heap_stats(&fr_base);
+    const u64 fr_mib = tile_capacity_mib(&fr_start), heap_mib = heap_bytes >> 20;
+    u32 stable[GPU_TILE_HEAP_TILES];
+    u32 frame_read[GPU_TILE_HEAP_TILES];
+    u32 st_taken = 0, fr_taken = 0;
+    bool fr_ok = gpu_tiles_alloc(GPU_TILE_DOMAIN_PT, 1, &stable[0]);
+    st_taken += fr_ok ? 1 : 0;
+    while (fr_ok && fr_taken < GPU_TILE_HEAP_TILES) {
+        fr_ok = gpu_tiles_alloc_frame_read(&frame_read[fr_taken]);
+        fr_taken += fr_ok ? 1 : 0;
+        if (fr_ok && st_taken < GPU_TILE_HEAP_TILES) {
+            fr_ok = gpu_tiles_alloc(GPU_TILE_DOMAIN_PT, 1, &stable[st_taken]);
+            st_taken += fr_ok ? 1 : 0;
+        }
+    }
+    CHECK(fr_ok && fr_taken == GPU_TILE_HEAP_TILES && st_taken == GPU_TILE_HEAP_TILES);
+    if (fr_ok) {
+        const u32 fr_slot = frame_read[0] / GPU_TILE_HEAP_TILES;
+        CHECK(fr_slot != stable[0] / GPU_TILE_HEAP_TILES); // affinity kept them apart
+        GpuTilePoolStats full = {};
+        gpu_tiles_pool_stats(&full);
+        CHECK(tile_capacity_mib(&full) == fr_mib + 2 * heap_mib);
+        CHECK(full.frame_read_heaps == fr_start.frame_read_heaps + 1);
+        CHECK(full.frame_read_taken == fr_start.frame_read_taken + GPU_TILE_HEAP_TILES);
+        CHECK(full.free[GPU_TILE_PINNED] == fr_start.free[GPU_TILE_PINNED]);
+        CHECK(tile_domains_conserve(&full));
+
+        // A pool view maps the frame-read heap; a reserved number never handed over holds its free batch.
+        u32 fr_serial = 0;
+        CHECK(gpu_tile_heap_view(fr_slot, &fr_serial) != nullptr && fr_serial != 0);
+        u64 held = gpu_queue_reserve(slot);
+        CHECK(held != 0);
+        gpu_tiles_free(GPU_TILE_DOMAIN_PT, GPU_TILE_HEAP_TILES, frame_read);
+        gpu_tiles_reclaim();
+        GpuTilePoolStats pending = {};
+        gpu_tiles_pool_stats(&pending);
+        CHECK(pending.pending_free[GPU_TILE_PINNED] == GPU_TILE_HEAP_TILES);
+        CHECK(pending.frame_read_taken == fr_start.frame_read_taken + GPU_TILE_HEAP_TILES);
+        CHECK(pending.live[GPU_TILE_DOMAIN_PT] == fr_start.live[GPU_TILE_DOMAIN_PT] + GPU_TILE_HEAP_TILES);
+        CHECK(tile_capacity_mib(&pending) == fr_mib + 2 * heap_mib);
+        CHECK(!gpu_tile_heap_retiring(fr_slot)); // nothing is empty yet
+        CHECK(tile_domains_conserve(&pending));
+
+        // The fence passes: the frame-read heap empties; the stable tiles are untouched.
+        gpu_queue_execute_reserved(queue, slot, held, 0, nullptr);
+        gpu_queue_wait(slot, held);
+        gpu_tiles_reclaim();
+        GpuTilePoolStats done = {};
+        gpu_tiles_pool_stats(&done);
+        CHECK(done.free[GPU_TILE_PINNED] == fr_start.free[GPU_TILE_PINNED] + GPU_TILE_HEAP_TILES);
+        CHECK(done.live[GPU_TILE_DOMAIN_PT] == fr_start.live[GPU_TILE_DOMAIN_PT] + GPU_TILE_HEAP_TILES);
+        CHECK(done.frame_read_taken == fr_start.frame_read_taken);
+        CHECK(tile_domains_conserve(&done));
+
+        // Pressure retires the viewed empty frame-read heap; unmapping its view releases it whole.
+        u32 gen = gpu_tile_pinned_generation();
+        trim_probe(heap_bytes * 2 + 1, heap_bytes);
+        CHECK(gpu_tile_heap_retiring(fr_slot));
+        CHECK(gpu_tile_pinned_generation() != gen);
+        gpu_tile_heap_unviewed(fr_slot);
+        GpuTilePoolStats released = {};
+        gpu_tiles_pool_stats(&released);
+        GpuTileHeapStats fr_heaps = {};
+        gpu_tile_heap_stats(&fr_heaps);
+        CHECK(tile_capacity_mib(&released) == fr_mib + heap_mib); // only the stable heap remains
+        CHECK(released.live[GPU_TILE_DOMAIN_PT] == fr_start.live[GPU_TILE_DOMAIN_PT] + GPU_TILE_HEAP_TILES);
+        CHECK(released.frame_read_heaps == fr_start.frame_read_heaps);
+        CHECK(fr_heaps.frame_read_released == fr_base.frame_read_released + 1);
+        CHECK(tile_domains_conserve(&released));
+        printf("tile-reclaim: frame-read heap released whole, pool -> %llu MiB, stable kept %llu MiB, "
+               "frame-read releases +%u\n",
+               (unsigned long long)tile_capacity_mib(&released), (unsigned long long)heap_mib,
+               fr_heaps.frame_read_released - fr_base.frame_read_released);
+    }
+    // The stable tiles outlived every frame-read heap; give back what this case took either way.
+    if (st_taken)
+        gpu_tiles_free(GPU_TILE_DOMAIN_PT, st_taken, stable);
+    if (fr_taken && !fr_ok)
+        gpu_tiles_free(GPU_TILE_DOMAIN_PT, fr_taken, frame_read);
+    gpu_tiles_reclaim();
+    gpu_wait_idle();
+
+    run_ring_floor_case(queue, slot);
+    gpu_queue_unregister(slot);
+    queue->Release();
+    printf("on_taken: tile-reclaim %s (%d failures)\n", g_failures ? "FAILED" : "passed", g_failures);
+    return g_failures;
+}
+
+
+// --- mixed read runs (gpu_translate_current_runs) ---------------------------------------------------
+
+// An extent the page tables hold only in part: the pages they hold are read from their tiles (GPU work
+// may have written them), the rest from the physical chunk's already-open window. The provider reports
+// that split so a texture upload copies run by run, instead of translating the whole extent and giving
+// every page the window serves a tile of its own. Reading through the runs must return the extent's
+// bytes, the tile's bytes must survive to the CPU access, an unprepared alias must be refused, and a
+// fully page-table extent has no window part left to report.
+#define MIXED_PAGES 128u
+#define MIXED_BYTES ((u64)MIXED_PAGES * PAGE_BYTES)
+#define MIXED_TILED_PAGE 3u
+
+// Contents identified by value, so a byte a GPU copy moved (or failed to move) is told apart.
+static void mixed_fill(u8* dst, u64 bytes, u32 seed) {
+    for (u64 i = 0; i < bytes / 4; i++) {
+        u32 value = (u32)i * 2654435761u + seed;
+        memcpy(dst + i * 4, &value, sizeof(value));
+    }
+}
+
+struct GpuCopy {
+    ID3D12Resource* dst;
+    u64 dst_offset;
+    ID3D12Resource* src;
+    u64 src_offset;
+    u64 bytes;
+};
+
+// Hands `count` buffer copies to the queue through the production admission and waits for them: the
+// copies reach the page tables' tiles and the chunk window's title memory.
+static void run_copies(ID3D12CommandAllocator* allocator, ID3D12GraphicsCommandList* list,
+                       ID3D12CommandQueue* queue, u32 slot, const GpuCopy* copies, u32 count) {
+    u64 number = gpu_queue_reserve(slot);
+    CHECK(number != 0);
+    CHECK(SUCCEEDED(allocator->Reset()));
+    CHECK(SUCCEEDED(list->Reset(allocator, nullptr)));
+    for (u32 i = 0; i < count; i++)
+        list->CopyBufferRegion(copies[i].dst, copies[i].dst_offset, copies[i].src,
+                               copies[i].src_offset, copies[i].bytes);
+    CHECK(SUCCEEDED(list->Close()));
+    ID3D12CommandList* lists[] = {list};
+    {
+        GpuPtWriter writer(queue);
+        gpu_queue_execute_reserved(queue, slot, number, 1, lists);
+    }
+    gpu_queue_wait(slot, number);
+    CHECK(gpu_queue_completed(slot) >= number);
+}
+
+// A frame-read heap the pack empties is given back whole: its tiles move into free slots of the heaps
+// that stay (copied by the GPU, every entry and alias remapped), the pages read through their unchanged
+// segment addresses, and the empty source heap retires under pressure and is released once the page
+// tables' pool view unmaps it.
+static void run_frame_read_pack(ID3D12Device* device, ID3D12CommandQueue* queue, u32 slot,
+                                ID3D12CommandAllocator* allocator, ID3D12GraphicsCommandList* list) {
+    enum { SRC = 5, HOLES = 64 };
+    const u64 heap_bytes = (u64)GPU_TILE_HEAP_TILES * GPU_TILE_SIZE;
+    const u64 heap_mib = heap_bytes >> 20;
+    gpu_wait_idle();
+    gpu_tiles_reclaim();
+    GpuTilePoolStats before = {};
+    gpu_tiles_pool_stats(&before);
+    GpuTileHeapStats heaps_before = {};
+    gpu_tile_heap_stats(&heaps_before);
+    // Fill every frame-read heap to its last free tile (and a whole one more when that leaves fewer than
+    // the holes), so the only sparse frame-read heap is the one the SRC pages take next.
+    const u32 fill = before.frame_read_heaps * GPU_TILE_HEAP_TILES - before.frame_read_taken;
+    const u32 filler = fill + (fill >= HOLES ? 0 : GPU_TILE_HEAP_TILES);
+    const u32 pages = filler + SRC + 1; // the last page is translated after the trim, to unmap the view
+    MemAddressLimits limits = {};
+    mem_gpu_window(&limits.lowest, &limits.highest);
+    limits.alignment = MiB(8);
+    const u32 flags = MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS | MEM_RANGE_GPU_LOCAL;
+    u8* base = (u8*)mem_reserve_placeholder((u64)pages * PAGE_BYTES, limits, flags, PAGE_READWRITE, 0);
+    CHECK(base != nullptr);
+    if (!base)
+        return;
+    u64* frames = (u64*)malloc((size_t)pages * sizeof(u64));
+    u64* scattered = (u64*)malloc((size_t)pages * sizeof(u64));
+    u8* alias = nullptr;
+    ID3D12Resource* readback = nullptr;
+    const bool have_frames = frames && scattered && mem_physical_alloc(pages, frames);
+    bool mapped = false, alias_mapped = false, ok = have_frames;
+    CHECK(have_frames);
+    if (ok) {
+        // Reversed frames: adjacent pages are not adjacent physical pages, so the pages are held in
+        // page-table tiles rather than read through one direct window over consecutive frames.
+        for (u32 i = 0; i < pages; i++)
+            scattered[i] = frames[pages - 1 - i];
+        mapped = mem_map_physical(base, pages, scattered);
+        ok = mapped;
+        CHECK(mapped);
+    }
+    GpuAddress addrs[SRC] = {};
+    GpuAddress alias_addr = {};
+    if (ok) {
+        for (u32 i = 0; i < pages; i++)
+            memset(base + (u64)i * PAGE_BYTES, (int)(0x20 + i % 0x5f), PAGE_BYTES);
+        // The filler fills every frame-read heap to its last tile; the SRC pages after it take a heap of
+        // their own, which is the one the pack empties. The last source page is translated below, after
+        // the first readback, so its pending map keeps the pack from running yet.
+        for (u32 i = 0; i < filler + SRC - 1; i++) {
+            GpuAddress at = {};
+            bool page_table = false;
+            ok = gpu_translate((u64)(base + (u64)i * PAGE_BYTES), PAGE_BYTES, GPU_READ, &at, &page_table);
+            CHECK(ok && page_table);
+            if (!ok || !page_table) {
+                ok = false;
+                break;
+            }
+            if (i >= filler)
+                addrs[i - filler] = at;
+        }
+    }
+    if (ok) {
+        alias = (u8*)mem_reserve_placeholder(PAGE_BYTES, limits, flags, PAGE_READWRITE, 0);
+        CHECK(alias != nullptr);
+        ok = alias != nullptr;
+    }
+    if (ok) {
+        u64 alias_frame = scattered[filler]; // the frame the page at `filler` maps, not frames[filler]
+        alias_mapped = mem_map_physical(alias, 1, &alias_frame);
+        ok = alias_mapped;
+        CHECK(alias_mapped);
+    }
+    if (ok) {
+        bool alias_pt = false;
+        ok = gpu_translate((u64)alias, PAGE_BYTES, GPU_READ, &alias_addr, &alias_pt);
+        CHECK(ok && alias_pt);
+        ok = ok && alias_pt;
+    }
+    if (ok) {
+        // One batch: the holes the source heap's tiles move into.
+        ok = mem_map_physical(base + (u64)(filler - HOLES) * PAGE_BYTES, HOLES, nullptr);
+        CHECK(ok);
+    }
+    if (ok) {
+        gpu_page_tables_submit(queue);
+        gpu_wait_idle();
+        gpu_tiles_reclaim();
+        readback = make_readback(device, (u64)(SRC + 1) * PAGE_BYTES, 0xCC);
+        CHECK(readback != nullptr);
+        ok = readback != nullptr;
+    }
+    auto matches = [&](u32 count, const u8* page0) -> bool {
+        GpuCopy copies[SRC + 1] = {};
+        u32 n = 0;
+        for (u32 i = 0; i < count; i++) {
+            if (!addrs[i].buffer)
+                return false;
+            copies[n] = {readback, (u64)n * PAGE_BYTES, addrs[i].buffer, addrs[i].offset, PAGE_BYTES};
+            n++;
+        }
+        copies[n++] = {readback, (u64)n * PAGE_BYTES, alias_addr.buffer, alias_addr.offset, PAGE_BYTES};
+        run_copies(allocator, list, queue, slot, copies, n);
+        void* got = nullptr;
+        if (FAILED(readback->Map(0, nullptr, &got)) || !got)
+            return false;
+        bool same = true;
+        for (u32 i = 0; i < count && same; i++)
+            same = memcmp((u8*)got + (u64)i * PAGE_BYTES,
+                          page0 && !i ? page0 : base + (u64)(filler + i) * PAGE_BYTES, PAGE_BYTES) == 0;
+        if (same)
+            same = memcmp((u8*)got + (u64)count * PAGE_BYTES,
+                          page0 ? page0 : base + (u64)filler * PAGE_BYTES, PAGE_BYTES) == 0;
+        readback->Unmap(0, nullptr);
+        return same;
+    };
+    if (ok) {
+        CHECK(matches(4, nullptr));
+        // A translation after the last flush leaves a pending map: the pack skips without moving tiles.
+        GpuAddress at = {};
+        bool page_table = false;
+        ok = gpu_translate((u64)(base + (u64)(filler + 4) * PAGE_BYTES), PAGE_BYTES, GPU_READ, &at,
+                           &page_table);
+        CHECK(ok && page_table);
+        if (!ok || !page_table) {
+            ok = false;
+        } else {
+            addrs[4] = at;
+            GpuTilePoolStats pending = {};
+            gpu_tiles_pool_stats(&pending);
+            gpu_page_tables_request_pack(1);
+            gpu_page_tables_pack();
+            GpuTilePoolStats skipped = {};
+            gpu_tiles_pool_stats(&skipped);
+            CHECK(tile_capacity_mib(&skipped) == tile_capacity_mib(&pending));
+            CHECK(skipped.frame_read_heaps == pending.frame_read_heaps);
+            CHECK(skipped.frame_read_taken == pending.frame_read_taken);
+            gpu_page_tables_submit(queue);
+            gpu_wait_idle();
+            gpu_tiles_reclaim();
+        }
+    }
+    if (ok) {
+        // Clean mappings and idle queues: the whole source heap moves into the destination holes.
+        GpuTilePoolStats pre_pack = {};
+        gpu_tiles_pool_stats(&pre_pack);
+        gpu_page_tables_request_pack(1);
+        gpu_page_tables_pack();
+        gpu_wait_idle();
+        gpu_tiles_reclaim();
+        GpuTilePoolStats packed = {};
+        gpu_tiles_pool_stats(&packed);
+        CHECK(packed.frame_read_taken == pre_pack.frame_read_taken); // moved, none taken or given back
+        CHECK(matches(SRC, nullptr));
+        printf("on_taken: frame-read pack: taken %u -> %u, heaps %u -> %u, capacity %llu -> %llu MiB\n",
+               pre_pack.frame_read_taken, packed.frame_read_taken, pre_pack.frame_read_heaps,
+               packed.frame_read_heaps, (unsigned long long)tile_capacity_mib(&pre_pack),
+               (unsigned long long)tile_capacity_mib(&packed));
+
+        // Pressure retires the empty source heap (the pool's view still maps it); the next translation's
+        // mapping makes the page tables sync their pool view, which unmaps that view and releases it whole.
+        trim_probe(heap_bytes * 2 + 1, heap_bytes);
+        const u64 marker = 0x1122334455667788ull;
+        memcpy(base + (u64)filler * PAGE_BYTES, &marker, sizeof(marker));
+        GpuAddress extra = {};
+        bool extra_pt = false;
+        CHECK(gpu_translate((u64)(base + (u64)(filler + SRC) * PAGE_BYTES), PAGE_BYTES, GPU_READ, &extra,
+                            &extra_pt));
+        CHECK(extra_pt);
+        gpu_page_tables_submit(queue);
+        gpu_wait_idle();
+        gpu_tiles_reclaim();
+        GpuTilePoolStats released = {};
+        gpu_tiles_pool_stats(&released);
+        GpuTileHeapStats heaps_after = {};
+        gpu_tile_heap_stats(&heaps_after);
+        CHECK(heaps_after.frame_read_released > heaps_before.frame_read_released);
+        CHECK(tile_capacity_mib(&released) + heap_mib <= tile_capacity_mib(&pre_pack));
+        // A later CPU write reaches the moved tile through the same segment address and its alias.
+        CHECK(matches(SRC, base + (u64)filler * PAGE_BYTES));
+        printf("on_taken: frame-read pack released %llu MiB (released +%u)\n",
+               (unsigned long long)(tile_capacity_mib(&pre_pack) - tile_capacity_mib(&released)),
+               heaps_after.frame_read_released - heaps_before.frame_read_released);
+    }
+    // Give back everything this case took either way.
+    if (mapped) {
+        CHECK(mem_map_physical(base, pages, nullptr));
+        if (alias_mapped)
+            CHECK(mem_map_physical(alias, 1, nullptr));
+        gpu_page_tables_submit(queue);
+        gpu_wait_idle();
+        gpu_tiles_reclaim();
+    }
+    CHECK(mem_release(base));
+    if (alias)
+        CHECK(mem_release(alias));
+    if (have_frames)
+        mem_physical_free(pages, frames);
+    free(frames);
+    free(scattered);
+    if (readback)
+        readback->Release();
+}
+
+static bool readback_is_zero(ID3D12Resource* readback, u64 bytes) {
+    void* mapped = nullptr;
+    if (FAILED(readback->Map(0, nullptr, &mapped)) || !mapped)
+        return false;
+    bool zero = true;
+    const u64* words = (const u64*)mapped;
+    for (u64 i = 0; zero && i < bytes / sizeof(u64); i++)
+        zero = words[i] == 0;
+    readback->Unmap(0, nullptr);
+    return zero;
+}
+
+static bool readback_equals(ID3D12Resource* readback, const void* want, u64 bytes) {
+    void* mapped = nullptr;
+    if (FAILED(readback->Map(0, nullptr, &mapped)) || !mapped)
+        return false;
+    const bool same = memcmp(mapped, want, (size_t)bytes) == 0;
+    readback->Unmap(0, nullptr);
+    return same;
+}
+
+static bool readback_fill(ID3D12Resource* readback, u64 offset, u64 bytes, u8 value) {
+    void* mapped = nullptr;
+    if (FAILED(readback->Map(0, nullptr, &mapped)) || !mapped)
+        return false;
+    memset((u8*)mapped + offset, value, (size_t)bytes);
+    readback->Unmap(0, nullptr);
+    return true;
+}
+
+// Placeholder pages whose frames have no system memory are served as zeros through their unmapped
+// segment pages (no tile). A normal GPU_READ translation with a view pin takes that route, GPU work reads
+// zeros through it, and only the pages that gain memory or a tile are promoted - never their neighbours.
+static void run_deferred_zero_reads(ID3D12Device* device, ID3D12CommandQueue* queue, u32 slot,
+                                    ID3D12CommandAllocator* allocator, ID3D12GraphicsCommandList* list) {
+    enum { pages = 128 };
+    const u64 bytes = (u64)pages * PAGE_BYTES;
+    MemAddressLimits limits = {};
+    mem_gpu_window(&limits.lowest, &limits.highest);
+    limits.alignment = MiB(8);
+    const u32 flags = MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS | MEM_RANGE_GPU_LOCAL;
+    u8* base = (u8*)mem_reserve_placeholder(bytes, limits, flags, PAGE_READWRITE, 0);
+    CHECK(base != nullptr);
+    if (!base)
+        return;
+    u64 frames[pages] = {};
+    CHECK(mem_physical_alloc(pages, frames));
+    CHECK(mem_map_physical(base, pages, frames));
+    CHECK(!mem_physical_bound(frames[0]));
+    for (u32 i = 1; i < pages; i++)
+        CHECK(!mem_physical_bound(frames[i]));
+
+    PageTableUsage before = {}, zero = {};
+    PageTableUsage before_cpu = {}, after_cpu = {};
+    PageTableUsage before_gpu = {}, eager = {}, after_gpu = {};
+    PageTableUsage before_remap = {}, after_pending = {}, after_remap = {};
+    gpu_page_tables_usage(&before);
+    GpuAddress read = {};
+    bool read_pt = false, pinned = false;
+    const bool read_ok = gpu_translate((u64)base, bytes, GPU_READ, &read, &read_pt, false, false, true,
+                                       &pinned);
+    CHECK(read_ok);
+    CHECK(read_pt);
+    CHECK(pinned);
+    if (!read_ok || !read_pt || !pinned) {
+        if (pinned)
+            gpu_page_tables_view_unpin((u64)base, bytes);
+        CHECK(mem_map_physical(base, pages, nullptr));
+        CHECK(mem_release(base));
+        mem_physical_free(pages, frames);
+        return;
+    }
+    gpu_page_tables_usage(&zero);
+    CHECK(zero.tiles == before.tiles); // no tile for any of the 128 pages
+    CHECK(zero.deferred_zero_pages == before.deferred_zero_pages + pages);
+    CHECK(!mem_physical_bound(frames[0]));
+
+    ID3D12Resource* readback = make_readback(device, bytes, 0xCC);
+    CHECK(readback != nullptr);
+    if (!readback) {
+        gpu_page_tables_view_unpin((u64)base, bytes);
+        CHECK(mem_map_physical(base, pages, nullptr));
+        CHECK(mem_release(base));
+        mem_physical_free(pages, frames);
+        return;
+    }
+    gpu_page_tables_submit(queue);
+    GpuCopy whole = {readback, 0, read.buffer, read.offset, bytes};
+    run_copies(allocator, list, queue, slot, &whole, 1);
+    CHECK(readback_is_zero(readback, bytes));
+
+    // One page gains memory through a CPU alias: exactly that page is promoted, and the translation made
+    // before the write sees the CPU's bytes.
+    u8 pattern[PAGE_BYTES];
+    for (u32 i = 0; i < PAGE_BYTES; i++)
+        pattern[i] = (u8)(i * 7u + 3u);
+    u8* alias = (u8*)mem_reserve_placeholder(PAGE_BYTES, limits, flags, PAGE_READWRITE, 0);
+    CHECK(alias != nullptr);
+    if (alias) {
+        CHECK(mem_map_physical(alias, 1, &frames[0]));
+        memcpy(alias, pattern, PAGE_BYTES);
+        CHECK(mem_physical_bound(frames[0]));
+        gpu_page_tables_usage(&before_cpu);
+        gpu_page_tables_submit(queue);
+        gpu_page_tables_usage(&after_cpu);
+        CHECK(after_cpu.tiles == before_cpu.tiles + PAGE_BYTES);
+        CHECK(after_cpu.deferred_zero_pages == before_cpu.deferred_zero_pages - 1);
+        CHECK(after_cpu.promotions == before_cpu.promotions + 1);
+        GpuCopy page0 = {readback, 0, read.buffer, read.offset, PAGE_BYTES};
+        run_copies(allocator, list, queue, slot, &page0, 1);
+        CHECK(readback_equals(readback, pattern, PAGE_BYTES));
+    }
+
+    // A normal GPU_WRITE translation through another alias is eager before its frame has memory: it takes
+    // one tile, the GPU write lands in it, and the original translation reads the same bytes. No neighbour
+    // is promoted. The GPU alias is read by GPU work before any CPU touch.
+    u8* alias2 = (u8*)mem_reserve_placeholder(PAGE_BYTES, limits, flags, PAGE_READWRITE, 0);
+    CHECK(alias2 != nullptr);
+    if (alias2) {
+        CHECK(mem_map_physical(alias2, 1, &frames[1]));
+        gpu_page_tables_usage(&before_gpu);
+        GpuAddress gw = {};
+        bool gw_pt = false;
+        const bool gw_ok = gpu_translate((u64)alias2, PAGE_BYTES, GPU_WRITE, &gw, &gw_pt);
+        CHECK(gw_ok);
+        CHECK(gw_pt);
+        gpu_page_tables_usage(&eager);
+        CHECK(eager.tiles == before_gpu.tiles + PAGE_BYTES);
+        CHECK(!mem_physical_bound(frames[1]));
+        if (gw_ok && gw_pt) {
+            gpu_page_tables_submit(queue);
+            u8 gpu_pattern[PAGE_BYTES];
+            for (u32 i = 0; i < PAGE_BYTES; i++)
+                gpu_pattern[i] = (u8)(i * 13u + 5u);
+            ID3D12Resource* upload = make_upload(device, PAGE_BYTES, gpu_pattern);
+            CHECK(upload != nullptr);
+            if (upload) {
+                u64 number = gpu_write(allocator, list, queue, slot, gw, upload, PAGE_BYTES);
+                gpu_queue_wait(slot, number);
+                CHECK(gpu_queue_completed(slot) >= number);
+                upload->Release();
+                CHECK(readback_fill(readback, 0, PAGE_BYTES, 0xCC));
+                // The read translation taken before the write, not the write's own alias, must return the
+                // GPU's bytes through the frame's tile - and before any CPU copy back of the page.
+                GpuCopy page1 = {readback, 0, read.buffer, read.offset + PAGE_BYTES, PAGE_BYTES};
+                run_copies(allocator, list, queue, slot, &page1, 1);
+                CHECK(readback_equals(readback, gpu_pattern, PAGE_BYTES));
+                mem_flush_taken_pages(alias2, PAGE_BYTES);
+                CHECK(memcmp(alias2, gpu_pattern, PAGE_BYTES) == 0);
+                gpu_page_tables_usage(&after_gpu);
+                CHECK(after_gpu.tiles == eager.tiles);
+                CHECK(after_gpu.tiles == before.tiles + 2 * PAGE_BYTES);
+                CHECK(after_gpu.deferred_zero_pages == before.deferred_zero_pages + pages - 2);
+                // The GPU write gave frame 1 a tile; the base address's page for it promotes from that
+                // tile at the next flush (the page itself never gained a CPU alias).
+                CHECK(after_gpu.promotions == before_gpu.promotions + 1);
+                for (u32 i = 2; i < pages; i++)
+                    CHECK(!mem_physical_bound(frames[i]));
+            }
+        }
+    }
+
+    // A direct GPU_WRITE on the SAME address upgrades a page the read translation already deferred: it
+    // must fail closed onto a tile (never keep serving the zero page), and the bytes written there are
+    // what the earlier read translation returns.
+    {
+        const u64 upgrade_va = (u64)base + 3 * PAGE_BYTES;
+        u8 upgrade_pattern[PAGE_BYTES];
+        for (u32 i = 0; i < PAGE_BYTES; i++)
+            upgrade_pattern[i] = (u8)(i * 29u + 11u);
+        PageTableUsage before_upgrade = {}, after_upgrade = {};
+        gpu_page_tables_usage(&before_upgrade);
+        GpuAddress sw = {};
+        bool sw_pt = false;
+        const bool sw_ok = gpu_translate(upgrade_va, PAGE_BYTES, GPU_WRITE, &sw, &sw_pt);
+        CHECK(sw_ok);
+        CHECK(sw_pt);
+        CHECK(!mem_physical_bound(frames[3]));
+        if (sw_ok && sw_pt) {
+            gpu_page_tables_submit(queue);
+            ID3D12Resource* upgrade_upload = make_upload(device, PAGE_BYTES, upgrade_pattern);
+            CHECK(upgrade_upload != nullptr);
+            if (upgrade_upload) {
+                u64 number = gpu_write(allocator, list, queue, slot, sw, upgrade_upload, PAGE_BYTES);
+                gpu_queue_wait(slot, number);
+                CHECK(gpu_queue_completed(slot) >= number);
+                upgrade_upload->Release();
+                CHECK(readback_fill(readback, 0, PAGE_BYTES, 0xCC));
+                GpuCopy upgraded = {readback, 0, read.buffer, read.offset + 3 * PAGE_BYTES, PAGE_BYTES};
+                run_copies(allocator, list, queue, slot, &upgraded, 1);
+                CHECK(readback_equals(readback, upgrade_pattern, PAGE_BYTES));
+                gpu_page_tables_usage(&after_upgrade);
+                CHECK(after_upgrade.tiles == before_upgrade.tiles + PAGE_BYTES);
+                CHECK(after_upgrade.deferred_zero_pages == before_upgrade.deferred_zero_pages - 1);
+                CHECK(!mem_physical_bound(frames[3]));
+            }
+        }
+    }
+
+    // Remap the first page to a pending frame and back to its bound frame while the translation's view
+    // pin is held. The intermediate submit serves the pending page as zeros; mapping back restores the
+    // bound page and its tile, so replaying the same translated buffer returns the page unchanged.
+    if (alias) {
+        gpu_page_tables_usage(&before_remap);
+        u64 pending = frames[2];
+        CHECK(mem_map_physical(base, 1, &pending));
+        CHECK(!mem_physical_bound(frames[2]));
+        gpu_page_tables_submit(queue);
+        gpu_page_tables_usage(&after_pending);
+        CHECK(readback_fill(readback, 0, PAGE_BYTES, 0xCC));
+        GpuCopy pending_read = {readback, 0, read.buffer, read.offset, PAGE_BYTES};
+        run_copies(allocator, list, queue, slot, &pending_read, 1);
+        CHECK(readback_is_zero(readback, PAGE_BYTES));
+        CHECK(mem_map_physical(base, 1, &frames[0]));
+        CHECK(mem_physical_bound(frames[0]));
+        gpu_page_tables_submit(queue);
+        gpu_page_tables_usage(&after_remap);
+        CHECK(after_remap.tiles == before_remap.tiles);
+        CHECK(readback_fill(readback, 0, PAGE_BYTES, 0xCC));
+        GpuCopy replay = {readback, 0, read.buffer, read.offset, PAGE_BYTES};
+        run_copies(allocator, list, queue, slot, &replay, 1);
+        CHECK(readback_equals(readback, pattern, PAGE_BYTES));
+    }
+
+    printf("deferred-zero: read %u pages, tables %llu -> %llu B (zero-read +%llu B), CPU page +%llu B, "
+           "GPU page +%llu B (tiles +%llu B), deferred %llu -> %llu, remap tiles %llu -> %llu -> %llu, "
+           "promotions %llu -> %llu\n",
+           (unsigned)pages, (unsigned long long)before.tiles, (unsigned long long)after_gpu.tiles,
+           (unsigned long long)(zero.tiles - before.tiles),
+           (unsigned long long)(after_cpu.tiles - before_cpu.tiles),
+           (unsigned long long)(eager.tiles - before_gpu.tiles),
+           (unsigned long long)(after_gpu.tiles - before.tiles),
+           (unsigned long long)before.deferred_zero_pages,
+           (unsigned long long)after_gpu.deferred_zero_pages,
+           (unsigned long long)before_remap.tiles, (unsigned long long)after_pending.tiles,
+           (unsigned long long)after_remap.tiles, (unsigned long long)before.promotions,
+           (unsigned long long)after_gpu.promotions);
+
+    // Retire the view pin and every placeholder mapping, let the page tables release their tiles
+    // through a submit, then release the mappings and physical frames.
+    gpu_page_tables_view_unpin((u64)base, bytes);
+    CHECK(mem_map_physical(base, pages, nullptr));
+    if (alias)
+        CHECK(mem_map_physical(alias, 1, nullptr));
+    if (alias2)
+        CHECK(mem_map_physical(alias2, 1, nullptr));
+    gpu_page_tables_submit(queue);
+    // Deferring one page again makes the next flush scan the list: every page unmapped above leaves it
+    // (their entries no longer say logical zero), so only the probe's own page is still deferred - the
+    // 128 pages of this test leave no extra entry behind.
+    u8* probe = (u8*)mem_reserve_placeholder(PAGE_BYTES, limits, flags, PAGE_READWRITE, 0);
+    CHECK(probe != nullptr);
+    if (probe) {
+        CHECK(mem_map_physical(probe, 1, &frames[2]));
+        CHECK(!mem_physical_bound(frames[2]));
+        GpuAddress probe_read = {};
+        bool probe_pt = false;
+        CHECK(gpu_translate((u64)probe, PAGE_BYTES, GPU_READ, &probe_read, &probe_pt));
+        CHECK(probe_pt);
+        gpu_page_tables_submit(queue);
+        PageTableUsage after_cleanup = {};
+        gpu_page_tables_usage(&after_cleanup);
+        CHECK(after_cleanup.deferred_zero_pages == before.deferred_zero_pages + 1);
+        CHECK(mem_map_physical(probe, 1, nullptr));
+        CHECK(mem_release(probe));
+    }
+    if (alias)
+        CHECK(mem_release(alias));
+    if (alias2)
+        CHECK(mem_release(alias2));
+    CHECK(mem_release(base));
+    mem_physical_free(pages, frames);
+    readback->Release();
+}
+
+// --- mixed-source detile over real swizzled 64 KiB blocks -------------------------------------------
+
+// gpu_untile_dispatch_mixed reads one subresource from four runs at once: a page-table tile (the GPU
+// marker page) and the already-open windows of the neighbouring physical pages. Each console texture is
+// exactly four 64 KiB swizzle blocks, so the runs cut at block boundaries. The shader's output must be
+// the bytes the CPU layout library derives from the same composite, with 1/2-byte elements packed into
+// dwords and 8/16-byte elements read whole. The split itself takes no tile and no copyback; the
+// whole-span translation the mixed path replaces takes one tile per window page (measured).
+struct MixedCase {
+    DXGI_FORMAT format;
+    u32 width, height;
+};
+
+static void run_mixed_untile_gpu(ID3D12Device* device, ID3D12CommandQueue* queue, u32 slot,
+                                 ID3D12CommandAllocator* allocator, ID3D12GraphicsCommandList* list) {
+    if (console_layout_generation() == 0) {
+        const bool laid_out = console_layout_init(CONSOLE_SERIES_X);
+        CHECK(laid_out);
+        if (!laid_out) {
+            printf("mixed-untile: console layout init failed\n");
+            return;
+        }
+    }
+    const u32 group_bytes = GPU_UNTILE_MIXED_RUNS * PAGE_BYTES;
+    const MixedCase cases[] = {
+        {DXGI_FORMAT_R8_UNORM, 512, 512},
+        {DXGI_FORMAT_R16_UNORM, 512, 256},
+        {DXGI_FORMAT_R32_UINT, 256, 256},
+        {DXGI_FORMAT_R32G32_UINT, 256, 128},
+        {DXGI_FORMAT_R32G32B32A32_UINT, 128, 128},
+    };
+    for (u32 c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        ConsoleTextureDesc d = {};
+        d.dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        d.width = cases[c].width;
+        d.height = cases[c].height;
+        d.depth_or_array_size = 1;
+        d.mip_levels = 1;
+        d.format = cases[c].format;
+        d.sample_count = 1;
+        d.layout = CONSOLE_LAYOUT_SWIZZLE | ADDR_SW_64KB_S_X;
+        d.flags = D3D12_RESOURCE_FLAG_NONE;
+        ConsoleTextureLayout layout = {};
+        ConsoleSubresourceAddressing a = {};
+        if (!console_texture_layout(d, &layout) ||
+            !console_subresource_addressing(d, layout, 0, 0, 0, &a, true)) {
+            printf("mixed-untile: %ux%u format %u has no addressing\n", (unsigned)d.width, (unsigned)d.height,
+                   (unsigned)d.format);
+            CHECK(false);
+            continue;
+        }
+        u64 start = 0, end = 0;
+        console_subresource_extent(a, &start, &end);
+        const u64 row_pitch = (u64)a.width * a.bytes_per_element;
+        const u64 slice_pitch = row_pitch * a.height;
+        if (end > group_bytes || row_pitch > 0xFFFFFFFFull || slice_pitch > 0xFFFFFFFFull) {
+            printf("mixed-untile: %ux%u format %u does not fit four pages (%llu)\n", (unsigned)d.width,
+                   (unsigned)d.height, (unsigned)d.format, (unsigned long long)end);
+            CHECK(false);
+            continue;
+        }
+
+        MemAddressLimits limits = {};
+        mem_gpu_window(&limits.lowest, &limits.highest);
+        limits.alignment = MiB(8);
+        const u32 flags = MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS | MEM_RANGE_GPU_LOCAL;
+        u8* base = (u8*)mem_reserve_placeholder(group_bytes, limits, flags, PAGE_READWRITE, 0);
+        CHECK(base != nullptr);
+        if (!base)
+            continue;
+        u64 frames[GPU_UNTILE_MIXED_RUNS] = {};
+        CHECK(mem_physical_alloc(GPU_UNTILE_MIXED_RUNS, frames));
+        // Page 0 -> frame 1, page 1 -> frame 2, page 2 -> frame 3, page 3 -> frame 0: the tile page's
+        // neighbours and the last two windows are not adjacent physical pages, so four runs remain.
+        u64 scattered[GPU_UNTILE_MIXED_RUNS] = {frames[1], frames[2], frames[3], frames[0]};
+        CHECK(mem_map_physical(base, GPU_UNTILE_MIXED_RUNS, scattered));
+        for (u32 k = 0; k < GPU_UNTILE_MIXED_RUNS; k++)
+            CHECK(mem_physical_ptr(frames[k]) != nullptr);
+
+        u8* linear = (u8*)malloc((size_t)slice_pitch);
+        u8* expected = (u8*)malloc((size_t)slice_pitch);
+        u8* composite = (u8*)malloc((size_t)group_bytes);
+        CHECK(linear && expected && composite);
+        if (!linear || !expected || !composite) {
+            free(composite);
+            free(linear);
+            free(expected);
+            continue;
+        }
+        mixed_fill(linear, slice_pitch, 0x9E37u + a.bytes_per_element);
+        if (!console_copy_subresource(d, layout, 0, 0, 0, composite, linear, row_pitch, slice_pitch,
+                                      true)) {
+            printf("mixed-untile: %ux%u format %u did not copy in\n", (unsigned)d.width, (unsigned)d.height,
+                   (unsigned)d.format);
+            CHECK(false);
+            free(composite);
+            free(linear);
+            free(expected);
+            continue;
+        }
+        // Bind the frames and fill title memory before the page tables take any page: base is not
+        // touched after gpu_translate below, or the CPU read would copy the newer tile back.
+        memcpy(base, composite, (size_t)group_bytes);
+
+        // The page the page tables hold (GPU work writes its marker), then the neighbours' open windows.
+        GpuAddress tiled = {};
+        bool tiled_pt = false;
+        CHECK(gpu_translate((u64)base + PAGE_BYTES, PAGE_BYTES, GPU_WRITE, &tiled, &tiled_pt));
+        CHECK(tiled_pt);
+        if (!tiled_pt) {
+            free(composite);
+            free(linear);
+            free(expected);
+            continue;
+        }
+        for (u32 p = 0; p < GPU_UNTILE_MIXED_RUNS; p++) {
+            if (p == 1)
+                continue;
+            GpuAddress opened = {};
+            CHECK(gpu_translate_bound_physical((u64)base + p * PAGE_BYTES, PAGE_BYTES, true, &opened));
+        }
+        gpu_page_tables_submit(queue);
+        u32 marker = 0xC0FFEE00u + a.bytes_per_element;
+        ID3D12Resource* upload = make_upload(device, sizeof(marker), &marker);
+        CHECK(upload != nullptr);
+        if (!upload) {
+            free(composite);
+            free(linear);
+            free(expected);
+            continue;
+        }
+        gpu_queue_wait(slot, gpu_write(allocator, list, queue, slot, tiled, upload, sizeof(marker)));
+
+        // The composite the runs must read: the swizzled blocks with the marker at the tile page's start.
+        // Only `composite` is touched here; base keeps the newer tile.
+        memcpy(composite + PAGE_BYTES, &marker, sizeof(marker));
+        if (!console_copy_subresource(d, layout, 0, 0, 0, composite, expected, row_pitch, slice_pitch,
+                                      false)) {
+            printf("mixed-untile: %ux%u format %u did not copy out\n", (unsigned)d.width, (unsigned)d.height,
+                   (unsigned)d.format);
+            CHECK(false);
+            free(composite);
+            upload->Release();
+            free(linear);
+            free(expected);
+            continue;
+        }
+        free(composite);
+
+        GpuReadRun reads[GPU_UNTILE_MIXED_RUNS] = {};
+        u32 count = 0;
+        bool needs_flush = false;
+        CHECK(gpu_translate_current_runs((u64)base, group_bytes, reads, GPU_UNTILE_MIXED_RUNS, &count,
+                                         &needs_flush));
+        if (needs_flush)
+            gpu_page_tables_submit(queue);
+        CHECK(count == GPU_UNTILE_MIXED_RUNS);
+        if (count != GPU_UNTILE_MIXED_RUNS) {
+            printf("mixed-untile: %ux%u format %u produced %u runs\n", (unsigned)d.width, (unsigned)d.height,
+                   (unsigned)d.format, (unsigned)count);
+            upload->Release();
+            free(linear);
+            free(expected);
+            continue;
+        }
+        GpuUntileRun runs[GPU_UNTILE_MIXED_RUNS] = {};
+        u64 at = 0, page_table_bytes = 0, window_bytes = 0;
+        for (u32 i = 0; i < count; i++) {
+            runs[i].source = reads[i].address.desktop_address;
+            at += reads[i].bytes;
+            runs[i].end = (u32)at;
+            if (reads[i].page_table)
+                page_table_bytes += reads[i].bytes;
+            else
+                window_bytes += reads[i].bytes;
+        }
+        CHECK(at == group_bytes);
+        CHECK(page_table_bytes == PAGE_BYTES);
+        CHECK(window_bytes == (u64)(GPU_UNTILE_MIXED_RUNS - 1) * PAGE_BYTES);
+
+        ID3D12Resource* destination =
+            make_default(device, slice_pitch, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        CHECK(destination != nullptr);
+        if (!destination) {
+            upload->Release();
+            free(linear);
+            free(expected);
+            continue;
+        }
+        CHECK(SUCCEEDED(allocator->Reset()));
+        CHECK(SUCCEEDED(list->Reset(allocator, nullptr)));
+        D3D12_RESOURCE_BARRIER barrier = {};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition.pResource = destination;
+        barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+        barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        list->ResourceBarrier(1, &barrier);
+        PageTableUsage before_dispatch = {};
+        gpu_page_tables_usage(&before_dispatch);
+        CHECK(gpu_untile_mixed_begin(list));
+        CHECK(gpu_untile_dispatch_mixed(list, runs, count, a, destination->GetGPUVirtualAddress(),
+                                        (u32)row_pitch, (u32)slice_pitch));
+        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        list->ResourceBarrier(1, &barrier);
+        CHECK(SUCCEEDED(list->Close()));
+        ID3D12CommandList* lists[] = {list};
+        u64 number = gpu_queue_execute(queue, slot, 1, lists);
+        gpu_queue_wait(slot, number);
+        CHECK(gpu_queue_completed(slot) >= number);
+        PageTableUsage after_dispatch = {};
+        gpu_page_tables_usage(&after_dispatch);
+        CHECK(after_dispatch.tiles == before_dispatch.tiles);
+        CHECK(after_dispatch.downloads == before_dispatch.downloads);
+
+        ID3D12Resource* readback = make_readback(device, slice_pitch, 0xCC);
+        CHECK(readback != nullptr);
+        if (!readback) {
+            destination->Release();
+            upload->Release();
+            free(linear);
+            free(expected);
+            continue;
+        }
+        GpuCopy copy = {readback, 0, destination, 0, slice_pitch};
+        run_copies(allocator, list, queue, slot, &copy, 1);
+        void* read_back = nullptr;
+        CHECK(SUCCEEDED(readback->Map(0, nullptr, &read_back)));
+        CHECK(memcmp(read_back, expected, (size_t)slice_pitch) == 0);
+        readback->Unmap(0, nullptr);
+
+        // The whole-span translation the mixed path replaces: one tile per window page, none for the
+        // page already tiled. The split above took no tile at all.
+        PageTableUsage before_control = {};
+        gpu_page_tables_usage(&before_control);
+        GpuAddress whole = {};
+        bool whole_pt = false;
+        bool whole_flush = false;
+        CHECK(gpu_translate_current((u64)base, group_bytes, &whole, &whole_pt, true, &whole_flush));
+        CHECK(whole_pt);
+        PageTableUsage after_control = {};
+        gpu_page_tables_usage(&after_control);
+        const u64 avoided = after_control.tiles - before_control.tiles;
+        CHECK(avoided == (u64)(GPU_UNTILE_MIXED_RUNS - 1) * PAGE_BYTES);
+
+        printf("mixed-untile %ux%u %u B/elem: runs %u (pt %llu KiB, window %llu KiB), compared %llu B, "
+               "tiles +%llu B, avoided %llu KiB\n",
+               (unsigned)d.width, (unsigned)d.height, (unsigned)a.bytes_per_element, (unsigned)count,
+               (unsigned long long)(page_table_bytes >> 10), (unsigned long long)(window_bytes >> 10),
+               (unsigned long long)slice_pitch,
+               (unsigned long long)(after_dispatch.tiles - before_dispatch.tiles),
+               (unsigned long long)(avoided >> 10));
+
+        readback->Release();
+        destination->Release();
+        upload->Release();
+        free(linear);
+        free(expected);
+    }
+}
+
+static void run_mixed_read_runs(ID3D12Device* device, ID3D12CommandQueue* queue, u32 slot,
+                                ID3D12CommandAllocator* allocator, ID3D12GraphicsCommandList* list) {
+    MemAddressLimits limits = {};
+    mem_gpu_window(&limits.lowest, &limits.highest);
+    limits.alignment = MiB(8); // the whole extent inside one 2 GiB page-table segment
+    const u32 flags = MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS | MEM_RANGE_GPU_LOCAL;
+    u8* base = (u8*)mem_reserve_placeholder(MIXED_BYTES, limits, flags, PAGE_READWRITE, 0);
+    CHECK(base != nullptr);
+    if (!base) {
+        printf("mixed-runs: no 8 MiB placeholder\n");
+        return;
+    }
+    u64 frames[MIXED_PAGES] = {};
+    CHECK(mem_physical_alloc(MIXED_PAGES, frames));
+    // Frames need not be consecutive, and a page's frame may sit in any chunk: the provider must report
+    // whatever runs the backing produces.
+    CHECK(mem_map_physical(base, MIXED_PAGES, frames));
+
+    u8* expected = (u8*)malloc(MIXED_BYTES);
+    GpuReadRun* runs = (GpuReadRun*)malloc(MIXED_PAGES * sizeof(GpuReadRun));
+    CHECK(expected && runs);
+    if (!expected || !runs) {
+        free(expected);
+        free(runs);
+        printf("mixed-runs: out of memory\n");
+        return;
+    }
+    mixed_fill(expected, MIXED_BYTES, 0x1234u);
+    memcpy(base, expected, MIXED_BYTES); // binds the frames: the window's pages are not pending
+
+    // The page the page tables hold: taken by GPU work, so its tile is newer than title memory. Made
+    // before the chunk's window is opened, so the page tables serve it rather than a window.
+    GpuAddress tiled = {};
+    bool tiled_pt = false;
+    CHECK(gpu_translate((u64)base + MIXED_TILED_PAGE * PAGE_BYTES, PAGE_BYTES, GPU_WRITE, &tiled,
+                        &tiled_pt));
+    CHECK(tiled_pt);
+    if (!tiled_pt) {
+        printf("mixed-runs: the tiled page was served by a window\n");
+        free(expected);
+        free(runs);
+        return;
+    }
+    // The chunk window of every other page's frame, open before the provider is asked (it never opens
+    // one itself). One page at a time: the frames need not be one contiguous block.
+    for (u32 p = 0; p < MIXED_PAGES; p++) {
+        if (p == MIXED_TILED_PAGE)
+            continue;
+        GpuAddress opened = {};
+        CHECK(gpu_translate_bound_physical((u64)base + p * PAGE_BYTES, PAGE_BYTES, true, &opened));
+    }
+    gpu_page_tables_submit(queue);
+    u32 marker = 0xA5C3E1F7u;
+    ID3D12Resource* upload_marker = make_upload(device, sizeof(marker), &marker);
+    CHECK(upload_marker != nullptr);
+    gpu_queue_wait(slot,
+                   gpu_write(allocator, list, queue, slot, tiled, upload_marker, sizeof(marker)));
+
+    // --- the split, without allocating a tile or copying a page back ---------------------------------
+    PageTableUsage before = {};
+    gpu_page_tables_usage(&before);
+    u32 count = 0;
+    bool needs_flush = true; // the caller's business: this test submits before executing either way
+    CHECK(gpu_translate_current_runs((u64)base, MIXED_BYTES, runs, MIXED_PAGES, &count, &needs_flush));
+    CHECK(count >= 2 && count <= MIXED_PAGES);
+    bool split = true;
+    u64 covered = 0;
+    u32 tiled_runs = 0;
+    for (u32 i = 0; i < count && i < MIXED_PAGES; i++) {
+        // desktop_address is the desktop buffer's address, not the guest VA: only the shape is checked
+        // here, and the byte comparisons below prove the runs cover the extent in order.
+        split = split && runs[i].bytes && runs[i].address.buffer &&
+                runs[i].address.available >= runs[i].bytes && runs[i].address.permanent;
+        if (runs[i].page_table) {
+            tiled_runs++;
+            split = split && covered == MIXED_TILED_PAGE * PAGE_BYTES && runs[i].bytes == PAGE_BYTES;
+        }
+        covered += runs[i].bytes;
+    }
+    CHECK(split);
+    CHECK(covered == MIXED_BYTES);
+    CHECK(tiled_runs == 1);
+    PageTableUsage split_usage = {};
+    gpu_page_tables_usage(&split_usage);
+    CHECK(split_usage.tiles == before.tiles);        // the window's pages got no tile
+    CHECK(split_usage.downloads == before.downloads); // and nothing was copied back
+
+    // Too small an output is refused, and the refusal reports no runs.
+    GpuReadRun one = {};
+    u32 needed = 0;
+    bool one_flush = false;
+    CHECK(!gpu_translate_current_runs((u64)base, MIXED_BYTES, &one, 1, &needed, &one_flush));
+    CHECK(needed == 0);
+
+    // --- the runs read the extent: window pages are title memory, the tiled page its tile -----------
+    // Only the tiled page was written by the GPU, before the split. The composite the runs must read is
+    // therefore the CPU's bytes everywhere except the marker in that page.
+    memcpy(expected + MIXED_TILED_PAGE * PAGE_BYTES, &marker, sizeof(marker));
+    ID3D12Resource* readback = make_readback(device, MIXED_BYTES, 0xCC);
+    CHECK(readback != nullptr);
+    GpuCopy copies[MIXED_PAGES];
+    u64 at = 0;
+    for (u32 i = 0; i < count; i++) {
+        copies[i] = {readback, at, runs[i].address.buffer, runs[i].address.offset, runs[i].bytes};
+        at += runs[i].bytes;
+    }
+    run_copies(allocator, list, queue, slot, copies, count);
+    void* read_back = nullptr;
+    CHECK(SUCCEEDED(readback->Map(0, nullptr, &read_back)));
+    CHECK(memcmp(read_back, expected, MIXED_BYTES) == 0);
+    readback->Unmap(0, nullptr);
+
+    // --- an alias of the same frames: refused until prepared, then the same bytes through its runs ---
+    u8* alias = (u8*)mem_reserve_placeholder(4 * PAGE_BYTES, limits, flags, PAGE_READWRITE, 0);
+    CHECK(alias != nullptr);
+    if (alias) {
+        const u64 alias_from = (MIXED_TILED_PAGE - 1) * PAGE_BYTES; // extent page 2 is alias page 0
+        u64 alias_frames[4] = {frames[MIXED_TILED_PAGE - 1], frames[MIXED_TILED_PAGE],
+                               frames[MIXED_TILED_PAGE + 1], frames[MIXED_TILED_PAGE + 2]};
+        CHECK(mem_map_physical(alias, 4, alias_frames));
+        GpuReadRun alias_runs[4] = {};
+        u32 alias_count = 0;
+        bool alias_flush = false;
+        // Nothing was translated at the alias yet: the tiled frame's page has no ready entry for this
+        // VA, so the provider must refuse instead of serving the tile through an unprepared alias.
+        CHECK(!gpu_translate_current_runs((u64)alias, 4 * PAGE_BYTES, alias_runs, 4, &alias_count,
+                                          &alias_flush));
+        CHECK(alias_count == 0);
+        GpuAddress alias_prepared = {};
+        bool alias_pt = false;
+        CHECK(gpu_translate((u64)alias + PAGE_BYTES, PAGE_BYTES, GPU_READ, &alias_prepared, &alias_pt));
+        CHECK(alias_pt);
+        CHECK(gpu_translate_current_runs((u64)alias, 4 * PAGE_BYTES, alias_runs, 4, &alias_count,
+                                         &alias_flush));
+        CHECK(alias_count >= 2 && alias_count <= 4);
+        bool alias_split = true;
+        u64 alias_covered = 0;
+        u32 alias_tiled = 0;
+        for (u32 i = 0; i < alias_count && i < 4; i++) {
+            alias_split = alias_split && alias_runs[i].bytes && alias_runs[i].address.buffer &&
+                          alias_runs[i].address.available >= alias_runs[i].bytes &&
+                          alias_runs[i].address.permanent;
+            if (alias_runs[i].page_table) {
+                alias_tiled++;
+                alias_split = alias_split && alias_covered == PAGE_BYTES &&
+                              alias_runs[i].bytes == PAGE_BYTES;
+            }
+            alias_covered += alias_runs[i].bytes;
+        }
+        CHECK(alias_split);
+        CHECK(alias_covered == 4 * PAGE_BYTES);
+        CHECK(alias_tiled == 1);
+        ID3D12Resource* alias_read = make_readback(device, 4 * PAGE_BYTES, 0x5A);
+        CHECK(alias_read != nullptr);
+        u64 alias_at = 0;
+        GpuCopy alias_copies[4];
+        for (u32 i = 0; i < alias_count; i++) {
+            alias_copies[i] = {alias_read, alias_at, alias_runs[i].address.buffer,
+                               alias_runs[i].address.offset, alias_runs[i].bytes};
+            alias_at += alias_runs[i].bytes;
+        }
+        run_copies(allocator, list, queue, slot, alias_copies, alias_count);
+        void* alias_bytes = nullptr;
+        CHECK(SUCCEEDED(alias_read->Map(0, nullptr, &alias_bytes)));
+        CHECK(memcmp(alias_bytes, expected + alias_from, 4 * PAGE_BYTES) == 0);
+        alias_read->Unmap(0, nullptr);
+        alias_read->Release();
+    }
+
+    // --- what the split avoided: the whole-span translation takes a tile for every window page ------
+    // The pre-split path translated the whole extent at once, so one GPU-newer tile materialized a tile
+    // for all 127 pages the window served. Measured against the split above, which took none.
+    GpuAddress whole = {};
+    bool whole_pt = false;
+    bool whole_flush = false;
+    PageTableUsage before_whole = {};
+    gpu_page_tables_usage(&before_whole);
+    CHECK(gpu_translate_current((u64)base, MIXED_BYTES, &whole, &whole_pt, true, &whole_flush));
+    CHECK(whole_pt);
+    PageTableUsage after_whole = {};
+    gpu_page_tables_usage(&after_whole);
+    const u64 split_extra = split_usage.tiles - before.tiles;
+    const u64 whole_extra = after_whole.tiles - before_whole.tiles;
+    CHECK(split_extra == 0);
+    CHECK(whole_extra == (u64)(MIXED_PAGES - 1) * GPU_TILE_SIZE);
+    printf("mixed-runs: tiles taken, split %llu KiB, whole-span %llu KiB\n",
+           (unsigned long long)(split_extra >> 10), (unsigned long long)(whole_extra >> 10));
+
+    // With the whole extent routed to page tables there is no window part left to report.
+    u32 pure_count = 0;
+    bool pure_flush = false;
+    CHECK(!gpu_translate_current_runs((u64)base, MIXED_BYTES, runs, MIXED_PAGES, &pure_count,
+                                      &pure_flush));
+    CHECK(pure_count == 0);
+
+    // --- the tile's bytes survive to the CPU access --------------------------------------------------
+    PageTableUsage before_access = {};
+    gpu_page_tables_usage(&before_access);
+    const u64 tiled_at = MIXED_TILED_PAGE * PAGE_BYTES;
+    CHECK(*(volatile u32*)(base + tiled_at) == marker);
+    CHECK(((volatile u32*)(base + tiled_at))[1] == ((const u32*)(expected + tiled_at))[1]);
+    CHECK(((volatile u32*)(base + tiled_at))[PAGE_BYTES / 4 - 1] ==
+          ((const u32*)(expected + tiled_at))[PAGE_BYTES / 4 - 1]);
+    PageTableUsage after_access = {};
+    gpu_page_tables_usage(&after_access);
+    CHECK(after_access.downloads == before_access.downloads + 1);
+
+    readback->Release();
+    upload_marker->Release();
+    free(expected);
+    free(runs);
+
+    run_mixed_untile_gpu(device, queue, slot, allocator, list);
+}
+
+// --- window-only read runs (gpu_translate_current_runs) ---------------------------------------------
+
+// An extent held only in already-open physical chunk windows: no page has a tile anywhere, so a texture
+// upload can read it run by run instead of translating the whole extent, which would stage the copy
+// through a page-table tile per page. The frames are scattered (adjacent pages are not
+// adjacent frames), so the runs are discontinuous; the extent's edges are not page-aligned. Reading
+// through the runs must return the bytes, no tile may be taken, no window may be opened, and stale,
+// unbound or aliased-tile pages must be refused.
+#define WINDOW_PAGES 24u
+#define WINDOW_EDGE 100u
+#define WINDOW_BYTES ((u64)WINDOW_PAGES * PAGE_BYTES)
+#define WINDOW_SIZE (WINDOW_BYTES - 2 * WINDOW_EDGE)
+
+static void run_window_only_read_runs(ID3D12Device* device, ID3D12CommandQueue* queue, u32 slot,
+                                      ID3D12CommandAllocator* allocator,
+                                      ID3D12GraphicsCommandList* list) {
+    MemAddressLimits limits = {};
+    mem_gpu_window(&limits.lowest, &limits.highest);
+    limits.alignment = MiB(8); // the whole extent inside one 2 GiB page-table segment
+    const u32 flags = MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS | MEM_RANGE_GPU_LOCAL;
+    u8* base = (u8*)mem_reserve_placeholder(WINDOW_BYTES, limits, flags, PAGE_READWRITE, 0);
+    CHECK(base != nullptr);
+    if (!base) {
+        printf("window-only-runs: no placeholder\n");
+        return;
+    }
+    u64 frames[WINDOW_PAGES] = {};
+    CHECK(mem_physical_alloc(WINDOW_PAGES, frames));
+    u64 scattered[WINDOW_PAGES] = {};
+    for (u32 i = 0; i < WINDOW_PAGES; i++)
+        scattered[i] = frames[(i * 5 + 1) % WINDOW_PAGES];
+    CHECK(mem_map_physical(base, WINDOW_PAGES, scattered));
+
+    u8* expected = (u8*)malloc(WINDOW_BYTES);
+    CHECK(expected != nullptr);
+    if (!expected) {
+        printf("window-only-runs: out of memory\n");
+        return;
+    }
+    GpuReadRun runs[WINDOW_PAGES] = {};
+    mixed_fill(expected, WINDOW_BYTES, 0xBEEFu);
+    // Bind the frames in frame order, so the real pages they get are not in the order the VA pages map
+    // them: adjacent pages' windows are then far apart and cannot coalesce into one run.
+    for (u32 k = 0; k < WINDOW_PAGES; k++)
+        CHECK(mem_physical_ptr(frames[k]) != nullptr);
+    memcpy(base, expected, WINDOW_BYTES); // contents, and every mapped page is bound (not pending)
+
+    // The chunk window of every page's frame, open before the provider is asked (it never opens one).
+    for (u32 p = 0; p < WINDOW_PAGES; p++) {
+        GpuAddress opened = {};
+        CHECK(gpu_translate_bound_physical((u64)base + p * PAGE_BYTES, PAGE_BYTES, true, &opened));
+    }
+
+    PageTableUsage before = {};
+    gpu_page_tables_usage(&before);
+    u64 chunks_before = 0, blocks_before = 0, replaced_before = 0;
+    gpu_window_usage(&chunks_before, &blocks_before, &replaced_before);
+    const u32 chunk_count_before = gpu_window_chunk_count();
+
+    // --- the all-window split: one or more window runs, no tile and no flush ------------------------
+    u32 count = 0;
+    bool needs_flush = true;
+    CHECK(gpu_translate_current_runs((u64)base + WINDOW_EDGE, WINDOW_SIZE, runs, WINDOW_PAGES, &count,
+                                     &needs_flush, true));
+    CHECK(count >= 2 && count <= WINDOW_PAGES);
+    CHECK(!needs_flush);
+    bool split = true;
+    u64 covered = 0;
+    u32 window_runs = 0;
+    for (u32 i = 0; i < count && i < WINDOW_PAGES; i++) {
+        split = split && runs[i].bytes && runs[i].address.buffer &&
+                runs[i].address.available >= runs[i].bytes && runs[i].address.permanent;
+        if (!runs[i].page_table)
+            window_runs++;
+        covered += runs[i].bytes;
+    }
+    CHECK(split);
+    CHECK(covered == WINDOW_SIZE);
+    CHECK(window_runs == count);
+    PageTableUsage split_usage = {};
+    gpu_page_tables_usage(&split_usage);
+    CHECK(split_usage.tiles == before.tiles);
+    CHECK(split_usage.downloads == before.downloads);
+    u64 chunks_after = 0, blocks_after = 0, replaced_after = 0;
+    gpu_window_usage(&chunks_after, &blocks_after, &replaced_after);
+    CHECK(chunks_after == chunks_before);
+    CHECK(blocks_after == blocks_before);
+    CHECK(replaced_after == replaced_before);
+    CHECK(gpu_window_chunk_count() == chunk_count_before);
+
+    // Too small an output is refused, and the refusal reports no runs and no flush.
+    GpuReadRun one = {};
+    u32 needed = 0;
+    bool one_flush = true;
+    CHECK(!gpu_translate_current_runs((u64)base + WINDOW_EDGE, WINDOW_SIZE, &one, 1, &needed, &one_flush,
+                                      true));
+    CHECK(needed == 0);
+    CHECK(!one_flush);
+
+    // --- the runs read the extent: the bytes, including the non-page-aligned edges -------------------
+    ID3D12Resource* readback = make_readback(device, WINDOW_SIZE, 0xCC);
+    CHECK(readback != nullptr);
+    GpuCopy copies[WINDOW_PAGES];
+    u64 at = 0;
+    for (u32 i = 0; i < count; i++) {
+        copies[i] = {readback, at, runs[i].address.buffer, runs[i].address.offset, runs[i].bytes};
+        at += runs[i].bytes;
+    }
+    run_copies(allocator, list, queue, slot, copies, count);
+    void* read_back = nullptr;
+    CHECK(SUCCEEDED(readback->Map(0, nullptr, &read_back)));
+    CHECK(memcmp(read_back, expected + WINDOW_EDGE, WINDOW_SIZE) == 0);
+    readback->Unmap(0, nullptr);
+    readback->Release();
+    printf("window-only-runs: %llu bytes in %u runs, tiles +%llu B, downloads +%llu\n",
+           (unsigned long long)covered, count,
+           (unsigned long long)(split_usage.tiles - before.tiles),
+           (unsigned long long)(split_usage.downloads - before.downloads));
+
+    // --- an alias of one of the frames holds a tile: refused, as the tile may be newer --------------
+    u8* alias = (u8*)mem_reserve_placeholder(PAGE_BYTES, limits, flags, PAGE_READWRITE, 0);
+    CHECK(alias != nullptr);
+    if (alias) {
+        u64 alias_frame[1] = {scattered[0]};
+        CHECK(mem_map_physical(alias, 1, alias_frame));
+        GpuAddress alias_address = {};
+        bool alias_pt = false;
+        CHECK(gpu_translate((u64)alias, PAGE_BYTES, GPU_WRITE, &alias_address, &alias_pt));
+        CHECK(alias_pt);
+        u32 alias_count = 0;
+        bool alias_flush = true;
+        CHECK(!gpu_translate_current_runs((u64)base + WINDOW_EDGE, WINDOW_SIZE, runs, WINDOW_PAGES,
+                                          &alias_count, &alias_flush, true));
+        CHECK(alias_count == 0);
+        CHECK(!alias_flush);
+    }
+
+    // --- a stale entry: a page translated then remapped is refused, even with the new frame bound ----
+    u8* stale_base = (u8*)mem_reserve_placeholder(2 * PAGE_BYTES, limits, flags, PAGE_READWRITE, 0);
+    CHECK(stale_base != nullptr);
+    if (stale_base) {
+        u64 stale_frames[2] = {};
+        CHECK(mem_physical_alloc(2, stale_frames));
+        CHECK(mem_map_physical(stale_base, 2, stale_frames));
+        memcpy(stale_base, expected, 2 * PAGE_BYTES);
+        GpuAddress stale_address = {};
+        bool stale_pt = false;
+        CHECK(gpu_translate((u64)stale_base, PAGE_BYTES, GPU_WRITE, &stale_address, &stale_pt));
+        CHECK(stale_pt);
+        u64 remapped[1] = {};
+        CHECK(mem_physical_alloc(1, remapped));
+        CHECK(mem_map_physical(stale_base, 1, remapped)); // the translated page becomes stale
+        memcpy(stale_base, expected, PAGE_BYTES);         // and its new frame is bound
+        GpuAddress opened = {};
+        CHECK(gpu_translate_bound_physical((u64)stale_base + PAGE_BYTES, PAGE_BYTES, true, &opened));
+        u32 stale_count = 0;
+        bool stale_flush = true;
+        CHECK(!gpu_translate_current_runs((u64)stale_base, 2 * PAGE_BYTES, runs, WINDOW_PAGES,
+                                          &stale_count, &stale_flush, true));
+        CHECK(stale_count == 0);
+        CHECK(!stale_flush);
+    }
+
+    // --- an unbound frame: its page is pending, so the window would read zeros: refused --------------
+    u8* unbound = (u8*)mem_reserve_placeholder(2 * PAGE_BYTES, limits, flags, PAGE_READWRITE, 0);
+    CHECK(unbound != nullptr);
+    if (unbound) {
+        u64 unbound_frames[2] = {};
+        CHECK(mem_physical_alloc(2, unbound_frames));
+        CHECK(mem_map_physical(unbound, 2, unbound_frames));
+        u32 unbound_count = 0;
+        bool unbound_flush = true;
+        CHECK(!gpu_translate_current_runs((u64)unbound, 2 * PAGE_BYTES, runs, WINDOW_PAGES,
+                                          &unbound_count, &unbound_flush, true));
+        CHECK(unbound_count == 0);
+        CHECK(!unbound_flush);
+    }
+
+    free(expected);
+}
+
+int main(int argc, char** argv) {
+    bool tile_reclaim = false;
+    test_fail_page = argc == 2 && strcmp(argv[1], "--fail-page") == 0;
+    log_init(nullptr, LOG_LEVEL_ERROR);
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--tile-reclaim") == 0)
+            tile_reclaim = true;
+        else if (run_failure_mode(argv[i]))
+            return 1;
+    }
+    if (!mem_init(GiB(1))) {
+        printf("FAIL: mem_init\n");
+        return 1;
+    }
+    GpuOptions options = {};
+    options.device_only = true; // the device alone: no shader workers, no removal watch
+    options.dred = true;        // removal reports, to prove the DRED queries answer after RemoveDevice()
+    gpu_set_options(options);
+    ID3D12Device13* device = gpu_device();
+    if (!device) {
+        printf("on_taken: skipped (no D3D12 device)\n");
+        return SKIP_NO_GPU;
+    }
+    gpu_page_tables_init();
+    if (tile_reclaim)
+        return run_tile_reclaim(device);
+
+    // A GPU-visible placeholder inside the page tables' address space whose pages do not follow each
+    // other in RAM, with the last page an alias of the first (the same frame shows twice).
+    MemAddressLimits limits = {};
+    mem_gpu_window(&limits.lowest, &limits.highest);
+    u8* base = (u8*)mem_reserve_placeholder(
+        RANGE_PAGES * PAGE_BYTES, limits,
+        MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS | MEM_RANGE_GPU_LOCAL, PAGE_READWRITE, 0);
+    CHECK(base != nullptr);
+    if (!base) {
+        printf("FAIL: mem_reserve_placeholder\n");
+        return 1;
+    }
+    u64 frames[3] = {};
+    CHECK(mem_physical_alloc(3, frames));
+    // Page 0 is frame 0 and page 3 is frame 0 again; page 1 is not the frame after page 0, so no
+    // contiguous block covers the range.
+    u64 scattered[RANGE_PAGES] = {frames[0], frames[2], frames[1], frames[0]};
+    CHECK(mem_map_physical(base, RANGE_PAGES, scattered));
+    for (u32 i = 0; i < RANGE_PAGES * PAGE_BYTES; i++)
+        base[i] = (u8)(i * 7u + 3u);
+    const u32 untouched = *(const u32*)(base + WRITE_BYTES); // in the page, past what the GPU writes
+
+    GpuAddress a = {};
+    bool page_table = false;
+    CHECK(gpu_translate((u64)base, PAGE_BYTES, GPU_WRITE, &a, &page_table));
+    CHECK(page_table); // the page tables serve it, not a window
+    if (!page_table) {
+        if (a.buffer && !a.permanent)
+            a.buffer->Release();
+        printf("FAIL: the range was served by a window, not the page tables\n");
+        return 1;
+    }
+
+    D3D12_COMMAND_QUEUE_DESC qd = {D3D12_COMMAND_LIST_TYPE_DIRECT};
+    ID3D12CommandQueue* queue = nullptr;
+    CHECK(SUCCEEDED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue))));
+    u32 slot = gpu_queue_register(queue);
+    CHECK(slot != GPU_NO_QUEUE);
+    ID3D12CommandAllocator* allocator = nullptr;
+    CHECK(SUCCEEDED(
+        device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))));
+    ID3D12GraphicsCommandList* list = nullptr;
+    CHECK(SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator, nullptr,
+                                              IID_PPV_ARGS(&list))));
+    CHECK(SUCCEEDED(list->Close()));
+
+    // --- 1. the copy back ---------------------------------------------------------------------------
+
+    // The mapping and the CPU's contents reach the desktop copy, and the page is taken from the CPU.
+    gpu_page_tables_submit(queue);
+    u32 first[WRITE_BYTES / 4];
+    for (u32 i = 0; i < WRITE_BYTES / 4; i++)
+        first[i] = 0xDEADBEEFu;
+    ID3D12Resource* upload = make_upload(device, sizeof(first), first);
+    CHECK(upload != nullptr);
+    u64 first_number = gpu_write(allocator, list, queue, slot, a, upload, WRITE_BYTES);
+
+    // A number reserved for work held back but not handed to the queue yet: the CPU access below must
+    // not wait for it (only work handed to the queues may have written the page).
+    u64 held = gpu_queue_reserve(slot);
+    CHECK(held > first_number);
+
+    // The CPU access gives the taken page back, waits for the copy above, and reads the GPU's dwords.
+    // It reaches the page through the last alias first: the same frame is given back at every address.
+    CHECK(*(volatile u32*)(base + 3 * PAGE_BYTES) == 0xDEADBEEFu);
+    CHECK(((volatile u32*)base)[0] == 0xDEADBEEFu);
+    // Everything else in the page is the CPU's own bytes, not the copy-back buffer's.
+    CHECK(*(volatile u32*)(base + WRITE_BYTES) == untouched);
+    // The wait above proved the first submission; the held-back number is still not on the queue.
+    CHECK(gpu_queue_completed(slot) >= first_number);
+    CHECK(gpu_queue_completed(slot) < held);
+
+    // Hand the held-back number over (a submission of nothing) so the next one stays in order.
+    gpu_queue_execute_reserved(queue, slot, held, 0, nullptr);
+    gpu_queue_wait(slot, held);
+    CHECK(gpu_queue_completed(slot) >= held);
+
+    // Between the rounds the CPU writes one dword of the same frame through the alias, outside where
+    // the GPU writes next: the upload carries it, and the next copy back must not lose it.
+    *(volatile u32*)(base + 3 * PAGE_BYTES + 8) = 0xCAFEBABEu;
+
+    // Taken again at the next submission, written again (4 bytes only), given back again.
+    gpu_page_tables_submit(queue);
+    u32 second = 0xBEEFCAFEu;
+    ID3D12Resource* upload2 = make_upload(device, sizeof(second), &second);
+    CHECK(upload2 != nullptr);
+    u64 second_number = gpu_write(allocator, list, queue, slot, a, upload2, sizeof(second));
+    CHECK(((volatile u32*)base)[0] == 0xBEEFCAFEu);
+    // The dword next to the second write is the first round's, and the CPU's own dword survives too.
+    CHECK(((volatile u32*)base)[1] == 0xDEADBEEFu);
+    CHECK(*(volatile u32*)(base + 8) == 0xCAFEBABEu);
+    CHECK(*(volatile u32*)(base + 3 * PAGE_BYTES + 8) == 0xCAFEBABEu);
+    CHECK(*(volatile u32*)(base + 3 * PAGE_BYTES) == 0xBEEFCAFEu);
+    CHECK(*(volatile u32*)(base + WRITE_BYTES) == untouched);
+    gpu_queue_wait(slot, second_number);
+    CHECK(gpu_queue_completed(slot) >= second_number);
+
+    PageTableUsage usage = {};
+    gpu_page_tables_usage(&usage);
+    CHECK(usage.tiles >= PAGE_BYTES);
+    CHECK(usage.downloads == 2);
+
+    // --- 2. a cut with the other queues running ------------------------------------------------------
+
+    g_cut_reached = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_cut_release = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    CHECK(g_cut_reached && g_cut_release);
+
+    // A second queue whose work must keep running while the CPU access waits: it can't write the page.
+    ID3D12CommandQueue* queue_b = nullptr;
+    CHECK(SUCCEEDED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue_b))));
+    u32 slot_b = gpu_queue_register(queue_b);
+    CHECK(slot_b != GPU_NO_QUEUE);
+    u32 generation_b = gpu_queue_generation(slot_b);
+    Recorder recorder_b = {};
+    CHECK(make_recorder(device, &recorder_b));
+    ID3D12Resource* scratch = make_default(device, WRITE_BYTES);
+    CHECK(scratch != nullptr);
+    u32 unrelated = 0x5A5A5A5Au;
+    ID3D12Resource* upload_b = make_upload(device, sizeof(unrelated), &unrelated);
+    CHECK(upload_b != nullptr);
+
+    // Two CPU gates: the pre-boundary write's, released during the cut so the wait can finish; and the
+    // newer non-conflicting work's, held until after the CPU access returns.
+    ID3D12Fence* gate_write = nullptr;
+    ID3D12Fence* gate_late = nullptr;
+    CHECK(SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate_write))));
+    CHECK(SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate_late))));
+
+    // The page is taken again at this submission; the write that may reach it is handed to the queue but
+    // held at the queue's own Wait, so it is still pending when the CPU access faults.
+    gpu_page_tables_submit(queue);
+    CHECK(SUCCEEDED(queue->Wait(gate_write, 1)));
+    u32 pre = 0xDEADBEEFu;
+    ID3D12Resource* upload_pre = make_upload(device, sizeof(pre), &pre);
+    CHECK(upload_pre != nullptr);
+    u64 pre_number = gpu_write(allocator, list, queue, slot, a, upload_pre, sizeof(pre));
+
+    // A prepared write of the same page from its own thread, recorded before the cut and only executed
+    // once the handoff's admission lets it in.
+    Recorder recorder_w = {};
+    CHECK(make_recorder(device, &recorder_w));
+    u32 late = 0xFEEDFACEu;
+    ID3D12Resource* upload_late = make_upload(device, sizeof(late), &late);
+    CHECK(upload_late != nullptr);
+    // A dword of its own, next to the pre-boundary write's: both are checked after the gates opened, so
+    // neither can be read as the other.
+    CHECK(record_copy(&recorder_w, a.buffer, a.offset + 4, upload_late, sizeof(late)));
+    ConflictingWriter writer = {};
+    writer.queue = queue;
+    writer.slot = slot;
+    writer.list = recorder_w.list;
+    writer.entered = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    CHECK(writer.entered != nullptr);
+
+    // The CPU access faults and parks at the cut, with the page tables lock dropped.
+    InterlockedExchange(&g_cut_armed, 1);
+    Access access = {};
+    access.address = base;
+    access.done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HANDLE access_handle = CreateThread(nullptr, 0, access_thread, &access, 0, nullptr);
+    CHECK(access_handle != nullptr);
+    DWORD cut = WaitForSingleObject(g_cut_reached, CUT_WAIT_MS);
+    CHECK(cut == WAIT_OBJECT_0);
+    CHECK(g_cut_timed_out == 0);
+
+    // Work handed to the queues after the cut: 32 alternating ordinary and reserved submissions. None is
+    // in the snapshot the access took, so none may extend its wait. The ones on the page's own queue stay
+    // behind its gate (they cannot complete while the access is cut); the second queue's run at once.
+    for (u32 i = 0; i < 32; i++) {
+        if (i & 1u) {
+            u64 number = gpu_queue_reserve(slot_b);
+            CHECK(number != 0);
+            gpu_queue_execute_reserved(queue_b, slot_b, number, 0, nullptr);
+        } else {
+            CHECK(gpu_queue_execute(queue, slot, 0, nullptr) != 0);
+        }
+    }
+
+    // (a) Unrelated work on another queue runs to completion while the CPU access is cut: the handoff
+    //     is per-cut, not process wide.
+    CHECK(record_copy(&recorder_b, scratch, 0, upload_b, sizeof(unrelated)));
+    {
+        ID3D12CommandList* lists[] = {recorder_b.list};
+        u64 b0 = gpu_queue_execute(queue_b, slot_b, 1, lists);
+        gpu_queue_wait(slot_b, b0);
+        CHECK(gpu_queue_completed(slot_b) >= b0);
+    }
+
+    // (b) Newer non-conflicting work handed after the cut, held behind its gate until the CPU access
+    //     returns: it must not extend the wait for the page's writers.
+    CHECK(SUCCEEDED(queue_b->Wait(gate_late, 1)));
+    CHECK(record_copy(&recorder_b, scratch, 0, upload_b, sizeof(unrelated)));
+    u64 b1 = 0;
+    {
+        ID3D12CommandList* lists[] = {recorder_b.list};
+        b1 = gpu_queue_execute(queue_b, slot_b, 1, lists);
+    }
+    CHECK(gpu_queue_executed(slot_b, generation_b, b1));
+    CHECK(gpu_queue_completed(slot_b) < b1);
+
+    // (c) The prepared conflicting write is launched now: it blocks behind the admission and must not be
+    //     granted while the page is the CPU access's.
+    HANDLE writer_handle = CreateThread(nullptr, 0, conflicting_writer_thread, &writer, 0, nullptr);
+    CHECK(writer_handle != nullptr);
+    CHECK(WaitForSingleObject(writer.entered, CUT_WAIT_MS) == WAIT_OBJECT_0);
+    CHECK(writer.entered_flag == 1);
+    CHECK(writer.granted == 0);
+
+    // Let the pre-boundary write run and let the cut go: the access waits for its writers, copies back
+    // and hands the page over.
+    CHECK(SUCCEEDED(gate_write->Signal(1)));
+    SetEvent(g_cut_release);
+    CHECK(WaitForSingleObject(access.done, CUT_WAIT_MS) == WAIT_OBJECT_0);
+    CHECK(WaitForSingleObject(access_handle, CUT_WAIT_MS) == WAIT_OBJECT_0);
+    CloseHandle(access_handle);
+    CloseHandle(access.done);
+
+    // The access was proven done for the pre-boundary write, and the conflicting write was still held out
+    // of it by the admission (checked before the release, above).
+    CHECK(gpu_queue_completed(slot) >= pre_number);
+    // The newer non-conflicting work is still pending: it was never part of the page's wait.
+    CHECK(gpu_queue_completed(slot_b) < b1);
+
+    // Now the admission lets the conflicting write in, after the handoff.
+    CHECK(WaitForSingleObject(writer_handle, CUT_WAIT_MS) == WAIT_OBJECT_0);
+    CloseHandle(writer_handle);
+    CloseHandle(writer.entered);
+    CHECK(writer.granted == 1);
+    CHECK(writer.number > pre_number);
+    gpu_queue_wait(slot, writer.number);
+    CHECK(gpu_queue_completed(slot) >= writer.number);
+
+    // The newer non-conflicting work finishes once its gate opens (after the CPU access returned).
+    CHECK(SUCCEEDED(gate_late->Signal(1)));
+    gpu_queue_wait(slot_b, b1);
+    CHECK(gpu_queue_completed(slot_b) >= b1);
+
+    // No submission of ours between: the page is taken again only by the conflicting write's own
+    // GpuPtWriter pending flush, so this access copies back once more. It finds the pre-boundary write's
+    // dword, the conflicting write's next to it, and everything else in the page unmoved.
+    CHECK(((volatile u32*)base)[0] == 0xDEADBEEFu);
+    CHECK(((volatile u32*)base)[1] == 0xFEEDFACEu);
+    CHECK(*(volatile u32*)(base + 8) == 0xCAFEBABEu);
+    CHECK(*(volatile u32*)(base + 3 * PAGE_BYTES) == 0xDEADBEEFu);
+    CHECK(*(volatile u32*)(base + 3 * PAGE_BYTES + 4) == 0xFEEDFACEu);
+    CHECK(*(volatile u32*)(base + WRITE_BYTES) == untouched);
+
+    gpu_page_tables_usage(&usage);
+    CHECK(usage.downloads == 4);
+
+    // The take-shadow validation ran on these real waits (this cut waited on writers) and saw the
+    // frame's lifetime unchanged, its tile owned by its key, and all write/taken masks consistent.
+    CHECK(usage.waits_checked > 0);
+    CHECK(usage.stale_generations == 0);
+    CHECK(usage.owner_mismatches == 0);
+    CHECK(usage.mask_mismatches == 0);
+
+    // --- 3. zero snapshots share one page ------------------------------------------------------------
+
+    // Two pages of their own, zeroed by the title: their copy backs read zeros, which need no buffer.
+    memset(base + PAGE_BYTES, 0, PAGE_BYTES);
+    memset(base + 2 * PAGE_BYTES, 0, PAGE_BYTES);
+    GpuAddress zero_a = {}, zero_b = {};
+    bool zero_pt_a = false, zero_pt_b = false;
+    CHECK(gpu_translate((u64)(base + PAGE_BYTES), PAGE_BYTES, GPU_WRITE, &zero_a, &zero_pt_a));
+    CHECK(gpu_translate((u64)(base + 2 * PAGE_BYTES), PAGE_BYTES, GPU_WRITE, &zero_b, &zero_pt_b));
+    CHECK(zero_pt_a && zero_pt_b);
+    PageTableUsage before_zero = {};
+    gpu_page_tables_usage(&before_zero);
+
+    // Uploaded (zeros) and taken, then copied back as zeros by the CPU accesses.
+    gpu_page_tables_submit(queue);
+    mem_flush_taken_pages(base + PAGE_BYTES, PAGE_BYTES);
+    mem_flush_taken_pages(base + 2 * PAGE_BYTES, PAGE_BYTES);
+    PageTableUsage zeroed = {};
+    gpu_page_tables_usage(&zeroed);
+    CHECK(zeroed.snapshots == before_zero.snapshots + 2);
+    CHECK(zeroed.snapshot_zero == before_zero.snapshot_zero + 2);
+    CHECK(zeroed.snapshot_backing == before_zero.snapshot_backing);
+
+    // The title writes one dword of one cleared page: that page alone gets a buffer, zero-filled, and
+    // only the dword goes up. The other page keeps sharing the zero page.
+    *(volatile u32*)(base + PAGE_BYTES + 16) = 0x11223344u;
+    gpu_page_tables_submit(queue);
+    PageTableUsage partial = {};
+    gpu_page_tables_usage(&partial);
+    CHECK(partial.snapshot_zero == zeroed.snapshot_zero - 1);
+    CHECK(partial.snapshot_backing == zeroed.snapshot_backing + 1);
+    CHECK(partial.snapshots == zeroed.snapshots);
+    CHECK(partial.snapshot_spare == zeroed.snapshot_spare);
+
+    // GPU work wrote nothing: the copy back is the dword the CPU wrote, zeros elsewhere.
+    CHECK(*(volatile u32*)(base + PAGE_BYTES + 16) == 0x11223344u);
+    CHECK(*(volatile u32*)(base + PAGE_BYTES) == 0);
+    CHECK(*(volatile u32*)(base + PAGE_BYTES + 64) == 0);
+    // The other page is still the shared zero page, and still reads zeros.
+    CHECK(*(volatile u32*)(base + 2 * PAGE_BYTES) == 0);
+    PageTableUsage isolated = {};
+    gpu_page_tables_usage(&isolated);
+    CHECK(isolated.snapshot_zero == partial.snapshot_zero);
+    CHECK(isolated.snapshot_backing == partial.snapshot_backing);
+
+    // A GPU write makes the cleared page's copy back nonzero: a buffer it must have. Writing zeros over
+    // it gives that buffer back to the shared page, not to the spare cache.
+    u32 nonzero = 0xA5A5A5A5u, cleared = 0;
+    ID3D12Resource* upload_nz = make_upload(device, sizeof(nonzero), &nonzero);
+    ID3D12Resource* upload_zero = make_upload(device, sizeof(cleared), &cleared);
+    CHECK(upload_nz != nullptr);
+    CHECK(upload_zero != nullptr);
+    if (upload_nz && upload_zero) {
+        gpu_page_tables_submit(queue);
+        u64 nz_number = gpu_write(allocator, list, queue, slot, zero_b, upload_nz, sizeof(nonzero));
+        CHECK(((volatile u32*)(base + 2 * PAGE_BYTES))[0] == 0xA5A5A5A5u);
+        gpu_queue_wait(slot, nz_number);
+        upload_nz->Release();
+        PageTableUsage written = {};
+        gpu_page_tables_usage(&written);
+        CHECK(written.snapshot_zero == isolated.snapshot_zero - 1);
+        CHECK(written.snapshot_backing == isolated.snapshot_backing + 1);
+
+        gpu_page_tables_submit(queue);
+        u64 zero_number = gpu_write(allocator, list, queue, slot, zero_b, upload_zero, sizeof(cleared));
+        CHECK(((volatile u32*)(base + 2 * PAGE_BYTES))[0] == 0);
+        gpu_queue_wait(slot, zero_number);
+        upload_zero->Release();
+        PageTableUsage recleared = {};
+        gpu_page_tables_usage(&recleared);
+        CHECK(recleared.snapshot_zero == written.snapshot_zero + 1);
+        CHECK(recleared.snapshot_backing == written.snapshot_backing - 1);
+        CHECK(recleared.snapshot_spare == written.snapshot_spare);
+    } else {
+        if (upload_nz)
+            upload_nz->Release();
+        if (upload_zero)
+            upload_zero->Release();
+    }
+    // The zero page's contents stayed the CPU's: neither page lost a dword to the other.
+    CHECK(*(volatile u32*)(base + PAGE_BYTES + 16) == 0x11223344u);
+
+    // --- mixed read runs -----------------------------------------------------------------------------
+
+    // Deferred zero reads run after the zero-snapshot counts above and before the mixed read runs.
+    run_deferred_zero_reads(device, queue, slot, allocator, list);
+
+    // After the zero-snapshot section, so its exact snapshot counts stand as measured above.
+    run_mixed_read_runs(device, queue, slot, allocator, list);
+    run_window_only_read_runs(device, queue, slot, allocator, list);
+    run_frame_read_pack(device, queue, slot, allocator, list);
+
+    // The page tables' tiles are the only domain this test allocates, and the class's live/pending
+    // split adds up to its used tiles.
+    GpuTilePoolStats handoff = {};
+    gpu_tiles_pool_stats(&handoff);
+    CHECK(handoff.live[GPU_TILE_DOMAIN_PT] > 0);
+    CHECK(handoff.live[GPU_TILE_DOMAIN_TARGET] == 0);
+    CHECK(handoff.live[GPU_TILE_DOMAIN_SLOT] == 0);
+    CHECK(handoff.live[GPU_TILE_DOMAIN_TEXTURE] == 0);
+    CHECK(tile_domains_conserve(&handoff));
+
+    // --- removal ------------------------------------------------------------------------------------
+
+    // A removed device completes every fence to UINT64_MAX, which the gate must report as removal, not
+    // as the work being done (a non-blocking wait, so this can't hang).
+    GpuRetirePoint point = {};
+    gpu_handed_point(&point);
+    CHECK(gpu_retire_point_wait(point, GetTickCount64() + WAIT_MS) == GpuWaitResult::Complete);
+    // Leave the slots before removing the device: unregistering drains the queue, so it can't wait on a
+    // removed fence. The page tables' own queue stays registered and holds the work the proof needs.
+    gpu_queue_unregister(slot_b);
+    gpu_queue_unregister(slot);
+    device->RemoveDevice();
+    // The removal report runs on the same device (device_only still has one): it logs the DRED query
+    // results before the breadcrumb scan, so the output shows whether they answered or were empty.
+    CHECK(gpu_device_lost(DXGI_ERROR_DEVICE_REMOVED));
+    GpuRetirePoint removed_point = {};
+    gpu_handed_point(&removed_point);
+    CHECK(gpu_retire_point_wait(removed_point, GetTickCount64() + WAIT_MS) == GpuWaitResult::Removed);
+
+    free_recorder(&recorder_w);
+    free_recorder(&recorder_b);
+    upload_b->Release();
+    scratch->Release();
+    upload_pre->Release();
+    upload_late->Release();
+    gate_write->Release();
+    gate_late->Release();
+    upload->Release();
+    upload2->Release();
+    list->Release();
+    allocator->Release();
+    queue_b->Release();
+    queue->Release();
+    CloseHandle(g_cut_reached);
+    CloseHandle(g_cut_release);
+
+    printf("on_taken: %s (%d failures)\n", g_failures ? "FAILED" : "passed", g_failures);
+    return g_failures;
+}

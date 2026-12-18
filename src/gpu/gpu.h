@@ -5,6 +5,7 @@
 #include <dxgi1_6.h>
 
 #include "common/types.h"
+#include "gpu/fence_wait.h"
 
 // The desktop D3D12 device everything is translated to (Agility SDK runtime).
 
@@ -174,8 +175,9 @@ bool gpu_retire_point_reached(const GpuRetirePoint& point);
 // back (see the console queue backlog) aren't in it. Handed work only waits for other handed work (see
 // gpu_fence_wait_covered), so a thread may wait for this point without waiting for anything it would do.
 void gpu_handed_point(GpuRetirePoint* out);
-// Waits until `point` is reached, at most `timeout_ms`; true if it was.
-bool gpu_retire_point_wait(const GpuRetirePoint& point, u32 timeout_ms);
+// Waits until `point` is reached, at most until the absolute GetTickCount64 deadline `deadline_ms`
+// (0: check without blocking).
+GpuWaitResult gpu_retire_point_wait(const GpuRetirePoint& point, u64 deadline_ms);
 
 // Waits until every queue finished all submitted work.
 void gpu_wait_idle();

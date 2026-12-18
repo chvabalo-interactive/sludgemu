@@ -73,6 +73,15 @@ u64 mem_physical_used_pages();
 bool mem_physical_alloc(u64 count, u64* pfns);
 void mem_physical_free(u64 count, const u64* pfns);
 
+// Physical lifetime generation of page frame `pfn`: incremented by every allocation of the frame ID, so
+// a freed ID handed out again reads a new value; 0 if `pfn` names no allocated frame (the field keeps
+// its last value while the ID is free, the accessor hides it). Uniqueness is of the pair (pfn,
+// generation) - one generation value alone does not name one frame. It changes with the ID's allocation
+// lifetime only - not when the frame is bound to system memory, nor when it is mapped at another
+// address - so a shadow that stored (pfn, generation) never validates against a later allocation of the
+// same ID. The table is 4 bytes per physical page.
+u32 mem_physical_generation(u64 pfn);
+
 // Host pointer to the page frame with page number `pfn`, through the linear view; nullptr if it
 // isn't an allocated frame.
 u8* mem_physical_ptr(u64 pfn);
@@ -80,6 +89,10 @@ u8* mem_physical_ptr(u64 pfn);
 // Whether page frame `pfn` has system memory yet: frames are bound when first touched, and read as
 // zero until then (see mem_physical_alloc).
 bool mem_physical_bound(u64 pfn);
+
+// Bumped whenever a frame gains system memory (mem_physical_bound turns true): readers that serve an
+// unbound frame's contents as zeros check this instead of scanning the bound bitmap.
+u64 mem_physical_bind_generation();
 
 // Host pointer to `pfn` if it is already bound to system memory, else nullptr (never binds).
 u8* mem_physical_bound_ptr(u64 pfn);

@@ -119,6 +119,11 @@ u32 gpu_window_chunk_count();
 // Opens the chunk window only if `allow_open_chunk` is true and gpu_window_chunk_count() < cap.
 bool gpu_translate_bound_physical(u64 address, u64 size, bool allow_open_chunk, GpuAddress* out);
 
+// The chunk window over the physical frame at host address `host`, without opening one, translating or
+// recording anything: false unless the frame is in a chunk whose window is already open. The result is
+// permanent (the window lives for the process); offset/desktop_address/available start at `host`.
+bool gpu_window_open_frame(void* host, GpuAddress* out);
+
 // The window translation already made for `address`, without making one: false if there is none.
 // For a private (own-heap) window the result's buffer is AddRef'd for the caller (release it when
 // done unless permanent); permanent chunk windows need no release. This closes the borrowed-after-

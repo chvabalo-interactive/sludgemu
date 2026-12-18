@@ -436,6 +436,23 @@ static void test_copyback_source() {
     CHECK(!pt_tile_gpu_newer(false, false, false));
 }
 
+// Handing a taken page back to the CPU: nothing is copied and the CPU gets no access unless the writers
+// are proven done, a host view exists, and the readback copy actually completed.
+static void test_handoff_gate() {
+    CHECK(!pt_handoff_allowed(false, true, 7, 7)); // writer wait timed out, failed or saw removal
+    CHECK(!pt_handoff_allowed(false, true, 7, 9)); // never, whatever the copy did
+    CHECK(!pt_handoff_allowed(true, false, 7, 7)); // no host view to copy into
+    CHECK(!pt_handoff_allowed(true, true, 0, 9));  // copy never submitted
+    CHECK(!pt_handoff_allowed(true, true, 7, 6));  // copy still running
+    CHECK(!pt_handoff_allowed(true, true, 7, UINT64_MAX)); // removed device signals UINT64_MAX
+    CHECK(pt_handoff_allowed(true, true, 7, 7));
+    CHECK(pt_handoff_allowed(true, true, 7, 9));
+
+    // A safe partial handoff is not a current view: only a merge covering every writable sub-page is.
+    CHECK(!pt_copyback_complete(true, 0x0003, 0x8003, 7, 7));
+    CHECK(pt_copyback_complete(true, 0x8003, 0x8003, 7, 7));
+}
+
 static void test_route_pin_and_clear_to_zero() {
     CHECK(!pt_entry_mapped(PT_ENTRY_EMPTY | PT_ENTRY_ROUTE_PIN));
     CHECK(!pt_entry_mapped(PT_ENTRY_STALE | PT_ENTRY_WRITABLE | PT_ENTRY_ROUTE_PIN));
@@ -929,6 +946,7 @@ static void test_eager_gpu_va() {
 
 void test_page_entries() {
     test_copyback_source();
+    test_handoff_gate();
     test_page_diff();
     test_entry_encoding();
     test_route_pin_and_clear_to_zero();

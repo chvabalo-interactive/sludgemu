@@ -46,6 +46,10 @@
 #define PT_ENTRY_ROUTE_PIN     0x20000000u
 #define PT_ENTRY_PARTIAL_WRITE 0x40000000u
 #define PT_ENTRY_WRITABLE      0x80000000u
+// A page whose placeholder frame has no system memory yet, served as zeros through its unmapped segment
+// page (no tile): distinct from EMPTY, which nothing has decided on, so a flush finds the exact pages it
+// must promote once the frame gains memory or a tile (see page_tables.cpp deferred zeros).
+#define PT_ENTRY_LOGICAL_ZERO  (PT_ENTRY_EMPTY | PT_ENTRY_PARTIAL_WRITE)
 
 // A removed device signals UINT64_MAX; that is not proof the readback ran.
 inline bool pt_readback_ready(u64 submission, u64 completed) {
@@ -56,6 +60,16 @@ inline bool pt_readback_ready(u64 submission, u64 completed) {
 inline bool pt_copyback_complete(bool writers_done, u16 merged, u16 writable, u64 submission, u64 completed) {
     const u16 required = writable ? writable : 0xFFFFu;
     return writers_done && (merged & required) == required && pt_readback_ready(submission, completed);
+}
+
+// Giving a taken page back to the CPU (gpu/page_tables.cpp on_taken): the tile's contents must be
+// established first - the work that may write it is proven done, the title's page still has a host view,
+// and the readback copy of the tile was submitted and completed (a removed device signals UINT64_MAX, which
+// is not completion). Anything less keeps ownership with the GPU: no byte is merged into title memory and
+// the page stays taken. Being safe to hand back is not the same as being current: pt_copyback_complete also
+// needs the merge to cover every sub-page GPU writes, and only that marks a unit HOST_CURRENT.
+inline bool pt_handoff_allowed(bool writers_done, bool host_present, u64 submission, u64 completed) {
+    return writers_done && host_present && pt_readback_ready(submission, completed);
 }
 
 // Giving a page back to the CPU doesn't by itself establish that its contents are current.
@@ -85,6 +99,7 @@ struct PageEntries {
     u32* segments[PT_MAX_SEGMENTS]; // per segment, its pages' entries (nullptr until it exists)
     u32* refs;                      // per tile: the entries mapping it; the top bit: in `unmapped`
     u32 tiles;
+    u32 logical_zero; // entries that are PT_ENTRY_LOGICAL_ZERO right now (live count, not a list length)
     u32* unmapped; // tiles whose last entry went since they were last looked at
     u32 unmapped_count;
     u32 unmapped_capacity;

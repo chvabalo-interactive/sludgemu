@@ -49,6 +49,12 @@ u32 page_entries_set(PageEntries* e, u32 index, u32 page, u32 entry) {
     u32* at = &e->segments[index][page];
     u32 old = *at;
     *at = entry;
+    // Every entry change goes through here, so this is the exact number of pages served as zeros now,
+    // not the length of the deferred list (which holds duplicates and pages already promoted).
+    if ((old & (PT_ENTRY_VALUE | PT_ENTRY_PARTIAL_WRITE)) == PT_ENTRY_LOGICAL_ZERO)
+        e->logical_zero--;
+    if ((entry & (PT_ENTRY_VALUE | PT_ENTRY_PARTIAL_WRITE)) == PT_ENTRY_LOGICAL_ZERO)
+        e->logical_zero++;
     u32 old_tile = pt_entry_tile(old), tile = pt_entry_tile(entry);
     if (old_tile == tile)
         return old; // the same tile (only writability changed), or none either way

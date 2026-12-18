@@ -21,6 +21,14 @@
 #if defined(RETILE_UINT) || defined(RETILE_FLOAT)
 #define RETILE
 #define ROOT_SIGNATURE "RootConstants(num32BitConstants=36, b0), DescriptorTable(SRV(t0)), UAV(u0)"
+#elif defined(UNTILE_MIXED)
+// A group read from several runs at once: four source buffers (t0..t3), cut at three run boundaries.
+// Runs meet only at aligned boundaries (64 KiB allocations, so no element read straddles a cut).
+#define ROOT_SIGNATURE                                                                                       \
+    "RootConstants(num32BitConstants=39, b0), " \
+    "SRV(t0, flags=DATA_STATIC_WHILE_SET_AT_EXECUTE), SRV(t1, flags=DATA_STATIC_WHILE_SET_AT_EXECUTE), "     \
+    "SRV(t2, flags=DATA_STATIC_WHILE_SET_AT_EXECUTE), SRV(t3, flags=DATA_STATIC_WHILE_SET_AT_EXECUTE), "     \
+    "UAV(u0)"
 #else
 #define ROOT_SIGNATURE                                                                                       \
     "RootConstants(num32BitConstants=36, b0), SRV(t0, flags=DATA_STATIC_WHILE_SET_AT_EXECUTE), UAV(u0)"
@@ -44,12 +52,53 @@ struct Params {
     uint tail;            // x | y << 10 | z << 20
     uint units;           // per destination row: elements, or dwords for small elements (cs_retile: encoding)
     uint4 bits[5];        // 16-bit patterns: x bits 0-13, y bits 14-27, z bits 28-39
+#if defined(UNTILE_MIXED)
+    uint3 run_end; // the three cuts between the four runs (end of run i, from the group start); 0xffffffff when unused
+#endif
 };
 
 ConstantBuffer<Params> p : register(b0);
 RWByteAddressBuffer dst : register(u0);
 #ifndef RETILE
+#if defined(UNTILE_MIXED)
+// The group's source is cut at p.run_end into runs, each a buffer bound at its own start; a read picks
+// the run it falls in and loads at its offset from that run. The CPU cuts only at multiples of the
+// element read width, so no read straddles a cut and every branch stays inside its own run (no
+// dynamic indexing, and no load from a run the read doesn't belong to).
+ByteAddressBuffer src0 : register(t0);
+ByteAddressBuffer src1 : register(t1);
+ByteAddressBuffer src2 : register(t2);
+ByteAddressBuffer src3 : register(t3);
+
+uint mixed_load1(uint at) {
+    [branch] if (at < p.run_end.x) return src0.Load(at);
+    [branch] if (at < p.run_end.y) return src1.Load(at - p.run_end.x);
+    [branch] if (at < p.run_end.z) return src2.Load(at - p.run_end.y);
+    return src3.Load(at - p.run_end.z);
+}
+
+uint2 mixed_load2(uint at) {
+    [branch] if (at < p.run_end.x) return src0.Load2(at);
+    [branch] if (at < p.run_end.y) return src1.Load2(at - p.run_end.x);
+    [branch] if (at < p.run_end.z) return src2.Load2(at - p.run_end.y);
+    return src3.Load2(at - p.run_end.z);
+}
+
+uint4 mixed_load4(uint at) {
+    [branch] if (at < p.run_end.x) return src0.Load4(at);
+    [branch] if (at < p.run_end.y) return src1.Load4(at - p.run_end.x);
+    [branch] if (at < p.run_end.z) return src2.Load4(at - p.run_end.y);
+    return src3.Load4(at - p.run_end.z);
+}
+#define UNTILE_READ1(at) mixed_load1(at)
+#define UNTILE_READ2(at) mixed_load2(at)
+#define UNTILE_READ4(at) mixed_load4(at)
+#else
 ByteAddressBuffer src : register(t0);
+#define UNTILE_READ1(at) src.Load(at)
+#define UNTILE_READ2(at) src.Load2(at)
+#define UNTILE_READ4(at) src.Load4(at)
+#endif
 #endif
 
 uint pattern_bits(uint first, uint count, uint v) {
@@ -162,11 +211,11 @@ void cs_main(uint3 id : SV_DispatchThreadID) {
         uint at = element_address(id.x, id.y, id.z);
         uint to = row + (id.x << shift);
         if (shift == 2)
-            dst.Store(to, src.Load(at));
+            dst.Store(to, UNTILE_READ1(at));
         else if (shift == 3)
-            dst.Store2(to, src.Load2(at));
+            dst.Store2(to, UNTILE_READ2(at));
         else
-            dst.Store4(to, src.Load4(at));
+            dst.Store4(to, UNTILE_READ4(at));
         return;
     }
     // 1 and 2-byte elements: the elements of one destination dword.
@@ -179,7 +228,7 @@ void cs_main(uint3 id : SV_DispatchThreadID) {
         if (x >= p.width)
             break;
         uint at = element_address(x, id.y, id.z);
-        uint word = src.Load(at & ~3u);
+        uint word = UNTILE_READ1(at & ~3u);
         value |= ((word >> ((at & 3) * 8)) & mask) << (j * bits);
     }
     dst.Store(row + id.x * 4, value);

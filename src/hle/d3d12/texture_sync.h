@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gpu/gpu_ring.h"
+#include "gpu/tile_pool.h"
 #include "hle/d3d12/d3d12_objects.h"
 
 // Textures whose contents come from title memory.
@@ -186,3 +187,13 @@ bool texture_sync_record(u32 slot, u64* number, ID3D12GraphicsCommandList8* list
 bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, GpuListPool* lists,
                          TextureUploadSources* sources, GpuRing* scratch, GpuRing* staging,
                          bool* all_drained, bool* more);
+
+// One coherent sample of the tiles this keeps: `pool` as gpu_tiles_pool_stats reports it, taken while the
+// sync lock is held so the tiles counted below are the ones that sample has in `used`. `*deferred_bytes`
+// is the tile memory whose title mapping went away but whose unmapping still waits for earlier GPU work
+// (a pending unmap not yet cancelled or issued): inside `used`, held by nobody. Tiles the tile queue
+// already unmapped and that are on their way to the pool (g_sync.freed) are inside `used` too and counted
+// as pending, not twice, so `used - pending_free - deferred_bytes` is what live owners hold.
+// Returns false when the pending free count can't be moved into the sample (bad pending count); `pool`
+// then holds the unadjusted snapshot and must be treated as unavailable by the caller.
+bool texture_sync_tile_usage(GpuTilePoolStats* pool, u64* deferred_bytes);

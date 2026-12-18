@@ -5,6 +5,7 @@
 
 #include "dxil_test_gpu.h"
 #include "gpu/page_write.h"
+#include "gpu/fence_wait.h"
 #include "gpu/pt_watch_map.h"
 #include "test.h"
 
@@ -95,6 +96,33 @@ static void test_pt_watch_map() {
     pt_watch_map_free(&m);
 }
 
+static void test_fence_wait(Gpu& g) {
+    // Already signaled work is complete.
+    g.queue->Signal(g.fence, ++g.fence_value);
+    CHECK(gpu_fence_wait(g.fence, g.fence_value, GetTickCount64() + 5000) == GpuWaitResult::Complete);
+
+    // Work not handed to the queue yet: a nonblocking check times out.
+    u64 pending = g.fence_value + 1;
+    CHECK(gpu_fence_wait(g.fence, pending, 0) == GpuWaitResult::Timeout);
+
+    // A real timeout, then the fence signals later; the pool closes the event it still held.
+    CHECK(gpu_fence_wait(g.fence, pending, GetTickCount64() + 50) == GpuWaitResult::Timeout);
+    g.queue->Signal(g.fence, pending);
+    CHECK(gpu_fence_wait(g.fence, pending, GetTickCount64() + 5000) == GpuWaitResult::Complete);
+    g.fence_value = pending;
+
+    // No fence to wait on is a failure, not a wait.
+    CHECK(gpu_fence_wait(nullptr, 1, GetTickCount64() + 5000) == GpuWaitResult::Failed);
+
+    // A fence at the removed-device sentinel reads as removed, never as reached.
+    ID3D12Fence* removed = nullptr;
+    CHECK(SUCCEEDED(g.device->CreateFence(UINT64_MAX, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&removed))));
+    if (removed) {
+        CHECK(gpu_fence_wait(removed, 1, GetTickCount64() + 5000) == GpuWaitResult::Removed);
+        removed->Release();
+    }
+}
+
 void test_page_write() {
     test_pt_watch_map();
     Gpu g = {};
@@ -103,6 +131,7 @@ void test_page_write() {
         printf("page write: skipped (%s)\n", why);
         return;
     }
+    test_fence_wait(g);
     const u64 bytes = PAGES * PT_PAGE_SIZE;
     ID3D12Resource* upload = buffer(g.device, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE,
                                     D3D12_RESOURCE_STATE_GENERIC_READ, bytes + PAGE_WRITE_STAGED_BYTES + 4);

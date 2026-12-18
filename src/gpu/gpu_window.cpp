@@ -1096,6 +1096,31 @@ bool gpu_translate_open(u64 address, u64 size, GpuAddress* out) {
     return translate(address, size, true, false, false, false, out);
 }
 
+bool gpu_window_open_frame(void* host, GpuAddress* out) {
+    if (!host)
+        return false;
+    u32 chunk = 0;
+    u64 chunk_offset = 0;
+    if (!mem_linear_location(host, &chunk, &chunk_offset))
+        return false;
+    // Read-only lookup under the shared chunk lock: no array allocation, no OpenExistingHeap, no window
+    // list entry, no VA publication (chunk_window(..., true) is the only opener).
+    AcquireSRWLockShared(&g_chunk_lock);
+    ChunkWindow* arr = *(ChunkWindow* const volatile*)&g_chunk_windows;
+    const ChunkWindow* cw = arr && chunk < g_chunk_window_cap ? &arr[chunk] : nullptr;
+    bool open = false;
+    if (cw && cw->buffer) {
+        out->buffer = cw->buffer;
+        out->offset = chunk_offset;
+        out->desktop_address = cw->desktop_address + chunk_offset;
+        out->available = MEM_CHUNK_SIZE - chunk_offset;
+        out->permanent = true;
+        open = true;
+    }
+    ReleaseSRWLockShared(&g_chunk_lock);
+    return open;
+}
+
 bool gpu_window_chunk_open(u32 chunk) {
     ChunkWindow* arr = *(ChunkWindow* const volatile*)&g_chunk_windows;
     if (!arr || chunk >= g_chunk_window_cap)

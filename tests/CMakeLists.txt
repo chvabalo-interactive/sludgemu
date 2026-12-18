@@ -131,3 +131,54 @@ add_dependencies(sludgemu_tests sludgemu) # generates shader_translator_hash.h f
 target_link_libraries(sludgemu_tests PRIVATE sludge_options sludge_shader opus addrlib agility dxc d3d12 dxgi synchronization
     hid cfgmgr32)
 add_test(NAME memory COMMAND sludgemu_tests)
+
+# Integration tests: the production runtime's own sources (SLUDGE_RUNTIME_SOURCES, see
+# src/CMakeLists.txt) compiled into the test executable, with no test doubles, so what they exercise is
+# what the emulator runs. They need a D3D12 device (the Agility runtime, exported by gpu/agility.cpp)
+# and skip themselves where there is none.
+add_executable(sludgemu_on_taken_test on_taken_test.cpp ${SLUDGE_RUNTIME_SOURCES_ABS})
+target_include_directories(sludgemu_on_taken_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/src ${CMAKE_CURRENT_BINARY_DIR} ${PROJECT_BINARY_DIR}/src)
+add_dependencies(sludgemu_on_taken_test sludgemu) # generated shader headers, and the DLLs next to the exe
+# The same libraries and options sludgemu.exe links, so the runtime sources build as they do there.
+get_target_property(sludge_runtime_libs sludgemu LINK_LIBRARIES)
+target_link_libraries(sludgemu_on_taken_test PRIVATE ${sludge_runtime_libs})
+target_link_options(sludgemu_on_taken_test PRIVATE /DELAYLOAD:dstorage.dll /DELAYLOAD:xaudio2_9.dll)
+target_compile_options(sludgemu_on_taken_test PRIVATE /Zc:threadSafeInit-)
+# The page tables' test hook (on_taken_test_boundary) is compiled in for this test's runtime sources, and
+# defined below, so the test can drive the other queues while a CPU access waits for its writers.
+target_compile_definitions(sludgemu_on_taken_test PRIVATE SLUDGE_ON_TAKEN_TEST)
+# No D3D12 device on the machine: on_taken_test returns 77 and CTest reports the test as skipped.
+add_test(NAME on_taken COMMAND sludgemu_on_taken_test)
+set_tests_properties(on_taken PROPERTIES SKIP_RETURN_CODE 77)
+# --tile-reclaim: completed 4 KiB slots' tiles return to the pool through the normal reclaim path, the
+# pool drops from 192 to its 128 MiB spare floor and DXGI sees it after the retirement drain.
+add_test(NAME tile_reclaim COMMAND sludgemu_on_taken_test --tile-reclaim)
+set_tests_properties(tile_reclaim PROPERTIES SKIP_RETURN_CODE 77)
+# --fail-page: the same runtime, with the page tables' next page table tile allocation made to fail. A real
+# translation must stop at the gate with this message rather than map a zero page; the regex is the gate.
+add_test(NAME fail_page COMMAND sludgemu_on_taken_test --fail-page)
+set_tests_properties(fail_page PROPERTIES SKIP_RETURN_CODE 77
+    PASS_REGULAR_EXPRESSION "out of video memory mapping the page table page")
+# The same runtime with one required allocation failing: a texture group's tiles, a pending-unmap record,
+# its tile array, and a render target texture's tile. Each path must stop at its gate with this message
+# rather than publish a texture or mapping it could not back; the regex is the gate, and a generic crash
+# doesn't match it.
+add_test(NAME fail_texture COMMAND sludgemu_on_taken_test --fail-texture)
+set_tests_properties(fail_texture PROPERTIES SKIP_RETURN_CODE 77
+    PASS_REGULAR_EXPRESSION "out of video memory mapping 1 tiles for the texture")
+add_test(NAME fail_defer COMMAND sludgemu_on_taken_test --fail-defer)
+set_tests_properties(fail_defer PROPERTIES SKIP_RETURN_CODE 77
+    PASS_REGULAR_EXPRESSION "out of memory deferring the unmapping of texture tiles")
+add_test(NAME fail_defer_tiles COMMAND sludgemu_on_taken_test --fail-defer-tiles)
+set_tests_properties(fail_defer_tiles PROPERTIES SKIP_RETURN_CODE 77
+    PASS_REGULAR_EXPRESSION "out of memory deferring the unmapping of 1 texture tiles")
+add_test(NAME fail_target COMMAND sludgemu_on_taken_test --fail-target)
+set_tests_properties(fail_target PROPERTIES SKIP_RETURN_CODE 77
+    PASS_REGULAR_EXPRESSION "out of video memory resolving the tiles of a texture")
+# --fail-snapshot: a page copied back as zeros shares one zero page until dwords go up into it; that
+# materialization's buffer allocation is made to fail, and the process must stop at the gate with this
+# message rather than stage against a snapshot it could not make.
+add_test(NAME fail_snapshot COMMAND sludgemu_on_taken_test --fail-snapshot)
+set_tests_properties(fail_snapshot PROPERTIES
+    PASS_REGULAR_EXPRESSION "out of memory for a page table snapshot")

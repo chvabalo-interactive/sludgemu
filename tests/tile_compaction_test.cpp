@@ -544,8 +544,48 @@ static void test_tile_heap_mask() {
     CHECK(!gpu_tile_heap_mask_intersects(a, b));
 }
 
+// The tile-pool snapshot's arithmetic: capacity = free + used, freed-but-unreclaimed tiles are part of
+// used, and the two classes stay separate (pending frees are not moved to the other class).
+static void test_tile_pool_stats() {
+    u32 bad = 9;
+    GpuTilePoolStats s = {};
+    CHECK(gpu_tile_pool_stats_consistent(s, &bad) && bad == 2);
+
+    s.used[GPU_TILE_PINNED] = 300;
+    s.pending_free[GPU_TILE_PINNED] = 40;
+    s.free[GPU_TILE_PINNED] = 724;
+    s.capacity[GPU_TILE_PINNED] = 1024;
+    s.live[GPU_TILE_DOMAIN_PT] = 200;
+    s.live[GPU_TILE_DOMAIN_TARGET] = 60; // with the 40 pending, the class's 300 used tiles
+    s.used[GPU_TILE_TEXTURE] = 1024;
+    s.live[GPU_TILE_DOMAIN_TEXTURE] = 1024;
+    s.capacity[GPU_TILE_TEXTURE] = 1024;
+    s.heaps[GPU_TILE_TEXTURE] = 1;
+    s.draining[GPU_TILE_TEXTURE] = 1;
+    CHECK(gpu_tile_pool_stats_consistent(s, &bad) && bad == 2);
+
+    s.live[GPU_TILE_DOMAIN_TARGET] = 59; // live domains no longer add up to used - pending
+    CHECK(!gpu_tile_pool_stats_consistent(s, &bad) && bad == GPU_TILE_PINNED);
+    s.live[GPU_TILE_DOMAIN_TARGET] = 60;
+
+    s.pending_free[GPU_TILE_TEXTURE] = s.used[GPU_TILE_TEXTURE] + 6; // more than the class ever held
+    CHECK(!gpu_tile_pool_stats_consistent(s, &bad) && bad == GPU_TILE_TEXTURE);
+    s.pending_free[GPU_TILE_TEXTURE] = 0;
+    s.live[GPU_TILE_DOMAIN_TEXTURE] = 1023; // a texture tile unaccounted for
+    CHECK(!gpu_tile_pool_stats_consistent(s, &bad) && bad == GPU_TILE_TEXTURE);
+    s.live[GPU_TILE_DOMAIN_TEXTURE] = 1024;
+
+    s.capacity[GPU_TILE_PINNED] = 724; // leaves out its free tiles
+    CHECK(!gpu_tile_pool_stats_consistent(s, &bad) && bad == GPU_TILE_PINNED);
+    s.capacity[GPU_TILE_PINNED] = 1024;
+
+    s.draining[GPU_TILE_TEXTURE] = 2; // more heaps draining than live
+    CHECK(!gpu_tile_pool_stats_consistent(s, &bad) && bad == GPU_TILE_TEXTURE);
+}
+
 void test_texture_tile_compaction() {
     test_tile_heap_mask();
+    test_tile_pool_stats();
     CompactGpu g;
     const char* why = nullptr;
     if (!compact_gpu_init(g, &why)) {

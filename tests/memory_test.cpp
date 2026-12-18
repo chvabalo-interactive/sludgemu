@@ -1099,24 +1099,56 @@ static void test_backed_release() {
     CHECK(mem_physical_used_pages() == used);
 }
 
-// Recycled frames come back zeroed. With every other frame taken, the reallocation has to return
-// the frame that was just freed.
+// Recycled frames come back zeroed and with a new lifetime generation. With every other frame taken,
+// the reallocation has to return the frame that was just freed.
 static void test_frames_zeroed_on_reuse() {
+    CHECK(mem_physical_generation(0) == 0); // frame 0 is never allocated
     u64 count = mem_physical_total_pages() - mem_physical_used_pages();
     u64* all = (u64*)VirtualAlloc(nullptr, count * sizeof(u64), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     CHECK(mem_physical_alloc(count, all));
     u64 victim = all[count / 2];
+    u32 gen = mem_physical_generation(victim);
+    CHECK(gen != 0);
+    // Binding the frame (first touch) is not a new allocation lifetime.
     mem_physical_ptr(victim)[123] = 0xAB;
+    CHECK(mem_physical_generation(victim) == gen);
     mem_physical_free(1, &victim);
+    CHECK(mem_physical_generation(victim) == 0); // unallocated: no lifetime to validate
 
     u64 again;
     CHECK(mem_physical_alloc(1, &again));
     CHECK(again == victim);
     CHECK(mem_physical_ptr(again)[123] == 0);
+    // The same ID, a different lifetime: a shadow naming the old (pfn, generation) cannot validate
+    // (the pair is what is unique; the generation alone names no frame).
+    CHECK(mem_physical_generation(again) != 0 && mem_physical_generation(again) != gen);
 
     all[count / 2] = again;
     mem_physical_free(count, all);
     VirtualFree(all, 0, MEM_RELEASE);
+}
+
+// Scaled microbench of the backing-identity validation lookup (the shared-lock read a stale-shadow
+// check makes). Not a pass/fail threshold: prints bytes/frame and ns per lookup for the report.
+static void test_frame_lifetime_generation_bench() {
+    u64 pfn;
+    CHECK(mem_physical_alloc(1, &pfn));
+    u32 gen = mem_physical_generation(pfn);
+    const u32 n = 200000;
+    LARGE_INTEGER freq, t0, t1;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&t0);
+    u32 ok = 0;
+    for (u32 i = 0; i < n; i++)
+        ok += mem_physical_generation(pfn) == gen;
+    QueryPerformanceCounter(&t1);
+    CHECK(ok == n);
+    double ns = (double)(t1.QuadPart - t0.QuadPart) * 1e9 / (double)freq.QuadPart / n;
+    u64 bytes = mem_physical_total_pages() * sizeof(u32);
+    printf("frame lifetime generation: %llu bytes table (%llu B/frame, %llu KiB), %.1f ns per validation\n",
+           (unsigned long long)bytes, (unsigned long long)(bytes / mem_physical_total_pages()),
+           (unsigned long long)(bytes >> 10), ns);
+    mem_physical_free(1, &pfn);
 }
 
 // Writes a recognizable value into each frame through the linear view.
@@ -3099,6 +3131,9 @@ static void test_frame_aliases_many() {
     MemAddressLimits limits = {};
     u64 pfns[n];
     CHECK(mem_physical_alloc(n, pfns));
+    // Mapping a frame at any address is not a new allocation lifetime: aliasing must not move it.
+    u32 gen = mem_physical_generation(pfns[0]);
+    CHECK(gen != 0);
 
     u8* r[4] = {};
     bool ok = true;
@@ -3156,6 +3191,8 @@ static void test_frame_aliases_many() {
         // Release all 4 ranges -> 0 VAs remain.
         for (u32 k = 0; k < 4; k++)
             CHECK(mem_release(r[k]));
+        // Through all the aliasing, unmapping and remapping above, the frame's lifetime never moved.
+        CHECK(mem_physical_generation(pfns[0]) == gen);
         CHECK(mem_frame_addresses(pfns[0], vas, ARRAY_COUNT(vas)) == 0);
         CHECK(mem_frame_addresses(pfns[n - 1], vas, ARRAY_COUNT(vas)) == 0);
     } else {
@@ -4307,6 +4344,7 @@ int main(int argc, char** argv) {
     test_out_of_order_slices_form_one_block();
     test_backed_release();
     test_frames_zeroed_on_reuse();
+    test_frame_lifetime_generation_bench();
     test_lazy_backing();
     test_pending_pages();
     test_lazy_commit();

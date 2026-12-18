@@ -472,13 +472,44 @@ static const wchar_t* breadcrumb_context(const D3D12_AUTO_BREADCRUMB_NODE1* n, u
     return nullptr;
 }
 
-// Unfinished command lists (with the operations around where each stopped) and the GPU page fault.
+// The GPU page fault and unfinished command lists (with the operations around where each stopped).
+// Both query results and the fault address come before the breadcrumb history scan, so a report that
+// stops early or has nothing to show still says which query answered and how.
 static void log_dred(ID3D12Device* device) {
     ID3D12DeviceRemovedExtendedData1* dred = nullptr;
-    if (FAILED(device->QueryInterface(IID_PPV_ARGS(&dred))))
+    HRESULT hr = device->QueryInterface(IID_PPV_ARGS(&dred));
+    LOG_E("gpu", "  DRED: QueryInterface(DeviceRemovedExtendedData1) 0x%08lx%s", (unsigned long)hr,
+          FAILED(hr) ? " (unavailable)" : "");
+    if (FAILED(hr))
         return;
+    D3D12_DRED_PAGE_FAULT_OUTPUT1 fault = {};
+    hr = dred->GetPageFaultAllocationOutput1(&fault);
+    if (FAILED(hr)) {
+        LOG_E("gpu", "  DRED: GetPageFaultAllocationOutput1 failed (0x%08lx)", (unsigned long)hr);
+    } else if (!fault.PageFaultVA) {
+        LOG_E("gpu", "  DRED: GetPageFaultAllocationOutput1 ok, no fault address reported (PageFaultVA 0)");
+    } else {
+        LOG_E("gpu", "  page fault at GPU address 0x%llx", fault.PageFaultVA);
+        for (const D3D12_DRED_ALLOCATION_NODE1* a = fault.pHeadExistingAllocationNode; a; a = a->pNext)
+            LOG_E("gpu", "    allocation there: type %d %p (%ls)", (int)a->AllocationType, a->pObject,
+                  a->ObjectNameW ? a->ObjectNameW : L"");
+        for (const D3D12_DRED_ALLOCATION_NODE1* a = fault.pHeadRecentFreedAllocationNode; a; a = a->pNext)
+            LOG_E("gpu", "    allocation freed there recently: type %d %p (%ls)", (int)a->AllocationType,
+                  a->pObject, a->ObjectNameW ? a->ObjectNameW : L"");
+    }
     D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT1 crumbs = {};
-    if (SUCCEEDED(dred->GetAutoBreadcrumbsOutput1(&crumbs))) {
+    hr = dred->GetAutoBreadcrumbsOutput1(&crumbs);
+    u32 nodes = 0, unfinished = 0;
+    for (const D3D12_AUTO_BREADCRUMB_NODE1* n = SUCCEEDED(hr) ? crumbs.pHeadAutoBreadcrumbNode : nullptr; n;
+         n = n->pNext) {
+        nodes++;
+        u32 done = n->pLastBreadcrumbValue ? *n->pLastBreadcrumbValue : 0;
+        if (done < n->BreadcrumbCount)
+            unfinished++;
+    }
+    LOG_E("gpu", "  DRED: GetAutoBreadcrumbsOutput1 0x%08lx, %u node(s), %u unfinished",
+          (unsigned long)hr, nodes, unfinished);
+    if (SUCCEEDED(hr)) {
         for (const D3D12_AUTO_BREADCRUMB_NODE1* n = crumbs.pHeadAutoBreadcrumbNode; n; n = n->pNext) {
             u32 done = n->pLastBreadcrumbValue ? *n->pLastBreadcrumbValue : 0;
             if (done >= n->BreadcrumbCount)
@@ -551,16 +582,6 @@ static void log_dred(ID3D12Device* device) {
             }
             ReleaseSRWLockShared(&g_dred_markers_lock);
         }
-    }
-    D3D12_DRED_PAGE_FAULT_OUTPUT1 fault = {};
-    if (SUCCEEDED(dred->GetPageFaultAllocationOutput1(&fault)) && fault.PageFaultVA) {
-        LOG_E("gpu", "  page fault at GPU address 0x%llx", fault.PageFaultVA);
-        for (const D3D12_DRED_ALLOCATION_NODE1* a = fault.pHeadExistingAllocationNode; a; a = a->pNext)
-            LOG_E("gpu", "    allocation there: type %d %p (%ls)", (int)a->AllocationType, a->pObject,
-                  a->ObjectNameW ? a->ObjectNameW : L"");
-        for (const D3D12_DRED_ALLOCATION_NODE1* a = fault.pHeadRecentFreedAllocationNode; a; a = a->pNext)
-            LOG_E("gpu", "    allocation freed there recently: type %d %p (%ls)", (int)a->AllocationType,
-                  a->pObject, a->ObjectNameW ? a->ObjectNameW : L"");
     }
     dred->Release();
 }
@@ -1629,41 +1650,42 @@ void gpu_handed_point(GpuRetirePoint* out) {
     ReleaseSRWLockShared(&g_submit_lock);
 }
 
-bool gpu_retire_point_wait(const GpuRetirePoint& point, u32 timeout_ms) {
+GpuWaitResult gpu_retire_point_wait(const GpuRetirePoint& point, u64 deadline_ms) {
     // Waits without the lock, as gpu_wait_idle does; fences are held so that a queue leaving meanwhile
     // can't free one (it drains its work first, so its fence ends the wait anyway).
-    ID3D12Fence* fences[GPU_MAX_QUEUES];
+    ID3D12Fence* fences[GPU_MAX_QUEUES] = {};
+    bool removed = false;
     AcquireSRWLockShared(&g_submit_lock);
     for (u32 q = 0; q < GPU_MAX_QUEUES; q++) {
         const GpuQueueSlot& slot = g_queues[q];
-        bool waits = slot.queue && slot.generation == point.generation[q] &&
-                     point.after[q] > slot.fence->GetCompletedValue();
-        fences[q] = waits ? slot.fence : nullptr;
-        if (fences[q])
-            fences[q]->AddRef();
+        if (!slot.queue || slot.generation != point.generation[q] || !point.after[q])
+            continue; // no queue, a drained generation, or no work at the point
+        u64 completed = slot.fence->GetCompletedValue();
+        if (completed == UINT64_MAX) {
+            removed = true; // a removed device completes every fence to UINT64_MAX
+            continue;
+        }
+        if (point.after[q] <= completed)
+            continue;
+        fences[q] = slot.fence;
+        fences[q]->AddRef();
     }
     ReleaseSRWLockShared(&g_submit_lock);
-    HANDLE event = nullptr;
-    bool reached = true;
-    u64 deadline = GetTickCount64() + timeout_ms;
+    if (removed) {
+        for (u32 q = 0; q < GPU_MAX_QUEUES; q++)
+            if (fences[q])
+                fences[q]->Release();
+        return GpuWaitResult::Removed;
+    }
+    GpuWaitResult result = GpuWaitResult::Complete;
     for (u32 q = 0; q < GPU_MAX_QUEUES; q++) {
         if (!fences[q])
             continue;
-        if (reached && fences[q]->GetCompletedValue() < point.after[q]) {
-            if (!event)
-                event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-            u64 now = GetTickCount64();
-            u32 left = now < deadline ? (u32)(deadline - now) : 0;
-            reached = event && SUCCEEDED(fences[q]->SetEventOnCompletion(point.after[q], event)) &&
-                      WaitForSingleObject(event, left) == WAIT_OBJECT_0;
-        }
+        if (result == GpuWaitResult::Complete)
+            result = gpu_fence_wait(fences[q], point.after[q], deadline_ms);
         fences[q]->Release();
     }
-    // After a timeout the fence still holds the event and sets it later: closed now, its handle value could
-    // be reused by then and something else set. Left open instead (one handle per timeout, which is rare).
-    if (event && reached)
-        CloseHandle(event);
-    return reached;
+    return result;
 }
 
 void gpu_wait_idle() {

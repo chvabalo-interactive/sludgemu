@@ -70,6 +70,102 @@ inline u64 tx_staged_reserve(u64 cursor, u64 len, u64 alignment, u64* offset) {
     return off + len;
 }
 
+// A run of a linear texture's title memory a direct upload can read as one buffer: [off, off + len)
+// of the texture's span, its first byte at `place` in the run's buffer. Runs partition the span and
+// never overlap; the caller supplies them from the mixed translation lookup.
+struct TxLinearRowRun {
+    u64 off;
+    u64 len;
+    u64 place;
+};
+
+// One CopyTextureRegion source band of a linear mip: rows [y0, y0 + rows) read from run `run`, at
+// `place` in that run's buffer.
+struct TxLinearCopy {
+    u32 run;
+    u32 y0;
+    u32 rows;
+    u64 place;
+};
+
+// Splits one mip's rows across runs so every copy reads whole rows from one run. A band is the
+// longest run of consecutive rows that ends before its run does, computed by division, so only the
+// band's first row is placement-aligned; later rows follow the pitch. Fails when a row crosses a
+// run boundary (no copy may span backing), when a placement or the pitch is misaligned (512/256
+// bytes, unless the device lifts copy alignment), or when the bands don't fit in `cap`; nothing is
+// committed then, so the caller can fall back to the whole-span translation.
+inline bool tx_linear_plan_rows(const TxLinearRowRun* runs, u32 run_count, u64 src_offset, u64 src_pitch,
+                                u32 row_bytes, u32 rows, bool unrestricted, TxLinearCopy* out, u32 cap,
+                                u32* count) {
+    if (count)
+        *count = 0;
+    if (!runs || !run_count || !src_pitch || !row_bytes || !rows || !out || !count)
+        return false;
+    if (!unrestricted && (src_pitch % 256) != 0)
+        return false; // placed footprints need 256-byte row pitches
+    u32 n = 0, j = 0;
+    for (u32 r = 0; r < rows;) {
+        u64 start = src_offset + (u64)r * src_pitch;
+        while (j < run_count && runs[j].off + runs[j].len <= start)
+            j++;
+        if (j == run_count || runs[j].off > start || start + row_bytes > runs[j].off + runs[j].len)
+            return false; // a row crosses a backing boundary (or starts outside the span)
+        u64 run_end = runs[j].off + runs[j].len;
+        u64 band = 1 + (run_end - start - row_bytes) / src_pitch;
+        u32 band_rows = band < (u64)(rows - r) ? (u32)band : rows - r;
+        u64 place = runs[j].place + (start - runs[j].off);
+        if (!unrestricted && (place % 512) != 0)
+            return false; // only the band's first row needs placement alignment
+        if (n == cap)
+            return false;
+        out[n++] = {j, r, band_rows, place};
+        r += band_rows;
+    }
+    *count = n;
+    return n != 0;
+}
+
+// The most runs one mixed detile group reads at once (the shader's t0..t3, see gpu/texture_untile.h).
+#define TX_MIXED_RUNS 4
+
+// A group's runs as the mixed detile reads them: run i is [cut[i - 1], cut[i]) of the group (from 0
+// for the first, and the last run runs to the group's length), so only the first count - 1 cuts are
+// real; the unused ones are 0xffffffff so the shader's walk stops at the last real run.
+struct TxMixedRuns {
+    u32 count;
+    u32 cut[TX_MIXED_RUNS - 1];
+};
+
+// Plans the cuts of one mixed detile group from its runs' byte lengths: the runs must partition
+// `len` (the group's whole extent, at most 32 bits), number at most TX_MIXED_RUNS and at least two
+// (one run is the normal single-source path), and every cut must be a multiple of `align` (the
+// widest element read, 4, 8 or 16 bytes) so no read straddles a cut and picks the wrong run. Backing
+// boundaries are 64 KiB apart, so a cut is always aligned in practice. Nothing is written on failure.
+inline bool tx_mixed_runs_plan(const u64* bytes, u32 count, u64 len, u32 align, TxMixedRuns* out) {
+    if (!bytes || !out || count < 2 || count > TX_MIXED_RUNS || !len || len > 0xFFFFFFFFull)
+        return false;
+    if (align != 4 && align != 8 && align != 16)
+        return false;
+    TxMixedRuns plan = {};
+    plan.count = count;
+    for (u32 i = 0; i < TX_MIXED_RUNS - 1; i++)
+        plan.cut[i] = 0xFFFFFFFFu;
+    u64 at = 0;
+    for (u32 i = 0; i < count; i++) {
+        if (!bytes[i] || bytes[i] > len - at)
+            return false;
+        if (i && (at % align) != 0)
+            return false;
+        at += bytes[i];
+        if (i + 1 < count)
+            plan.cut[i] = (u32)at;
+    }
+    if (at != len)
+        return false;
+    *out = plan;
+    return true;
+}
+
 // One planned copy's extent, for grouping: [start, end) from the texture's start.
 struct TxExtentRef {
     u64 start;

@@ -131,13 +131,23 @@ static bool create(GpuRing* r, u64 size) {
     r->address = buffer->GetGPUVirtualAddress();
     r->in_local = in_local;
     ring_space_move(&r->space, size);
+    r->floor_size = 0; // the floor was only for the allocation that just happened
     return true;
+}
+
+// The size a drained shrink asked the next buffer to be made at, until the look that followed it is due.
+static u64 ring_floor(const GpuRing* r, u64 now, u64 least) {
+    if (!r->floor_size || now >= r->look_at)
+        return least;
+    return r->floor_size > least ? r->floor_size : least;
 }
 
 bool gpu_ring_alloc(GpuRing* r, u64 bytes, u64 alignment, u64* offset) {
     if (!r->buffer) {
         u64 least = ALIGN_UP(bytes, MiB(1));
-        if (!create(r, RING_MIN_SIZE > least ? RING_MIN_SIZE : least))
+        if (RING_MIN_SIZE > least)
+            least = RING_MIN_SIZE;
+        if (!create(r, ring_floor(r, GetTickCount64(), least)))
             return false;
     }
     ring_space_reclaim(&r->space, gpu_queue_completed(r->slot));
@@ -184,6 +194,8 @@ bool gpu_ring_alloc_serial_scratch(GpuRing* r, u64 bytes, u64 alignment, u64* of
         u64 least = ALIGN_UP(bytes, MiB(1));
         if (least > size)
             size = least;
+        if (!r->buffer)
+            size = ring_floor(r, GetTickCount64(), size); // a drained shrink's target, at least the min
         if (!create(r, size))
             return false;
     }
@@ -196,7 +208,7 @@ void gpu_ring_submitted(GpuRing* r, u64 number) {
 
 void gpu_ring_trim(GpuRing* r) {
     if (!r->buffer)
-        return;
+        return; // a released ring has nothing to trim; its floor lapses with look_at (ring_floor)
     u64 now = GetTickCount64();
     if (now < r->look_at)
         return;
@@ -207,14 +219,16 @@ void gpu_ring_trim(GpuRing* r) {
         LOG_I("gpu", "an idle GPU ring of %llu MiB goes", r->space.size >> 20);
         gpu_ring_release(r);
     } else if (size) {
-        // Drained (nothing in flight, unsubmitted regions included) and the shrink target is
-        // the minimum size the next allocation recreates at anyway: release instead of
-        // creating a replacement that would live alongside the retired old buffer. A larger
-        // shrink target is a floor the next burst needs, so it keeps the create path.
-        if (ring_space_in_use(&r->space) == 0 && size <= RING_MIN_SIZE) {
-            LOG_I("gpu", "a drained GPU ring of %llu MiB goes", r->space.size >> 20);
+        // Drained (nothing in flight, unsubmitted regions included): release instead of creating a
+        // replacement that would live alongside the retired old buffer, and keep the shrink target
+        // as the next allocation's floor, so the next burst recreates the ring at that size. A
+        // failed create keeps the ring as it is.
+        if (ring_space_in_use(&r->space) == 0) {
+            LOG_I("gpu", "a drained GPU ring of %llu MiB goes (next at %llu MiB)", r->space.size >> 20,
+                  size >> 20);
             gpu_ring_release(r);
-        } else if (create(r, size)) { // a failed create keeps the ring as it is
+            r->floor_size = size; // until look_at: a look period with no allocation lets it lapse
+        } else if (create(r, size)) {
             LOG_I("gpu", "a GPU ring shrinks to %llu MiB", size >> 20);
         }
     }
@@ -225,5 +239,7 @@ void gpu_ring_release(GpuRing* r) {
         retire_buffer(r);
     r->buffer = nullptr;
     r->mapped = nullptr;
+    r->address = 0;
+    r->floor_size = 0; // an explicit release drops the shrink target too (trim re-sets it after releasing)
     ring_space_reset(&r->space, 0);
 }

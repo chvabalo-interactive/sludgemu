@@ -92,6 +92,13 @@ struct MemoryState {
     u64* dirty_bitmap; // 1 = real frame was used before, zeroed when bound again
     u64 id_hint;
     u64 real_hint;
+    // Physical lifetime generation per frame ID: incremented by every allocation of that ID, so a freed
+    // ID handed out again gets a new one. It is left at its last value while the ID is free (only
+    // mem_physical_generation reports 0 then, through frame_of_locked). A token is unique only together
+    // with its ID: (id, generation) names one allocation lifetime, generation alone does not. Bound to
+    // the ID's allocation lifetime only: binding the ID to a real frame or mapping it at any address
+    // does not change it. phys_lock held.
+    u32* frame_generation;
     u64 bound_real;     // real frames bound (bits set in real_bitmap)
     u32 chunks_created; // chunks whose section exists
     SRWLOCK phys_lock;

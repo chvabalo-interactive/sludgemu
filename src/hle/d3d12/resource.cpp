@@ -2024,8 +2024,144 @@ static void count_texture(ConsoleResource* r, const D3D12_RESOURCE_DESC1& deskto
     ReleaseSRWLockExclusive(&g_textures.lock);
 }
 
+// --- diagnostic counters ------------------------------------------------------------------------------
+//
+// Exact counters, one line per source, so a crash log shows what memory looked like in the last 10 s.
+// Each source is asked on its own and says `unavailable` when it doesn't answer, rather than reading as
+// zero bytes. This is not the report: it never walks the textures, and it runs on its own throttle so it
+// is seen between high-water marks too.
+
+#define MEMORY_COUNTERS_INTERVAL_MS 10000
+
+static volatile LONG64 g_memory_counters_due_ms; // GetTickCount64() of the next sample
+
+static void console_memory_counters() {
+    s64 now = (s64)GetTickCount64();
+    s64 due = g_memory_counters_due_ms;
+    if (now < due ||
+        InterlockedCompareExchange64(&g_memory_counters_due_ms, now + MEMORY_COUNTERS_INTERVAL_MS, due) != due)
+        return;
+
+    GpuVideoMemory video = {};
+    bool have_video = gpu_video_memory(&video);
+    if (have_video)
+        LOG_I("d3d12",
+              "memory counters: adapter budget: local %llu B used of %llu B, shared %llu B used of %llu B",
+              video.local_usage, video.local_budget, video.shared_usage, video.shared_budget);
+    else
+        LOG_I("d3d12", "memory counters: adapter budget: unavailable (QueryVideoMemoryInfo failed)");
+    // Over the dynamic local budget: keep no empty spare heaps beyond what live owners hold. The sample
+    // above is the one already taken for the counters, so the trim doesn't add a query.
+    if (have_video && video.local_budget && video.local_usage > video.local_budget)
+        gpu_tiles_trim_empty(video);
+
+    PROCESS_MEMORY_COUNTERS_EX process = {};
+    if (K32GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&process, sizeof(process)))
+        LOG_I("d3d12",
+              "memory counters: this process: private commit %llu B, working set %llu B (peak %llu B)",
+              (u64)process.PrivateUsage, (u64)process.WorkingSetSize, (u64)process.PeakWorkingSetSize);
+    else
+        LOG_I("d3d12", "memory counters: this process: unavailable (GetProcessMemoryInfo failed)");
+
+    PERFORMANCE_INFORMATION system = {};
+    if (K32GetPerformanceInfo(&system, sizeof(system)))
+        LOG_I("d3d12", "memory counters: system: commit %llu B of %llu B limit, %llu B RAM available",
+              (u64)system.CommitTotal * system.PageSize, (u64)system.CommitLimit * system.PageSize,
+              (u64)system.PhysicalAvailable * system.PageSize);
+    else
+        LOG_I("d3d12", "memory counters: system: unavailable (GetPerformanceInfo failed)");
+
+    // The pool's `used` still counts tiles that were freed but not handed back, and tiles the texture
+    // sync has unmapped but not returned; what owners hold is used - pending free, minus the deferred
+    // unmaps for textures. "held" is what live owners were given, not what is resident.
+    GpuTilePoolStats tiles = {};
+    u64 deferred = 0;
+    u32 bad_class = 2;
+    bool tiles_ok = texture_sync_tile_usage(&tiles, &deferred);
+    if (!tiles_ok)
+        bad_class = GPU_TILE_TEXTURE; // bad pending count: never report clamped stats as valid
+    else
+        tiles_ok = gpu_tile_pool_stats_consistent(tiles, &bad_class);
+    // Check the invariants before subtracting, so a raced snapshot reports unavailable instead of a
+    // wrapped figure.
+    u64 pinned_held = 0, texture_held = 0;
+    if (tiles_ok) {
+        pinned_held = (u64)(tiles.used[GPU_TILE_PINNED] - tiles.pending_free[GPU_TILE_PINNED]) * GPU_TILE_SIZE;
+        texture_held = (u64)(tiles.used[GPU_TILE_TEXTURE] - tiles.pending_free[GPU_TILE_TEXTURE]) * GPU_TILE_SIZE;
+        if (deferred > texture_held) {
+            tiles_ok = false;
+            bad_class = GPU_TILE_TEXTURE;
+        }
+    }
+    if (!tiles_ok)
+        LOG_W("d3d12", "memory counters: tiles: unavailable (pool snapshot inconsistent in class %u)", bad_class);
+    else
+        LOG_I("d3d12",
+              "memory counters: tiles: pinned held %llu B, texture held %llu B (excluding %llu B deferred "
+              "unmaps); pending free %llu B pinned / %llu B texture; capacity %llu B pinned / %llu B texture",
+              pinned_held, texture_held - deferred, deferred,
+              (u64)tiles.pending_free[GPU_TILE_PINNED] * GPU_TILE_SIZE,
+              (u64)tiles.pending_free[GPU_TILE_TEXTURE] * GPU_TILE_SIZE,
+              (u64)tiles.capacity[GPU_TILE_PINNED] * GPU_TILE_SIZE,
+              (u64)tiles.capacity[GPU_TILE_TEXTURE] * GPU_TILE_SIZE);
+
+    // Heap turnover: what the pool created and gave back, and what budget trims did. A trim-retired
+    // heap appears in "released after view" only once the view unmapped it, so retired > released +
+    // view-released is the retirements still waiting. Churn is a delta of `made` across samples.
+    GpuTileHeapStats heap_stats = {};
+    gpu_tile_heap_stats(&heap_stats);
+    LOG_I("d3d12",
+          "memory counters: tile heaps: made %u pinned / %u texture, released %u / %u; trims %u: "
+          "retired %u / %u (released at once %u / %u, after view %u / %u); frame read: %u heaps live, "
+          "%u tiles taken, %u heaps retired, %u heaps released",
+          heap_stats.made[GPU_TILE_PINNED], heap_stats.made[GPU_TILE_TEXTURE],
+          heap_stats.released[GPU_TILE_PINNED], heap_stats.released[GPU_TILE_TEXTURE], heap_stats.trims,
+          heap_stats.trim_retired[GPU_TILE_PINNED], heap_stats.trim_retired[GPU_TILE_TEXTURE],
+          heap_stats.trim_released[GPU_TILE_PINNED], heap_stats.trim_released[GPU_TILE_TEXTURE],
+          heap_stats.trim_view_released[GPU_TILE_PINNED], heap_stats.trim_view_released[GPU_TILE_TEXTURE],
+          tiles.frame_read_heaps, tiles.frame_read_taken, heap_stats.frame_read_retired,
+          heap_stats.frame_read_released);
+
+    // Over the same valid local budget the trim answers: ask the page tables to pack frame-read tiles into
+    // whole empty heaps, so their backing can go back. Only whole-heap slack is requested: taken tiles may
+    // be spread over the live frame-read heaps, so ceil(taken / heap tiles) of them may be partly used.
+    // Pressure gone (or no valid budget) cancels a request a previous sample left pending.
+    if (have_video && video.local_budget && video.local_usage > video.local_budget) {
+        u32 taken_heaps = (tiles.frame_read_taken + GPU_TILE_HEAP_TILES - 1) / GPU_TILE_HEAP_TILES;
+        u32 heaps = tiles.frame_read_heaps > taken_heaps ? tiles.frame_read_heaps - taken_heaps : 0;
+        gpu_page_tables_request_pack(heaps);
+    } else {
+        gpu_page_tables_request_pack(0);
+    }
+
+    u64 slot_live = 0, slot_pending = 0, slot_backing = 0;
+    gpu_slot_usage(&slot_live, &slot_pending, &slot_backing);
+    LOG_I("d3d12",
+          "memory counters: 4 KiB slots: %llu B held, %llu B pending free, on %llu B of pinned tiles (not "
+          "extra)",
+          slot_live, slot_pending, slot_backing);
+
+    PageTableUsage page_tables = {};
+    gpu_page_tables_usage(&page_tables);
+    LOG_I("d3d12",
+          "memory counters: page tables: %llu B of tiles (%llu B frames, %llu B other memory, %llu B "
+          "unmapped); %llu tiles copied back, %llu returned; logical-zero entries: %llu active, %llu "
+          "promotions",
+          page_tables.tiles, page_tables.frame_tiles, page_tables.other_tiles, page_tables.unmapped,
+          page_tables.downloads, page_tables.returned, page_tables.deferred_zero_pages,
+          page_tables.promotions);
+
+    TargetTileUsage targets = {};
+    target_tiles_usage(&targets);
+    LOG_I("d3d12",
+          "memory counters: render target tiles: %u textures, %llu B shared through title memory, %llu B "
+          "their own, %llu B as textures of their own",
+          targets.textures, targets.shared, targets.own, targets.referenced);
+}
+
 void console_memory_check() {
     mem_audit_report_if_due(false);
+    console_memory_counters();
     u64 tiles = 0, tile_heaps = 0;
     gpu_tile_usage(&tiles, &tile_heaps);
     AcquireSRWLockShared(&g_textures.lock);

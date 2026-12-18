@@ -18,6 +18,7 @@
 #include <libdeflate.h>
 
 #include "common/log.h"
+#include "common/profile.h"
 #include "core/memory.h"
 #include "core/vfs.h"
 #include "gpu/gpu.h"
@@ -234,7 +235,17 @@ static volatile long g_bcpack_count = 0;
 static volatile long g_swizzle_count = 0;
 static volatile long g_page_count = 0;
 static volatile long g_scattered_count = 0; // page requests through a staging buffer (see Scatter)
+static volatile s64 g_scatter_bytes = 0; // source/destination bytes of scattered requests registered
 static volatile s64 g_request_bytes = 0;
+// Decoder thread timing: one sample per GetRequests batch, from the batch being handed over until its
+// results are returned (decode + staging copies; excludes waiting for the queue's event). QPC-based.
+static volatile long g_decode_batches = 0;
+static volatile long g_decode_requests = 0;
+static volatile s64 g_decode_dst_bytes = 0;
+static volatile s64 g_decode_total_us = 0;
+static volatile long g_decode_max_us = 0;
+// Bytes ever grown into the decoder threads' conversion scratch (packed/unswizzled); freed only at exit.
+static volatile s64 g_scratch_bytes = 0;
 
 void dstorage_overlay_stats(OverlayStreamStats* out) {
     out->requests = (u64)g_request_count;
@@ -292,6 +303,14 @@ static void count_request(const ConsoleRequest& r) {
             "%ld requests (%lld MiB): zlib %ld, bcpack %ld, swizzle %ld, physical pages %ld (%ld scattered)",
             n, g_request_bytes >> 20, g_zlib_count, g_bcpack_count, g_swizzle_count, g_page_count,
             g_scattered_count);
+        long db = g_decode_batches, dr = g_decode_requests;
+        s64 dt = g_decode_total_us;
+        LOG_I("dstorage",
+              "decoder batches %ld: %ld requests, %lld MiB dst, decode total %.1f s (avg %.2f ms), max "
+              "batch %.1f ms; scratch %lld MiB; scatter batches %ld (%lld MiB)",
+              db, dr, (long long)(g_decode_dst_bytes >> 20), (double)dt / 1000000.0,
+              db ? (double)dt / (double)db / 1000.0 : 0.0, (double)g_decode_max_us / 1000.0,
+              (long long)(g_scratch_bytes >> 20), g_scattered_count, (long long)(g_scatter_bytes >> 20));
     }
 }
 
@@ -387,6 +406,7 @@ static void scatter_add(const Scatter& s) {
     if (s.fence)
         s.fence->AddRef();
     InterlockedIncrement(&g_scattered_count);
+    InterlockedAdd64(&g_scatter_bytes, (s64)s.size);
     AcquireSRWLockExclusive(&g_scatter.lock);
     for (u32 i = 0; i < g_scatter.count;) {
         const Scatter& old = g_scatter.items[i];
@@ -1304,11 +1324,13 @@ static HRESULT inflate(libdeflate_decompressor* d, const void* src, u64 src_size
 static u8* scratch_room(Scratch* s, u64 size) {
     if (size <= s->size)
         return s->data;
+    u64 old = s->size;
     u8* grown = (u8*)realloc(s->data, size);
     if (!grown)
         return nullptr;
     s->data = grown;
     s->size = size;
+    InterlockedAdd64(&g_scratch_bytes, (s64)(size - old));
     return grown;
 }
 
@@ -1411,13 +1433,26 @@ static DWORD WINAPI decoder_thread(void*) {
             if (FAILED(g_decompression_queue->GetRequests(ARRAY_COUNT(requests), requests, &count)) ||
                 count == 0)
                 break;
+            u64 t0 = prof_now_qpc();
+            s64 dst = 0;
             for (UINT32 i = 0; i < count; i++) {
                 results[i].Id = requests[i].Id;
                 results[i].Result = decode(&decoder, requests[i]);
+                dst += (s64)requests[i].DstSize;
                 if (FAILED(results[i].Result))
                     InterlockedIncrement(&g_stats.decompression_errors);
             }
             g_decompression_queue->SetRequestResults(count, results);
+            u64 us = prof_qpc_to_us(prof_now_qpc() - t0);
+            InterlockedIncrement(&g_decode_batches);
+            InterlockedAdd(&g_decode_requests, (long)count);
+            InterlockedAdd64(&g_decode_dst_bytes, dst);
+            InterlockedAdd64(&g_decode_total_us, (s64)us);
+            for (;;) {
+                long prev = g_decode_max_us;
+                if (us <= (u64)prev || InterlockedCompareExchange(&g_decode_max_us, (long)us, prev) == prev)
+                    break;
+            }
         }
     }
 }

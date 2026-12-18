@@ -111,21 +111,32 @@ static long active_id_bit(u32 id) {
 
 // --- tiles -------------------------------------------------------------------------------------------
 
-// A tile for `key`, with a reference; GPU_NO_TILE if VRAM ran out (the pool logged it). Sets `*kept`
-// if the tile is one a texture over the same memory holds, or held until the last submission: it has
-// contents. Lock held.
-static u32 acquire_tile(u64* key, bool* kept) {
+#ifdef SLUDGE_ON_TAKEN_TEST
+// --fail-target: the test arms the next required tile allocation to fail.
+static bool s_test_target_oom;
+#endif
+
+// A tile for `key`, with a reference, for the texture at `start`. Sets `*kept` if the tile is one a
+// texture over the same memory holds, or held until the last submission: it has contents. Out of video
+// memory stops the process: its tile is required backing, and a texture showing what the pool left is
+// reported nowhere. Lock held.
+static u32 acquire_tile(u64* key, bool* kept, u64 start) {
     u32 tile = GPU_NO_TILE;
     if (*key != SHARED_TILE_PRIVATE && shared_tile_ref(&g_targets.shared, *key, &tile)) {
         g_targets.references++;
         *kept = true;
         return tile;
     }
-    if (!gpu_tiles_alloc(1, &tile))
-        return GPU_NO_TILE;
+#ifdef SLUDGE_ON_TAKEN_TEST
+    if (s_test_target_oom || !gpu_tiles_alloc(GPU_TILE_DOMAIN_TARGET, 1, &tile))
+#else
+    if (!gpu_tiles_alloc(GPU_TILE_DOMAIN_TARGET, 1, &tile))
+#endif
+        FATAL("out of video memory resolving the tiles of a texture at 0x%llx", start);
     if (*key != SHARED_TILE_PRIVATE && !shared_tile_insert(&g_targets.shared, *key, tile)) {
-        LOG_W_ONCE("d3d12", "out of memory sharing render target tiles; some are textures' own");
-        *key = SHARED_TILE_PRIVATE;
+        // A tile keyed by the memory is what every alias of that memory must resolve to; making this
+        // texture's own would let an alias resolve elsewhere and lose the contents they share.
+        FATAL("out of memory sharing the render target tile of 0x%llx", *key);
     }
     if (*key == SHARED_TILE_PRIVATE)
         g_targets.own_tiles++;
@@ -133,12 +144,25 @@ static u32 acquire_tile(u64* key, bool* kept) {
     return tile;
 }
 
+#ifdef SLUDGE_ON_TAKEN_TEST
+// --fail-target: invokes the real required tile allocation for a private key with the failure injected,
+// so the test proves the allocation stops the process before any tile is published.
+void test_target_oom() {
+    AcquireSRWLockExclusive(&g_targets.lock);
+    u64 key = SHARED_TILE_PRIVATE;
+    bool kept = false;
+    s_test_target_oom = true;
+    acquire_tile(&key, &kept, 0);
+    ReleaseSRWLockExclusive(&g_targets.lock);
+}
+#endif
+
 // Gives the tile of `key` back to the pool (once the GPU is done with it) if it has no references.
 // Lock held.
 static void drop_unused(u64 key) {
     u32 tile = GPU_NO_TILE;
     if (shared_tile_drop(&g_targets.shared, key, &tile))
-        gpu_tiles_free(1, &tile);
+        gpu_tiles_free(GPU_TILE_DOMAIN_TARGET, 1, &tile);
 }
 
 // Drops a reference to a tile. A texture's own tile goes back to the pool (once the GPU is done with it)
@@ -155,10 +179,8 @@ static void release_tile(u64 key, u32 tile) {
         if ((u32)g_targets.freed_count == g_targets.freed_capacity) {
             u32 capacity = g_targets.freed_capacity ? g_targets.freed_capacity * 2 : 1024;
             u32* grown = (u32*)realloc(g_targets.freed, capacity * sizeof(u32));
-            if (!grown) {
-                LOG_E_ONCE("d3d12", "out of memory freeing render target tiles; some are lost");
-                return; // lost rather than handed out while work may write it
-            }
+            if (!grown)
+                FATAL("out of memory freeing a render target tile");
             g_targets.freed = grown;
             g_targets.freed_capacity = capacity;
         }
@@ -171,10 +193,8 @@ static void release_tile(u64 key, u32 tile) {
     if ((u32)g_targets.unused_count == g_targets.unused_capacity) {
         u32 capacity = g_targets.unused_capacity ? g_targets.unused_capacity * 2 : 1024;
         u64* grown = (u64*)realloc(g_targets.unused, capacity * sizeof(u64));
-        if (!grown) {
-            drop_unused(key); // out of memory: its contents go now
-            return;
-        }
+        if (!grown)
+            FATAL("out of memory deferring the release of a shared render target tile");
         g_targets.unused = grown;
         g_targets.unused_capacity = capacity;
     }
@@ -254,11 +274,15 @@ static void add_tile(ID3D12Resource* texture, MapBatch* b, const TargetRegion& r
 static D3D12_TEXTURE_BARRIER s_discards[DISCARD_BATCH]; // under g_targets.lock
 static u32 s_discard_count;
 
-// The initialization list, begun if need be (nullptr: the pool logged why). Lock held.
+// The initialization list, begun if need be. The discards and zeros it records are required for the
+// textures it covers to hold console contents; publishing them without it would show stale bytes, so a
+// list that cannot be begun stops the process. Lock held.
 static ID3D12GraphicsCommandList8* begin_init_list() {
     if (!g_targets.init_list)
         g_targets.init_list = gpu_list_pool_begin(&g_targets.init_lists, gpu_queue_completed(g_targets.slot),
                                                   &g_targets.init_entry);
+    if (!g_targets.init_list)
+        FATAL("cannot begin the render target initialization list");
     return g_targets.init_list;
 }
 
@@ -266,11 +290,10 @@ static ID3D12GraphicsCommandList8* begin_init_list() {
 static void flush_discards() {
     if (!s_discard_count)
         return;
-    if (begin_init_list()) {
-        D3D12_BARRIER_GROUP group = {D3D12_BARRIER_TYPE_TEXTURE, s_discard_count};
-        group.pTextureBarriers = s_discards;
-        g_targets.init_list->Barrier(1, &group);
-    }
+    ID3D12GraphicsCommandList8* list = begin_init_list();
+    D3D12_BARRIER_GROUP group = {D3D12_BARRIER_TYPE_TEXTURE, s_discard_count};
+    group.pTextureBarriers = s_discards;
+    list->Barrier(1, &group);
     s_discard_count = 0;
 }
 
@@ -318,10 +341,8 @@ static void add_fresh(u32 region, u32 n) {
     if (g_targets.fresh_count == g_targets.fresh_capacity) {
         u32 capacity = g_targets.fresh_capacity ? g_targets.fresh_capacity * 2 : 64;
         TileRun* grown = (TileRun*)realloc(g_targets.fresh, capacity * sizeof(TileRun));
-        if (!grown) {
-            LOG_W_ONCE("d3d12", "out of memory noting fresh render target tiles; some keep old contents");
-            return;
-        }
+        if (!grown)
+            FATAL("out of memory noting fresh render target tiles");
         g_targets.fresh = grown;
         g_targets.fresh_capacity = capacity;
     }
@@ -330,14 +351,14 @@ static void add_fresh(u32 region, u32 n) {
 
 // Notes region `r` (number `region`) of `t` as holding fresh tiles: it goes to the copy layout from the
 // one `t` was created in, or, when all its tiles are fresh and it needs initializing (`discard`), from
-// undefined with a discard. False (nothing noted) when out of memory. Lock held.
-static bool add_zeroed(const TargetTexture* t, const TargetRegion& r, bool discard) {
+// undefined with a discard. Lock held.
+static void add_zeroed(const TargetTexture* t, const TargetRegion& r, bool discard) {
     if (g_targets.zeroed_count == g_targets.zeroed_capacity) {
         u32 capacity = g_targets.zeroed_capacity ? g_targets.zeroed_capacity * 2 : 16;
         D3D12_TEXTURE_BARRIER* grown =
             (D3D12_TEXTURE_BARRIER*)realloc(g_targets.zeroed, capacity * sizeof(D3D12_TEXTURE_BARRIER));
         if (!grown)
-            return false;
+            FATAL("out of memory noting a fresh render target region for zeroing");
         g_targets.zeroed = grown;
         g_targets.zeroed_capacity = capacity;
     }
@@ -352,14 +373,13 @@ static bool add_zeroed(const TargetTexture* t, const TargetRegion& r, bool disca
     b.pResource = t->texture;
     b.Subresources = region_subresources(t, r);
     b.Flags = discard ? D3D12_TEXTURE_BARRIER_FLAG_DISCARD : D3D12_TEXTURE_BARRIER_FLAG_NONE;
-    return true;
 }
 
 // Copies zeros into the fresh tiles noted for `t`, their regions taken to the copy layout and back to the
 // one `t` was created in. Lock held.
 static void zero_fresh(const TargetTexture* t) {
-    ID3D12GraphicsCommandList8* list = g_targets.zeroed_count ? begin_init_list() : nullptr;
-    if (list) {
+    if (g_targets.zeroed_count) {
+        ID3D12GraphicsCommandList8* list = begin_init_list();
         D3D12_BARRIER_GROUP group = {D3D12_BARRIER_TYPE_TEXTURE, g_targets.zeroed_count};
         group.pTextureBarriers = g_targets.zeroed;
         list->Barrier(1, &group);
@@ -472,11 +492,9 @@ static bool has_live_class_tile_locked(const TargetTexture* t) {
 // Gives each tile of `t` the tile of what its page shows now, and maps the ones that changed on the tile
 // queue. A new texture's regions without contents are discarded. Lock held.
 static void resolve(TargetTexture* t) {
+    if (!ensure_scratch_keys(t->tile_count))
+        FATAL("out of memory resolving the tiles of a texture at 0x%llx", t->start);
     t->stale = false;
-    if (!ensure_scratch_keys(t->tile_count)) {
-        LOG_E("d3d12", "out of memory resolving the tiles of a texture at 0x%llx", t->start);
-        return;
-    }
     u64* keys = g_targets.scratch_keys;
     // Only whole pages of its own memory name tiles: the rest of a last partial page belongs to the next
     // resource, and tiles past the memory exist only on desktop.
@@ -499,11 +517,14 @@ static void resolve(TargetTexture* t) {
             if (key == t->keys[n] && t->tiles[n] != GPU_NO_TILE)
                 continue;
             u32 old = t->tiles[n];
-            release_tile(t->keys[n], old);
             bool tile_kept = false;
-            u32 tile = acquire_tile(&key, &tile_kept);
+            // Its tile is required backing: without one the texture would show what the pool left, and
+            // a submission has nowhere to report it. acquire_tile stops before the old one is let go.
+            u32 tile = acquire_tile(&key, &tile_kept, t->start);
+            if (old != tile)
+                release_tile(t->keys[n], old);
             kept = kept || tile_kept;
-            if (!t->resolved && tile != GPU_NO_TILE && !tile_kept) {
+            if (!t->resolved && !tile_kept) {
                 if (packed)
                     packed_fresh++;
                 else
@@ -511,10 +532,7 @@ static void resolve(TargetTexture* t) {
             }
             t->keys[n] = key;
             t->tiles[n] = tile;
-            if (tile != GPU_NO_TILE)
-                add_tile(t->texture, &s_map, r, n, gpu_tile_heap(tile), tile);
-            else if (old != GPU_NO_TILE)
-                add_tile(t->texture, &s_unmap, r, n, nullptr, GPU_NO_TILE);
+            add_tile(t->texture, &s_map, r, n, gpu_tile_heap(tile), tile);
         }
         // Remaps of a texture in use get no discard (nor zeros): its layout is the title's by then. Their
         // fresh tiles keep what the pool's last user left. A new render target or depth texture whose
@@ -523,9 +541,12 @@ static void resolve(TargetTexture* t) {
         bool discard = !t->initialized && !kept;
         // A partial tail copy would overwrite shared data (or touch an incompletely mapped tail).
         bool zeroed = packed ? packed_fresh == r.count : g_targets.fresh_count != fresh_before;
-        if (zeroed && ((!t->initialized && !discard) || !(g_targets.zeros && add_zeroed(t, r, discard)))) {
-            g_targets.fresh_count = fresh_before; // its tiles keep old contents
+        if (zeroed && (!t->initialized && !discard)) {
+            g_targets.fresh_count = fresh_before; // remap of a texture in use: its tiles keep old contents
             zeroed = false;
+        } else if (zeroed) {
+            // init stopped without the zero buffer, so fresh tiles always have their zeros.
+            add_zeroed(t, r, discard);
         }
         if (discard && !zeroed)
             add_discard(t, r);
@@ -722,10 +743,16 @@ bool target_tiles_add(ConsoleResource* r, ID3D12Resource* texture, const D3D12_R
         g_targets.entries = grown;
         g_targets.capacity = capacity;
     }
-    if (u64* entry = tile_class_get(&g_targets.ids, t->id, 0))
+    if (u64* entry = tile_class_get(&g_targets.ids, t->id, 0)) {
         *entry = (u64)t;
-    else
-        LOG_W_ONCE("d3d12", "out of memory listing render target textures; some aren't activated");
+    } else {
+        // Unlisted, its recorded writes would never activate it: fail the whole texture instead, which
+        // the caller serves as a whole texture.
+        ReleaseSRWLockExclusive(&g_targets.lock);
+        free(t);
+        LOG_E("d3d12", "out of memory listing render target textures");
+        return false;
+    }
     texture->AddRef();
     u32 at = lower_bound(t->start);
     memmove(&g_targets.entries[at + 1], &g_targets.entries[at],
@@ -798,6 +825,19 @@ void target_tiles_remove(ConsoleResource* r) {
     if (!t)
         return;
     AcquireSRWLockExclusive(&g_targets.lock);
+    // Room for the removed texture before dropping any of its state: on OOM there is no error channel,
+    // and half-removed tracking would leave the texture neither live nor unmapped.
+    if ((u32)g_targets.removed_count == g_targets.removed_capacity) {
+        u32 capacity = g_targets.removed_capacity ? g_targets.removed_capacity * 2 : 64;
+        TargetTexture** grown =
+            (TargetTexture**)realloc(g_targets.removed, capacity * sizeof(TargetTexture*));
+        if (!grown) {
+            ReleaseSRWLockExclusive(&g_targets.lock);
+            FATAL("out of memory removing the render target texture at 0x%llx", t->start);
+        }
+        g_targets.removed = grown;
+        g_targets.removed_capacity = capacity;
+    }
     for (u32 i = lower_bound(t->start); i < g_targets.count && g_targets.entries[i]->start == t->start; i++) {
         if (g_targets.entries[i] != t)
             continue;
@@ -824,17 +864,6 @@ void target_tiles_remove(ConsoleResource* r) {
     // The title may let go of a texture while work writing it isn't submitted yet (on console the
     // memory is what that work writes). Its tiles stay mapped until the next submission unmaps them:
     // title work submitted after that waits for it (gpu_queue_follow_tiles), so its writes go nowhere.
-    if ((u32)g_targets.removed_count == g_targets.removed_capacity) {
-        u32 capacity = g_targets.removed_capacity ? g_targets.removed_capacity * 2 : 64;
-        TargetTexture** grown = (TargetTexture**)realloc(g_targets.removed, capacity * sizeof(TargetTexture*));
-        if (!grown) {
-            ReleaseSRWLockExclusive(&g_targets.lock);
-            LOG_E_ONCE("d3d12", "out of memory removing render target textures; their tiles are lost");
-            return; // the texture and its tiles stay ours rather than go while work may write them
-        }
-        g_targets.removed = grown;
-        g_targets.removed_capacity = capacity;
-    }
     g_targets.removed[g_targets.removed_count] = t;
     g_targets.removed_count = g_targets.removed_count + 1;
     ReleaseSRWLockExclusive(&g_targets.lock);
@@ -897,10 +926,11 @@ void target_tiles_submit() {
             u32 count = 0;
             if (g_targets.init_list) {
                 HRESULT hr = g_targets.init_list->Close();
-                if (SUCCEEDED(hr))
-                    lists[count++] = g_targets.init_list;
-                else if (!gpu_device_lost(hr))
-                    LOG_E("d3d12", "cannot close the render target discards (0x%08lx)", (unsigned long)hr);
+                if (FAILED(hr)) {
+                    gpu_device_lost(hr);
+                    FATAL("cannot close the render target initialization list (0x%08lx)", (unsigned long)hr);
+                }
+                lists[count++] = g_targets.init_list;
             }
             // After the mappings (queue operations run in order). Title submissions counted from now on
             // wait for it (gpu_queue_follow_tiles).
@@ -918,7 +948,7 @@ void target_tiles_submit() {
                 free(g_targets.removed[i]);
             }
             g_targets.removed_count = 0;
-            gpu_tiles_free((u32)g_targets.freed_count, g_targets.freed);
+            gpu_tiles_free(GPU_TILE_DOMAIN_TARGET, (u32)g_targets.freed_count, g_targets.freed);
             g_targets.freed_count = 0;
         }
         // Tiles nothing took again since they lost their last reference.
@@ -990,9 +1020,8 @@ void target_tiles_init() {
     if (FAILED(gpu_device()->CreateCommittedResource3(&heap, D3D12_HEAP_FLAG_NONE, &zeros,
                                                       D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, nullptr, 0,
                                                       nullptr, IID_PPV_ARGS(&g_targets.zeros))))
-        LOG_W("d3d12", "cannot make the zeros for fresh render target tiles; they keep old contents");
-    else
-        gpu_set_name(g_targets.zeros, "render target tiles: zeros");
+        FATAL("cannot make the zeros for fresh render target tiles");
+    gpu_set_name(g_targets.zeros, "render target tiles: zeros");
     mem_add_mapping_listener(on_mapping_changed);
     g_targets.enabled = true;
 }

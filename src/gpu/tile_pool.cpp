@@ -14,11 +14,18 @@
 
 struct TileHeap {
     ID3D12Heap* heap; // nullptr: an empty slot
-    u32 serial;       // of the heap, counting every heap made
+    u32 serial; // of the heap, counting every heap made
     u32 free;
-    u8 kind;       // GpuTileClass
+    u8 kind; // GpuTileClass
+    // Affinity hint, not a partition: a pinned heap whose tiles are handed to page-table frame reads
+    // (the churn) so its whole backing can be released once those tiles are unmapped and freed. Tiles
+    // of any domain may still be taken from it when nothing else has room, and a write upgrade keeps
+    // its tile. An empty heap of the other affinity is reclassified when taken: no tile of it is out.
+    u8 frame_read;
     bool viewed;   // a pool view maps it (gpu_tile_heap_view); pinned heaps only
     bool retiring; // empty and released once no view maps it; no tiles are handed out from it
+    bool trimmed;  // retired by a budget trim: its later release is a trim_view_released
+    bool evacuating; // frame-read tiles are being packed elsewhere: no new tiles until it empties
     volatile LONG draining; // sparse GPU_TILE_TEXTURE heap being compacted; new allocs avoid it (atomic:
                             // gpu_tile_is_draining reads it lock-free, set_draining_locked writes it)
     u64 taken[HEAP_WORDS]; // a bit per tile: handed out, or freed and not reclaimed yet
@@ -35,10 +42,12 @@ static struct {
     TileHeap heaps[MAX_TILE_HEAPS];
     u32 heap_count;
     u32 taken;          // tiles taken in all heaps
-    u32 tex_taken;      // tiles taken in GPU_TILE_TEXTURE heaps
+    u32 live[GPU_TILE_DOMAIN_COUNT]; // of `taken`, by domain: handed out, not deferred-freed yet
+    u32 tex_taken;           // tiles taken in GPU_TILE_TEXTURE heaps
     u32 tex_heaps;      // live GPU_TILE_TEXTURE heaps
     u32 tex_draining_count; // live GPU_TILE_TEXTURE heaps marked draining
     u32 heaps_released;     // total empty heaps released back to D3D12
+    GpuTileHeapStats stats; // heap turnover, cumulative, valid under the pool lock
     // Freed tiles in order: the sealed batches' first, then those freed since the last seal.
     u32* freed;
     u32 freed_count;
@@ -56,7 +65,16 @@ static volatile LONG64 g_tex_draining_mask[GPU_TILE_HEAP_MASK_WORDS];
 // Monotonic generation bumped on every GPU_TILE_PINNED heap create / retire / release so page-table
 // pool views skip scanning all 256 heap slots on unchanged flushes.
 static volatile LONG g_pinned_view_gen = 1;
-
+static void reclaim_completed_slots();
+static const char* domain_name(GpuTileDomain domain) {
+    switch (domain) {
+    case GPU_TILE_DOMAIN_PT: return "page-table";
+    case GPU_TILE_DOMAIN_TARGET: return "render-target";
+    case GPU_TILE_DOMAIN_SLOT: return "slot";
+    case GPU_TILE_DOMAIN_TEXTURE: return "texture";
+    }
+    return "unknown";
+}
 static void release_tile_locked(u32 tile) {
     TileHeap& h = g_pool.heaps[tile / GPU_TILE_HEAP_TILES];
     u32 i = gpu_tile_offset(tile);
@@ -105,8 +123,17 @@ static void set_draining_locked(TileHeap& h, bool draining) {
 // Every tile of the heap is free and nothing maps any (tiles are unmapped before they are freed).
 static void release_heap_locked(TileHeap& h) {
     gpu_retire(h.heap);
+    if (h.kind == GPU_TILE_PINNED && h.frame_read)
+        g_pool.stats.frame_read_released++;
+    h.frame_read = 0;
+    h.evacuating = false;
     h.heap = nullptr;
     h.retiring = false;
+    g_pool.stats.released[h.kind]++;
+    if (h.trimmed) {
+        g_pool.stats.trim_view_released[h.kind]++;
+        h.trimmed = false;
+    }
     if (h.kind == GPU_TILE_PINNED)
         InterlockedIncrement(&g_pinned_view_gen);
     set_draining_locked(h, false);
@@ -114,6 +141,54 @@ static void release_heap_locked(TileHeap& h) {
         g_pool.tex_heaps--;
     g_pool.heap_count--;
     g_pool.heaps_released++;
+}
+
+// Releases (or retires) empty heaps beyond `spares` per class. Lock held. Only heaps nothing holds a tile
+// in take part: heaps with live or pending tiles are never touched, and viewed pinned heaps wait for
+// their view to unmap them (gpu_tile_heap_unviewed).
+// Pinned heaps pack 0..up (keep the lowest empty spares, release higher ones).
+// Texture heaps pack 255..down (keep the highest empty spares, release lower tail heaps immediately).
+static void release_empty_heaps_locked(u32 spares, bool trim) {
+    u32 empty_pinned = 0;
+    for (u32 i = 0; i < MAX_TILE_HEAPS; i++) {
+        TileHeap& h = g_pool.heaps[i];
+        if (!h.heap || h.retiring || h.kind != GPU_TILE_PINNED || h.free != GPU_TILE_HEAP_TILES ||
+            ++empty_pinned <= spares)
+            continue;
+        if (h.viewed) {
+            h.retiring = true; // released once the view unmapped it
+            h.trimmed = trim;
+            if (trim)
+                g_pool.stats.trim_retired[GPU_TILE_PINNED]++;
+            if (h.frame_read)
+                g_pool.stats.frame_read_retired++;
+            InterlockedIncrement(&g_pinned_view_gen);
+        } else {
+            if (trim)
+                g_pool.stats.trim_released[GPU_TILE_PINNED]++;
+            release_heap_locked(h);
+        }
+    }
+    u32 empty_tex = 0;
+    for (u32 i = MAX_TILE_HEAPS; i-- > 0;) {
+        TileHeap& h = g_pool.heaps[i];
+        if (!h.heap || h.retiring || h.kind != GPU_TILE_TEXTURE || h.free != GPU_TILE_HEAP_TILES)
+            continue;
+        if (++empty_tex <= spares) {
+            set_draining_locked(h, false); // an empty spare has nothing to drain
+            continue;
+        }
+        if (h.viewed) {
+            h.retiring = true;
+            h.trimmed = trim;
+            if (trim)
+                g_pool.stats.trim_retired[GPU_TILE_TEXTURE]++;
+        } else {
+            if (trim)
+                g_pool.stats.trim_released[GPU_TILE_TEXTURE]++;
+            release_heap_locked(h);
+        }
+    }
 }
 
 // Takes back the tiles of batches the GPU is done with (oldest first), and releases (or retires) empty
@@ -131,36 +206,25 @@ static void reclaim_locked() {
     g_pool.sealed -= tiles;
     memmove(g_pool.batches, g_pool.batches + batches, (g_pool.batch_count - batches) * sizeof(FreedBatch));
     g_pool.batch_count -= batches;
-
-    // Pinned heaps pack 0..up (keep the lowest empty spare, release higher ones).
-    u32 empty_pinned = 0;
+    // An evacuated heap takes tiles again only once every tile it had is reclaimed: it is empty now.
     for (u32 i = 0; i < MAX_TILE_HEAPS; i++) {
         TileHeap& h = g_pool.heaps[i];
-        if (!h.heap || h.retiring || h.kind != GPU_TILE_PINNED || h.free != GPU_TILE_HEAP_TILES ||
-            ++empty_pinned <= SPARE_HEAPS_PER_CLASS)
-            continue;
-        if (h.viewed) {
-            h.retiring = true; // released once the view unmapped it
-            InterlockedIncrement(&g_pinned_view_gen);
-        } else {
-            release_heap_locked(h);
-        }
+        if (h.heap && h.evacuating && h.free == GPU_TILE_HEAP_TILES)
+            h.evacuating = false;
     }
-    // Texture heaps pack 255..down (keep the highest empty spare, release lower tail heaps immediately).
-    u32 empty_tex = 0;
-    for (u32 i = MAX_TILE_HEAPS; i-- > 0;) {
-        TileHeap& h = g_pool.heaps[i];
-        if (!h.heap || h.retiring || h.kind != GPU_TILE_TEXTURE || h.free != GPU_TILE_HEAP_TILES)
-            continue;
-        if (++empty_tex <= SPARE_HEAPS_PER_CLASS) {
-            set_draining_locked(h, false); // an empty spare has nothing to drain
-            continue;
-        }
-        if (h.viewed)
-            h.retiring = true;
-        else
-            release_heap_locked(h);
-    }
+    release_empty_heaps_locked(SPARE_HEAPS_PER_CLASS, false);
+}
+
+// Over the dynamic local budget (valid, nonzero, and usage above it): give back every empty spare heap,
+// keeping only what live owners hold. Pending tiles stay where they are - only empty heaps are released -
+// and viewed pinned heaps retire until their view unmaps them.
+void gpu_tiles_trim_empty(const GpuVideoMemory& video) {
+    if (!video.local_budget || video.local_usage <= video.local_budget)
+        return;
+    AcquireSRWLockExclusive(&g_pool.lock);
+    g_pool.stats.trims++;
+    release_empty_heaps_locked(0, true);
+    ReleaseSRWLockExclusive(&g_pool.lock);
 }
 
 // Marks sparse GPU_TILE_TEXTURE heaps draining when free headroom exceeds GPU_TEX_COMPACT_HEADROOM_TILES,
@@ -216,14 +280,16 @@ static void update_compaction_locked() {
     }
 }
 
-static bool create_heap_locked(u32 slot, GpuTileClass kind) {
-    // Video memory counts towards the system's commit too: without room for it, tiles go without.
-    if (!mem_commit_available(GPU_TILE_HEAP_TILES * GPU_TILE_SIZE)) {
-        static volatile long logged = 0;
-        if (log_once_flag(&logged))
-            LOG_E("gpu", "the system is out of commit; textures go without memory for some tiles");
-        return false;
-    }
+// Why a heap couldn't be made: no room (share compatible capacity instead), or the device is gone (never
+// serve tiles around that: the process is being torn down). `out_hr` names the failure for the caller's
+// report, which only happens when no compatible capacity could be shared.
+enum HeapCreateResult { HEAP_CREATED, HEAP_NO_MEMORY, HEAP_DEVICE_LOST };
+static HeapCreateResult create_heap_locked(u32 slot, GpuTileClass kind, bool frame_read, HRESULT* out_hr) {
+    // Video memory counts towards the system's commit too: without room for it, no new heap is made. A
+    // caller that can still share a compatible heap's capacity reuses it and reports nothing.
+    *out_hr = E_OUTOFMEMORY;
+    if (!mem_commit_available(GPU_TILE_HEAP_TILES * GPU_TILE_SIZE))
+        return HEAP_NO_MEMORY;
     D3D12_HEAP_DESC desc = {};
     desc.SizeInBytes = GPU_TILE_HEAP_TILES * GPU_TILE_SIZE;
     desc.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -245,20 +311,18 @@ static bool create_heap_locked(u32 slot, GpuTileClass kind) {
     ID3D12Heap* heap = nullptr;
     HRESULT hr = gpu_device()->CreateHeap(&desc, IID_PPV_ARGS(&heap));
     if (FAILED(hr)) {
-        static volatile long logged = 0;
-        if (!gpu_device_lost(hr) && log_once_flag(&logged))
-            LOG_E("gpu",
-                  "cannot create a heap for texture tiles (0x%08lx, %u heaps of %llu MiB in use); "
-                  "textures go without memory for some tiles",
-                  (unsigned long)hr, g_pool.heap_count, desc.SizeInBytes >> 20);
-        return false;
+        *out_hr = hr;
+        return gpu_device_lost(hr) ? HEAP_DEVICE_LOST : HEAP_NO_MEMORY;
     }
-    gpu_set_name(heap, kind == GPU_TILE_TEXTURE ? "texture tiles %u" : "pinned tiles %u", slot);
+    gpu_set_name(heap, kind == GPU_TILE_TEXTURE ? "texture tiles %u"
+                                               : (frame_read ? "frame read tiles %u" : "pinned tiles %u"),
+                 slot);
     TileHeap& h = g_pool.heaps[slot];
     h.kind = (u8)kind;
+    h.frame_read = (kind == GPU_TILE_PINNED && frame_read) ? 1 : 0;
     h.serial = ++g_pool.serial;
     h.free = GPU_TILE_HEAP_TILES;
-    h.viewed = h.retiring = false;
+    h.viewed = h.retiring = h.trimmed = h.evacuating = false;
     InterlockedExchange(&h.draining, 0); // a fresh slot was never draining: no count to adjust
     InterlockedAnd64(&g_tex_draining_mask[slot >> 6], (LONG64) ~(1ull << (slot & 63u)));
     memset(h.taken, 0, sizeof(h.taken));
@@ -267,27 +331,59 @@ static bool create_heap_locked(u32 slot, GpuTileClass kind) {
     if (kind == GPU_TILE_PINNED)
         InterlockedIncrement(&g_pinned_view_gen);
     g_pool.heap_count++;
+    g_pool.stats.made[kind]++;
     if (kind == GPU_TILE_TEXTURE)
         g_pool.tex_heaps++;
-    return true;
+    return HEAP_CREATED;
 }
 
-bool gpu_tiles_alloc_class(u32 count, u32* tiles, GpuTileClass kind) {
-    if (!count || count > GPU_TILE_HEAP_TILES)
-        return false;
-    AcquireSRWLockExclusive(&g_pool.lock);
-    seal_locked();
-    reclaim_locked();
+// Takes `count` tiles of `kind` from one heap, marking them taken. Lock held. `frame_read` is the
+// affinity asked for when `kind` is pinned (see gpu_tiles_alloc_frame_read). The search breaks at the
+// first non-empty heap of that affinity with room, so an empty heap is not filled while matching
+// capacity is in use. Only then does it use an empty heap (the matching affinity first, so nothing is
+// reclassified; then the other, reclassified in place since it holds no tile), then a heap of its own
+// in the lowest empty slot, and only when no slot or no commit allows one, any compatible pinned heap
+// with room. One ascending pass collects every candidate.
+static bool alloc_locked(GpuTileClass kind, bool frame_read, u32 count, GpuTileDomain domain, u32* tiles) {
     // Pinned heaps pack 0..up, texture heaps pack 255..down: classes stay segregated so texture heaps
     // never share slots with page-table views and empty tail heaps reclaim back to D3D12.
     u32 slot = MAX_TILE_HEAPS, empty_slot = MAX_TILE_HEAPS;
+    u32 own_empty = MAX_TILE_HEAPS;   // empty pinned heap of the wanted affinity: no reclassification
+    u32 spare = MAX_TILE_HEAPS;       // empty pinned heap of the other affinity: reclassified on use
+    u32 compatible = MAX_TILE_HEAPS;  // a pinned heap with room of the other affinity: last resort
+    u32 evac_fallback = MAX_TILE_HEAPS; // an evacuating heap: only once nothing else has room
     if (kind == GPU_TILE_PINNED) {
+        const u8 want = frame_read ? 1 : 0;
         for (u32 i = 0; i < MAX_TILE_HEAPS && slot == MAX_TILE_HEAPS; i++) {
             const TileHeap& c = g_pool.heaps[i];
-            if (c.heap && !c.retiring && c.kind == GPU_TILE_PINNED && c.free >= count)
-                slot = i;
-            else if (!c.heap && empty_slot == MAX_TILE_HEAPS)
-                empty_slot = i;
+            if (!c.heap) {
+                if (empty_slot == MAX_TILE_HEAPS)
+                    empty_slot = i;
+                continue;
+            }
+            if (c.retiring || c.kind != GPU_TILE_PINNED || c.free < count)
+                continue;
+            if (c.evacuating) {
+                if (evac_fallback == MAX_TILE_HEAPS)
+                    evac_fallback = i; // takes no new tiles until it empties, unless nothing else can
+            } else if (c.frame_read == want) {
+                if (c.free != GPU_TILE_HEAP_TILES) {
+                    slot = i; // break: a matching non-empty heap with room, no empty heap repolluted
+                } else if (own_empty == MAX_TILE_HEAPS) {
+                    own_empty = i;
+                }
+            } else if (c.free == GPU_TILE_HEAP_TILES) {
+                if (spare == MAX_TILE_HEAPS)
+                    spare = i; // fully empty: reclassifying it loses no tile affinity
+            } else if (compatible == MAX_TILE_HEAPS) {
+                compatible = i;
+            }
+        }
+        if (slot == MAX_TILE_HEAPS && own_empty != MAX_TILE_HEAPS) {
+            slot = own_empty; // already the wanted affinity: nothing to reclassify
+        } else if (slot == MAX_TILE_HEAPS && spare != MAX_TILE_HEAPS) {
+            g_pool.heaps[spare].frame_read = want; // empty: no taken tile changes affinity
+            slot = spare;
         }
     } else {
         u32 draining_fallback = MAX_TILE_HEAPS;
@@ -307,13 +403,32 @@ bool gpu_tiles_alloc_class(u32 count, u32* tiles, GpuTileClass kind) {
             slot = draining_fallback;
         }
     }
-    if (slot == MAX_TILE_HEAPS) {
-        if (empty_slot == MAX_TILE_HEAPS || !create_heap_locked(empty_slot, kind)) {
-            ReleaseSRWLockExclusive(&g_pool.lock);
-            return false;
+    if (slot == MAX_TILE_HEAPS && empty_slot != MAX_TILE_HEAPS) {
+        HRESULT hr = S_OK;
+        HeapCreateResult made = create_heap_locked(empty_slot, kind, frame_read, &hr);
+        if (made == HEAP_DEVICE_LOST)
+            return false; // device removal is never papered over with another heap's capacity
+        if (made == HEAP_CREATED)
+            slot = empty_slot;
+        else if (compatible == MAX_TILE_HEAPS) {
+            // Only now do tiles go without: sharing a compatible heap's capacity is valid reuse, not a
+            // shortfall, so the report waits until no such heap is left.
+            static volatile long logged = 0;
+            if (log_once_flag(&logged))
+                LOG_E("gpu",
+                      "cannot make a heap for %s (0x%08lx, %u heaps of %llu MiB in use); %s go without "
+                      "memory",
+                      kind == GPU_TILE_TEXTURE ? "texture tiles" : "pinned tiles", (unsigned long)hr,
+                      g_pool.heap_count, (u64)GPU_TILE_HEAP_TILES * GPU_TILE_SIZE >> 20,
+                      kind == GPU_TILE_TEXTURE ? "textures" : "tiles");
         }
-        slot = empty_slot;
     }
+    if (slot == MAX_TILE_HEAPS && compatible != MAX_TILE_HEAPS)
+        slot = compatible; // no slot or no commit for a heap of its own: share compatible capacity
+    if (slot == MAX_TILE_HEAPS && evac_fallback != MAX_TILE_HEAPS)
+        slot = evac_fallback; // nothing else has room: an evacuating heap still takes a tile
+    if (slot == MAX_TILE_HEAPS)
+        return false;
     TileHeap& h = g_pool.heaps[slot];
     u32 n = 0;
     for (u32 w = 0; w < HEAP_WORDS && n < count; w++) {
@@ -326,21 +441,173 @@ bool gpu_tiles_alloc_class(u32 count, u32* tiles, GpuTileClass kind) {
     }
     h.free -= count;
     g_pool.taken += count;
+    g_pool.live[domain] += count;
     if (kind == GPU_TILE_TEXTURE)
         g_pool.tex_taken += count;
-    ReleaseSRWLockExclusive(&g_pool.lock);
     return true;
 }
 
-bool gpu_tiles_alloc(u32 count, u32* tiles) {
-    return gpu_tiles_alloc_class(count, tiles, GPU_TILE_PINNED);
+// The one allocator gate: seals, reclaims and hands out tiles under the pool lock. Wrappers only
+// validate their domain.
+static bool alloc_tiles(GpuTileDomain domain, GpuTileClass kind, bool frame_read, u32 count, u32* tiles) {
+    AcquireSRWLockExclusive(&g_pool.lock);
+    seal_locked();
+    reclaim_locked();
+    bool ok = alloc_locked(kind, frame_read, count, domain, tiles);
+    ReleaseSRWLockExclusive(&g_pool.lock);
+    return ok;
+}
+
+bool gpu_tiles_alloc(GpuTileDomain domain, u32 count, u32* tiles) {
+    if ((u32)domain >= GPU_TILE_DOMAIN_COUNT || !count || count > GPU_TILE_HEAP_TILES)
+        return false;
+    return alloc_tiles(domain, gpu_tile_domain_class(domain), false, count, tiles);
+}
+
+bool gpu_tiles_alloc_frame_read(u32* tile) {
+    return alloc_tiles(GPU_TILE_DOMAIN_PT, GPU_TILE_PINNED, true, 1, tile);
+}
+
+bool gpu_tiles_pack_frame_reads(bool (*eligible)(u32 tile), u32* old_tiles, u32* new_tiles, u32* count) {
+    if (!eligible || !old_tiles || !new_tiles || !count)
+        return false;
+    *count = 0;
+    AcquireSRWLockExclusive(&g_pool.lock);
+    // Completed frees return first; eligibility itself rejects any pending source tile.
+    seal_locked();
+    reclaim_locked();
+    // Sparsest nonempty viewed frame-read heap whose every taken tile the caller calls eligible.
+    u32 src = MAX_TILE_HEAPS, n = 0;
+    for (u32 i = 0; i < MAX_TILE_HEAPS; i++) {
+        const TileHeap& h = g_pool.heaps[i];
+        if (!h.heap || h.kind != GPU_TILE_PINNED || !h.frame_read || !h.viewed || h.retiring ||
+            h.evacuating || h.free == GPU_TILE_HEAP_TILES)
+            continue;
+        u32 taken = GPU_TILE_HEAP_TILES - h.free;
+        if (src != MAX_TILE_HEAPS && taken >= n)
+            continue; // keep the first of equal sparsity
+        bool owned = true;
+        for (u32 w = 0; w < HEAP_WORDS && owned; w++) {
+            u64 bits = h.taken[w];
+            while (bits) {
+                unsigned long bit;
+                _BitScanForward64(&bit, bits);
+                bits &= bits - 1;
+                // Global tile id, so the caller's eligibility test sees the tile itself, not a heap offset.
+                if (!eligible(i * GPU_TILE_HEAP_TILES + w * 64 + (u32)bit)) {
+                    owned = false;
+                    break;
+                }
+            }
+        }
+        if (owned) {
+            src = i;
+            n = taken;
+        }
+    }
+    bool packed = false;
+    if (src != MAX_TILE_HEAPS) {
+        // Destinations: nonempty viewed frame-read heaps with free tiles (pending frees are already
+        // taken, so only the free count matters); fullest first.
+        u32 dest[MAX_TILE_HEAPS], dfree[MAX_TILE_HEAPS], dest_count = 0;
+        u64 capacity = 0;
+        for (u32 i = 0; i < MAX_TILE_HEAPS; i++) {
+            const TileHeap& h = g_pool.heaps[i];
+            if (i == src || !h.heap || h.kind != GPU_TILE_PINNED || !h.frame_read || !h.viewed ||
+                h.retiring || h.evacuating || !h.free || h.free == GPU_TILE_HEAP_TILES)
+                continue;
+            capacity += h.free;
+            u32 at = dest_count++;
+            while (at && dfree[at - 1] > h.free) {
+                dest[at] = dest[at - 1];
+                dfree[at] = dfree[at - 1];
+                at--;
+            }
+            dest[at] = i;
+            dfree[at] = h.free;
+        }
+        if (capacity >= n) { // proven before any bit changes: no partial reservation exists
+            u32 left = n, made = 0;
+            for (u32 d = 0; d < dest_count && left; d++) {
+                TileHeap& h = g_pool.heaps[dest[d]];
+                for (u32 w = 0; w < HEAP_WORDS && left; w++) {
+                    while (h.taken[w] != ~0ull && left) {
+                        unsigned long bit;
+                        _BitScanForward64(&bit, ~h.taken[w]);
+                        h.taken[w] |= 1ull << bit;
+                        new_tiles[made++] = dest[d] * GPU_TILE_HEAP_TILES + w * 64 + bit;
+                        h.free--;
+                        left--;
+                    }
+                }
+            }
+            if (made != n)
+                FATAL("packed %u of %u frame-read tiles though the destinations had room", made, n);
+            for (u32 w = 0, m = 0; w < HEAP_WORDS && m < made; w++) {
+                u64 bits = g_pool.heaps[src].taken[w];
+                while (bits && m < made) {
+                    unsigned long bit;
+                    _BitScanForward64(&bit, bits);
+                    bits &= bits - 1;
+                    old_tiles[m++] = src * GPU_TILE_HEAP_TILES + w * 64 + bit;
+                }
+            }
+            TileHeap& s = g_pool.heaps[src];
+            s.evacuating = true; // takes no new tiles until every tile of it has been reclaimed
+            g_pool.taken += made;
+            g_pool.live[GPU_TILE_DOMAIN_PT] += made;
+            *count = made;
+            packed = true;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_pool.lock);
+    return packed;
 }
 
 void gpu_tiles_reclaim() {
+    // Completed slots first, so tiles they held return to the pool in this same reclaim and an
+    // emptied heap can be released.
+    reclaim_completed_slots();
     AcquireSRWLockExclusive(&g_pool.lock);
     seal_locked();
     reclaim_locked();
     ReleaseSRWLockExclusive(&g_pool.lock);
+}
+
+void gpu_tiles_pool_stats(GpuTilePoolStats* out) {
+    memset(out, 0, sizeof(*out));
+    AcquireSRWLockShared(&g_pool.lock);
+    for (u32 i = 0; i < MAX_TILE_HEAPS; i++) {
+        const TileHeap& h = g_pool.heaps[i];
+        if (!h.heap)
+            continue;
+        u32 c = h.kind == GPU_TILE_TEXTURE ? 1u : 0u;
+        out->free[c] += h.free;
+        out->capacity[c] += GPU_TILE_HEAP_TILES;
+        out->heaps[c]++;
+        if (h.kind == GPU_TILE_PINNED && h.frame_read) {
+            out->frame_read_heaps++;
+            out->frame_read_taken += GPU_TILE_HEAP_TILES - h.free; // includes freed-not-reclaimed, like used
+        }
+    }
+    // `taken` counts every tile whose bit is set, which includes those freed and not reclaimed yet: their
+    // bit stays set until their batch is taken back, so they are still in `used` here.
+    for (u32 d = 0; d < GPU_TILE_DOMAIN_COUNT; d++)
+        out->live[d] = g_pool.live[d];
+    out->used[GPU_TILE_PINNED] = g_pool.taken - g_pool.tex_taken;
+    out->used[GPU_TILE_TEXTURE] = g_pool.tex_taken;
+    for (u32 i = 0; i < g_pool.freed_count; i++) {
+        const TileHeap& h = g_pool.heaps[g_pool.freed[i] / GPU_TILE_HEAP_TILES];
+        out->pending_free[h.kind == GPU_TILE_TEXTURE ? 1u : 0u]++;
+    }
+    out->draining[GPU_TILE_TEXTURE] = g_pool.tex_draining_count;
+    ReleaseSRWLockShared(&g_pool.lock);
+}
+
+void gpu_tile_heap_stats(GpuTileHeapStats* out) {
+    AcquireSRWLockShared(&g_pool.lock);
+    *out = g_pool.stats;
+    ReleaseSRWLockShared(&g_pool.lock);
 }
 
 bool gpu_tiles_alloc_compact(u32 count, u32* tiles) {
@@ -374,12 +641,16 @@ bool gpu_tiles_alloc_compact(u32 count, u32* tiles) {
     }
     h.free -= count;
     g_pool.taken += count;
+    g_pool.live[GPU_TILE_DOMAIN_TEXTURE] += count;
     g_pool.tex_taken += count;
     ReleaseSRWLockExclusive(&g_pool.lock);
     return true;
 }
 
 bool gpu_tiles_update_compaction() {
+    // Periodic compaction checks are also a periodic reclaim point: completed slots first, so their
+    // tiles and emptied heaps are accounted before the pool decides which heap drains.
+    reclaim_completed_slots();
     AcquireSRWLockExclusive(&g_pool.lock);
     seal_locked();
     reclaim_locked();
@@ -405,25 +676,31 @@ void gpu_tile_draining_mask(GpuTileHeapMask* out) {
         out->words[i] = (u64) * (const volatile LONG64*)&g_tex_draining_mask[i];
 }
 
-void gpu_tiles_free(u32 count, const u32* tiles) {
+void gpu_tiles_free(GpuTileDomain domain, u32 count, const u32* tiles) {
     if (!count)
         return;
+    if ((u32)domain >= GPU_TILE_DOMAIN_COUNT)
+        FATAL("freeing GPU tiles of unknown domain %u", (u32)domain);
     AcquireSRWLockExclusive(&g_pool.lock);
+    if (g_pool.live[domain] < count) {
+        u32 live = g_pool.live[domain];
+        ReleaseSRWLockExclusive(&g_pool.lock);
+        FATAL("freeing %u %s GPU tiles when only %u of that domain are live", count, domain_name(domain),
+              live);
+    }
+    // The deferred-free enqueue is where the domain's live count drops: the tiles stay in `used` (and
+    // now in `pending_free`) until their batch is reclaimed.
+    g_pool.live[domain] -= count;
     if (g_pool.freed_count + count > g_pool.freed_capacity) {
         u32 capacity = g_pool.freed_capacity ? g_pool.freed_capacity : 4096;
         while (capacity < g_pool.freed_count + count)
             capacity *= 2;
         u32* grown = (u32*)realloc(g_pool.freed, capacity * sizeof(u32));
         if (!grown) {
-            // Out of memory: wait for the GPU rather than hand out tiles it may be using.
+            // Out of memory: nothing tracks these tiles, so stop with the lock released rather than
+            // reuse tiles the GPU may still be using or wait for the GPU under a caller's lock.
             ReleaseSRWLockExclusive(&g_pool.lock);
-            LOG_E("gpu", "freed tile list full; waiting for the GPU to go idle");
-            gpu_wait_idle();
-            AcquireSRWLockExclusive(&g_pool.lock);
-            for (u32 i = 0; i < count; i++)
-                release_tile_locked(tiles[i]);
-            ReleaseSRWLockExclusive(&g_pool.lock);
-            return;
+            FATAL("out of memory freeing %u GPU texture tiles", count);
         }
         g_pool.freed = grown;
         g_pool.freed_capacity = capacity;
@@ -582,7 +859,7 @@ static void reclaim_slots_locked() {
             }
             freed_tiles[freed_n++] = freed_tile;
             if (freed_n == ARRAY_COUNT(freed_tiles)) {
-                gpu_tiles_free(freed_n, freed_tiles);
+                gpu_tiles_free(GPU_TILE_DOMAIN_SLOT, freed_n, freed_tiles);
                 freed_n = 0;
             }
         } else {
@@ -590,7 +867,17 @@ static void reclaim_slots_locked() {
         }
     }
     if (freed_n)
-        gpu_tiles_free(freed_n, freed_tiles);
+        gpu_tiles_free(GPU_TILE_DOMAIN_SLOT, freed_n, freed_tiles);
+}
+
+// Opportunistic sweep of completed slots before the pool lock is taken: if another thread holds the
+// slots lock, skip this pass (the next reclaim sweeps). Holds the slots lock across the pool's, the
+// same slots->pool order gpu_slots_alloc uses.
+static void reclaim_completed_slots() {
+    if (!TryAcquireSRWLockExclusive(&g_slots.lock))
+        return;
+    reclaim_slots_locked();
+    ReleaseSRWLockExclusive(&g_slots.lock);
 }
 
 bool gpu_slots_alloc(u64 size, GpuSlots* out) {
@@ -639,7 +926,7 @@ bool gpu_slots_alloc(u64 size, GpuSlots* out) {
         g_slots.capacity = capacity;
     }
     u32 tile = GPU_NO_TILE;
-    if (!gpu_tiles_alloc(1, &tile)) {
+    if (!gpu_tiles_alloc(GPU_TILE_DOMAIN_SLOT, 1, &tile)) {
         ReleaseSRWLockExclusive(&g_slots.lock);
         return false;
     }
@@ -682,6 +969,38 @@ void gpu_slots_free(const GpuSlots& slots) {
     f.slots = slots;
     gpu_retire_point(&f.point);
     ReleaseSRWLockExclusive(&g_slots.lock);
+}
+
+static u32 slot_bits(u16 used) {
+    u32 n = 0;
+    while (used) {
+        used &= (u16)(used - 1);
+        n++;
+    }
+    return n;
+}
+
+void gpu_slot_usage(u64* live, u64* pending, u64* backing) {
+    u64 live_bits = 0, freed_bits = 0;
+    AcquireSRWLockShared(&g_slots.lock);
+    for (u32 i = 0; i < g_slots.count; i++)
+        live_bits += slot_bits(g_slots.tiles[i].used);
+    if (g_slots.freed_capacity) {
+        for (u32 i = 0; i < g_slots.freed_count; i++) {
+            const FreedSlots& f =
+                g_slots.freed[(g_slots.freed_head + i) & (g_slots.freed_capacity - 1)]; // ring wraps
+            freed_bits += f.slots.count;
+        }
+    }
+    // Freed slots stay marked in their tile until they are taken back, so they are still in live_bits.
+    live_bits = live_bits > freed_bits ? live_bits - freed_bits : 0;
+    if (live)
+        *live = live_bits * GPU_SLOT_SIZE;
+    if (pending)
+        *pending = freed_bits * GPU_SLOT_SIZE;
+    if (backing)
+        *backing = (u64)g_slots.count * GPU_TILE_SIZE;
+    ReleaseSRWLockShared(&g_slots.lock);
 }
 
 void gpu_tile_usage(u64* used, u64* reserved) {

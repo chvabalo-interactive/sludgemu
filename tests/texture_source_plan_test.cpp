@@ -324,6 +324,140 @@ static void test_copy_mapped_batched_fence() {
     mem_physical_free(mapped_pages, pfns);
 }
 
+static void test_linear_run_split() {
+    // 64 rows of 0x800 bytes at 0x1000 pitch: the run boundary at 0x20000 falls between row 31
+    // (ends 0x1F800) and row 32 (starts 0x20000), so the mip splits into two row bands.
+    TxLinearRowRun runs[2] = {{0, 0x20000, 0x10000}, {0x20000, 0x20000, 0x90000}};
+    TxLinearCopy copies[8];
+    u32 n = 0;
+    CHECK(tx_linear_plan_rows(runs, 2, 0, 0x1000, 0x800, 64, true, copies, 8, &n));
+    CHECK(n == 2);
+    CHECK(copies[0].run == 0 && copies[0].y0 == 0 && copies[0].rows == 32 && copies[0].place == 0x10000);
+    CHECK(copies[1].run == 1 && copies[1].y0 == 32 && copies[1].rows == 32 && copies[1].place == 0x90000);
+
+    // A row crossing a run boundary can't be copied from either run.
+    TxLinearRowRun cross[2] = {{0, 0x1100, 0}, {0x1100, 0x1000, 0}};
+    CHECK(!tx_linear_plan_rows(cross, 2, 0, 0x1000, 0x200, 2, true, copies, 8, &n));
+
+    // A boundary in the padding between rows splits between them: row 1 ends at 0x1100, row 2
+    // starts at 0x2000.
+    TxLinearRowRun pad[2] = {{0, 0x1800, 0x400}, {0x1800, 0x10000, 0x8000}};
+    CHECK(tx_linear_plan_rows(pad, 2, 0, 0x1000, 0x100, 4, true, copies, 8, &n));
+    CHECK(n == 2);
+    CHECK(copies[0].rows == 2 && copies[1].y0 == 2 && copies[1].rows == 2);
+    CHECK(copies[1].place == 0x8000 + (0x2000 - 0x1800));
+
+    // Restricted copies need 512-byte aligned band starts and 256-byte row pitches; unrestricted
+    // ones don't. Rows after the first in a band need no placement alignment: they follow the pitch.
+    TxLinearRowRun misaligned[1] = {{0, 0x10000, 0x100}};
+    CHECK(!tx_linear_plan_rows(misaligned, 1, 0, 0x1000, 0x100, 4, false, copies, 8, &n));
+    CHECK(n == 0);
+    CHECK(tx_linear_plan_rows(misaligned, 1, 0, 0x1000, 0x100, 4, true, copies, 8, &n));
+    CHECK(n == 1 && copies[0].place == 0x100 && copies[0].rows == 4);
+    // A 256-byte pitch is allowed when the band starts 512-aligned, and an unaligned pitch is refused
+    // even then (the aligned start must not hide it).
+    TxLinearRowRun aligned[1] = {{0, 0x10000, 0}};
+    CHECK(tx_linear_plan_rows(aligned, 1, 0, 0x100, 0x100, 4, false, copies, 8, &n));
+    CHECK(n == 1 && copies[0].place == 0 && copies[0].rows == 4);
+    CHECK(!tx_linear_plan_rows(aligned, 1, 0, 0x180, 0x100, 4, false, copies, 8, &n));
+    CHECK(n == 0);
+    CHECK(tx_linear_plan_rows(aligned, 1, 0, 0x180, 0x100, 4, true, copies, 8, &n));
+    CHECK(n == 1 && copies[0].rows == 4);
+    CHECK(!tx_linear_plan_rows(misaligned, 1, 0, 0x180, 0x100, 4, false, copies, 8, &n));
+    CHECK(n == 0);
+    CHECK(tx_linear_plan_rows(misaligned, 1, 0, 0x180, 0x100, 4, true, copies, 8, &n));
+    CHECK(n == 1 && copies[0].rows == 4);
+
+    // A band runs to the last row that fits in its run: a run ending at 0x10800 holds rows 0..16
+    // (row 16 ends 0x10800, row 17 starts 0x11000), so the band is 17 rows and the next run takes 23.
+    TxLinearRowRun odd_end[2] = {{0, 0x10800, 0}, {0x10800, 0x20000, 0x20000}};
+    CHECK(tx_linear_plan_rows(odd_end, 2, 0, 0x1000, 0x800, 40, true, copies, 8, &n));
+    CHECK(n == 2);
+    CHECK(copies[0].run == 0 && copies[0].y0 == 0 && copies[0].rows == 17 && copies[0].place == 0);
+    CHECK(copies[1].run == 1 && copies[1].y0 == 17 && copies[1].rows == 23 &&
+          copies[1].place == 0x20000 + (0x11000 - 0x10800));
+
+    // More copies than fit: no partial plan.
+    CHECK(!tx_linear_plan_rows(runs, 2, 0, 0x1000, 0x800, 64, true, copies, 1, &n));
+    CHECK(n == 0);
+
+    // Rows outside the runs, and no rows at all, are failures.
+    CHECK(!tx_linear_plan_rows(runs, 2, 0x40000, 0x1000, 0x800, 1, true, copies, 8, &n));
+    CHECK(!tx_linear_plan_rows(runs, 2, 0, 0x1000, 0x800, 0, true, copies, 8, &n));
+}
+
+static void test_mixed_runs() {
+    // Three runs partitioning the group at 64 KiB backing boundaries: only the first count - 1
+    // cuts are passed to the shader, the rest are the unreachable sentinel.
+    TxMixedRuns r;
+    u64 bytes[4] = {0x10000, 0x10000, 0x20000};
+    CHECK(tx_mixed_runs_plan(bytes, 3, 0x40000, 16, &r));
+    CHECK(r.count == 3);
+    CHECK(r.cut[0] == 0x10000 && r.cut[1] == 0x20000 && r.cut[2] == 0xFFFFFFFFu);
+
+    // Four runs: all three cuts are real; two runs leave the last unused.
+    u64 four[4] = {0x10000, 0x20000, 0x10000, 0x30000};
+    CHECK(tx_mixed_runs_plan(four, 4, 0x70000, 4, &r));
+    CHECK(r.count == 4);
+    CHECK(r.cut[0] == 0x10000 && r.cut[1] == 0x30000 && r.cut[2] == 0x40000);
+    u64 two[2] = {0x10000, 0x10000};
+    CHECK(tx_mixed_runs_plan(two, 2, 0x20000, 8, &r));
+    CHECK(r.count == 2 && r.cut[0] == 0x10000 && r.cut[1] == 0xFFFFFFFFu && r.cut[2] == 0xFFFFFFFFu);
+
+    // One run is the ordinary single-source path; five runs exceed the shader's four SRVs.
+    u64 one[1] = {0x10000};
+    CHECK(!tx_mixed_runs_plan(one, 1, 0x10000, 4, &r));
+    u64 five[5] = {0x10000, 0x10000, 0x10000, 0x10000, 0x10000};
+    CHECK(!tx_mixed_runs_plan(five, 5, 0x50000, 4, &r));
+
+    // A cut inside an element read is refused: 0x10008 is fine for 8- and 4-byte reads, not 16.
+    u64 odd[2] = {0x10008, 0x10000};
+    CHECK(!tx_mixed_runs_plan(odd, 2, 0x20008, 16, &r));
+    CHECK(tx_mixed_runs_plan(odd, 2, 0x20008, 8, &r) && r.cut[0] == 0x10008);
+    CHECK(tx_mixed_runs_plan(odd, 2, 0x20008, 4, &r) && r.cut[0] == 0x10008);
+
+    // A non-power-of-two alignment is not an element read width.
+    u64 even[2] = {0x10000, 0x10000};
+    CHECK(!tx_mixed_runs_plan(even, 2, 0x20000, 2, &r));
+    CHECK(!tx_mixed_runs_plan(even, 2, 0x20000, 12, &r));
+
+    // Runs must partition exactly the group's length, with no empty run and no overflow.
+    u64 gap[2] = {0x10000, 0x10000};
+    CHECK(!tx_mixed_runs_plan(gap, 2, 0x30000, 4, &r));
+    CHECK(!tx_mixed_runs_plan(gap, 2, 0x10000, 4, &r));
+    u64 empty[2] = {0, 0x10000};
+    CHECK(!tx_mixed_runs_plan(empty, 2, 0x10000, 4, &r));
+    u64 huge[2] = {0xFFFFFFFFull, 0x10000};
+    CHECK(!tx_mixed_runs_plan(huge, 2, 0x100001000ull, 4, &r));
+
+    // The group's length must fit the shader's u32 offsets (and nothing is written on failure).
+    TxMixedRuns keep = {7, {1, 2, 3}};
+    u64 big[2] = {0x80000000ull, 0x80000000ull};
+    CHECK(!tx_mixed_runs_plan(big, 2, 0x100000000ull, 4, &keep));
+    CHECK(keep.count == 7 && keep.cut[0] == 1);
+    u64 fit[2] = {0x80000000ull, 0x7FFFFFFFull};
+    CHECK(tx_mixed_runs_plan(fit, 2, 0xFFFFFFFFull, 4, &r));
+    CHECK(r.count == 2 && r.cut[0] == 0x80000000u && r.cut[1] == 0xFFFFFFFFu);
+
+    // Every cut must be aligned, not just the first: a middle cut inside a 16-byte read is refused
+    // for 16-byte reads but fine for 8-byte ones.
+    u64 mid[3] = {0x10000, 0x8, 0x10000};
+    CHECK(!tx_mixed_runs_plan(mid, 3, 0x20008, 16, &r));
+    CHECK(tx_mixed_runs_plan(mid, 3, 0x20008, 8, &r) && r.cut[0] == 0x10000 && r.cut[1] == 0x10008);
+
+    // Four runs: the third cut is a real cut too and is checked the same way; the final run's own
+    // length is no cut, so an odd length there is fine for any alignment.
+    u64 last[4] = {0x10000, 0x10000, 0x10008, 0x10000};
+    CHECK(!tx_mixed_runs_plan(last, 4, 0x40008, 16, &r));
+    CHECK(tx_mixed_runs_plan(last, 4, 0x40008, 8, &r) && r.cut[2] == 0x30008);
+    u64 last_odd[4] = {0x10000, 0x10000, 0x10000, 0x10008};
+    CHECK(tx_mixed_runs_plan(last_odd, 4, 0x40008, 16, &r) && r.cut[2] == 0x30000);
+
+    // Null arguments.
+    CHECK(!tx_mixed_runs_plan(nullptr, 2, 0x20000, 4, &r));
+    CHECK(!tx_mixed_runs_plan(even, 2, 0x20000, 4, nullptr));
+}
+
 void test_texture_source_plan() {
     test_extents();
     test_kinds();
@@ -331,4 +465,6 @@ void test_texture_source_plan() {
     test_groups();
     test_dirty_subresource_mask();
     test_copy_mapped_batched_fence();
+    test_linear_run_split();
+    test_mixed_runs();
 }

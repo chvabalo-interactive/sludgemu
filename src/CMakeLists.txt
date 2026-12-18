@@ -52,10 +52,9 @@ target_include_directories(sludge_shader PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(sludge_shader PRIVATE sludge_options libdeflate::libdeflate_static)
 target_compile_options(sludge_shader PRIVATE /Zc:threadSafeInit-) # linked into sludgemu.exe (see below)
 
-add_executable(sludgemu WIN32
-    main.cpp
-    cpu_check.cpp
-
+# The runtime's translation units, shared by sludgemu.exe and by the integration tests that compile the
+# production sources into their own executable (tests/CMakeLists.txt).
+set(SLUDGE_RUNTIME_SOURCES
     common/types.h
     common/log.h
     common/log.cpp
@@ -281,7 +280,14 @@ add_executable(sludgemu WIN32
     platform/window.h
     platform/window.cpp
 )
+add_executable(sludgemu WIN32 main.cpp cpu_check.cpp ${SLUDGE_RUNTIME_SOURCES})
 target_include_directories(sludgemu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+
+# Absolute paths, for subdirectories that build their own targets from these sources (the integration
+# tests in tests/CMakeLists.txt compile the runtime itself).
+set(SLUDGE_RUNTIME_SOURCES_ABS ${SLUDGE_RUNTIME_SOURCES})
+list(TRANSFORM SLUDGE_RUNTIME_SOURCES_ABS PREPEND ${CMAKE_CURRENT_SOURCE_DIR}/)
+set(SLUDGE_RUNTIME_SOURCES_ABS ${SLUDGE_RUNTIME_SOURCES_ABS} PARENT_SCOPE)
 
 # Our own shaders, compiled at build time into headers holding the bytecode as `k_<name>`.
 # Extra arguments are preprocessor definitions (NAME or NAME=VALUE).
@@ -301,6 +307,7 @@ endfunction()
 sludge_shader(sludgemu gpu/shaders/present.hlsl vs_main vs_6_0 present_vs)
 sludge_shader(sludgemu gpu/shaders/present.hlsl ps_main ps_6_0 present_ps)
 sludge_shader(sludgemu gpu/shaders/untile.hlsl cs_main cs_6_0 untile_cs)
+sludge_shader(sludgemu gpu/shaders/untile.hlsl cs_main cs_6_0 untile_mixed_cs UNTILE_MIXED)
 sludge_shader(sludgemu gpu/shaders/untile.hlsl cs_retile cs_6_0 retile_uint_cs RETILE_UINT)
 sludge_shader(sludgemu gpu/shaders/untile.hlsl cs_retile cs_6_0 retile_float_cs RETILE_FLOAT)
 sludge_shader(sludgemu gpu/shaders/indirect_check.hlsl cs_main cs_6_0 indirect_check_cs)

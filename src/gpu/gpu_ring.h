@@ -23,6 +23,8 @@ struct GpuRing {
     u64 look_at;  // when gpu_ring_trim looks next (GetTickCount64)
     u64 soft_cap; // 0: grow unbounded (title queues). Non-zero (non-blocking internal queues only): wait for
                   // oldest submissions on slot before growing past soft_cap.
+    u64 floor_size; // the size a drained shrink released the buffer at (0: none): the next allocation is
+                    // made at least this big, until it is used or `look_at` (the next look) passes
 };
 
 // Hands out `bytes` (aligned to `alignment`). Never waits for the GPU: when the regions still in use
@@ -43,9 +45,11 @@ void gpu_ring_submitted(GpuRing* ring, u64 number);
 
 // Gives back what a burst of work grew the ring to: every few seconds it is recreated at twice what it
 // held at most since the last look, when that is a quarter of it or less, and released altogether when
-// nothing was taken from it meanwhile. The owner calls it often (once per submission is fine: it is a
-// clock read until a look is due), never between a gpu_ring_alloc and gpu_ring_submitted of regions
-// whose buffer it hasn't kept a reference to.
+// nothing was taken from it meanwhile. A shrink with nothing in flight releases the buffer instead of
+// creating the replacement, keeping its size as the next allocation's floor (one look period at most):
+// the memory is gone until work needs the ring, and comes back at the size the shrink chose. The owner
+// calls it often (once per submission is fine: it is a clock read until a look is due), never between a
+// gpu_ring_alloc and gpu_ring_submitted of regions whose buffer it hasn't kept a reference to.
 void gpu_ring_trim(GpuRing* ring);
 
 void gpu_ring_release(GpuRing* ring);
