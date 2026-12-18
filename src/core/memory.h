@@ -434,6 +434,11 @@ bool mem_frames_at(const void* va, u64 count, u64* pfns);
 // Whether every page of [addr, addr + size) is tracked and has memory: committed, or mapped frames.
 bool mem_is_mapped(const void* addr, u64 size);
 
+// Safely reads an 8-byte aligned 64-bit value from tracked title memory without faulting on
+// unmapped, uncommitted, or taken pages (reads through permanent backing/host views when available).
+// Returns false if `addr` is unaligned, outside tracked title memory, unmapped, or unreadable.
+bool mem_read_u64(const void* addr, u64* out);
+
 // Whether any page of [addr, addr + size) is tracked and has memory: committed, or mapped frames.
 bool mem_any_mapped(const void* addr, u64 size);
 

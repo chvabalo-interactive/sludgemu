@@ -2051,6 +2051,60 @@ bool mem_is_mapped(const void* addr, u64 size) {
     return ok;
 }
 
+bool mem_read_u64(const void* addr, u64* out) {
+    if (!addr || !out || ((uptr)addr & (sizeof(u64) - 1)) != 0)
+        return false;
+    bool ok = false;
+    AcquireSRWLockShared(&g_mem.range_lock);
+    const RangeSlot* s = find_range_locked(addr);
+    if (s && (const u8*)addr + sizeof(u64) <= s->info.base + s->info.size) {
+        if (s->info.flags & MEM_RANGE_PLACEHOLDER) {
+            u32 page = (u32)(((const u8*)addr - s->info.base) >> MEM_PAGE_SHIFT);
+            u64 page_off = (uptr)addr & (MEM_PAGE_SIZE - 1);
+            AcquireSRWLockShared(&g_mem.phys_lock);
+            const MemRegion& r = s->regions[region_find(s, page)];
+            if (r.pfn != REGION_PLACEHOLDER) {
+                u32 real = r.pfn + (page - r.first_page);
+                *out = *(const volatile u64*)(real_ptr(real) + page_off);
+                ok = true;
+            } else if (s->pending && s->pending[page] != MEM_INVALID_PFN) {
+                u32 id = s->pending[page];
+                u32 real = g_mem.id_to_real[id];
+                if (real != MEM_INVALID_PFN)
+                    *out = *(const volatile u64*)(real_ptr(real) + page_off);
+                else
+                    *out = 0; // allocated frame not yet bound holds zeros
+                ok = true;
+            }
+            ReleaseSRWLockShared(&g_mem.phys_lock);
+        } else {
+            u64 off = (u64)((const u8*)addr - s->info.base);
+            u64 hp = off / HOST_PAGE;
+            bool committed = s->all_committed || range_page_committed(s, hp);
+            if (!committed) {
+                if (s->info.flags & MEM_RANGE_LAZY) {
+                    *out = 0;
+                    ok = true;
+                }
+            } else if (s->host) {
+                *out = *(const volatile u64*)(s->host + off);
+                ok = true;
+            } else {
+                u32 prot = s->info.protect & 0xFF;
+                const u16* wc = (const u16*)*(void* volatile*)&s->watch_counts;
+                bool taken = wc && (wc[hp] & 0x8000u) != 0;
+                if (prot && prot != PAGE_NOACCESS && !taken &&
+                    (!s->custom_protect || access_allowed(addr, 0))) {
+                    *out = *(const volatile u64*)addr;
+                    ok = true;
+                }
+            }
+        }
+    }
+    ReleaseSRWLockShared(&g_mem.range_lock);
+    return ok;
+}
+
 bool mem_any_mapped(const void* addr, u64 size) {
     if (!size)
         return false;

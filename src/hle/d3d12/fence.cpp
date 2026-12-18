@@ -11,6 +11,7 @@
 #include "gpu/gpu.h"
 #include "core/memory.h"
 #include "gpu/page_tables.h"
+#include "hle/d3d12/counter_watch.h"
 #include "hle/d3d12/d3d12_objects.h"
 #include "hle/d3d12/d3d12_tables.h"
 #include "hle/d3d12/texture_sync.h"
@@ -119,12 +120,16 @@ ConsoleFence* console_fence_at(u64 address) {
 // use a fixed set of them).
 
 #define COUNTER_CAPACITY 1024 // power of two
+#define COUNTER_POLL_CPU_MS 1u
+#define COUNTER_POLL_GPU_MS 10u
 
 struct CounterFence {
     u64 address; // 0: free
     ID3D12Fence* fence;
-    u64 waited;   // the highest value queued GPU work waits for
-    bool trapped; // CPU stores to the counter are trapped (see console_counter_wait)
+    u64 waited; // the highest value queued GPU work waits for
+    CounterWatchState watch;
+    u16 poll_slot;              // index in g_polled_indices, or 0xFFFFu when not polled
+    bool poll_is_cpu;           // true while polled with gpu_signaled == 0 (needs fast 1 ms cadence)
     volatile long gpu_signaled; // a queue signals it (once set, for good; see console_counter_note_gpu_signal)
 };
 
@@ -132,6 +137,15 @@ static CounterFence g_counters[COUNTER_CAPACITY];
 static u32 g_counter_count = 0;
 // The counters by desktop fence: index + 1 into g_counters (0: free), entries never removed.
 static volatile long g_counter_by_fence[COUNTER_CAPACITY];
+
+// Lightweight watcher thread for GPU-signaled and false-shared counters (sleeps INFINITE while idle).
+static CONDITION_VARIABLE g_watcher_cv = CONDITION_VARIABLE_INIT;
+static bool g_watcher_started = false;
+static u16 g_polled_indices[COUNTER_CAPACITY];
+static u32 g_polled_count = 0;
+static u32 g_polled_cpu_count = 0;
+
+static DWORD WINAPI counter_watcher_proc(void*);
 
 static u32 counter_hash(u64 address) {
     return (u32)((address >> 3) * 0x9E3779B97F4A7C15ull >> 54) & (COUNTER_CAPACITY - 1);
@@ -182,7 +196,9 @@ ID3D12Fence* console_sync_fence(u64 address) {
                                                 IID_PPV_ARGS(&fence)))) {
             c->fence = fence;
             c->waited = 0;
-            c->trapped = false;
+            c->watch = {};
+            c->poll_slot = 0xFFFFu;
+            c->poll_is_cpu = false;
             c->gpu_signaled = 0;
             g_counter_count++;
             for (u32 i = fence_hash(fence), n = 0; n < COUNTER_CAPACITY; i = (i + 1) & (COUNTER_CAPACITY - 1), n++) {
@@ -268,14 +284,149 @@ static const ConsoleEntry k_fence_impl[] = {
     CONSOLE_ENTRY(12, fence_get_gpu_address_x),
 };
 
-// The counter reached `value`: the trap goes once nothing waits for more. Every store to a trapped
-// page costs two exceptions, and the title's memory around a counter may be anything later, so traps
-// last only while GPU work waits. g_fence_lock held exclusively.
-static void release_trap_locked(CounterFence* c, u64 value) {
-    if (c->trapped && value >= c->waited) {
-        mem_untrap_stores((const void*)c->address, sizeof(u64));
-        c->trapped = false;
+// Removes counter `idx` from the active polling list. g_fence_lock held exclusively.
+static void watcher_remove_locked(u32 idx) {
+    CounterFence& c = g_counters[idx];
+    if (!c.watch.polling)
+        return;
+    if (c.poll_is_cpu) {
+        g_polled_cpu_count--;
+        c.poll_is_cpu = false;
     }
+    u32 slot = c.poll_slot;
+    if (slot < g_polled_count) {
+        u32 last = --g_polled_count;
+        if (slot != last) {
+            u16 moved = g_polled_indices[last];
+            g_polled_indices[slot] = moved;
+            g_counters[moved].poll_slot = (u16)slot;
+        }
+    }
+    c.poll_slot = 0xFFFFu;
+    c.watch.polling = false;
+}
+
+// Adds `c` to the active polling list, lazily spawning the watcher thread. Returns false only if
+// thread creation fails (caller falls back to mem_trap_stores). Sets `*wake_out` only on a 0 -> 1
+// active transition (or 0 -> 1 CPU-only counter transition) so steady-state GPU-signaled waits do
+// not repeatedly wake the watcher while it is sleeping. g_fence_lock held exclusively.
+static bool watcher_add_locked(CounterFence* c, bool* wake_out) {
+    if (c->watch.polling)
+        return true;
+    if (!g_watcher_started) {
+        HANDLE th = CreateThread(nullptr, 0, counter_watcher_proc, nullptr, 0, nullptr);
+        if (!th)
+            return false;
+        CloseHandle(th);
+        g_watcher_started = true;
+    }
+    bool was_empty = (g_polled_count == 0);
+    bool was_cpu_empty = (g_polled_cpu_count == 0);
+    u16 idx = (u16)(c - g_counters);
+    c->poll_slot = (u16)g_polled_count;
+    g_polled_indices[g_polled_count++] = idx;
+    c->watch.polling = true;
+    c->poll_is_cpu = (c->gpu_signaled == 0);
+    if (c->poll_is_cpu)
+        g_polled_cpu_count++;
+    if (wake_out && (was_empty || (c->poll_is_cpu && was_cpu_empty)))
+        *wake_out = true;
+    return true;
+}
+
+// Stops any active store trap or polling watch on `c`. g_fence_lock held exclusively.
+static void stop_watch_locked(CounterFence* c) {
+    if (c->watch.trapped) {
+        mem_untrap_stores((const void*)c->address, sizeof(u64));
+        c->watch.trapped = false;
+    }
+    if (c->watch.polling)
+        watcher_remove_locked((u32)(c - g_counters));
+}
+
+static DWORD WINAPI counter_watcher_proc(void*) {
+    struct PollItem {
+        u32 index;
+        u64 address;
+        ID3D12Fence* fence;
+        u64 waited;
+        bool gpu_signaled;
+    };
+    PollItem items[COUNTER_CAPACITY];
+    u32 done_indices[COUNTER_CAPACITY];
+    u64 done_waited[COUNTER_CAPACITY];
+
+    bool slept_initial = false;
+    for (;;) {
+        u32 n = 0;
+        AcquireSRWLockExclusive(&g_fence_lock);
+        while (g_polled_count == 0) {
+            slept_initial = false;
+            SleepConditionVariableSRW(&g_watcher_cv, &g_fence_lock, INFINITE, 0);
+        }
+        // GPU-signaled counters normally complete on the GPU within a couple of milliseconds; give
+        // them an initial grace sleep so the watcher does not contend with submit threads unless a
+        // CPU-only counter arrives or a GPU counter actually stalls past the grace window.
+        if (!slept_initial && g_polled_cpu_count == 0) {
+            slept_initial = true;
+            SleepConditionVariableSRW(&g_watcher_cv, &g_fence_lock, COUNTER_POLL_GPU_MS, 0);
+            ReleaseSRWLockExclusive(&g_fence_lock);
+            continue;
+        }
+        for (u32 i = 0; i < g_polled_count; i++) {
+            u32 idx = g_polled_indices[i];
+            const CounterFence& c = g_counters[idx];
+            items[n++] = {idx, c.address, c.fence, c.waited, c.gpu_signaled != 0};
+        }
+        ReleaseSRWLockExclusive(&g_fence_lock);
+
+        u32 done_n = 0;
+        for (u32 i = 0; i < n; i++) {
+            const PollItem& it = items[i];
+            u64 comp = it.fence->GetCompletedValue();
+            if (comp == UINT64_MAX || comp >= it.waited || gpu_fence_wait_covered(it.fence, it.waited)) {
+                done_indices[done_n] = it.index;
+                done_waited[done_n] = it.waited;
+                done_n++;
+                continue;
+            }
+            u64 now = 0;
+            if (!mem_read_u64((const void*)it.address, &now)) {
+                done_indices[done_n] = it.index;
+                done_waited[done_n] = it.waited;
+                done_n++;
+                continue;
+            }
+            if (now > comp && (!it.gpu_signaled || !gpu_fence_wait_covered(it.fence, now))) {
+                release_cpu_writes();
+                u64 comp2 = it.fence->GetCompletedValue();
+                if (comp2 != UINT64_MAX && now > comp2 &&
+                    (!it.gpu_signaled || !gpu_fence_wait_covered(it.fence, now))) {
+                    it.fence->Signal(now);
+                }
+                if (now >= it.waited) {
+                    done_indices[done_n] = it.index;
+                    done_waited[done_n] = it.waited;
+                    done_n++;
+                }
+            }
+        }
+
+        AcquireSRWLockExclusive(&g_fence_lock);
+        for (u32 i = 0; i < done_n; i++) {
+            CounterFence* c = &g_counters[done_indices[i]];
+            if (c->watch.polling && c->waited <= done_waited[i])
+                watcher_remove_locked(done_indices[i]);
+        }
+        if (g_polled_count > 0) {
+            DWORD delay = g_polled_cpu_count > 0 ? COUNTER_POLL_CPU_MS : COUNTER_POLL_GPU_MS;
+            SleepConditionVariableSRW(&g_watcher_cv, &g_fence_lock, delay, 0);
+        } else {
+            slept_initial = false;
+        }
+        ReleaseSRWLockExclusive(&g_fence_lock);
+    }
+    return 0;
 }
 
 void console_counter_note_gpu_signal(ID3D12Fence* fence) {
@@ -285,39 +436,79 @@ void console_counter_note_gpu_signal(ID3D12Fence* fence) {
             return;
         CounterFence* c = &g_counters[entry - 1];
         if (*(ID3D12Fence* const volatile*)&c->fence == fence) {
-            if (!c->gpu_signaled)
-                InterlockedExchange(&c->gpu_signaled, 1);
+            if (!c->gpu_signaled && InterlockedExchange(&c->gpu_signaled, 1) == 0) {
+                bool wake_watcher = false;
+                AcquireSRWLockExclusive(&g_fence_lock);
+                if (c->watch.polling && c->poll_is_cpu) {
+                    c->poll_is_cpu = false;
+                    g_polled_cpu_count--;
+                }
+                u64 comp = c->fence->GetCompletedValue();
+                CounterWatchAction act =
+                    counter_watch_on_gpu_signal(&c->watch, comp == UINT64_MAX ? c->waited : comp, c->waited);
+                if (act == COUNTER_WATCH_STOP) {
+                    stop_watch_locked(c);
+                } else if (act == COUNTER_WATCH_UNTRAP_AND_POLL) {
+                    mem_untrap_stores((const void*)c->address, sizeof(u64));
+                    c->watch.trapped = false;
+                    if (!watcher_add_locked(c, &wake_watcher)) {
+                        mem_trap_stores((const void*)c->address, sizeof(u64));
+                        c->watch.trapped = true;
+                    }
+                }
+                ReleaseSRWLockExclusive(&g_fence_lock);
+                if (wake_watcher)
+                    WakeConditionVariable(&g_watcher_cv);
+            }
             return;
         }
     }
 }
 
 // GPU work on a queue waits for the counter at `address` to reach `value`. Titles release such work
-// by storing the value from the CPU, which the trap reports (on_counter_store); trapped before the
+// by storing the value from the CPU, which the trap or counter watcher reports; armed before the
 // counter is read, so no store is missed.
 //
 // Where the CPU stored the value already, signaling the fence releases that work at once, so the page
 // tables' copies must be done first. Only the waiting queue's work needs them when no queue ever signals
-// the counter and no other wait on it is pending (every pending wait on such a counter armed the trap):
+// the counter and no other wait on it is pending (every pending wait on such a counter armed a watch):
 // then they are waited for on `desktop`'s timeline (if given) instead of by this thread. A counter a queue
 // signals too may have waits on other queues that are covered by that signal and armed nothing; those
 // would run before the copies land.
 bool console_counter_wait(u64 address, u64 value, ID3D12CommandQueue* desktop) {
     bool queue_synced = false;
+    bool wake_watcher = false;
     AcquireSRWLockExclusive(&g_fence_lock);
     CounterFence* c = find_counter(address);
     ID3D12Fence* fence = c && c->address == address ? c->fence : nullptr;
     if (fence) {
-        bool only_this_wait = desktop && !c->trapped && !c->gpu_signaled;
-        c->waited = value > c->waited ? value : c->waited;
+        bool only_this_wait = desktop && !c->watch.trapped && !c->watch.polling && !c->gpu_signaled;
+        if (value > c->waited) {
+            c->waited = value;
+            c->watch.false_share_streak = 0;
+        }
+        u64 completed = fence->GetCompletedValue();
         u64 now = *(volatile u64*)address;
-        if (now < c->waited && !c->trapped) {
+        CounterWatchAction act = counter_watch_on_wait(
+            &c->watch, c->gpu_signaled != 0, now, completed == UINT64_MAX ? c->waited : completed, c->waited);
+        if (act == COUNTER_WATCH_ARM_TRAP) {
             mem_trap_stores((const void*)address, sizeof(u64));
-            c->trapped = true;
+            c->watch.trapped = true;
             // Re-read after arming the trap so a store racing with mem_trap_stores isn't missed.
             now = *(volatile u64*)address;
+        } else if (act == COUNTER_WATCH_START_POLL || act == COUNTER_WATCH_UNTRAP_AND_POLL) {
+            if (c->watch.trapped) {
+                mem_untrap_stores((const void*)c->address, sizeof(u64));
+                c->watch.trapped = false;
+            }
+            if (!watcher_add_locked(c, &wake_watcher) && !c->watch.trapped) {
+                mem_trap_stores((const void*)address, sizeof(u64));
+                c->watch.trapped = true;
+                now = *(volatile u64*)address;
+            }
         }
-        if (now > fence->GetCompletedValue()) {
+        if (completed != UINT64_MAX && now > completed &&
+            (!c->gpu_signaled || !gpu_fence_wait_covered(fence, now))) {
             if (only_this_wait) {
                 release_cpu_writes_for_queue(desktop);
                 queue_synced = true;
@@ -325,26 +516,53 @@ bool console_counter_wait(u64 address, u64 value, ID3D12CommandQueue* desktop) {
                 release_cpu_writes();
             }
             fence->Signal(now);
+            completed = now;
         }
-        release_trap_locked(c, now);
+        u64 reached = (completed != UINT64_MAX && completed > now) ? completed : now;
+        if (reached >= c->waited)
+            stop_watch_locked(c);
+        if (g_polled_count == 0)
+            wake_watcher = false;
     }
     ReleaseSRWLockExclusive(&g_fence_lock);
+    if (wake_watcher)
+        WakeConditionVariable(&g_watcher_cv);
     return queue_synced;
 }
 
 // A CPU store into a counter GPU work waits on: the counter's fence follows it.
 static void on_counter_store(u64 base, u64) {
+    bool wake_watcher = false;
     AcquireSRWLockExclusive(&g_fence_lock);
     CounterFence* c = find_counter(base);
     if (c && c->address == base) {
         u64 value = *(volatile u64*)base;
-        if (value > c->fence->GetCompletedValue()) {
+        u64 comp = c->fence->GetCompletedValue();
+        bool signaled_cpu = false;
+        if (comp != UINT64_MAX && value > comp &&
+            (!c->gpu_signaled || !gpu_fence_wait_covered(c->fence, value))) {
             release_cpu_writes();
             c->fence->Signal(value);
+            comp = value;
+            signaled_cpu = true;
         }
-        release_trap_locked(c, value);
+        CounterWatchAction act =
+            counter_watch_on_store(&c->watch, c->gpu_signaled != 0, value, comp == UINT64_MAX ? value : comp,
+                                   c->waited, signaled_cpu);
+        if (act == COUNTER_WATCH_STOP) {
+            stop_watch_locked(c);
+        } else if (act == COUNTER_WATCH_UNTRAP_AND_POLL) {
+            mem_untrap_stores((const void*)c->address, sizeof(u64));
+            c->watch.trapped = false;
+            if (!watcher_add_locked(c, &wake_watcher)) {
+                mem_trap_stores((const void*)c->address, sizeof(u64));
+                c->watch.trapped = true;
+            }
+        }
     }
     ReleaseSRWLockExclusive(&g_fence_lock);
+    if (wake_watcher)
+        WakeConditionVariable(&g_watcher_cv);
 }
 
 void console_fences_dump() {
@@ -376,20 +594,23 @@ void console_fences_dump() {
             if (!c.address || !c.fence)
                 continue;
             u64 comp = c.fence->GetCompletedValue();
-            if (comp < c.waited || c.trapped)
+            if (comp < c.waited || c.watch.trapped || c.watch.polling)
                 stuck_counters++;
             if (mem_is_mapped((const void*)c.address, sizeof(u64))) {
                 u64 mem_val = *(volatile u64*)c.address;
                 LOG_I("d3d12",
-                      "  counter addr=0x%llx desktop=0x%llx completed=%llu waited=%llu mem=%llu trapped=%d",
+                      "  counter addr=0x%llx desktop=0x%llx completed=%llu waited=%llu mem=%llu trapped=%d "
+                      "polling=%d",
                       (unsigned long long)c.address, (unsigned long long)(uintptr_t)c.fence,
                       (unsigned long long)comp, (unsigned long long)c.waited, (unsigned long long)mem_val,
-                      (int)c.trapped);
+                      (int)c.watch.trapped, (int)c.watch.polling);
             } else {
                 LOG_I("d3d12",
-                      "  counter addr=0x%llx desktop=0x%llx completed=%llu waited=%llu mem=<unmapped> trapped=%d",
+                      "  counter addr=0x%llx desktop=0x%llx completed=%llu waited=%llu mem=<unmapped> "
+                      "trapped=%d polling=%d",
                       (unsigned long long)c.address, (unsigned long long)(uintptr_t)c.fence,
-                      (unsigned long long)comp, (unsigned long long)c.waited, (int)c.trapped);
+                      (unsigned long long)comp, (unsigned long long)c.waited, (int)c.watch.trapped,
+                      (int)c.watch.polling);
             }
         }
         LOG_I("d3d12", "  live_fences=%u mismatched=%u stuck_or_trapped_counters=%u counters=%u", live_fences,
