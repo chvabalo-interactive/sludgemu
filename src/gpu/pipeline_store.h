@@ -121,6 +121,9 @@ HRESULT pipeline_store_make(u64 key, const PipelineDigest& digest,
                             void* context, ID3D12PipelineState** out, PipelineOrigin* origin,
                             PipelineStoreWrite* write = nullptr);
 
+// Bound startup replay by the same live-object budget as demand.
+#define LIVE_PSO_MAX 512
+
 // Prepare a previously drawn description before the title creates it. Only a verified
 // matching blob may enter the driver; failure never poisons a later demand build.
 // An existing builder is not waited on. The owner callback may decline admission

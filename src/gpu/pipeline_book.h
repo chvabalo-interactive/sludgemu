@@ -186,6 +186,8 @@ u32 book_warm_order(const PipelineBook* book, const WarmSet* done, u32* out, boo
 // program and a stored root signature that aren't in `done`, in recording order (the first drawn first:
 // what a title draws soon after it starts). `out` holds as many as the book has recipes.
 u32 book_recipe_warm_order(const PipelineBook* book, const WarmSet* done, u32* out);
+// Runtime replay on the title device: at most capacity drawn recipe indices, longest driver times first.
+u32 book_replay_order(const PipelineBook* book, u32* out, u32 capacity);
 // The same for the undrawn recipes: indices into `undrawn`. `near_drawn`: only those recorded next to one
 // with a program draws used, the nearest first. Titles create the pipelines of a pass or a material together,
 // so these are the likeliest to be drawn next.

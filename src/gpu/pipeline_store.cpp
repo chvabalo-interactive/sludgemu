@@ -811,7 +811,6 @@ static void report_other_description(u64 key, const u64* kept, const PipelineDig
 // keeps a consumed pipeline alive by itself: only prefetched entries awaiting their first
 // consumer survive collection without another reference. Full of pipelines in use, an entry gives way
 // (dropping our reference only: their users keep them).
-#define LIVE_PSO_MAX 512
 struct LivePso {
     u64 parts[PIPELINE_DIGEST_PARTS];
     ID3D12PipelineState* pso;
@@ -1124,8 +1123,13 @@ bool pipeline_store_prefetch(u64 key, const PipelineDigest& digest,
     PipelineBuild build;
     ID3D12PipelineState* pso = pipeline_build_begin(&build, parts, true, true);
     if (build.parts) {
+        u64 start = prof_now_qpc();
         HRESULT hr = create(context, {blob, size}, &pso);
         pipeline_build_end(&build, hr == S_OK ? pso : nullptr, true);
+        u64 us = prof_qpc_to_us(prof_now_qpc() - start);
+        if (us >= 2000000)
+            LOG_I("gpu", "pipeline replay %016llx took %llu ms (0x%08lx)", (unsigned long long)key,
+                  (unsigned long long)(us / 1000), (unsigned long)hr);
         if (hr != S_OK) {
             if (FAILED(hr))
                 LOG_W_ONCE("gpu", "pipeline prefetch refused (0x%08lx); demand will build normally", (unsigned long)hr);

@@ -1934,7 +1934,9 @@ static struct {
     bool ahead_ranked_next; // ranked turn: ranked and FIFO lanes alternate when both are pending
     u32 ahead_active;
     u32 max_ahead;
-    u32 recipes_left; // startup snapshot, newest first; book entries are append-only by index
+    u32 replay[LIVE_PSO_MAX]; // startup snapshot; book entries are append-only by index
+    u32 replay_next, replay_count;
+    bool replay_active;
     ColdGuess guesses[GUESSES_KEPT]; // the latest last
     u32 guess_count;
     volatile long draws_waiting;
@@ -2121,12 +2123,7 @@ static void build_guess(const ColdGuess& guess);
 // with its lock held. The store compares the complete desktop description.
 static void prefetch_recipe(u32 index) {
     const PipelineBook* book = pipeline_book_hold();
-    const BookRecipe& entry = book->recipes[index];
-    if (entry.driver_ms < 2000 || !entry.programs[0] || entry.outputs.rect_list) {
-        pipeline_book_release();
-        return;
-    }
-    BookRecipe r = entry;
+    BookRecipe r = book->recipes[index];
     const BookSignature* sig = book_find_signature(book, r.signature);
     u32 size = sig ? sig->size : 0;
     void* bytes = size ? malloc(size) : nullptr;
@@ -2190,20 +2187,25 @@ static DWORD WINAPI cold_worker_main(void*) {
                 is_ahead = false;
                 break;
             }
+            // A burst of title-created jobs used to starve replay until the
+            // first draw. Share one existing background slot, never a demand
+            // slot, and don't fan speculative creates out behind a cache flush.
+            bool replay = !g_cold.replay_active && g_cold.replay_next < g_cold.replay_count;
+            if (replay && g_cold.ahead_active < g_cold.max_ahead && !g_cold.pass_head &&
+                (g_cold.max_ahead > 1 || !cold_ahead_pending()) && !shader_translation_stall_active()) {
+                recipe = g_cold.replay[g_cold.replay_next++] + 1;
+                g_cold.replay_active = true;
+                g_cold.ahead_active++;
+                is_ahead = true;
+                break;
+            }
             if (cold_ahead_ready()) {
                 job = cold_ahead_pop();
                 g_cold.ahead_active++;
                 is_ahead = true;
                 break;
             }
-            if (g_cold.recipes_left && g_cold.ahead_active < g_cold.max_ahead &&
-                !shader_translation_stall_active()) {
-                recipe = g_cold.recipes_left--;
-                g_cold.ahead_active++;
-                is_ahead = true;
-                break;
-            }
-            bool pending = g_cold.recipes_left || cold_ahead_pending();
+            bool pending = replay || cold_ahead_pending();
             DWORD wait_ms = (pending && g_cold.ahead_active < g_cold.max_ahead) ? 250 : INFINITE;
             SleepConditionVariableSRW(&g_cold.ready, &g_cold.lock, wait_ms, 0);
         }
@@ -2222,6 +2224,8 @@ static DWORD WINAPI cold_worker_main(void*) {
         if (is_ahead) {
             AcquireSRWLockExclusive(&g_cold.lock);
             g_cold.ahead_active--;
+            if (recipe)
+                g_cold.replay_active = false;
             bool wake = cold_ahead_ready() || cold_guess_ready();
             ReleaseSRWLockExclusive(&g_cold.lock);
             if (wake)
@@ -2238,7 +2242,7 @@ static void cold_compile_init() {
     u32 threads = schedule.workers < 4 ? 4 : schedule.workers;
     g_cold.max_ahead = schedule.background;
     const PipelineBook* book = pipeline_book_hold();
-    g_cold.recipes_left = book->recipes.count;
+    g_cold.replay_count = book_replay_order(book, g_cold.replay, ARRAY_COUNT(g_cold.replay));
     pipeline_book_release();
     u32 made = 0;
     for (u32 i = 0; i < threads; i++) {

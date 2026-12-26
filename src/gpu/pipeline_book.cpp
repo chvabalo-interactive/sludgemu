@@ -637,6 +637,32 @@ u32 book_recipe_warm_order(const PipelineBook* book, const WarmSet* done, u32* o
     return recipe_warm_order(book, book->recipes, done, out);
 }
 
+u32 book_replay_order(const PipelineBook* book, u32* out, u32 capacity) {
+    u32 count = 0;
+    for (u32 i = 0; i < book->recipes.count; i++) {
+        const BookRecipe& r = book->recipes[i];
+        if (r.driver_ms < 2000 || !r.programs[0] || r.outputs.rect_list ||
+            !book_find_signature(book, r.signature))
+            continue;
+        // Upper bound preserves recording order on ties. The array never grows with the book.
+        u32 lo = 0, hi = count;
+        while (lo < hi) {
+            u32 mid = lo + (hi - lo) / 2;
+            if (book->recipes[out[mid]].driver_ms >= r.driver_ms)
+                lo = mid + 1;
+            else
+                hi = mid;
+        }
+        if (lo == capacity)
+            continue;
+        if (count < capacity)
+            count++;
+        memmove(out + lo + 1, out + lo, (count - lo - 1) * sizeof(*out));
+        out[lo] = i;
+    }
+    return count;
+}
+
 #define UNDRAWN_NEAR 16 // places in the order recorded, to either side
 
 u32 book_undrawn_warm_order(const PipelineBook* book, const WarmSet* done, u32* out, bool near_drawn) {
