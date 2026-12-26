@@ -146,7 +146,7 @@ u64 texture_sync_release_gen();
 void texture_sync_note_release();
 
 // What recorded uploads use: the textures they write, the title memory windows they read and the
-// scratch ring, each with a reference to retire (gpu_retire) once the list is submitted. Textures and
+// scratch ring, each with a reference to retire after the upload finishes. Textures and
 // windows can be retired by other threads (a texture's last view rewritten, a mapping change) before
 // the list is submitted; the references here keep them until the GPU is done.
 #define TEXTURE_UPLOAD_SOURCES 1024

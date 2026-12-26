@@ -986,7 +986,8 @@ void target_tiles_submit() {
                 // list wait for them. The tile queue then waits for the list, so what waits for the
                 // tile queue's next submission has the contents too.
                 gpu_queue_execute(g_targets.queue, g_targets.slot, 0, nullptr);
-                u64 number = gpu_queue_execute(g_targets.setup_queue, g_targets.setup_slot, count, lists);
+                u64 number = gpu_queue_execute(g_targets.setup_queue, g_targets.setup_slot, count, lists,
+                                               GpuListAccess::Texture);
                 gpu_list_pool_submitted(&g_targets.init_lists, g_targets.init_entry, number);
                 gpu_queue_wait_on(g_targets.queue, gpu_queue_fence(g_targets.setup_slot), number);
             }

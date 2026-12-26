@@ -937,6 +937,7 @@ struct GpuQueueSlot {
     // The last number whose lists are being or have been handed to the driver: set before the driver
     // call, so work handed points (gpu_handed_point) include a submission still in ExecuteCommandLists.
     u64 handing;
+    u64 pt_writer;      // last possible translated-page writer, published alongside handing
     u64 completed;      // cached monotonic GetCompletedValue() under g_submit_lock
     u32 generation;     // counts the queues that held the slot
     bool follows_tiles; // waits for the tile queue before running lists (gpu_queue_follow_tiles)
@@ -1159,13 +1160,93 @@ static bool retired_ensure_locked(u32 extra) {
     return true;
 }
 
+// Upload-only holds have one consumer, the permanent tile queue. Keep them out of the
+// all-queue FIFO: even its first entry can depend on a reserved, not yet runnable list.
+struct UploadHold {
+    ID3D12Resource* resource;
+    u64 submission;
+};
+static struct {
+    UploadHold* data;
+    u32 count, capacity, first;
+} g_upload_holds;
+static u32 take_uploads_locked(IUnknown** out, u32 cap);
+
+void gpu_retire_upload_sources(ID3D12Resource* const* sources, u32 count, u64 submission) {
+    // The uploads lock orders batches. A single upload can bring more references
+    // than a regular submission collects. Drain completed holds before growing so
+    // steady streaming cannot outpace the collector even with no title submissions.
+    AcquireSRWLockExclusive(&g_submit_lock);
+    auto& holds = g_upload_holds;
+    if (holds.count + count > holds.capacity) {
+        IUnknown* released[256];
+        while (u32 n = take_uploads_locked(released, ARRAY_COUNT(released))) {
+            ReleaseSRWLockExclusive(&g_submit_lock);
+            gpu_release_completed(released, n);
+            AcquireSRWLockExclusive(&g_submit_lock);
+        }
+    }
+    // Compact only when at least half the storage is dead.
+    if (holds.count + count > holds.capacity && holds.first >= holds.capacity / 2 && holds.first) {
+        holds.count -= holds.first;
+        memmove(holds.data, holds.data + holds.first, holds.count * sizeof(UploadHold));
+        holds.first = 0;
+    }
+    if (holds.count + count > holds.capacity) {
+        u32 capacity = holds.capacity ? holds.capacity : 256;
+        while (capacity < holds.count + count)
+            capacity *= 2;
+        auto* grown = (UploadHold*)realloc(holds.data, (usize)capacity * sizeof(UploadHold));
+        if (!grown) {
+            ReleaseSRWLockExclusive(&g_submit_lock);
+            // Never wait on a reserved title submission while holding the uploads lock.
+            gpu_queue_wait(g_tile_slot, submission);
+            if (gpu_queue_completed(g_tile_slot) < submission)
+                FATAL("cannot prove completion of texture upload after retirement allocation failed");
+            for (u32 i = 0; i < count; i++)
+                sources[i]->Release();
+            return;
+        }
+        holds.data = grown;
+        holds.capacity = capacity;
+    }
+    for (u32 i = 0; i < count; i++)
+        holds.data[holds.count++] = {sources[i], submission};
+    ReleaseSRWLockExclusive(&g_submit_lock);
+}
+
+static u32 take_uploads_locked(IUnknown** out, u32 cap) {
+    if (!g_upload_holds.count || !cap)
+        return 0;
+    u64 done = g_queues[g_tile_slot].fence->GetCompletedValue();
+    u32 n = 0;
+    auto& holds = g_upload_holds;
+    while (n < cap && holds.first < holds.count && holds.data[holds.first].submission <= done)
+        out[n++] = holds.data[holds.first++].resource;
+    if (holds.first == holds.count)
+        holds.first = holds.count = 0;
+    return n;
+}
+
+#ifdef SLUDGE_ON_TAKEN_TEST
+u32 on_taken_test_upload_holds() {
+    AcquireSRWLockShared(&g_submit_lock);
+    u32 count = g_upload_holds.count - g_upload_holds.first;
+    ReleaseSRWLockShared(&g_submit_lock);
+    return count;
+}
+#endif
+
 // Pops up to `cap` retired objects from the strictly FIFO-monotonic g_retired ring whose GPU retire point
 // is reached. Stops at the first unready entry (O(1) when nothing is ready). Caller holds g_submit_lock exclusively.
 static u32 collect_take_locked(IUnknown** out, u32 cap) {
+    // Give both FIFOs a turn even during sustained streaming. Fill spare capacity below
+    // so gpu_wait_idle can still interpret a short batch as the end of the drain.
     if (!g_retired_count)
-        return 0;
+        return take_uploads_locked(out, cap);
+    u32 uploads = take_uploads_locked(out, cap / 2);
+    u32 taken = uploads;
     u32 mask = g_retired_capacity - 1;
-    u32 taken = 0;
     while (g_retired_count && taken < cap) {
         const RetiredObject& r = g_retired[g_retired_head];
         bool done = true;
@@ -1189,6 +1270,8 @@ static u32 collect_take_locked(IUnknown** out, u32 cap) {
         g_retired_head = (g_retired_head + 1) & mask;
         g_retired_count--;
     }
+    if (uploads == cap / 2)
+        taken += take_uploads_locked(out + taken, cap - taken);
     return taken;
 }
 
@@ -1271,7 +1354,7 @@ u64 gpu_queue_submitted(u32 slot) {
     AcquireSRWLockExclusive(&q.exec_lock);
     AcquireSRWLockExclusive(&g_submit_lock);
     u64 number = ++q.submitted;
-    q.handing = number;
+    q.handing = q.pt_writer = number; // externally submitted lists: unknown accesses
     q.queue->Signal(q.fence, number);
     q.executed = number;
     note_tile_submission_locked(slot, number);
@@ -1305,7 +1388,8 @@ static void record_exec_op_locked(GpuQueueSlot& q, u64 number, u32 count, ID3D12
     q.exec_hist_next++;
 }
 
-u64 gpu_queue_execute(ID3D12CommandQueue* queue, u32 slot, u32 count, ID3D12CommandList* const* lists) {
+u64 gpu_queue_execute(ID3D12CommandQueue* queue, u32 slot, u32 count, ID3D12CommandList* const* lists,
+                      GpuListAccess access) {
     if (slot >= GPU_MAX_QUEUES) {
         if (count)
             queue->ExecuteCommandLists(count, lists);
@@ -1315,11 +1399,13 @@ u64 gpu_queue_execute(ID3D12CommandQueue* queue, u32 slot, u32 count, ID3D12Comm
     GpuQueueSlot& q = g_queues[slot];
     u64 t_lock0 = prof ? prof_now_qpc() : 0;
     AcquireSRWLockExclusive(&q.exec_lock);
-    if (count)
+    if (count && access != GpuListAccess::FenceOnly)
         follow_tiles(q);
     AcquireSRWLockExclusive(&g_submit_lock);
     u64 number = ++q.submitted;
     q.handing = number;
+    if (count && access == GpuListAccess::Title)
+        q.pt_writer = number;
     ReleaseSRWLockExclusive(&g_submit_lock);
     u64 t_lock1 = prof ? prof_now_qpc() : 0;
     if (count)
@@ -1358,7 +1444,7 @@ u64 gpu_queue_reserve(u32 slot) {
 }
 
 void gpu_queue_execute_reserved(ID3D12CommandQueue* queue, u32 slot, u64 number, u32 count,
-                                ID3D12CommandList* const* lists) {
+                                ID3D12CommandList* const* lists, GpuListAccess access) {
     if (slot >= GPU_MAX_QUEUES) {
         if (count)
             queue->ExecuteCommandLists(count, lists);
@@ -1368,10 +1454,12 @@ void gpu_queue_execute_reserved(ID3D12CommandQueue* queue, u32 slot, u64 number,
     GpuQueueSlot& q = g_queues[slot];
     u64 t_lock0 = prof ? prof_now_qpc() : 0;
     AcquireSRWLockExclusive(&q.exec_lock);
-    if (count)
+    if (count && access != GpuListAccess::FenceOnly)
         follow_tiles(q);
     AcquireSRWLockExclusive(&g_submit_lock);
     q.handing = number;
+    if (count && access == GpuListAccess::Title)
+        q.pt_writer = number;
     ReleaseSRWLockExclusive(&g_submit_lock);
     u64 t_lock1 = prof ? prof_now_qpc() : 0;
     if (count)
@@ -1775,6 +1863,15 @@ void gpu_handed_point(GpuRetirePoint* out) {
     AcquireSRWLockShared(&g_submit_lock);
     for (u32 q = 0; q < GPU_MAX_QUEUES; q++) {
         out->after[q] = g_queues[q].queue ? g_queues[q].handing : 0;
+        out->generation[q] = g_queues[q].generation;
+    }
+    ReleaseSRWLockShared(&g_submit_lock);
+}
+
+void gpu_pt_writer_point(GpuRetirePoint* out) {
+    AcquireSRWLockShared(&g_submit_lock);
+    for (u32 q = 0; q < GPU_MAX_QUEUES; q++) {
+        out->after[q] = g_queues[q].pt_writer;
         out->generation[q] = g_queues[q].generation;
     }
     ReleaseSRWLockShared(&g_submit_lock);

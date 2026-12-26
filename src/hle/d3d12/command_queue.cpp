@@ -274,12 +274,8 @@ static bool run_uploads_on_tile_queue(bool try_only = false, bool* all_drained_o
             gpu_ring_submitted(&g_uploads.scratch, number);
             gpu_ring_submitted(&g_uploads.staging, number);
         }
-        if (sources.count) {
-            IUnknown* objs[TEXTURE_UPLOAD_SOURCES];
-            for (u32 i = 0; i < sources.count; i++)
-                objs[i] = sources.resources[i];
-            gpu_retire_batch(objs, sources.count);
-        }
+        if (sources.count)
+            gpu_retire_upload_sources(sources.resources, sources.count, number);
         source_count += sources.count;
     }
     if (all_drained && batch_req > g_uploads.done_gen)
@@ -344,10 +340,13 @@ static void drain_wake_uploads(PassFn pass) {
 
 // The work submitted next reads the views written so far: those of textures still being filled show first.
 // Queue lock held.
-static void follow_fills(ID3D12CommandQueue* desktop) {
+static void follow_fills(ConsoleCommandQueue* self) {
     if (console_descriptor_fills_waiting() && texture_sync_pending())
         run_uploads_on_tile_queue(false, nullptr, true);
-    console_descriptor_follow_fills(desktop);
+    // Copies follow texture uploads and mappings, but never read a shader-visible
+    // view. Leave pending view publication to the next queue that can consume it.
+    if (self->type != D3D12_COMMAND_LIST_TYPE_COPY)
+        console_descriptor_follow_fills(self->desktop);
 }
 
 // Publishes target tiles, page tables, and pending texture fills before non-internal lists run.
@@ -360,7 +359,8 @@ static void follow_fills(ID3D12CommandQueue* desktop) {
 // one is skipped too when a full flush begun after the work's ExecuteCommandLists call (`pt_epoch`, see
 // gpu_page_tables_covers) was submitted already: the writes it needs went up with that flush, and the
 // pending flush (GpuPtWriter) waits for it. Queue lock held.
-static void submit_tiles_and_pt(ID3D12CommandQueue* desktop, bool* pt_synced, u64 pt_epoch) {
+static void submit_tiles_and_pt(ConsoleCommandQueue* self, bool* pt_synced, u64 pt_epoch) {
+    ID3D12CommandQueue* desktop = self->desktop;
     if (prof_enabled()) {
         u64 t0 = prof_now_qpc();
         target_tiles_submit(); // textures recorded into the lists get their tiles first
@@ -378,7 +378,14 @@ static void submit_tiles_and_pt(ID3D12CommandQueue* desktop, bool* pt_synced, u6
                 *pt_synced = true;
         }
     }
-    follow_fills(desktop);
+    follow_fills(self);
+}
+
+// A copy queue's fence list only writes the coherent fence. Other queues also
+// flush eager pages, so keep them in the conservative class.
+static GpuListAccess list_access(const ConsoleCommandQueue* self, bool internal) {
+    return internal && self->type == D3D12_COMMAND_LIST_TYPE_COPY ? GpuListAccess::FenceOnly
+                                                                 : GpuListAccess::Title;
 }
 
 // Hands a coalesced run of consecutive ready BACKLOG_EXECUTE ops to the desktop queue in one
@@ -421,12 +428,13 @@ static void run_execute_batch(BacklogOp* const* ops, u32 op_count, void* ctx_ptr
     }
     u64 final_number = ops[op_count - 1]->number;
     if (any_non_internal)
-        submit_tiles_and_pt(self->desktop, &ctx->pt_synced, pt_epoch_known ? pt_epoch : 0);
+        submit_tiles_and_pt(self, &ctx->pt_synced, pt_epoch_known ? pt_epoch : 0);
     {
         // Execute and signal only (retire/report below are outside). Internal fence-value lists write
         // through a window, not the page tables, so they take no admission.
         GpuPtWriter writer(any_non_internal ? self->desktop : nullptr);
-        gpu_queue_execute_reserved(self->desktop, self->slot, final_number, total_lists, merged);
+        gpu_queue_execute_reserved(self->desktop, self->slot, final_number, total_lists, merged,
+                                   list_access(self, !any_non_internal));
     }
     if (total_lists)
         gpu_retire_batch(to_retire, total_lists);
@@ -505,7 +513,7 @@ static void run_op(BacklogOp& op, void* ctx_ptr) {
         u32 entry;
         ID3D12CommandList* list = record_deferred(self, op.deferred, &entry);
         if (list)
-            submit_tiles_and_pt(self->desktop, &ctx->pt_synced, op.pt_epoch);
+            submit_tiles_and_pt(self, &ctx->pt_synced, op.pt_epoch);
         {
             // Execute and signal only.
             GpuPtWriter writer(list ? self->desktop : nullptr);
@@ -753,9 +761,9 @@ static u64 submit(ConsoleCommandQueue* self, u32 count, ID3D12CommandList* const
     bool ready = after_slot == GPU_NO_QUEUE || gpu_queue_reached(after_slot, after_generation, after);
     if (!self->backlog.count && ready) {
         if (count && !internal)
-            submit_tiles_and_pt(self->desktop, pt_synced, self->pt_epoch);
+            submit_tiles_and_pt(self, pt_synced, self->pt_epoch);
         GpuPtWriter writer(count && !internal ? self->desktop : nullptr);
-        return gpu_queue_execute(self->desktop, self->slot, count, lists);
+        return gpu_queue_execute(self->desktop, self->slot, count, lists, list_access(self, internal));
     }
     if (pt_synced)
         *pt_synced = false;
@@ -764,9 +772,9 @@ static u64 submit(ConsoleCommandQueue* self, u32 count, ID3D12CommandList* const
         if (!ready)
             gpu_queue_wait(after_slot, after);
         if (count && !internal)
-            submit_tiles_and_pt(self->desktop, pt_synced, self->pt_epoch);
+            submit_tiles_and_pt(self, pt_synced, self->pt_epoch);
         GpuPtWriter writer(count && !internal ? self->desktop : nullptr);
-        return gpu_queue_execute(self->desktop, self->slot, count, lists);
+        return gpu_queue_execute(self->desktop, self->slot, count, lists, list_access(self, internal));
     }
     op->kind = BACKLOG_EXECUTE;
     op->internal = internal;

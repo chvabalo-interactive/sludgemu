@@ -922,7 +922,7 @@ static void draw_front(Presenter* p) {
     if (SUCCEEDED(hr)) {
         gpu_queue_wait_on(p->queue, f.ready, f.ready_value);
         ID3D12CommandList* lists[1] = {p->list};
-        gpu_queue_execute(p->queue, p->slot, 1, lists);
+        gpu_queue_execute(p->queue, p->slot, 1, lists, GpuListAccess::Texture);
         capture_frame(); // called under the presenter lock
         p->front_shown = true;
     }

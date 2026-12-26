@@ -97,10 +97,15 @@ void gpu_queue_unregister(u32 slot);
 // performance counter at the same time (GetClockCalibration). False without such a queue.
 bool gpu_clock_calibration(u64* gpu, u64* gpu_frequency, u64* cpu);
 u64 gpu_queue_submitted(u32 slot); // returns the submission's number
+// Unknown, mixed and translated-page reads retain the full handoff dependency.
+// Texture work uses independent resources only. Fence-only lists touch
+// coherent memory and do not consume texture mappings.
+enum class GpuListAccess { Title, Texture, FenceOnly };
 // Executes `lists` (none: a submission of nothing) on `queue`, registered in `slot`, and counts the
 // submission before the driver call, so a retire point or handed point taken meanwhile includes it.
 // Returns the submission's number (0 for a queue without a slot, whose work runs uncounted).
-u64 gpu_queue_execute(ID3D12CommandQueue* queue, u32 slot, u32 count, ID3D12CommandList* const* lists);
+u64 gpu_queue_execute(ID3D12CommandQueue* queue, u32 slot, u32 count, ID3D12CommandList* const* lists,
+                      GpuListAccess access = GpuListAccess::Title);
 
 // Work held back from its queue (see the console queue backlog) is numbered when it is held back:
 // gpu_queue_reserve hands out the slot's next number without submitting, and gpu_queue_execute_reserved
@@ -109,7 +114,7 @@ u64 gpu_queue_execute(ID3D12CommandQueue* queue, u32 slot, u32 count, ID3D12Comm
 // signaled first would complete the reserved ones.
 u64 gpu_queue_reserve(u32 slot);
 void gpu_queue_execute_reserved(ID3D12CommandQueue* queue, u32 slot, u64 number, u32 count,
-                                ID3D12CommandList* const* lists);
+                                ID3D12CommandList* const* lists, GpuListAccess access = GpuListAccess::Title);
 
 // The number of the last submission the queue finished.
 u64 gpu_queue_completed(u32 slot);
@@ -135,7 +140,7 @@ ID3D12Fence* gpu_queue_fence(u32 slot);
 // mappings on one queue of ours, the tile queue, which waits for no title work: made on first use, nullptr
 // (logged) if it can't be. UpdateTileMappings is ordered only on the queue that calls it, so work on other
 // queues must wait for it: count each batch of mapping changes with gpu_queue_execute on the tile queue's
-// slot, and every submission with lists on a queue marked with gpu_queue_follow_tiles first waits for the
+// slot, and every potential texture user on a queue marked with gpu_queue_follow_tiles first waits for the
 // tile queue's submissions counted before it. That is decided under the submission lock, so the order is
 // exact: work is either counted before a tile queue submission (and so in every retire point taken after
 // it), or waits for it. A tile freed after the submission unmapping it (gpu_tiles_free) is then reused only
@@ -173,6 +178,9 @@ void gpu_set_name(ID3D12Object* object, const char* format, ...);
 // it had been given when the object was retired.
 void gpu_retire(IUnknown* object);
 void gpu_retire_batch(IUnknown* const* objects, u32 count);
+// Drops only the extra references held by a tile-queue upload, in submission order.
+// The resources' owners still retire their own references against all their consumers.
+void gpu_retire_upload_sources(ID3D12Resource* const* sources, u32 count, u64 submission);
 // Releases objects the caller has proven no queue can still be using (e.g. a pool entry whose last
 // submission completed): queued for the async release thread, with no retire ring and no GPU waits,
 // so it is safe under queue locks. Every object must be non-null.
@@ -192,6 +200,8 @@ bool gpu_retire_point_reached(const GpuRetirePoint& point);
 // aren't in it. Handed work only waits for other handed work (see
 // gpu_fence_wait_covered), so a thread may wait for this point without waiting for anything it would do.
 void gpu_handed_point(GpuRetirePoint* out);
+// Only handed work that may write page-table tiles. Never use for retirement or remapping.
+void gpu_pt_writer_point(GpuRetirePoint* out);
 // Waits until `point` is reached, at most until the absolute GetTickCount64 deadline `deadline_ms`
 // (0: check without blocking).
 GpuWaitResult gpu_retire_point_wait(const GpuRetirePoint& point, u64 deadline_ms);

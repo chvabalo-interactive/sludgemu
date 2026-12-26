@@ -3069,6 +3069,54 @@ static DWORD WINAPI parallel_submitter(void* context) {
     return 0;
 }
 
+extern u32 on_taken_test_upload_holds();
+
+// A stalled title queue must not pin completed upload references. Gate the tile queue
+// independently to prove the upload's own completion is still required.
+static void test_upload_retirement(ID3D12Device* device, ID3D12CommandQueue* queue, u32 slot) {
+    ID3D12CommandQueue* tiles = gpu_tile_queue();
+    ID3D12Fence* gate = nullptr;
+    CHECK(tiles && SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate))));
+    if (!gate)
+        return;
+    u32 tile_slot = gpu_tile_queue_slot();
+    u64 held = gpu_queue_reserve(slot);
+    ID3D12Resource* unrelated = make_default(device, 4096);
+    CHECK(unrelated != nullptr);
+    gpu_retire(unrelated); // blocked head of the all-queue FIFO
+    ID3D12Resource* source = make_default(device, 4096);
+    CHECK(source != nullptr);
+    CHECK(SUCCEEDED(tiles->Wait(gate, 1)));
+    u64 upload = gpu_queue_execute(tiles, tile_slot, 0, nullptr);
+    // More than one collection batch. Each entry owns a separate reference.
+    ID3D12Resource* held_sources[1024];
+    if (source) {
+        for (auto& item : held_sources) {
+            item = source;
+            source->AddRef();
+        }
+        gpu_retire_upload_sources(held_sources, ARRAY_COUNT(held_sources), upload);
+    }
+    gpu_queue_execute(tiles, tile_slot, 0, nullptr);
+    CHECK(on_taken_test_upload_holds() == ARRAY_COUNT(held_sources));
+    CHECK(SUCCEEDED(gate->Signal(1)));
+    gpu_queue_wait(tile_slot, upload);
+    CHECK(SUCCEEDED(tiles->Wait(gate, 2)));
+    u64 next = gpu_queue_execute(tiles, tile_slot, 0, nullptr);
+    if (source)
+        gpu_retire_upload_sources(&source, 1, next);
+    for (u32 i = 0; i < ARRAY_COUNT(held_sources) && on_taken_test_upload_holds() > 1; i++)
+        gpu_queue_execute(tiles, tile_slot, 0, nullptr);
+    CHECK(on_taken_test_upload_holds() == 1);
+    CHECK(SUCCEEDED(gate->Signal(2)));
+    gpu_queue_wait(tile_slot, next);
+    gpu_queue_execute(tiles, tile_slot, 0, nullptr);
+    CHECK(on_taken_test_upload_holds() == 0);
+    CHECK(gpu_queue_completed(slot) < held);
+    gpu_queue_execute_reserved(queue, slot, held, 0, nullptr);
+    gate->Release();
+}
+
 static void run_parallel_submissions(ID3D12Device* device) {
     ParallelSubmitter subs[2] = {};
     bool ready = true;
@@ -3273,6 +3321,25 @@ int main(int argc, char** argv) {
     CHECK(upload != nullptr);
     u64 first_number = gpu_write(allocator, list, queue, slot, a, upload, WRITE_BYTES);
 
+    // A later independent texture copy is handed, but cannot finish. The writer
+    // horizon must still cover the real write, and retirement must cover both.
+    ID3D12Fence* tail_gate = nullptr;
+    CHECK(SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&tail_gate))));
+    Recorder tail = {};
+    CHECK(make_recorder(device, &tail));
+    ID3D12Resource* independent = make_default(device, WRITE_BYTES);
+    CHECK(independent && record_copy(&tail, independent, 0, upload, WRITE_BYTES));
+    CHECK(SUCCEEDED(queue->Wait(tail_gate, 1)));
+    ID3D12CommandList* tail_lists[] = {tail.list};
+    u64 tail_number = gpu_queue_reserve(slot);
+    gpu_queue_execute_reserved(queue, slot, tail_number, 1, tail_lists, GpuListAccess::Texture);
+    u64 counted = gpu_queue_execute(queue, slot, 0, nullptr);
+    GpuRetirePoint writes, handed;
+    gpu_pt_writer_point(&writes);
+    gpu_handed_point(&handed);
+    CHECK(writes.after[slot] == first_number && handed.after[slot] == counted);
+    CHECK(gpu_retire_point_wait(handed, 0) == GpuWaitResult::Timeout);
+
     // A number reserved for work held back but not handed to the queue yet: the CPU access below must
     // not wait for it (only work handed to the queues may have written the page).
     u64 held = gpu_queue_reserve(slot);
@@ -3286,6 +3353,12 @@ int main(int argc, char** argv) {
     CHECK(*(volatile u32*)(base + WRITE_BYTES) == untouched);
     // The wait above proved the first submission; the held-back number is still not on the queue.
     CHECK(gpu_queue_completed(slot) >= first_number);
+    CHECK(gpu_queue_completed(slot) < tail_number);
+    CHECK(SUCCEEDED(tail_gate->Signal(1)));
+    gpu_queue_wait(slot, counted);
+    free_recorder(&tail);
+    independent->Release();
+    tail_gate->Release();
     CHECK(gpu_queue_completed(slot) < held);
 
     // Hand the held-back number over (a submission of nothing) so the next one stays in order.
@@ -3577,6 +3650,7 @@ int main(int argc, char** argv) {
     run_coverage_epochs(device, queue, slot, allocator, list);
     run_device_written_pages(device, queue, slot, allocator, list);
     run_parallel_submissions(device);
+    test_upload_retirement(device, queue, slot);
 
     // The page tables' tiles are the only domain this test allocates, and the class's live/pending
     // split adds up to its used tiles.
