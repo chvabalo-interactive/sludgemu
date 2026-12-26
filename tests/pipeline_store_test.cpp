@@ -312,7 +312,21 @@ void test_pipeline_store() {
     const u64 key_a = 0xA11A, key_b = 0xB22B;
     PipelineOrigin origin;
     CHECK(!pipeline_store_has(key_a));
-    CHECK(make(g.device, da, key_a, &origin) && origin == PIPELINE_COMPILED);
+    {
+        PipelineStoreWrite write;
+        ID3D12PipelineState* first = nullptr;
+        CHECK(SUCCEEDED(pipeline_store_make_compute(g.device, da, key_a, &first, &origin, false, &write)));
+        CHECK(first && origin == PIPELINE_COMPILED && !pipeline_store_has(key_a));
+        // A draw can obtain the exact live object before its owner persists
+        // anything. Both callers can then release it before the write runs.
+        ID3D12PipelineState* second = nullptr;
+        CHECK(SUCCEEDED(pipeline_store_make_compute(g.device, da, key_a, &second, &origin, true)));
+        CHECK(second && second == first && origin == PIPELINE_FROM_STORE && !pipeline_store_has(key_a));
+        if (second)
+            second->Release();
+        if (first)
+            first->Release();
+    }
     CHECK(pipeline_store_has(key_a));
     CHECK(make(g.device, da, key_a, &origin) && origin == PIPELINE_FROM_STORE);
     // Key 0: made, not kept.
@@ -347,9 +361,36 @@ void test_pipeline_store() {
     CHECK(!pipeline_store_prefetch(key_a, replay.digest, create_counted, &replay));
     CHECK(replay.calls == 0);
     replay.digest.parts[0] ^= 1;
+    // A speculative admission refusal releases the claim, not the stored blob.
+    auto decline = [](void*, const D3D12_CACHED_PIPELINE_STATE&, ID3D12PipelineState**) -> HRESULT {
+        return S_FALSE;
+    };
+    CHECK(!pipeline_store_prefetch(key_a, replay.digest, decline, nullptr));
+    CHECK(pipeline_store_has(key_a));
     replay.fail_first = true;
     CHECK(!pipeline_store_prefetch(key_a, replay.digest, create_counted, &replay));
     CHECK(replay.calls == 1);
+    // Demand retries after a speculative failure. While the owner is inside
+    // creation, a second prefetch must return without waiting or compiling.
+    LendMake pending = {g.device, da, replay.digest, CreateEventW(nullptr, TRUE, FALSE, nullptr),
+                        CreateEventW(nullptr, TRUE, FALSE, nullptr), 0};
+    LendWorker demand = {&pending, key_a};
+    HANDLE thread = CreateThread(nullptr, 0, lend_make_worker, &demand, 0, nullptr);
+    if (!thread || !pending.entered || !pending.release || WaitForSingleObject(pending.entered, 30000) != WAIT_OBJECT_0)
+        abort();
+    CHECK(!pipeline_store_prefetch(key_a, replay.digest, create_counted, &replay));
+    CHECK(replay.calls == 1);
+    SetEvent(pending.release);
+    if (WaitForSingleObject(thread, 30000) != WAIT_OBJECT_0)
+        abort();
+    CHECK(pending.calls == 1 && demand.hr == S_OK && demand.pso && demand.origin == PIPELINE_FROM_STORE);
+    if (demand.pso)
+        demand.pso->Release();
+    CloseHandle(thread);
+    CloseHandle(pending.entered);
+    CloseHandle(pending.release);
+    pipeline_store_close();
+    pipeline_store_open(driver);
     CHECK(pipeline_store_prefetch(key_a, replay.digest, create_counted, &replay));
     CHECK(replay.calls == 2);
     CHECK(make(g.device, db, key_b, &origin) && origin == PIPELINE_COMPILED);

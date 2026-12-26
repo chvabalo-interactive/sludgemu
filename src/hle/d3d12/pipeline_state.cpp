@@ -1219,7 +1219,7 @@ static void dump_failed_pso_blob(u64 pso_key, const char* stage, u64 prog_key, c
 
 static ID3D12PipelineState* make_graphics(const ConsolePipelineState* pso, const PipelineOutputs& o,
                                           ID3D12RootSignature* signature, u64 key, HRESULT* result,
-                                          PipelineOrigin* origin) {
+                                          PipelineOrigin* origin, PipelineStoreWrite* write) {
     // Quad sample mask variants draw with the pixel program translated for them (ready before they're built).
     ShaderProgram* psprog = o.quad_mask ? pso->quad_program : pso->programs[1];
     if (o.quad_mask && (!psprog || psprog->state != PROGRAM_READY)) {
@@ -1268,7 +1268,7 @@ static ID3D12PipelineState* make_graphics(const ConsolePipelineState* pso, const
     GraphicsPipelineDesc d;
     graphics_pipeline_describe(*pso->fixed, o, pso->mesh, signature, first, ps, gs, &d);
     ID3D12PipelineState* desktop = nullptr;
-    HRESULT hr = graphics_pipeline_create(d, key, &desktop, origin);
+    HRESULT hr = graphics_pipeline_create(d, key, &desktop, origin, write);
     if (hr == PIPELINE_E_DRIVER_CRASH) {
         LOG_W("d3d12", "driver crashed compiling %s pipeline (%s %016llx ps %016llx); retrying via HLSL/DXC",
               pso->mesh ? "mesh" : "graphics", pso->mesh ? "ms" : "vs",
@@ -1281,7 +1281,7 @@ static ID3D12PipelineState* make_graphics(const ConsolePipelineState* pso, const
             const ShaderBinary& use_first = got_first ? fb_first : first;
             const ShaderBinary* use_ps = got_ps ? &fb_ps : ps;
             graphics_pipeline_describe(*pso->fixed, o, pso->mesh, signature, use_first, use_ps, gs, &d);
-            hr = graphics_pipeline_create(d, key, &desktop, origin);
+            hr = graphics_pipeline_create(d, key, &desktop, origin, write);
             shader_binary_free(&fb_first);
             shader_binary_free(&fb_ps);
         }
@@ -1303,22 +1303,9 @@ static ID3D12PipelineState* make_graphics(const ConsolePipelineState* pso, const
     return desktop;
 }
 
-static ID3D12PipelineState* create_graphics(const ConsolePipelineState* pso, const PipelineOutputs& o,
-                                            ID3D12RootSignature* signature, u64 key, HRESULT* result,
-                                            PipelineOrigin* origin) {
-    ID3D12PipelineState* desktop = make_graphics(pso, o, signature, key, result, origin);
-    return desktop;
-}
-
-static ID3D12PipelineState* create_mesh(const ConsolePipelineState* pso, const PipelineOutputs& o,
-                                        ID3D12RootSignature* signature, u64 key, HRESULT* result,
-                                        PipelineOrigin* origin) {
-    ID3D12PipelineState* desktop = make_graphics(pso, o, signature, key, result, origin);
-    return desktop;
-}
-
 static ID3D12PipelineState* create_compute(const ConsolePipelineState* pso, ID3D12RootSignature* signature,
-                                           u64 key, HRESULT* result, PipelineOrigin* origin, bool cached_only) {
+                                           u64 key, HRESULT* result, PipelineOrigin* origin, bool cached_only,
+                                           PipelineStoreWrite* write) {
     ShaderProgram* program = pso->programs[0];
     const ShaderBinary* csp = shader_program_binary_lock(program);
     if (!csp) {
@@ -1331,14 +1318,14 @@ static ID3D12PipelineState* create_compute(const ConsolePipelineState* pso, ID3D
     d.pRootSignature = signature;
     d.CS = {cs.dxil, cs.dxil_size};
     ID3D12PipelineState* desktop = nullptr;
-    HRESULT hr = pipeline_store_make_compute(g_device, d, key, &desktop, origin, cached_only);
+    HRESULT hr = pipeline_store_make_compute(g_device, d, key, &desktop, origin, cached_only, write);
     if (hr == PIPELINE_E_DRIVER_CRASH && !cached_only) {
         LOG_W("d3d12", "driver crashed compiling compute pipeline (cs %016llx); retrying via HLSL/DXC",
               (unsigned long long)program->key);
         ShaderBinary fallback = {};
         if (shader_program_compile_hlsl(program, &fallback)) {
             d.CS = {fallback.dxil, fallback.dxil_size};
-            hr = pipeline_store_make_compute(g_device, d, key, &desktop, origin);
+            hr = pipeline_store_make_compute(g_device, d, key, &desktop, origin, false, write);
             shader_binary_free(&fallback);
         }
     }
@@ -1656,7 +1643,7 @@ static bool pipeline_kept(const ConsolePipelineState* pso, ID3D12RootSignature* 
 // variant still building meanwhile; a lost device is final.
 static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineVariant* v,
                                             ID3D12RootSignature* signature, ID3DBlob* serialized,
-                                            bool urgent, bool* abandoned) {
+                                            bool urgent, bool* abandoned, PipelineStoreWrite* write) {
     // A program recorded flat after this pipeline was created with its branches: the pipeline store may
     // hold the pipeline made from the flat one, under the same key.
     if (pso->compute && pso->programs[0] && warm_log_is_flat(pso->programs[0]->key)) {
@@ -1745,7 +1732,7 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
                     LOG_I("d3d12", "compute program %016llx (%u KiB DXIL) %s; built flat for this driver",
                           (unsigned long long)branchy->key, (unsigned)(branchy->binary.dxil_size >> 10),
                           isolated_status_text(iso_status));
-                    return compile_variant(pso, v, signature, serialized, urgent, abandoned);
+                    return compile_variant(pso, v, signature, serialized, urgent, abandoned, write);
                 }
                 // A refusal (an error from the driver) is left for the next run to try again: only what
                 // crashes, hangs or runs away with memory is never tried again.
@@ -1800,10 +1787,9 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
             ProfActivityGuard act(scope_name, key);
             if (pso->compute)
                 desktop = create_compute(pso, signature, key, &hr, &origin,
-                                         (large_compute && kept) || helper_made);
+                                         (large_compute && kept) || helper_made, write);
             else
-                desktop = pso->mesh ? create_mesh(pso, v->outputs, signature, key, &hr, &origin)
-                                    : create_graphics(pso, v->outputs, signature, key, &hr, &origin);
+                desktop = make_graphics(pso, v->outputs, signature, key, &hr, &origin, write);
         }
         if (hr == PIPELINE_E_CACHE_MISS) {
             if (admitted)
@@ -2071,11 +2057,18 @@ static ColdCompileJob* cold_unlink_ahead(const PipelineVariant* v) {
     return cur;
 }
 
-static void run_cold_job_claimed(ColdCompileJob* job) {
+// Publish and wake waiters before GetCachedBlob and atomic file replacement.
+// The same worker drains its own write: no unbounded queue or teardown race.
+static void compile_and_publish(ConsolePipelineState* pso, PipelineVariant* v, ID3D12RootSignature* signature,
+                                ID3DBlob* serialized, bool urgent) {
+    PipelineStoreWrite write;
     bool abandoned = false;
-    ID3D12PipelineState* desktop =
-        compile_variant(job->pso, job->variant, job->signature, job->serialized, job->urgent, &abandoned);
-    finish_variant(job->variant, desktop, job->signature, abandoned);
+    ID3D12PipelineState* desktop = compile_variant(pso, v, signature, serialized, urgent, &abandoned, &write);
+    finish_variant(v, desktop, signature, abandoned);
+}
+
+static void run_cold_job_claimed(ColdCompileJob* job) {
+    compile_and_publish(job->pso, job->variant, job->signature, job->serialized, job->urgent);
     if (job->remember && job->variant->state == VARIANT_READY)
         remember_variant(job->pso, job->variant->outputs);
     if (job->count_ahead)
@@ -2158,11 +2151,7 @@ static void prefetch_recipe(u32 index) {
         GraphicsPipelineDesc desc;
         if (graphics_pipeline_describe(r.fixed, r.outputs, (r.flags & RECIPE_MESH) != 0, rs, first,
                                        r.programs[1] ? &pixel : nullptr, nullptr, &desc)) {
-            u64 reserve = pipeline_compile_reserve(false, first.dxil_size + pixel.dxil_size);
-            if (pipeline_compile_try_background(reserve)) {
-                ready = graphics_pipeline_prefetch(desc, key);
-                pipeline_compile_end(reserve);
-            }
+            ready = graphics_pipeline_prefetch(desc, key);
         }
     }
     shader_binary_free(&pixel);
@@ -2424,9 +2413,7 @@ static void build_variant(ConsolePipelineState* pso, PipelineVariant* v, bool ur
         }
         free(cjob);
     }
-    bool abandoned = false;
-    ID3D12PipelineState* desktop = compile_variant(pso, v, signature, serialized, urgent, &abandoned);
-    finish_variant(v, desktop, signature, abandoned);
+    compile_and_publish(pso, v, signature, serialized, urgent);
     if (remember && v->state == VARIANT_READY)
         remember_variant(pso, v->outputs);
     if (count_ahead)

@@ -638,6 +638,14 @@ static void keep(u64 key, const PipelineDigest& digest, ID3D12PipelineState* pso
         append_index(key, digest.parts);
 }
 
+PipelineStoreWrite::~PipelineStoreWrite() {
+    if (!pso)
+        return;
+    if (key)
+        keep(key, digest, pso);
+    pso->Release();
+}
+
 // Names the parts of a kept description that differ from `now` (a few times).
 static void report_other_description(u64 key, const u64* kept, const PipelineDigest& now) {
     if (InterlockedIncrement(&g_store.other_descriptions) > 8)
@@ -798,6 +806,8 @@ static ID3D12PipelineState* pipeline_build_begin(PipelineBuild* b, const u64* pa
             g_builds = b;
             break;
         }
+        if (prefetch)
+            break; // An existing owner is already preparing it. Never join as a speculative waiter.
         owner->contended = true;
         pipeline_build_lend_priority(owner);
         SleepConditionVariableSRW(&g_build_done, &g_live_lock, INFINITE, 0);
@@ -842,7 +852,8 @@ static void live_pso_reset() {
 static HRESULT make_uncached(u64 key, const PipelineDigest& digest,
                              HRESULT (*create)(void* context, const D3D12_CACHED_PIPELINE_STATE& cached,
                                                ID3D12PipelineState** out),
-                             void* context, ID3D12PipelineState** out, PipelineOrigin* origin) {
+                             void* context, ID3D12PipelineState** out, PipelineOrigin* origin,
+                             PipelineStoreWrite* write) {
     *out = nullptr;
     *origin = PIPELINE_COMPILED;
     // Separate actual creation from DXIL reload, blob I/O, digest checks and live-object hits.
@@ -924,22 +935,32 @@ static HRESULT make_uncached(u64 key, const PipelineDigest& digest,
     }
     D3D12_CACHED_PIPELINE_STATE none = {};
     HRESULT hr = make(none, PROF_PSO_DRIVER_COLD);
-    if (SUCCEEDED(hr) && key && g_store.open)
-        keep(key, digest, *out);
+    if (SUCCEEDED(hr) && key && g_store.open) {
+        if (write) {
+            (*out)->AddRef();
+            write->pso = *out;
+            write->key = key;
+            memcpy(write->digest.parts, digest.parts, sizeof(digest.parts));
+            write->digest.names = nullptr;
+        } else {
+            keep(key, digest, *out);
+        }
+    }
     return hr;
 }
 
 HRESULT pipeline_store_make(u64 key, const PipelineDigest& digest,
                             HRESULT (*create)(void* context, const D3D12_CACHED_PIPELINE_STATE& cached,
                                               ID3D12PipelineState** out),
-                            void* context, ID3D12PipelineState** out, PipelineOrigin* origin) {
+                            void* context, ID3D12PipelineState** out, PipelineOrigin* origin,
+                            PipelineStoreWrite* write) {
     PipelineBuild build;
     if (ID3D12PipelineState* live = pipeline_build_begin(&build, digest.parts, key != 0)) {
         *out = live;
         *origin = PIPELINE_FROM_STORE;
         return S_OK;
     }
-    HRESULT hr = make_uncached(key, digest, create, context, out, origin);
+    HRESULT hr = make_uncached(key, digest, create, context, out, origin, write);
     pipeline_build_end(&build, SUCCEEDED(hr) ? *out : nullptr);
     return hr;
 }
@@ -958,11 +979,15 @@ bool pipeline_store_prefetch(u64 key, const PipelineDigest& digest,
     }
     PipelineBuild build;
     ID3D12PipelineState* pso = pipeline_build_begin(&build, parts, true, true);
-    if (!pso) {
+    if (build.parts) {
         HRESULT hr = create(context, {blob, size}, &pso);
-        pipeline_build_end(&build, SUCCEEDED(hr) ? pso : nullptr, true);
-        if (FAILED(hr))
-            LOG_W_ONCE("gpu", "pipeline prefetch refused (0x%08lx); demand will build normally", (unsigned long)hr);
+        pipeline_build_end(&build, hr == S_OK ? pso : nullptr, true);
+        if (hr != S_OK) {
+            if (FAILED(hr))
+                LOG_W_ONCE("gpu", "pipeline prefetch refused (0x%08lx); demand will build normally", (unsigned long)hr);
+            free(blob);
+            return false;
+        }
     }
     free(blob);
     if (!pso)
@@ -1034,8 +1059,8 @@ bool pipeline_store_has_compute(const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc, u
 
 HRESULT pipeline_store_make_compute(ID3D12Device* device, const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc,
                                     u64 key, ID3D12PipelineState** out, PipelineOrigin* origin,
-                                    bool cached_only) {
+                                    bool cached_only, PipelineStoreWrite* write) {
     PipelineDigest digest = compute_digest(desc);
     ComputeMake m = {device, desc, cached_only};
-    return pipeline_store_make(key, digest, create_compute, &m, out, origin);
+    return pipeline_store_make(key, digest, create_compute, &m, out, origin, write);
 }

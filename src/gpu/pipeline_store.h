@@ -91,16 +91,34 @@ enum PipelineOrigin : u8 {
 // around Create*PipelineState so callers can fall back to compiling through HLSL/DXC).
 #define PIPELINE_E_DRIVER_CRASH ((HRESULT)0xE0534C44L)
 
+// One worker-local write. Keep the driver object alive independently of a draw
+// (or a guess releasing it), never retain borrowed shader or signature bytes.
+// Destroy after publishing the variant, before leaving the store's lifetime.
+struct PipelineStoreWrite {
+    PipelineStoreWrite() = default;
+    PipelineStoreWrite(const PipelineStoreWrite&) = delete;
+    PipelineStoreWrite& operator=(const PipelineStoreWrite&) = delete;
+    ~PipelineStoreWrite();
+
+    ID3D12PipelineState* pso = nullptr;
+    u64 key = 0; // zero cancels a rejected mesh blob
+    PipelineDigest digest;
+};
+
 // Makes a pipeline with `create(context, cached)`, which creates it from its description (`digest`) with
 // `cached` as its cached blob (empty: compile): first from the blob kept for `key` (0: none), then without,
 // keeping the blob of a pipeline compiled. Returns what the last create returned.
+// With a fresh `write`, persistence runs at the end of its scope instead of synchronously.
 HRESULT pipeline_store_make(u64 key, const PipelineDigest& digest,
                             HRESULT (*create)(void* context, const D3D12_CACHED_PIPELINE_STATE& cached,
                                               ID3D12PipelineState** out),
-                            void* context, ID3D12PipelineState** out, PipelineOrigin* origin);
+                            void* context, ID3D12PipelineState** out, PipelineOrigin* origin,
+                            PipelineStoreWrite* write = nullptr);
 
 // Prepare a previously drawn description before the title creates it. Only a verified
 // matching blob may enter the driver; failure never poisons a later demand build.
+// An existing builder is not waited on. The owner callback may decline admission
+// with S_FALSE and no object; only S_OK publishes a new pipeline.
 bool pipeline_store_prefetch(u64 key, const PipelineDigest& digest,
                              HRESULT (*create)(void*, const D3D12_CACHED_PIPELINE_STATE&, ID3D12PipelineState**),
                              void* context);
@@ -110,7 +128,7 @@ bool pipeline_store_prefetch(u64 key, const PipelineDigest& digest,
 #define PIPELINE_E_CACHE_MISS ((HRESULT)0xE0534C45L)
 HRESULT pipeline_store_make_compute(ID3D12Device* device, const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc,
                                     u64 key, ID3D12PipelineState** out, PipelineOrigin* origin,
-                                    bool cached_only = false);
+                                    bool cached_only = false, PipelineStoreWrite* write = nullptr);
 
 // Pipelines kept, and their bytes, since the store was opened (for reports).
 void pipeline_store_usage(u32* count, u64* bytes);
