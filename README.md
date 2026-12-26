@@ -2,13 +2,15 @@
 
 <img src="docs/images/logo.png" alt="sludgemu" width="200">
 
-### Xbox Series X|S compatibility layer for Windows
+### Xbox One and Xbox Series X|S compatibility layer for Windows
 
 [Getting started](#getting-started) · [Building from source](#building-from-source) · [Documentation](#documentation) · [Contributing](#contributing)
 
 </div>
 
-sludgemu runs Xbox Series X|S code directly on an x64 CPU. It reimplements console APIs on Windows and translates graphics commands and shaders to Direct3D 12.
+sludgemu runs Xbox One (Durango) and Xbox Series X|S code directly on an x64 CPU. It reimplements console APIs on Windows and translates graphics commands and shaders to Direct3D 12.
+
+**Xbox One support is experimental.** sludgemu automatically selects the Xbox One X profile for detected Xbox One titles. It does not emulate the ESRAM found in the original Xbox One and Xbox One S.
 
 > [!WARNING]
 > **Early development.** No titles are currently considered playable. A title may start but still hang, crash or render incorrectly.
@@ -93,4 +95,4 @@ Do not post or link to title files, keys or GDK material. Crash dumps and graphi
 
 sludgemu is licensed under the [GNU GPL v3.0 or later](LICENSE). The XMA decoder is derived from [FFmpeg](https://ffmpeg.org/) (LGPL-2.1-or-later). See the [runtime](THIRD_PARTY.md) and [launcher](launcher/THIRD_PARTY_LAUNCHER.md) third-party notices.
 
-Xbox, Xbox Series X|S, DirectX, and DirectStorage are trademarks of Microsoft Corporation. AMD and FidelityFX are trademarks of Advanced Micro Devices, Inc. sludgemu is not affiliated with or endorsed by Microsoft or AMD.
+Xbox, Xbox One, Xbox Series X|S, DirectX, and DirectStorage are trademarks of Microsoft Corporation. AMD and FidelityFX are trademarks of Advanced Micro Devices, Inc. sludgemu is not affiliated with or endorsed by Microsoft or AMD.
