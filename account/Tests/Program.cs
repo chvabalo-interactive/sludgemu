@@ -22,7 +22,9 @@ using (var listener = new TcpListener(IPAddress.Loopback, 0)) {
     var result = OAuth.Listen(listener, host, "nonce", deadline.Token);
     using var browser = new HttpClient(new HttpClientHandler { UseProxy = false });
     foreach (var (header, state, expected) in new[] { ("bad.invalid", "nonce", 400), (host, "wrong", 400), (host, "nonce", 200) }) {
-        using var request = new HttpRequestMessage(HttpMethod.Get, $"http://{host}/?code=a%2Bb%3D&state={state}");
+        // Connect to the listener's actual IPv4 endpoint, not a possibly IPv6-first
+        // localhost lookup. The HTTP Host header under test remains independent.
+        using var request = new HttpRequestMessage(HttpMethod.Get, $"http://{listener.LocalEndpoint}/?code=a%2Bb%3D&state={state}");
         request.Headers.Host = header;
         using var response = await browser.SendAsync(request, deadline.Token);
         Check((int)response.StatusCode == expected && response.Headers.CacheControl?.NoStore == true, "loopback headers");
