@@ -15,6 +15,8 @@
 // for the next run. Helper crashes, hangs
 // and runaway compiles are isolated; a normal driver refusal is recorded as such, so later warm-ups skip
 // it for that driver while the title's process stays free to make it on demand.
+// After the last device reopen, remaining time goes to creating costly recorded pipelines on the
+// title device itself. Admission and live retention are memory bounded even for --warm-all-pipelines.
 //
 // Progress shows in a small window of ours ("<title> - translating shaders 12/80", then "<title> -
 // preparing shaders 123/890"), from a second into the warm-up on (quick ones show nothing); closing it
@@ -28,3 +30,9 @@
 // on its first D3D12 call). Returns once it is done. `everything`: makes all the undrawn
 // graphics recipes, and lets nothing wait for the next run. What is made when its window is closed is kept.
 void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path, bool everything);
+
+// After the last device reopen, startup hands its unstarted and admission-deferred
+// requests to the cold queue. Without startup preparation the queue gets the entire plan.
+enum class ReplayResult;
+u32 pipeline_replay_remaining();
+ReplayResult pipeline_replay_next(u32 index);

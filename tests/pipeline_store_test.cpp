@@ -376,21 +376,21 @@ void test_pipeline_store() {
     replay.device = g.device;
     replay.desc = da;
     memcpy(replay.digest.parts, digest_a, sizeof(digest_a));
-    CHECK(!pipeline_store_prefetch(key_a, replay.digest, create_counted, &replay));
+    CHECK(pipeline_store_prefetch(key_a, replay.digest, create_counted, &replay) == ReplayResult::Unavailable);
     CHECK(replay.calls == 0);
     pipeline_store_open(driver);
     replay.digest.parts[0] ^= 1;
-    CHECK(!pipeline_store_prefetch(key_a, replay.digest, create_counted, &replay));
+    CHECK(pipeline_store_prefetch(key_a, replay.digest, create_counted, &replay) == ReplayResult::Unavailable);
     CHECK(replay.calls == 0);
     replay.digest.parts[0] ^= 1;
     // A speculative admission refusal releases the claim, not the stored blob.
     auto decline = [](void*, const D3D12_CACHED_PIPELINE_STATE&, ID3D12PipelineState**) -> HRESULT {
         return S_FALSE;
     };
-    CHECK(!pipeline_store_prefetch(key_a, replay.digest, decline, nullptr));
+    CHECK(pipeline_store_prefetch(key_a, replay.digest, decline, nullptr) == ReplayResult::Deferred);
     CHECK(pipeline_store_has(key_a));
     replay.fail_first = true;
-    CHECK(!pipeline_store_prefetch(key_a, replay.digest, create_counted, &replay));
+    CHECK(pipeline_store_prefetch(key_a, replay.digest, create_counted, &replay) == ReplayResult::Unavailable);
     CHECK(replay.calls == 1);
     // Demand retries after a speculative failure. While the owner is inside
     // creation, a second prefetch must return without waiting or compiling.
@@ -400,7 +400,7 @@ void test_pipeline_store() {
     HANDLE thread = CreateThread(nullptr, 0, lend_make_worker, &demand, 0, nullptr);
     if (!thread || !pending.entered || !pending.release || WaitForSingleObject(pending.entered, 30000) != WAIT_OBJECT_0)
         abort();
-    CHECK(!pipeline_store_prefetch(key_a, replay.digest, create_counted, &replay));
+    CHECK(pipeline_store_prefetch(key_a, replay.digest, create_counted, &replay) == ReplayResult::Unavailable);
     CHECK(replay.calls == 1);
     SetEvent(pending.release);
     if (WaitForSingleObject(thread, 30000) != WAIT_OBJECT_0)
@@ -413,14 +413,38 @@ void test_pipeline_store() {
     CloseHandle(pending.release);
     pipeline_store_close();
     pipeline_store_open(driver);
-    CHECK(pipeline_store_prefetch(key_a, replay.digest, create_counted, &replay));
+    // A verified alias is usable even when the requested identity has no file.
+    CHECK(pipeline_store_prefetch(0xdead, replay.digest, create_counted, &replay, 5000) == ReplayResult::Ready);
+    CHECK(pipeline_store_live_candidate(0xdead));
+    CHECK(!pipeline_store_live_compute(db)); // same root, different shader
+    pipeline_store_bound_live(1); // only one slot: an unrelated cheap build must not evict this one
+    CHECK(!pipeline_live_has_room());
     CHECK(replay.calls == 2);
     CHECK(make(g.device, db, key_b, &origin) && origin == PIPELINE_COMPILED);
     ID3D12PipelineState* consumed = nullptr;
     CHECK(SUCCEEDED(pipeline_store_make(key_a, replay.digest, create_counted, &replay, &consumed, &origin)));
+    ID3D12PipelineState* exact = pipeline_store_live_compute(da);
+    CHECK(consumed && exact == consumed && replay.calls == 2);
+    CHECK(pipeline_live_has_room()); // the next preparation can reuse this consumed slot
+    if (exact)
+        exact->Release();
+    if (consumed)
+        consumed->Release();
+    // Consuming a costly replay must not turn the next insertion into an eviction.
+    D3D12_COMPUTE_PIPELINE_STATE_DESC other = da;
+    PipelineDigest distinct = replay.digest;
+    distinct.parts[1] = 77;
+    ID3D12PipelineState* extra = nullptr;
+    ConcurrentMake insert = {g.device, other, distinct};
+    CHECK(SUCCEEDED(pipeline_store_make(0x777, distinct, create_counted, &insert, &extra, &origin)));
+    if (extra)
+        extra->Release();
+    consumed = nullptr;
+    CHECK(SUCCEEDED(pipeline_store_make(key_a, replay.digest, create_counted, &replay, &consumed, &origin)));
     CHECK(consumed && replay.calls == 2);
     if (consumed)
         consumed->Release();
+    pipeline_store_drop(0x777);
     pipeline_store_drop(key_b);
     pipeline_store_close();
     pipeline_store_open(driver);
@@ -539,16 +563,15 @@ void test_pipeline_store() {
                 ID3D12PipelineState *pso1 = nullptr, *pso2 = nullptr, *pso3 = nullptr;
                 PipelineOrigin o1 = PIPELINE_COMPILED, o2 = PIPELINE_COMPILED, o3 = PIPELINE_COMPILED;
                 HRESULT hr1 = graphics_pipeline_create(*mesh_desc, key_m, &pso1, &o1);
+                pipeline_store_close();
+                pipeline_store_open(driver); // exercise the actual mesh blob, not a live hit
                 HRESULT hr2 = graphics_pipeline_create(*mesh_desc, key_m, &pso2, &o2);
                 CHECK(SUCCEEDED(hr1) && pso1 && o1 == PIPELINE_COMPILED);
                 CHECK(SUCCEEDED(hr2) && pso2);
                 HRESULT hr3 = graphics_pipeline_create(*mesh_desc, key_m, &pso3, &o3);
                 CHECK(SUCCEEDED(hr3) && pso3);
-                if (graphics_pipeline_mesh_cached()) {
-                    CHECK(o2 == PIPELINE_FROM_STORE && o3 == PIPELINE_FROM_STORE);
-                } else {
-                    CHECK(!pipeline_store_has(key_m) && o3 == PIPELINE_COMPILED);
-                }
+                CHECK(o2 == PIPELINE_FROM_STORE || o2 == PIPELINE_REFUSED);
+                CHECK(o3 == PIPELINE_FROM_STORE && pso3 == pso2 && pipeline_store_has(key_m));
                 if (pso1)
                     pso1->Release();
                 if (pso2)

@@ -774,8 +774,15 @@ static void test_recipes() {
     rect.outputs.rect_list = 1;
     book_merge_recipe(&replay, rect);
     book_merge_recipe(&replay, recipe(11, 10, 111, 211, 28, 10));
-    CHECK(book_replay_order(&replay, order, 2) == 2 && order[0] == 1 && order[1] == 0);
-    CHECK(book_replay_order(&replay, order, 8) == 3 && order[2] == 4);
+    book_merge(&replay, entry(12, 10, 112, BOOK_DISPATCHED, 5000));
+    book_merge(&replay, entry(13, 10, 113, 0, 20000)); // never dispatched
+    book_merge_recipe(&replay, recipe(14, 10, 114, 214, 28, 750));
+    BookReplay plan[8];
+    CHECK(book_replay_order(&replay, plan, 0) == 0);
+    CHECK(book_replay_order(&replay, plan, 2) == 2 && !plan[0].compute && plan[0].index == 5 &&
+          !plan[1].compute && plan[1].index == 1);
+    CHECK(book_replay_order(&replay, plan, 8) == 6 && plan[2].compute && plan[2].index == 0 &&
+          plan[3].index == 0 && plan[4].index == 4 && plan[5].driver_ms == 750);
     book_free(&replay);
 
     // Carried with compute entries: re-encoded whole for a new generation, `keep` checking both programs,

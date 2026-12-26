@@ -242,9 +242,6 @@ void graphics_pipeline_digest(const GraphicsPipelineDesc& desc, PipelineDigest* 
 HRESULT graphics_pipeline_create(const GraphicsPipelineDesc& desc, u64 key, ID3D12PipelineState** out,
                                  PipelineOrigin* origin, PipelineStoreWrite* write = nullptr);
 // Stage a previous draw's verified driver blob for the first matching description.
-bool graphics_pipeline_prefetch(const GraphicsPipelineDesc& desc, u64 key);
+ReplayResult graphics_pipeline_prefetch(const GraphicsPipelineDesc& desc, u64 key, u32 driver_ms);
 // The same without the pipeline store: nothing kept is used, nor is what it makes kept.
 HRESULT graphics_pipeline_compile(const GraphicsPipelineDesc& desc, ID3D12PipelineState** out);
-
-// False once the current device's driver refuses a mesh pipeline's cached blob with E_INVALIDARG.
-bool graphics_pipeline_mesh_cached();

@@ -177,7 +177,14 @@ dispatched compute pipelines, then compute pipelines that were only created and
 graphics pipelines created next to drawn ones. Past the dispatched ones it stops
 after three minutes, and the next launch goes on.
 **Translating shaders** rebuilds shaders from cached title code. **Preparing
-shaders** compiles pipelines to populate the driver's cache. If the driver rejects a recorded pipeline during preparation,
+shaders** populates the driver's cache, then uses the remaining preparation time
+for previously drawn or dispatched pipelines that took longest to create. Even
+loading a cached pipeline can take seconds. SludgeMu keeps a limited set of
+these objects ready for reuse. Startup stops adding batches when process memory
+has grown by the compiler budget. Retention falls as free RAM or commit runs low.
+During play, background workers continue unfinished requests as the title
+uses prepared pipelines and memory becomes available.
+If the driver rejects a recorded pipeline during helper preparation,
 later launches with the same driver and shader generation leave it to the title
 to create on demand. Use `--no-warm-pipelines` to skip preparation at startup
 and compile on demand instead.
@@ -185,12 +192,11 @@ and compile on demand instead.
 A pipeline that no earlier run used is compiled when the title first needs it,
 which can freeze the picture for several seconds. To avoid that, launch once with
 `--warm-all-pipelines` after a session that reached gameplay. Without a time limit,
-it prepares all of these, and one graphics pipeline for each large shader: drivers
-keep compiled shaders, and make other pipelines of the same ones in milliseconds. For 5,500 graphics pipelines that took
-17 minutes on a laptop and 3 GB in the driver's shader cache, once per driver and
-shader generation. Launching with the option again checks that the driver still has
-them all, in under a minute, and makes what it lost. Close the window to stop: what
-is done is kept, and a later launch with the option goes on with the rest.
+it processes all recorded pipelines, including representative graphics pipelines
+for large shaders. This can take many minutes even on a repeat launch: drivers
+can discard compiled shaders, so the option recreates stored graphics pipelines
+too. It does not keep every object in memory or cover unrecorded variants.
+Close the window to stop. Completed disk cache entries carry over to later runs.
 
 ## Output locations
 

@@ -7,6 +7,7 @@
 
 #include "common/log.h"
 #include "common/profile.h"
+#include "gpu/pipeline_admission.h"
 #include "gpu/shader_cache.h"
 #include "gpu/shader_schedule.h"
 
@@ -806,82 +807,172 @@ static void report_other_description(u64 key, const u64* kept, const PipelineDig
           (unsigned long long)key, names);
 }
 
-// Live pipeline-object cache, by description digest: a pipeline made once in this process is handed
-// out again (AddRef) instead of creating a fresh driver object from its blob on every request. It never
-// keeps a consumed pipeline alive by itself: only prefetched entries awaiting their first
-// consumer survive collection without another reference. Full of pipelines in use, an entry gives way
-// (dropping our reference only: their users keep them).
+// Use the host's compiler working-set budget as the ceiling. Snapshot the plan against
+// total RAM, not transient free memory; admission can defer it while the host is busy.
+static u64 live_budget() {
+    static const u64 budget = []() -> u64 {
+        MEMORYSTATUSEX m = {sizeof(m)};
+        return GlobalMemoryStatusEx(&m) ? shader_schedule_for(0, m.ullTotalPhys).compile_budget : 0;
+    }();
+    return budget;
+}
+
+u32 pipeline_live_capacity() {
+    return (u32)(live_budget() / MiB(1));
+}
+
+static u32 live_room() {
+    MEMORYSTATUSEX m = {sizeof(m)};
+    return GlobalMemoryStatusEx(&m) ? pipeline_retention_slots(live_budget(), m.ullAvailPageFile, m.ullAvailPhys) : 0;
+}
+
 struct LivePso {
+    u64 key;
     u64 parts[PIPELINE_DIGEST_PARTS];
     ID3D12PipelineState* pso;
+    u32 driver_ms;
     volatile LONG pending;
 };
 static SRWLOCK g_live_lock = SRWLOCK_INIT;
 static LivePso* g_live;
-static u32 g_live_count;
-static u32 g_live_cursor;
+static u32 g_live_count, g_live_cursor;
+static bool g_live_runtime;
+static u32 g_live_bound;
 
-// g_live_lock held, shared (lookups) or exclusive (the claim on a missing description).
+void pipeline_store_bound_live(u32 slots) {
+    AcquireSRWLockExclusive(&g_live_lock);
+    g_live_bound = slots;
+    ReleaseSRWLockExclusive(&g_live_lock);
+}
+
+// A full set of unconsumed requests is backpressure, not a reason to run the
+// driver and discard its result. Only a demand hit or a trim opens a slot.
+bool pipeline_live_has_room() {
+    u32 room = live_room();
+    if (!room)
+        return false;
+    AcquireSRWLockShared(&g_live_lock);
+    if (g_live_bound && room > g_live_bound)
+        room = g_live_bound;
+    bool fits = g_live_count < room;
+    if (g_live_count == room) {
+        for (u32 i = 0; i < g_live_count; i++) {
+            if (!g_live[i].pending) {
+                fits = true;
+                break;
+            }
+        }
+    }
+    ReleaseSRWLockShared(&g_live_lock);
+    return fits;
+}
+
+// The caller takes its own reference before an eviction can release the cache's.
 static ID3D12PipelineState* live_pso_find_locked(const u64* parts, bool prefetch) {
-    ID3D12PipelineState* found = nullptr;
     for (u32 i = 0; i != g_live_count; i++) {
-        if (memcmp(g_live[i].parts, parts, sizeof(u64[PIPELINE_DIGEST_PARTS])) == 0) {
-            found = g_live[i].pso;
-            if (!prefetch && g_live[i].pending)
-                InterlockedExchange(&g_live[i].pending, 0);
+        LivePso& e = g_live[i];
+        if (!memcmp(e.parts, parts, sizeof(e.parts))) {
+            if (!prefetch && e.pending)
+                InterlockedExchange(&e.pending, 0);
+            e.pso->AddRef();
+            return e.pso;
+        }
+    }
+    return nullptr;
+}
+
+bool pipeline_store_live_candidate(u64 key) {
+    AcquireSRWLockShared(&g_live_lock);
+    bool found = false;
+    for (u32 i = 0; i < g_live_count; i++) {
+        if (g_live[i].key == key) {
+            found = true;
             break;
         }
     }
-    if (found)
-        found->AddRef();
+    ReleaseSRWLockShared(&g_live_lock);
     return found;
 }
 
-// Only the owner of the missing description can publish it.
-static void live_pso_insert_locked(const u64* parts, ID3D12PipelineState* pso, bool prefetch) {
-    if (!g_live)
-        g_live = (LivePso*)malloc(LIVE_PSO_MAX * sizeof(LivePso));
-    if (!g_live)
-        return;
-    // References come only through the cache while it is held exclusively, so a count of one (ours)
-    // can't grow meanwhile.
-    u32 kept = 0;
-    for (u32 i = 0; i != g_live_count; i++) {
-        if (g_live[i].pending) {
-            g_live[kept++] = g_live[i];
-            continue;
-        }
-        ID3D12PipelineState* p = g_live[i].pso;
-        p->AddRef();
-        if (p->Release() == 1) {
-            p->Release();
-            continue;
-        }
-        g_live[kept++] = g_live[i];
+ID3D12PipelineState* pipeline_store_live(const PipelineDigest& digest) {
+    AcquireSRWLockShared(&g_live_lock);
+    ID3D12PipelineState* live = live_pso_find_locked(digest.parts, false);
+    ReleaseSRWLockShared(&g_live_lock);
+    return live;
+}
+
+// Keep unconsumed preparations first, then costly creations. Rotate ties. Do not query
+// COM reference counts: an external owner's last release needn't coincide with a cache miss.
+static u32 live_victim() {
+    u32 best = g_live_cursor % g_live_count;
+    for (u32 n = 1; n < g_live_count; n++) {
+        if (!g_live[best].pending && g_live[best].driver_ms < PIPELINE_SLOW_MS)
+            break;
+        u32 i = (g_live_cursor + n) % g_live_count;
+        if (g_live[i].pending < g_live[best].pending ||
+            (g_live[i].pending == g_live[best].pending && g_live[i].driver_ms < g_live[best].driver_ms))
+            best = i;
     }
-    if (kept != g_live_count) {
-        g_live_count = kept;
-        g_live_cursor = 0;
-    }
-    u32 slot;
-    if (g_live_count == LIVE_PSO_MAX) {
-        // Replacing an index entry for an already owned PSO does not lose
-        // the PSO. A pending one would have to be made again at first draw.
-        u32 scanned = 0;
-        while (scanned < LIVE_PSO_MAX && g_live[g_live_cursor].pending) {
-            g_live_cursor = (g_live_cursor + 1) % LIVE_PSO_MAX;
-            scanned++;
+    g_live_cursor = best + 1;
+    return best;
+}
+
+// Title streaming can use the remaining physical headroom after the last pipeline request.
+// Shed surplus references on the existing shader sweep, never a mass driver release on a draw.
+void pipeline_store_trim_live() {
+    u32 room = live_room();
+    u32 released = 0;
+    for (;;) {
+        AcquireSRWLockExclusive(&g_live_lock);
+        if (g_live_count <= room) {
+            ReleaseSRWLockExclusive(&g_live_lock);
+            break;
         }
-        slot = g_live_cursor;
-        g_live_cursor = (g_live_cursor + 1) % LIVE_PSO_MAX;
-        g_live[slot].pso->Release();
+        u32 slot = live_victim();
+        ID3D12PipelineState* retired = g_live[slot].pso;
+        g_live[slot] = g_live[--g_live_count];
+        ReleaseSRWLockExclusive(&g_live_lock);
+        retired->Release();
+        released++;
+    }
+    if (released)
+        LOG_I("gpu", "pipeline retention: released %u cache references under memory pressure", released);
+}
+
+static bool live_pso_insert_locked(u64 key, const u64* parts, ID3D12PipelineState* pso, bool prefetch,
+                                   u32 ms, u32 room, ID3D12PipelineState** retired) {
+    // Helpers do not run the writer or replay. They need single-flight publication, not a
+    // growing set of objects that cannot be used by the title's device.
+    if (!g_live) {
+        u32 capacity = pipeline_live_capacity();
+        g_live = (LivePso*)malloc((capacity ? capacity : 1) * sizeof(LivePso));
+        if (!g_live)
+            return false;
+    }
+    g_live_runtime |= prefetch || g_writer.limit != 0;
+    u32 limit = g_live_runtime ? room : 1;
+    if (g_live_bound && limit > g_live_bound)
+        limit = g_live_bound;
+    if (!limit)
+        return false;
+    u32 slot = g_live_count;
+    if (slot >= limit) {
+        slot = live_victim();
+        const LivePso& victim = g_live[slot];
+        if (g_live_runtime && ((victim.pending && !prefetch) ||
+            (victim.pending == prefetch && victim.driver_ms >= PIPELINE_SLOW_MS && victim.driver_ms > ms)))
+            return false;
+        *retired = victim.pso;
     } else {
-        slot = g_live_count++;
+        g_live_count++;
     }
-    memcpy(g_live[slot].parts, parts, sizeof(u64[PIPELINE_DIGEST_PARTS]));
+    g_live[slot].key = key;
+    memcpy(g_live[slot].parts, parts, sizeof(g_live[slot].parts));
     pso->AddRef();
     g_live[slot].pso = pso;
+    g_live[slot].driver_ms = ms;
     g_live[slot].pending = prefetch;
+    return true;
 }
 
 // A desktop description being created right now. Distinct console keys can reach the same description on
@@ -892,13 +983,19 @@ static void live_pso_insert_locked(const u64* parts, ID3D12PipelineState* pso, b
 // A waiter is never slower than compiling the description itself: the owner started first, and a waiter
 // on a thread of higher priority (a queue's front compiles on a thread-pool thread, the workers run below
 // normal) lends the owner its priority until the owner is done, so the title's threads can't starve it.
+struct PipelineWaiter {
+    PipelineWaiter* next;
+    ID3D12PipelineState* result;
+    bool done;
+};
+
 struct PipelineBuild {
     const u64* parts; // the description; null when this make claimed none
     PipelineBuild* next;
     DWORD thread;     // the owner's
     int priority;     // the owner's thread priority when it claimed
     int lent;         // the highest priority a waiter lent it (== priority: none)
-    bool contended;
+    PipelineWaiter* waiters;
 };
 
 static PipelineBuild* g_builds;
@@ -947,9 +1044,15 @@ static ID3D12PipelineState* pipeline_build_begin(PipelineBuild* b, const u64* pa
         }
         if (prefetch)
             break; // An existing owner is already preparing it. Never join as a speculative waiter.
-        owner->contended = true;
+        PipelineWaiter waiter = {owner->waiters};
+        owner->waiters = &waiter;
         pipeline_build_lend_priority(owner);
-        SleepConditionVariableSRW(&g_build_done, &g_live_lock, INFINITE, 0);
+        while (!waiter.done)
+            SleepConditionVariableSRW(&g_build_done, &g_live_lock, INFINITE, 0);
+        if (waiter.result) {
+            live = waiter.result;
+            break;
+        }
     }
     ReleaseSRWLockExclusive(&g_live_lock);
     return live;
@@ -957,22 +1060,35 @@ static ID3D12PipelineState* pipeline_build_begin(PipelineBuild* b, const u64* pa
 
 // Ends the claim of pipeline_build_begin, if it made one: publishes `result` (nullptr: the make failed)
 // before waking the waiters, and gives back any priority they lent.
-static void pipeline_build_end(PipelineBuild* b, ID3D12PipelineState* result, bool prefetch = false) {
+static bool pipeline_build_end(PipelineBuild* b, u64 key, ID3D12PipelineState* result, bool prefetch, u32 ms) {
     if (!b->parts)
-        return;
+        return false;
+    u32 room = result ? live_room() : 0;
     AcquireSRWLockExclusive(&g_live_lock);
     PipelineBuild** link = &g_builds;
     while (*link != b)
         link = &(*link)->next;
     *link = b->next;
-    if (result)
-        live_pso_insert_locked(b->parts, result, prefetch);
+    // Transfer a reference to each waiting caller before publishing. Eviction or zero
+    // retention headroom cannot make a waiter recompile a successful result.
+    bool wake = b->waiters != nullptr;
+    for (PipelineWaiter* w = b->waiters; w; w = w->next) {
+        if (result)
+            result->AddRef();
+        w->result = result;
+        w->done = true;
+    }
+    ID3D12PipelineState* retired = nullptr;
+    bool kept = result && live_pso_insert_locked(key, b->parts, result, prefetch && !wake, ms, room, &retired);
     bool lent = b->lent != b->priority;
     ReleaseSRWLockExclusive(&g_live_lock);
     if (lent && !SetThreadPriority(GetCurrentThread(), b->priority))
         LOG_W_ONCE("gpu", "cannot restore the priority of a thread that built a pipeline (%lu)", GetLastError());
-    if (b->contended)
+    if (wake)
         WakeAllConditionVariable(&g_build_done);
+    if (retired)
+        retired->Release();
+    return result && (kept || wake);
 }
 
 static void live_pso_reset() {
@@ -983,6 +1099,8 @@ static void live_pso_reset() {
     g_live = nullptr;
     g_live_count = 0;
     g_live_cursor = 0;
+    g_live_runtime = false;
+    g_live_bound = 0;
     ReleaseSRWLockExclusive(&g_live_lock);
 }
 
@@ -992,7 +1110,7 @@ static HRESULT make_uncached(u64 key, const PipelineDigest& digest,
                              HRESULT (*create)(void* context, const D3D12_CACHED_PIPELINE_STATE& cached,
                                                ID3D12PipelineState** out),
                              void* context, ID3D12PipelineState** out, PipelineOrigin* origin,
-                             PipelineStoreWrite* write) {
+                             PipelineStoreWrite* write, u32* creation_ms) {
     *out = nullptr;
     *origin = PIPELINE_COMPILED;
     // Separate actual creation from DXIL reload, blob I/O, digest checks and live-object hits.
@@ -1001,6 +1119,9 @@ static HRESULT make_uncached(u64 key, const PipelineDigest& digest,
         u64 start = prof_now_qpc();
         HRESULT hr = create(context, cached, out);
         u64 us = prof_qpc_to_us(prof_now_qpc() - start);
+        *creation_ms = (u32)(us / 1000);
+        if (write && SUCCEEDED(hr) && cached.CachedBlobSizeInBytes)
+            write->cached_ms = *creation_ms;
         if (prof_enabled())
             prof_record(stat, us, key, "pso");
         if (us >= 2000000)
@@ -1068,6 +1189,8 @@ static HRESULT make_uncached(u64 key, const PipelineDigest& digest,
                     hr2 == DXGI_ERROR_DEVICE_HUNG || hr2 == DXGI_ERROR_DEVICE_RESET ||
                     hr2 == DXGI_ERROR_DRIVER_INTERNAL_ERROR)
                     return hr2;
+                if (hr2 == E_INVALIDARG)
+                    drop(other);
                 LOG_W_ONCE("gpu",
                            "pipeline store: kept pipeline %016llx refused for %016llx too; compiled again",
                            (unsigned long long)other, (unsigned long long)key);
@@ -1103,47 +1226,57 @@ HRESULT pipeline_store_make(u64 key, const PipelineDigest& digest,
         *origin = PIPELINE_FROM_STORE;
         return S_OK;
     }
-    HRESULT hr = make_uncached(key, digest, create, context, out, origin, write);
-    pipeline_build_end(&build, SUCCEEDED(hr) ? *out : nullptr);
+    u32 ms = 0;
+    HRESULT hr = make_uncached(key, digest, create, context, out, origin, write, &ms);
+    pipeline_build_end(&build, key, SUCCEEDED(hr) ? *out : nullptr, false, ms);
     return hr;
 }
 
-bool pipeline_store_prefetch(u64 key, const PipelineDigest& digest,
-                             HRESULT (*create)(void*, const D3D12_CACHED_PIPELINE_STATE&, ID3D12PipelineState**),
-                             void* context) {
-    if (!pipeline_store_has(key))
-        return false;
-    // Read before claiming: a draw must never queue behind speculative I/O.
+ReplayResult pipeline_store_prefetch(u64 key, const PipelineDigest& digest,
+                                     HRESULT (*create)(void*, const D3D12_CACHED_PIPELINE_STATE&, ID3D12PipelineState**),
+                                     void* context, u32 driver_ms) {
+    // Same exact-description alias lookup as demand. An index entry alone is not evidence:
+    // revalidate the file, checksum and every digest part before calling the driver.
     u32 size = 0;
-    u64 parts[PIPELINE_DIGEST_PARTS];
-    bool has_parts = false;
-    u8* blob = load(key, &size, parts, &has_parts);
-    if (!blob || !has_parts || memcmp(parts, digest.parts, sizeof(parts))) {
+    auto verified = [&](u64 candidate) -> u8* {
+        u64 parts[PIPELINE_DIGEST_PARTS];
+        bool has_parts = false;
+        u8* blob = load(candidate, &size, parts, &has_parts);
+        if (blob && has_parts && !memcmp(parts, digest.parts, sizeof(parts)))
+            return blob;
         free(blob);
-        return false;
+        return nullptr;
+    };
+    u8* blob = pipeline_store_has(key) ? verified(key) : nullptr;
+    if (!blob) {
+        u64 other = digest_find(digest.parts);
+        if (!other || other == key || !(blob = verified(other)))
+            return ReplayResult::Unavailable;
     }
     PipelineBuild build;
-    ID3D12PipelineState* pso = pipeline_build_begin(&build, parts, true, true);
+    ID3D12PipelineState* pso = pipeline_build_begin(&build, digest.parts, true, true);
+    HRESULT hr = S_OK;
     if (build.parts) {
         u64 start = prof_now_qpc();
-        HRESULT hr = create(context, {blob, size}, &pso);
-        pipeline_build_end(&build, hr == S_OK ? pso : nullptr, true);
+        hr = create(context, {blob, size}, &pso);
         u64 us = prof_qpc_to_us(prof_now_qpc() - start);
+        u32 ms = (u32)(us / 1000);
+        bool published = pipeline_build_end(&build, key, hr == S_OK ? pso : nullptr, true,
+                                            ms > driver_ms ? ms : driver_ms);
+        if (hr == S_OK && pso && !published)
+            hr = S_FALSE; // pressure changed during creation; no cache or demand reference survived
         if (us >= 2000000)
             LOG_I("gpu", "pipeline replay %016llx took %llu ms (0x%08lx)", (unsigned long long)key,
                   (unsigned long long)(us / 1000), (unsigned long)hr);
-        if (hr != S_OK) {
-            if (FAILED(hr))
-                LOG_W_ONCE("gpu", "pipeline prefetch refused (0x%08lx); demand will build normally", (unsigned long)hr);
-            free(blob);
-            return false;
-        }
+        if (FAILED(hr))
+            LOG_W_ONCE("gpu", "pipeline prefetch refused (0x%08lx); demand will build normally", (unsigned long)hr);
     }
     free(blob);
-    if (!pso)
-        return false;
-    pso->Release();
-    return true;
+    if (pso)
+        pso->Release();
+    if (hr == S_FALSE)
+        return ReplayResult::Deferred;
+    return hr == S_OK && pso ? ReplayResult::Ready : ReplayResult::Unavailable;
 }
 
 struct ComputeMake {
@@ -1200,6 +1333,22 @@ static PipelineDigest compute_digest(const D3D12_COMPUTE_PIPELINE_STATE_DESC& de
     return digest;
 }
 
+ID3D12PipelineState* pipeline_store_live_compute(const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc) {
+    return pipeline_store_live(compute_digest(desc));
+}
+
+ReplayResult pipeline_store_prefetch_compute(ID3D12Device* device, const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc,
+                                             u64 key, u32 driver_ms) {
+    ComputeMake m = {device, desc, true};
+    return pipeline_store_prefetch(key, compute_digest(desc), [](void* context, const D3D12_CACHED_PIPELINE_STATE& blob,
+                                                              ID3D12PipelineState** out) {
+        if (!pipeline_compile_try_background(PIPELINE_COMPILE_RESERVE))
+            return S_FALSE;
+        HRESULT hr = create_compute(context, blob, out);
+        pipeline_compile_end(PIPELINE_COMPILE_RESERVE);
+        return hr;
+    }, &m, driver_ms);
+}
 bool pipeline_store_has_compute(const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc, u64 key) {
     PipelineDigest digest = compute_digest(desc);
     u64 kept[PIPELINE_DIGEST_PARTS];

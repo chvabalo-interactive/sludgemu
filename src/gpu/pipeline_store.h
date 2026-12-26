@@ -6,7 +6,7 @@
 #include "common/types.h"
 
 // The pipeline store: compiled desktop pipelines kept by us, per driver, so that a pipeline is compiled
-// once per driver and loaded in milliseconds afterwards.
+// once per driver when possible. Even an accepted blob may take seconds to instantiate.
 //
 // Drivers keep compiled pipelines in disk caches of their own, but those are theirs to manage: they are
 // capped in size and evict as they please (translated pipelines are large and many: a title's fill the
@@ -107,9 +107,17 @@ struct PipelineStoreWrite {
     ~PipelineStoreWrite();
 
     ID3D12PipelineState* pso = nullptr;
-    u64 key = 0; // zero cancels a rejected mesh blob
+    u64 key = 0;
+    u32 cached_ms = 0; // actual driver time, excluding I/O, live hits and waiting for another creator
     PipelineDigest digest;
 };
+
+// A hint only: avoid loading shader code just to probe an absent key. Always check
+// the digest before returning an object; different keys may share the same digest.
+bool pipeline_store_live_candidate(u64 key);
+ID3D12PipelineState* pipeline_store_live_compute(const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc);
+// A caller-owned reference on an exact hit. Never waits for a build or enters the driver.
+ID3D12PipelineState* pipeline_store_live(const PipelineDigest& digest);
 
 // Makes a pipeline with `create(context, cached)`, which creates it from its description (`digest`) with
 // `cached` as its cached blob (empty: compile): first from the blob kept for `key` (0: none), then without,
@@ -121,16 +129,25 @@ HRESULT pipeline_store_make(u64 key, const PipelineDigest& digest,
                             void* context, ID3D12PipelineState** out, PipelineOrigin* origin,
                             PipelineStoreWrite* write = nullptr);
 
-// Bound startup replay by the same live-object budget as demand.
-#define LIVE_PSO_MAX 512
+// The same slow-create threshold for recording, replay selection and retention.
+#define PIPELINE_SLOW_MS 500u
+u32 pipeline_live_capacity();
+bool pipeline_live_has_room();
+// Restrict future admissions if startup reached the process growth budget first.
+void pipeline_store_bound_live(u32 slots);
+// Called by the idle shader sweep, with no shader or submission locks held.
+void pipeline_store_trim_live();
+enum class ReplayResult { Ready, Deferred, Unavailable };
 
 // Prepare a previously drawn description before the title creates it. Only a verified
 // matching blob may enter the driver; failure never poisons a later demand build.
 // An existing builder is not waited on. The owner callback may decline admission
 // with S_FALSE and no object; only S_OK publishes a new pipeline.
-bool pipeline_store_prefetch(u64 key, const PipelineDigest& digest,
-                             HRESULT (*create)(void*, const D3D12_CACHED_PIPELINE_STATE&, ID3D12PipelineState**),
-                             void* context);
+ReplayResult pipeline_store_prefetch(u64 key, const PipelineDigest& digest,
+                                     HRESULT (*create)(void*, const D3D12_CACHED_PIPELINE_STATE&, ID3D12PipelineState**),
+                                     void* context, u32 driver_ms = 0);
+ReplayResult pipeline_store_prefetch_compute(ID3D12Device* device, const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc,
+                                             u64 key, u32 driver_ms);
 
 // A compute pipeline made through the store (`desc.CachedPSO` is set by this). A cached-only request
 // returns PIPELINE_E_CACHE_MISS rather than entering the driver without a blob.

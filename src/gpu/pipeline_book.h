@@ -4,14 +4,13 @@
 // book starts as a copy of the previous one's (pipeline_book_open).
 //
 // Compiled pipelines are kept in the pipeline store (gpu/pipeline_store.h): making a pipeline once keeps
-// it, and making it again later (in any process, on the same driver) is quick. The title creates
+// it, but instantiating the blob can still be expensive. The title creates
 // hundreds of compute pipelines at once and its dispatches wait for them, while the largest take the
 // driver many seconds each to compile: without them kept, the title stalls for minutes.
 //
 // One entry per desktop pipeline (the title pipeline's identity and its desktop root signature): the
 // compute program's key in the shader cache, whether a dispatch used it, and the longest creation the
-// driver took over it (the longest, not the last: a pipeline the driver has cached takes milliseconds,
-// and the time that matters is what it costs once the cache is gone, after a driver update). Root
+// driver took over it (including expensive cached creates; a later live hit must not erase the cost). Root
 // signatures are stored once each, by the hash of their serialized form.
 //
 // The file is a log of records, appended to as entries are added or change (an entry's later records
@@ -28,9 +27,9 @@
 // formats has one root signature: recorded again with another, laid out by a later build, that replaces it.
 //
 // Drivers keep what they compiled per program and root signature: another pipeline of the same pair takes
-// milliseconds, where a large program's first one takes seconds. Of the pipelines a title creates and hasn't
+// less time on some drivers. Of the pipelines a title creates and hasn't
 // drawn with, far more than it ever does, the book holds only one for each such pair no other recipe has
-// (undrawn recipes); with those made, no first draw waits for a large program's compile.
+// (undrawn recipes); making one can spare a later draw a large program's compile.
 //
 // Also here: the warm log, the entries that failed or hung a helper process for one driver (its
 // fingerprint), never tried again for it, and those the driver refused at warm-up, which later warm-ups
@@ -186,8 +185,13 @@ u32 book_warm_order(const PipelineBook* book, const WarmSet* done, u32* out, boo
 // program and a stored root signature that aren't in `done`, in recording order (the first drawn first:
 // what a title draws soon after it starts). `out` holds as many as the book has recipes.
 u32 book_recipe_warm_order(const PipelineBook* book, const WarmSet* done, u32* out);
-// Runtime replay on the title device: at most capacity drawn recipe indices, longest driver times first.
-u32 book_replay_order(const PipelineBook* book, u32* out, u32 capacity);
+// Indices remain valid as the book grows. No borrowed pointers survive the shared hold.
+struct BookReplay {
+    u32 index;
+    u32 driver_ms;
+    bool compute;
+};
+u32 book_replay_order(const PipelineBook* book, BookReplay* out, u32 capacity);
 // The same for the undrawn recipes: indices into `undrawn`. `near_drawn`: only those recorded next to one
 // with a program draws used, the nearest first. Titles create the pipelines of a pass or a material together,
 // so these are the likeliest to be drawn next.

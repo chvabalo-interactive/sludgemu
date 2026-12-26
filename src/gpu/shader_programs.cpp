@@ -14,6 +14,7 @@
 #include "generated/shader_translator_hash.h"
 #include "gpu/code_store.h"
 #include "gpu/pipeline_book.h"
+#include "gpu/pipeline_store.h"
 #include "gpu/shader_build.h"
 #include "gpu/shader_schedule.h"
 #include "shader/dxil/dxil_from_ir.h"
@@ -1261,8 +1262,10 @@ static bool maybe_shrink_dxil() {
         now_ms = 1; // keep 0 reserved for "never shrunk yet"
     if (shader_dxil_shrink_wait_ms((u64)prev, now_ms, DXIL_SHRINK_INTERVAL_MS) != 0)
         return false;
-    return InterlockedCompareExchange64(&g_last_dxil_shrink_ms, (LONG64)now_ms, prev) == prev ? shrink_dxil()
-                                                                                              : false;
+    if (InterlockedCompareExchange64(&g_last_dxil_shrink_ms, (LONG64)now_ms, prev) != prev)
+        return false;
+    pipeline_store_trim_live();
+    return shrink_dxil();
 }
 
 // Logs what the workers did since the last report, once the queue drains after enough programs (a
@@ -1326,10 +1329,8 @@ static DWORD WINAPI worker_main(void* param) {
                 AcquireSRWLockExclusive(&g_job_lock);
                 continue;
             }
-            DWORD wait_ms = INFINITE;
-            if (g_compiles.count) {
-                wait_ms = 500;
-            } else if (w.index == 0) {
+            DWORD wait_ms = g_compiles.count ? 500 : INFINITE;
+            if (w.index == 0) {
                 u64 now_ms = GetTickCount64();
                 if (!now_ms)
                     now_ms = 1;
@@ -1341,7 +1342,8 @@ static DWORD WINAPI worker_main(void* param) {
                     AcquireSRWLockExclusive(&g_job_lock);
                     continue;
                 }
-                wait_ms = rem_ms;
+                if (rem_ms < wait_ms)
+                    wait_ms = rem_ms;
             }
             SleepConditionVariableSRW(&g_job_ready, &g_job_lock, wait_ms, 0);
         }

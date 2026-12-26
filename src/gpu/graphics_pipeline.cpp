@@ -10,7 +10,6 @@ static ID3D12Device* g_device = nullptr;
 static ID3D12Device2* g_device2 = nullptr; // pipeline state streams (mesh pipelines)
 static bool g_logic_ops = false;           // the device has output merger logic operations
 static bool g_alpha_blend_factor = false;  // the blend constant's alpha can be a color factor
-static volatile long g_mesh_cache_refused = 0;
 
 void graphics_pipeline_init(ID3D12Device* device) {
     g_device = device;
@@ -19,7 +18,6 @@ void graphics_pipeline_init(ID3D12Device* device) {
     g_device2 = nullptr;
     g_logic_ops = false;
     g_alpha_blend_factor = false;
-    InterlockedExchange(&g_mesh_cache_refused, 0);
     if (!device)
         return;
     if (FAILED(device->QueryInterface(IID_PPV_ARGS(&g_device2))))
@@ -613,8 +611,9 @@ static HRESULT call_create_graphics(ID3D12Device* device, const D3D12_GRAPHICS_P
     }
 }
 
-static HRESULT create_described_inner(const GraphicsPipelineDesc& desc, const D3D12_CACHED_PIPELINE_STATE& cached,
-                                      ID3D12PipelineState** out, bool speculative) {
+static HRESULT create_described(void* context, const D3D12_CACHED_PIPELINE_STATE& cached,
+                                ID3D12PipelineState** out) {
+    const auto& desc = *(const GraphicsPipelineDesc*)context;
     if (desc.mesh) {
         CachedMeshStream s = {};
         s.stream = desc.stream;
@@ -622,23 +621,12 @@ static HRESULT create_described_inner(const GraphicsPipelineDesc& desc, const D3
         s.cached.value = cached;
         D3D12_PIPELINE_STATE_STREAM_DESC stream = {
             cached.CachedBlobSizeInBytes ? sizeof(s) : sizeof(s.stream), &s};
-        HRESULT hr = call_create_stream(g_device2, &stream, out);
-        if (!speculative && cached.CachedBlobSizeInBytes && hr == E_INVALIDARG &&
-            InterlockedExchange(&g_mesh_cache_refused, 1) == 0)
-            LOG_I("gpu",
-                  "pipeline store: the driver refuses cached blobs for mesh pipelines (0x%08lx); "
-                  "mesh pipelines will be compiled without cached blobs",
-                  (unsigned long)hr);
-        return hr;
+        // E_INVALIDARG rejects this blob/description pair, not every mesh pipeline on the device.
+        return call_create_stream(g_device2, &stream, out);
     }
     D3D12_GRAPHICS_PIPELINE_STATE_DESC d = desc.vertex;
     d.CachedPSO = cached;
     return call_create_graphics(g_device, &d, out);
-}
-
-static HRESULT create_described(void* context, const D3D12_CACHED_PIPELINE_STATE& cached,
-                                ID3D12PipelineState** out) {
-    return create_described_inner(*(const GraphicsPipelineDesc*)context, cached, out, false);
 }
 
 // Only the owner of a verified, non-live description needs compiler memory.
@@ -651,7 +639,7 @@ static HRESULT create_prefetched(void* context, const D3D12_CACHED_PIPELINE_STAT
     u64 reserve = pipeline_compile_reserve(false, bytes);
     if (!pipeline_compile_try_background(reserve))
         return S_FALSE;
-    HRESULT hr = create_described_inner(d, cached, out, true);
+    HRESULT hr = create_described(context, cached, out);
     pipeline_compile_end(reserve);
     return hr;
 }
@@ -720,22 +708,15 @@ HRESULT graphics_pipeline_create(const GraphicsPipelineDesc& desc, u64 key, ID3D
         return E_NOINTERFACE;
     PipelineDigest digest;
     graphics_pipeline_digest(desc, &digest);
-    u64 use_key = (desc.mesh && g_mesh_cache_refused) ? 0 : key;
-    HRESULT hr = pipeline_store_make(use_key, digest, create_described, (void*)&desc, out, origin, write);
-    if (desc.mesh && use_key && g_mesh_cache_refused) {
-        if (write)
-            write->key = 0;
-        pipeline_store_drop(use_key);
-    }
-    return hr;
+    return pipeline_store_make(key, digest, create_described, (void*)&desc, out, origin, write);
 }
 
-bool graphics_pipeline_prefetch(const GraphicsPipelineDesc& desc, u64 key) {
-    if (desc.mesh ? !g_device2 || g_mesh_cache_refused : !g_device)
-        return false;
+ReplayResult graphics_pipeline_prefetch(const GraphicsPipelineDesc& desc, u64 key, u32 driver_ms) {
+    if (desc.mesh ? !g_device2 : !g_device)
+        return ReplayResult::Unavailable;
     PipelineDigest digest;
     graphics_pipeline_digest(desc, &digest);
-    return pipeline_store_prefetch(key, digest, create_prefetched, (void*)&desc);
+    return pipeline_store_prefetch(key, digest, create_prefetched, (void*)&desc, driver_ms);
 }
 
 HRESULT graphics_pipeline_compile(const GraphicsPipelineDesc& desc, ID3D12PipelineState** out) {
@@ -743,8 +724,4 @@ HRESULT graphics_pipeline_compile(const GraphicsPipelineDesc& desc, ID3D12Pipeli
     if (desc.mesh ? !g_device2 : !g_device)
         return E_NOINTERFACE;
     return create_described((void*)&desc, {}, out);
-}
-
-bool graphics_pipeline_mesh_cached() {
-    return g_mesh_cache_refused == 0;
 }

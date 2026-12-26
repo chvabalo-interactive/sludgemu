@@ -637,30 +637,36 @@ u32 book_recipe_warm_order(const PipelineBook* book, const WarmSet* done, u32* o
     return recipe_warm_order(book, book->recipes, done, out);
 }
 
-u32 book_replay_order(const PipelineBook* book, u32* out, u32 capacity) {
+u32 book_replay_order(const PipelineBook* book, BookReplay* out, u32 capacity) {
     u32 count = 0;
-    for (u32 i = 0; i < book->recipes.count; i++) {
-        const BookRecipe& r = book->recipes[i];
-        // Reserve live PSOs for multi-second driver stalls (the same threshold
-        // reported by the store). Rect lists require a generated shader not in the recipe.
-        if (r.driver_ms < 2000 || !r.programs[0] || r.outputs.rect_list ||
-            !book_find_signature(book, r.signature))
-            continue;
+    auto consider = [&](BookReplay item, u64 signature) {
+        if (item.driver_ms < PIPELINE_SLOW_MS ||
+            (count == capacity && (!count || item.driver_ms <= out[count - 1].driver_ms)) ||
+            !book_find_signature(book, signature))
+            return;
         // Upper bound preserves recording order on ties. The array never grows with the book.
         u32 lo = 0, hi = count;
         while (lo < hi) {
             u32 mid = lo + (hi - lo) / 2;
-            if (book->recipes[out[mid]].driver_ms >= r.driver_ms)
+            if (out[mid].driver_ms >= item.driver_ms)
                 lo = mid + 1;
             else
                 hi = mid;
         }
-        if (lo == capacity)
-            continue;
         if (count < capacity)
             count++;
         memmove(out + lo + 1, out + lo, (count - lo - 1) * sizeof(*out));
-        out[lo] = i;
+        out[lo] = item;
+    };
+    for (u32 i = 0; i < book->recipes.count; i++) {
+        const BookRecipe& r = book->recipes[i];
+        if (r.programs[0])
+            consider({i, r.driver_ms, false}, r.signature);
+    }
+    for (u32 i = 0; i < book->pipelines.count; i++) {
+        const BookPipeline& p = book->pipelines[i];
+        if (p.program && (p.flags & BOOK_DISPATCHED))
+            consider({i, p.driver_ms, true}, p.signature);
     }
     return count;
 }

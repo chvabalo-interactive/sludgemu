@@ -1,10 +1,16 @@
 // The memory admission of desktop pipeline compiles: the decision alone (gpu/pipeline_admission.h).
 
 #include "gpu/pipeline_admission.h"
+#include "gpu/shader_schedule.h"
 #include "test.h"
 
 void test_pipeline_admission() {
     const u64 reserve = PIPELINE_COMPILE_RESERVE;
+    const u64 budget = shader_schedule_for(20, GiB(16)).compile_budget;
+    CHECK(pipeline_retention_slots(budget, GiB(30), GiB(8)) == budget / MiB(1));
+    CHECK(!pipeline_retention_slots(budget, GiB(30), PIPELINE_COMPILE_FLOOR));
+    CHECK(!pipeline_retention_slots(budget, MiB(512), GiB(10)));
+    CHECK(pipeline_retention_slots(budget, PIPELINE_COMPILE_FLOOR + MiB(8), GiB(10)) == 8);
     // One compile always starts, however little memory is left.
     CHECK(pipeline_compile_admissible(0, 0, 0, reserve, COMPILE_AHEAD, PIPELINE_NO_HELD_RANK, 0,
                                       PIPELINE_NO_HELD_RANK, 0));

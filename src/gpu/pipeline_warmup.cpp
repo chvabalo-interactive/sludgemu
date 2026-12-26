@@ -5,6 +5,7 @@
 #include <string.h>
 #include <wchar.h>
 #include <windows.h>
+#include <psapi.h>
 
 #include "common/log.h"
 #include "gpu/code_store.h"
@@ -86,6 +87,7 @@ struct Warmup {
     u32 cut_from_ms;    // start of the shared budget after dispatched compute
     bool out_of_time;   // WARM_TITLE_WAIT_MS passed since: the helpers are ended, the title starts
     u32 title_finished; // the progress the window shows (on_tick)
+    volatile LONG* live_finished;
     const wchar_t* display_name;
     wchar_t list_path[MAX_PATH]; // the helpers' list of the pass running
 };
@@ -288,6 +290,8 @@ static bool on_tick(void* context) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    if (w->live_finished)
+        phase(w).finished = (u32)*w->live_finished;
     if (w->window) {
         if (!w->shown && elapsed_ms(w) >= WARM_SHOW_AFTER_MS) {
             ShowWindow(w->window, SW_SHOWNORMAL);
@@ -320,7 +324,7 @@ static bool on_tick(void* context) {
 
 // --- the warm-up -------------------------------------------------------------------------------------
 
-// Distribute independent cache reads, never driver calls. Leave workers for translations queued
+// Distribute independent cache reads or final-device replay. Leave workers for translations queued
 // by the readers. The caller pumps the window and joins even on cancellation: jobs borrow the
 // phase's arrays and, during validation, the caller's shared hold on the book.
 struct WarmReads {
@@ -357,10 +361,10 @@ static bool warm_reads(Warmup* w, u32 count, void (*read)(void*, u32), void* con
     while (b.active < readers && b.active < count && gpu_job_queue(read_batch, &b))
         b.active++;
     if (!b.active && count) {
-        b.active++;
         ReleaseSRWLockExclusive(&b.lock);
-        read_batch(&b);
-        AcquireSRWLockExclusive(&b.lock);
+        for (u32 i = 0; i < count && on_tick(w); i++)
+            read(context, i);
+        return !w->closed && !w->out_of_time;
     }
     while (b.active) {
         SleepConditionVariableSRW(&b.drained, &b.lock, 100, 0);
@@ -1095,6 +1099,155 @@ static void add_counts(WarmCounts* to, const WarmCounts& c) {
     to->unflushed += c.unflushed;
 }
 
+// One snapshot per title, compacted before the cold workers start. Only stable book indices
+// cross phases; the driver never sees borrowed book storage or a helper's device objects.
+static Array<BookReplay> g_replay;
+
+u32 pipeline_replay_remaining() {
+    if (!g_replay.data) {
+        u32 capacity = pipeline_live_capacity();
+        if (!capacity)
+            return 0;
+        g_replay.reserve(capacity);
+        const PipelineBook* book = pipeline_book_hold();
+        g_replay.count = book_replay_order(book, g_replay.data, capacity);
+        pipeline_book_release();
+    }
+    return g_replay.count;
+}
+
+static ReplayResult pipeline_replay_one(u32 index) {
+    const BookReplay item = g_replay[index];
+    const PipelineBook* book = pipeline_book_hold();
+    BookPipeline p = {};
+    BookRecipe r;
+    if (item.compute)
+        p = book->pipelines[item.index];
+    else
+        r = book->recipes[item.index];
+    u64 signature = item.compute ? p.signature : r.signature;
+    u64 key = item.compute ? book_entry_id(p) : book_recipe_id(r);
+    const BookSignature* sig = book_find_signature(book, signature);
+    u32 size = sig ? sig->size : 0;
+    void* bytes = size ? malloc(size) : nullptr;
+    if (bytes)
+        memcpy(bytes, book->blobs.data + sig->offset, size);
+    pipeline_book_release();
+    ID3D12Device* device = gpu_device();
+    ID3D12RootSignature* rs = nullptr;
+    if (bytes && device && !warm_log_is_bad(key) && book_hash(bytes, size) == signature &&
+        SUCCEEDED(device->CreateRootSignature(0, bytes, size, IID_PPV_ARGS(&rs))))
+        pipeline_note_signature(rs, bytes, size);
+    free(bytes);
+    if (!rs)
+        return ReplayResult::Unavailable;
+
+    ReplayResult result = ReplayResult::Unavailable;
+    ShaderBinary first = {}, pixel = {};
+    if (item.compute) {
+        if (shader_cache_load(p.program, p.code_size, &first)) {
+            D3D12_COMPUTE_PIPELINE_STATE_DESC desc = {};
+            desc.pRootSignature = rs;
+            desc.CS = {first.dxil, first.dxil_size};
+            result = pipeline_store_prefetch_compute(device, desc, key, item.driver_ms);
+        }
+    } else if (shader_cache_load(r.programs[0], r.code_sizes[0], &first) &&
+               (!r.programs[1] || shader_cache_load(r.programs[1], r.code_sizes[1], &pixel))) {
+        GraphicsPipelineDesc desc;
+        bool mesh = (r.flags & RECIPE_MESH) != 0;
+        bool rect = r.outputs.rect_list && !mesh;
+        const auto* gs = rect ? shader_rect_list_gs(first.vs_param_mask) : nullptr;
+        if ((!rect || gs) && graphics_pipeline_describe(r.fixed, r.outputs, mesh, rs, first,
+                                                       r.programs[1] ? &pixel : nullptr, gs, &desc))
+            result = graphics_pipeline_prefetch(desc, key, item.driver_ms);
+    }
+    shader_binary_free(&pixel);
+    shader_binary_free(&first);
+    rs->Release();
+    return result;
+}
+
+// Only one cold worker owns replay. A large deferred compile must not block smaller ones.
+ReplayResult pipeline_replay_next(u32 index) {
+    // No item can fit right now. Preserve cost order without loading DXIL or
+    // rotating the remaining plan on each memory recheck.
+    if (!pipeline_live_has_room())
+        return ReplayResult::Deferred;
+    ReplayResult result = pipeline_replay_one(index);
+    if (result == ReplayResult::Deferred && index + 1 < g_replay.count) {
+        BookReplay item = g_replay[index];
+        memmove(g_replay.data + index, g_replay.data + index + 1, (g_replay.count - index - 1) * sizeof(item));
+        g_replay[g_replay.count - 1] = item;
+    }
+    return result;
+}
+
+static void prepare_live(Warmup* w) {
+    u32 count = pipeline_replay_remaining();
+    if (!count || !on_tick(w))
+        return;
+    struct Batch {
+        ReplayResult* results;
+        volatile LONG finished;
+        u32 first;
+    } batch = {};
+    batch.results = (ReplayResult*)malloc(count * sizeof(ReplayResult));
+    if (!batch.results)
+        return;
+    for (u32 i = 0; i < count; i++)
+        batch.results[i] = ReplayResult::Deferred;
+    // warm_reads pumps the window and joins every worker before returning, including
+    // when the shared startup deadline stops new work. No device reopens after this point.
+    graphics_pipeline_init(gpu_device());
+    w->graphics = true;
+    phase(w) = {};
+    phase(w).count = count;
+    w->live_finished = &batch.finished;
+    // Before the title starts, process commit growth includes driver allocations that
+    // the slot estimate cannot see. Measure between drained batches, not during compiles.
+    PROCESS_MEMORY_COUNTERS counters = {};
+    bool measured = K32GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters));
+    u64 initial = counters.PagefileUsage;
+    u64 budget = shader_programs_schedule().compile_budget;
+    while (batch.first < count && measured && pipeline_live_has_room()) {
+        u32 n = count - batch.first;
+        if (n > WARM_BATCH_HEAVY)
+            n = WARM_BATCH_HEAVY;
+        bool complete = warm_reads(w, n, [](void* data, u32 i) {
+            auto& b = *(Batch*)data;
+            u32 index = b.first + i;
+            b.results[index] = pipeline_replay_one(index);
+            InterlockedIncrement(&b.finished);
+        }, &batch);
+        batch.first += n;
+        if (!complete)
+            break;
+        measured = K32GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters));
+        if (measured && counters.PagefileUsage >= initial + budget) {
+            // Limit the live working set, not the work list. As title objects take
+            // ownership, the cold worker can reuse consumed slots for the remaining
+            // recipes rather than abandoning them or evicting pending preparations.
+            pipeline_store_bound_live(batch.first);
+            LOG_I("gpu", "pipeline readiness: process commit grew by %llu MiB after %u requests",
+                  (unsigned long long)((counters.PagefileUsage - initial) / MiB(1)), batch.first);
+            break;
+        }
+    }
+    w->live_finished = nullptr;
+    graphics_pipeline_init(nullptr);
+    u32 left = 0, ready = 0;
+    for (u32 i = 0; i < count; i++) {
+        if (batch.results[i] == ReplayResult::Deferred)
+            g_replay[left++] = g_replay[i];
+        else if (batch.results[i] == ReplayResult::Ready)
+            ready++;
+    }
+    g_replay.count = left;
+    free(batch.results);
+    LOG_I("gpu", "pipeline readiness: %u selected, %u live, %u deferred, %u unavailable", count, ready,
+          left, count - ready - left);
+}
+
 void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path, bool everything) {
     if (gpu_options().warp)
         return;                          // nothing to cache for the software rasterizer
@@ -1234,9 +1387,6 @@ void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path, b
         open = run_phase(&w, exe_path, ordered_undrawn, recorded_undrawn);
         add_counts(&g, w.counts[1]);
     }
-    if (w.window)
-        DestroyWindow(w.window);
-    g_warmup = nullptr;
     free(w.shaders);
     free(entries);
     free(drawn);
@@ -1258,6 +1408,13 @@ void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path, b
     if (open && w.device_behind)
         gpu_reopen_device();
     shader_programs_shrink_dxil();
+    if (open && !w.out_of_time && gpu_device()) {
+        prepare_live(&w);
+        open = !w.closed;
+    }
+    if (w.window)
+        DestroyWindow(w.window);
+    g_warmup = nullptr;
     if (!open) {
         LOG_I("gpu", "pipeline warm-up: window closed; quitting");
         log_shutdown();

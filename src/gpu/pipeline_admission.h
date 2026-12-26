@@ -49,6 +49,16 @@ inline u64 pipeline_compile_available(u64 commit, u64 physical) {
     return commit < physical ? commit : physical;
 }
 
+// D3D12 gives no per-object resident size. A large compute PSO holds most of a MiB of
+// code, whereas its cached blob can be only a key. Charge at least that unit per slot.
+inline u32 pipeline_retention_slots(u64 budget, u64 commit, u64 physical) {
+    u64 available = pipeline_compile_available(commit, physical);
+    if (available <= PIPELINE_COMPILE_FLOOR)
+        return 0;
+    u64 room = available - PIPELINE_COMPILE_FLOOR;
+    return (u32)((room < budget ? room : budget) / MiB(1));
+}
+
 // Whether `available` bytes leave the floor for `priority` after `reserved` bytes for the compiles
 // running and `reserve` for one more.
 bool pipeline_compile_fits(u64 available, u64 reserved, u64 reserve, u32 priority);
