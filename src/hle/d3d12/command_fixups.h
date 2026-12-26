@@ -11,8 +11,7 @@
 // --- cache and pipeline syncs ------------------------------------------------------------------------
 
 // Whether console sync flags (SyncTopOfPipeX / SyncBottomOfPipeX) ask for something a desktop barrier
-// does. On desktop, the driver keeps caches coherent from barriers alone, so a console sync is either a
-// full barrier or nothing:
+// does. Pure shader partial flushes have a known producer; other waits retain full scope:
 // - waits for earlier work (shader stage partial flushes, idle, colour/depth data and metadata flushes,
 //   stream-out flushes) order it before later work;
 // - write-backs and invalidations of data caches (shader caches at every level, render-backend
@@ -25,6 +24,13 @@ bool console_sync_needs_barrier(u32 sync_flags);
 // The same for FlushPipelineX's flush flags: there the instruction cache invalidation and the engine
 // selectors (which command processor engine runs the flush) do nothing on desktop.
 bool console_flush_needs_barrier(u32 flush_flags);
+D3D12_BARRIER_SYNC console_partial_producers(u32 flags, bool flush, D3D12_COMMAND_LIST_TYPE type);
+
+// Map a legacy or enhanced split onto a single desktop texture. False skips a begin
+// whose transition must instead happen whole at the end.
+bool console_texture_split(D3D12_TEXTURE_BARRIER* b, D3D12_RESOURCE_BARRIER_FLAGS flags,
+                           bool translated_backing, D3D12_RESOURCE_FLAGS resource_flags);
+D3D12_BUFFER_BARRIER console_fill_dependency(ID3D12Resource* buffer, bool immediate);
 
 // Normalizes desktop sync masks after widening accesses for our translated commands. A deliberate
 // NONE/NO_ACCESS pair, e.g. at a submission boundary, remains intact.

@@ -1763,20 +1763,25 @@ static void WINAPI list_barrier(ConsoleCommandList* self, UINT count, const D3D1
     }
 }
 
-// Console cache flushes and pipeline waits; on desktop, a barrier covering everything.
-// Console cache flushes and pipeline waits; on desktop, a barrier covering everything, or nothing for
-// flags desktop drivers handle themselves (see console_sync_needs_barrier): titles issue instruction
-// cache invalidations on their own, which would otherwise drain the GPU for nothing.
+// Only pure partial flushes identify the producer. Keep all later consumers:
+// a following cache operation may rely on the wait even without naming its stages.
+static void record_pipeline_wait(ConsoleCommandList* self, u32 flags, bool flush) {
+    D3D12_GLOBAL_BARRIER barrier = {console_partial_producers(flags, flush, self->type), D3D12_BARRIER_SYNC_ALL,
+                                    D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COMMON};
+    D3D12_BARRIER_GROUP group = {D3D12_BARRIER_TYPE_GLOBAL, 1};
+    group.pGlobalBarriers = &barrier;
+    self->desktop->Barrier(1, &group);
+}
 static void WINAPI list_sync_x(ConsoleCommandList* self, UINT flags, UINT, UINT64, SIZE_T) {
     list_end_indirect_batch(self);
     if (console_sync_needs_barrier(flags))
-        console_record_full_barrier(self->desktop);
+        record_pipeline_wait(self, flags, false);
 }
 
 static void WINAPI list_flush_pipeline_x(ConsoleCommandList* self, UINT flags, UINT64, SIZE_T) {
     list_end_indirect_batch(self);
     if (console_flush_needs_barrier(flags))
-        console_record_full_barrier(self->desktop);
+        record_pipeline_wait(self, flags, true);
 }
 
 // The GPU waits until a value in memory compares as asked. Titles wait for counters (fences
