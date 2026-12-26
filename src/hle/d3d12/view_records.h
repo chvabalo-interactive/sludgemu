@@ -20,7 +20,7 @@
 // the API (where it was made, API copies) count references. Title copies can't be counted: a record no
 // slot references any more lives on while copies are mirrored (each mirror marks it used) and is freed
 // VIEW_RECORD_GRACE_EPOCHS epochs after its last use (taking or dropping a reference is a use too), or
-// VIEW_RECORD_KEEPER_GRACE_EPOCHS if it keeps an object alive: textures wait in video memory meanwhile. A
+// VIEW_RECORD_KEEPER_GRACE_EPOCHS if the owner confirms the keeper is no longer needed by the title. A
 // copy naming a freed record finds a newer generation in its id and gets a null view.
 //
 // Plain data, no device: unit tested. Thread safe. Records die only under the exclusive lock (ticks), and
@@ -113,6 +113,8 @@ struct ViewRecords {
     u32 free_head;  // free list through `next`
     u32 insert_seq; // bumped on every fresh insert under `lock`; lets insert skip redundant find()
     ViewRecordRefCallback on_ref;
+    // Optional, called under the shard lock for zero-ref keepers. No locks or releases here.
+    bool (*can_retire_early)(u64 keeper);
     // Records whose last reference was dropped since the last tick: a lock-free stack through orphan_next
     // (VIEW_RECORD_NONE: empty), which the tick moves to `orphans`.
     alignas(64) volatile long pending;

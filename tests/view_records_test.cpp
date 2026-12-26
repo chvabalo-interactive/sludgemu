@@ -83,7 +83,7 @@ static void test_dedup_and_references() {
     view_records_free(&t);
 }
 
-// An unreferenced record goes VIEW_RECORD_KEEPER_GRACE_EPOCHS epochs after its last use; copies using it
+// An unreferenced record goes VIEW_RECORD_GRACE_EPOCHS epochs after its last use; copies using it
 // (mirrors) keep it. Gone, its id finds nothing; its payload is handed over an epoch later, and its index
 // comes back with a new generation.
 static void test_grace_and_recycling() {
@@ -98,7 +98,7 @@ static void test_grace_and_recycling() {
     view_records_release(&t, ib);
     u32 dead[8];
     // `b` is used every few epochs (a table mirrored), `a` never.
-    for (u32 e = 1; e < VIEW_RECORD_KEEPER_GRACE_EPOCHS; e++) {
+    for (u32 e = 1; e < VIEW_RECORD_GRACE_EPOCHS; e++) {
         now += VIEW_RECORD_EPOCH_MS;
         CHECK(view_records_tick(&t, now));
         if (e % 2 == 0)
@@ -107,7 +107,7 @@ static void test_grace_and_recycling() {
     // `a` unused for grace - 1 epochs: still there. These uses restart both.
     CHECK(view_records_use(&t, ia) != nullptr);
     CHECK(view_records_use(&t, ib) != nullptr);
-    for (u32 e = 0; e < VIEW_RECORD_KEEPER_GRACE_EPOCHS; e++) {
+    for (u32 e = 0; e < VIEW_RECORD_GRACE_EPOCHS; e++) {
         now += VIEW_RECORD_EPOCH_MS;
         view_records_tick(&t, now);
     }
@@ -137,7 +137,7 @@ static void test_grace_and_recycling() {
     u64 ia2 = make(&t, a);
     CHECK(ia2 != ia && view_records_use(&t, ia2) != nullptr);
     // Referenced records never go.
-    for (u32 e = 0; e < 2 * VIEW_RECORD_KEEPER_GRACE_EPOCHS; e++) {
+    for (u32 e = 0; e < 2 * VIEW_RECORD_GRACE_EPOCHS; e++) {
         now += VIEW_RECORD_EPOCH_MS;
         view_records_tick(&t, now);
     }
@@ -145,23 +145,31 @@ static void test_grace_and_recycling() {
     view_records_free(&t);
 }
 
-// A record that keeps nothing alive costs next to nothing: it waits longer for a late copy.
-static void test_grace_without_keeper() {
+// Only a keeper explicitly cleared by its owner may expire early. The title can still
+// mirror a placed view or copy it through the API after the shorter window.
+static void test_keeper_ownership() {
     ViewRecords t;
     view_records_init(&t);
     u64 now = 1000;
     CHECK(view_records_tick(&t, now));
     ViewKey a = key_of(1), b = key_of(2);
+    ViewKey placed = key_of(3);
     b.keeper = 0;
-    u64 ia = make(&t, a), ib = make(&t, b);
+    t.can_retire_early = [](u64 keeper) { return keeper == key_of(1).keeper; };
+    u64 ia = make(&t, a), ib = make(&t, b), ip = make(&t, placed);
     view_records_release(&t, ia);
     view_records_release(&t, ib);
+    view_records_release(&t, ip);
     for (u32 e = 1; e < VIEW_RECORD_GRACE_EPOCHS; e++) {
         now += VIEW_RECORD_EPOCH_MS;
         CHECK(view_records_tick(&t, now));
-        CHECK(t.live == (e < VIEW_RECORD_KEEPER_GRACE_EPOCHS ? 2u : 1u));
+        CHECK(t.live == (e < VIEW_RECORD_KEEPER_GRACE_EPOCHS ? 3u : 2u));
     }
     CHECK(view_records_use(&t, ia) == nullptr && view_records_use(&t, ib) != nullptr);
+    CHECK(view_records_add_ref(&t, ip));
+    const ViewRecord* r = view_records_use(&t, ip);
+    CHECK(r && r->key.keeper == placed.keeper);
+    view_records_release(&t, ip);
     for (u32 e = 0; e < VIEW_RECORD_GRACE_EPOCHS; e++) {
         now += VIEW_RECORD_EPOCH_MS;
         view_records_tick(&t, now);
@@ -179,7 +187,7 @@ static void test_taken_again_restarts_grace() {
     ViewKey a = key_of(1);
     u64 ia = make(&t, a);
     view_records_release(&t, ia);
-    for (u32 e = 1; e < VIEW_RECORD_KEEPER_GRACE_EPOCHS; e++) {
+    for (u32 e = 1; e < VIEW_RECORD_GRACE_EPOCHS; e++) {
         now += VIEW_RECORD_EPOCH_MS;
         CHECK(view_records_tick(&t, now));
     }
@@ -191,7 +199,7 @@ static void test_taken_again_restarts_grace() {
     CHECK(view_records_tick(&t, now));
     CHECK(r->state == VIEW_RECORD_LIVE && t.orphan_count == 1);
     // Same through an API copy (one tick of the grace period went above).
-    for (u32 e = 2; e < VIEW_RECORD_KEEPER_GRACE_EPOCHS; e++) {
+    for (u32 e = 2; e < VIEW_RECORD_GRACE_EPOCHS; e++) {
         now += VIEW_RECORD_EPOCH_MS;
         CHECK(view_records_tick(&t, now));
     }
@@ -201,7 +209,7 @@ static void test_taken_again_restarts_grace() {
     CHECK(view_records_tick(&t, now));
     CHECK(r->state == VIEW_RECORD_LIVE);
     // Left alone, it goes.
-    for (u32 e = 0; e < VIEW_RECORD_KEEPER_GRACE_EPOCHS; e++) {
+    for (u32 e = 0; e < VIEW_RECORD_GRACE_EPOCHS; e++) {
         now += VIEW_RECORD_EPOCH_MS;
         view_records_tick(&t, now);
     }
@@ -238,7 +246,7 @@ static void test_listing() {
     view_records_release(&t, ib);
     CHECK(t.pending == (long)view_record_index(ib) && rb->listed == 1);
     // Both go once unused for the grace period.
-    for (u32 e = 0; e <= VIEW_RECORD_KEEPER_GRACE_EPOCHS; e++) {
+    for (u32 e = 0; e <= VIEW_RECORD_GRACE_EPOCHS; e++) {
         now += VIEW_RECORD_EPOCH_MS;
         view_records_tick(&t, now);
     }
@@ -406,14 +414,14 @@ static void test_add_ref_n() {
     CHECK(view_record_refs(r) == 0 && r->listed == 1);
 
     // Resurrection from refs == 0 during grace period via add_ref_n.
-    for (u32 e = 1; e < VIEW_RECORD_KEEPER_GRACE_EPOCHS; e++) {
+    for (u32 e = 1; e < VIEW_RECORD_GRACE_EPOCHS; e++) {
         now += VIEW_RECORD_EPOCH_MS;
         CHECK(view_records_tick(&t, now));
     }
     CHECK(view_records_add_ref_n(&t, id, 3) && view_record_refs(r) == 3);
 
     // Stays alive past grace epochs while referenced.
-    for (u32 e = 0; e <= VIEW_RECORD_KEEPER_GRACE_EPOCHS + 2; e++) {
+    for (u32 e = 0; e <= VIEW_RECORD_GRACE_EPOCHS + 2; e++) {
         now += VIEW_RECORD_EPOCH_MS;
         CHECK(view_records_tick(&t, now));
     }
@@ -422,7 +430,7 @@ static void test_add_ref_n() {
     // Release all 3 refs and let grace period expire -> record dies.
     view_records_release_n(&t, id, 3);
     CHECK(view_record_refs(r) == 0);
-    for (u32 e = 0; e < VIEW_RECORD_KEEPER_GRACE_EPOCHS; e++) {
+    for (u32 e = 0; e < VIEW_RECORD_GRACE_EPOCHS; e++) {
         now += VIEW_RECORD_EPOCH_MS;
         CHECK(view_records_tick(&t, now));
     }
@@ -443,7 +451,7 @@ static void test_generation_aba_and_release_guard() {
     u64 ia = make(&t, a);
     CHECK(view_record_index(ia) == 0 && (ia >> 32) == 1);
     view_records_release(&t, ia);
-    for (u32 e = 0; e <= VIEW_RECORD_KEEPER_GRACE_EPOCHS; e++) {
+    for (u32 e = 0; e <= VIEW_RECORD_GRACE_EPOCHS; e++) {
         now += VIEW_RECORD_EPOCH_MS;
         view_records_tick(&t, now);
     }
@@ -495,7 +503,7 @@ static void test_target_id_reset_on_reuse() {
     const ViewRecord* r = view_records_use(&t, ia);
     CHECK(r && r->target_id == 12345);
     view_records_release(&t, ia);
-    for (u32 e = 0; e != VIEW_RECORD_KEEPER_GRACE_EPOCHS + 6; e++) {
+    for (u32 e = 0; e != VIEW_RECORD_GRACE_EPOCHS + 6; e++) {
         now += VIEW_RECORD_EPOCH_MS;
         view_records_tick(&t, now);
     }
@@ -608,7 +616,7 @@ static void test_on_ref_dead_generation_recycle() {
     CHECK(g_ref_cb_state.total == 0);
     u64 now = 1000;
     CHECK(view_records_tick(&t, now));
-    for (u32 e = 0; e != VIEW_RECORD_KEEPER_GRACE_EPOCHS + 6; e++) {
+    for (u32 e = 0; e != VIEW_RECORD_GRACE_EPOCHS + 6; e++) {
         now += VIEW_RECORD_EPOCH_MS;
         view_records_tick(&t, now);
     }
@@ -930,7 +938,7 @@ void test_view_records() {
     test_on_ref_dead_generation_recycle();
     test_wake_compact();
     test_grace_and_recycling();
-    test_grace_without_keeper();
+    test_keeper_ownership();
     test_taken_again_restarts_grace();
     test_listing();
     test_insert_race();

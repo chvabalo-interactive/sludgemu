@@ -366,7 +366,6 @@ bool view_records_add_ref_n(ViewRecords* t, u64 id, u32 count) {
     if (!generation || index >= t->count)
         return false;
     ViewRecord* r = view_record_at(t, index);
-    u64 keeper = r->key.keeper;
     // Lock-free while refs > 0 and generation still matches `id`: atomic 64-bit CAS eliminates the
     // ABA race where `r` dies, is recycled, and becomes live in a new generation between checking
     // `generation` and incrementing `refs`.
@@ -380,12 +379,13 @@ bool view_records_add_ref_n(ViewRecords* t, u64 id, u32 count) {
         u64 next = pack_gen_refs(generation, refs + count);
         if ((u64)InterlockedCompareExchange64(&r->gen_refs, (LONG64)next, (LONG64)cur) == cur) {
             touch(t, r);
-            notify_ref(t, keeper, (s32)count);
+            notify_ref(t, r->key.keeper, (s32)count);
             return true;
         }
     }
     // From 0 under the shared lock: ticks kill unreferenced records under the exclusive one.
     AcquireSRWLockShared(&t->lock);
+    u64 keeper = 0;
     bool ok = view_record_generation(r) == generation && r->state == VIEW_RECORD_LIVE;
     if (ok) {
         keeper = r->key.keeper;
@@ -410,8 +410,6 @@ void view_records_release_n(ViewRecords* t, u64 id, u32 count) {
     if (!generation || index >= t->count)
         return;
     ViewRecord* r = view_record_at(t, index);
-    // The grace period starts at the last release: noted before the count can read 0 (ticks read both).
-    touch(t, r);
     // Validate ownership while the caller's refs are still held, then notify before subtracting.
     // A post-CAS notify would race another thread dropping the last ref: the record could die
     // (payload dropped, keeper released) before key.keeper is dereferenced. Validation with
@@ -424,6 +422,8 @@ void view_records_release_n(ViewRecords* t, u64 id, u32 count) {
                    index, generation, (u32)(valid >> 32), (u32)valid, count);
         return;
     }
+    // Only a valid release may refresh this generation. Touch before the count can read zero.
+    touch(t, r);
     u64 keeper = r->key.keeper;
     notify_ref(t, keeper, -(s32)count);
     u32 prev_refs = 0;
@@ -520,8 +520,10 @@ bool view_records_tick(ViewRecords* t, u64 now_ms) {
             if (view_record_refs(r) != 0 || InterlockedCompareExchange(&r->listed, 1, 0) != 0)
                 continue;
         }
-        u32 grace = r->key.keeper ? VIEW_RECORD_KEEPER_GRACE_EPOCHS : VIEW_RECORD_GRACE_EPOCHS;
-        if (epoch - r->used < grace) {
+        u32 age = epoch - r->used;
+        if (age < VIEW_RECORD_KEEPER_GRACE_EPOCHS ||
+            (age < VIEW_RECORD_GRACE_EPOCHS &&
+             !(r->key.keeper && t->can_retire_early && t->can_retire_early(r->key.keeper)))) {
             t->orphans[kept++] = index;
             continue;
         }
