@@ -40,7 +40,7 @@ void describe_address(const void* addr, char* out, usize cap) {
         const IMAGE_NT_HEADERS64* nt =
             (const IMAGE_NT_HEADERS64*)(b + ((const IMAGE_DOS_HEADER*)b)->e_lfanew);
         const IMAGE_DATA_DIRECTORY& ed = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
-        const char* mod_name = (HMODULE)base == GetModuleHandleW(nullptr) ? "sludgemu.exe" : "?";
+        const char* mod_name = (HMODULE)base == GetModuleHandleW(nullptr) ? "sludgemu host" : "?";
         if (ed.Size)
             mod_name = (const char*)(b + ((const IMAGE_EXPORT_DIRECTORY*)(b + ed.VirtualAddress))->Name);
         snprintf(out, cap, "%s+0x%llx", mod_name, (unsigned long long)((const u8*)addr - b));

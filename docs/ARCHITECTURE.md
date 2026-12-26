@@ -2,9 +2,19 @@
 
 ## Process model
 
-With no arguments, `sludgemu.exe` opens `sludgemu-launcher.exe` and exits. Selecting Play
-starts `sludgemu.exe` with a title path, just like a direct command-line launch.
-The runtime maps the title into its own process. To the user the title looks
+`sludgemu.exe` owns the desktop library. Play starts a fresh `sludgemu-runtime.exe`
+with private pipes, not a generated CLI command. The desktop sends a bounded, versioned
+launch request on stdin and receives startup stages or a failure on stdout. Logs use
+stderr and `sludgemu.log`, never the event stream. On title entry the desktop destroys
+the WebView. A native monitor waits for the process exit status, then restores the
+library and reports the result even if the runtime crashed without sending an event.
+
+`sludgemu-cli.exe` parses arguments and runs independently. Legacy calls to
+`sludgemu.exe` with arguments run the CLI without opening the desktop and return
+its exit code. Both native hosts call `runtime_run` with a `LaunchConfig` and share
+the same runtime objects, CPU check, TLS reserve and warm-up helper entry point.
+
+Only the native host maps the title. To the user the title looks
 like any native game: it creates its own top-level window, which we turn into a resizable
 desktop window with borderless fullscreen on F11 / Alt+Enter.
 
@@ -39,9 +49,9 @@ the address in disassembler terms, and returns 0. Nothing fails silently.
 
 Compilers address an executable's thread-local variables with a hard-coded TLS index of 0, since
 the native loader always gives the main executable slot 0. So the title exe has to own slot 0.
-`sludgemu.exe`'s own implicit TLS is nothing but a 64 KiB reserve block, so its slot 0 is handed
+Each native host's implicit TLS is nothing but a 64 KiB reserve block, so its slot 0 is handed
 to the title. An exe TLS callback copies the title's TLS template into that block on every thread
-attach, which is what the native loader would do. `sludgemu.exe` therefore must not use implicit
+attach, which is what the native loader would do. Neither native host may use other implicit
 TLS itself: no `thread_local`, no thread-safe statics (`/Zc:threadSafeInit-`), no incremental
 linking. Its per-thread state uses `TlsAlloc` slots instead. A startup check enforces this.
 
@@ -124,9 +134,9 @@ blocks are implemented natively on the Windows thread pool.
 
 Fetched at configure time, never vendored:
 - the D3D12 Agility SDK (NuGet): the desktop D3D12 runtime we translate to, independent of the OS
-  build. `D3D12Core.dll` goes to `D3D12\` next to `sludgemu.exe`, which exports
+  build. `D3D12Core.dll` goes to `D3D12\` beside both native hosts, which export
   `D3D12SDKVersion` / `D3D12SDKPath`. Its headers take precedence over the Windows SDK's.
-- the DirectStorage redistributable (NuGet), copied next to `sludgemu.exe` and delay-loaded.
+- the DirectStorage redistributable (NuGet), copied beside both hosts and delay-loaded.
 - libdeflate, for zlib decoding.
 - AMD's address library (addrlib, from Mesa), for console texture layouts.
 

@@ -85,7 +85,7 @@ UserSettings user_settings_load() {
     return settings;
 }
 
-bool user_settings_save(const UserSettings& settings) {
+static bool save_preferences(const UserSettings& settings) {
     wchar_t path[MAX_PATH], temp[MAX_PATH];
     if (!settings_path(path, true) ||
         _snwprintf_s(temp, MAX_PATH, _TRUNCATE, L"%s.%lu.tmp", path, GetCurrentProcessId()) < 0)
@@ -104,5 +104,36 @@ bool user_settings_save(const UserSettings& settings) {
         DeleteFileW(temp);
         return false;
     }
+    return true;
+}
+
+static UserSettings current;
+
+void user_settings_begin_session(const UserSettings& settings) {
+    current = settings;
+}
+
+UserSettings user_settings_current() {
+    return current;
+}
+
+bool user_settings_save_edits(const UserSettings& settings) {
+    UserSettings saved = user_settings_load();
+    auto merge = [&](auto field) {
+        if (settings.*field != current.*field)
+            saved.*field = settings.*field;
+    };
+    for (const Toggle& toggle : toggles)
+        merge(toggle.field);
+    merge(&UserSettings::opacity);
+    merge(&UserSettings::scale);
+    merge(&UserSettings::output_height);
+    merge(&UserSettings::dlss_mode);
+    merge(&UserSettings::fsr_mode);
+    merge(&UserSettings::hud_x);
+    merge(&UserSettings::hud_y);
+    if (!save_preferences(saved))
+        return false;
+    current = settings;
     return true;
 }

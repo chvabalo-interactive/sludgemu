@@ -44,7 +44,7 @@ void Loader::init(const wchar_t* title_dir) {
     InitializeCriticalSection(&m_lock);
     str_copy_w(m_title_dir, MAX_PATH, title_dir);
 
-    // The staged TLS donor copies live beside sludgemu.exe, resolved here before any title code
+    // The staged TLS donor copies live beside the native host, resolved here before any title code
     // runs. They are ordinary DLLs and loading one takes the loader lock, which must not happen
     // under m_lock (a thread attaching meanwhile would re-enter this loader).
     wchar_t self[MAX_PATH];
@@ -404,7 +404,7 @@ void Loader::forget_host_runtime_module(HMODULE handle) {
             InterlockedExchangePointer((void* volatile*)&m_host_runtime_patched[i], nullptr);
 }
 
-// The title exe's implicit TLS lives in slot 0, which sludgemu.exe reserves for it (see
+// The title exe's implicit TLS lives in slot 0, which the native host reserves for it (see
 // loader/tls_reserve.h), exactly where a native launch would put it. Hand-mapped title DLLs get a
 // native donor slot (see setup_dll_tls and loader/tls_donor.cpp); title DLLs that don't import
 // console modules are loaded natively and get TLS from the OS directly.

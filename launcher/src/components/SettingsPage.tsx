@@ -157,7 +157,7 @@ export function SettingsPage({
   dlss,
   launching,
 }: SettingsPageProps) {
-  const [draft, setDraft] = useState<Profile>(() => ({ ...defaults }));
+  const [draft, setDraft] = useState(defaults);
   const [devOpen, setDevOpen] = useState(false);
   const [clearing, setClearing] = useState(false);
   const [cacheMsg, setCacheMsg] = useState<string | null>(null);
@@ -165,6 +165,11 @@ export function SettingsPage({
   const dirty = !sameProfile(draft, defaults) ||
     shortcuts.overlay !== hotkeys.overlay || shortcuts.settings !== hotkeys.settings;
   const validationError = validateHotkeys(shortcuts) ?? validateProfile(draft);
+
+  useEffect(() => {
+    setDraft(defaults);
+    setShortcuts(hotkeys);
+  }, [defaults, hotkeys]);
 
   useEffect(() => {
     onDirtyChange(dirty);
@@ -187,8 +192,8 @@ export function SettingsPage({
           <div>
             <h2 className="text-base font-medium text-foreground">Settings</h2>
             <p className="mt-0.5 max-w-lg text-[11px] leading-relaxed text-muted-foreground">
-              Defaults for games that do not have their own settings. Saving updates those
-              games immediately; customized games keep their overrides.
+              Shared graphics and diagnostic preferences also update when you change
+              them in-game. Per-game overrides take priority.
             </p>
           </div>
           <Button size="sm" disabled={!dirty || validationError !== null} onClick={() => onSave(draft, shortcuts)}>
@@ -204,7 +209,7 @@ export function SettingsPage({
         <HotkeySettings hotkeys={shortcuts} onChange={setShortcuts} />
 
         <div className="mt-3 rounded-md border border-border bg-card/40">
-          <ProfileEditor value={draft} onChange={setDraft} variant="user" />
+          <ProfileEditor value={draft} onChange={setDraft} variant="user" global />
           <div className="border-t border-border px-4 py-2.5">
             <button
               type="button"

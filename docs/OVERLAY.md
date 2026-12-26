@@ -13,7 +13,7 @@ other as it was. Both start hidden unless the HUD is enabled at launch.
 | `F11` / `Alt+Enter` | fullscreen (existing window behaviour) |
 | `F12` | debugger frame capture (existing behaviour) |
 
-Change the two menu and HUD shortcuts in launcher Settings. For direct launches, set
+Change the two menu and HUD shortcuts in desktop Settings. For CLI launches, set
 `SLUDGE_OVERLAY_KEY` and `SLUDGE_SETTINGS_KEY` to different keys from `Insert`, `Home`
 and `F2` through `F8`. Invalid or conflicting bindings restore the default pair.
 
@@ -96,7 +96,9 @@ The emulator maintains `progress.json` separately in that folder.
 
 ## Saved preferences
 
-Settings are saved in `%LOCALAPPDATA%\sludgemu\settings.ini`, shared across titles.
+Desktop Settings, the CLI and the overlay share `%LOCALAPPDATA%\sludgemu\settings.ini`.
+Game overrides and CLI options apply to the current launch. Changing one setting in
+the overlay saves that preference without copying unrelated overrides into the defaults.
 Window mode, output resolution, VSync and HUD appearance change immediately.
 **Match window** follows the client size. Fixed presets fit the output into the selected
 dimensions without stretching the image. **Active output** shows the actual buffer size.
@@ -104,7 +106,8 @@ This changes the final presentation, not the game's internal rendering resolutio
 Disabling VSync allows tearing where supported; it does not remove a game's frame cap.
 With [Streamline](USAGE.md#dlss) available, you can switch between DLSS Super Resolution
 and FidelityFX without restarting. An explicit `--upscaler=fsr` launch skips Streamline,
-so switch the launcher profile back to automatic to enable DLSS.
+as does an explicit FSR game override. Choose Automatic in the game profile to
+follow the saved preference and allow in-game switching.
 
 **Graphics → Upscaler** selects AMD FSR or NVIDIA DLSS. Each remembers its own
 **Upscaling mode**: Automatic, Quality, Balanced, Performance or Ultra Performance.
@@ -120,7 +123,7 @@ Explicit launch flags take precedence without rewriting the saved preferences.
 
 ## Files it needs
 
-Next to `sludgemu.exe` (the build puts them there; keep them when redistributing):
+Next to the native hosts (the build puts them there; keep them when redistributing):
 
 - `assets/fonts/Inter-Regular.ttf`, `Inter-SemiBold.ttf` (Medium is no longer loaded)
 - `assets/fonts/LICENSE.txt` (Inter, SIL Open Font License 1.1)

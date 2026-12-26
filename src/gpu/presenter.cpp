@@ -374,7 +374,7 @@ static bool setup(Presenter* p) {
 // Graphics debugger captures. Under RenderDoc (renderdoccmd or its UI launching us) or PIX (pixtool or
 // its UI), F12 captures the next frame, and SLUDGE_RENDERDOC_FRAME=<n>[,<n>...] the frames after those
 // presents (up to 16, ascending). The debuggers' own capture keys are left alone: F12 goes through the
-// window, which owns the keyboard. PIX writes its captures next to sludgemu.exe. Title rendering runs on
+// window, which owns the keyboard. PIX writes its captures next to the native host. Title rendering runs on
 // its own queues, so a capture spans the whole frame.
 typedef int(__cdecl* RenderDocGetApi)(int version, void** api);
 typedef void(__cdecl* RenderDocSetCaptureKeys)(void* keys, int count);

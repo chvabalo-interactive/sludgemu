@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import type { Profile } from "@/lib/types";
+import { OUTPUT_HEIGHTS, UPSCALE_MODES, type Profile } from "@/lib/types";
 import { LIMITS } from "@/lib/args";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
@@ -78,12 +78,50 @@ export function UserRow({ label, description, children }: UserRowProps) {
   );
 }
 
+interface PreferenceRowProps<T> {
+  label: string;
+  description: string;
+  inheritLabel: string;
+  value: T | null;
+  options: readonly (readonly [T, string])[];
+  onChange: (value: T | null) => void;
+}
+
+function PreferenceRow<T extends boolean | number>({
+  label, description, inheritLabel, value, options, onChange,
+}: PreferenceRowProps<T>) {
+  return (
+    <UserRow label={label} description={description}>
+      <Select
+        value={value === null ? "inherit" : String(value)}
+        onValueChange={(key) => onChange(options.find(([option]) => String(option) === key)?.[0] ?? null)}
+      >
+        <SelectTrigger aria-label={label}>
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          <SelectItem value="inherit">{inheritLabel}</SelectItem>
+          {options.map(([option, name]) => (
+            <SelectItem key={String(option)} value={String(option)}>{name}</SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+    </UserRow>
+  );
+}
+
+const FULLSCREEN_CHOICES = [[false, "Windowed"], [true, "Borderless fullscreen"]] as const;
+const VSYNC_CHOICES = [[true, "On"], [false, "Off"]] as const;
+const OUTPUT_CHOICES = OUTPUT_HEIGHTS.map((height) => [height, height === 0 ? "Match window" : `${height}p`] as const);
+const MODE_CHOICES = UPSCALE_MODES.map((name, mode) => [mode, name] as const);
+
 export type EditorVariant = "user" | "developer" | "full";
 
 interface EditorProps {
   value: Profile;
   onChange: (next: Profile) => void;
   variant?: EditorVariant;
+  global?: boolean;
 }
 
 /**
@@ -93,7 +131,8 @@ interface EditorProps {
  * flag/environment spellings, shown only inside explicit disclosures.
  * Both variants edit the same Profile; the parent owns saving.
  */
-export function ProfileEditor({ value, onChange, variant = "full" }: EditorProps) {
+export function ProfileEditor({ value, onChange, variant = "full", global = false }: EditorProps) {
+  const inheritLabel = global ? "Built-in default" : "Use global setting";
   const set = (patch: Partial<Profile>) => onChange({ ...value, ...patch });
   const num = (raw: string) => {
     const n = Number.parseInt(raw, 10);
@@ -155,19 +194,61 @@ export function ProfileEditor({ value, onChange, variant = "full" }: EditorProps
           </UserRow>
           <UserRow
             label="Upscaling"
-            description="Automatic follows in-game settings, preferring DLSS Quality when installed and supported and falling back to FidelityFX (FSR). You can install DLSS in Settings or choose FSR directly."
+            description={global
+              ? "Shared with the in-game settings. With no saved choice, sludgemu prefers DLSS Quality when installed and supported, and falls back to FidelityFX (FSR)."
+              : "Follow the global preference or choose an upscaler for this game. DLSS requires a supported NVIDIA GPU and can be installed in Settings."}
           >
             <Select value={value.upscaler} onValueChange={(v) => set({ upscaler: v as Profile["upscaler"] })}>
               <SelectTrigger aria-label="Upscaling">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="auto">Automatic</SelectItem>
+                <SelectItem value="auto">{global ? "Keep saved preference" : "Use global setting"}</SelectItem>
                 <SelectItem value="dlss">DLSS</SelectItem>
                 <SelectItem value="fsr">FidelityFX (FSR)</SelectItem>
               </SelectContent>
             </Select>
           </UserRow>
+          <PreferenceRow
+            label="Window mode"
+            description="Borderless fullscreen fills the current monitor."
+            inheritLabel={inheritLabel}
+            value={value.fullscreen}
+            options={FULLSCREEN_CHOICES}
+            onChange={(fullscreen) => set({ fullscreen })}
+          />
+          <PreferenceRow
+            label="VSync"
+            description="Syncs presentation to your display. Turning it off can allow tearing."
+            inheritLabel={inheritLabel}
+            value={value.vsync}
+            options={VSYNC_CHOICES}
+            onChange={(vsync) => set({ vsync })}
+          />
+          <PreferenceRow
+            label="Output resolution"
+            description="Caps the final presentation size without changing the game's internal resolution."
+            inheritLabel={inheritLabel}
+            value={value.outputHeight}
+            options={OUTPUT_CHOICES}
+            onChange={(outputHeight) => set({ outputHeight })}
+          />
+          <PreferenceRow
+            label="DLSS mode"
+            description="Prefers this quality mode when the game's render size is compatible."
+            inheritLabel={inheritLabel}
+            value={value.dlssMode}
+            options={MODE_CHOICES}
+            onChange={(dlssMode) => set({ dlssMode })}
+          />
+          <PreferenceRow
+            label="FSR mode"
+            description="Uses this quality mode when the game lets FSR choose its render size."
+            inheritLabel={inheritLabel}
+            value={value.fsrMode}
+            options={MODE_CHOICES}
+            onChange={(fsrMode) => set({ fsrMode })}
+          />
           <UserRow
             label="Prepare shaders before launching"
             description="Compiles recorded pipelines ahead of time, so the first frames run smoothly."

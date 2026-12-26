@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "sludgemu-launcher",
+  "productName": "sludgemu",
   "version": "0.1.0",
   "identifier": "dev.sludgemu.launcher",
   "build": {
@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "sludgemu launcher",
+        "title": "sludgemu",
         "width": 1180,
         "height": 760,
         "minWidth": 1024,

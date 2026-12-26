@@ -5,7 +5,7 @@
 #include "common/log.h"
 #include "common/types.h"
 
-// Per-thread value in a dynamic TLS slot (TlsAlloc). sludgemu.exe must not use implicit TLS
+// Per-thread value in a dynamic TLS slot (TlsAlloc). The native host must not use implicit TLS
 // (thread_local / __declspec(thread)): its implicit TLS slot belongs to the title, see
 // loader/tls_reserve.h.
 class ThreadSlot {

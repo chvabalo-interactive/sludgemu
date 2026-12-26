@@ -6,6 +6,7 @@ mod diag;
 mod dlss;
 mod launch;
 mod paths;
+mod session;
 mod title;
 
 use config::{find_title, generate_id, validate_hotkeys, validate_id, validate_profile, Hotkeys, Profile};
@@ -193,14 +194,21 @@ async fn launch_title(app: tauri::AppHandle, id: String, mode: launch::AccountMo
     let pid = tauri::async_runtime::spawn_blocking(move || {
         let (entry, profile, hotkeys) = config::with_config(&app, false, |cfg| {
             let entry = find_title(cfg, &id)?.clone();
-            let profile = cfg
-                .profiles
-                .get(&id)
-                .cloned()
-                .unwrap_or_else(|| cfg.defaults.clone());
+            let profile = cfg.profiles.get(&id).cloned().unwrap_or_else(|| {
+                let mut defaults = cfg.defaults.clone();
+                // A saved provider preference remains switchable in the overlay.
+                // Only an explicit game override disables the other provider.
+                defaults.upscaler = "auto".into();
+                defaults.fullscreen = None;
+                defaults.vsync = None;
+                defaults.output_height = None;
+                defaults.dlss_mode = None;
+                defaults.fsr_mode = None;
+                defaults
+            });
             Ok((entry, profile, cfg.hotkeys.clone()))
         })?;
-        launch::launch_blocking(&entry, &profile, &hotkeys, mode)
+        session::launch(app, id, || launch::start(&entry, &profile, &hotkeys, mode))
     })
     .await
     .map_err(|e| format!("Launch failed: {}", e))??;
@@ -298,6 +306,8 @@ pub fn run() {
             open_dlss_terms,
             launch_title,
             get_achievements,
+            session::get_session,
+            session::dismiss_session,
             get_artwork,
             check_title,
             native_xbox_available,
@@ -306,6 +316,7 @@ pub fn run() {
             open_log_folder,
             reveal_title
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running sludgemu launcher");
+        .build(tauri::generate_context!())
+        .expect("cannot initialize sludgemu")
+        .run(session::run_event);
 }

@@ -28,7 +28,7 @@ if(CMAKE_CONFIGURATION_TYPES)
     string(APPEND SLUDGE_BIN_DIR "/$<CONFIG>")
 endif()
 
-option(SLUDGE_BUILD_LAUNCHER "Build the launcher next to sludgemu.exe" ON)
+option(SLUDGE_BUILD_LAUNCHER "Build the desktop app and its private session host" ON)
 option(SLUDGE_RUNTIME_TESTS "Build the GPU runtime integration tests" OFF)
 option(SLUDGE_BUILD_TESTS "Build native tests" ${SLUDGE_RUNTIME_TESTS})
 option(SLUDGE_BUILD_TOOLS "Build developer tools including shader_tool" OFF)
@@ -155,7 +155,7 @@ include(cmake/addrlib.cmake)
 include(cmake/nuget.cmake)
 
 # DirectStorage (desktop): backs the console DirectStorage API. Redistributable DLLs are copied
-# next to sludgemu.exe.
+# next to the native hosts.
 sludge_fetch_nuget(dstorage_pkg Microsoft.Direct3D.DirectStorage 1.3.0
     8ab6c1082537565388b79050d94fdd7f5f437cd0f1d909e7b19f786042b97177)
 add_library(dstorage SHARED IMPORTED GLOBAL)
@@ -169,7 +169,7 @@ set(SLUDGE_DSTORAGE_DLLS
 
 # D3D12 Agility SDK: the desktop D3D12 runtime we translate to, independent of the OS build.
 # D3D12Core.dll (and the debug layer) go to bin/<config>/D3D12/, found through the
-# D3D12SDKVersion / D3D12SDKPath exports of sludgemu.exe. Its headers take precedence over the
+# D3D12SDKVersion / D3D12SDKPath exports of the native hosts. Its headers take precedence over the
 # Windows SDK's.
 sludge_fetch_nuget(agility_pkg Microsoft.Direct3D.D3D12 1.620.2
     70489669c2bbeaf318b62d72b0ac3e753d521387bfc848c9763791c4e920bfcc)
@@ -181,7 +181,7 @@ set(SLUDGE_AGILITY_DLLS
 
 # DirectX Shader Compiler: compiles our own shaders at build time (dxc.exe) and translated title
 # shaders at run time (dxcompiler.dll, with dxil.dll for validation and signing, copied next to
-# sludgemu.exe).
+# the native hosts).
 sludge_fetch_nuget(dxc_pkg Microsoft.Direct3D.DXC 1.9.2609.5
     73cfa082245918c2cc1ec6740250eb7377e83a757b3b3a3e16e0d71535bfbfc3)
 set(SLUDGE_DXC_EXE ${dxc_pkg_SOURCE_DIR}/build/native/bin/x64/dxc.exe)
@@ -249,7 +249,7 @@ target_compile_options(implot PRIVATE /w ${SLUDGE_ARCH} /Zc:threadSafeInit-)
 # Inter fonts for the overlay (Regular = default/text, SemiBold = FPS value; Medium is not
 # loaded): the static TrueType instances from the official v4.1 release zip
 # (extras/ttf; ImGui rasterises with stb_truetype, which cannot read the CFF .otf halves).
-# src/CMakeLists.txt copies them next to sludgemu.exe under assets/fonts/ with the OFL license text.
+# src/CMakeLists.txt copies them next to the native hosts under assets/fonts/ with the OFL license text.
 FetchContent_Declare(inter
     URL https://github.com/rsms/inter/releases/download/v4.1/Inter-4.1.zip
     URL_HASH SHA256=9883fdd4a49d4fb66bd8177ba6625ef9a64aa45899767dde3d36aa425756b11e
@@ -265,12 +265,10 @@ include(cmake/shaders.cmake)
 
 add_subdirectory(src)
 
-# The Tauri launcher (launcher/): cargo builds it and the copy lands next to sludgemu.exe
-# (see launcher/CMakeLists.txt). Default on, so a plain build produces the runnable pair;
-# off builds the native runtime alone and needs no Node/npm/Rust.
+add_custom_target(sludgemu ALL DEPENDS sludgemu-cli)
 if(SLUDGE_BUILD_LAUNCHER)
     add_subdirectory(launcher)
-    add_dependencies(sludgemu sludgemu-launcher)
+    add_dependencies(sludgemu sludgemu-launcher sludgemu-runtime)
 endif()
 
 if(SLUDGE_BUILD_TOOLS)

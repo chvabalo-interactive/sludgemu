@@ -13,7 +13,7 @@ extern "C" IMAGE_DOS_HEADER __ImageBase;
 // The CRT's _tls_start/_tls_end markers and alignment padding around the reserve.
 #define TLS_RESERVE_SLACK 256
 
-// sludgemu.exe's only thread-local variable.
+// The native host's only thread-local variable.
 __declspec(thread) __declspec(align(64)) static u8 t_title_tls_reserve[TITLE_TLS_RESERVE];
 
 static volatile TlsThreadCallback g_callback = nullptr;
@@ -44,15 +44,15 @@ bool tls_reserve_init(TlsThreadCallback callback) {
     g_capacity = (u32)(tls->EndAddressOfRawData - tls->StartAddressOfRawData) + tls->SizeOfZeroFill;
 
     // The reserve must be the start of the block and essentially all of it: anything else in
-    // sludgemu.exe's TLS would be overwritten by the title's template.
+    // the host's TLS would be overwritten by the title's template.
     const u8* block = (const u8*)tls_reserve_block();
     const u8* reserve = &t_title_tls_reserve[0];
     if (_tls_index != 0) {
-        LOG_E("tls", "sludgemu.exe got TLS index %lu, expected 0", _tls_index);
+        LOG_E("tls", "sludgemu host got TLS index %lu, expected 0", _tls_index);
         return false;
     }
     if (reserve < block || reserve - block > TLS_RESERVE_SLACK || g_capacity > TITLE_TLS_RESERVE + TLS_RESERVE_SLACK) {
-        LOG_E("tls", "sludgemu.exe uses implicit TLS besides the title reserve (block %p, reserve %p, size 0x%x)",
+        LOG_E("tls", "sludgemu host uses implicit TLS besides the title reserve (block %p, reserve %p, size 0x%x)",
               block, reserve, g_capacity);
         return false;
     }

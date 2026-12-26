@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { AnimatePresence, MotionConfig, motion } from "motion/react";
-import { getCurrentWindow } from "@tauri-apps/api/window";
+import { MotionConfig, motion } from "motion/react";
 import {
   CircleUserRound,
   FolderOpen,
@@ -12,10 +11,14 @@ import {
   Trash2,
 } from "lucide-react";
 import logoUrl from "../../assets/icons/sludgemu128.png";
+import { gameProfileFromDefaults } from "@/lib/types";
 import type { Hotkeys, LauncherState, Profile, TitleEntry } from "@/lib/types";
 import {
   addTitleFromPicker,
+  dismissSession,
+  getSession,
   getState,
+  isTerminalSession,
   launchTitle,
   nativeXboxAvailable,
   openLogFolder,
@@ -24,6 +27,7 @@ import {
   saveDefaults,
   saveProfile,
 } from "@/lib/api";
+import type { RuntimeSession } from "@/lib/api";
 import { playMode } from "@/lib/account";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
@@ -43,6 +47,7 @@ import type { ConfirmState } from "@/components/GameSettingsPage";
 import { SettingsPage, useDlssSetup } from "@/components/SettingsPage";
 import { AccountNotice, AccountsPage, useAccount } from "@/components/AccountsPage";
 import { VirtualGrid } from "@/components/VirtualGrid";
+import { SessionPanel } from "@/components/SessionPanel";
 
 type Tab = "library" | "settings" | "accounts";
 
@@ -64,7 +69,13 @@ export function App() {
   const [showAdd, setShowAdd] = useState(false);
   const [search, setSearch] = useState("");
   const [adding, setAdding] = useState(false);
-  const [launching, setLaunching] = useState<TitleEntry | null>(null);
+  const [pendingLaunch, setPendingLaunch] = useState<TitleEntry | null>(null);
+  const [launchFailure, setLaunchFailure] = useState<{ titleName: string; detail: string } | null>(null);
+  const [session, setSession] = useState<RuntimeSession | null>(null);
+  const [sessionRequest, setSessionRequest] = useState<{ pid: number | null }>({ pid: null });
+  const [checkingSession, setCheckingSession] = useState(true);
+  const [sessionStatusError, setSessionStatusError] = useState<string | null>(null);
+  const [dismissingSession, setDismissingSession] = useState(false);
   const [errorDialog, setErrorDialog] = useState<string | null>(null);
   const [confirmDialog, setConfirmDialog] = useState<ConfirmState | null>(null);
   const [removeTarget, setRemoveTarget] = useState<TitleEntry | null>(null);
@@ -81,6 +92,62 @@ export function App() {
       .catch((e) => setLoadError(errorText(e)));
     nativeXboxAvailable().then(setHasNativeXbox, () => setHasNativeXbox(false));
   }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout>;
+    let active = sessionRequest.pid !== null;
+    let previous: RuntimeSession | null | undefined;
+
+    // Rust retains terminal sessions across WebView teardown. Only keep
+    // polling while a launch is known or the last snapshot is active.
+    const check = async () => {
+      try {
+        const current = await getSession();
+        if (cancelled) return;
+        active = current !== null && !isTerminalSession(current.phase);
+        if (previous === undefined) {
+          if (current) setLaunchFailure(null);
+          if (sessionRequest.pid !== null) setPendingLaunch(null);
+        }
+        if (
+          !current ||
+          !previous ||
+          previous.pid !== current.pid ||
+          previous.titleId !== current.titleId ||
+          previous.phase !== current.phase ||
+          previous.detail !== current.detail ||
+          previous.exitCode !== current.exitCode
+        ) {
+          setSession(current);
+          previous = current;
+        }
+        setSessionStatusError(null);
+        if (active) timer = setTimeout(check, current?.phase === "running" ? 1000 : 200);
+      } catch (e) {
+        if (cancelled) return;
+        setSessionStatusError(errorText(e));
+        if (active) timer = setTimeout(check, 1000);
+      } finally {
+        if (!cancelled) setCheckingSession(false);
+      }
+    };
+    void check();
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [sessionRequest]);
+
+  const checkSession = (pid: number | null = null) => {
+    setCheckingSession(true);
+    setSessionRequest({ pid });
+  };
+
+  const sessionTitle = session ? state?.titles.find((t) => t.id === session.titleId) : null;
+  const sessionTerminal = session !== null && isTerminalSession(session.phase);
+  const launchActive = pendingLaunch !== null || (session !== null && !sessionTerminal);
+  const launchDisabled = launchActive || checkingSession || sessionTerminal || sessionStatusError !== null;
 
   const titles = useMemo(() => {
     const all = state?.titles ?? [];
@@ -170,44 +237,57 @@ export function App() {
   const handleSaveDefaults = async (draft: Profile, hotkeys: Hotkeys) => {
     try {
       await saveDefaults(draft, hotkeys);
-      setState((current) => (current ? { ...current, defaults: draft, hotkeys } : current));
+      await refreshState();
     } catch (e) {
       setErrorDialog(errorText(e));
     }
   };
 
-  const handleLaunch = async (id: string, draft: Profile, xboxSignIn = false) => {
-    const entry = state?.titles.find((t) => t.id === id);
-    if (!entry) return;
+  const handleLaunch = async (entry: TitleEntry, draft?: Profile, xboxSignIn = false) => {
+    if (!state || launchDisabled) return;
     if (dlss.state.phase === "installing") {
       setErrorDialog("Wait for DLSS setup to finish in Settings before launching a game.");
       return;
     }
-    setLaunching(entry);
+    setDialogId(null);
+    setLaunchFailure(null);
+    setPendingLaunch(entry);
     try {
-      const saved = state?.profiles[id] ?? state?.defaults;
-      if (saved && !sameProfile(draft, saved)) await saveProfile(id, draft);
+      if (draft && !sameProfile(draft, state.profiles[entry.id] ?? gameProfileFromDefaults(state.defaults))) {
+        await saveProfile(entry.id, draft);
+        setState((current) =>
+          current ? { ...current, profiles: { ...current.profiles, [entry.id]: draft } } : current
+        );
+      }
       let profile = account.profile;
       if (!xboxSignIn && !account.offline) {
-        // A sign-in the user started is theirs to finish; a restore is only waited for. Without a verified
-        // profile afterwards (no session, helper missing or failed) Play uses offline saves: the Accounts
-        // page and the library notice say why.
+        // A sign-in the user started is theirs to finish. Wait for a restore,
+        // then let Play fall back to offline saves without a verified profile.
         if (account.busy && account.busy !== "restore")
           throw new Error("Finish the account request in Accounts first.");
         profile = (await account.settled()).profile;
       }
       const mode = xboxSignIn ? (profile?.xuid ? "linked" : "native") : playMode(account.offline, profile);
-      await launchTitle(id, mode);
-      await getCurrentWindow().close();
+      const { pid } = await launchTitle(entry.id, mode);
+      checkSession(pid);
     } catch (e) {
-      setLaunching(null);
-      setErrorDialog(errorText(e));
+      setPendingLaunch(null);
+      setLaunchFailure({ titleName: entry.displayName, detail: errorText(e) });
+      checkSession();
     }
   };
 
-  const playTitle = (title: TitleEntry) => {
-    const effective = state?.profiles[title.id] ?? state?.defaults;
-    if (effective) void handleLaunch(title.id, effective);
+  const dismissTerminalSession = async () => {
+    if (!session || !sessionTerminal || dismissingSession) return;
+    setDismissingSession(true);
+    try {
+      await dismissSession(session.pid);
+      setSession(null);
+    } catch (e) {
+      setErrorDialog(errorText(e));
+    } finally {
+      setDismissingSession(false);
+    }
   };
 
   const openEditor = (title: TitleEntry) => {
@@ -287,6 +367,23 @@ export function App() {
         </aside>
 
         <main className="flex min-w-0 flex-1 flex-col">
+          {session || pendingLaunch || launchFailure || sessionStatusError ? (
+            <SessionPanel
+              phase={session?.phase ?? (pendingLaunch ? "starting" : launchFailure ? "failed" : "unavailable")}
+              titleName={sessionTitle?.displayName ?? pendingLaunch?.displayName ?? launchFailure?.titleName}
+              detail={session?.detail ?? (pendingLaunch ? "Preparing the game session…" : launchFailure?.detail ?? "")}
+              exitCode={session?.exitCode}
+              statusError={sessionStatusError}
+              dismissing={dismissingSession}
+              onDismiss={sessionTerminal
+                ? () => void dismissTerminalSession()
+                : launchFailure ? () => setLaunchFailure(null) : undefined}
+              onRetry={sessionStatusError && !session && !pendingLaunch && !checkingSession ? () => checkSession() : undefined}
+              onOpenLogs={launchFailure || sessionStatusError || session?.phase === "crashed" || session?.phase === "failed"
+                ? () => void openLogFolder().catch((e) => setErrorDialog(errorText(e)))
+                : undefined}
+            />
+          ) : null}
           {loadError ? (
             <div className="flex flex-1 items-center justify-center p-6">
               <div className="max-w-md text-center">
@@ -322,8 +419,8 @@ export function App() {
                     title={editorTitle}
                     savedProfile={state.profiles[editorTitle.id]}
                     defaults={state.defaults}
-                    launching={launching !== null}
-                    onLaunch={(id, draft) => void handleLaunch(id, draft)}
+                    launchDisabled={launchDisabled}
+                    onLaunch={(draft) => void handleLaunch(editorTitle, draft)}
                     onSave={(id, draft) => void handleSaveProfile(id, draft)}
                     onResetToGlobal={(id) => void handleResetProfile(id)}
                     onBack={() => requestNav(() => setEditorId(null))}
@@ -350,8 +447,8 @@ export function App() {
                     </div>
                     <FeaturedGame
                       title={featuredTitle}
-                      launching={launching !== null}
-                      onPlay={playTitle}
+                      launchDisabled={launchDisabled}
+                      onPlay={(title) => void handleLaunch(title)}
                       onGear={openEditor}
                       onManage={(t) => setManageId(t.id)}
                     />
@@ -396,11 +493,12 @@ export function App() {
                       <VirtualGrid
                         items={titles}
                         selectedId={dialogId}
+                        launchDisabled={launchDisabled}
                         className="min-h-0 flex-1"
                         onSelect={(id) => setDialogId(id)}
                         onPlay={(id) => {
                           const t = state.titles.find((x) => x.id === id);
-                          if (t) playTitle(t);
+                          if (t) void handleLaunch(t);
                         }}
                       />
                     )}
@@ -410,9 +508,13 @@ export function App() {
                 <AccountsPage
                   account={account}
                   titles={state.titles}
-                  launching={launching !== null}
+                  launching={launchActive}
+                  launchDisabled={launchDisabled}
                   onNativeLaunch={hasNativeXbox
-                    ? (id) => void handleLaunch(id, state.profiles[id] ?? state.defaults, true)
+                    ? (id) => {
+                        const title = state.titles.find((t) => t.id === id);
+                        if (title) void handleLaunch(title, undefined, true);
+                      }
                     : undefined}
                 />
               ) : (
@@ -423,7 +525,7 @@ export function App() {
                   onDirtyChange={setFormDirty}
                   onError={setErrorDialog}
                   dlss={dlss}
-                  launching={launching !== null}
+                  launching={launchActive || checkingSession || sessionStatusError !== null}
                 />
               )}
             </motion.div>
@@ -433,9 +535,9 @@ export function App() {
 
       <GameDialog
         title={dialogTitle}
-        launching={launching !== null}
+        launchDisabled={launchDisabled}
         onClose={() => setDialogId(null)}
-        onPlay={playTitle}
+        onPlay={(title) => void handleLaunch(title)}
         onGear={openEditor}
         onManage={(t) => setManageId(t.id)}
       />
@@ -448,25 +550,6 @@ export function App() {
         }}
       />
       <AddGameDialog open={showAdd} busy={adding} onClose={() => setShowAdd(false)} onPick={(kind) => void handleAdd(kind)} />
-
-      <AnimatePresence>
-        {launching ? (
-          <motion.div
-            key="launching"
-            initial={{ opacity: 0, y: 8 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: 8 }}
-            transition={{ duration: 0.15 }}
-            className="fixed bottom-4 right-4 z-50 flex items-center gap-2.5 rounded-md border border-border bg-popover px-3 py-2.5 shadow-xl"
-          >
-            <LoaderCircle className="size-4 animate-spin text-primary" />
-            <div>
-              <div className="text-[13px] font-medium text-foreground">Launching {launching.displayName}</div>
-              <div className="text-[11px] text-muted-foreground">The launcher closes once sludgemu is running.</div>
-            </div>
-          </motion.div>
-        ) : null}
-      </AnimatePresence>
 
       <Dialog open={errorDialog !== null} onOpenChange={(open) => !open && setErrorDialog(null)}>
         <DialogContent>

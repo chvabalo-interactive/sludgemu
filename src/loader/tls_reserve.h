@@ -6,11 +6,11 @@
 //
 // Compilers address an executable's thread-local variables with a hard-coded TLS index of 0,
 // because the Windows loader always gives the main executable slot 0. The title exe therefore
-// has to own slot 0. sludgemu.exe's own implicit TLS consists of nothing but a large reserve
-// block, so slot 0 (sludgemu.exe's) is handed to the title: on every thread attach the loader
+// has to own slot 0. The host's own implicit TLS consists of nothing but a large reserve
+// block, so the host's slot 0 is handed to the title: on every thread attach the loader
 // copies the title's TLS template into the slot-0 block, just as the native loader would.
 //
-// sludgemu.exe must not use implicit TLS for anything else (no thread_local / __declspec(thread),
+// Neither host may use implicit TLS for anything else (no thread_local / __declspec(thread),
 // built with /Zc:threadSafeInit-). tls_reserve_init() verifies that.
 
 typedef void (*TlsThreadCallback)(u32 reason); // DLL_THREAD_ATTACH / DLL_THREAD_DETACH

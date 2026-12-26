@@ -5,7 +5,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Native buffer sizes in src/main.cpp (watch_write[128], trace_exec[256]).
+#[path = "native_settings.rs"]
+mod native_settings;
+
+const CONFIG_VERSION: u32 = 2;
+const OUTPUT_HEIGHTS: &[u32] = &[0, 720, 900, 1080, 1440, 2160];
+const UPSCALE_MODES: &[u32] = &[0, 1, 2, 3, 4];
+
+/// Native UTF-8 buffer sizes in src/runtime.h (watch_write[128], trace_exec[256]).
 pub const WATCH_WRITE_MAX: usize = 127;
 pub const TRACE_EXEC_MAX: usize = 255;
 pub const TITLE_ARGS_MAX: usize = 1024;
@@ -41,6 +48,11 @@ pub struct Profile {
     pub lan_port: u16,
     pub model: String,
     pub upscaler: String,
+    pub fullscreen: Option<bool>,
+    pub vsync: Option<bool>,
+    pub output_height: Option<u32>,
+    pub dlss_mode: Option<u32>,
+    pub fsr_mode: Option<u32>,
     pub log_level: String,
     pub kbm: bool,
     pub console: bool,
@@ -70,9 +82,13 @@ impl Default for Profile {
             local_players: 1,
             lan_port: 0,
             model: "auto".to_string(),
-            // No --upscaler argument: the native runtime prefers DLSS Quality
-            // where the GPU supports it and falls back to FidelityFX.
+            // Auto leaves the saved native provider preference alone.
             upscaler: "auto".to_string(),
+            fullscreen: None,
+            vsync: None,
+            output_height: None,
+            dlss_mode: None,
+            fsr_mode: None,
             log_level: "info".to_string(),
             kbm: false,
             console: false,
@@ -121,6 +137,18 @@ pub fn validate_profile(p: &Profile) -> Result<(), String> {
     }
     one_of(&p.model, &["auto", "series-x", "series-s"], "console model")?;
     one_of(&p.upscaler, &["auto", "fsr", "dlss"], "upscaler")?;
+    if p.output_height
+        .is_some_and(|height| !OUTPUT_HEIGHTS.contains(&height))
+    {
+        return Err("Unsupported output resolution.".to_string());
+    }
+    if [p.dlss_mode, p.fsr_mode]
+        .into_iter()
+        .flatten()
+        .any(|mode| !UPSCALE_MODES.contains(&mode))
+    {
+        return Err("Unknown upscaling mode.".to_string());
+    }
     one_of(
         &p.log_level,
         &["trace", "debug", "info", "warn", "error"],
@@ -139,13 +167,13 @@ pub fn validate_profile(p: &Profile) -> Result<(), String> {
     if p.dump_threads_after > SECONDS_MAX {
         return Err("Dump-threads interval is out of range.".to_string());
     }
-    if p.watch_write.chars().count() > WATCH_WRITE_MAX {
-        return Err("Watch-write exceeds the native 127-character limit.".to_string());
+    if p.watch_write.len() > WATCH_WRITE_MAX {
+        return Err("Watch-write exceeds the native 127-byte UTF-8 limit.".to_string());
     }
-    if p.trace_exec.chars().count() > TRACE_EXEC_MAX {
-        return Err("Trace-exec exceeds the native 255-character limit.".to_string());
+    if p.trace_exec.len() > TRACE_EXEC_MAX {
+        return Err("Trace-exec exceeds the native 255-byte UTF-8 limit.".to_string());
     }
-    if p.title_args.chars().count() > TITLE_ARGS_MAX {
+    if p.title_args.encode_utf16().count() > TITLE_ARGS_MAX {
         return Err("Title arguments exceed the 1024-character limit.".to_string());
     }
     if has_control_except_tab(&p.watch_write) {
@@ -190,6 +218,7 @@ pub struct LauncherState {
 #[serde(rename_all = "camelCase")]
 pub struct ConfigFile {
     pub version: u32,
+    #[serde(serialize_with = "serialize_launcher_defaults")]
     pub defaults: Profile,
     pub titles: Vec<TitleEntry>,
     pub profiles: BTreeMap<String, Profile>,
@@ -200,10 +229,63 @@ pub struct ConfigFile {
     pub offline_saves: bool,
 }
 
+// Only launcher-specific defaults belong in launcher.json. Deserialize the
+// full profile so v1 can still supply values for the one-time INI migration.
+fn serialize_launcher_defaults<S: serde::Serializer>(
+    profile: &Profile,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct LauncherDefaults<'a> {
+        local_players: u8,
+        lan_port: u16,
+        model: &'a str,
+        log_level: &'a str,
+        kbm: bool,
+        console: bool,
+        gpu_warp: bool,
+        overlay: &'a str,
+        shader_cache: &'a str,
+        shader_backend: &'a str,
+        dxil_validate: bool,
+        frame_dump: bool,
+        frame_dump_at: u32,
+        break_on_stub: bool,
+        profile: bool,
+        dump_threads_after: u32,
+        watch_write: &'a str,
+        trace_exec: &'a str,
+        title_args: &'a str,
+    }
+    LauncherDefaults {
+        local_players: profile.local_players,
+        lan_port: profile.lan_port,
+        model: &profile.model,
+        log_level: &profile.log_level,
+        kbm: profile.kbm,
+        console: profile.console,
+        gpu_warp: profile.gpu_warp,
+        overlay: &profile.overlay,
+        shader_cache: &profile.shader_cache,
+        shader_backend: &profile.shader_backend,
+        dxil_validate: profile.dxil_validate,
+        frame_dump: profile.frame_dump,
+        frame_dump_at: profile.frame_dump_at,
+        break_on_stub: profile.break_on_stub,
+        profile: profile.profile,
+        dump_threads_after: profile.dump_threads_after,
+        watch_write: &profile.watch_write,
+        trace_exec: &profile.trace_exec,
+        title_args: &profile.title_args,
+    }
+    .serialize(serializer)
+}
+
 impl Default for ConfigFile {
     fn default() -> Self {
         ConfigFile {
-            version: 1,
+            version: CONFIG_VERSION,
             defaults: Profile::default(),
             titles: Vec::new(),
             profiles: BTreeMap::new(),
@@ -240,14 +322,14 @@ pub fn config_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
 }
 
 fn load_config(path: &Path) -> Result<ConfigFile, String> {
-    if !path.exists() {
-        return Ok(ConfigFile::default());
-    }
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("Cannot read launcher config {}: {}", path.display(), e))?;
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ConfigFile::default()),
+        Err(e) => return Err(format!("Cannot read launcher config {}: {}", path.display(), e)),
+    };
     let cfg: ConfigFile = serde_json::from_str(&text)
         .map_err(|e| format!("Launcher config {} is corrupt: {}", path.display(), e))?;
-    if cfg.version != 1 {
+    if !matches!(cfg.version, 1 | CONFIG_VERSION) {
         return Err(format!(
             "Unsupported launcher config version {}.",
             cfg.version
@@ -257,41 +339,71 @@ fn load_config(path: &Path) -> Result<ConfigFile, String> {
 }
 
 fn save_config(path: &Path, cfg: &ConfigFile) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(cfg)
+        .map_err(|e| format!("Cannot serialize launcher config: {}", e))?;
+    atomic_write(path, text.as_bytes())
+}
+
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = path
         .parent()
-        .ok_or_else(|| "Launcher config path has no parent directory.".to_string())?;
+        .ok_or_else(|| format!("{} has no parent directory.", path.display()))?;
     std::fs::create_dir_all(parent)
         .map_err(|e| format!("Cannot create {}: {}", parent.display(), e))?;
     let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
-    tmp_name.push(".tmp");
+    tmp_name.push(format!(".{}.tmp", std::process::id()));
     let tmp = parent.join(tmp_name);
-    let text = serde_json::to_string_pretty(cfg)
-        .map_err(|e| format!("Cannot serialize launcher config: {}", e))?;
-    std::fs::write(&tmp, text).map_err(|e| format!("Cannot write {}: {}", tmp.display(), e))?;
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(path);
-        std::fs::rename(&tmp, path)
-            .map_err(|e2| format!("Cannot replace launcher config ({}; retry: {})", e, e2))?;
+    let result = std::fs::write(&tmp, bytes)
+        .map_err(|e| format!("Cannot write {}: {}", tmp.display(), e))
+        .and_then(|()| {
+            std::fs::rename(&tmp, path)
+                .map_err(|e| format!("Cannot replace {}: {}", path.display(), e))
+        });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    Ok(())
+    result
 }
 
-/// Runs f against the stored config and persists changes atomically.
-/// The config file always lives at a Rust-derived path under app data;
-/// no path from the frontend is ever accepted for it.
+/// Loads shared native defaults afresh, then runs f against the combined
+/// config. Each changed file is replaced atomically.
 pub fn with_config<R>(
     app: &tauri::AppHandle,
     persist: bool,
     f: impl FnOnce(&mut ConfigFile) -> Result<R, String>,
 ) -> Result<R, String> {
     let path = config_path(app)?;
+    let settings = std::env::var_os("LOCALAPPDATA")
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| PathBuf::from(dir).join("sludgemu").join("settings.ini"))
+        .ok_or_else(|| "Cannot locate native settings: LOCALAPPDATA is not set.".to_string())?;
     let _guard = CONFIG_LOCK
         .lock()
         .map_err(|_| "Launcher config lock is poisoned.".to_string())?;
-    let mut cfg = load_config(&path)?;
+    with_config_paths(&path, &settings, persist, f)
+}
+
+fn with_config_paths<R>(
+    path: &Path,
+    settings_path: &Path,
+    persist: bool,
+    f: impl FnOnce(&mut ConfigFile) -> Result<R, String>,
+) -> Result<R, String> {
+    let mut cfg = load_config(path)?;
+    let mut settings = native_settings::SettingsIni::load(settings_path)?;
+    let migrate = cfg.version == 1;
+    if migrate {
+        settings.migrate(&cfg.defaults);
+        cfg.version = CONFIG_VERSION;
+    }
+    settings.apply(&mut cfg.defaults);
     let result = f(&mut cfg)?;
     if persist {
-        save_config(&path, &cfg)?;
+        settings.update(&cfg.defaults);
+    }
+    if persist || migrate {
+        settings.save(settings_path)?;
+        save_config(path, &cfg)?;
     }
     Ok(result)
 }
@@ -377,18 +489,76 @@ mod tests {
     }
 
     #[test]
-    fn offline_saves_choice_persists() {
-        let dir = std::env::temp_dir().join(format!("sludgemu-launcher-test-{}", std::process::id()));
-        let path = dir.join("launcher.json");
-        std::fs::create_dir_all(&dir).unwrap();
-        // A config written before the choice existed loads with it off.
-        std::fs::write(&path, r#"{"version":1,"defaults":{},"titles":[],"profiles":{}}"#).unwrap();
-        let mut cfg = load_config(&path).unwrap();
-        assert!(!cfg.offline_saves);
-        cfg.offline_saves = true;
-        save_config(&path, &cfg).unwrap();
-        assert!(load_config(&path).unwrap().offline_saves);
-        let _ = std::fs::remove_dir_all(&dir);
+    fn optional_profile_settings_keep_false_and_zero_but_default_to_inherit() {
+        let p: Profile = serde_json::from_str(
+            r#"{"fullscreen":false,"vsync":false,"outputHeight":0,"dlssMode":0}"#,
+        ).unwrap();
+        assert_eq!(p.fullscreen, Some(false));
+        assert_eq!(p.vsync, Some(false));
+        assert_eq!(p.output_height, Some(0));
+        assert_eq!(p.dlss_mode, Some(0));
+        assert_eq!(p.fsr_mode, None);
+        validate_profile(&p).unwrap();
+        for invalid in [
+            Profile { output_height: Some(768), ..p.clone() },
+            Profile { dlss_mode: Some(5), ..p.clone() },
+            Profile { fsr_mode: Some(5), ..p.clone() },
+        ] {
+            assert!(validate_profile(&invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn reload_picks_up_native_edits_after_one_time_migration() {
+        let folder = std::env::temp_dir().join(format!(
+            "sludgemu-settings-test-{}-{}",
+            std::process::id(),
+            ID_COUNTER.fetch_add(1, Ordering::Relaxed),
+        ));
+        std::fs::create_dir(&folder).unwrap();
+        struct RemoveFolder(PathBuf);
+        impl Drop for RemoveFolder {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = RemoveFolder(folder.clone());
+        let config = folder.join("launcher.json");
+        let settings = folder.join("settings.ini");
+        std::fs::write(
+            &config,
+            r#"{"version":1,"defaults":{"upscaler":"fsr","gpuDebug":true,"console":true,"localPlayers":4,"lanPort":1024,"kbm":true},"titles":[],"profiles":{"game":{"vsync":false,"gpuDebug":false}},"hotkeys":{"overlay":"F2","settings":"F3"}}"#,
+        ).unwrap();
+        let initial = with_config_paths(&config, &settings, false, |cfg| Ok(cfg.defaults.clone())).unwrap();
+        assert_eq!(initial.upscaler, "fsr");
+        assert!(initial.gpu_debug);
+        std::fs::write(&settings, "dlss=1\ngpu_debug=0\nvsync=1\nhud_x=500\n").unwrap();
+
+        with_config_paths(&config, &settings, false, |cfg| {
+            assert_eq!(cfg.version, CONFIG_VERSION);
+            assert_eq!(cfg.defaults.upscaler, "dlss");
+            assert!(!cfg.defaults.gpu_debug);
+            assert_eq!(cfg.defaults.vsync, Some(true));
+            assert!(cfg.defaults.console);
+            assert_eq!(cfg.defaults.local_players, 4);
+            assert_eq!(cfg.defaults.lan_port, 1024);
+            assert!(cfg.defaults.kbm);
+            assert!(!cfg.offline_saves);
+            assert_eq!(cfg.profiles["game"].vsync, Some(false));
+            assert_eq!(cfg.hotkeys.overlay, "F2");
+            Ok(())
+        }).unwrap();
+        with_config_paths(&config, &settings, true, |cfg| {
+            cfg.defaults.vsync = Some(false);
+            cfg.defaults.upscaler = "auto".into();
+            cfg.offline_saves = true;
+            Ok(())
+        }).unwrap();
+        assert!(load_config(&config).unwrap().offline_saves);
+        assert_eq!(
+            std::fs::read_to_string(&settings).unwrap(),
+            "dlss=1\ngpu_debug=0\nvsync=0\nhud_x=500\n",
+        );
     }
 
     #[test]
@@ -405,6 +575,21 @@ mod tests {
         assert!(validate_hotkeys(&h).is_err());
         h.settings = "F10".to_string();
         assert!(validate_hotkeys(&h).is_err());
+    }
+
+    #[test]
+    fn validates_utf8_buffer_boundaries() {
+        let mut p = Profile {
+            watch_write: "é".repeat(63) + "x",
+            trace_exec: "😀".repeat(63) + "xyz",
+            ..Profile::default()
+        };
+        validate_profile(&p).unwrap();
+        p.watch_write.push('x');
+        assert!(validate_profile(&p).is_err());
+        p.watch_write.pop();
+        p.trace_exec.push('x');
+        assert!(validate_profile(&p).is_err());
     }
 
     #[test]

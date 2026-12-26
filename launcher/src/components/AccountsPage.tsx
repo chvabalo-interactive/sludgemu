@@ -89,10 +89,11 @@ interface Props {
   account: AccountState;
   titles: TitleEntry[];
   launching: boolean;
+  launchDisabled: boolean;
   onNativeLaunch?: (id: string) => void;
 }
 
-export function AccountsPage({ account, titles, launching, onNativeLaunch }: Props) {
+export function AccountsPage({ account, titles, launching, launchDisabled, onNativeLaunch }: Props) {
   const { profile, busy, error, run, cancel } = account;
   const [selected, setSelected] = useState("");
   const interactive = busy === "signin" || busy === "xbox";
@@ -173,7 +174,7 @@ export function AccountsPage({ account, titles, launching, onNativeLaunch }: Pro
                 <SelectTrigger aria-label="Trusted game" className="min-w-0 flex-1 text-xs"><SelectValue placeholder="Choose a trusted game" /></SelectTrigger>
                 <SelectContent>{titles.map((title) => <SelectItem key={title.id} value={title.id}>{title.displayName}</SelectItem>)}</SelectContent>
               </Select>
-              <Button size="sm" variant="secondary" disabled={disabled || !selected} onClick={() => onNativeLaunch(selected)}>Launch with Xbox sign-in</Button>
+              <Button size="sm" variant="secondary" disabled={disabled || launchDisabled || !selected} onClick={() => onNativeLaunch(selected)}>Launch with Xbox sign-in</Button>
             </div> : <p className="text-xs text-muted-foreground">Add a game to your library to use this option.</p>}
           </section>
         ) : null}

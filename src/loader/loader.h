@@ -113,7 +113,7 @@ private:
     // InterlockedExchangePointer, read plainly (volatile).
     HMODULE volatile m_host_runtime_patched[k_host_runtime_dll_count] = {};
 
-    // Implicit TLS of the title exe, in sludgemu.exe's reserved slot 0 (see loader/tls_reserve.h).
+    // Implicit TLS of the title exe, in the host's reserved slot 0 (see loader/tls_reserve.h).
     PeImage* m_tls_image = nullptr;
     const u8* m_tls_template = nullptr;
     u32 m_tls_template_size = 0;

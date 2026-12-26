@@ -34,7 +34,8 @@ struct LocalPlay {
     bool kbm = false;
 };
 extern LocalPlay g_local_play;
-bool local_play_configure();
+// Zero players requests the CLI's environment defaults instead of desktop settings.
+bool local_play_configure(u32 players, u32 port, bool kbm);
 void xuser_gamepad_changed(const u8* device_id, bool connected);
 struct TaskQueue;
 constexpr NetworkHint offline_hint = {1, 0, 0, true}; // initialized, no connectivity, unknown cost

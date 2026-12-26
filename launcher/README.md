@@ -1,14 +1,12 @@
-# sludgemu launcher
-
-A separate desktop launcher for sludgemu (`sludgemu-launcher.exe`, Tauri 2 +
-React + TypeScript + Vite + Tailwind CSS v4). It is fully independent of the
-native runtime: it starts `sludgemu.exe` as a child process.
+# sludgemu desktop
 
 ## Run modes
 
-- `sludgemu.exe` with **no arguments** opens this launcher and exits.
-- **Play** starts `sludgemu.exe` with a title path. **Achievements** uses a
-  separate metadata-only invocation without starting the game.
+- Open `sludgemu.exe` for the desktop library (Tauri 2, React and TypeScript).
+- **Play** starts an isolated `sludgemu-runtime.exe` with structured session data.
+  **Achievements** uses a separate metadata-only invocation without starting the game.
+- Use `sludgemu-cli.exe` for [command-line launches](../docs/USAGE.md).
+  Legacy calls to `sludgemu.exe` with arguments run the CLI without opening a WebView.
 
 ## Achievements
 
@@ -74,14 +72,10 @@ separate request. Graph consent does not grant Xbox service access.
   metadata is parsed in memory, artwork is copied to the app cache, and
   nothing is written into the package. Empty and search-empty states
   offer the same single **Add game** picker (executable or folder).
-- Real Settings page for the global defaults, with plain-language rows
-  and descriptions covering only console model, upscaling, shader
-  preparation, shader cache, and the in-game overlay. Upscaling defaults
-  to Automatic: the in-game preference applies, initially DLSS Quality
-  where supported and FidelityFX otherwise. Explicit
-  FSR and DLSS choices remain selectable and are emitted as
-  `--upscaler=fsr` / `--upscaler=dlss`; saved profiles keep their value.
-  A game **without**
+- Desktop Settings and the overlay share display, upscaling and startup preferences
+  with the CLI. Automatic upscaling follows the native preference, initially DLSS
+  Quality where supported and FidelityFX otherwise. Explicit per-game choices
+  apply to that launch only. A game **without**
   a saved per-game profile follows the global settings live (its settings
   page says so); saving an override creates a customized profile, and
   **Use global settings** removes that override and returns the game to
@@ -105,10 +99,11 @@ separate request. Graph consent does not grant Xbox service access.
   variables. The Xbox Live token for achievement lookups is supplied
   privately to the emulator. Use **Open logs folder** in Settings for
   troubleshooting; review logs before sharing them.
-- Play re-validates the canonical title executable at launch time (the
-  package config may have changed since import), spawns `sludgemu.exe`
-  with the runtime folder as working directory, and the launcher closes
-  on successful spawn.
+- Play revalidates the stored executable against the package and sends a
+  versioned request to the native host over a private pipe, not a command line.
+  The library shows actual startup stages, including shader preparation when
+  enabled. On title entry the desktop releases its WebView. A native monitor
+  restores the library on exit and reports startup failures and crashes.
 
 ## Security model
 
@@ -142,9 +137,7 @@ separate request. Graph consent does not grant Xbox service access.
 - Production bundle budget is enforced on every build by
   `scripts/check-bundle.mjs` (raw bytes): JS total 600 kB, largest JS
   chunk 450 kB, CSS 120 kB, fonts 700 kB. It also fails the build if the
-  bundle references a remote URL. The measured build is roughly
-  559 kB JS, 25 kB CSS and 510 kB of embedded Inter WOFF2 across the
-  three weights; no CDN is used at runtime.
+  bundle references a remote URL. No CDN is used at runtime.
 - Inter is bundled locally as WOFF2 instances (Regular, Medium,
   SemiBold) generated from the official Inter variable font with
   fonttools; OFL license in `src/assets/fonts/LICENSE.txt`. The
@@ -153,8 +146,8 @@ separate request. Graph consent does not grant Xbox service access.
 ## Build and test
 
 The normal build is the repository-root CMake build, which also builds
-this launcher: the default build produces `sludgemu.exe` and
-`sludgemu-launcher.exe` alongside each other and requires Node.js
+the desktop: the default build produces `sludgemu.exe`, `sludgemu-cli.exe`
+and `sludgemu-runtime.exe` alongside each other and requires Node.js
 (with npm) and an MSVC-target Rust toolchain (`cargo`/`rustc` for
 `x86_64-pc-windows-msvc`) and .NET SDK 10 or newer. For a native-only build, pass
 `-DSLUDGE_BUILD_LAUNCHER=OFF` at configure time (for example
@@ -167,7 +160,7 @@ To build and test the launcher on its own, from this directory:
     npm run build
 
 `npm run build` runs `tsc`, Vite and the bundle budget check.
-Rust unit tests (launch argument/env builders, path guards, config
+Rust unit tests (session configuration, path guards, config
 parsing, base64):
 
     cargo test --manifest-path src-tauri/Cargo.toml
@@ -217,7 +210,9 @@ variable. No debugging port is opened by the shipped launcher.
 
 ## Data locations
 
-- Library, profiles, defaults and overlay/settings shortcuts:
+- Shared settings: `%LOCALAPPDATA%\sludgemu\settings.ini`. On migration,
+  existing native preferences win over conflicting desktop defaults.
+- Library, game profiles, desktop-only defaults and overlay/settings shortcuts:
   `launcher.json` in the Tauri app data directory for
   `dev.sludgemu.launcher` (written atomically by Rust).
 - Artwork cache: the Tauri app cache directory, `artwork/` subfolder,

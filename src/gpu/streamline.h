@@ -5,7 +5,7 @@
 
 // NVIDIA Streamline (optional, disabled with --upscaler=fsr): DLSS Super Resolution for title upscales.
 // The runtime (sl.interposer.dll and its plugins) is not part of the build: it is loaded from next to
-// sludgemu.exe when present and NVIDIA-signed. Streamline runs with manual hooking: the queues and the
+// the native host when present and NVIDIA-signed. Streamline runs with manual hooking: the queues and the
 // swap chain are made through its proxies (gpu/presenter.cpp, hle/d3d12/command_queue.cpp), everything
 // else talks to the native objects.
 

@@ -1,7 +1,7 @@
 file(STRINGS "${MANIFEST}" runtime_files)
 foreach(relative IN LISTS runtime_files)
-    # The executable depends on staging; its own link step supplies this entry.
-    if(relative STREQUAL "sludgemu.exe" OR relative MATCHES "^# ")
+    # Native hosts link after staging. Packaging verifies the executables.
+    if(relative MATCHES "^sludgemu-(cli|runtime)[.]exe$" OR relative MATCHES "^# ")
         continue()
     endif()
     if(NOT EXISTS "${BIN_DIR}/${relative}" OR IS_DIRECTORY "${BIN_DIR}/${relative}")

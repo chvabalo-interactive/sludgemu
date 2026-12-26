@@ -80,6 +80,30 @@ export function saveOfflineSaves(offline: boolean): Promise<void> {
   return call("save_offline_saves", { offline }) as Promise<void>;
 }
 
+export type SessionPhase =
+  | "starting"
+  | "resolving"
+  | "initializing"
+  | "loading"
+  | "warming"
+  | "graphics"
+  | "running"
+  | "failed"
+  | "crashed"
+  | "exited";
+
+export interface RuntimeSession {
+  pid: number;
+  titleId: string;
+  phase: SessionPhase;
+  detail: string;
+  exitCode: number | null;
+}
+
+export function isTerminalSession(phase: SessionPhase): boolean {
+  return phase === "failed" || phase === "crashed" || phase === "exited";
+}
+
 export function dlssInstalled(): Promise<boolean> {
   return call("dlss_installed") as Promise<boolean>;
 }
@@ -117,6 +141,14 @@ export function accountAction(action: AccountAction): Promise<AccountProfile> {
 
 export function cancelAccount(): Promise<void> {
   return call("cancel_account") as Promise<void>;
+}
+
+export function getSession(): Promise<RuntimeSession | null> {
+  return call("get_session") as Promise<RuntimeSession | null>;
+}
+
+export function dismissSession(pid: number): Promise<void> {
+  return call("dismiss_session", { pid }) as Promise<void>;
 }
 
 export function getArtwork(id: string): Promise<Artwork | null> {

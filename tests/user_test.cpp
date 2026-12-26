@@ -575,7 +575,7 @@ static void test_selector() {
 
 // Explicit integration fixture: needs the optional Windows Gaming Runtime, not a signed-in user.
 int test_network_fixture() {
-    if (!local_play_configure())
+    if (!local_play_configure(0, 0, false))
         return 2;
     const auto& api = g_runtime_api_XNetworking;
     auto query = runtime_method<HRESULT(WINAPI*)(RuntimeSelf, u16*)>(api, 3);
@@ -642,6 +642,16 @@ void test_user() {
         return;
 
     test_offline_fallback();
+    // Desktop settings override the CLI environment, including the automatic port.
+    const LocalPlay previous = g_local_play;
+    CHECK(local_play_configure(4, 65535, true));
+    CHECK(g_local_play.players == 4 && g_local_play.port == 65535 && g_local_play.kbm);
+    CHECK(!local_play_configure(5, 0, false));
+    CHECK(!local_play_configure(1, 1023, false));
+    CHECK(!local_play_configure(1, 65536, false));
+    CHECK(local_play_configure(1, 0, false));
+    CHECK(g_local_play.players == 1 && g_local_play.port == 0 && !g_local_play.kbm);
+    g_local_play = previous;
     test_selector();
     test_network_policy(queue);
     test_user_events(queue);

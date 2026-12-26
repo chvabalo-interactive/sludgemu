@@ -12,6 +12,7 @@ const TEXT_BLOCK = 38;
 interface VirtualGridProps {
   items: TitleEntry[];
   selectedId: string | null;
+  launchDisabled: boolean;
   className?: string;
   onSelect: (id: string) => void;
   onPlay: (id: string) => void;
@@ -30,7 +31,7 @@ function tileSubtitle(title: TitleEntry): string {
  * or keyboard focus via CSS transitions only, so scrolling and
  * searching never replay entrance animations.
  */
-export function VirtualGrid({ items, selectedId, className, onSelect, onPlay }: VirtualGridProps) {
+export function VirtualGrid({ items, selectedId, launchDisabled, className, onSelect, onPlay }: VirtualGridProps) {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewport, setViewport] = useState({ width: 0, height: 0 });
@@ -94,16 +95,18 @@ export function VirtualGrid({ items, selectedId, className, onSelect, onPlay }: 
                 <div className="truncate text-[11px] text-muted-foreground">{tileSubtitle(title)}</div>
               </div>
             </button>
-            <button
-              type="button"
-              aria-label={"Play " + title.displayName}
-              title={"Play " + title.displayName}
-              onClick={() => onPlay(title.id)}
-              className="absolute right-2.5 flex size-10 items-center justify-center rounded-full bg-primary text-primary-foreground opacity-0 shadow-lg transition-all duration-150 hover:scale-105 active:scale-95 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 [&_svg]:size-4"
-              style={{ bottom: TEXT_BLOCK + 10 }}
-            >
-              <Play />
-            </button>
+            {!launchDisabled ? (
+              <button
+                type="button"
+                aria-label={"Play " + title.displayName}
+                title={"Play " + title.displayName}
+                onClick={() => onPlay(title.id)}
+                className="absolute right-2.5 flex size-10 items-center justify-center rounded-full bg-primary text-primary-foreground opacity-0 shadow-lg transition-all duration-150 hover:scale-105 active:scale-95 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 [&_svg]:size-4"
+                style={{ bottom: TEXT_BLOCK + 10 }}
+              >
+                <Play />
+              </button>
+            ) : null}
           </div>
         ))}
       </div>

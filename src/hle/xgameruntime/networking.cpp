@@ -23,13 +23,16 @@ static bool read_number(const char* key, u32& value) {
     return true;
 }
 
-bool local_play_configure() {
-    u32 players = 1, port = 0;
-    if (!read_number("SLUDGE_LOCAL_PLAYERS", players) || !players || players > 4 ||
-        !read_number("SLUDGE_LAN_PORT", port) || (port && port < 1024) || port > 65535)
+bool local_play_configure(u32 players, u32 port, bool kbm) {
+    if (!players) {
+        players = 1;
+        if (!read_number("SLUDGE_LOCAL_PLAYERS", players) || !read_number("SLUDGE_LAN_PORT", port))
+            return false;
+    }
+    if (!players || players > 4 || (port && port < 1024) || port > 65535)
         return false;
     // Native GDK sessions own user selection. Do not mix local guest handles with native users.
-    g_local_play = {g_account.native_session() ? 1u : players, (u16)port};
+    g_local_play = {g_account.native_session() ? 1u : players, (u16)port, kbm};
     return true;
 }
 

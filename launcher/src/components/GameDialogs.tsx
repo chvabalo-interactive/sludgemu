@@ -3,7 +3,6 @@ import { motion } from "motion/react";
 import {
   File,
   FolderOpen,
-  LoaderCircle,
   MoreHorizontal,
   Play,
   Settings as SettingsIcon,
@@ -28,14 +27,14 @@ function errorText(e: unknown): string {
 
 interface GameDialogProps {
   title: TitleEntry | null;
-  launching: boolean;
+  launchDisabled: boolean;
   onClose: () => void;
   onPlay: (title: TitleEntry) => void;
   onGear: (title: TitleEntry) => void;
   onManage: (title: TitleEntry) => void;
 }
 
-export function GameDialog({ title, launching, onClose, onPlay, onGear, onManage }: GameDialogProps) {
+export function GameDialog({ title, launchDisabled, onClose, onPlay, onGear, onManage }: GameDialogProps) {
   const [achievementsFor, setAchievementsFor] = useState<string | null>(null);
 
   useEffect(() => {
@@ -60,9 +59,9 @@ export function GameDialog({ title, launching, onClose, onPlay, onGear, onManage
                 <p className="mt-0.5 truncate text-sm text-muted-foreground">{title.publisher}</p>
               ) : null}
               <div className="mt-4 flex items-center gap-2">
-                <Button size="lg" className="flex-1" disabled={launching} onClick={() => onPlay(title)}>
-                  {launching ? <LoaderCircle className="animate-spin" /> : <Play />}
-                  {launching ? "Launching…" : "Play"}
+                <Button size="lg" className="flex-1" disabled={launchDisabled} onClick={() => onPlay(title)}>
+                  <Play />
+                  Play
                 </Button>
                 <Button
                   size="lg"

@@ -60,7 +60,7 @@ void TlsDonorPool::init(const wchar_t* exe_dir, bool large) {
     }
 
     if (!m_count) {
-        LOG_E("tls", "no TLS donor copies beside sludgemu.exe (expected sludgemu_tls_donor_0.dll); "
+        LOG_E("tls", "no TLS donor copies beside the native host (expected sludgemu_tls_donor_0.dll); "
                      "title DLLs with implicit TLS cannot load");
         return;
     }

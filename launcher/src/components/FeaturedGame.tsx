@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { motion } from "motion/react";
-import { LoaderCircle, MoreHorizontal, Play, Settings as SettingsIcon, Trophy } from "lucide-react";
+import { MoreHorizontal, Play, Settings as SettingsIcon, Trophy } from "lucide-react";
 import type { TitleEntry } from "@/lib/types";
 import { Button } from "@/components/ui/button";
 import { ArtworkImage } from "@/components/ArtworkImage";
@@ -8,7 +8,7 @@ import { AchievementsDialog } from "@/components/Achievements";
 
 interface GameActionsProps {
   title: TitleEntry;
-  launching: boolean;
+  launchDisabled: boolean;
   onPlay: (title: TitleEntry) => void;
   onGear: (title: TitleEntry) => void;
   onManage: (title: TitleEntry) => void;
@@ -19,7 +19,7 @@ interface GameActionsProps {
  * (height-bounded so Play stays visible without scrolling at minimum
  * window size), then compact Play + gear + manage actions.
  */
-export function FeaturedGame({ title, launching, onPlay, onGear, onManage }: GameActionsProps) {
+export function FeaturedGame({ title, launchDisabled, onPlay, onGear, onManage }: GameActionsProps) {
   const [achievementsOpen, setAchievementsOpen] = useState(false);
 
   return (
@@ -37,10 +37,10 @@ export function FeaturedGame({ title, launching, onPlay, onGear, onManage }: Gam
           <ArtworkImage id={title.id} name={title.displayName} className="h-full w-full" />
         </motion.div>
         <div className="mt-4 flex items-center gap-2">
-          <motion.div whileTap={launching ? undefined : { scale: 0.97 }} transition={{ duration: 0.12 }}>
-            <Button size="lg" className="px-8" disabled={launching} onClick={() => onPlay(title)}>
-              {launching ? <LoaderCircle className="animate-spin" /> : <Play />}
-              {launching ? "Launching…" : "Play"}
+          <motion.div whileTap={launchDisabled ? undefined : { scale: 0.97 }} transition={{ duration: 0.12 }}>
+            <Button size="lg" className="px-8" disabled={launchDisabled} onClick={() => onPlay(title)}>
+              <Play />
+              Play
             </Button>
           </motion.div>
           <Button size="lg" variant="secondary" className="px-4" onClick={() => setAchievementsOpen(true)}>

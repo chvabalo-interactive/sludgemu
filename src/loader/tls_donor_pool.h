@@ -21,7 +21,7 @@ public:
     // make us load an unbounded number of modules.
     static constexpr u32 k_max_slots = 9;
 
-    // exe_dir: directory holding sludgemu.exe and the staged sludgemu_tls_donor_<n>.dll copies.
+    // exe_dir: directory holding the native host and the staged sludgemu_tls_donor_<n>.dll copies.
     // Loads the copies now, so later acquires never call the native loader.
     // Every thread has a block of each donor loaded, so the last, large one is only for titles that ask for
     // it.

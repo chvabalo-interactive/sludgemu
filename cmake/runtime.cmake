@@ -13,7 +13,10 @@ function(sludge_stage_file group relative source)
     set(runtime_files ${runtime_files} "${relative}" PARENT_SCOPE)
 endfunction()
 
-set(runtime_files sludgemu.exe)
+set(runtime_files sludgemu-cli.exe)
+if(SLUDGE_BUILD_LAUNCHER)
+    list(APPEND runtime_files sludgemu-runtime.exe)
+endif()
 foreach(dll IN LISTS SLUDGE_DXC_DLLS)
     get_filename_component(name "${dll}" NAME)
     sludge_stage_file(graphics_files "${name}" "${dll}")
@@ -91,4 +94,3 @@ add_custom_target(stage_sludgemu_runtime
     DEPENDS ${payload_files} "${expected_manifest}"
     VERBATIM)
 add_dependencies(stage_sludgemu_runtime stage_sludge_graphics stage_sludge_hle stage_tls_donors)
-add_dependencies(sludgemu stage_sludgemu_runtime)

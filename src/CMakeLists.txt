@@ -51,7 +51,7 @@ set(SLUDGE_SHADER_SOURCES
 add_library(sludge_shader STATIC ${SLUDGE_SHADER_SOURCES})
 target_include_directories(sludge_shader PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(sludge_shader PRIVATE sludge_options libdeflate::libdeflate_static)
-target_compile_options(sludge_shader PRIVATE /Zc:threadSafeInit-) # linked into sludgemu.exe (see below)
+target_compile_options(sludge_shader PRIVATE /Zc:threadSafeInit-) # linked into both native hosts
 
 # The native runtime is built into reusable object targets. Only the files with test hooks
 # are compiled again for the integration executable.
@@ -273,7 +273,6 @@ set(SLUDGE_RUNTIME_SOURCES
     platform/window.h
     platform/window.cpp
 )
-add_executable(sludgemu WIN32 main.cpp cpu_check.cpp)
 
 # Native TLS slot donor for hand-mapped title DLLs (see loader/tls_donor.cpp): an ordinary MSVC DLL
 # loaded natively once per title DLL that needs implicit TLS. /Zc:threadSafeInit- keeps the CRT's
@@ -366,12 +365,25 @@ add_custom_target(sludge_runtime_headers DEPENDS ${runtime_headers} "${translato
 
 include(${PROJECT_SOURCE_DIR}/cmake/runtime-objects.cmake)
 
-target_link_libraries(sludgemu PRIVATE sludge_runtime sludge_runtime_on_taken sludge_pipeline_store
-    sludge_runtime_unit sludge_graphics_common sludge_achievement_common sludge_x86_length sludge_runtime_link)
-# The entry point checks the CPU before the C runtime (or anything built for x86-64-v3) runs: built for
-# baseline x86-64, without stack cookies (the C runtime sets the cookie while the entry's frame is live).
+# The entry point checks the CPU before the C runtime (or anything built for x86-64-v3) runs.
 set_source_files_properties(cpu_check.cpp PROPERTIES COMPILE_OPTIONS "${SLUDGE_BASELINE_ARCH};/GS-")
-target_link_options(sludgemu PRIVATE /ENTRY:sludge_entry)
+sludge_runtime_objects(sludge_host_common runtime.cpp runtime.h cpu_check.cpp)
+function(sludge_host target entry)
+    add_executable(${target} ${entry})
+    target_link_libraries(${target} PRIVATE sludge_host_common sludge_runtime sludge_runtime_on_taken
+        sludge_pipeline_store sludge_runtime_unit sludge_graphics_common sludge_achievement_common
+        sludge_x86_length sludge_runtime_link)
+    # Leave the title's preferred base free. Incremental linking pads the TLS reserve.
+    target_link_options(${target} PRIVATE /ENTRY:sludge_entry /BASE:0x7FF600000000 /DYNAMICBASE
+        /HIGHENTROPYVA /LARGEADDRESSAWARE /INCREMENTAL:NO)
+    add_dependencies(${target} stage_sludgemu_runtime)
+endfunction()
+sludge_host(sludgemu-cli main.cpp)
+if(SLUDGE_BUILD_LAUNCHER)
+    sludge_host(sludgemu-runtime session.cpp)
+    set_target_properties(sludgemu-runtime PROPERTIES WIN32_EXECUTABLE TRUE)
+endif()
+
 # Explicit local install only. Neither the normal build nor the launcher package
 # redistributes the separately licensed NVIDIA binaries.
 set(streamline_bin "${streamline_sdk_SOURCE_DIR}/bin/x64")
@@ -381,15 +393,10 @@ add_custom_target(sludgemu-dlss
         "${streamline_bin}/sl.common.dll"
         "${streamline_bin}/sl.dlss.dll"
         "${streamline_bin}/nvngx_dlss.dll"
-        "$<TARGET_FILE_DIR:sludgemu>"
-    DEPENDS sludgemu
+        "$<TARGET_FILE_DIR:sludgemu-cli>"
+    DEPENDS sludgemu-cli
     COMMENT "Installing signed DLSS Super Resolution runtime for local use"
     VERBATIM)
-
-# Keep our own image far away from where titles want to live (0x140000000 and up), so the title
-# can be mapped at its preferred base and addresses match the disassembler.
-target_link_options(sludgemu PRIVATE /BASE:0x7FF600000000 /DYNAMICBASE /HIGHENTROPYVA /LARGEADDRESSAWARE
-    /INCREMENTAL:NO) # incremental linking pads section contributions, including the TLS reserve
 
 # Optional Windows GDK account sign-in host, loaded only when --xbox-sign-in is passed.
 set(SLUDGE_GRDK "" CACHE PATH "Path to the Windows GDK GRDK/GameKit directory")
@@ -398,5 +405,5 @@ if(SLUDGE_GRDK)
     target_include_directories(sludgemu_account PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${SLUDGE_GRDK}/Include)
     target_link_libraries(sludgemu_account PRIVATE sludge_options ${SLUDGE_GRDK}/Lib/amd64/xgameruntime.lib)
     target_link_directories(sludgemu_account PRIVATE ${SLUDGE_GRDK}/Lib/amd64)
-    add_dependencies(sludgemu sludgemu_account)
+    add_dependencies(sludge_host_common sludgemu_account)
 endif()

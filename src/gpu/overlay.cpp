@@ -377,7 +377,7 @@ static bool overlay_init(ID3D12CommandQueue* queue, DXGI_FORMAT rtv_format) {
         ps.PlotBorderSize = 0.0f;
         ps.UseLocalTime = false;
     }
-    g->settings = user_settings_load();
+    g->settings = user_settings_current();
     g->delta_time = 1.0f / 60.0f;
     g->saved_at = -100.0;
 
@@ -798,7 +798,7 @@ static void save_edits() {
     if (!g->settings_dirty)
         return;
     g->settings_dirty = false;
-    g->save_failed = !user_settings_save(g->settings);
+    g->save_failed = !user_settings_save_edits(g->settings);
     if (g->save_failed)
         LOG_W("overlay", "could not save settings");
     else

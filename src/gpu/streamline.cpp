@@ -149,7 +149,7 @@ static bool resolve_dlss_functions(PFun_slGetFeatureFunction* get_feature_functi
            g_sl.evaluate && g_sl.free_resources;
 }
 
-// Loads the interposer from next to sludgemu.exe if NVIDIA signed it. The file stays open (no writes
+// Loads the interposer from next to the native host if NVIDIA signed it. The file stays open (no writes
 // shared) from the check until it is loaded, so the checked image is the one loaded.
 static HMODULE load_interposer(wchar_t* dir, usize dir_cap) {
     wchar_t exe[MAX_PATH], path[MAX_PATH];
@@ -165,7 +165,7 @@ static HMODULE load_interposer(wchar_t* dir, usize dir_cap) {
                               FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) {
         DWORD error = GetLastError();
-        LOG_W("streamline", "cannot open sl.interposer.dll next to sludgemu.exe (%lu)", error);
+        LOG_W("streamline", "cannot open sl.interposer.dll next to the native host (%lu)", error);
         if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND)
             set_reason("Using FSR. To enable DLSS, install it in launcher Settings and restart.");
         else

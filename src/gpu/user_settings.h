@@ -3,7 +3,7 @@
 enum class UpscaleMode : int { Automatic, Quality, Balanced, Performance, UltraPerformance };
 inline constexpr unsigned output_heights[] = {0, 720, 900, 1080, 1440, 2160};
 
-// Saved preferences, not the effective launch options: never persist command-line overrides.
+// Shared fields for saved preferences and effective session settings. Overrides are not saved.
 struct UserSettings {
     float opacity = 0.92f, scale = 1.0f;
     bool graph = true, memory = true, streaming = true;
@@ -17,4 +17,8 @@ struct UserSettings {
 };
 
 UserSettings user_settings_load();
-bool user_settings_save(const UserSettings& settings);
+// Initialize before any presenter thread starts. Only explicit overlay edits
+// may cross from effective (possibly per-game) settings into saved preferences.
+void user_settings_begin_session(const UserSettings& settings);
+UserSettings user_settings_current();
+bool user_settings_save_edits(const UserSettings& settings);

@@ -1,6 +1,27 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
+    // Legacy invocations only. Do not initialize Tauri, change cwd or reinterpret
+    // arguments intended for the CLI (including the title's own `--` tail).
+    let mut args = std::env::args_os().skip(1).peekable();
+    if args.peek().is_some() {
+        let status = std::env::current_exe().and_then(|exe| {
+            std::process::Command::new(exe.with_file_name("sludgemu-cli.exe"))
+                .args(args)
+                .status()
+        });
+        match status {
+            Ok(exit) => std::process::exit(exit.code().unwrap_or(1)),
+            Err(e) => {
+                rfd::MessageDialog::new()
+                    .set_title("sludgemu")
+                    .set_description(format!("Cannot start sludgemu-cli.exe: {e}"))
+                    .set_level(rfd::MessageLevel::Error)
+                    .show();
+                std::process::exit(1);
+            }
+        }
+    }
     if tauri::webview_version().is_err() {
         // No web UI is available yet. Never start an installer without consent.
         use rfd::{MessageButtons, MessageDialog, MessageDialogResult};

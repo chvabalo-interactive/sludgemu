@@ -1,8 +1,8 @@
-// The pipeline warm-up's helper processes, end to end: sludgemu.exe next to the tests is started as
+// The pipeline warm-up's helper processes, end to end: the native CLI next to the tests is started as
 // helpers (`--warm-pipelines`) over a list of compute pipelines whose programs sit in a scratch shader
 // cache, and each pipeline's outcome comes back: made, program missing, root signature refused, pipeline
 // refused. Batches smaller than the list make helpers end and new ones start; a helper silent too long
-// is stopped. Skipped without sludgemu.exe or a D3D12 device.
+// is stopped. Skipped without sludgemu-cli.exe or a D3D12 device.
 
 #include <stdlib.h>
 #include <string.h>
@@ -142,10 +142,10 @@ void test_warm_pool() {
     wchar_t* slash = wcsrchr(exe, L'\\');
     if (!slash)
         return;
-    wcscpy(slash + 1, L"sludgemu.exe");
+    wcscpy(slash + 1, L"sludgemu-cli.exe");
     LUID adapter;
     if (GetFileAttributesW(exe) == INVALID_FILE_ATTRIBUTES || !high_performance_adapter(&adapter)) {
-        printf("warm pool: skipped (no sludgemu.exe next to the tests, or no GPU)\n");
+        printf("warm pool: skipped (no sludgemu-cli.exe next to the tests, or no GPU)\n");
         return;
     }
     IDxcBlob* program = compile("RWByteAddressBuffer o : register(u0);\n"

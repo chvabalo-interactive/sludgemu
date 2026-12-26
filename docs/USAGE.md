@@ -1,14 +1,18 @@
 # Usage
 
-Run a title directly from the command line, or with no arguments to open the
-launcher shipped beside `sludgemu.exe` (see [launcher/README.md](../launcher/README.md)):
+Open `sludgemu.exe` to use the [desktop library](../launcher/README.md).
+For direct launches, scripts or profiling, use the independent native CLI:
 
 ```powershell
-.\sludgemu.exe [options] PACKAGE_OR_EXE [-- title arguments]
+.\sludgemu-cli.exe [options] PACKAGE_OR_EXE [-- title arguments]
 ```
 
 `PACKAGE_OR_EXE` is a package directory or a title executable. Use `--`
-to separate the title's arguments from sludgemu's options.
+to separate the title's arguments from sludgemu's options. The CLI does not
+start or require the desktop app or WebView2. For compatibility,
+`sludgemu.exe` with arguments forwards them to `sludgemu-cli.exe` before
+starting a WebView. `sludgemu-runtime.exe` is reserved for desktop sessions;
+it does not accept these command-line options.
 
 Fullscreen is `F11` or `Alt+Enter`. The emulated console model defaults to
 Series X on hosts with at least 24 GB RAM and 10 GB VRAM, and Series S
@@ -23,7 +27,7 @@ otherwise (override with `--model=`).
 | `--console` | Open a live log console window |
 | `--log-level=LEVEL` | `trace`, `debug`, `info` (default), `warn`, or `error` |
 | `--frame-stats` | Log presents per second and the longest frame interval, every second |
-| `--profile` | Write a Chrome-trace profile to `sludgemu_profile.json` beside `sludgemu.exe` |
+| `--profile` | Write a Chrome-trace profile to `sludgemu_profile.json` beside the native executable |
 | `--profile=PATH` | Write the profile trace to `PATH` |
 | `--gpu-debug` | Enable the D3D12 debug layer and device removal reports (DRED) |
 | `--gpu-dred` | Enable device removal reports without the D3D12 debug layer |
@@ -34,7 +38,7 @@ otherwise (override with `--model=`).
 | `--no-warm-pipelines` | Start the title without preparing recorded pipelines first (see [Shader preparation](#shader-preparation)) |
 | `--warm-all-pipelines` | Prepare every recorded pipeline first, used so far or not (see [Shader preparation](#shader-preparation)) |
 | `--frame-dump` | Enable frame dumps; press `F9` in the title window to dump the next frame |
-| `--frame-dump=DIR` | Frame dumps to `DIR` (relative paths resolve against the launch directory); default is `frame_dumps` beside `sludgemu.exe` |
+| `--frame-dump=DIR` | Frame dumps to `DIR` (relative paths resolve against the launch directory); default is `frame_dumps` beside the native executable |
 | `--frame-dump-at=SECONDS` | Also dump the frame presented that many seconds after the title's first present; implies `--frame-dump` |
 | `--break-on-stub` | Break into the debugger when an unimplemented import is called |
 | `--dump-threads-after=SECONDS` | Log every thread's backtrace every `SECONDS` seconds (hang diagnosis) |
@@ -70,13 +74,13 @@ The command line starts offline by default. To request native sign-in, pass
 `--xbox-sign-in`; the opt-in applies to that launch only.
 
 The sign-in support lives in a separate `sludgemu_account.dll` that must sit
-next to `sludgemu.exe`. The normal build and launcher package do not include
+next to the native hosts. The normal build and launcher package do not include
 it. To build it locally, pass the local Windows GDK to CMake:
 
 ```powershell
 cmake --preset vs2026 -DSLUDGE_GRDK="C:\path\to\GRDK\GameKit"
 cmake --build --preset vs2026-release --target sludgemu
-.\build\vs2026\bin\RelWithDebInfo\sludgemu.exe --console --xbox-sign-in "C:\Games\Example"
+.\build\vs2026\bin\RelWithDebInfo\sludgemu-cli.exe --console --xbox-sign-in "C:\Games\Example"
 ```
 
 The Windows host must be configured for a product you are authorized to run,
@@ -142,7 +146,7 @@ to the launcher does not authorize requests for another publisher's product.
 
 ## Environment variables
 
-Set these for the `sludgemu.exe` process (PowerShell: `$env:NAME = "value"`).
+Set these before starting `sludgemu-cli.exe` (PowerShell: `$env:NAME = "value"`).
 
 | Variable | Description |
 |---|---|
@@ -156,7 +160,7 @@ Set these for the `sludgemu.exe` process (PowerShell: `$env:NAME = "value"`).
 | `SLUDGE_TARGET_TILES=0` | Disable shared tile backing for render targets and depth textures (whole desktop textures) |
 | `SLUDGE_CAPTURE_FRAMES=FIRST[,COUNT[,STRIDE]]` | Save presented frames as BMP (`frame_NNNNNN.bmp`); `COUNT` defaults to 1, `STRIDE` to 1 |
 | `SLUDGE_CAPTURE_DIR=DIR` | Directory for `SLUDGE_CAPTURE_FRAMES` output (default: current directory) |
-| `SLUDGE_RENDERDOC_FRAME=N[,N...]` | Under RenderDoc or PIX, capture these frame numbers (up to 16). `F12` in the title window captures the next frame; PIX writes `sludgemu_frameN.wpix` beside `sludgemu.exe`, RenderDoc uses its own settings |
+| `SLUDGE_RENDERDOC_FRAME=N[,N...]` | Under RenderDoc or PIX, capture these frame numbers (up to 16). `F12` in the title window captures the next frame; PIX writes `sludgemu_frameN.wpix` beside the native executable, RenderDoc uses its own settings |
 | `SLUDGE_TRACE_TEXTURES=WxH` | Log the life of textures of that size; pair with the next variable to also dump what each load read |
 | `SLUDGE_TRACE_TEXTURES_DUMP=DIR` | Dump directory for `SLUDGE_TRACE_TEXTURES` loads |
 | `SLUDGE_TRACE_SKIP=N` | With `--trace-exec`, skip the first `N` hits of each location before logging |
@@ -171,6 +175,20 @@ commas and/or whitespace, with `#` comments to end of line. An empty or `0`
 hold means 200 ms. Buttons: `A B X Y MENU START VIEW BACK UP DOWN LEFT
 RIGHT LB RB LS RS LT RT LS_UP LS_DOWN LS_LEFT LS_RIGHT RS_UP RS_DOWN
 RS_LEFT RS_RIGHT`. Limits: 4096 events, 256 KiB script file.
+
+## Settings and startup progress
+
+Display, upscaler, pipeline preparation and graphics diagnostics preferences
+are shared with the desktop app through `%LOCALAPPDATA%\sludgemu\settings.ini`.
+CLI options override the corresponding preferences for that run. Desktop
+per-game profiles are used only for launches from the library. Adjusting
+a setting in the in-game panel saves it to the shared preferences, not
+to the desktop game's profile.
+
+On desktop launches, the session screen shows startup stages reported by the
+native host, including shader preparation when enabled. The WebView is
+released as the runtime hands control to the title. When the native process
+exits, the desktop reopens the library and reports the session result.
 
 ## Shader preparation
 
@@ -205,7 +223,8 @@ Close the window to stop. Completed disk cache entries carry over to later runs.
 
 ## Output locations
 
-Beside `sludgemu.exe`:
+Beside the native executable that ran the title (`sludgemu-cli.exe` or
+`sludgemu-runtime.exe`):
 
 - `sludgemu.log` — runtime log (share only relevant, redacted excerpts)
 - `sludgemu_crash.dmp` — crash dump, on crashes

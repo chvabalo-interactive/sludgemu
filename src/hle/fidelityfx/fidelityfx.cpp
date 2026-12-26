@@ -1,7 +1,7 @@
 // amd_fidelityfx_loader_xbox.dll: AMD FidelityFX upscaler HLE.
 //
 // Translates console FidelityFX calls to the desktop FidelityFX SDK DLLs (copied next to
-// sludgemu.exe at build time), substituting the desktop ID3D12Device, ID3D12GraphicsCommandList,
+// the native host at build time), substituting the desktop ID3D12Device, ID3D12GraphicsCommandList,
 // desktop ID3D12Resource textures, and desktop resource states.
 
 #include <windows.h>

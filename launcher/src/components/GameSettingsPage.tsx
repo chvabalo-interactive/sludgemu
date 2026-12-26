@@ -1,6 +1,6 @@
-import { useEffect, useState } from "react";
-import { ArrowLeft, Check, ChevronDown, LoaderCircle, Play } from "lucide-react";
-import type { Profile, TitleEntry } from "@/lib/types";
+import { useEffect, useMemo, useState } from "react";
+import { ArrowLeft, Check, ChevronDown, Play } from "lucide-react";
+import { gameProfileFromDefaults, type Profile, type TitleEntry } from "@/lib/types";
 import { validateProfile } from "@/lib/args";
 import { Button } from "@/components/ui/button";
 import { ProfileEditor } from "@/components/ProfileEditor";
@@ -20,8 +20,8 @@ interface GameSettingsPageProps {
   title: TitleEntry;
   savedProfile: Profile | undefined;
   defaults: Profile;
-  launching: boolean;
-  onLaunch: (id: string, draft: Profile) => void;
+  launchDisabled: boolean;
+  onLaunch: (draft: Profile) => void;
   onSave: (id: string, draft: Profile) => void;
   onResetToGlobal: (id: string) => void;
   onBack: () => void;
@@ -33,7 +33,7 @@ export function GameSettingsPage({
   title,
   savedProfile,
   defaults,
-  launching,
+  launchDisabled,
   onLaunch,
   onSave,
   onResetToGlobal,
@@ -42,7 +42,8 @@ export function GameSettingsPage({
   onConfirmRequest,
 }: GameSettingsPageProps) {
   const customized = savedProfile !== undefined;
-  const effective = savedProfile ?? defaults;
+  const inherited = useMemo(() => gameProfileFromDefaults(defaults), [defaults]);
+  const effective = savedProfile ?? inherited;
   const [draft, setDraft] = useState<Profile>(() => ({ ...effective }));
   const [devOpen, setDevOpen] = useState(false);
   const dirty = !sameProfile(draft, effective);
@@ -54,8 +55,8 @@ export function GameSettingsPage({
   }, [dirty, onDirtyChange]);
 
   useEffect(() => {
-    if (!savedProfile) setDraft({ ...defaults });
-  }, [savedProfile, defaults]);
+    if (!savedProfile) setDraft({ ...inherited });
+  }, [savedProfile, inherited]);
 
   const askResetToGlobal = () => {
     const doReset = () => onResetToGlobal(title.id);
@@ -102,9 +103,9 @@ export function GameSettingsPage({
               <Check />
               Save profile
             </Button>
-            <Button size="sm" disabled={launching || validationError !== null} onClick={() => onLaunch(title.id, draft)}>
-              {launching ? <LoaderCircle className="animate-spin" /> : <Play />}
-              {launching ? "Launching…" : "Play"}
+            <Button size="sm" disabled={launchDisabled || validationError !== null} onClick={() => onLaunch(draft)}>
+              <Play />
+              Play
             </Button>
           </div>
         </div>

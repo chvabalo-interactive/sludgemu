@@ -9,7 +9,8 @@ if(dotnet_version VERSION_LESS 10)
     message(FATAL_ERROR "The Xbox account helper requires .NET SDK 10 or later. For native-only builds set SLUDGE_BUILD_LAUNCHER=OFF.")
 endif()
 set(install_stamp "${CMAKE_CURRENT_SOURCE_DIR}/node_modules/.sludgemu-installed")
-set(launcher_exe "${CMAKE_CURRENT_SOURCE_DIR}/src-tauri/target/release/sludgemu-launcher.exe")
+set(rust_target x86_64-pc-windows-msvc)
+set(launcher_exe "${CMAKE_CURRENT_SOURCE_DIR}/src-tauri/target/${rust_target}/release/sludgemu-launcher.exe")
 set(bin_dir "${SLUDGE_BIN_DIR}")
 
 # Use call so the batch shims return to the generated build commands on Windows.
@@ -32,7 +33,7 @@ add_custom_command(OUTPUT "${launcher_exe}"
     # must use the matching compiler, not cl.exe with those headers.
     COMMAND ${CMAKE_COMMAND} -E env "CC=${CMAKE_C_COMPILER}" "CXX=${CMAKE_CXX_COMPILER}"
         "CARGO_TARGET_DIR=${CMAKE_CURRENT_SOURCE_DIR}/src-tauri/target"
-        cmd /C call "node_modules\\.bin\\tauri.cmd" build --no-bundle -- --locked
+        cmd /C call "node_modules\\.bin\\tauri.cmd" build --no-bundle --target "${rust_target}" -- --locked
     COMMAND ${CMAKE_COMMAND} -E touch_nocreate "${launcher_exe}"
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     DEPENDS "${install_stamp}" "${CMAKE_CURRENT_BINARY_DIR}/launcher-inputs.txt" ${sources}
@@ -42,13 +43,18 @@ add_custom_command(OUTPUT "${launcher_exe}"
     COMMENT "Building sludgemu launcher"
     VERBATIM)
 
-add_custom_command(OUTPUT "${bin_dir}/sludgemu-launcher.exe"
+# An existing build may contain the old native sludgemu.exe. A new stamp
+# ensures that file cannot make the first desktop deployment look up to date.
+set(desktop_exe "${bin_dir}/sludgemu.exe")
+set(desktop_stamp "${bin_dir}/.sludgemu-desktop-installed")
+add_custom_command(OUTPUT "${desktop_stamp}" "${desktop_exe}"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${bin_dir}"
-    COMMAND ${CMAKE_COMMAND} -E copy "${launcher_exe}" "${bin_dir}"
+    COMMAND ${CMAKE_COMMAND} -E copy "${launcher_exe}" "${desktop_exe}"
+    COMMAND ${CMAKE_COMMAND} -E touch "${desktop_stamp}"
     DEPENDS "${launcher_exe}"
-    COMMENT "Copying launcher next to sludgemu.exe"
+    COMMENT "Deploying sludgemu.exe desktop app"
     VERBATIM)
-add_custom_target(sludgemu-launcher DEPENDS "${bin_dir}/sludgemu-launcher.exe")
+add_custom_target(sludgemu-launcher DEPENDS "${desktop_stamp}" "${desktop_exe}")
 
 # Publish the broker once for both configurations. Its private runtime is embedded,
 # so a release never depends on which Desktop Runtime a player has installed.

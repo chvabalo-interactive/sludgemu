@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { validateHotkeys, validateProfile } from "./args";
-import { DEFAULT_HOTKEYS, DEFAULT_PROFILE, HOTKEY_KEYS } from "./types";
+import { DEFAULT_HOTKEYS, DEFAULT_PROFILE, HOTKEY_KEYS, gameProfileFromDefaults } from "./types";
 import type { Hotkeys, Profile } from "./types";
 
 function patched(patch: Partial<Profile>): Profile {
@@ -27,6 +27,29 @@ describe("validateProfile", () => {
       expect(validateProfile(patched({ lanPort }))).not.toBeNull();
     for (const localPlayers of [0, 1.5, 5])
       expect(validateProfile(patched({ localPlayers }))).not.toBeNull();
+  });
+
+  it("distinguishes explicit false and automatic modes from inheritance", () => {
+    expect(validateProfile(patched({ fullscreen: false, vsync: false, outputHeight: 0, dlssMode: 0, fsrMode: 0 }))).toBeNull();
+    expect(validateProfile(patched({ outputHeight: 768 }))).not.toBeNull();
+    expect(validateProfile(patched({ dlssMode: 2.5 }))).not.toBeNull();
+    expect(validateProfile(patched({ fsrMode: 5 }))).not.toBeNull();
+  });
+
+  it("does not freeze shared preferences in a new game profile", () => {
+    expect(gameProfileFromDefaults(patched({
+      upscaler: "fsr", fullscreen: true, vsync: false, outputHeight: 900, dlssMode: 3, fsrMode: 4, console: true,
+    }))).toMatchObject({
+      upscaler: "auto", fullscreen: null, vsync: null, outputHeight: null, dlssMode: null, fsrMode: null, console: true,
+    });
+  });
+
+  it("counts multibyte diagnostics text against the native buffer sizes", () => {
+    const watchWrite = "é".repeat(63) + "x";
+    const traceExec = "😀".repeat(63) + "xyz";
+    expect(validateProfile(patched({ watchWrite, traceExec }))).toBeNull();
+    expect(validateProfile(patched({ watchWrite: watchWrite + "x" }))).not.toBeNull();
+    expect(validateProfile(patched({ traceExec: traceExec + "x" }))).not.toBeNull();
   });
 
   it("rejects unknown enums, bad ranges and control characters", () => {

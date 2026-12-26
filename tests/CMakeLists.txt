@@ -75,7 +75,7 @@ sludge_shader(test_headers shaders/indirect_test.hlsl vs_main vs_6_0 indirect_te
 target_sources(sludgemu_tests PRIVATE ${test_headers})
 target_include_directories(sludgemu_tests PRIVATE
     "${PROJECT_SOURCE_DIR}/src" "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>" "${PROJECT_BINARY_DIR}/src/$<CONFIG>")
-add_dependencies(sludgemu_tests sludge_runtime_headers stage_sludge_graphics stage_tls_donors)
+add_dependencies(sludgemu_tests sludge_runtime_headers sludgemu-cli) # warm_pool_test starts the CLI
 target_link_libraries(sludgemu_tests PRIVATE sludge_runtime_unit sludge_graphics_common sludge_achievement_common
     sludge_x86_length sludge_pipeline_store_test sludge_options sludge_shader opus addrlib agility dxc d3d12 dxgi
     synchronization hid cfgmgr32 ole32 runtimeobject xmllite shlwapi ws2_32 nlohmann_json::nlohmann_json crypt32 windowscodecs)
@@ -87,12 +87,12 @@ target_compile_options(sludgemu_lan_guest PRIVATE /GS-)
 target_link_options(sludgemu_lan_guest PRIVATE /ENTRY:lan_main)
 target_link_libraries(sludgemu_lan_guest PRIVATE ws2_32)
 # x86-64 instruction decoder: hand-checked encodings, then a sweep over every unwind-table function of
-# this test executable and of sludgemu.exe (mapped as an image, nothing of it runs).
+# this test executable and of sludgemu-cli.exe (mapped as an image, nothing of it runs).
 add_executable(sludgemu_x86_length_test x86_length_test.cpp)
 target_include_directories(sludgemu_x86_length_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
 target_link_libraries(sludgemu_x86_length_test PRIVATE sludge_x86_length sludge_options)
-add_dependencies(sludgemu_x86_length_test sludgemu)
-add_test(NAME x86_length COMMAND sludgemu_x86_length_test $<TARGET_FILE:sludgemu>)
+add_dependencies(sludgemu_x86_length_test sludgemu-cli)
+add_test(NAME x86_length COMMAND sludgemu_x86_length_test $<TARGET_FILE:sludgemu-cli>)
 
 add_executable(sludgemu_achievements_test achievements_test.cpp)
 target_include_directories(sludgemu_achievements_test PRIVATE ${PROJECT_SOURCE_DIR}/src)

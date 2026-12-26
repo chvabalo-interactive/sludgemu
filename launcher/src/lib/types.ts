@@ -4,11 +4,19 @@ export type LogLevel = "trace" | "debug" | "info" | "warn" | "error";
 export type TriState = "inherit" | "on" | "off";
 export type ShaderBackend = "inherit" | "dxil" | "hlsl";
 
+export const OUTPUT_HEIGHTS = [0, 720, 900, 1080, 1440, 2160] as const;
+export const UPSCALE_MODES = ["Automatic", "Quality", "Balanced", "Performance", "Ultra Performance"] as const;
+
 export interface Profile {
   localPlayers: number;
   lanPort: number;
   model: ConsoleModel;
   upscaler: Upscaler;
+  fullscreen: boolean | null;
+  vsync: boolean | null;
+  outputHeight: number | null;
+  dlssMode: number | null;
+  fsrMode: number | null;
   logLevel: LogLevel;
   kbm: boolean;
   console: boolean;
@@ -36,9 +44,12 @@ export const DEFAULT_PROFILE: Profile = {
   localPlayers: 1,
   lanPort: 0,
   model: "auto",
-  // No --upscaler argument: the native runtime picks DLSS Quality where the GPU
-  // supports it and falls back to FidelityFX otherwise.
   upscaler: "auto",
+  fullscreen: null,
+  vsync: null,
+  outputHeight: null,
+  dlssMode: null,
+  fsrMode: null,
   logLevel: "info",
   kbm: false,
   console: false,
@@ -61,6 +72,19 @@ export const DEFAULT_PROFILE: Profile = {
   traceExec: "",
   titleArgs: "",
 };
+
+/** A new game profile follows shared preferences until explicitly overridden. */
+export function gameProfileFromDefaults(defaults: Profile): Profile {
+  return {
+    ...defaults,
+    upscaler: "auto",
+    fullscreen: null,
+    vsync: null,
+    outputHeight: null,
+    dlssMode: null,
+    fsrMode: null,
+  };
+}
 
 /**
  * Bindings the native window accepts (src/platform/window.cpp k_hotkeys). F1 is
