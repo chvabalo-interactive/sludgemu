@@ -63,14 +63,10 @@ foreach ($path in $files) {
     [IO.File]::Copy((Join-Path $NativeDir $path), $target)
 }
 $licenses = Join-Path $dest 'assets/licenses'
-# Only packaged builds redistribute these components. Key first-use consent
-# to the exact terms, so a change requires fresh consent from each Windows user.
 $terms = @('agility-LICENSE.txt', 'dstorage-LICENSE.txt', 'dxc-LICENSE-MS.txt') | ForEach-Object {
     [IO.File]::ReadAllText((Join-Path $licenses $_))
 }
-$text = $terms -join "`r`n`r`n"
-$id = Get-TextHash $text
-[IO.File]::WriteAllText("$dest/Microsoft-runtime-terms.txt", "$id`r`n`r`n$text", [Text.UTF8Encoding]::new($false))
+[IO.File]::WriteAllText("$dest/Microsoft-runtime-terms.txt", ($terms -join "`r`n`r`n"), [Text.UTF8Encoding]::new($false))
 Copy-Item -LiteralPath "$LauncherRoot/THIRD_PARTY_LAUNCHER.md" -Destination $licenses
 Copy-Item -LiteralPath "$PSScriptRoot/webview2-notices.txt" -Destination $licenses
 & node "$PSScriptRoot/dependency-inventory.mjs" "$licenses/launcher-dependency-inventory.txt" $LauncherRoot
