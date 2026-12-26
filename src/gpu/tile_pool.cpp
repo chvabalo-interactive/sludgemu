@@ -866,6 +866,26 @@ static void slot_bucket_unlink_locked(u32 idx) {
     st.next = SLOT_NONE;
 }
 
+// A slot's bits stay set until its retire point completes. Once the last bits clear, every
+// placed texture on this tile has finished: requeueing it through gpu_tiles_free would
+// fence it again against unrelated, possibly still unsubmitted work. Slots lock held.
+static void return_completed_slot_tiles(const u32* tiles, u32 count) {
+    AcquireSRWLockExclusive(&g_pool.lock);
+    if (g_pool.live[GPU_TILE_DOMAIN_SLOT] < count) {
+        ReleaseSRWLockExclusive(&g_pool.lock);
+        FATAL("returning more slot tiles than allocated");
+    }
+    g_pool.live[GPU_TILE_DOMAIN_SLOT] -= count;
+    bool emptied = false;
+    for (u32 i = 0; i < count; i++) {
+        release_tile_locked(tiles[i]);
+        emptied |= g_pool.heaps[tiles[i] / GPU_TILE_HEAP_TILES].free == GPU_TILE_HEAP_TILES;
+    }
+    if (emptied)
+        release_empty_heaps_locked(SPARE_HEAPS_PER_CLASS, false);
+    ReleaseSRWLockExclusive(&g_pool.lock);
+}
+
 // Takes back slots the GPU is done with; tiles left without any go back to the pool. Slots lock held.
 static void reclaim_slots_locked() {
     u32 freed_tiles[64];
@@ -893,7 +913,7 @@ static void reclaim_slots_locked() {
             }
             freed_tiles[freed_n++] = freed_tile;
             if (freed_n == ARRAY_COUNT(freed_tiles)) {
-                gpu_tiles_free(GPU_TILE_DOMAIN_SLOT, freed_n, freed_tiles);
+                return_completed_slot_tiles(freed_tiles, freed_n);
                 freed_n = 0;
             }
         } else {
@@ -901,7 +921,7 @@ static void reclaim_slots_locked() {
         }
     }
     if (freed_n)
-        gpu_tiles_free(GPU_TILE_DOMAIN_SLOT, freed_n, freed_tiles);
+        return_completed_slot_tiles(freed_tiles, freed_n);
 }
 
 // Opportunistic sweep of completed slots before the pool lock is taken: if another thread holds the

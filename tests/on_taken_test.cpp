@@ -663,6 +663,14 @@ static int run_tile_reclaim(ID3D12Device13* device) {
     u32 texture[GPU_TILE_HEAP_TILES];
     GpuSlots tiny = {};
     CHECK(gpu_slots_alloc(GPU_SLOT_SIZE, &tiny));
+    GpuSlots sibling = {};
+    CHECK(gpu_slots_alloc(GPU_SLOT_SIZE, &sibling));
+    CHECK(sibling.tile == tiny.tile && sibling.first != tiny.first);
+    gpu_slots_free(sibling);
+    gpu_tiles_reclaim();
+    u64 live = 0, pending = 0, backing = 0;
+    gpu_slot_usage(&live, &pending, &backing);
+    CHECK(live == GPU_SLOT_SIZE && !pending && backing == GPU_TILE_SIZE);
     CHECK(gpu_tiles_alloc(GPU_TILE_DOMAIN_TARGET, GPU_TILE_HEAP_TILES, pinned));
     CHECK(gpu_tiles_alloc(GPU_TILE_DOMAIN_TEXTURE, GPU_TILE_HEAP_TILES, texture));
     GpuTilePoolStats full = {};
@@ -686,7 +694,6 @@ static int run_tile_reclaim(ID3D12Device13* device) {
     gpu_tiles_reclaim();
     GpuTilePoolStats held_stats = {};
     gpu_tiles_pool_stats(&held_stats);
-    u64 live = 0, pending = 0, backing = 0;
     gpu_slot_usage(&live, &pending, &backing);
     CHECK(tile_capacity_mib(&held_stats) == 192);
     // The slot's tile is still its owner's until the completed-slot sweep runs; the class's pending
@@ -740,7 +747,12 @@ static int run_tile_reclaim(ID3D12Device13* device) {
     gpu_queue_execute_reserved(queue, slot, held, 0, nullptr);
     gpu_queue_wait(slot, held);
     CHECK(gpu_queue_completed(slot) >= held);
+    // Work reserved after the slot retired cannot touch it. Its backing tile must not
+    // be put on the deferred-free list again behind the newer number.
+    u64 later = gpu_queue_reserve(slot);
+    CHECK(later > held);
     gpu_tiles_reclaim();
+    CHECK(gpu_queue_completed(slot) < later);
     GpuTilePoolStats done = {};
     gpu_tiles_pool_stats(&done);
     gpu_slot_usage(&live, &pending, &backing);
@@ -755,6 +767,7 @@ static int run_tile_reclaim(ID3D12Device13* device) {
     CHECK(live == 0);
     CHECK(pending == 0);
     CHECK(backing == 0);
+    gpu_queue_execute_reserved(queue, slot, later, 0, nullptr);
     // Retirement drain after the normal reclaim, then the second DXGI sample: the pool's 128 MiB of
     // spares is what DXGI should still show, but DXGI is reported, never asserted (driver/UMA dependent).
     gpu_wait_idle();
