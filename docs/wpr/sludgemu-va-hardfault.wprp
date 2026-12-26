@@ -1,27 +1,27 @@
 <?xml version='1.0' encoding='utf-8' standalone='yes'?>
 <WindowsPerformanceRecorder
-    Author="SludgeMu"
+    Author="sludgemu"
     Comments="Focused hard-fault VA + VirtualAlloc + MemoryInfo + DiskIO profile. No CSwitch/ReadyThread/SampledProfile/ReferenceSet."
-    Company="SludgeMu"
-    Team="SludgeMu"
+    Company="sludgemu"
+    Team="sludgemu"
     Version="1.0"
     >
   <Profiles>
     <SystemCollector
-        Id="SystemCollector_SludgeMuVA"
+        Id="SystemCollector_sludgemuVA"
         Name="NT Kernel Logger"
         >
       <BufferSize Value="1024"/>
       <Buffers Value="512"/>
     </SystemCollector>
     <EventCollector
-        Id="EventCollector_SludgeMuVA"
+        Id="EventCollector_sludgemuVA"
         Name="WPR Control Event Collector"
         >
       <BufferSize Value="256"/>
       <Buffers Value="32"/>
     </EventCollector>
-    <SystemProvider Id="SystemProvider_SludgeMuVA">
+    <SystemProvider Id="SystemProvider_sludgemuVA">
       <Keywords>
         <Keyword Value="CpuConfig"/>
         <Keyword Value="DiskIO"/>
@@ -51,17 +51,17 @@
       </Keywords>
     </EventProvider>
     <Profile
-        Description="SludgeMu hard faults (VA+time), VirtualAlloc/Free lifetimes, MemoryInfo commit/standby, DiskIO. File mode."
+        Description="sludgemu hard faults (VA+time), VirtualAlloc/Free lifetimes, MemoryInfo commit/standby, DiskIO. File mode."
         DetailLevel="Verbose"
-        Id="SludgeMuVA.Verbose.File"
+        Id="sludgemuVA.Verbose.File"
         LoggingMode="File"
-        Name="SludgeMuVA"
+        Name="sludgemuVA"
         >
       <Collectors>
-        <SystemCollectorId Value="SystemCollector_SludgeMuVA">
-          <SystemProviderId Value="SystemProvider_SludgeMuVA"/>
+        <SystemCollectorId Value="SystemCollector_sludgemuVA">
+          <SystemProviderId Value="SystemProvider_sludgemuVA"/>
         </SystemCollectorId>
-        <EventCollectorId Value="EventCollector_SludgeMuVA">
+        <EventCollectorId Value="EventCollector_sludgemuVA">
           <EventProviders>
             <EventProviderId Value="EventProvider_KernelEventTracing"/>
           </EventProviders>

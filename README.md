@@ -19,8 +19,8 @@ You need **Windows 10 or 11 (x64)**, an **x86-64-v3 CPU** (including AVX2) and a
 
 This repository includes no games or Microsoft GDK code or headers. Use only your own legally obtained, decrypted packages from trusted sources. Title code runs directly in the emulator process, not in a sandbox.
 
-1. Download `SludgeMu-windows-x64.zip` from [Releases](https://github.com/chvabalo-interactive/sludgemu/releases), or [build from source](#building-from-source). Extract the entire ZIP into a new writable folder. Keep the executables, DLLs and asset folders together.
-2. Open `sludgemu.exe` without arguments to start the launcher. Before playing from a ZIP, read `Microsoft-runtime-terms.txt`. You must agree to these terms to use or redistribute the included Microsoft runtimes. They don't apply to SludgeMu's GPL code.
+1. Download `sludgemu-windows-x64.zip` from [Releases](https://github.com/chvabalo-interactive/sludgemu/releases), or [build from source](#building-from-source). Extract the entire ZIP into a new writable folder. Keep the executables, DLLs and asset folders together.
+2. Open `sludgemu.exe` without arguments to start the launcher. Before playing from a ZIP, read `Microsoft-runtime-terms.txt`. You must agree to these terms to use or redistribute the included Microsoft runtimes. They don't apply to sludgemu's GPL code.
 3. Select **Add game**, choose a package folder or executable, then select **Play**. You can override the global settings for each game.
 
 The release includes FidelityFX (FSR) and a self-contained account helper. If WebView2 is missing, the launcher offers Microsoft's installer. In **Settings**, you can choose to download DLSS from NVIDIA for a supported RTX GPU. **Accounts → Sign in with Microsoft → Connect Xbox** links a profile for local saves and achievements. Offline play needs neither sign-in nor DLSS. See [launcher setup](launcher/README.md#accounts) for what linking authorizes.

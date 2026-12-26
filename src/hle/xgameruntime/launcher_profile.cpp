@@ -33,7 +33,7 @@ bool xuser_read_selector(HANDLE pipe, u64* selected) {
 static bool decode_profile(const u8* bytes, u32 length, AccountProvider* out, wchar_t* event_name) {
     if (length < 44 || memcmp(bytes, "SMU1", 4))
         return false;
-    constexpr wchar_t prefix[] = L"Local\\SludgeMu.SignOut.";
+    constexpr wchar_t prefix[] = L"Local\\sludgemu.SignOut.";
     memcpy(event_name, prefix, sizeof(prefix));
     for (u32 i = 0; i < 32; ++i) {
         u8 c = bytes[4 + i];

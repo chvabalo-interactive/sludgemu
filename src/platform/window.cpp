@@ -63,7 +63,7 @@ void window_init(const wchar_t* display_name) {
     g_window.windowed_placement.length = sizeof(WINDOWPLACEMENT);
     if (display_name)
         str_copy_w(g_window.display_name, ARRAY_COUNT(g_window.display_name), display_name);
-    g_window.fullscreen_message = RegisterWindowMessageW(L"SludgeMu.Window.Fullscreen");
+    g_window.fullscreen_message = RegisterWindowMessageW(L"sludgemu.Window.Fullscreen");
     g_window.overlay_key = hotkey("SLUDGE_OVERLAY_KEY", &k_hotkeys[0]);
     g_window.settings_key = hotkey("SLUDGE_SETTINGS_KEY", &k_hotkeys[1]);
     if (!g_window.overlay_key || !g_window.settings_key || g_window.overlay_key == g_window.settings_key) {

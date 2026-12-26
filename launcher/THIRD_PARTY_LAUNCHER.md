@@ -53,7 +53,7 @@ is generated from the supplied 16 and 32 px PNGs.
 
 ## Windows runtime components
 
-- See `LICENSE` and `THIRD_PARTY.md` at the package root for SludgeMu,
+- See `LICENSE` and `THIRD_PARTY.md` at the package root for sludgemu,
   the native runtime, and how to obtain the corresponding source.
 - The self-contained Microsoft and Xbox account helper embeds Microsoft
   .NET and Windows Desktop runtime components. The licenses and

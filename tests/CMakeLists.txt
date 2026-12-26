@@ -81,7 +81,7 @@ target_link_libraries(sludgemu_tests PRIVATE sludge_runtime_unit sludge_graphics
     synchronization hid cfgmgr32 ole32 runtimeobject xmllite shlwapi ws2_32 nlohmann_json::nlohmann_json crypt32 windowscodecs)
 add_test(NAME memory COMMAND sludgemu_tests)
 
-# Small guest PE, not a host unit test. Start it through two SludgeMu instances.
+# Small guest PE, not a host unit test. Start it through two sludgemu instances.
 add_executable(sludgemu_lan_guest WIN32 EXCLUDE_FROM_ALL lan_guest.cpp)
 target_compile_options(sludgemu_lan_guest PRIVATE /GS-)
 target_link_options(sludgemu_lan_guest PRIVATE /ENTRY:lan_main)

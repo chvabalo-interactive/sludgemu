@@ -56,7 +56,7 @@ internal static class OAuth
         string? code = first is ["GET", _, "HTTP/1.1"] && hosts.Length == 1 && hosts[0][5..].Trim() == host
             ? ParseCallback(first[1], state) : null;
         string status = code == null ? "400 Bad Request" : "200 OK";
-        string text = code == null ? "Invalid request." : "Return to SludgeMu to check the sign-in result. You can close this tab.";
+        string text = code == null ? "Invalid request." : "Return to sludgemu to check the sign-in result. You can close this tab.";
         var reply = Encoding.ASCII.GetBytes($"HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'\r\nConnection: close\r\n\r\n{text}");
         try { await stream.WriteAsync(reply, cancel); } catch (IOException) { /* Browser closed after redirect. */ }
         return code;

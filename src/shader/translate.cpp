@@ -2167,7 +2167,7 @@ bool check_relative_vgpr_move(Translator& t, const RdnaInst& in) {
         translator_fail(t, "%s at 0x%x: unsupported operand or modifiers", name, in.offset);
         return false;
     }
-    // A selected register may hold an address in Sludgemu's descriptor representation rather
+    // A selected register may hold an address in sludgemu's descriptor representation rather
     // than guest bits. Do not lose that information silently at a dynamic read or write.
     if (t.tags.sgpr[SRC_M0] != TAG_NONE ||
         (src.kind != OPND_VGPR && tag_kind(tag_of(t.tags, src)) != TAG_MASK &&

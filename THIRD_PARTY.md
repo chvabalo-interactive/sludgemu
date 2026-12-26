@@ -2,10 +2,10 @@
 
 ## Source and notices
 
-`LICENSE` contains the GNU GPL for SludgeMu. Tagged Windows releases provide
-the matching `SludgeMu-source.zip` alongside the Windows ZIP on the same
+`LICENSE` contains the GNU GPL for sludgemu. Tagged Windows releases provide
+the matching `sludgemu-source.zip` alongside the Windows ZIP on the same
 release page. It includes the modified XMA decoder sources and the scripts
-and pinned dependency definitions used to rebuild them as part of SludgeMu.
+and pinned dependency definitions used to rebuild them as part of sludgemu.
 See `assets/licenses/LGPL-2.1.txt` for the decoder's LGPL license.
 
 The Windows package includes native dependency notices in `assets/licenses/`,

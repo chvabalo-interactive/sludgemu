@@ -27,7 +27,7 @@ jobs:
         with:
           dotnet-version: '10.0.x'
       - name: Account tests
-        run: dotnet run --project account/Tests/SludgeMu.Account.Tests.csproj -c Release --artifacts-path build/account-tests
+        run: dotnet run --project account/Tests/broker.tests.csproj -c Release --artifacts-path build/account-tests
       # Restore only the original archives. FetchContent checks URL_HASH on reuse;
       # never restore CMake state, extracted SDK trees or previously staged DLLs.
       - name: Cache pinned native downloads
@@ -69,22 +69,22 @@ jobs:
       - name: Launcher backend tests
         run: cargo test --locked --release --manifest-path launcher/src-tauri/Cargo.toml
       - name: Assemble portable Windows x64 ZIP
-        run: ./launcher/scripts/package.ps1 -NativeDir build/ninja-release/bin -OutputDir build/SludgeMu-windows-x64 -Zip
+        run: ./launcher/scripts/package.ps1 -NativeDir build/ninja-release/bin -OutputDir build/sludgemu-windows-x64 -Zip
       - name: Smoke extracted executables
-        run: ./launcher/scripts/test-package.ps1 -Zip build/SludgeMu-windows-x64.zip
+        run: ./launcher/scripts/test-package.ps1 -Zip build/sludgemu-windows-x64.zip
       - name: Include corresponding source and checksums
         run: |
-          git archive --format=zip --prefix=SludgeMu/ -o build/SludgeMu-source.zip HEAD
+          git archive --format=zip --prefix=sludgemu/ -o build/sludgemu-source.zip HEAD
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          Get-FileHash build/SludgeMu-*.zip | ForEach-Object {
+          Get-FileHash build/sludgemu-*.zip | ForEach-Object {
             "$($_.Hash.ToLowerInvariant())  $(Split-Path -Leaf $_.Path)"
           } | Set-Content -Encoding ascii build/SHA256SUMS.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-release
           path: |
-            build/SludgeMu-windows-x64.zip
-            build/SludgeMu-source.zip
+            build/sludgemu-windows-x64.zip
+            build/sludgemu-source.zip
             build/SHA256SUMS.txt
           if-no-files-found: error
           compression-level: 0
@@ -109,4 +109,4 @@ jobs:
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" = "$GITHUB_SHA"
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
             --notes 'Extract the full Windows ZIP and run sludgemu.exe. Before using or redistributing the Microsoft runtime components you must agree to the included Microsoft-runtime-terms.txt. These terms do not restrict the GPL code. Corresponding source is attached.' \
-            SludgeMu-windows-x64.zip SludgeMu-source.zip SHA256SUMS.txt
+            sludgemu-windows-x64.zip sludgemu-source.zip SHA256SUMS.txt

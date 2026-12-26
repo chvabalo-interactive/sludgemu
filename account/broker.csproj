@@ -1,6 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>Exe</OutputType>
+    <AssemblyName>sludgemu.account</AssemblyName>
     <TargetFramework>net10.0-windows</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
@@ -10,7 +11,7 @@
   <ItemGroup>
     <FrameworkReference Include="Microsoft.WindowsDesktop.App" />
     <Compile Include="OAuth.cs;Program.cs" />
-    <InternalsVisibleTo Include="SludgeMu.Account.Tests" />
+    <InternalsVisibleTo Include="sludgemu.account.tests" />
   </ItemGroup>
   <!-- Use the exact runtime packs selected by publish, not the SDK host's runtime. -->
   <Target Name="PublishRuntimeNotices" AfterTargets="Publish" Condition="'$(SelfContained)' == 'true'">

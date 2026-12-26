@@ -45,7 +45,7 @@ try {
     Check(local.Length == 76 && BitConverter.ToUInt64(local, 36) == 0, "Microsoft is not Xbox");
     Check(!local.AsSpan(44).SequenceEqual(Broker.Snapshot(second, null, null).AsSpan(44)), "save isolation");
     Check(local.SequenceEqual(Broker.Snapshot(selected with { Refresh = "renewed" }, null, null)), "refresh keeps save owner");
-    using var signal = new EventWaitHandle(false, EventResetMode.ManualReset, $@"Local\SludgeMu.SignOut.{selected.Generation:N}");
+    using var signal = new EventWaitHandle(false, EventResetMode.ManualReset, $@"Local\sludgemu.SignOut.{selected.Generation:N}");
     selected.NotifySignOut();
     Check(signal.WaitOne(0), "running guest receives sign-out");
     Vault.Save(file, second);

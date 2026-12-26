@@ -68,7 +68,7 @@ extern "C" void lan_main() {
         ip_mreq membership = {discovery.sin_addr, endpoint(INADDR_LOOPBACK, 0).sin_addr};
         if (setsockopt(lobby, IPPROTO_IP, IP_ADD_MEMBERSHIP, (char*)&membership, sizeof(membership)))
             ExitProcess(14);
-        HANDLE ready = CreateEventW(nullptr, TRUE, TRUE, L"Local\\SludgeMuLanFixtureReady");
+        HANDLE ready = CreateEventW(nullptr, TRUE, TRUE, L"Local\\sludgemuLanFixtureReady");
         if (!ready)
             ExitProcess(15);
         DWORD session = GetCurrentProcessId();

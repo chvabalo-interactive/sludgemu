@@ -169,12 +169,12 @@ function cargoDependencies() {
 }
 
 const inventory = [
-  "SludgeMu launcher dependency inventory",
+  "sludgemu launcher dependency inventory",
   "License and notice texts: launcher-dependency-notices.txt",
   "Information about other bundled components: THIRD_PARTY_LAUNCHER.md",
 ];
 const notices = [
-  "SludgeMu launcher dependency licenses and notices",
+  "sludgemu launcher dependency licenses and notices",
   "Version and license index: launcher-dependency-inventory.txt",
 ];
 for (const [heading, packages] of [

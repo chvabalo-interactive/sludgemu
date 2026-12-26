@@ -178,8 +178,8 @@ Build once with the launcher enabled. From the repository root, assemble
 the resulting binaries and test the ZIP:
 
 ```powershell
-.\launcher\scripts\package.ps1 -NativeDir build\ninja-release\bin -OutputDir build\SludgeMu-windows-x64 -Zip
-.\launcher\scripts\test-package.ps1 -Zip build\SludgeMu-windows-x64.zip
+.\launcher\scripts\package.ps1 -NativeDir build\ninja-release\bin -OutputDir build\sludgemu-windows-x64 -Zip
+.\launcher\scripts\test-package.ps1 -Zip build\sludgemu-windows-x64.zip
 ```
 
 For Visual Studio use `build\vs2026\bin\RelWithDebInfo`. If you omit
@@ -198,9 +198,9 @@ configure with `cmake --preset ninja-release -DSLUDGE_BUILD_TESTS=ON -DSLUDGE_RU
 with `cmake --build --preset ninja-release` and run `ctest --preset ninja-release -V`
 on a supported GPU. Check the shader comparisons and any skipped cases.
 Pushing a `v*` tag publishes that
-run's tested ZIP, matching `SludgeMu-source.zip` and `SHA256SUMS.txt`.
+run's tested ZIP, matching `sludgemu-source.zip` and `SHA256SUMS.txt`.
 Manual runs build artifacts without publishing. To check a download,
-compare `Get-FileHash .\SludgeMu-windows-x64.zip` with `SHA256SUMS.txt`.
+compare `Get-FileHash .\sludgemu-windows-x64.zip` with `SHA256SUMS.txt`.
 No title files, local GDK provider or NVIDIA runtime are part of the ZIP.
 
 ## Screenshots and automation

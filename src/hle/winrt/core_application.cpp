@@ -243,7 +243,7 @@ static bool core_window_create() {
     wc.lpfnWndProc = core_window_proc;
     wc.hInstance = GetModuleHandleW(nullptr);
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.lpszClassName = L"SludgeMu.CoreWindow";
+    wc.lpszClassName = L"sludgemu.CoreWindow";
     RegisterClassExW(&wc);
     typedef HWND(WINAPI * Fn)(DWORD, LPCWSTR, LPCWSTR, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE,
                               LPVOID);

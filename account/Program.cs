@@ -12,7 +12,7 @@ internal record Session(string Id, string Refresh, string? XboxRefresh, Guid Gen
     internal void NotifySignOut()
     {
         if (Generation != Guid.Empty &&
-            EventWaitHandle.TryOpenExisting($@"Local\SludgeMu.SignOut.{Generation:N}", out var signal)) {
+            EventWaitHandle.TryOpenExisting($@"Local\sludgemu.SignOut.{Generation:N}", out var signal)) {
             using (signal) signal.Set();
         }
     }

@@ -372,9 +372,9 @@ static bool accept_runtime_terms(const wchar_t* dir) {
     _snwprintf_s(message, ARRAY_COUNT(message), _TRUNCATE,
                  L"To play, you must agree to Microsoft's terms for the included Direct3D, DirectStorage "
                  L"and shader compiler runtimes. Read them here before agreeing:\n\n%s\n\n"
-                 L"These terms apply only to Microsoft's components, not SludgeMu's GPL code. "
+                 L"These terms apply only to Microsoft's components, not sludgemu's GPL code. "
                  L"Do you agree to the Microsoft runtime terms?", terms);
-    if (MessageBoxW(nullptr, message, L"SludgeMu - Microsoft runtime terms", MB_YESNO | MB_DEFBUTTON2) != IDYES)
+    if (MessageBoxW(nullptr, message, L"sludgemu - Microsoft runtime terms", MB_YESNO | MB_DEFBUTTON2) != IDYES)
         return false;
     if (remember) {
         CreateDirectoryW(folder, nullptr);

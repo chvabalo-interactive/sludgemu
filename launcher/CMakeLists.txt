@@ -54,15 +54,15 @@ add_custom_target(sludgemu-launcher DEPENDS "${bin_dir}/sludgemu-launcher.exe")
 # so a release never depends on which Desktop Runtime a player has installed.
 set(broker_dir "${PROJECT_SOURCE_DIR}/account")
 set(broker_output "${CMAKE_CURRENT_BINARY_DIR}/published")
-set(broker_files SludgeMu.Account.exe dotnet-LICENSE.txt dotnet-NOTICES.txt desktop-LICENSE.txt)
+set(broker_files sludgemu.account.exe dotnet-LICENSE.txt dotnet-NOTICES.txt desktop-LICENSE.txt)
 set(published ${broker_files})
 list(TRANSFORM published PREPEND "${broker_output}/")
 add_custom_command(OUTPUT ${published}
-    COMMAND "${DOTNET_EXECUTABLE}" publish "${broker_dir}/SludgeMu.Account.csproj"
+    COMMAND "${DOTNET_EXECUTABLE}" publish "${broker_dir}/broker.csproj"
         --configuration Release --runtime win-x64 --self-contained true
         --artifacts-path "${CMAKE_CURRENT_BINARY_DIR}/account" --output "${broker_output}"
         -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=None
-    DEPENDS "${broker_dir}/SludgeMu.Account.csproj" "${broker_dir}/OAuth.cs" "${broker_dir}/Program.cs"
+    DEPENDS "${broker_dir}/broker.csproj" "${broker_dir}/OAuth.cs" "${broker_dir}/Program.cs"
     COMMENT "Publishing self-contained Microsoft and Xbox account helper" VERBATIM)
 list(TRANSFORM broker_files PREPEND "${bin_dir}/account/")
 add_custom_command(OUTPUT ${broker_files}

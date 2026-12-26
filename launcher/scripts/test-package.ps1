@@ -1,7 +1,7 @@
 # Smoke the release ZIP, not the build tree. No game, account or desktop is required.
 param([Parameter(Mandatory)][string]$Zip)
 $ErrorActionPreference = 'Stop'
-$root = Join-Path ([IO.Path]::GetTempPath()) ('SludgeMu smoke ' + [guid]::NewGuid())
+$root = Join-Path ([IO.Path]::GetTempPath()) ('sludgemu smoke ' + [guid]::NewGuid())
 $bin = Join-Path $root 'extracted'
 $oldLocal = $env:LOCALAPPDATA
 $oldAuth = $env:SLUDGE_XBL_AUTHORIZATION
@@ -25,7 +25,7 @@ try {
         throw 'Packaged runtime failed offline launcher query.'
     }
     # Invalid arguments exit before session access. A missing .NET host cannot produce this exit code.
-    $broker = [Diagnostics.Process]::Start("$bin/account/SludgeMu.Account.exe", '--invalid')
+    $broker = [Diagnostics.Process]::Start("$bin/account/sludgemu.account.exe", '--invalid')
     try {
         if (!$broker.WaitForExit(30000)) {
             $broker.Kill()

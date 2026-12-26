@@ -50,7 +50,7 @@ $files = foreach ($path in $manifest) {
     }
     $path
 }
-$files += @('sludgemu-launcher.exe', 'account/SludgeMu.Account.exe', 'account/dotnet-LICENSE.txt',
+$files += @('sludgemu-launcher.exe', 'account/sludgemu.account.exe', 'account/dotnet-LICENSE.txt',
             'account/dotnet-NOTICES.txt', 'account/desktop-LICENSE.txt')
 foreach ($path in $files) {
     if (!(Test-Path -LiteralPath "$NativeDir/$path" -PathType Leaf) -or (Get-Item -LiteralPath "$NativeDir/$path").Length -eq 0) {

@@ -79,7 +79,7 @@ bool fetch(HINTERNET connection, const wchar_t* header, const std::wstring& rout
 }
 
 Handle open_session() {
-    Handle session(WinHttpOpen(L"SludgeMu", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, 0), WinHttpCloseHandle);
+    Handle session(WinHttpOpen(L"sludgemu", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, 0), WinHttpCloseHandle);
     if (!session || !WinHttpSetTimeouts(session.get(), 3000, 3000, 3000, 5000))
         return Handle(nullptr, WinHttpCloseHandle);
     // WinHTTP defaults can omit TLS 1.3 even when Schannel supports it.

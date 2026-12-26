@@ -85,7 +85,7 @@ adjacent `MicrosoftGame.config` without WDApp registration. Registering a loose
 build enables shell activation, not service authorization. A matching local ID
 is only a prerequisite: user sign-in, sandbox access and service token issuance
 are separate checks. Installing the SDK or signing into the Xbox app alone
-does not provide that identity. SludgeMu
+does not provide that identity. sludgemu
 does not register the guest's package or copy its configuration to the host.
 Only run trusted titles: the title runs in the same process and can access the
 signed-in account, and crash dumps from such a run are sensitive.
@@ -184,7 +184,7 @@ after three minutes, and the next launch goes on.
 **Translating shaders** rebuilds shaders from cached title code. **Preparing
 shaders** populates the driver's cache, then uses the remaining preparation time
 for previously drawn or dispatched pipelines that took longest to create. Even
-loading a cached pipeline can take seconds. SludgeMu keeps a limited set of
+loading a cached pipeline can take seconds. sludgemu keeps a limited set of
 these objects ready for reuse. Startup stops adding batches when process memory
 has grown by the compiler budget. Retention falls as free RAM or commit runs low.
 During play, background workers continue unfinished requests as the title
@@ -224,7 +224,7 @@ Frame BMP captures go to `SLUDGE_CAPTURE_DIR`, shader dumps to
 
 ## DLSS
 
-By default SludgeMu tries DLSS Super Resolution through Streamline, preferring
+By default sludgemu tries DLSS Super Resolution through Streamline, preferring
 Quality when the title's render size is in its supported range. The title still
 chooses the render resolution. Other compatible DLSS modes are tried before
 falling back to AMD FidelityFX. `--upscaler=fsr` skips Streamline entirely;

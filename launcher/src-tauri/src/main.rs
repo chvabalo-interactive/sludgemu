@@ -9,7 +9,7 @@ fn main() {
             .map(|exe| exe.with_file_name("MicrosoftEdgeWebview2Setup.exe"));
         if let Some(path) = setup.filter(|p| p.is_file()) {
             if MessageDialog::new()
-                .set_title("SludgeMu")
+                .set_title("sludgemu")
                 .set_description("The launcher needs Microsoft Edge WebView2. Download and install it from Microsoft now?")
                 .set_buttons(MessageButtons::YesNo)
                 .show() != MessageDialogResult::Yes
@@ -25,8 +25,8 @@ fn main() {
                 return launcher_lib::run();
             }
         }
-        MessageDialog::new().set_title("SludgeMu")
-            .set_description("Install the Evergreen WebView2 Runtime from developer.microsoft.com/microsoft-edge/webview2 and reopen SludgeMu.")
+        MessageDialog::new().set_title("sludgemu")
+            .set_description("Install the Evergreen WebView2 Runtime from developer.microsoft.com/microsoft-edge/webview2 and reopen sludgemu.")
             .show();
         std::process::exit(1);
     }
