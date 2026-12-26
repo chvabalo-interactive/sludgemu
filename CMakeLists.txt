@@ -30,6 +30,11 @@ endif()
 
 option(SLUDGE_BUILD_LAUNCHER "Build the launcher next to sludgemu.exe" ON)
 option(SLUDGE_RUNTIME_TESTS "Build the GPU runtime integration tests" OFF)
+option(SLUDGE_BUILD_TESTS "Build native tests" ${SLUDGE_RUNTIME_TESTS})
+option(SLUDGE_BUILD_TOOLS "Build developer tools including shader_tool" OFF)
+if(SLUDGE_RUNTIME_TESTS AND NOT SLUDGE_BUILD_TESTS)
+    message(FATAL_ERROR "SLUDGE_RUNTIME_TESTS requires SLUDGE_BUILD_TESTS=ON")
+endif()
 
 # Optimized builds of everything, third-party libraries included: ThinLTO (cross translation unit
 # inlining at link time, in parallel and cached), full inlining (CMake's RelWithDebInfo default is
@@ -268,7 +273,10 @@ if(SLUDGE_BUILD_LAUNCHER)
     add_dependencies(sludgemu sludgemu-launcher)
 endif()
 
-add_subdirectory(tools)
-
-enable_testing()
-add_subdirectory(tests)
+if(SLUDGE_BUILD_TOOLS)
+    add_subdirectory(tools)
+endif()
+if(SLUDGE_BUILD_TESTS)
+    enable_testing()
+    add_subdirectory(tests)
+endif()

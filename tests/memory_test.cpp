@@ -4656,13 +4656,13 @@ static void test_served_stores() {
 // Threads store through a watch while its client takes its reports and copies what they name, as fast as
 // both can: whatever was stored before the client's last look is in its copy.
 #define SERVED_RACE_THREADS 6u
+static constexpr long SERVED_RACE_ROUNDS = 20000;
 static struct {
     PatchedStores code;
     u8* page;
     volatile long reported;
     volatile long go; // the round the threads may run
     volatile long done;
-    volatile bool stop;
 } g_served_race;
 
 static void on_write_served_race(u64, u64, MemWriteKind kind) {
@@ -4672,17 +4672,17 @@ static void on_write_served_race(u64, u64, MemWriteKind kind) {
 
 static DWORD WINAPI served_race_thread(void* parameter) {
     u32 index = (u32)(uptr)parameter;
-    long round = 0;
-    for (;;) {
-        while (g_served_race.go == round && !g_served_race.stop)
-            _mm_pause();
-        if (g_served_race.stop)
-            return 0;
-        round++;
+    for (long round = 1; round <= SERVED_RACE_ROUNDS; round++) {
+        // Park only between rounds: a spinning writer can keep the last writer
+        // off a small VM's CPUs for a scheduler quantum at every barrier.
+        long previous = round - 1;
+        while (g_served_race.go == previous)
+            WaitOnAddress(&g_served_race.go, &previous, sizeof(previous), INFINITE);
         for (u32 k = 0; k < 3 + index; k++)
             g_served_race.code.store32(g_served_race.page + index * 256 + k * 4, (u32)round);
         InterlockedIncrement(&g_served_race.done);
     }
+    return 0;
 }
 
 static void test_served_stores_race() {
@@ -4708,9 +4708,10 @@ static void test_served_stores_race() {
         static u8 copy[4096];
         memset(copy, 0, sizeof(copy));
         u32 lost = 0;
-        for (long round = 1; round <= 20000; round++) {
+        for (long round = 1; round <= SERVED_RACE_ROUNDS; round++) {
             g_served_race.done = 0;
             InterlockedExchange(&g_served_race.go, round);
+            WakeByAddressAll((void*)&g_served_race.go);
             for (bool last = false; !last;) {
                 last = g_served_race.done == SERVED_RACE_THREADS;
                 if (InterlockedExchange(&g_served_race.reported, 0)) {
@@ -4722,7 +4723,6 @@ static void test_served_stores_race() {
         }
         CHECK(lost == 0);
         CHECK(!page_writable(a));
-        g_served_race.stop = true;
         for (u32 i = 0; i < SERVED_RACE_THREADS; i++) {
             CHECK(WaitForSingleObject(threads[i], 10000) == WAIT_OBJECT_0);
             CloseHandle(threads[i]);
@@ -5021,6 +5021,18 @@ void test_frame_pacing();
 void test_clzero();
 void test_tls_donor();
 
+static void run_test(const char* name, void (*test)()) {
+    LARGE_INTEGER start, end, frequency;
+    QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&start);
+    test();
+    QueryPerformanceCounter(&end);
+    printf("[test] %s: %.3f ms\n", name, (end.QuadPart - start.QuadPart) * 1000.0 / frequency.QuadPart);
+    fflush(stdout);
+}
+
+#define RUN_TEST(test) run_test(#test, test)
+
 int main(int argc, char** argv) {
     bool cpu_only = false;
     for (int i = 1; i < argc; i++) {
@@ -5042,126 +5054,126 @@ int main(int argc, char** argv) {
         return 1;
     }
     mem_add_mapping_listener(on_mapping_changed);
-    test_audit_classify();
-    test_va_history();
-    test_placeholder_release();
-    test_runs_and_remaps();
-    test_out_of_order_slices_form_one_block();
-    test_backed_release();
-    test_frames_zeroed_on_reuse();
-    test_frame_lifetime_generation_bench();
-    test_lazy_backing();
-    test_pending_pages();
-    test_lazy_commit();
-    test_gpu_section_ranges();
-    test_writes_held();
-    test_release_after_listeners();
-    test_gpu_protection();
-    test_write_watches();
-    test_watch_counts();
-    test_store_traps();
-    test_taken_pages();
-    test_access_watches();
-    test_flush_taken_pages();
-    test_watch_and_take_batch();
-    test_mapped_copy_and_bound_ptr();
-    test_committed_bitmap_and_ranges();
-    test_gpu_window_granule();
-    test_committed_span();
-    test_gpu_window_merge_grow();
-    test_rt_structures_reclaim();
-    test_tile_pool_compaction();
-    test_tile_find_run();
-    test_nonmonotonic_frame_watch();
-    test_shifted_view();
-    test_backing_host_ptr();
-    test_frame_aliases_many();
-    test_watch_hash_and_va_index();
-    test_mapped_pages_and_direct_copy();
-    test_write_listener_client_and_many_reports();
-    test_bound_physical_block();
-    test_backing_alias_preserves_watch();
-    test_concurrent_write_watches();
-    test_directional_in_flight_stripes();
-    test_tracking_coalesce_and_index();
-    test_batch_while_ranges_move();
-    test_tracking_race_fastpath();
-    test_served_stores();
-    test_served_stores_race();
-    test_patch_while_stepping();
-    test_device_writes();
-    test_shared_tiles();
-    test_tile_classes();
-    test_texture_source_plan();
-    test_reserved_pool();
-    test_page_entries();
-    test_page_origins();
-    test_submit_group();
-    test_xapu_decode();
-    test_xapu_convert();
-    test_xdsp();
-    test_xma();
-    test_layout_addressing();
-    test_bcpack();
-    test_dstorage_swizzle();
-    test_shader_ir();
-    test_shader_translate_ir();
-    test_shader_translate();
-    test_console_pipeline();
+    RUN_TEST(test_audit_classify);
+    RUN_TEST(test_va_history);
+    RUN_TEST(test_placeholder_release);
+    RUN_TEST(test_runs_and_remaps);
+    RUN_TEST(test_out_of_order_slices_form_one_block);
+    RUN_TEST(test_backed_release);
+    RUN_TEST(test_frames_zeroed_on_reuse);
+    RUN_TEST(test_frame_lifetime_generation_bench);
+    RUN_TEST(test_lazy_backing);
+    RUN_TEST(test_pending_pages);
+    RUN_TEST(test_lazy_commit);
+    RUN_TEST(test_gpu_section_ranges);
+    RUN_TEST(test_writes_held);
+    RUN_TEST(test_release_after_listeners);
+    RUN_TEST(test_gpu_protection);
+    RUN_TEST(test_write_watches);
+    RUN_TEST(test_watch_counts);
+    RUN_TEST(test_store_traps);
+    RUN_TEST(test_taken_pages);
+    RUN_TEST(test_access_watches);
+    RUN_TEST(test_flush_taken_pages);
+    RUN_TEST(test_watch_and_take_batch);
+    RUN_TEST(test_mapped_copy_and_bound_ptr);
+    RUN_TEST(test_committed_bitmap_and_ranges);
+    RUN_TEST(test_gpu_window_granule);
+    RUN_TEST(test_committed_span);
+    RUN_TEST(test_gpu_window_merge_grow);
+    RUN_TEST(test_rt_structures_reclaim);
+    RUN_TEST(test_tile_pool_compaction);
+    RUN_TEST(test_tile_find_run);
+    RUN_TEST(test_nonmonotonic_frame_watch);
+    RUN_TEST(test_shifted_view);
+    RUN_TEST(test_backing_host_ptr);
+    RUN_TEST(test_frame_aliases_many);
+    RUN_TEST(test_watch_hash_and_va_index);
+    RUN_TEST(test_mapped_pages_and_direct_copy);
+    RUN_TEST(test_write_listener_client_and_many_reports);
+    RUN_TEST(test_bound_physical_block);
+    RUN_TEST(test_backing_alias_preserves_watch);
+    RUN_TEST(test_concurrent_write_watches);
+    RUN_TEST(test_directional_in_flight_stripes);
+    RUN_TEST(test_tracking_coalesce_and_index);
+    RUN_TEST(test_batch_while_ranges_move);
+    RUN_TEST(test_tracking_race_fastpath);
+    RUN_TEST(test_served_stores);
+    RUN_TEST(test_served_stores_race);
+    RUN_TEST(test_patch_while_stepping);
+    RUN_TEST(test_device_writes);
+    RUN_TEST(test_shared_tiles);
+    RUN_TEST(test_tile_classes);
+    RUN_TEST(test_texture_source_plan);
+    RUN_TEST(test_reserved_pool);
+    RUN_TEST(test_page_entries);
+    RUN_TEST(test_page_origins);
+    RUN_TEST(test_submit_group);
+    RUN_TEST(test_xapu_decode);
+    RUN_TEST(test_xapu_convert);
+    RUN_TEST(test_xdsp);
+    RUN_TEST(test_xma);
+    RUN_TEST(test_layout_addressing);
+    RUN_TEST(test_bcpack);
+    RUN_TEST(test_dstorage_swizzle);
+    RUN_TEST(test_shader_ir);
+    RUN_TEST(test_shader_translate_ir);
+    RUN_TEST(test_shader_translate);
+    RUN_TEST(test_console_pipeline);
     if (!cpu_only)
-        test_shader_lanes();
-    test_shader_cache();
-    test_shader_cache_ownership();
-    test_shader_dxil_shrink();
-    test_shader_schedule();
-    test_pipeline_book();
-    test_pipeline_fixed_intern();
-    test_pipeline_variant_publication();
-    test_code_store();
+        RUN_TEST(test_shader_lanes);
+    RUN_TEST(test_shader_cache);
+    RUN_TEST(test_shader_cache_ownership);
+    RUN_TEST(test_shader_dxil_shrink);
+    RUN_TEST(test_shader_schedule);
+    RUN_TEST(test_pipeline_book);
+    RUN_TEST(test_pipeline_fixed_intern);
+    RUN_TEST(test_pipeline_variant_publication);
+    RUN_TEST(test_code_store);
     if (!cpu_only) {
-        test_warm_pool();
-        test_pipeline_store();
-        test_graphics_pipeline();
+        RUN_TEST(test_warm_pool);
+        RUN_TEST(test_pipeline_store);
+        RUN_TEST(test_graphics_pipeline);
     }
-    test_submission();
+    RUN_TEST(test_submission);
     if (!cpu_only) {
-        test_command_args();
-        test_dxil_writer();
-        test_dxil_from_ir();
-        test_shader_mesh();
-        test_shader_graphics();
-        test_indirect_check();
-        test_page_write();
-        test_rt_standin();
+        RUN_TEST(test_command_args);
+        RUN_TEST(test_dxil_writer);
+        RUN_TEST(test_dxil_from_ir);
+        RUN_TEST(test_shader_mesh);
+        RUN_TEST(test_shader_graphics);
+        RUN_TEST(test_indirect_check);
+        RUN_TEST(test_page_write);
+        RUN_TEST(test_rt_standin);
     }
-    test_view_records();
-    test_game_save();
-    test_title();
-    test_profile();
-    test_overlay();
-    test_placed_targets();
-    test_sync_span_index();
+    RUN_TEST(test_view_records);
+    RUN_TEST(test_game_save);
+    RUN_TEST(test_title);
+    RUN_TEST(test_profile);
+    RUN_TEST(test_overlay);
+    RUN_TEST(test_placed_targets);
+    RUN_TEST(test_sync_span_index);
     if (!cpu_only) {
-        test_depth_twins();
-        test_srgb_uav();
-        test_texture_tile_compaction();
+        RUN_TEST(test_depth_twins);
+        RUN_TEST(test_srgb_uav);
+        RUN_TEST(test_texture_tile_compaction);
     }
-    test_pipeline_admission();
-    test_static_samplers();
-    test_dlss_params();
-    test_command_fixups();
-    test_root_deserializer();
-    test_table_layout();
-    test_pixel_link();
-    test_launch();
-    test_pad_script();
-    test_thread_parking();
-    test_task_queue();
-    test_hid_pad();
-    test_user();
-    test_frame_pacing();
-    test_clzero();
-    test_tls_donor();
+    RUN_TEST(test_pipeline_admission);
+    RUN_TEST(test_static_samplers);
+    RUN_TEST(test_dlss_params);
+    RUN_TEST(test_command_fixups);
+    RUN_TEST(test_root_deserializer);
+    RUN_TEST(test_table_layout);
+    RUN_TEST(test_pixel_link);
+    RUN_TEST(test_launch);
+    RUN_TEST(test_pad_script);
+    RUN_TEST(test_thread_parking);
+    RUN_TEST(test_task_queue);
+    RUN_TEST(test_hid_pad);
+    RUN_TEST(test_user);
+    RUN_TEST(test_frame_pacing);
+    RUN_TEST(test_clzero);
+    RUN_TEST(test_tls_donor);
     printf("%s (%d failures)\n", g_failures ? "FAILED" : "passed", g_failures);
     return g_failures;
 }

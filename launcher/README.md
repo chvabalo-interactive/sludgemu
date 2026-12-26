@@ -194,7 +194,7 @@ On a PC without WebView2, allow it to download the runtime when prompted.
 Hosted Windows CI runs the native CPU suite, executable decoder, achievements,
 launcher and account tests, then checks the ZIP on pull requests and pushes to
 `main`. Its software adapter cannot validate hardware rendering. Before tagging,
-configure with `cmake --preset ninja-release -DSLUDGE_RUNTIME_TESTS=ON`, build
+configure with `cmake --preset ninja-release -DSLUDGE_BUILD_TESTS=ON -DSLUDGE_RUNTIME_TESTS=ON`, build
 with `cmake --build --preset ninja-release` and run `ctest --preset ninja-release -V`
 on a supported GPU. Check the shader comparisons and any skipped cases.
 Pushing a `v*` tag publishes that

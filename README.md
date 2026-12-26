@@ -50,7 +50,6 @@ Run from the repository root in a regular shell. The first build downloads depen
 ```powershell
 cmake --preset ninja-release
 cmake --build --preset ninja-release
-ctest --preset ninja-release
 ```
 
 Open `build\ninja-release\bin\sludgemu.exe`. CMake builds the launcher alongside it and skips the launcher build when its inputs haven't changed. No packaging step is needed.
@@ -68,6 +67,8 @@ The solution is `build\vs2026\sludgemu.slnx`. Both executables are in `build\vs2
 - **Debug:** Use `ninja-debug` for both Ninja commands, or `vs2026-debug` for the Visual Studio build command.
 - **Native only:** Configure with `-DSLUDGE_BUILD_LAUNCHER=OFF` to skip Node.js, Rust and .NET. Pass a title path on the command line. This build cannot be packaged as a full release.
 - **Linker threads:** Configure with `-DSLUDGE_LTO_JOBS=N` to limit parallel ThinLTO jobs.
+- **Tests:** Configure with `-DSLUDGE_BUILD_TESTS=ON`, rebuild and run `ctest --preset ninja-release -V` for individual timings. Add `-DSLUDGE_RUNTIME_TESTS=ON` for hardware integration tests.
+- **Developer tools:** Configure with `-DSLUDGE_BUILD_TOOLS=ON` for `shader_tool`. Neither tests nor tools are built by default.
 
 </details>
 

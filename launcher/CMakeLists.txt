@@ -21,6 +21,8 @@ add_custom_command(OUTPUT "${install_stamp}"
     COMMENT "Installing launcher dependencies"
     VERBATIM)
 
+add_custom_target(launcher-dependencies DEPENDS "${install_stamp}")
+
 file(GLOB_RECURSE sources CONFIGURE_DEPENDS LIST_DIRECTORIES false
     src/* src-tauri/src/* src-tauri/capabilities/* src-tauri/icons/* scripts/install-dlss.ps1)
 # A removed file no longer appears in DEPENDS. Track the list itself as well.

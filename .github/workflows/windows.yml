@@ -26,8 +26,38 @@ jobs:
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: '10.0.x'
+      - name: Account tests
+        run: dotnet run --project account/Tests/SludgeMu.Account.Tests.csproj -c Release --artifacts-path build/account-tests
+      # Restore only the original archives. FetchContent checks URL_HASH on reuse;
+      # never restore CMake state, extracted SDK trees or previously staged DLLs.
+      - name: Cache pinned native downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/ninja-release/_deps/*-subbuild/*-populate-prefix/src/*.*
+          key: native-downloads-${{ hashFiles('CMakeLists.txt', 'cmake/addrlib.cmake', 'cmake/nuget.cmake') }}
+          restore-keys: native-downloads-
       - name: Configure
-        run: cmake --preset ninja-release -DSLUDGE_BUILD_LAUNCHER=ON -DSLUDGE_LTO_JOBS=2
+        run: cmake --preset ninja-release -DSLUDGE_BUILD_LAUNCHER=ON -DSLUDGE_BUILD_TESTS=ON -DSLUDGE_BUILD_TOOLS=OFF -DSLUDGE_LTO_JOBS=2
+      - name: Install locked frontend dependencies
+        run: cmake --build --preset ninja-release --target launcher-dependencies
+      - name: Type-check launcher
+        run: npm --prefix launcher run typecheck
+      - name: Frontend tests
+        run: npm --prefix launcher test
+      # Reuse compiled third-party crates in CI, never cached objects for releases.
+      - name: Cache launcher dependencies
+        if: github.ref_type != 'tag'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: launcher/src-tauri
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Cache ThinLTO backend objects
+        if: github.ref_type != 'tag'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/ninja-release/lto_cache
+          key: thinlto-win64-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'src/**', 'tests/**') }}
+          restore-keys: thinlto-win64-
       - name: Build runtime, launcher, account helper and tests
         run: cmake --build --preset ninja-release --parallel 4
       # Hosted Windows has a software adapter, not the hardware required by
@@ -36,14 +66,8 @@ jobs:
         run: ./build/ninja-release/bin/sludgemu_tests.exe --cpu-only
       - name: Executable decoder and remaining native tests
         run: ctest --preset ninja-release --no-tests=error --verbose -E '^memory$'
-      - name: Type-check launcher
-        run: npm --prefix launcher run typecheck
-      - name: Frontend tests
-        run: npm --prefix launcher test
       - name: Launcher backend tests
         run: cargo test --locked --release --manifest-path launcher/src-tauri/Cargo.toml
-      - name: Account tests
-        run: dotnet run --project account/Tests/SludgeMu.Account.Tests.csproj -c Release --artifacts-path build/account-tests
       - name: Assemble portable Windows x64 ZIP
         run: ./launcher/scripts/package.ps1 -NativeDir build/ninja-release/bin -OutputDir build/SludgeMu-windows-x64 -Zip
       - name: Smoke extracted executables
