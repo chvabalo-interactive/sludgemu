@@ -13,7 +13,7 @@ sludgemu runs Xbox One (Durango) and Xbox Series X|S code directly on an x64 CPU
 **Xbox One support is experimental.** sludgemu automatically selects the Xbox One X profile for detected Xbox One titles. It does not emulate the ESRAM found in the original Xbox One and Xbox One S.
 
 > [!WARNING]
-> **Early development.** No titles are currently considered playable. A title may start but still hang, crash or render incorrectly.
+> **Early development.** Some titles are playable, but compatibility varies. A title may start but still hang, crash or render incorrectly.
 
 ## Getting started
 
