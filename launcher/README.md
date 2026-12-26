@@ -191,8 +191,13 @@ finishes. Missing required files stop assembly. The only setup download
 during packaging is Microsoft's signed Evergreen WebView2 bootstrapper.
 On a PC without WebView2, allow it to download the runtime when prompted.
 
-CI runs the Windows build, native and launcher tests and ZIP smoke check
-on pull requests and pushes to `main`. Pushing a `v*` tag publishes that
+Hosted Windows CI runs the native CPU suite, executable decoder, achievements,
+launcher and account tests, then checks the ZIP on pull requests and pushes to
+`main`. Its software adapter cannot validate hardware rendering. Before tagging,
+configure with `cmake --preset ninja-release -DSLUDGE_RUNTIME_TESTS=ON`, build
+with `cmake --build --preset ninja-release` and run `ctest --preset ninja-release -V`
+on a supported GPU. Check the shader comparisons and any skipped cases.
+Pushing a `v*` tag publishes that
 run's tested ZIP, matching `SludgeMu-source.zip` and `SHA256SUMS.txt`.
 Manual runs build artifacts without publishing. To check a download,
 compare `Get-FileHash .\SludgeMu-windows-x64.zip` with `SHA256SUMS.txt`.

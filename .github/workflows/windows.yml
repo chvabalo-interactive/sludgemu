@@ -30,8 +30,12 @@ jobs:
         run: cmake --preset ninja-release -DSLUDGE_BUILD_LAUNCHER=ON -DSLUDGE_LTO_JOBS=2
       - name: Build runtime, launcher, account helper and tests
         run: cmake --build --preset ninja-release --parallel 4
-      - name: Native tests
-        run: ctest --preset ninja-release --no-tests=error --verbose
+      # Hosted Windows has a software adapter, not the hardware required by
+      # the DXIL execution and packed-mip tests. Run those on a GPU before tagging.
+      - name: Native CPU suite
+        run: ./build/ninja-release/bin/sludgemu_tests.exe --cpu-only
+      - name: Executable decoder and remaining native tests
+        run: ctest --preset ninja-release --no-tests=error --verbose -E '^memory$'
       - name: Type-check launcher
         run: npm --prefix launcher run typecheck
       - name: Frontend tests
