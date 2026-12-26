@@ -83,9 +83,9 @@ static void test_dedup_and_references() {
     view_records_free(&t);
 }
 
-// An unreferenced record goes VIEW_RECORD_GRACE_EPOCHS epochs after its last use; copies using it (mirrors)
-// keep it. Gone, its id finds nothing; its payload is handed over an epoch later, and its index comes back
-// with a new generation.
+// An unreferenced record goes VIEW_RECORD_GRACE_EPOCHS epochs after its last use; copies using it
+// (mirrors) keep it. Gone, its id finds nothing; its payload is handed over an epoch later, and its index
+// comes back with a new generation.
 static void test_grace_and_recycling() {
     ViewRecords t;
     view_records_init(&t);
@@ -101,7 +101,7 @@ static void test_grace_and_recycling() {
     for (u32 e = 1; e < VIEW_RECORD_GRACE_EPOCHS; e++) {
         now += VIEW_RECORD_EPOCH_MS;
         CHECK(view_records_tick(&t, now));
-        if (e % 4 == 0)
+        if (e % 2 == 0)
             CHECK(view_records_use(&t, ib) != nullptr);
     }
     // `a` unused for grace - 1 epochs: still there. These uses restart both.
@@ -142,6 +142,42 @@ static void test_grace_and_recycling() {
         view_records_tick(&t, now);
     }
     CHECK(view_records_use(&t, ic) != nullptr && view_records_use(&t, ia2) != nullptr);
+    view_records_free(&t);
+}
+
+// Only a keeper explicitly cleared by its owner may expire early. The title can still
+// mirror a placed view or copy it through the API after the shorter window.
+static void test_keeper_ownership() {
+    ViewRecords t;
+    view_records_init(&t);
+    u64 now = 1000;
+    CHECK(view_records_tick(&t, now));
+    ViewKey a = key_of(1), b = key_of(2);
+    ViewKey placed = key_of(3);
+    b.keeper = 0;
+    t.can_retire_early = [](u64 keeper) { return keeper == key_of(1).keeper; };
+    u64 ia = make(&t, a), ib = make(&t, b), ip = make(&t, placed);
+    view_records_release(&t, ia);
+    view_records_release(&t, ib);
+    view_records_release(&t, ip);
+    // A delayed sweep with an older timestamp must not advance the clock by unsigned underflow.
+    CHECK(!view_records_tick(&t, now - 1));
+    for (u32 e = 1; e < VIEW_RECORD_GRACE_EPOCHS; e++) {
+        now += VIEW_RECORD_EPOCH_MS;
+        CHECK(view_records_tick(&t, now));
+        // Worst case: release immediately before tick 1.
+        CHECK(t.live == ((e - 1) * VIEW_RECORD_EPOCH_MS < 1000 ? 3u : 2u));
+    }
+    CHECK(view_records_use(&t, ia) == nullptr && view_records_use(&t, ib) != nullptr);
+    CHECK(view_records_add_ref(&t, ip));
+    const ViewRecord* r = view_records_use(&t, ip);
+    CHECK(r && r->key.keeper == placed.keeper);
+    view_records_release(&t, ip);
+    for (u32 e = 0; e < VIEW_RECORD_GRACE_EPOCHS; e++) {
+        now += VIEW_RECORD_EPOCH_MS;
+        view_records_tick(&t, now);
+    }
+    CHECK(t.live == 0);
     view_records_free(&t);
 }
 
@@ -905,6 +941,7 @@ void test_view_records() {
     test_on_ref_dead_generation_recycle();
     test_wake_compact();
     test_grace_and_recycling();
+    test_keeper_ownership();
     test_taken_again_restarts_grace();
     test_listing();
     test_insert_race();

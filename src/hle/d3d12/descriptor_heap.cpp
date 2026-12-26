@@ -1300,10 +1300,20 @@ static void on_view_record_ref(u64 keeper, s32 delta) {
         texture_sync_wake_resource(r);
 }
 
+// A placed descriptor can itself be the only owner of a view into still-live title memory.
+// Only committed textures own their allocation. This record holds one console reference;
+// any other owner (including another record) keeps the full late-copy window.
+static bool sole_committed_owner(u64 keeper) {
+    const ConsoleResource* r = (const ConsoleResource*)keeper;
+    return r->owned_memory && *(const volatile u32*)&r->header.ref_count == 1;
+}
+
 static void init_record_table(RecordTable* t, D3D12_DESCRIPTOR_HEAP_TYPE type) {
     view_records_init(&t->records);
-    if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+    if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
         t->records.on_ref = on_view_record_ref;
+        t->records.can_retire_early = sole_committed_owner;
+    }
     t->type = type;
     t->stride = g_desktop_stride[type];
     InitializeSRWLock(&t->heap_lock);

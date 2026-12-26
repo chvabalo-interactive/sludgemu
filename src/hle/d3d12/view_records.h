@@ -19,8 +19,9 @@
 // the same slot each frame, or in many slots) takes the same record. The slots holding a record through
 // the API (where it was made, API copies) count references. Title copies can't be counted: a record no
 // slot references any more lives on while copies are mirrored (each mirror marks it used) and is freed
-// VIEW_RECORD_GRACE_EPOCHS epochs after its last use (taking or dropping a reference is a use too). A copy
-// naming a freed record finds a newer generation in its id and gets a null view.
+// VIEW_RECORD_GRACE_EPOCHS epochs after its last use (taking or dropping a reference is a use too), or
+// VIEW_RECORD_KEEPER_GRACE_EPOCHS if the owner confirms the keeper is no longer needed by the title. A
+// copy naming a freed record finds a newer generation in its id and gets a null view.
 //
 // Plain data, no device: unit tested. Thread safe. Records die only under the exclusive lock (ticks), and
 // only with no reference, so references are taken lock-free while the count is above 0 and under the
@@ -65,12 +66,16 @@ static_assert(sizeof(ViewKey) == 120, "view key layout");
 
 // Epochs advance at most this often (view_records_tick): unreferenced records go some seconds after their
 // last use, however fast or slow frames are. Mirror fast paths skip ViewRecord touches while within
-// VIEW_RECORD_SKIP_EPOCHS (half the grace window, keeping at least a full half-window safety margin).
-#define VIEW_RECORD_EPOCH_MS     250
-#define VIEW_RECORD_GRACE_EPOCHS 8
-#define VIEW_RECORD_SKIP_EPOCHS  (VIEW_RECORD_GRACE_EPOCHS / 2)
-static_assert(VIEW_RECORD_SKIP_EPOCHS >= 2 && VIEW_RECORD_SKIP_EPOCHS * 2 <= VIEW_RECORD_GRACE_EPOCHS,
-              "skip window must stay strictly inside half the grace window");
+// VIEW_RECORD_SKIP_EPOCHS (half the shorter grace window, keeping at least a full half-window safety margin).
+#define VIEW_RECORD_EPOCH_MS            250
+#define VIEW_RECORD_GRACE_EPOCHS        8
+// The first tick may follow a release immediately. Allow four complete intervals after it.
+#define VIEW_RECORD_KEEPER_GRACE_EPOCHS (1 + 1000 / VIEW_RECORD_EPOCH_MS)
+#define VIEW_RECORD_SKIP_EPOCHS         (VIEW_RECORD_KEEPER_GRACE_EPOCHS / 2)
+static_assert(VIEW_RECORD_SKIP_EPOCHS >= 2 &&
+                  VIEW_RECORD_SKIP_EPOCHS * 2 <= VIEW_RECORD_KEEPER_GRACE_EPOCHS &&
+                  VIEW_RECORD_KEEPER_GRACE_EPOCHS <= VIEW_RECORD_GRACE_EPOCHS,
+              "skip window must not exceed half the shortest grace window");
 
 enum ViewRecordState : u8 {
     VIEW_RECORD_FREE,
@@ -109,6 +114,8 @@ struct ViewRecords {
     u32 free_head;  // free list through `next`
     u32 insert_seq; // bumped on every fresh insert under `lock`; lets insert skip redundant find()
     ViewRecordRefCallback on_ref;
+    // Optional, called under the shard lock for zero-ref keepers. No locks or releases here.
+    bool (*can_retire_early)(u64 keeper);
     // Records whose last reference was dropped since the last tick: a lock-free stack through orphan_next
     // (VIEW_RECORD_NONE: empty), which the tick moves to `orphans`.
     alignas(64) volatile long pending;
@@ -185,7 +192,7 @@ void view_records_release_n(ViewRecords* t, u64 id, u32 count);
 const ViewRecord* view_records_use(ViewRecords* t, u64 id);
 
 // Advances the epoch if VIEW_RECORD_EPOCH_MS passed since it began (`now_ms`: a millisecond clock), and
-// then frees the unreferenced records unused for VIEW_RECORD_GRACE_EPOCHS. True if the epoch advanced.
+// then frees the unreferenced records unused for their grace period. True if the epoch advanced.
 bool view_records_tick(ViewRecords* t, u64 now_ms);
 
 // Lock-free hint: whether at least one dead record is old enough for view_records_take_dead.
