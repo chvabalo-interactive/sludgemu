@@ -160,10 +160,13 @@ static void test_keeper_ownership() {
     view_records_release(&t, ia);
     view_records_release(&t, ib);
     view_records_release(&t, ip);
+    // A delayed sweep with an older timestamp must not advance the clock by unsigned underflow.
+    CHECK(!view_records_tick(&t, now - 1));
     for (u32 e = 1; e < VIEW_RECORD_GRACE_EPOCHS; e++) {
         now += VIEW_RECORD_EPOCH_MS;
         CHECK(view_records_tick(&t, now));
-        CHECK(t.live == (e < VIEW_RECORD_KEEPER_GRACE_EPOCHS ? 3u : 2u));
+        // Worst case: release immediately before tick 1.
+        CHECK(t.live == ((e - 1) * VIEW_RECORD_EPOCH_MS < 1000 ? 3u : 2u));
     }
     CHECK(view_records_use(&t, ia) == nullptr && view_records_use(&t, ib) != nullptr);
     CHECK(view_records_add_ref(&t, ip));

@@ -69,12 +69,13 @@ static_assert(sizeof(ViewKey) == 120, "view key layout");
 // VIEW_RECORD_SKIP_EPOCHS (half the shorter grace window, keeping at least a full half-window safety margin).
 #define VIEW_RECORD_EPOCH_MS            250
 #define VIEW_RECORD_GRACE_EPOCHS        8
-#define VIEW_RECORD_KEEPER_GRACE_EPOCHS 4
+// The first tick may follow a release immediately. Allow four complete intervals after it.
+#define VIEW_RECORD_KEEPER_GRACE_EPOCHS (1 + 1000 / VIEW_RECORD_EPOCH_MS)
 #define VIEW_RECORD_SKIP_EPOCHS         (VIEW_RECORD_KEEPER_GRACE_EPOCHS / 2)
 static_assert(VIEW_RECORD_SKIP_EPOCHS >= 2 &&
                   VIEW_RECORD_SKIP_EPOCHS * 2 <= VIEW_RECORD_KEEPER_GRACE_EPOCHS &&
                   VIEW_RECORD_KEEPER_GRACE_EPOCHS <= VIEW_RECORD_GRACE_EPOCHS,
-              "skip window must stay strictly inside half the grace window");
+              "skip window must not exceed half the shortest grace window");
 
 enum ViewRecordState : u8 {
     VIEW_RECORD_FREE,

@@ -490,10 +490,10 @@ static void update_dead_ready_locked(ViewRecords* t) {
 }
 
 bool view_records_tick(ViewRecords* t, u64 now_ms) {
-    if (now_ms - *(volatile u64*)&t->epoch_ms < VIEW_RECORD_EPOCH_MS)
+    if (now_ms < *(volatile u64*)&t->epoch_ms + VIEW_RECORD_EPOCH_MS)
         return false; // the common case, without the lock
     AcquireSRWLockExclusive(&t->lock);
-    if (now_ms - t->epoch_ms < VIEW_RECORD_EPOCH_MS) {
+    if (now_ms < t->epoch_ms + VIEW_RECORD_EPOCH_MS) {
         ReleaseSRWLockExclusive(&t->lock);
         return false;
     }
