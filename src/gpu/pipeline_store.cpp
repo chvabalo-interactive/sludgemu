@@ -8,6 +8,7 @@
 #include "common/log.h"
 #include "common/profile.h"
 #include "gpu/shader_cache.h"
+#include "gpu/shader_schedule.h"
 
 #define STORE_MAGIC  0x50534c53u // "SLSP"
 #define STORE_FORMAT 1u
@@ -404,7 +405,9 @@ void pipeline_store_open(u64 driver) {
 }
 
 static void live_pso_reset();
+static void drain_writer();
 void pipeline_store_close() {
+    drain_writer(); // before freeing the index or changing the folder
     AcquireSRWLockExclusive(&g_store.lock);
     g_store.open = false;
     free(g_store.keys);
@@ -544,7 +547,8 @@ static u8* load(u64 key, u32* size, u64* parts, bool* has_parts) {
     return file;
 }
 
-static void drop(u64 key) {
+static void cancel_writes(u64 key);
+static void drop_file(u64 key) {
     wchar_t path[MAX_PATH];
     blob_path(path, key, L".pso");
     WIN32_FILE_ATTRIBUTE_DATA a;
@@ -558,6 +562,11 @@ static void drop(u64 key) {
     if (deleted && g_store.bytes >= size)
         g_store.bytes -= size;
     ReleaseSRWLockExclusive(&g_store.lock);
+}
+
+static void drop(u64 key) {
+    cancel_writes(key);
+    drop_file(key);
 }
 
 void pipeline_store_drop(u64 key) {
@@ -638,11 +647,142 @@ static void keep(u64 key, const PipelineDigest& digest, ID3D12PipelineState* pso
         append_index(key, digest.parts);
 }
 
+// The head stays charged until the write and Release both finish. No driver
+// blobs are queued: only this thread calls GetCachedBlob for runtime writes.
+struct PendingWrite {
+    u64 key;
+    PipelineDigest digest;
+    ID3D12PipelineState* pso;
+    bool cancelled;
+};
+static struct {
+    SRWLOCK lock;
+    CONDITION_VARIABLE ready;
+    HANDLE thread;
+    PendingWrite entries[SHADER_MAX_WORKERS];
+    u32 head, count, limit;
+    bool stopping;
+    u32 skipped;
+} g_writer;
+
+#ifdef SLUDGE_PIPELINE_STORE_TEST
+static HANDLE s_entered, s_resume;
+void pipeline_store_test_gate(HANDLE entered, HANDLE resume) {
+    s_entered = entered;
+    s_resume = resume;
+}
+#endif
+
+static void cancel_writes(u64 key) {
+    auto& w = g_writer;
+    AcquireSRWLockExclusive(&w.lock);
+    for (u32 i = 0; i < w.count; i++) {
+        PendingWrite& item = w.entries[(w.head + i) % w.limit];
+        if (item.key == key)
+            item.cancelled = true;
+    }
+    ReleaseSRWLockExclusive(&w.lock);
+}
+
+static DWORD WINAPI store_writer(void*) {
+    auto& w = g_writer;
+    for (;;) {
+        AcquireSRWLockExclusive(&w.lock);
+        while (!w.count && !w.stopping)
+            SleepConditionVariableSRW(&w.ready, &w.lock, INFINITE, 0);
+        if (!w.count) {
+            ReleaseSRWLockExclusive(&w.lock);
+            return 0;
+        }
+        PendingWrite& item = w.entries[w.head];
+        bool write = !item.cancelled;
+        ReleaseSRWLockExclusive(&w.lock);
+#ifdef SLUDGE_PIPELINE_STORE_TEST
+        if (s_entered) {
+            SetEvent(s_entered);
+            if (WaitForSingleObject(s_resume, 30000) != WAIT_OBJECT_0)
+                abort();
+        }
+#endif
+        if (write)
+            keep(item.key, item.digest, item.pso);
+        item.pso->Release();
+        AcquireSRWLockExclusive(&w.lock);
+        u64 undo = write && item.cancelled ? item.key : 0;
+        w.head = (w.head + 1) % w.limit;
+        w.count--;
+        ReleaseSRWLockExclusive(&w.lock);
+        // A drop raced the rename. Only this writer can install a later
+        // runtime entry, so undo the cancelled write before moving on.
+        if (undo)
+            drop_file(undo);
+    }
+}
+
+void pipeline_store_start_writer(u32 background) {
+    auto& w = g_writer;
+    if (!g_store.open || w.limit)
+        return;
+    w.limit = background < ARRAY_COUNT(w.entries) ? background : ARRAY_COUNT(w.entries);
+    if (!w.limit)
+        w.limit = 1;
+    w.thread = CreateThread(nullptr, 0, store_writer, nullptr, 0, nullptr);
+    if (!w.thread)
+        LOG_W("gpu", "pipeline cache writer unavailable (%lu); runtime cache is read-only", GetLastError());
+    else
+        SetThreadDescription(w.thread, L"sludgemu pipeline cache writer");
+}
+
+static void drain_writer() {
+    auto& w = g_writer;
+    if (w.thread) {
+        AcquireSRWLockExclusive(&w.lock);
+        w.stopping = true;
+        ReleaseSRWLockExclusive(&w.lock);
+        WakeConditionVariable(&w.ready);
+        if (WaitForSingleObject(w.thread, INFINITE) != WAIT_OBJECT_0)
+            FATAL("pipeline cache writer could not be joined");
+        CloseHandle(w.thread);
+        w.thread = nullptr;
+    }
+    w.stopping = false;
+    w.limit = w.head = w.skipped = 0;
+}
+
+// Persistence is optional; compiling and returning the PSO is not. Backlog
+// cannot spill into a synchronous write or an unbounded allocation.
+static void persist(u64 key, const PipelineDigest& digest, ID3D12PipelineState* pso) {
+    auto& w = g_writer;
+    if (!w.limit) {
+        keep(key, digest, pso); // offline helper; its caller consumes the file
+        return;
+    }
+    if (!w.thread)
+        return;
+    AcquireSRWLockExclusive(&w.lock);
+    if (w.count == w.limit) {
+        u32 n = ++w.skipped;
+        ReleaseSRWLockExclusive(&w.lock);
+        if (!(n & (n - 1)))
+            LOG_W("gpu", "pipeline writer full: %u optional cache writes skipped", n);
+        return;
+    }
+    pso->AddRef();
+    PendingWrite& item = w.entries[(w.head + w.count) % w.limit];
+    item.key = key;
+    memcpy(item.digest.parts, digest.parts, sizeof(digest.parts));
+    item.pso = pso;
+    item.cancelled = false;
+    w.count++;
+    ReleaseSRWLockExclusive(&w.lock);
+    WakeConditionVariable(&w.ready);
+}
+
 PipelineStoreWrite::~PipelineStoreWrite() {
     if (!pso)
         return;
     if (key)
-        keep(key, digest, pso);
+        persist(key, digest, pso);
     pso->Release();
 }
 
@@ -859,10 +999,14 @@ static HRESULT make_uncached(u64 key, const PipelineDigest& digest,
     // Separate actual creation from DXIL reload, blob I/O, digest checks and live-object hits.
     // Key by the requested variant even when another identity supplied the cached description.
     auto make = [&](const D3D12_CACHED_PIPELINE_STATE& cached, ProfStat stat) {
-        u64 start = prof_enabled() ? prof_now_qpc() : 0;
+        u64 start = prof_now_qpc();
         HRESULT hr = create(context, cached, out);
-        if (start)
-            prof_record(stat, prof_qpc_to_us(prof_now_qpc() - start), key, "pso");
+        u64 us = prof_qpc_to_us(prof_now_qpc() - start);
+        if (prof_enabled())
+            prof_record(stat, us, key, "pso");
+        if (us >= 2000000)
+            LOG_I("gpu", "driver %s pipeline %016llx took %llu ms", cached.CachedBlobSizeInBytes ? "cached" : "cold",
+                  (unsigned long long)key, (unsigned long long)(us / 1000));
         return hr;
     };
     bool use = key && pipeline_store_has(key);
@@ -943,7 +1087,7 @@ static HRESULT make_uncached(u64 key, const PipelineDigest& digest,
             memcpy(write->digest.parts, digest.parts, sizeof(digest.parts));
             write->digest.names = nullptr;
         } else {
-            keep(key, digest, *out);
+            persist(key, digest, *out);
         }
     }
     return hr;

@@ -13,6 +13,7 @@
 #include "gpu/shader_cache.h"
 #include "gpu/pipeline_store.h"
 #include "gpu/shader_programs.h"
+#include "gpu/shader_schedule.h"
 #include "gpu/static_samplers.h"
 #include "gpu/streamline.h"
 
@@ -762,6 +763,7 @@ static BOOL CALLBACK create_device(PINIT_ONCE, void*, void**) {
     // root signature: pipelines then compile as they did in the warm-up's helpers (gpu/static_samplers.h).
     static_samplers_open(g_device, shader_cache_root(), true);
     pipeline_store_open(driver_fingerprint_locked());
+    pipeline_store_start_writer(shader_programs_schedule().background);
     usize present_size = 0;
     const void* present = presenter_root_signature(&present_size);
     static_samplers_note_signature(present, present_size);

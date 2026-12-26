@@ -312,6 +312,15 @@ void test_pipeline_store() {
     const u64 key_a = 0xA11A, key_b = 0xB22B;
     PipelineOrigin origin;
     CHECK(!pipeline_store_has(key_a));
+    // Stop the real writer before blob extraction. A compiler must return,
+    // a saturated queue must not fall back to caller I/O, and close drains
+    // the retained object before the store can be reopened.
+    HANDLE entered = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HANDLE resume = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!entered || !resume)
+        abort();
+    pipeline_store_test_gate(entered, resume);
+    pipeline_store_start_writer(1);
     {
         PipelineStoreWrite write;
         ID3D12PipelineState* first = nullptr;
@@ -327,6 +336,17 @@ void test_pipeline_store() {
         if (first)
             first->Release();
     }
+    CHECK(WaitForSingleObject(entered, 5000) == WAIT_OBJECT_0);
+    CHECK(!pipeline_store_has(key_a));
+    CHECK(make(g.device, db, key_b, &origin) && origin == PIPELINE_COMPILED);
+    CHECK(!pipeline_store_has(key_b));
+    SetEvent(resume);
+    pipeline_store_close();
+    pipeline_store_test_gate(nullptr, nullptr);
+    CloseHandle(entered);
+    CloseHandle(resume);
+    pipeline_store_open(driver);
+    CHECK(!pipeline_store_has(key_b));
     CHECK(pipeline_store_has(key_a));
     CHECK(make(g.device, da, key_a, &origin) && origin == PIPELINE_FROM_STORE);
     // Key 0: made, not kept.

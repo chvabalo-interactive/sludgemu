@@ -2058,7 +2058,7 @@ static ColdCompileJob* cold_unlink_ahead(const PipelineVariant* v) {
 }
 
 // Publish and wake waiters before GetCachedBlob and atomic file replacement.
-// The same worker drains its own write: no unbounded queue or teardown race.
+// The store takes its own reference if the bounded writer has room.
 static void compile_and_publish(ConsolePipelineState* pso, PipelineVariant* v, ID3D12RootSignature* signature,
                                 ID3DBlob* serialized, bool urgent) {
     PipelineStoreWrite write;
