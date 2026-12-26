@@ -12,4 +12,14 @@
     <Compile Include="OAuth.cs;Program.cs" />
     <InternalsVisibleTo Include="SludgeMu.Account.Tests" />
   </ItemGroup>
+  <!-- Use the exact runtime packs selected by publish, not the SDK host's runtime. -->
+  <Target Name="PublishRuntimeNotices" AfterTargets="Publish" Condition="'$(SelfContained)' == 'true'">
+    <ItemGroup>
+      <CorePack Include="@(ResolvedRuntimePack)" Condition="'%(ResolvedRuntimePack.FrameworkName)' == 'Microsoft.NETCore.App'" />
+      <DesktopPack Include="@(ResolvedRuntimePack)" Condition="'%(ResolvedRuntimePack.FrameworkName)' == 'Microsoft.WindowsDesktop.App'" />
+    </ItemGroup>
+    <Copy SourceFiles="@(CorePack->'%(PackageDirectory)/LICENSE.TXT')" DestinationFiles="$(PublishDir)dotnet-LICENSE.txt" />
+    <Copy SourceFiles="@(CorePack->'%(PackageDirectory)/THIRD-PARTY-NOTICES.TXT')" DestinationFiles="$(PublishDir)dotnet-NOTICES.txt" />
+    <Copy SourceFiles="@(DesktopPack->'%(PackageDirectory)/LICENSE')" DestinationFiles="$(PublishDir)desktop-LICENSE.txt" />
+  </Target>
 </Project>

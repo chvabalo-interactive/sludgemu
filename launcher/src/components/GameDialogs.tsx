@@ -3,18 +3,15 @@ import { motion } from "motion/react";
 import {
   File,
   FolderOpen,
-  Info,
   LoaderCircle,
   MoreHorizontal,
   Play,
-  RefreshCw,
   Settings as SettingsIcon,
   Trash2,
   Trophy,
 } from "lucide-react";
 import type { TitleEntry } from "@/lib/types";
 import { checkTitle, revealTitle } from "@/lib/api";
-import type { TitleStatus } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -111,104 +108,34 @@ export function GameDialog({ title, launching, onClose, onPlay, onGear, onManage
   );
 }
 
-export function TechDialog({
-  title,
-  onClose,
-  onError,
-}: {
-  title: TitleEntry | null;
-  onClose: () => void;
-  onError: (message: string) => void;
-}) {
-  const [status, setStatus] = useState<TitleStatus | null>(null);
-
-  useEffect(() => {
-    setStatus(null);
-    if (!title) return;
-    checkTitle(title.id)
-      .then(setStatus)
-      .catch((e) => onError(errorText(e)));
-  }, [title, onError]);
-
-  const row = (label: string, value: string) =>
-    value ? (
-      <div className="flex justify-between gap-3">
-        <dt className="shrink-0 text-muted-foreground">{label}</dt>
-        <dd className="break-all text-right font-mono text-[11px] text-foreground/85">{value}</dd>
-      </div>
-    ) : null;
-
-  const recheck = () => {
-    if (!title) return;
-    checkTitle(title.id)
-      .then(setStatus)
-      .catch((e) => onError(errorText(e)));
-  };
-
-  return (
-    <Dialog open={title !== null} onOpenChange={(open) => !open && onClose()}>
-      <DialogContent>
-        <DialogTitle>Technical information</DialogTitle>
-        <DialogDescription>{title ? title.displayName : ""}</DialogDescription>
-        {title ? (
-          <dl className="space-y-1.5 text-xs">
-            <div className="flex justify-between gap-3">
-              <dt className="text-muted-foreground">Status</dt>
-              <dd className="flex items-center gap-1.5 text-foreground">
-                {status === null ? (
-                  "Checking…"
-                ) : status.exists && status.exeExists ? (
-                  <span className="text-primary">Ready</span>
-                ) : (
-                  <span className="text-destructive">Media missing</span>
-                )}
-                <button
-                  type="button"
-                  className="rounded p-0.5 text-muted-foreground hover:text-foreground"
-                  aria-label="Recheck title media"
-                  title="Recheck title media"
-                  onClick={recheck}
-                >
-                  <RefreshCw className="size-3" />
-                </button>
-              </dd>
-            </div>
-            {row("Title ID", title.titleId)}
-            {row("Store ID", title.storeId)}
-            {row("Version", title.version)}
-            {row("Publisher", title.publisher)}
-            {row("Executable", title.exeName)}
-            {row("Package", title.pathLabel)}
-          </dl>
-        ) : null}
-        {title ? (
-          <div className="flex justify-end">
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={() => revealTitle(title.id).catch((e) => onError(errorText(e)))}
-            >
-              <FolderOpen />
-              Reveal in Explorer
-            </Button>
-          </div>
-        ) : null}
-      </DialogContent>
-    </Dialog>
-  );
-}
-
 export function ManageDialog({
   title,
   onClose,
-  onTechnical,
   onRemove,
 }: {
   title: TitleEntry | null;
   onClose: () => void;
-  onTechnical: (title: TitleEntry) => void;
   onRemove: (title: TitleEntry) => void;
 }) {
+  const titleId = title?.id;
+  const [fileError, setFileError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setFileError(null);
+    if (!titleId) return;
+    let active = true;
+    checkTitle(titleId)
+      .then(({ exists, exeExists }) => {
+        if (active && (!exists || !exeExists)) {
+          setFileError("Game files are missing. Reconnect the drive or add the game again from its current location.");
+        }
+      })
+      .catch((e) => {
+        if (active) setFileError(`Could not check the game files: ${errorText(e)}`);
+      });
+    return () => { active = false; };
+  }, [titleId]);
+
   return (
     <Dialog open={title !== null} onOpenChange={(open) => !open && onClose()}>
       <DialogContent>
@@ -216,9 +143,14 @@ export function ManageDialog({
         <DialogDescription>{title ? title.displayName : ""}</DialogDescription>
         {title ? (
           <div className="grid gap-1">
-            <Button variant="ghost" className="justify-start" onClick={() => onTechnical(title)}>
-              <Info />
-              Technical information
+            {fileError ? <p role="alert" className="break-words px-3 py-1 text-xs text-destructive">{fileError}</p> : null}
+            <Button
+              variant="ghost"
+              className="justify-start"
+              onClick={() => revealTitle(title.id).then(() => setFileError(null), (e) => setFileError(errorText(e)))}
+            >
+              <FolderOpen />
+              Show game files
             </Button>
             <Button
               variant="ghost"

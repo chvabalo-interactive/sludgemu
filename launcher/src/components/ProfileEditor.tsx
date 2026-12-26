@@ -155,7 +155,7 @@ export function ProfileEditor({ value, onChange, variant = "full" }: EditorProps
           </UserRow>
           <UserRow
             label="Upscaling"
-            description="Automatic follows in-game settings. By default it prefers DLSS Quality with a supported NVIDIA GPU and Streamline, otherwise FidelityFX."
+            description="Automatic follows in-game settings, preferring DLSS Quality when installed and supported and falling back to FidelityFX (FSR). You can install DLSS in Settings or choose FSR directly."
           >
             <Select value={value.upscaler} onValueChange={(v) => set({ upscaler: v as Profile["upscaler"] })}>
               <SelectTrigger aria-label="Upscaling">

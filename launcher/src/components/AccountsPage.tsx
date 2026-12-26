@@ -50,7 +50,6 @@ export function useAccount(savedOffline: boolean | undefined): AccountState {
         const answer = await accountAction(action);
         // A declined switch leaves the existing account and its protected grant intact.
         if (!answer.error || answer.name || action === "restore") next.profile = answer;
-        if (answer.ready && (action === "signin" || action === "xbox")) setOffline(false);
         next.error = answer.error;
       } catch (e) {
         next.error = String(e);
@@ -63,7 +62,7 @@ export function useAccount(savedOffline: boolean | undefined): AccountState {
     })();
     pending.current = request;
     return request;
-  }, [setOffline]);
+  }, []);
   const settled = useCallback(async () => {
     while (pending.current) await pending.current;
     return latest.current;
@@ -90,7 +89,7 @@ interface Props {
   account: AccountState;
   titles: TitleEntry[];
   launching: boolean;
-  onNativeLaunch: (id: string) => void;
+  onNativeLaunch?: (id: string) => void;
 }
 
 export function AccountsPage({ account, titles, launching, onNativeLaunch }: Props) {
@@ -103,7 +102,9 @@ export function AccountsPage({ account, titles, launching, onNativeLaunch }: Pro
       <div className="mx-auto w-full max-w-[820px] space-y-4 px-6 py-6">
         <header>
           <h1 className="text-xl font-semibold tracking-tight">Accounts</h1>
-          <p className="mt-1 text-sm text-muted-foreground">Sign in to the launcher, or keep playing offline.</p>
+          <p className="mt-1 text-sm text-muted-foreground">
+            Sign in with Microsoft to connect your existing Xbox profile, or keep playing offline.
+          </p>
         </header>
         <section className="divide-y divide-border rounded-xl border border-border bg-card">
           <div className="flex flex-wrap items-center gap-3 p-5">
@@ -125,10 +126,12 @@ export function AccountsPage({ account, titles, launching, onNativeLaunch }: Pro
             {profile?.picture ? <img className="size-9 rounded-full" src={profile.picture} alt="Gamerpic" /> : <CircleUserRound className="size-9 text-muted-foreground" />}
             <div className="min-w-0 flex-1">
               <h2 className="truncate text-sm font-medium">{profile?.tag || "Xbox profile"}</h2>
-              <p className="mt-1 text-xs text-muted-foreground">{profile?.xuid ? `XUID: ${profile.xuid}` : "Optional. Approve access separately using the same account."}</p>
+              <p className="mt-1 text-xs text-muted-foreground">
+                {profile?.xuid ? "Connected to your Xbox profile." : "After signing in with Microsoft, connect your Xbox profile using the same account."}
+              </p>
             </div>
-            {profile?.name ? <Button size="sm" variant="secondary" disabled={disabled} onClick={() => void run(profile.tag ? "restore" : "xbox")}>
-              {profile.tag ? <><RefreshCw />Refresh profile</> : "Connect Xbox"}
+            {profile?.name ? <Button size="sm" variant="secondary" disabled={disabled} onClick={() => void run(profile.xuid ? "restore" : "xbox")}>
+              {profile.xuid ? <><RefreshCw />Refresh profile</> : "Connect Xbox"}
             </Button> : null}
           </div>
           <div className="space-y-2 p-5">
@@ -157,21 +160,23 @@ export function AccountsPage({ account, titles, launching, onNativeLaunch }: Pro
         <p className="text-xs leading-relaxed text-muted-foreground">
           Windows protects your session on this PC. Signing out clears it here, not in your browser.
         </p>
-        <section className="space-y-3 rounded-xl border border-border p-5">
-          <h2 className="text-sm font-medium">Native GDK sign-in (optional)</h2>
-          <p className="text-xs leading-relaxed text-muted-foreground">
-            Only for trusted games with an authorized Windows GDK host identity. {profile?.xuid
-              ? "Windows must authenticate the same Xbox user shown above. Profile access alone cannot sign game requests."
-              : "Windows will ask you to select an Xbox account."}
-          </p>
-          {titles.length ? <div className="flex items-center gap-3">
-            <Select value={selected} onValueChange={setSelected}>
-              <SelectTrigger aria-label="Trusted game" className="min-w-0 flex-1 text-xs"><SelectValue placeholder="Choose a trusted game" /></SelectTrigger>
-              <SelectContent>{titles.map((title) => <SelectItem key={title.id} value={title.id}>{title.displayName}</SelectItem>)}</SelectContent>
-            </Select>
-            <Button size="sm" variant="secondary" disabled={disabled || !selected} onClick={() => onNativeLaunch(selected)}>Launch with Xbox sign-in</Button>
-          </div> : <p className="text-xs text-muted-foreground">Add a game to your library to use this option.</p>}
-        </section>
+        {onNativeLaunch && !account.offline ? (
+          <section className="space-y-3 rounded-xl border border-border p-5">
+            <h2 className="text-sm font-medium">Xbox sign-in for supported games</h2>
+            <p className="text-xs leading-relaxed text-muted-foreground">
+              Only for trusted games authorized to sign in through Windows. {profile?.xuid
+                ? "Windows must sign in to the same Xbox profile shown above."
+                : "Windows will ask you to select an Xbox account."}
+            </p>
+            {titles.length ? <div className="flex items-center gap-3">
+              <Select value={selected} onValueChange={setSelected}>
+                <SelectTrigger aria-label="Trusted game" className="min-w-0 flex-1 text-xs"><SelectValue placeholder="Choose a trusted game" /></SelectTrigger>
+                <SelectContent>{titles.map((title) => <SelectItem key={title.id} value={title.id}>{title.displayName}</SelectItem>)}</SelectContent>
+              </Select>
+              <Button size="sm" variant="secondary" disabled={disabled || !selected} onClick={() => onNativeLaunch(selected)}>Launch with Xbox sign-in</Button>
+            </div> : <p className="text-xs text-muted-foreground">Add a game to your library to use this option.</p>}
+          </section>
+        ) : null}
       </div>
     </div>
   );

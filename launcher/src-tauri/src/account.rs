@@ -86,7 +86,7 @@ pub fn cancel_account() -> Result<(), String> {
 }
 
 fn decode(bytes: &[u8], exit: Option<i32>) -> Result<Profile, String> {
-    let invalid = "Account helper failed. Check the .NET 10 Desktop Runtime installation.";
+    let invalid = "Account helper failed. Extract the complete SludgeMu release again.";
     let profile: Profile = serde_json::from_slice(bytes).map_err(|_| invalid)?;
     if exit != Some(if profile.error.is_empty() { 0 } else { 1 })
         || (profile.name.is_empty() && !profile.xuid.is_empty())

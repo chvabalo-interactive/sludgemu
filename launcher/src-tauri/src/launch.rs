@@ -1,7 +1,5 @@
 use crate::config::{validate_hotkeys, validate_profile, Hotkeys, Profile, TitleEntry};
 use crate::paths::{canonical_stripped, check_max_path};
-use serde::Serialize;
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -29,8 +27,6 @@ fn spawn_runtime(command: &mut Command, snapshot: Option<&[u8]>) -> Result<std::
     Ok(child)
 }
 
-/// Mirrors the single authoritative mapping in this module; the frontend
-/// renders previews from Rust (preview_launch) instead of duplicating it.
 /// Option order matters to the native parser in src/main.cpp: all
 /// sludgemu options first, the title path as first positional, then
 /// "--" and the title's own arguments. Defaults the native side already
@@ -203,37 +199,6 @@ fn resolve_launch_target(entry: &TitleEntry) -> Result<PathBuf, String> {
     })
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LaunchPreview {
-    pub exe_label: String,
-    pub title_path_label: String,
-    pub args: Vec<String>,
-    pub env: BTreeMap<String, String>,
-}
-
-/// What launch_blocking would run for this entry and (possibly unsaved)
-/// profile, computed on the Rust side so the UI never duplicates the
-/// CLI/environment mapping.
-pub fn preview(
-    entry: &TitleEntry,
-    profile: &Profile,
-    hotkeys: &Hotkeys,
-) -> Result<LaunchPreview, String> {
-    validate_profile(profile)?;
-    validate_hotkeys(hotkeys)?;
-    let title_exe = resolve_launch_target(entry)?;
-    let title_label = title_exe.display().to_string();
-    let mut env: BTreeMap<String, String> = build_env(profile).into_iter().collect();
-    env.extend(build_hotkey_env(hotkeys));
-    Ok(LaunchPreview {
-        exe_label: exe_candidate()?.display().to_string(),
-        title_path_label: title_label.clone(),
-        args: build_args(profile, &title_label),
-        env,
-    })
-}
-
 /// Spawns the native runtime beside the launcher and returns its pid as
 /// soon as the process exists; the caller closes the launcher on that
 /// success. No grace-period sleep: an immediate native exit is the
@@ -278,7 +243,7 @@ pub fn launch_blocking(
     command.args(&args);
     // Automatic means the GDK preference, not the invoking shell's port or seat overrides.
     command.env_remove("SLUDGE_LAN_PORT").env_remove("SLUDGE_LOCAL_PLAYERS");
-    // Keep credentials out of build_env, which is also used for the visible launch preview.
+    // Credentials never belong to a saved profile.
     crate::achievements::configure(&mut command);
     for (key, value) in build_env(profile).into_iter().chain(build_hotkey_env(hotkeys)) {
         command.env(key, value);

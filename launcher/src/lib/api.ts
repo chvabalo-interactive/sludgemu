@@ -1,10 +1,9 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { Diagnostics, Hotkeys, LauncherState, Profile, TitleEntry } from "./types";
+import type { Hotkeys, LauncherState, Profile, TitleEntry } from "./types";
 
 /**
- * IPC boundary to the Rust commands. Every command is keyed by title id;
- * the frontend never sends a path back to Rust (the picker commands in Rust
- * own path handling), so ids only cross this boundary after import.
+ * IPC boundary to the Rust commands. Commands that operate on imported titles
+ * take their library ID, not a path.
  */
 type Args = { [key: string]: unknown };
 
@@ -81,15 +80,20 @@ export function saveOfflineSaves(offline: boolean): Promise<void> {
   return call("save_offline_saves", { offline }) as Promise<void>;
 }
 
-export interface LaunchPreview {
-  exeLabel: string;
-  titlePathLabel: string;
-  args: string[];
-  env: { [key: string]: string };
+export function dlssInstalled(): Promise<boolean> {
+  return call("dlss_installed") as Promise<boolean>;
 }
 
-export function previewLaunch(id: string, profile: Profile): Promise<LaunchPreview> {
-  return call("preview_launch", { id, profile }) as Promise<LaunchPreview>;
+export function openDlssTerms(nvidia: boolean): Promise<void> {
+  return call("open_dlss_terms", { nvidia }) as Promise<void>;
+}
+
+export function installDlss(): Promise<void> {
+  return call("install_dlss") as Promise<void>;
+}
+
+export function nativeXboxAvailable(): Promise<boolean> {
+  return call("native_xbox_available") as Promise<boolean>;
 }
 
 export type AccountMode = "profile" | "offline" | "native" | "linked";
@@ -121,10 +125,6 @@ export function getArtwork(id: string): Promise<Artwork | null> {
 
 export function checkTitle(id: string): Promise<TitleStatus> {
   return call("check_title", { id }) as Promise<TitleStatus>;
-}
-
-export function getDiagnostics(): Promise<Diagnostics> {
-  return call("get_diagnostics") as Promise<Diagnostics>;
 }
 
 export function openLogFolder(): Promise<void> {

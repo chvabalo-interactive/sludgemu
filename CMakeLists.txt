@@ -21,8 +21,15 @@ string(REPLACE "/EHsc" "" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
 # Static CRT: our own code must not share CRT state with the title's (host) CRT DLLs.
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
-set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
-set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
+set(SLUDGE_BIN_DIR "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
+if(CMAKE_CONFIGURATION_TYPES)
+    string(APPEND SLUDGE_BIN_DIR "/$<CONFIG>")
+endif()
+
+option(SLUDGE_BUILD_LAUNCHER "Build the launcher next to sludgemu.exe" ON)
+option(SLUDGE_RUNTIME_TESTS "Build the GPU runtime integration tests" OFF)
 
 # Optimized builds of everything, third-party libraries included: ThinLTO (cross translation unit
 # inlining at link time, in parallel and cached), full inlining (CMake's RelWithDebInfo default is
@@ -99,6 +106,7 @@ target_link_options(sludge_options INTERFACE /DEBUG:FULL)
 
 # Third-party libraries are fetched at configure time; nothing is vendored into the repo.
 include(FetchContent)
+set(CMAKE_TLS_VERIFY ON)
 
 FetchContent_Declare(nlohmann_json
     URL https://github.com/nlohmann/json/releases/download/v3.12.0/json.tar.xz
@@ -112,9 +120,9 @@ set(LIBDEFLATE_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(LIBDEFLATE_COMPRESSION_SUPPORT OFF CACHE BOOL "" FORCE)
 set(LIBDEFLATE_GZIP_SUPPORT OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(libdeflate
-    GIT_REPOSITORY https://github.com/ebiggers/libdeflate.git
-    GIT_TAG v1.26
-    GIT_SHALLOW TRUE)
+    URL https://codeload.github.com/ebiggers/libdeflate/tar.gz/refs/tags/v1.26
+    DOWNLOAD_NAME libdeflate-1.26.tar.gz
+    URL_HASH SHA256=bba03fffc5538576213675ce6968fcff6ce2e67d82e4d5febea2d05f9f13cf85)
 FetchContent_MakeAvailable(libdeflate)
 target_compile_options(libdeflate_static PRIVATE /w ${SLUDGE_ARCH}) # /w: not our warnings to fix
 
@@ -132,9 +140,8 @@ set(OPUS_X86_PRESUME_SSE2 ON CACHE BOOL "" FORCE)
 set(OPUS_X86_PRESUME_SSE4_1 ON CACHE BOOL "" FORCE)
 set(OPUS_X86_PRESUME_AVX2 ON CACHE BOOL "" FORCE)
 FetchContent_Declare(opus
-    GIT_REPOSITORY https://github.com/xiph/opus.git
-    GIT_TAG v1.5.2
-    GIT_SHALLOW TRUE)
+    URL https://downloads.xiph.org/releases/opus/opus-1.5.2.tar.gz
+    URL_HASH SHA256=65c1d2f78b9f2fb20082c38cbe47c951ad5839345876e46941612ee87f9a7ce1)
 FetchContent_MakeAvailable(opus)
 target_compile_options(opus PRIVATE /w ${SLUDGE_ARCH}) # /w: not our warnings to fix
 
@@ -209,9 +216,9 @@ target_include_directories(streamline_headers INTERFACE ${streamline_sdk_SOURCE_
 # backend, fetched at configure time like libdeflate; only the core and the DX12 backend are
 # compiled (no Win32 backend and no demo code: see overlay.cpp's threading model).
 FetchContent_Declare(imgui
-    GIT_REPOSITORY https://github.com/ocornut/imgui.git
-    GIT_TAG v1.92.9b
-    GIT_SHALLOW TRUE)
+    URL https://codeload.github.com/ocornut/imgui/tar.gz/f1cc2ae15e53a861a874c3034aae6798fde194ab
+    DOWNLOAD_NAME imgui-1.92.9b.tar.gz
+    URL_HASH SHA256=f30be7f3e2136615b1848a9afb72f6dfd8a60820ddf1c1a85997bf3b722e7cfc)
 FetchContent_MakeAvailable(imgui)
 add_library(imgui STATIC
     ${imgui_SOURCE_DIR}/imgui.cpp
@@ -223,9 +230,9 @@ target_include_directories(imgui PUBLIC ${imgui_SOURCE_DIR} ${imgui_SOURCE_DIR}/
 target_compile_options(imgui PRIVATE /w ${SLUDGE_ARCH} /Zc:threadSafeInit-) # /w: not our warnings to fix
 
 FetchContent_Declare(implot
-    GIT_REPOSITORY https://github.com/epezent/implot.git
-    GIT_TAG v1.1
-    GIT_SHALLOW TRUE)
+    URL https://codeload.github.com/epezent/implot/tar.gz/819f200639455a58b6b3d4156b70e4271aeb2d00
+    DOWNLOAD_NAME implot-1.1.tar.gz
+    URL_HASH SHA256=75491b25e1027ed0d1c9b1cd1fdcfb94efabfc45328d4356461e96419833960d)
 FetchContent_MakeAvailable(implot)
 add_library(implot STATIC
     ${implot_SOURCE_DIR}/implot.cpp
@@ -249,12 +256,13 @@ set(SLUDGE_INTER_FONTS
     ${inter_SOURCE_DIR}/extras/ttf/Inter-SemiBold.ttf)
 set(SLUDGE_INTER_LICENSE ${inter_SOURCE_DIR}/LICENSE.txt)
 
+include(cmake/shaders.cmake)
+
 add_subdirectory(src)
 
 # The Tauri launcher (launcher/): cargo builds it and the copy lands next to sludgemu.exe
 # (see launcher/CMakeLists.txt). Default on, so a plain build produces the runnable pair;
 # off builds the native runtime alone and needs no Node/npm/Rust.
-option(SLUDGE_BUILD_LAUNCHER "Build the launcher next to sludgemu.exe" ON)
 if(SLUDGE_BUILD_LAUNCHER)
     add_subdirectory(launcher)
     add_dependencies(sludgemu sludgemu-launcher)

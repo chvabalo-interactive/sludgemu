@@ -15,7 +15,7 @@ native runtime: it starts `sludgemu.exe` as a child process.
 Connect your Xbox profile under **Accounts**. The launcher then fetches each
 game's achievement names, Gamerscore, rarity and images from Xbox Live with
 that sign-in. The Xbox Live token is passed only to the emulator, never to the
-profile or launch preview.
+saved profile or webview.
 
 Select a game and click **Achievements** beside Play to see local unlocks
 and Gamerscore, even when the game isn't running. The launcher and overlay
@@ -40,18 +40,18 @@ profile's save folder and makes its identity available to the guest. The
 virtual controller follows that user. Neither grant authorizes title services.
 Signing out or switching accounts notifies running sessions without changing
 ownership of open saves. Launch again to use the new account.
-To use the original local player, sign out or select **Use my offline saves
-for this launch**. A failed restore does not silently select different saves.
-For a trusted game, **Launch with Xbox sign-in** explicitly opts into the
+To use the original local player, sign out or select **Always use my offline saves**.
+A failed restore does not silently select different saves.
+Only builds with the local Windows GDK provider offer **Launch with Xbox sign-in**.
+For a trusted game this explicitly opts into the
 [separate Windows GDK flow](../docs/USAGE.md#xbox-sign-in) for one launch.
 With a connected Xbox profile this asks Windows to authenticate that same user.
 Without one, Windows offers its own picker. Neither mode substitutes a launcher
 token for a title credential.
 
-The optional `account` folder is built by CMake with .NET SDK 10 or later
-and needs the .NET 10 Desktop Runtime. For standalone launcher development,
-publish `../account/SludgeMu.Account.csproj` beside the launcher in an `account`
-subfolder. The registration is a public mobile/desktop client with personal
+Keep the `account` folder beside the launcher. CMake publishes the helper
+with its own .NET runtime; players do not need a separate .NET installation.
+The registration is a public mobile/desktop client with personal
 Microsoft accounts enabled and `http://localhost` as the redirect. It needs
 delegated Microsoft Graph `User.Read` and `offline_access` consent, not a
 client secret. Xbox uses `XboxLive.signin` and `XboxLive.offline_access` in a
@@ -87,10 +87,8 @@ separate request. Graph consent does not grant Xbox service access.
   **Use global settings** removes that override and returns the game to
   the globals. Existing saved profiles are preserved untouched. Unsaved
   edits are never silently discarded: leaving a dirty page asks first,
-  and Play auto-saves. Everything technical — log level and console,
-  title arguments, shader backend, graphics diagnostics, probes, the
-  exact Rust-computed launch preview, diagnostics, and cache/folder tools
-  — lives in a segregated Developer disclosure in Settings and per game.
+  and Play auto-saves. Settings includes an optional **Install DLSS** action;
+  read the [upscaling instructions](../docs/USAGE.md) before installing.
 - Overlay startup activation is an environment setting only: per game you
   can choose Inherit / On / Off. On sets `SLUDGE_OVERLAY=1`, Off sets
   `SLUDGE_OVERLAY=0`, Inherit leaves the environment untouched. There is
@@ -101,21 +99,16 @@ separate request. Graph consent does not grant Xbox service access.
   and `F10` (system menu) are reserved and never offered. The same key for
   both is rejected in the UI and re-validated in Rust; the pair is saved
   in `launcher.json` under `hotkeys` and always passed on launch as
-  `SLUDGE_OVERLAY_KEY` and `SLUDGE_SETTINGS_KEY`, appearing in the launch
-  preview like the other environment overrides.
+  `SLUDGE_OVERLAY_KEY` and `SLUDGE_SETTINGS_KEY`.
 - Shader cache/backend and DXIL validation map to the existing
   `SLUDGE_SHADER_CACHE`, `SLUDGE_SHADER_BACKEND` and `SLUDGE_DXIL_VALIDATE`
   variables. The Xbox Live token for achievement lookups is supplied
-  privately to the emulator and never appears in the launch preview.
-- Diagnostics tab: whether `sludgemu.exe` sits beside the launcher,
-  `sludgemu.log` size and tail, crash dump presence. Manual refresh only;
-  no polling anywhere in the UI.
+  privately to the emulator. Use **Open logs folder** in Settings for
+  troubleshooting; review logs before sharing them.
 - Play re-validates the canonical title executable at launch time (the
   package config may have changed since import), spawns `sludgemu.exe`
   with the runtime folder as working directory, and the launcher closes
-  on successful spawn. The game profile pane shows a Rust-computed
-  launch preview (command line and environment), so the mapping between
-  profile fields and native flags exists exactly once, in Rust.
+  on successful spawn.
 
 ## Security model
 
@@ -163,14 +156,13 @@ The normal build is the repository-root CMake build, which also builds
 this launcher: the default build produces `sludgemu.exe` and
 `sludgemu-launcher.exe` alongside each other and requires Node.js
 (with npm) and an MSVC-target Rust toolchain (`cargo`/`rustc` for
-`x86_64-pc-windows-msvc`). For a native-only build, pass
+`x86_64-pc-windows-msvc`) and .NET SDK 10 or newer. For a native-only build, pass
 `-DSLUDGE_BUILD_LAUNCHER=OFF` at configure time (for example
 `cmake --preset ninja-release -DSLUDGE_BUILD_LAUNCHER=OFF`).
 
 To build and test the launcher on its own, from this directory:
 
-    npm install
-    npm run typecheck
+    npm ci --ignore-scripts
     npm test
     npm run build
 
@@ -182,38 +174,29 @@ parsing, base64):
 
 ## Packaging
 
-`scripts/package.ps1` is standalone (it does not use CMake and does not build
-the native runtime — build that first with CMake as above). Packaging is
-optional, only needed to assemble a redistributable folder; the CMake build
-output runs as-is. It installs
-dependencies reproducibly with `npm ci` from the committed lockfile,
-builds the launcher with `tauri build --no-bundle`, and assembles one
-folder containing `sludgemu-launcher.exe`, `sludgemu.exe`, an explicit
-allowlist of required runtime DLLs (`dstorage.dll`, `dstoragecore.dll`,
-`dxcompiler.dll`, `dxil.dll`, `amd_fidelityfx_loader_dx12.dll`,
-`amd_fidelityfx_upscaler_dx12.dll`, `D3D12/D3D12Core.dll`,
-`D3D12/d3d12SDKLayers.dll` — any missing file fails the package; no
-wildcard scans and no Streamline `sl*.dll` files are redistributed),
-the whole runtime `assets/fonts` directory (Inter TTF files and their
-`LICENSE.txt`, required), the whole runtime `assets/licenses` directory
-(imgui/implot licenses, required), the repo `LICENSE`/`THIRD_PARTY.md`,
-`THIRD_PARTY_LAUNCHER.md`, and a generated
-`launcher-dependency-inventory.txt` built from the exact lockfiles.
+Build once with the launcher enabled. From the repository root, assemble
+the resulting binaries and test the ZIP:
 
-    powershell -File scripts/package.ps1
-    powershell -File scripts/package.ps1 -NativeDir C:\path\to\native\bin
-    powershell -File scripts/package.ps1 -OverlayAssetsDir C:\path\to\overlay-bin -OutputDir build\my-package
+```powershell
+.\launcher\scripts\package.ps1 -NativeDir build\ninja-release\bin -OutputDir build\SludgeMu-windows-x64 -Zip
+.\launcher\scripts\test-package.ps1 -Zip build\SludgeMu-windows-x64.zip
+```
 
-With no parameters it auto-detects the native output in this order:
-`build/vs2026/bin/RelWithDebInfo`, `build/ninja-release/bin`,
-`build/vs2026/bin/Debug`, `build/ninja-debug/bin` (overlay assets take
-precedence for fonts/licenses) and writes to a fresh
-`build/launcher-package-<timestamp>` folder. The script never deletes
-an output directory: an explicitly given destination must be absent or
-empty, otherwise it refuses to run. It also never writes into the
-source tree — the launcher UI embeds the bundled Inter WOFF2 instances
-from `src/assets/fonts`, while the package ships the runtime TTF fonts
-verbatim for the native overlay.
+For Visual Studio use `build\vs2026\bin\RelWithDebInfo`. If you omit
+`-NativeDir`, exactly one release build must be present. The assembler
+never clears a directory or overwrites a ZIP. It uses CMake's native
+manifest, the built launcher and account helper, and license texts from
+the locked dependency trees. Leave these trees in place until packaging
+finishes. Missing required files stop assembly. The only setup download
+during packaging is Microsoft's signed Evergreen WebView2 bootstrapper.
+On a PC without WebView2, allow it to download the runtime when prompted.
+
+CI runs the Windows build, native and launcher tests and ZIP smoke check
+on pull requests and pushes to `main`. Pushing a `v*` tag publishes that
+run's tested ZIP, matching `SludgeMu-source.zip` and `SHA256SUMS.txt`.
+Manual runs build artifacts without publishing. To check a download,
+compare `Get-FileHash .\SludgeMu-windows-x64.zip` with `SHA256SUMS.txt`.
+No title files, local GDK provider or NVIDIA runtime are part of the ZIP.
 
 ## Screenshots and automation
 

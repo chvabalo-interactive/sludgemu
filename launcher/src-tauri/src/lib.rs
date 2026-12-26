@@ -3,6 +3,7 @@ mod achievements;
 mod artwork;
 mod config;
 mod diag;
+mod dlss;
 mod launch;
 mod paths;
 mod title;
@@ -173,24 +174,17 @@ async fn save_offline_saves(app: tauri::AppHandle, offline: bool) -> Result<(), 
     .map_err(|e| format!("Save failed: {}", e))?
 }
 
-/// Rust-owned launch preview (args + env) for the UI; the frontend has no
-/// second copy of the CLI mapping.
-#[tauri::command]
-async fn preview_launch(
-    app: tauri::AppHandle,
-    id: String,
-    profile: Profile,
-) -> Result<launch::LaunchPreview, String> {
-    validate_id(&id)?;
-    validate_profile(&profile)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let (entry, hotkeys) = config::with_config(&app, false, |cfg| {
-            Ok((find_title(cfg, &id)?.clone(), cfg.hotkeys.clone()))
-        })?;
-        launch::preview(&entry, &profile, &hotkeys)
-    })
-    .await
-    .map_err(|e| format!("Preview failed: {}", e))?
+// Only these two fixed documents may be opened; the webview cannot supply a URL.
+#[tauri::command(async)]
+fn open_dlss_terms(nvidia: bool) -> Result<(), String> {
+    let url = if nvidia {
+        "https://github.com/NVIDIA/DLSS/blob/v310.9.16/LICENSE.txt"
+    } else {
+        "https://github.com/NVIDIA-RTX/Streamline/blob/v2.14.16/license.txt"
+    };
+    std::process::Command::new("explorer.exe").arg(url).spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Open {url} in your browser to read the license: {e}"))
 }
 
 #[tauri::command]
@@ -258,10 +252,8 @@ async fn check_title(app: tauri::AppHandle, id: String) -> Result<TitleStatusOut
 }
 
 #[tauri::command]
-async fn get_diagnostics(app: tauri::AppHandle) -> Result<diag::DiagnosticsOut, String> {
-    tauri::async_runtime::spawn_blocking(move || diag::diagnostics(&app))
-        .await
-        .map_err(|e| format!("Diagnostics failed: {}", e))?
+fn native_xbox_available() -> bool {
+    launch::sludgemu_exe().is_ok_and(|exe| exe.with_file_name("sludgemu_account.dll").is_file())
 }
 
 #[tauri::command]
@@ -303,12 +295,14 @@ pub fn run() {
             open_app_data_folder,
             save_defaults,
             save_offline_saves,
-            preview_launch,
+            open_dlss_terms,
             launch_title,
             get_achievements,
             get_artwork,
             check_title,
-            get_diagnostics,
+            native_xbox_available,
+            dlss::dlss_installed,
+            dlss::install_dlss,
             open_log_folder,
             reveal_title
         ])

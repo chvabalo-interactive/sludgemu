@@ -1,12 +1,16 @@
 # Keep the launcher independent of native source changes. Both Debug and Release
 # runtimes use the same release launcher, which embeds the production frontend.
 find_program(NPM_EXECUTABLE NAMES npm.cmd REQUIRED)
+find_program(CARGO_EXECUTABLE cargo REQUIRED)
+find_program(DOTNET_EXECUTABLE dotnet REQUIRED)
+execute_process(COMMAND "${DOTNET_EXECUTABLE}" --version OUTPUT_VARIABLE dotnet_version
+    OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+if(dotnet_version VERSION_LESS 10)
+    message(FATAL_ERROR "The Xbox account helper requires .NET SDK 10 or later. For native-only builds set SLUDGE_BUILD_LAUNCHER=OFF.")
+endif()
 set(install_stamp "${CMAKE_CURRENT_SOURCE_DIR}/node_modules/.sludgemu-installed")
 set(launcher_exe "${CMAKE_CURRENT_SOURCE_DIR}/src-tauri/target/release/sludgemu-launcher.exe")
-set(bin_dir "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
-if(CMAKE_CONFIGURATION_TYPES)
-    string(APPEND bin_dir "/$<CONFIG>")
-endif()
+set(bin_dir "${SLUDGE_BIN_DIR}")
 
 # Use call so the batch shims return to the generated build commands on Windows.
 add_custom_command(OUTPUT "${install_stamp}"
@@ -18,7 +22,7 @@ add_custom_command(OUTPUT "${install_stamp}"
     VERBATIM)
 
 file(GLOB_RECURSE sources CONFIGURE_DEPENDS LIST_DIRECTORIES false
-    src/* src-tauri/src/* src-tauri/capabilities/* src-tauri/icons/*)
+    src/* src-tauri/src/* src-tauri/capabilities/* src-tauri/icons/* scripts/install-dlss.ps1)
 # A removed file no longer appears in DEPENDS. Track the list itself as well.
 file(CONFIGURE OUTPUT launcher-inputs.txt CONTENT "@sources@" @ONLY)
 add_custom_command(OUTPUT "${launcher_exe}"
@@ -26,7 +30,7 @@ add_custom_command(OUTPUT "${launcher_exe}"
     # must use the matching compiler, not cl.exe with those headers.
     COMMAND ${CMAKE_COMMAND} -E env "CC=${CMAKE_C_COMPILER}" "CXX=${CMAKE_CXX_COMPILER}"
         "CARGO_TARGET_DIR=${CMAKE_CURRENT_SOURCE_DIR}/src-tauri/target"
-        cmd /C call "node_modules\\.bin\\tauri.cmd" build --no-bundle
+        cmd /C call "node_modules\\.bin\\tauri.cmd" build --no-bundle -- --locked
     COMMAND ${CMAKE_COMMAND} -E touch_nocreate "${launcher_exe}"
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     DEPENDS "${install_stamp}" "${CMAKE_CURRENT_BINARY_DIR}/launcher-inputs.txt" ${sources}
@@ -44,27 +48,25 @@ add_custom_command(OUTPUT "${bin_dir}/sludgemu-launcher.exe"
     VERBATIM)
 add_custom_target(sludgemu-launcher DEPENDS "${bin_dir}/sludgemu-launcher.exe")
 
-# Optional, isolated desktop broker. Its absence never prevents offline launches.
-find_program(DOTNET_EXECUTABLE dotnet)
-if(DOTNET_EXECUTABLE)
-    execute_process(COMMAND "${DOTNET_EXECUTABLE}" --version OUTPUT_VARIABLE dotnet_version
-        OUTPUT_STRIP_TRAILING_WHITESPACE)
-endif()
-if(dotnet_version VERSION_GREATER_EQUAL 10)
-    set(broker_dir "${PROJECT_SOURCE_DIR}/account")
-    set(broker_output "${bin_dir}/account")
-    set(broker_files)
-    foreach(ext exe dll deps.json runtimeconfig.json)
-        list(APPEND broker_files "${broker_output}/SludgeMu.Account.${ext}")
-    endforeach()
-    add_custom_command(OUTPUT ${broker_files}
-        COMMAND "${DOTNET_EXECUTABLE}" publish "${broker_dir}/SludgeMu.Account.csproj"
-            --configuration Release --no-self-contained --artifacts-path "${CMAKE_CURRENT_BINARY_DIR}/account"
-            --output "${broker_output}" -p:DebugType=None
-        DEPENDS "${broker_dir}/SludgeMu.Account.csproj" "${broker_dir}/OAuth.cs" "${broker_dir}/Program.cs"
-        COMMENT "Publishing Microsoft account broker" VERBATIM)
-    add_custom_target(launcher-account DEPENDS ${broker_files})
-    add_dependencies(sludgemu-launcher launcher-account)
-else()
-    message(STATUS "Launcher Microsoft sign-in unavailable: .NET 10 SDK or newer required")
-endif()
+# Publish the broker once for both configurations. Its private runtime is embedded,
+# so a release never depends on which Desktop Runtime a player has installed.
+set(broker_dir "${PROJECT_SOURCE_DIR}/account")
+set(broker_output "${CMAKE_CURRENT_BINARY_DIR}/published")
+set(broker_files SludgeMu.Account.exe dotnet-LICENSE.txt dotnet-NOTICES.txt desktop-LICENSE.txt)
+set(published ${broker_files})
+list(TRANSFORM published PREPEND "${broker_output}/")
+add_custom_command(OUTPUT ${published}
+    COMMAND "${DOTNET_EXECUTABLE}" publish "${broker_dir}/SludgeMu.Account.csproj"
+        --configuration Release --runtime win-x64 --self-contained true
+        --artifacts-path "${CMAKE_CURRENT_BINARY_DIR}/account" --output "${broker_output}"
+        -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=None
+    DEPENDS "${broker_dir}/SludgeMu.Account.csproj" "${broker_dir}/OAuth.cs" "${broker_dir}/Program.cs"
+    COMMENT "Publishing self-contained Microsoft and Xbox account helper" VERBATIM)
+list(TRANSFORM broker_files PREPEND "${bin_dir}/account/")
+add_custom_command(OUTPUT ${broker_files}
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${bin_dir}/account"
+    COMMAND ${CMAKE_COMMAND} -E copy ${published} "${bin_dir}/account"
+    DEPENDS ${published}
+    COMMENT "Staging account helper and runtime notices" VERBATIM)
+add_custom_target(launcher-account DEPENDS ${broker_files})
+add_dependencies(sludgemu-launcher launcher-account)

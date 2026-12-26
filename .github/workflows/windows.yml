@@ -1,0 +1,84 @@
+name: Windows
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: launcher/package-lock.json
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+      - name: Configure
+        run: cmake --preset ninja-release -DSLUDGE_BUILD_LAUNCHER=ON -DSLUDGE_LTO_JOBS=2
+      - name: Build runtime, launcher, account helper and tests
+        run: cmake --build --preset ninja-release --parallel 4
+      - name: Native tests
+        run: ctest --preset ninja-release --no-tests=error --verbose
+      - name: Type-check launcher
+        run: npm --prefix launcher run typecheck
+      - name: Frontend tests
+        run: npm --prefix launcher test
+      - name: Launcher backend tests
+        run: cargo test --locked --release --manifest-path launcher/src-tauri/Cargo.toml
+      - name: Account tests
+        run: dotnet run --project account/Tests/SludgeMu.Account.Tests.csproj -c Release --artifacts-path build/account-tests
+      - name: Assemble portable Windows x64 ZIP
+        run: ./launcher/scripts/package.ps1 -NativeDir build/ninja-release/bin -OutputDir build/SludgeMu-windows-x64 -Zip
+      - name: Smoke extracted executables
+        run: ./launcher/scripts/test-package.ps1 -Zip build/SludgeMu-windows-x64.zip
+      - name: Include corresponding source and checksums
+        run: |
+          git archive --format=zip --prefix=SludgeMu/ -o build/SludgeMu-source.zip HEAD
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Get-FileHash build/SludgeMu-*.zip | ForEach-Object {
+            "$($_.Hash.ToLowerInvariant())  $(Split-Path -Leaf $_.Path)"
+          } | Set-Content -Encoding ascii build/SHA256SUMS.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-release
+          path: |
+            build/SludgeMu-windows-x64.zip
+            build/SludgeMu-source.zip
+            build/SHA256SUMS.txt
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-release
+      - name: Publish the tested ZIP and matching source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          sha256sum --check SHA256SUMS.txt
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" = "$GITHUB_SHA"
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+            --notes 'Extract the full Windows ZIP and run sludgemu.exe. Before using or redistributing the Microsoft runtime components you must agree to the included Microsoft-runtime-terms.txt. These terms do not restrict the GPL code. Corresponding source is attached.' \
+            SludgeMu-windows-x64.zip SludgeMu-source.zip SHA256SUMS.txt

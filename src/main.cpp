@@ -344,6 +344,49 @@ static int title_process(const wchar_t* path) {
     g_loader.run_main();
 }
 
+// Release ZIPs include the three Microsoft redistributable agreements. Source builds
+// acquire the SDKs directly. Remember consent per Windows user and set of terms.
+static bool accept_runtime_terms(const wchar_t* dir) {
+    wchar_t terms[MAX_PATH];
+    if (_snwprintf_s(terms, MAX_PATH, _TRUNCATE, L"%s\\Microsoft-runtime-terms.txt", dir) < 0)
+        return false;
+    if (GetFileAttributesW(terms) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND)
+        return true;
+    char id[65] = {};
+    FILE* file = _wfopen(terms, L"rb");
+    bool valid = file && fread(id, 1, 64, file) == 64 && strspn(id, "0123456789ABCDEF") == 64;
+    if (file)
+        fclose(file);
+    if (!valid) {
+        error_box(L"Cannot read %s. Extract the complete release again.", terms);
+        return false;
+    }
+    wchar_t base[MAX_PATH], folder[MAX_PATH], marker[MAX_PATH];
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
+    bool remember = n && n < MAX_PATH &&
+                    _snwprintf_s(folder, MAX_PATH, _TRUNCATE, L"%s\\sludgemu", base) >= 0 &&
+                    _snwprintf_s(marker, MAX_PATH, _TRUNCATE, L"%s\\accepted-%hs", folder, id) >= 0;
+    if (remember && GetFileAttributesW(marker) != INVALID_FILE_ATTRIBUTES)
+        return true;
+    wchar_t message[1024];
+    _snwprintf_s(message, ARRAY_COUNT(message), _TRUNCATE,
+                 L"To play, you must agree to Microsoft's terms for the included Direct3D, DirectStorage "
+                 L"and shader compiler runtimes. Read them here before agreeing:\n\n%s\n\n"
+                 L"These terms apply only to Microsoft's components, not SludgeMu's GPL code. "
+                 L"Do you agree to the Microsoft runtime terms?", terms);
+    if (MessageBoxW(nullptr, message, L"SludgeMu - Microsoft runtime terms", MB_YESNO | MB_DEFBUTTON2) != IDYES)
+        return false;
+    if (remember) {
+        CreateDirectoryW(folder, nullptr);
+        HANDLE saved = CreateFileW(marker, GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (saved != INVALID_HANDLE_VALUE)
+            CloseHandle(saved);
+        else
+            LOG_W("main", "could not remember runtime terms acceptance (%lu)", GetLastError());
+    }
+    return true;
+}
+
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     host_full_speed();
     int argc = 0;
@@ -430,6 +473,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     prof_set_thread_name(GetCurrentThreadId(), "sludgemu main");
     prof_init(opt.profile, opt.profile_path[0] ? opt.profile_path : nullptr);
     LOG_I("main", "sludgemu starting");
+    if (!accept_runtime_terms(self_dir))
+        return 1;
 
     TitleInfo& title = g_title;
     wchar_t error[1024];

@@ -1,12 +1,12 @@
 # AMD's GPU address library (addrlib), from Mesa: computes texture layouts and swizzle patterns
 # for AMD GPUs. Console texture layouts are RDNA2 layouts, and the console's own layout library is
-# built on addrlib, so using it is what reproduces console layouts exactly. Only the addrlib
-# directory of the Mesa tree is downloaded.
+# built on addrlib, so using it is what reproduces console layouts exactly. Build only addrlib
+# from the official Mesa release, not an on-demand GitLab archive behind bot protection.
 
 FetchContent_Declare(addrlib
-    URL "https://gitlab.freedesktop.org/mesa/mesa/-/archive/mesa-25.1.0/mesa-mesa-25.1.0.tar.gz?path=src/amd/addrlib"
-    URL_HASH SHA256=b8fbe221c6c06cbc58757c0f909cfd14ee1ca0bf30d70a459de52f62698d2c72
-    DOWNLOAD_NAME addrlib-mesa-25.1.0.tar.gz)
+    URL https://archive.mesa3d.org/mesa-25.1.0.tar.xz
+    URL_HASH SHA256=b1c45888969ee5df997e2542654f735ab1b772924b442f3016d2293414c99c14
+    SOURCE_SUBDIR sludgemu-no-subproject)
 FetchContent_MakeAvailable(addrlib)
 
 set(ADDRLIB_DIR ${addrlib_SOURCE_DIR}/src/amd/addrlib)

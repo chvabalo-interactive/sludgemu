@@ -1,9 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { ArrowLeft, Check, ChevronDown, LoaderCircle, Play } from "lucide-react";
 import type { Profile, TitleEntry } from "@/lib/types";
 import { validateProfile } from "@/lib/args";
-import { previewLaunch } from "@/lib/api";
-import type { LaunchPreview } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { ProfileEditor } from "@/components/ProfileEditor";
 
@@ -12,10 +10,6 @@ export interface ConfirmState {
   message: string;
   confirmLabel: string;
   onConfirm: () => void;
-}
-
-function errorText(e: unknown): string {
-  return e instanceof Error ? e.message : String(e);
 }
 
 function sameProfile(a: Profile, b: Profile): boolean {
@@ -51,9 +45,6 @@ export function GameSettingsPage({
   const effective = savedProfile ?? defaults;
   const [draft, setDraft] = useState<Profile>(() => ({ ...effective }));
   const [devOpen, setDevOpen] = useState(false);
-  const [preview, setPreview] = useState<LaunchPreview | null>(null);
-  const [previewError, setPreviewError] = useState<string | null>(null);
-  const previewSeq = useRef(0);
   const dirty = !sameProfile(draft, effective);
   const validationError = validateProfile(draft);
 
@@ -65,32 +56,6 @@ export function GameSettingsPage({
   useEffect(() => {
     if (!savedProfile) setDraft({ ...defaults });
   }, [savedProfile, defaults]);
-
-  useEffect(() => {
-    if (!devOpen) {
-      setPreview(null);
-      setPreviewError(null);
-      return;
-    }
-    const timer = setTimeout(() => {
-      const seq = previewSeq.current + 1;
-      previewSeq.current = seq;
-      previewLaunch(title.id, draft)
-        .then((next) => {
-          if (previewSeq.current === seq) {
-            setPreview(next);
-            setPreviewError(null);
-          }
-        })
-        .catch((e) => {
-          if (previewSeq.current === seq) {
-            setPreview(null);
-            setPreviewError(errorText(e));
-          }
-        });
-    }, 200);
-    return () => clearTimeout(timer);
-  }, [draft, title.id, devOpen]);
 
   const askResetToGlobal = () => {
     const doReset = () => onResetToGlobal(title.id);
@@ -162,36 +127,11 @@ export function GameSettingsPage({
               className="flex w-full items-center gap-1.5 text-left text-[12px] font-medium text-foreground"
             >
               <ChevronDown className={devOpen ? "size-3.5 rotate-180" : "size-3.5"} />
-              Developer controls &amp; CLI preview
-              <span className="ml-auto text-[11px] font-normal text-muted-foreground">
-                logging, probes, exact launch command
-              </span>
+              Advanced settings
             </button>
             {devOpen ? (
-              <div>
-                <div className="-mx-4 mt-1 border-t border-border">
-                  <ProfileEditor value={draft} onChange={setDraft} variant="developer" />
-                </div>
-                <div className="pb-2 pt-2">
-                  <h4 className="mb-1.5 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
-                    Launch preview (from Rust)
-                  </h4>
-                  {previewError ? (
-                    <p className="text-[11px] text-destructive">{previewError}</p>
-                  ) : preview ? (
-                    <div className="break-all font-mono text-[11px] leading-relaxed text-muted-foreground">
-                      {Object.entries(preview.env).map(([key, value]) => (
-                        <div key={key}>{key}={value}</div>
-                      ))}
-                      <div className="text-foreground/80">
-                        {preview.exeLabel}{" "}
-                        {preview.args.map((a) => (a.includes(" ") ? '"' + a + '"' : a)).join(" ")}
-                      </div>
-                    </div>
-                  ) : (
-                    <p className="text-[11px] text-muted-foreground">Resolving…</p>
-                  )}
-                </div>
+              <div className="-mx-4 mt-1 border-t border-border">
+                <ProfileEditor value={draft} onChange={setDraft} variant="developer" />
               </div>
             ) : null}
           </div>

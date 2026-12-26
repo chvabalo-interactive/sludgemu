@@ -103,19 +103,6 @@ export interface LauncherState {
   offlineSaves: boolean;
 }
 
-export interface Diagnostics {
-  sludgemuFound: boolean;
-  sludgemuPathLabel: string;
-  logPathLabel: string;
-  logExists: boolean;
-  logSize: number;
-  logModifiedUnix: number;
-  logTail: string;
-  crashDumpExists: boolean;
-  crashDumpSize: number;
-  configPathLabel: string;
-}
-
 export interface LaunchResult {
   pid: number;
 }

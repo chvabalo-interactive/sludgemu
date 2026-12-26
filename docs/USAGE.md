@@ -61,6 +61,11 @@ mouse input isn't available to them yet.
 
 ## Xbox sign-in
 
+For a release ZIP use **Accounts → Sign in with Microsoft**, then **Connect Xbox**
+with the same account. This selects a local save identity and permits authorized
+achievement lookups. It does not sign a title into Xbox services. The following
+native provider is a separate option for authorized developers.
+
 The command line starts offline by default. To request native sign-in, pass
 `--xbox-sign-in`; the opt-in applies to that launch only.
 
@@ -227,8 +232,14 @@ falling back to AMD FidelityFX. `--upscaler=fsr` skips Streamline entirely;
 Neither flag changes the saved preference.
 
 The normal build and launcher package do not include the NVIDIA runtime.
-After reviewing the [SDK licenses](../THIRD_PARTY.md#fetched-at-build-time),
-close sludgemu and run `cmake --build --preset vs2026-release --target sludgemu-dlss`
+In launcher **Settings**, review the NVIDIA terms, opt in and choose **Install DLSS**.
+The launcher downloads the pinned official Streamline SDK, verifies its SHA-256
+and installs only the production Super Resolution files and notices. If setup
+cannot finish, FSR remains available. Use a fresh folder if unrelated NVIDIA
+files are already present.
+
+For a source build, after reviewing the [SDK licenses](../THIRD_PARTY.md#fetched-at-build-time),
+you can instead close sludgemu and run `cmake --build --preset vs2026-release --target sludgemu-dlss`
 (use your build preset). This installs the four production DLLs from the pinned SDK
 beside the local executable. Restart with an Automatic or DLSS launcher profile.
 Repeat for a new build folder or after updating the SDK.

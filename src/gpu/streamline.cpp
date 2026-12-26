@@ -167,7 +167,7 @@ static HMODULE load_interposer(wchar_t* dir, usize dir_cap) {
         DWORD error = GetLastError();
         LOG_W("streamline", "cannot open sl.interposer.dll next to sludgemu.exe (%lu)", error);
         if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND)
-            set_reason("Missing sl.interposer.dll. Build the sludgemu-dlss target and restart.");
+            set_reason("Using FSR. To enable DLSS, install it in launcher Settings and restart.");
         else
             set_reason("Cannot open sl.interposer.dll (Windows error %lu). Check file permissions.", error);
         return nullptr;
@@ -175,7 +175,7 @@ static HMODULE load_interposer(wchar_t* dir, usize dir_cap) {
     HMODULE module = nullptr;
     if (!sl::security::verifyEmbeddedSignature(path)) {
         LOG_W("streamline", "sl.interposer.dll doesn't carry a valid NVIDIA signature; not loaded");
-        set_reason("sl.interposer.dll isn't NVIDIA-signed; reinstall it with the sludgemu-dlss target");
+        set_reason("DLSS signature check failed. Remove the untrusted files and reinstall in launcher Settings.");
     } else if (!(module = LoadLibraryExW(path, nullptr,
                                         LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32))) {
         DWORD error = GetLastError();
@@ -293,7 +293,7 @@ bool streamline_start(ID3D12Device* device) {
     }
     if (!resolve_dlss_functions(get_feature_function)) {
         LOG_W("streamline", "the DLSS plugin lacks functions this build uses");
-        set_reason("DLSS plugin unavailable. Reinstall with the sludgemu-dlss target.");
+        set_reason("DLSS plugin unavailable. Reinstall DLSS in launcher Settings.");
         end_session(shutdown);
         return false;
     }

@@ -752,6 +752,7 @@ static BOOL CALLBACK create_device(PINIT_ONCE, void*, void**) {
         route_debug_messages(g_device);
     if (g_options.device_only)
         return TRUE;
+    LOG_I("gpu", "D3D12 device ready (requested Agility SDK %u)", D3D12_SDK_VERSION);
     watch_for_removal(g_device);
     // Translated shaders are kept with the title's other data (%LOCALAPPDATA%\sludgemu\<title id>\).
     wchar_t cache_root[MAX_PATH];

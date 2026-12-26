@@ -19,9 +19,11 @@ You need **Windows 10 or 11 (x64)**, an **x86-64-v3 CPU** (including AVX2) and a
 
 This repository includes no games or Microsoft GDK code or headers. Use only your own legally obtained, decrypted packages from trusted sources. Title code runs directly in the emulator process, not in a sandbox.
 
-1. [Build from source](#building-from-source) if you don't already have a build. Keep the executables, DLLs, and asset folders together.
-2. Open `sludgemu.exe` without arguments to start the launcher.
+1. Download `SludgeMu-windows-x64.zip` from [Releases](https://github.com/chvabalo-interactive/sludgemu/releases), or [build from source](#building-from-source). Extract the entire ZIP into a new writable folder. Keep the executables, DLLs and asset folders together.
+2. Open `sludgemu.exe` without arguments to start the launcher. Before playing from a ZIP, read `Microsoft-runtime-terms.txt`. You must agree to these terms to use or redistribute the included Microsoft runtimes. They don't apply to SludgeMu's GPL code.
 3. Select **Add game**, choose a package folder or executable, then select **Play**. You can override the global settings for each game.
+
+The release includes FidelityFX (FSR) and a self-contained account helper. If WebView2 is missing, the launcher offers Microsoft's installer. In **Settings**, you can choose to download DLSS from NVIDIA for a supported RTX GPU. **Accounts → Sign in with Microsoft → Connect Xbox** links a profile for local saves and achievements. Offline play needs neither sign-in nor DLSS. See [launcher setup](launcher/README.md#accounts) for what linking authorizes.
 
 <p align="center">
   <img src="docs/images/launcher.png" width="800" alt="The sludgemu launcher showing a library of games and the Add game button">
@@ -41,7 +43,7 @@ To skip the launcher, run this from the directory containing `sludgemu.exe`:
 
 - Visual Studio 2026 with **Desktop development with C++** and **C++ Clang Compiler for Windows**
 - CMake 3.25+ and Ninja, or CMake 4.2+ for the Visual Studio 2026 generator
-- Node.js with npm and Rust targeting `x86_64-pc-windows-msvc` for the launcher
+- Node.js 24 with npm, Rust targeting `x86_64-pc-windows-msvc`, and .NET SDK 10 or later for the launcher and account helper
 
 Run from the repository root in a regular shell. The first build downloads dependencies.
 
@@ -64,7 +66,7 @@ cmake --build --preset vs2026-release
 The solution is `build\vs2026\sludgemu.slnx`. Both executables are in `build\vs2026\bin\RelWithDebInfo\`.
 
 - **Debug:** Use `ninja-debug` for both Ninja commands, or `vs2026-debug` for the Visual Studio build command.
-- **Native only:** Configure with `-DSLUDGE_BUILD_LAUNCHER=OFF` to skip Node.js and Rust. Pass a title path on the command line.
+- **Native only:** Configure with `-DSLUDGE_BUILD_LAUNCHER=OFF` to skip Node.js, Rust and .NET. Pass a title path on the command line. This build cannot be packaged as a full release.
 - **Linker threads:** Configure with `-DSLUDGE_LTO_JOBS=N` to limit parallel ThinLTO jobs.
 
 </details>

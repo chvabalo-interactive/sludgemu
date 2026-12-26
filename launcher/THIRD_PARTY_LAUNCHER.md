@@ -1,50 +1,46 @@
 # Third-party notices for the shipped launcher
 
-This file ships in assets/licenses/ inside every package produced by
-scripts/package.ps1, next to the generated
-launcher-dependency-inventory.txt (every npm and Rust crate, at the
-exact pinned version from package-lock.json / Cargo.lock, with the
-license identifier recorded in the lockfile). License texts live with
-each upstream project at the pinned version.
-
-## Direct frontend dependencies (package.json, exact-pinned)
-
-- react, react-dom — MIT
-- @tauri-apps/api — MIT OR Apache-2.0
-- motion — MIT
-- lucide-react — ISC
-- @radix-ui/react-slot, @radix-ui/react-dialog, @radix-ui/react-select,
-  @radix-ui/react-switch — MIT
-- class-variance-authority, clsx, tailwind-merge — MIT
-
-Build-time only: vite, @vitejs/plugin-react, @tailwindcss/vite,
-tailwindcss, typescript, vitest, @types/*, @tauri-apps/cli — MIT
-(typescript itself is Apache-2.0). Build tools are not redistributed in
-the launcher binary beyond their compiled output, if any.
+See `launcher-dependency-inventory.txt` for the Windows x64 build's
+locked npm packages and resolved Rust crates, including build tools.
+`launcher-dependency-notices.txt` contains their license terms and
+notices as supplied with those versions. Some entries are used only
+during the build, or are optional npm packages for other platforms.
+Exact sources for the Cargo registry crates, including crates under the
+Mozilla Public License, are linked in the inventory.
 
 ## UI components (shadcn/ui)
 
-src/components/ui/button.tsx, input.tsx, select.tsx, switch.tsx
-and dialog.tsx are copied verbatim from the shadcn/ui registry
-(new-york style, ui.shadcn.com/r/styles/new-york/) on 2026-12-14.
-shadcn/ui is MIT licensed. No local modifications beyond living in this
-repository at the registry's expected paths.
+The launcher's button, input, select, switch, and dialog components
+are based on the [shadcn/ui New York registry](https://ui.shadcn.com/).
 
-## Direct Rust dependencies (Cargo.toml, exact-pinned)
-
-- tauri, tauri-build — MIT OR Apache-2.0
-- serde, serde_json — MIT OR Apache-2.0
-- rfd — MIT
+> MIT License
+>
+> Copyright (c) 2023 shadcn
+>
+> Permission is hereby granted, free of charge, to any person obtaining a copy
+> of this software and associated documentation files (the "Software"), to deal
+> in the Software without restriction, including without limitation the rights
+> to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+> copies of the Software, and to permit persons to whom the Software is
+> furnished to do so, subject to the following conditions:
+>
+> The above copyright notice and this permission notice shall be included in all
+> copies or substantial portions of the Software.
+>
+> THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+> IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+> FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+> AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+> LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+> OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+> SOFTWARE.
 
 ## Fonts
 
 Inter is licensed under the SIL Open Font License 1.1; see
-assets/fonts/LICENSE.txt in the package (also shipped as
-assets/licenses/Inter-LICENSE.txt). The launcher UI embeds WOFF2
+`assets/fonts/LICENSE.txt` in the package. The launcher UI embeds WOFF2
 instances (weights 400/500/600) generated from the official Inter
-variable font with fonttools; the package additionally ships the whole
-runtime assets/fonts directory (TTF files) verbatim for the native
-overlay.
+variable font. The package also contains the native overlay's Inter TTF files.
 
 ## App icon and logo
 
@@ -55,17 +51,21 @@ the repository root (the titlebar logo is the supplied 128 px PNG).
 The launcher build references them in place; `src-tauri/icons/icon.ico`
 is generated from the supplied 16 and 32 px PNGs.
 
-## Runtime binaries redistributed in the package
+## Windows runtime components
 
-- sludgemu.exe and the sludgemu runtime — see LICENSE-sludgemu.txt and
-  THIRD_PARTY.md in this folder (repo-root notices).
-- D3D12 Agility SDK (D3D12/D3D12Core.dll, d3d12SDKLayers.dll),
-  DirectStorage (dstorage.dll, dstoragecore.dll), DXC (dxcompiler.dll,
-  dxil.dll) and FidelityFX (amd_fidelityfx_*_dx12.dll) — Microsoft / AMD
-  redistributables under their respective licenses; see THIRD_PARTY.md.
-- Dear ImGui and ImPlot licenses ship in assets/licenses/
-  (imgui-LICENSE.txt, implot-LICENSE.txt) from the runtime output.
-- No Streamline (sl*.dll) files are redistributed by the packaging
-  script.
-- Tauri's WebView2 platform uses the Evergreen WebView2 Runtime
-  installed on the target machine; it is not redistributed here.
+- See `LICENSE` and `THIRD_PARTY.md` at the package root for SludgeMu,
+  the native runtime, and how to obtain the corresponding source.
+- The self-contained Microsoft and Xbox account helper embeds Microsoft
+  .NET and Windows Desktop runtime components. The licenses and
+  third-party notices for the runtime packs used in the build are
+  `account/dotnet-LICENSE.txt`, `account/dotnet-NOTICES.txt`, and
+  `account/desktop-LICENSE.txt`.
+- The launcher uses Microsoft's WebView2 loader (see `webview2-notices.txt`
+  for the license and notices from Microsoft.Web.WebView2 1.0.3800.47)
+  and the Windows Evergreen WebView2 Runtime. The package includes Microsoft's
+  Evergreen bootstrapper for systems that lack the runtime, not the
+  full runtime itself. See
+  [Microsoft's WebView2 distribution documentation](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/distribution).
+- Streamline and DLSS DLLs are not included. The optional installer
+  downloads them directly from NVIDIA; the separate NVIDIA terms
+  apply.

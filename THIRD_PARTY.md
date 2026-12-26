@@ -1,5 +1,18 @@
 # Third-party code
 
+## Source and notices
+
+`LICENSE` contains the GNU GPL for SludgeMu. Tagged Windows releases provide
+the matching `SludgeMu-source.zip` alongside the Windows ZIP on the same
+release page. It includes the modified XMA decoder sources and the scripts
+and pinned dependency definitions used to rebuild them as part of SludgeMu.
+See `assets/licenses/LGPL-2.1.txt` for the decoder's LGPL license.
+
+The Windows package includes native dependency notices in `assets/licenses/`,
+the Inter license in `assets/fonts/`, and launcher notices in
+`assets/licenses/THIRD_PARTY_LAUNCHER.md`. Third-party components retain their
+own terms.
+
 ## Included in this repository
 
 | Files | From | License |
@@ -41,20 +54,63 @@ Illinois at Urbana-Champaign. Distributed under the University of Illinois/NCSA 
 | [libdeflate](https://github.com/ebiggers/libdeflate) | zlib/deflate decompression for DirectStorage requests | MIT |
 | [Opus](https://github.com/xiph/opus) | Opus decoding (XApu) | BSD-3-Clause |
 | [AMD addrlib](https://gitlab.freedesktop.org/mesa/mesa/-/tree/main/src/amd/addrlib) (Mesa) | GPU surface tiling | MIT |
-| Microsoft.Direct3D.D3D12 (Agility SDK) | Direct3D 12 runtime | Microsoft redistributable license |
-| Microsoft.Direct3D.DirectStorage | DirectStorage runtime | Microsoft redistributable license |
-| Microsoft.Direct3D.DXC | Shader compiler | Microsoft redistributable license / University of Illinois NCSA |
-| [Dear ImGui](https://github.com/ocornut/imgui) v1.92.9b | In-game overlay core and official D3D12 backend (`src/gpu/overlay.cpp`) | MIT |
-| [JSON for Modern C++](https://github.com/nlohmann/json) v3.12.0 | Offline achievement requests and local records | MIT |
+| Microsoft.Direct3D.D3D12 (Agility SDK) 1.620.2 | Direct3D 12 runtime (`D3D12Core.dll` and `d3d12SDKLayers.dll`) | Microsoft software license terms |
+| Microsoft.Direct3D.DirectStorage 1.3.0 | DirectStorage runtime (`dstorage.dll` and `dstoragecore.dll`) | Microsoft software license terms |
+| Microsoft.Direct3D.DXC 1.9.2609.5 | Shader compiler and validator (`dxcompiler.dll` and `dxil.dll`) | Microsoft, LLVM and MIT terms in the NuGet package |
+| [AMD FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/v2.4.0) 2.4.0 | Signed loader and upscaler binaries used for FSR | AMD binary redistribution terms; see `fidelityfx-LICENSE.txt` and `fidelityfx-NOTICES.txt` |
+| [Visual C++ runtime](https://learn.microsoft.com/visualstudio/releases/2026/redistribution) | App-local `msvcp140.dll`, `vcruntime140.dll` and `vcruntime140_1.dll` for FidelityFX | Unmodified x64 release CRT from `VC/Redist`; distribution requires a licensed Visual Studio installation and is subject to its terms. Do not distribute preview builds. |
+| [Dear ImGui](https://github.com/ocornut/imgui) v1.92.9b | In-game overlay core and official D3D12 backend (`src/gpu/overlay.cpp`) | MIT; see also embedded code and data below |
+| [JSON for Modern C++](https://github.com/nlohmann/json) v3.12.0 | Offline achievement requests and local records | MIT; includes Hedley |
 | [ImPlot](https://github.com/epezent/implot) v1.1 | Overlay frametime graph | MIT |
 | [Inter](https://github.com/rsms/inter) v4.1 | Overlay fonts (`extras/ttf` static instances, deployed to `assets/fonts/` next to `sludgemu.exe` with the license text) | OFL-1.1 |
-| [NVIDIA Streamline SDK](https://github.com/NVIDIA-RTX/Streamline/releases/tag/v2.14.16) | Headers for optional DLSS (`--upscaler=dlss`) | Streamline SDK license; NVIDIA RTX SDK terms apply to DLSS binaries |
+| [NVIDIA Streamline SDK](https://github.com/NVIDIA-RTX/Streamline/releases/tag/v2.14.16) | Headers for optional DLSS (`--upscaler=dlss`) | NVIDIA Streamline SDK source license; separate terms apply to the optional binaries |
 
-The default build and launcher package omit the Streamline runtime. For local use,
-the optional `sludgemu-dlss` target copies the production runtime from the downloaded
-SDK after you review the licenses. For manual installation, get the
-[official SDK release](https://github.com/NVIDIA-RTX/Streamline/releases/tag/v2.14.16), review its
-licenses, and put the production `bin/x64/sl.interposer.dll`, `sl.common.dll`, `sl.dlss.dll` and
-`nvngx_dlss.dll` next to `sludgemu.exe` (not the `development` ones: sludgemu loads only NVIDIA-signed
-runtimes). `nvngx_dlss.dll` comes with its own terms (`bin/x64/nvngx_dlss.license.txt`), separate from
-the Streamline source license.
+### Embedded code and data
+
+Dear ImGui embeds the ProggyClean and ProggyForever fonts and includes
+`stb_rect_pack`, `stb_textedit`, and `stb_truetype`. The following MIT notice
+applies to those components and to Hedley, which is included in JSON for
+Modern C++:
+
+- ProggyClean: Copyright (c) 2004, 2005 Tristan Grimmer.
+- ProggyForever: Copyright (c) 2026 Disco Hello; Copyright (c) 2019,2023 Tristan Grimmer.
+- stb components: Copyright (c) 2017 Sean Barrett.
+- Hedley: Copyright 2013–2025 Niels Lohmann; Copyright 2016–2021 Evan Nemerson.
+
+> Permission is hereby granted, free of charge, to any person obtaining a copy
+> of this software and associated documentation files (the "Software"), to deal
+> in the Software without restriction, including without limitation the rights
+> to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+> copies of the Software, and to permit persons to whom the Software is
+> furnished to do so, subject to the following conditions:
+>
+> The above copyright notice and this permission notice shall be included in all
+> copies or substantial portions of the Software.
+>
+> THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+> IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+> FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+> AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+> LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+> OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+> SOFTWARE.
+
+Dear ImGui's Japanese glyph ranges encode a subset of the
+[Jōyō Kanji list](https://www.bunka.go.jp/kokugo_nihongo/sisaku/joho/joho/kijun/kanji/)
+from Japan's Agency for Cultural Affairs and the
+[Jinmeiyō Kanji list](http://www.moj.go.jp/MINJI/minji86.html) from its Ministry
+of Justice, under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+The lists are converted to offset tables in `imgui_draw.cpp`, which records
+the generation method and omissions.
+
+### Optional DLSS runtime
+
+The Windows package omits the Streamline and DLSS DLLs. The launcher's DLSS
+setup downloads them from the official NVIDIA Streamline SDK release at the
+user's request. For manual installation, get the same
+[official SDK release](https://github.com/NVIDIA-RTX/Streamline/releases/tag/v2.14.16),
+review its terms, and put the production `bin/x64` files `sl.interposer.dll`,
+`sl.common.dll`, `sl.dlss.dll` and `nvngx_dlss.dll` next to `sludgemu.exe`. Keep
+`license.txt`, `3rd-party-licenses.md` and `bin/x64/nvngx_dlss.license.txt` with
+the local installation. The `nvngx_dlss.dll` terms are separate from the
+Streamline source license.

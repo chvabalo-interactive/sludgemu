@@ -17,6 +17,8 @@ import {
   addTitleFromPicker,
   getState,
   launchTitle,
+  nativeXboxAvailable,
+  openLogFolder,
   removeTitle,
   resetProfile,
   saveDefaults,
@@ -35,15 +37,14 @@ import {
 } from "@/components/ui/dialog";
 import { Titlebar } from "@/components/Titlebar";
 import { FeaturedGame } from "@/components/FeaturedGame";
-import { AddGameDialog, GameDialog, ManageDialog, TechDialog } from "@/components/GameDialogs";
+import { AddGameDialog, GameDialog, ManageDialog } from "@/components/GameDialogs";
 import { GameSettingsPage } from "@/components/GameSettingsPage";
 import type { ConfirmState } from "@/components/GameSettingsPage";
-import { SettingsPage } from "@/components/SettingsPage";
+import { SettingsPage, useDlssSetup } from "@/components/SettingsPage";
 import { AccountNotice, AccountsPage, useAccount } from "@/components/AccountsPage";
 import { VirtualGrid } from "@/components/VirtualGrid";
-import { DiagnosticsPanel } from "@/components/DiagnosticsPanel";
 
-type Tab = "library" | "settings" | "diagnostics" | "accounts";
+type Tab = "library" | "settings" | "accounts";
 
 function errorText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
@@ -60,7 +61,6 @@ export function App() {
   const [editorId, setEditorId] = useState<string | null>(null);
   const [dialogId, setDialogId] = useState<string | null>(null);
   const [manageId, setManageId] = useState<string | null>(null);
-  const [techId, setTechId] = useState<string | null>(null);
   const [showAdd, setShowAdd] = useState(false);
   const [search, setSearch] = useState("");
   const [adding, setAdding] = useState(false);
@@ -70,6 +70,8 @@ export function App() {
   const [removeTarget, setRemoveTarget] = useState<TitleEntry | null>(null);
   const [formDirty, setFormDirty] = useState(false);
   const account = useAccount(state?.offlineSaves);
+  const dlss = useDlssSetup(tab === "settings" && state !== null);
+  const [hasNativeXbox, setHasNativeXbox] = useState(false);
 
   useEffect(() => {
     getState()
@@ -77,6 +79,7 @@ export function App() {
         setState(loaded);
       })
       .catch((e) => setLoadError(errorText(e)));
+    nativeXboxAvailable().then(setHasNativeXbox, () => setHasNativeXbox(false));
   }, []);
 
   const titles = useMemo(() => {
@@ -94,7 +97,6 @@ export function App() {
   const editorTitle = state?.titles.find((t) => t.id === editorId) ?? null;
   const dialogTitle = state?.titles.find((t) => t.id === dialogId) ?? null;
   const manageTitle = state?.titles.find((t) => t.id === manageId) ?? null;
-  const techTitle = state?.titles.find((t) => t.id === techId) ?? null;
   const featuredTitle =
     !search.trim() && state && state.titles.length === 1 ? state.titles[0] : null;
 
@@ -177,6 +179,10 @@ export function App() {
   const handleLaunch = async (id: string, draft: Profile, xboxSignIn = false) => {
     const entry = state?.titles.find((t) => t.id === id);
     if (!entry) return;
+    if (dlss.state.phase === "installing") {
+      setErrorDialog("Wait for DLSS setup to finish in Settings before launching a game.");
+      return;
+    }
     setLaunching(entry);
     try {
       const saved = state?.profiles[id] ?? state?.defaults;
@@ -286,6 +292,11 @@ export function App() {
               <div className="max-w-md text-center">
                 <p className="text-sm font-medium text-destructive">Could not load the launcher data.</p>
                 <p className="mt-1 break-words text-xs text-muted-foreground">{loadError}</p>
+                <Button className="mt-3" variant="secondary" size="sm"
+                  onClick={() => openLogFolder().catch((e) => setErrorDialog(errorText(e)))}>
+                  <FolderOpen />
+                  Open logs folder
+                </Button>
               </div>
             </div>
           ) : !state ? (
@@ -396,19 +407,24 @@ export function App() {
                   </>
                 )
               ) : tab === "accounts" ? (
-                <AccountsPage account={account} titles={state.titles} launching={launching !== null}
-                  onNativeLaunch={(id) => void handleLaunch(id, state.profiles[id] ?? state.defaults, true)} />
-              ) : tab === "settings" ? (
+                <AccountsPage
+                  account={account}
+                  titles={state.titles}
+                  launching={launching !== null}
+                  onNativeLaunch={hasNativeXbox
+                    ? (id) => void handleLaunch(id, state.profiles[id] ?? state.defaults, true)
+                    : undefined}
+                />
+              ) : (
                 <SettingsPage
                   defaults={state.defaults}
                   hotkeys={state.hotkeys}
                   onSave={handleSaveDefaults}
                   onDirtyChange={setFormDirty}
                   onError={setErrorDialog}
-                  onGoDiagnostics={() => requestNav(() => setTab("diagnostics"))}
+                  dlss={dlss}
+                  launching={launching !== null}
                 />
-              ) : (
-                <DiagnosticsPanel />
               )}
             </motion.div>
           )}
@@ -426,13 +442,11 @@ export function App() {
       <ManageDialog
         title={manageTitle}
         onClose={() => setManageId(null)}
-        onTechnical={(t) => setTechId(t.id)}
         onRemove={(t) => {
           setManageId(null);
           setRemoveTarget(t);
         }}
       />
-      <TechDialog title={techTitle} onClose={() => setTechId(null)} onError={setErrorDialog} />
       <AddGameDialog open={showAdd} busy={adding} onClose={() => setShowAdd(false)} onPick={(kind) => void handleAdd(kind)} />
 
       <AnimatePresence>
