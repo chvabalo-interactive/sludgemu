@@ -143,6 +143,7 @@ add_executable(sludgemu_tests
     ${PROJECT_SOURCE_DIR}/src/loader/pe_image.cpp
     ${PROJECT_SOURCE_DIR}/src/loader/tls_donor_pool.cpp
 )
+target_compile_definitions(sludgemu_tests PRIVATE SLUDGE_PIPELINE_STORE_TEST)
 sludge_shader(sludgemu_tests ../src/gpu/shaders/indirect_check.hlsl cs_main cs_6_0 indirect_check_cs)
 sludge_shader(sludgemu_tests ../src/gpu/shaders/indirect_check.hlsl cs_main cs_6_0 indirect_check_wide_cs
     WIDE_DISPATCH_X)

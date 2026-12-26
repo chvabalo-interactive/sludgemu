@@ -1,4 +1,5 @@
 #include "gpu/graphics_pipeline.h"
+#include "gpu/pipeline_admission.h"
 
 #include <string.h>
 
@@ -612,9 +613,8 @@ static HRESULT call_create_graphics(ID3D12Device* device, const D3D12_GRAPHICS_P
     }
 }
 
-static HRESULT create_described(void* context, const D3D12_CACHED_PIPELINE_STATE& cached,
-                                ID3D12PipelineState** out) {
-    const GraphicsPipelineDesc& desc = *(const GraphicsPipelineDesc*)context;
+static HRESULT create_described_inner(const GraphicsPipelineDesc& desc, const D3D12_CACHED_PIPELINE_STATE& cached,
+                                      ID3D12PipelineState** out, bool speculative) {
     if (desc.mesh) {
         CachedMeshStream s = {};
         s.stream = desc.stream;
@@ -623,7 +623,7 @@ static HRESULT create_described(void* context, const D3D12_CACHED_PIPELINE_STATE
         D3D12_PIPELINE_STATE_STREAM_DESC stream = {
             cached.CachedBlobSizeInBytes ? sizeof(s) : sizeof(s.stream), &s};
         HRESULT hr = call_create_stream(g_device2, &stream, out);
-        if (cached.CachedBlobSizeInBytes && hr == E_INVALIDARG &&
+        if (!speculative && cached.CachedBlobSizeInBytes && hr == E_INVALIDARG &&
             InterlockedExchange(&g_mesh_cache_refused, 1) == 0)
             LOG_I("gpu",
                   "pipeline store: the driver refuses cached blobs for mesh pipelines (0x%08lx); "
@@ -634,6 +634,26 @@ static HRESULT create_described(void* context, const D3D12_CACHED_PIPELINE_STATE
     D3D12_GRAPHICS_PIPELINE_STATE_DESC d = desc.vertex;
     d.CachedPSO = cached;
     return call_create_graphics(g_device, &d, out);
+}
+
+static HRESULT create_described(void* context, const D3D12_CACHED_PIPELINE_STATE& cached,
+                                ID3D12PipelineState** out) {
+    return create_described_inner(*(const GraphicsPipelineDesc*)context, cached, out, false);
+}
+
+// Only the owner of a verified, non-live description needs compiler memory.
+// A refusal leaves demand free to try the same blob and its normal fallback.
+static HRESULT create_prefetched(void* context, const D3D12_CACHED_PIPELINE_STATE& cached,
+                                 ID3D12PipelineState** out) {
+    const auto& d = *(const GraphicsPipelineDesc*)context;
+    u64 bytes = d.mesh ? d.stream.ms.value.BytecodeLength + d.stream.ps.value.BytecodeLength
+                       : d.vertex.VS.BytecodeLength + d.vertex.PS.BytecodeLength + d.vertex.GS.BytecodeLength;
+    u64 reserve = pipeline_compile_reserve(false, bytes);
+    if (!pipeline_compile_try_background(reserve))
+        return S_FALSE;
+    HRESULT hr = create_described_inner(d, cached, out, true);
+    pipeline_compile_end(reserve);
+    return hr;
 }
 
 static u64 digest_shader(const D3D12_SHADER_BYTECODE& code) {
@@ -693,7 +713,7 @@ void graphics_pipeline_digest(const GraphicsPipelineDesc& desc, PipelineDigest* 
 }
 
 HRESULT graphics_pipeline_create(const GraphicsPipelineDesc& desc, u64 key, ID3D12PipelineState** out,
-                                 PipelineOrigin* origin) {
+                                 PipelineOrigin* origin, PipelineStoreWrite* write) {
     *out = nullptr;
     *origin = PIPELINE_COMPILED;
     if (desc.mesh ? !g_device2 : !g_device)
@@ -701,10 +721,21 @@ HRESULT graphics_pipeline_create(const GraphicsPipelineDesc& desc, u64 key, ID3D
     PipelineDigest digest;
     graphics_pipeline_digest(desc, &digest);
     u64 use_key = (desc.mesh && g_mesh_cache_refused) ? 0 : key;
-    HRESULT hr = pipeline_store_make(use_key, digest, create_described, (void*)&desc, out, origin);
-    if (desc.mesh && use_key && g_mesh_cache_refused)
+    HRESULT hr = pipeline_store_make(use_key, digest, create_described, (void*)&desc, out, origin, write);
+    if (desc.mesh && use_key && g_mesh_cache_refused) {
+        if (write)
+            write->key = 0;
         pipeline_store_drop(use_key);
+    }
     return hr;
+}
+
+bool graphics_pipeline_prefetch(const GraphicsPipelineDesc& desc, u64 key) {
+    if (desc.mesh ? !g_device2 || g_mesh_cache_refused : !g_device)
+        return false;
+    PipelineDigest digest;
+    graphics_pipeline_digest(desc, &digest);
+    return pipeline_store_prefetch(key, digest, create_prefetched, (void*)&desc);
 }
 
 HRESULT graphics_pipeline_compile(const GraphicsPipelineDesc& desc, ID3D12PipelineState** out) {

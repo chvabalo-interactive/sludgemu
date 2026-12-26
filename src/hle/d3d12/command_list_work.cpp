@@ -1425,7 +1425,10 @@ static void fill(ConsoleCommandList* self, u64 dst, u64 size, const u32* pattern
     // The filled part is always a whole number of patterns (FILL_IMMEDIATE_BYTES and its doublings are
     // multiples of 16 bytes), so each copy continues the pattern in phase.
     for (u64 filled = FILL_IMMEDIATE_BYTES; filled < size; filled *= 2) {
-        console_record_full_barrier(self->desktop);
+        D3D12_BUFFER_BARRIER dependency = console_fill_dependency(d.buffer, filled == FILL_IMMEDIATE_BYTES);
+        D3D12_BARRIER_GROUP group = {D3D12_BARRIER_TYPE_BUFFER, 1};
+        group.pBufferBarriers = &dependency;
+        self->desktop->Barrier(1, &group);
         u64 bytes = filled < size - filled ? filled : size - filled;
         self->desktop->CopyBufferRegion(d.buffer, d.offset + filled, d.buffer, d.offset, bytes);
     }

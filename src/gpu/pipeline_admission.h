@@ -64,6 +64,9 @@ bool pipeline_compile_fits(u64 available, u64 reserved, u64 reserve, u32 priorit
 bool pipeline_compile_admissible(u64 available, u32 running, u64 reserved, u64 reserve, u32 priority,
                                  u64 rank, u32 others_wanted, u64 oldest_held, u32 past_memory);
 
+// Optional work has no progress guarantee: it must leave the background floor
+// intact even when the last running compiler exits. Never queues a waiter.
+bool pipeline_compile_try_background(u64 reserve);
 // Blocks until a compile taking `reserve` may start, then counts it as running. `priority(context, &rank)`
 // says how much it is waited for now, and for COMPILE_HELD its rank (asked again while it waits; nullptr:
 // COMPILE_AHEAD).

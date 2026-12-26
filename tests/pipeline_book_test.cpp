@@ -760,6 +760,24 @@ static void test_recipes() {
     CHECK(n == ARRAY_COUNT(expected) && memcmp(order, expected, sizeof(expected)) == 0);
     done.ids.release();
 
+    // A runtime replay retains live objects, not files: choose only the costliest
+    // reconstructible draws that fit, even if they were recorded much earlier.
+    PipelineBook replay;
+    book_init(&replay);
+    book_add_signature(&replay, 10, blob, sizeof(blob));
+    book_merge_recipe(&replay, recipe(5, 10, 105, 205, 28, 3000));
+    book_merge_recipe(&replay, recipe(6, 10, 106, 0, 28, 9000));
+    book_merge_recipe(&replay, recipe(7, 99, 107, 207, 28, 15000)); // missing signature
+    book_merge_recipe(&replay, recipe(8, 10, 0, 208, 28, 15000));   // missing program
+    book_merge_recipe(&replay, recipe(9, 10, 109, 209, 28, 3000));
+    BookRecipe rect = recipe(10, 10, 110, 210, 28, 12000);
+    rect.outputs.rect_list = 1;
+    book_merge_recipe(&replay, rect);
+    book_merge_recipe(&replay, recipe(11, 10, 111, 211, 28, 10));
+    CHECK(book_replay_order(&replay, order, 2) == 2 && order[0] == 1 && order[1] == 0);
+    CHECK(book_replay_order(&replay, order, 8) == 3 && order[2] == 4);
+    book_free(&replay);
+
     // Carried with compute entries: re-encoded whole for a new generation, `keep` checking both programs,
     // identities the newer book has recipes of winning.
     book_merge(&b, entry(1, 10, 11, 0, 50));

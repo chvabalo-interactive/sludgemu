@@ -4339,7 +4339,7 @@ static void merge_copied_back(volatile LONG* host, const u32* before, const u32*
     }
 }
 
-// The work that may have written unit `u` and isn't done, within the immutable `boundary`: work handed to
+// The work that may have written unit `u` and isn't done, within the immutable `boundary`: writers handed to
 // the queues up to it since the page was taken (see take points). Work handed before the take was done when
 // it was taken, or ran while the CPU had the page. The page tables' own queue doesn't count: the copy back
 // runs after its work. `out` takes `boundary`'s numbers, less the queues whose take point is at or after it,
@@ -4511,7 +4511,9 @@ static void on_taken(const void* addr) {
     // The one boundary every wait of this handoff filters against, taken under both locks so nothing handed
     // later can be pulled in by a re-wait.
     GpuRetirePoint boundary;
-    gpu_handed_point(&boundary);
+    // A take records all handed work. Compare it to the last potential writer on each queue:
+    // independent texture work, presentation and signal-only tails cannot touch the tile.
+    gpu_pt_writer_point(&boundary);
     GpuRetirePoint writers;
     GpuWaitResult writers_state = GpuWaitResult::Complete;
     bool frame_replaced = false;

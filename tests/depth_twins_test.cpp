@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "gpu/depth_plane_pass.h"
+#include "hle/d3d12/command_fixups.h"
 #include "hle/d3d12/depth_twins.h"
 #include "test.h"
 
@@ -759,6 +760,62 @@ static void run_round_24(TwinGpu& g) {
         release(depth);
 }
 
+// Exercise both halves on the debug device, with an independent, non-power-of-two
+// buffer fill between them. The last copy consumes the entire expanded pattern.
+static void test_split_copy(TwinGpu& g) {
+    constexpr u32 bytes = 1540;
+    auto* texture = make_texture(g, DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                                 D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS);
+    auto* buffer = make_buffer(g, D3D12_HEAP_TYPE_DEFAULT, bytes);
+    auto* readback = make_buffer(g, D3D12_HEAP_TYPE_READBACK, bytes);
+    CHECK(texture && buffer && readback);
+    if (texture && buffer && readback) {
+        g.allocator->Reset();
+        g.list->Reset(g.allocator, nullptr);
+        auto begin = texture_barrier(texture, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                                     D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+                                     D3D12_BARRIER_SYNC_PIXEL_SHADING, D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                                     D3D12_BARRIER_LAYOUT_GENERIC_READ);
+        auto end = begin;
+        CHECK(console_texture_split(&begin, D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY, false,
+                                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
+        CHECK(console_texture_split(&end, D3D12_RESOURCE_BARRIER_FLAG_END_ONLY, false,
+                                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
+        barrier(g.list, &begin, 1);
+        D3D12_WRITEBUFFERIMMEDIATE_PARAMETER values[64];
+        for (u32 i = 0; i < ARRAY_COUNT(values); i++)
+            values[i] = {buffer->GetGPUVirtualAddress() + i * 4, 101 + i};
+        g.list->WriteBufferImmediate(ARRAY_COUNT(values), values, nullptr);
+        for (u32 n = 256; n < bytes; n *= 2) {
+            auto dep = console_fill_dependency(buffer, n == 256);
+            D3D12_BARRIER_GROUP group = {D3D12_BARRIER_TYPE_BUFFER, 1};
+            group.pBufferBarriers = &dep;
+            g.list->Barrier(1, &group);
+            g.list->CopyBufferRegion(buffer, n, buffer, 0, n < bytes - n ? n : bytes - n);
+        }
+        barrier(g.list, &end, 1);
+        buffer_barrier(g.list, buffer, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_DEST,
+                       D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_SOURCE);
+        g.list->CopyBufferRegion(readback, 0, buffer, 0, bytes);
+        bool ran = submit(g);
+        CHECK(ran && g.fence->GetCompletedValue() != UINT64_MAX);
+        u32* data = nullptr;
+        if (ran && SUCCEEDED(readback->Map(0, nullptr, (void**)&data))) {
+            bool correct = true;
+            for (u32 i = 0; i < bytes / 4; i++)
+                correct &= data[i] == 101 + i % ARRAY_COUNT(values);
+            readback->Unmap(0, nullptr);
+            CHECK(correct);
+        } else {
+            CHECK(false);
+        }
+        CHECK(debug_errors(g, "split and fill") == 0);
+    }
+    release(readback);
+    release(buffer);
+    release(texture);
+}
+
 static void test_gpu() {
     TwinGpu g;
     const char* why = nullptr;
@@ -768,6 +825,7 @@ static void test_gpu() {
         return;
     }
     debug_errors(g, "device");
+    test_split_copy(g);
     run_round(g, DXGI_FORMAT_R16_TYPELESS);
     run_round(g, DXGI_FORMAT_R32_TYPELESS);
     run_round(g, DXGI_FORMAT_R32G8X24_TYPELESS);

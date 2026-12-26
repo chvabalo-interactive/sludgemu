@@ -312,7 +312,41 @@ void test_pipeline_store() {
     const u64 key_a = 0xA11A, key_b = 0xB22B;
     PipelineOrigin origin;
     CHECK(!pipeline_store_has(key_a));
-    CHECK(make(g.device, da, key_a, &origin) && origin == PIPELINE_COMPILED);
+    // Stop the real writer before blob extraction. A compiler must return,
+    // a saturated queue must not fall back to caller I/O, and close drains
+    // the retained object before the store can be reopened.
+    HANDLE entered = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HANDLE resume = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!entered || !resume)
+        abort();
+    pipeline_store_test_gate(entered, resume);
+    pipeline_store_start_writer(1);
+    {
+        PipelineStoreWrite write;
+        ID3D12PipelineState* first = nullptr;
+        CHECK(SUCCEEDED(pipeline_store_make_compute(g.device, da, key_a, &first, &origin, false, &write)));
+        CHECK(first && origin == PIPELINE_COMPILED && !pipeline_store_has(key_a));
+        // A draw can obtain the exact live object before its owner persists
+        // anything. Both callers can then release it before the write runs.
+        ID3D12PipelineState* second = nullptr;
+        CHECK(SUCCEEDED(pipeline_store_make_compute(g.device, da, key_a, &second, &origin, true)));
+        CHECK(second && second == first && origin == PIPELINE_FROM_STORE && !pipeline_store_has(key_a));
+        if (second)
+            second->Release();
+        if (first)
+            first->Release();
+    }
+    CHECK(WaitForSingleObject(entered, 5000) == WAIT_OBJECT_0);
+    CHECK(!pipeline_store_has(key_a));
+    CHECK(make(g.device, db, key_b, &origin) && origin == PIPELINE_COMPILED);
+    CHECK(!pipeline_store_has(key_b));
+    SetEvent(resume);
+    pipeline_store_close();
+    pipeline_store_test_gate(nullptr, nullptr);
+    CloseHandle(entered);
+    CloseHandle(resume);
+    pipeline_store_open(driver);
+    CHECK(!pipeline_store_has(key_b));
     CHECK(pipeline_store_has(key_a));
     CHECK(make(g.device, da, key_a, &origin) && origin == PIPELINE_FROM_STORE);
     // Key 0: made, not kept.
@@ -335,6 +369,61 @@ void test_pipeline_store() {
     CHECK(digest_a[0] == pipeline_digest_hash(da.CS.pShaderBytecode, da.CS.BytecodeLength));
     CHECK(digest_a[PIPELINE_DIGEST_SIGNATURE] == pipeline_digest_signature(signature));
     CHECK(!pipeline_store_read_digest(0xDEADull, digest_a));
+    // Start with no live objects. A mismatched replay must not reach the driver.
+    // The exact one survives unrelated inserts until demand uses it.
+    pipeline_store_close();
+    ConcurrentMake replay = {};
+    replay.device = g.device;
+    replay.desc = da;
+    memcpy(replay.digest.parts, digest_a, sizeof(digest_a));
+    CHECK(!pipeline_store_prefetch(key_a, replay.digest, create_counted, &replay));
+    CHECK(replay.calls == 0);
+    pipeline_store_open(driver);
+    replay.digest.parts[0] ^= 1;
+    CHECK(!pipeline_store_prefetch(key_a, replay.digest, create_counted, &replay));
+    CHECK(replay.calls == 0);
+    replay.digest.parts[0] ^= 1;
+    // A speculative admission refusal releases the claim, not the stored blob.
+    auto decline = [](void*, const D3D12_CACHED_PIPELINE_STATE&, ID3D12PipelineState**) -> HRESULT {
+        return S_FALSE;
+    };
+    CHECK(!pipeline_store_prefetch(key_a, replay.digest, decline, nullptr));
+    CHECK(pipeline_store_has(key_a));
+    replay.fail_first = true;
+    CHECK(!pipeline_store_prefetch(key_a, replay.digest, create_counted, &replay));
+    CHECK(replay.calls == 1);
+    // Demand retries after a speculative failure. While the owner is inside
+    // creation, a second prefetch must return without waiting or compiling.
+    LendMake pending = {g.device, da, replay.digest, CreateEventW(nullptr, TRUE, FALSE, nullptr),
+                        CreateEventW(nullptr, TRUE, FALSE, nullptr), 0};
+    LendWorker demand = {&pending, key_a};
+    HANDLE thread = CreateThread(nullptr, 0, lend_make_worker, &demand, 0, nullptr);
+    if (!thread || !pending.entered || !pending.release || WaitForSingleObject(pending.entered, 30000) != WAIT_OBJECT_0)
+        abort();
+    CHECK(!pipeline_store_prefetch(key_a, replay.digest, create_counted, &replay));
+    CHECK(replay.calls == 1);
+    SetEvent(pending.release);
+    if (WaitForSingleObject(thread, 30000) != WAIT_OBJECT_0)
+        abort();
+    CHECK(pending.calls == 1 && demand.hr == S_OK && demand.pso && demand.origin == PIPELINE_FROM_STORE);
+    if (demand.pso)
+        demand.pso->Release();
+    CloseHandle(thread);
+    CloseHandle(pending.entered);
+    CloseHandle(pending.release);
+    pipeline_store_close();
+    pipeline_store_open(driver);
+    CHECK(pipeline_store_prefetch(key_a, replay.digest, create_counted, &replay));
+    CHECK(replay.calls == 2);
+    CHECK(make(g.device, db, key_b, &origin) && origin == PIPELINE_COMPILED);
+    ID3D12PipelineState* consumed = nullptr;
+    CHECK(SUCCEEDED(pipeline_store_make(key_a, replay.digest, create_counted, &replay, &consumed, &origin)));
+    CHECK(consumed && replay.calls == 2);
+    if (consumed)
+        consumed->Release();
+    pipeline_store_drop(key_b);
+    pipeline_store_close();
+    pipeline_store_open(driver);
     // The header names its key: patched to b's.
     HANDLE f = CreateFileW(path_a, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
     DWORD size = GetFileSize(f, nullptr), read = 0;

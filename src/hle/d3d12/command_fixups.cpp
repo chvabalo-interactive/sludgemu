@@ -19,6 +19,59 @@ bool console_flush_needs_barrier(u32 flush_flags) {
     return (flush_flags & ~FLUSH_NO_DESKTOP_EFFECT) != 0;
 }
 
+D3D12_BARRIER_SYNC console_partial_producers(u32 flags, bool flush, D3D12_COMMAND_LIST_TYPE type) {
+    // FlushPipelineX and Sync*OfPipeX encode the same three waits differently.
+    const u32 cs = flush ? 0x00020000u : 0x00100000u;
+    const u32 vs = flush ? 0x00100000u : 0x00200000u;
+    const u32 ps = flush ? 0x01000000u : 0x00400000u;
+    flags &= ~(flush ? FLUSH_NO_DESKTOP_EFFECT : SYNC_NO_DESKTOP_EFFECT);
+    if (!flags || (flags & ~(cs | vs | ps)) ||
+        (type != D3D12_COMMAND_LIST_TYPE_DIRECT && !(type == D3D12_COMMAND_LIST_TYPE_COMPUTE && flags == cs)))
+        return D3D12_BARRIER_SYNC_ALL;
+    u32 stages = 0;
+    if (flags & cs)
+        stages |= D3D12_BARRIER_SYNC_COMPUTE_SHADING;
+    if (flags & vs)
+        stages |= D3D12_BARRIER_SYNC_VERTEX_SHADING;
+    if (flags & ps)
+        stages |= D3D12_BARRIER_SYNC_PIXEL_SHADING;
+    return (D3D12_BARRIER_SYNC)stages;
+}
+
+bool console_texture_split(D3D12_TEXTURE_BARRIER* b, D3D12_RESOURCE_BARRIER_FLAGS flags,
+                           bool translated_backing, D3D12_RESOURCE_FLAGS resource_flags) {
+    // Console-only modifiers such as PREVENT_PIPELINE_FLUSH can accompany either half.
+    bool begin = (flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY) || b->SyncAfter == D3D12_BARRIER_SYNC_SPLIT;
+    bool end = (flags & D3D12_RESOURCE_BARRIER_FLAG_END_ONLY) || b->SyncBefore == D3D12_BARRIER_SYNC_SPLIT;
+    if (!begin && !end)
+        return true;
+    // Decide from fields invariant across the pair, never transient readback/dump state.
+    // Tile ownership changes, common-layout mirrors and twin copies cannot be left pending.
+    if (translated_backing || (resource_flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) ||
+        b->LayoutBefore == b->LayoutAfter || b->LayoutBefore == D3D12_BARRIER_LAYOUT_UNDEFINED ||
+        b->LayoutAfter == D3D12_BARRIER_LAYOUT_UNDEFINED ||
+        b->AccessBefore == D3D12_BARRIER_ACCESS_NO_ACCESS || b->AccessAfter == D3D12_BARRIER_ACCESS_NO_ACCESS) {
+        if (begin)
+            return false;
+        // A legacy end still names the producer. An enhanced end does not.
+        if (b->SyncBefore == D3D12_BARRIER_SYNC_SPLIT)
+            b->SyncBefore = D3D12_BARRIER_SYNC_ALL;
+        return true;
+    }
+    if (begin)
+        b->SyncAfter = D3D12_BARRIER_SYNC_SPLIT;
+    else
+        b->SyncBefore = D3D12_BARRIER_SYNC_SPLIT;
+    return true;
+}
+
+D3D12_BUFFER_BARRIER console_fill_dependency(ID3D12Resource* buffer, bool immediate) {
+    // Only the just-written prefix becomes a source. Desktop buffer barriers
+    // cover the entire backing window, not unrelated resources.
+    return {immediate ? D3D12_BARRIER_SYNC_ALL : D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_COPY,
+            D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_COPY_SOURCE, buffer, 0, UINT64_MAX};
+}
+
 D3D12_BARRIER_SYNC console_barrier_sync(D3D12_BARRIER_SYNC sync, D3D12_BARRIER_ACCESS access) {
     if ((sync & D3D12_BARRIER_SYNC_ALL) ||
         (sync == D3D12_BARRIER_SYNC_NONE && access != D3D12_BARRIER_ACCESS_NO_ACCESS))

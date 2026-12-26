@@ -637,13 +637,17 @@ static void check_depth_read_queue(const ConsoleCommandList* self, D3D12_BARRIER
                    (int)self->type);
 }
 
-static bool add_transition(BarrierBatch* b, Writebacks* w, const D3D12_RESOURCE_TRANSITION_BARRIER& t) {
+static bool add_transition(BarrierBatch* b, Writebacks* w, const D3D12_RESOURCE_TRANSITION_BARRIER& t,
+                           D3D12_RESOURCE_BARRIER_FLAGS flags) {
     ConsoleResource* r = (ConsoleResource*)t.pResource;
     if (!r) {
         LOG_W_ONCE("d3d12", "ResourceBarrier: transition of a resource without desktop backing skipped");
         return false;
     }
     if (r->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+        // Other title buffers can access this same desktop window between halves.
+        if (flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY)
+            return false;
         D3D12_BARRIER_ACCESS buf_before = narrowed_access(t.StateBefore, k_buffer_access, b->self->type);
         D3D12_BARRIER_ACCESS buf_after = narrowed_access(t.StateAfter, k_buffer_access, b->self->type);
         if (console_barrier_is_read_only_buffer(buf_before) && console_barrier_is_read_only_buffer(buf_after))
@@ -692,7 +696,13 @@ static bool add_transition(BarrierBatch* b, Writebacks* w, const D3D12_RESOURCE_
     // A subresource index, or all of them (0xffffffff), as legacy barriers name them.
     o.Subresources = {t.Subresource, 0, 0, 0, 0, 0};
     o.Flags = D3D12_TEXTURE_BARRIER_FLAG_NONE;
-    bool snapshot = (r->readback || r->cpu_reads || frame_dump_armed()) &&
+    if (flags != D3D12_RESOURCE_BARRIER_FLAG_NONE &&
+        !console_texture_split(&o, flags, r->loses_uav || r->sync_tracks ||
+                                             t.Subresource != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                               r->desc.Flags))
+        return false;
+    bool snapshot = o.SyncAfter != D3D12_BARRIER_SYNC_SPLIT &&
+                    (r->readback || r->cpu_reads || frame_dump_armed()) &&
                     needs_snapshot(b->self, r, o.LayoutAfter, before, after, o.Subresources);
     if (o.LayoutBefore == o.LayoutAfter && o.LayoutBefore != D3D12_BARRIER_LAYOUT_UNDEFINED &&
         !r->loses_uav && !snapshot && console_barrier_is_read_only_texture(o.AccessBefore) &&
@@ -751,9 +761,6 @@ void console_record_resource_barriers(ConsoleCommandList* self, u32 count, const
     bool snapped = false;
     for (u32 i = 0; i < count; i++) {
         const D3D12_RESOURCE_BARRIER& barrier = barriers[i];
-        // Split barriers happen whole at their end.
-        if (barrier.Flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY)
-            continue;
         switch (barrier.Type) {
         case D3D12_RESOURCE_BARRIER_TYPE_TRANSITION:
             // A texture going on to another layout is written back while it is in the noted one.
@@ -762,7 +769,7 @@ void console_record_resource_barriers(ConsoleCommandList* self, u32 count, const
                 flush(&b);
                 record_writebacks(self, &w);
             }
-            snapped |= add_transition(&b, &w, barrier.Transition);
+            snapped |= add_transition(&b, &w, barrier.Transition, barrier.Flags);
             break;
         case D3D12_RESOURCE_BARRIER_TYPE_ALIASING:
             b.global = true;
@@ -873,8 +880,11 @@ void console_record_barrier_groups(ConsoleCommandList* self, u32 count, const D3
                 // have no layout, so the barrier does nothing. Nothing after: its writes are waited for and
                 // made visible to all later work instead, which keeps memory handed from one title buffer to
                 // the next in order.
-                if (b.SyncBefore == D3D12_BARRIER_SYNC_NONE)
+                if (b.SyncBefore == D3D12_BARRIER_SYNC_NONE || b.SyncAfter == D3D12_BARRIER_SYNC_SPLIT)
                     continue;
+                // Never merge a split marker into another view's sync mask.
+                if (b.SyncBefore == D3D12_BARRIER_SYNC_SPLIT)
+                    b.SyncBefore = D3D12_BARRIER_SYNC_ALL;
                 if (b.SyncAfter != D3D12_BARRIER_SYNC_NONE &&
                     console_barrier_is_read_only_buffer(b.AccessBefore) &&
                     console_barrier_is_read_only_buffer(b.AccessAfter))
@@ -956,6 +966,10 @@ void console_record_barrier_groups(ConsoleCommandList* self, u32 count, const D3
                 D3D12_BARRIER_LAYOUT title_after = console_desktop_layout(b.LayoutAfter);
                 b.LayoutBefore = console_texture_layout(r, title_before);
                 b.LayoutAfter = console_texture_layout(r, title_after);
+                if ((b.SyncBefore == D3D12_BARRIER_SYNC_SPLIT || b.SyncAfter == D3D12_BARRIER_SYNC_SPLIT) &&
+                    !console_texture_split(&b, D3D12_RESOURCE_BARRIER_FLAG_NONE, r->loses_uav || r->sync_tracks,
+                                           r->desc.Flags))
+                    continue;
                 // As for legacy transitions: written back before it goes on to another layout.
                 if (w.count == ARRAY_COUNT(w.items) || writes_back(w, r)) {
                     flush_enhanced_batch(self, &eb);
@@ -974,7 +988,7 @@ void console_record_barrier_groups(ConsoleCommandList* self, u32 count, const D3
                 if (r->sync_tracks)
                     b.Flags &= ~D3D12_TEXTURE_BARRIER_FLAG_DISCARD; // their contents are kept
                 bool snapshot =
-                    (r->readback || r->cpu_reads || dump_armed) &&
+                    b.SyncAfter != D3D12_BARRIER_SYNC_SPLIT && (r->readback || r->cpu_reads || dump_armed) &&
                     needs_snapshot(self, r, b.LayoutAfter, title_before, title_after, b.Subresources);
                 if (b.SyncBefore != D3D12_BARRIER_SYNC_NONE && b.SyncAfter != D3D12_BARRIER_SYNC_NONE &&
                     b.LayoutBefore == b.LayoutAfter && b.LayoutBefore != D3D12_BARRIER_LAYOUT_UNDEFINED &&

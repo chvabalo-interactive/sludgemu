@@ -1811,7 +1811,7 @@ void console_descriptor_follow_fills(ID3D12CommandQueue* queue) {
     }
     u64 value = g_fills.value;
     ReleaseSRWLockExclusive(&g_fills.lock);
-    if (g_fills.shown->GetCompletedValue() < value)
+    if (queue && g_fills.shown->GetCompletedValue() < value)
         gpu_queue_wait_on(queue, g_fills.shown, value);
 }
 

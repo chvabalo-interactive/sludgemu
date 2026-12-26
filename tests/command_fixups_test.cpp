@@ -25,6 +25,52 @@ static void test_syncs() {
     CHECK(console_flush_needs_barrier(0x00200000));               // idle
 }
 
+static void test_split_and_fill() {
+    const auto direct = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    const auto compute = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    const auto all = D3D12_BARRIER_SYNC_ALL;
+    const auto cs = D3D12_BARRIER_SYNC_COMPUTE_SHADING;
+    const auto ps = D3D12_BARRIER_SYNC_PIXEL_SHADING;
+    const auto split = D3D12_BARRIER_SYNC_SPLIT;
+    CHECK(console_partial_producers(0x00100001, false, compute) == cs);
+    CHECK(console_partial_producers(0x00020000, true, compute) == cs);
+    CHECK(console_partial_producers(0x00500000, false, direct) == (cs | ps));
+    CHECK(console_partial_producers(0x00100000, true, direct) == D3D12_BARRIER_SYNC_VERTEX_SHADING);
+    CHECK(console_partial_producers(0x00104000, false, direct) == all);
+    CHECK(console_partial_producers(0x01000000, true, compute) == all);
+    CHECK(console_partial_producers(0x00020000, true, D3D12_COMMAND_LIST_TYPE_COPY) == all);
+
+    const auto none = D3D12_RESOURCE_FLAG_NONE;
+    const auto enhanced = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+    D3D12_TEXTURE_BARRIER a = {cs, ps, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                               D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+                               D3D12_BARRIER_LAYOUT_GENERIC_READ};
+    a.Subresources.IndexOrFirstMipLevel = UINT32_MAX;
+    D3D12_TEXTURE_BARRIER b = a;
+    const auto prevent_flush = (D3D12_RESOURCE_BARRIER_FLAGS)0x10000;
+    CHECK(console_texture_split(&a, prevent_flush | D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY, false, none));
+    CHECK(console_texture_split(&b, prevent_flush | D3D12_RESOURCE_BARRIER_FLAG_END_ONLY, false, none));
+    CHECK(a.SyncBefore == cs && a.SyncAfter == split && b.SyncBefore == split && b.SyncAfter == ps);
+    CHECK(a.AccessBefore == b.AccessBefore && a.AccessAfter == b.AccessAfter &&
+          a.LayoutBefore == b.LayoutBefore && a.LayoutAfter == b.LayoutAfter &&
+          a.Subresources.IndexOrFirstMipLevel == b.Subresources.IndexOrFirstMipLevel);
+    CHECK(console_texture_split(&a, enhanced, false, none) && a.SyncAfter == split);
+    CHECK(console_texture_split(&b, enhanced, false, none) && b.SyncBefore == split);
+    CHECK(!console_texture_split(&a, enhanced, true, none));
+    CHECK(!console_texture_split(&a, enhanced, false, D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS));
+    CHECK(console_texture_split(&b, enhanced, true, none) && b.SyncBefore == all && b.SyncAfter == ps);
+    a.LayoutBefore = D3D12_BARRIER_LAYOUT_UNDEFINED;
+    CHECK(!console_texture_split(&a, enhanced, false, none));
+
+    ID3D12Resource* window = (ID3D12Resource*)(uintptr_t)1;
+    auto first = console_fill_dependency(window, true);
+    auto next = console_fill_dependency(window, false);
+    CHECK(first.pResource == window && first.SyncBefore == all && first.SyncAfter == D3D12_BARRIER_SYNC_COPY);
+    CHECK(next.pResource == window && next.Offset == 0 && next.Size == UINT64_MAX);
+    CHECK(next.SyncBefore == D3D12_BARRIER_SYNC_COPY && next.SyncAfter == D3D12_BARRIER_SYNC_COPY);
+    CHECK(next.AccessBefore == D3D12_BARRIER_ACCESS_COPY_DEST && next.AccessAfter == D3D12_BARRIER_ACCESS_COPY_SOURCE);
+}
+
 static void test_barrier_texture_state_sync() {
     const D3D12_COMMAND_LIST_TYPE direct = D3D12_COMMAND_LIST_TYPE_DIRECT;
     const D3D12_BARRIER_SYNC copy = D3D12_BARRIER_SYNC_COPY;
@@ -437,6 +483,7 @@ static void test_ready_tail_pool() {
 
 void test_command_fixups() {
     test_syncs();
+    test_split_and_fill();
     test_barrier_scopes();
     test_barrier_texture_state_sync();
     test_clear_flags();

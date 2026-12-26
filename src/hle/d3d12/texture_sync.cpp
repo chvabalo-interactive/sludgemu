@@ -4254,7 +4254,7 @@ static bool compact_validate_pending() {
 // (gpu_queue_follow_tiles) and read the new tiles. Returns the remap submission number. Lock held.
 static u64 compact_execute_pending() {
     ID3D12CommandList* cl = g_sync.compact_pending_list;
-    u64 copy_num = gpu_queue_execute(g_sync.tile_queue, g_sync.tile_slot, 1, &cl);
+    u64 copy_num = gpu_queue_execute(g_sync.tile_queue, g_sync.tile_slot, 1, &cl, GpuListAccess::Texture);
     gpu_list_pool_submitted(&g_sync.compact_lists, g_sync.compact_pending_entry, copy_num);
     for (u32 i = 0; i != g_sync.compact_batch_n; i++) {
         CompactedTex& c = g_sync.compact_batch[i];
@@ -4707,10 +4707,11 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, GpuLi
         if (read_pt) {
             gpu_page_tables_read_begin();
             gpu_page_tables_wait_submitted(queue);
+            // The CPU may rewrite the same tile after handback.
             exec_num = gpu_queue_execute(queue, slot, list_count, cmd_lists);
             gpu_page_tables_read_end();
         } else {
-            exec_num = gpu_queue_execute(queue, slot, list_count, cmd_lists);
+            exec_num = gpu_queue_execute(queue, slot, list_count, cmd_lists, GpuListAccess::Texture);
         }
         *number = exec_num;
         if (recorded)
