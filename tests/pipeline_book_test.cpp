@@ -760,8 +760,7 @@ static void test_recipes() {
     CHECK(n == ARRAY_COUNT(expected) && memcmp(order, expected, sizeof(expected)) == 0);
     done.ids.release();
 
-    // A runtime replay retains live objects, not files: choose only the costliest
-    // reconstructible draws that fit, even if they were recorded much earlier.
+    // All costly reconstructible draws and dispatches, stable within equal costs.
     PipelineBook replay;
     book_init(&replay);
     book_add_signature(&replay, 10, blob, sizeof(blob));
@@ -777,12 +776,12 @@ static void test_recipes() {
     book_merge(&replay, entry(12, 10, 112, BOOK_DISPATCHED, 5000));
     book_merge(&replay, entry(13, 10, 113, 0, 20000)); // never dispatched
     book_merge_recipe(&replay, recipe(14, 10, 114, 214, 28, 750));
-    BookReplay plan[8];
-    CHECK(book_replay_order(&replay, plan, 0) == 0);
-    CHECK(book_replay_order(&replay, plan, 2) == 2 && !plan[0].compute && plan[0].index == 5 &&
-          !plan[1].compute && plan[1].index == 1);
-    CHECK(book_replay_order(&replay, plan, 8) == 6 && plan[2].compute && plan[2].index == 0 &&
-          plan[3].index == 0 && plan[4].index == 4 && plan[5].driver_ms == 750);
+    Array<BookReplay> plan;
+    book_replay_order(&replay, &plan);
+    CHECK(plan.count == 6 && !plan[0].compute && plan[0].index == 5 && !plan[1].compute &&
+          plan[1].index == 1 && plan[2].compute && plan[2].index == 0 && plan[3].index == 0 &&
+          plan[4].index == 4 && plan[5].driver_ms == 750);
+    plan.release();
     book_free(&replay);
 
     // Carried with compute entries: re-encoded whole for a new generation, `keep` checking both programs,

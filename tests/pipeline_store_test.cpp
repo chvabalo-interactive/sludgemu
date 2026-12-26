@@ -388,6 +388,10 @@ void test_pipeline_store() {
         return S_FALSE;
     };
     CHECK(pipeline_store_prefetch(key_a, replay.digest, decline, nullptr) == ReplayResult::Deferred);
+    auto pressure = [](void*, const D3D12_CACHED_PIPELINE_STATE&, ID3D12PipelineState**) -> HRESULT {
+        return E_OUTOFMEMORY;
+    };
+    CHECK(pipeline_store_prefetch(key_a, replay.digest, pressure, nullptr) == ReplayResult::OutOfMemory);
     CHECK(pipeline_store_has(key_a));
     replay.fail_first = true;
     CHECK(pipeline_store_prefetch(key_a, replay.digest, create_counted, &replay) == ReplayResult::Unavailable);
@@ -400,7 +404,7 @@ void test_pipeline_store() {
     HANDLE thread = CreateThread(nullptr, 0, lend_make_worker, &demand, 0, nullptr);
     if (!thread || !pending.entered || !pending.release || WaitForSingleObject(pending.entered, 30000) != WAIT_OBJECT_0)
         abort();
-    CHECK(pipeline_store_prefetch(key_a, replay.digest, create_counted, &replay) == ReplayResult::Unavailable);
+    CHECK(pipeline_store_prefetch(key_a, replay.digest, create_counted, &replay) == ReplayResult::Deferred);
     CHECK(replay.calls == 1);
     SetEvent(pending.release);
     if (WaitForSingleObject(thread, 30000) != WAIT_OBJECT_0)

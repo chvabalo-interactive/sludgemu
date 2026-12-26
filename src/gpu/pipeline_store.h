@@ -131,13 +131,12 @@ HRESULT pipeline_store_make(u64 key, const PipelineDigest& digest,
 
 // The same slow-create threshold for recording, replay selection and retention.
 #define PIPELINE_SLOW_MS 500u
-u32 pipeline_live_capacity();
 bool pipeline_live_has_room();
 // Restrict future admissions if startup reached the process growth budget first.
 void pipeline_store_bound_live(u32 slots);
 // Called by the idle shader sweep, with no shader or submission locks held.
 void pipeline_store_trim_live();
-enum class ReplayResult { Ready, Deferred, Unavailable };
+enum class ReplayResult { Ready, Deferred, OutOfMemory, Unavailable };
 
 // Prepare a previously drawn description before the title creates it. Only a verified
 // matching blob may enter the driver; failure never poisons a later demand build.

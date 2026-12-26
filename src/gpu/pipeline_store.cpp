@@ -807,23 +807,17 @@ static void report_other_description(u64 key, const u64* kept, const PipelineDig
           (unsigned long long)key, names);
 }
 
-// Use the host's compiler working-set budget as the ceiling. Snapshot the plan against
-// total RAM, not transient free memory; admission can defer it while the host is busy.
-static u64 live_budget() {
-    static const u64 budget = []() -> u64 {
-        MEMORYSTATUSEX m = {sizeof(m)};
-        return GlobalMemoryStatusEx(&m) ? shader_schedule_for(0, m.ullTotalPhys).compile_budget : 0;
-    }();
-    return budget;
-}
-
-u32 pipeline_live_capacity() {
-    return (u32)(live_budget() / MiB(1));
-}
-
 static u32 live_room() {
+#ifdef SLUDGE_PIPELINE_STORE_TEST
+    // Exercise live publication independently of other processes on the test host.
+    return pipeline_retention_slots(GiB(1), GiB(8), GiB(4));
+#else
     MEMORYSTATUSEX m = {sizeof(m)};
-    return GlobalMemoryStatusEx(&m) ? pipeline_retention_slots(live_budget(), m.ullAvailPageFile, m.ullAvailPhys) : 0;
+    if (!GlobalMemoryStatusEx(&m))
+        return 0;
+    return pipeline_retention_slots(shader_schedule_for(0, m.ullTotalPhys).compile_budget,
+                                    m.ullAvailPageFile, m.ullAvailPhys);
+#endif
 }
 
 struct LivePso {
@@ -834,6 +828,7 @@ struct LivePso {
     volatile LONG pending;
 };
 static SRWLOCK g_live_lock = SRWLOCK_INIT;
+static u32 g_live_capacity;
 static LivePso* g_live;
 static u32 g_live_count, g_live_cursor;
 static bool g_live_runtime;
@@ -943,18 +938,22 @@ static bool live_pso_insert_locked(u64 key, const u64* parts, ID3D12PipelineStat
                                    u32 ms, u32 room, ID3D12PipelineState** retired) {
     // Helpers do not run the writer or replay. They need single-flight publication, not a
     // growing set of objects that cannot be used by the title's device.
-    if (!g_live) {
-        u32 capacity = pipeline_live_capacity();
-        g_live = (LivePso*)malloc((capacity ? capacity : 1) * sizeof(LivePso));
-        if (!g_live)
-            return false;
-    }
     g_live_runtime |= prefetch || g_writer.limit != 0;
     u32 limit = g_live_runtime ? room : 1;
     if (g_live_bound && limit > g_live_bound)
         limit = g_live_bound;
     if (!limit)
         return false;
+    if (g_live_count == g_live_capacity && g_live_count < limit) {
+        u32 capacity = g_live_capacity ? 2 * g_live_capacity : 1;
+        if (capacity > limit)
+            capacity = limit;
+        LivePso* entries = (LivePso*)realloc(g_live, capacity * sizeof(LivePso));
+        if (!entries)
+            return false;
+        g_live = entries;
+        g_live_capacity = capacity;
+    }
     u32 slot = g_live_count;
     if (slot >= limit) {
         slot = live_victim();
@@ -1097,6 +1096,7 @@ static void live_pso_reset() {
         g_live[i].pso->Release();
     free(g_live);
     g_live = nullptr;
+    g_live_capacity = 0;
     g_live_count = 0;
     g_live_cursor = 0;
     g_live_runtime = false;
@@ -1255,7 +1255,8 @@ ReplayResult pipeline_store_prefetch(u64 key, const PipelineDigest& digest,
     }
     PipelineBuild build;
     ID3D12PipelineState* pso = pipeline_build_begin(&build, digest.parts, true, true);
-    HRESULT hr = S_OK;
+    // An in-flight owner may still fail or lose retention headroom before publication.
+    HRESULT hr = pso || build.parts ? S_OK : S_FALSE;
     if (build.parts) {
         u64 start = prof_now_qpc();
         hr = create(context, {blob, size}, &pso);
@@ -1268,12 +1269,14 @@ ReplayResult pipeline_store_prefetch(u64 key, const PipelineDigest& digest,
         if (us >= 2000000)
             LOG_I("gpu", "pipeline replay %016llx took %llu ms (0x%08lx)", (unsigned long long)key,
                   (unsigned long long)(us / 1000), (unsigned long)hr);
-        if (FAILED(hr))
+        if (FAILED(hr) && hr != E_OUTOFMEMORY)
             LOG_W_ONCE("gpu", "pipeline prefetch refused (0x%08lx); demand will build normally", (unsigned long)hr);
     }
     free(blob);
     if (pso)
         pso->Release();
+    if (hr == E_OUTOFMEMORY)
+        return ReplayResult::OutOfMemory;
     if (hr == S_FALSE)
         return ReplayResult::Deferred;
     return hr == S_OK && pso ? ReplayResult::Ready : ReplayResult::Unavailable;

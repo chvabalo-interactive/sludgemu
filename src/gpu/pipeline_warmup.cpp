@@ -10,6 +10,7 @@
 #include "common/log.h"
 #include "gpu/code_store.h"
 #include "gpu/gpu.h"
+#include "gpu/pipeline_admission.h"
 #include "gpu/pipeline_book.h"
 #include "gpu/pipeline_store.h"
 #include "gpu/shader_cache.h"
@@ -1105,12 +1106,8 @@ static Array<BookReplay> g_replay;
 
 u32 pipeline_replay_remaining() {
     if (!g_replay.data) {
-        u32 capacity = pipeline_live_capacity();
-        if (!capacity)
-            return 0;
-        g_replay.reserve(capacity);
         const PipelineBook* book = pipeline_book_hold();
-        g_replay.count = book_replay_order(book, g_replay.data, capacity);
+        book_replay_order(book, &g_replay);
         pipeline_book_release();
     }
     return g_replay.count;
@@ -1164,6 +1161,9 @@ static ReplayResult pipeline_replay_one(u32 index) {
     shader_binary_free(&pixel);
     shader_binary_free(&first);
     rs->Release();
+    if (result == ReplayResult::OutOfMemory)
+        return g_replay[index].oom_retries++ < PIPELINE_COMPILE_OOM_RETRIES ? ReplayResult::Deferred
+                                                                           : ReplayResult::Unavailable;
     return result;
 }
 

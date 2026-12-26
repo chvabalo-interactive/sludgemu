@@ -190,8 +190,9 @@ struct BookReplay {
     u32 index;
     u32 driver_ms;
     bool compute;
+    u8 oom_retries = 0;
 };
-u32 book_replay_order(const PipelineBook* book, BookReplay* out, u32 capacity);
+void book_replay_order(const PipelineBook* book, Array<BookReplay>* out);
 // The same for the undrawn recipes: indices into `undrawn`. `near_drawn`: only those recorded next to one
 // with a program draws used, the nearest first. Titles create the pipelines of a pass or a material together,
 // so these are the likeliest to be drawn next.

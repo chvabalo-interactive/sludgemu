@@ -637,26 +637,12 @@ u32 book_recipe_warm_order(const PipelineBook* book, const WarmSet* done, u32* o
     return recipe_warm_order(book, book->recipes, done, out);
 }
 
-u32 book_replay_order(const PipelineBook* book, BookReplay* out, u32 capacity) {
-    u32 count = 0;
+void book_replay_order(const PipelineBook* book, Array<BookReplay>* out) {
+    // Limit live objects, not the queue: demand can free slots for later requests.
+    out->clear();
     auto consider = [&](BookReplay item, u64 signature) {
-        if (item.driver_ms < PIPELINE_SLOW_MS ||
-            (count == capacity && (!count || item.driver_ms <= out[count - 1].driver_ms)) ||
-            !book_find_signature(book, signature))
-            return;
-        // Upper bound preserves recording order on ties. The array never grows with the book.
-        u32 lo = 0, hi = count;
-        while (lo < hi) {
-            u32 mid = lo + (hi - lo) / 2;
-            if (out[mid].driver_ms >= item.driver_ms)
-                lo = mid + 1;
-            else
-                hi = mid;
-        }
-        if (count < capacity)
-            count++;
-        memmove(out + lo + 1, out + lo, (count - lo - 1) * sizeof(*out));
-        out[lo] = item;
+        if (item.driver_ms >= PIPELINE_SLOW_MS && book_find_signature(book, signature))
+            out->push(item);
     };
     for (u32 i = 0; i < book->recipes.count; i++) {
         const BookRecipe& r = book->recipes[i];
@@ -668,7 +654,16 @@ u32 book_replay_order(const PipelineBook* book, BookReplay* out, u32 capacity) {
         if (p.program && (p.flags & BOOK_DISPATCHED))
             consider({i, p.driver_ms, true}, p.signature);
     }
-    return count;
+    if (out->count > 1)
+        qsort(out->data, out->count, sizeof(BookReplay), [](const void* a, const void* b) {
+            const auto& x = *(const BookReplay*)a;
+            const auto& y = *(const BookReplay*)b;
+            if (x.driver_ms != y.driver_ms)
+                return x.driver_ms > y.driver_ms ? -1 : 1;
+            if (x.compute != y.compute)
+                return x.compute ? 1 : -1;
+            return (x.index > y.index) - (x.index < y.index);
+        });
 }
 
 #define UNDRAWN_NEAR 16 // places in the order recorded, to either side
