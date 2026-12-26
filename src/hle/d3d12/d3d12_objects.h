@@ -959,7 +959,7 @@ void console_descriptor_sync_written();
 // while the GPU still runs work reading that slot: it finds the old view or the new one, both good. Here the
 // new one is good only once the texture's upload ran, so until then the slot keeps showing the old view. Work
 // submitted since needs the new one: this has `queue` wait until the views of the uploads submitted so far
-// show. Cheap while there are none.
+// show. A null queue publishes the batch without waiting (copy-only submission).
 void console_descriptor_follow_fills(ID3D12CommandQueue* queue);
 // Whether views wait for textures since the last console_descriptor_follow_fills.
 bool console_descriptor_fills_waiting();

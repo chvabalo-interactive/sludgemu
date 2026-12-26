@@ -641,6 +641,8 @@ u32 book_replay_order(const PipelineBook* book, u32* out, u32 capacity) {
     u32 count = 0;
     for (u32 i = 0; i < book->recipes.count; i++) {
         const BookRecipe& r = book->recipes[i];
+        // Reserve live PSOs for multi-second driver stalls (the same threshold
+        // reported by the store). Rect lists require a generated shader not in the recipe.
         if (r.driver_ms < 2000 || !r.programs[0] || r.outputs.rect_list ||
             !book_find_signature(book, r.signature))
             continue;

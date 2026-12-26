@@ -343,10 +343,9 @@ static void drain_wake_uploads(PassFn pass) {
 static void follow_fills(ConsoleCommandQueue* self) {
     if (console_descriptor_fills_waiting() && texture_sync_pending())
         run_uploads_on_tile_queue(false, nullptr, true);
-    // Copies follow texture uploads and mappings, but never read a shader-visible
-    // view. Leave pending view publication to the next queue that can consume it.
-    if (self->type != D3D12_COMMAND_LIST_TYPE_COPY)
-        console_descriptor_follow_fills(self->desktop);
+    // Hand off the heap and record references even in a copy-only stream.
+    // Only queues that can consume shader-visible views need the publication fence.
+    console_descriptor_follow_fills(self->type == D3D12_COMMAND_LIST_TYPE_COPY ? nullptr : self->desktop);
 }
 
 // Publishes target tiles, page tables, and pending texture fills before non-internal lists run.

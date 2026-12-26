@@ -372,11 +372,13 @@ void test_pipeline_store() {
     // Start with no live objects. A mismatched replay must not reach the driver.
     // The exact one survives unrelated inserts until demand uses it.
     pipeline_store_close();
-    pipeline_store_open(driver);
     ConcurrentMake replay = {};
     replay.device = g.device;
     replay.desc = da;
     memcpy(replay.digest.parts, digest_a, sizeof(digest_a));
+    CHECK(!pipeline_store_prefetch(key_a, replay.digest, create_counted, &replay));
+    CHECK(replay.calls == 0);
+    pipeline_store_open(driver);
     replay.digest.parts[0] ^= 1;
     CHECK(!pipeline_store_prefetch(key_a, replay.digest, create_counted, &replay));
     CHECK(replay.calls == 0);

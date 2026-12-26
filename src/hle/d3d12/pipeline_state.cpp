@@ -2142,24 +2142,16 @@ static void prefetch_recipe(u32 index) {
     if (!rs)
         return;
     ShaderBinary first = {}, pixel = {};
-    bool ready = false;
     if (shader_cache_load(r.programs[0], r.code_sizes[0], &first) &&
         (!r.programs[1] || shader_cache_load(r.programs[1], r.code_sizes[1], &pixel))) {
         GraphicsPipelineDesc desc;
         if (graphics_pipeline_describe(r.fixed, r.outputs, (r.flags & RECIPE_MESH) != 0, rs, first,
-                                       r.programs[1] ? &pixel : nullptr, nullptr, &desc)) {
-            ready = graphics_pipeline_prefetch(desc, key);
-        }
+                                       r.programs[1] ? &pixel : nullptr, nullptr, &desc))
+            graphics_pipeline_prefetch(desc, key);
     }
     shader_binary_free(&pixel);
     shader_binary_free(&first);
     rs->Release();
-    if (ready) {
-        static volatile LONG staged;
-        long n = InterlockedIncrement(&staged);
-        if (!(n & (n - 1)))
-            LOG_I("d3d12", "%ld recorded graphics pipelines found live or prepared before demand", n);
-    }
 }
 
 static DWORD WINAPI cold_worker_main(void*) {

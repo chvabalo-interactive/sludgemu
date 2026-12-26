@@ -1111,6 +1111,8 @@ HRESULT pipeline_store_make(u64 key, const PipelineDigest& digest,
 bool pipeline_store_prefetch(u64 key, const PipelineDigest& digest,
                              HRESULT (*create)(void*, const D3D12_CACHED_PIPELINE_STATE&, ID3D12PipelineState**),
                              void* context) {
+    if (!pipeline_store_has(key))
+        return false;
     // Read before claiming: a draw must never queue behind speculative I/O.
     u32 size = 0;
     u64 parts[PIPELINE_DIGEST_PARTS];

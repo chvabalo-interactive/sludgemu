@@ -1390,8 +1390,10 @@ static void record_exec_op_locked(GpuQueueSlot& q, u64 number, u32 count, ID3D12
     q.exec_hist_next++;
 }
 
-u64 gpu_queue_execute(ID3D12CommandQueue* queue, u32 slot, u32 count, ID3D12CommandList* const* lists,
-                      GpuListAccess access) {
+// Both paths publish the writer horizon under the submission lock before handing
+// work to the driver. Zero requests a new number; a reservation already owns one.
+static u64 execute_submission(ID3D12CommandQueue* queue, u32 slot, u64 number, u32 count,
+                              ID3D12CommandList* const* lists, GpuListAccess access) {
     if (slot >= GPU_MAX_QUEUES) {
         if (count)
             queue->ExecuteCommandLists(count, lists);
@@ -1404,7 +1406,8 @@ u64 gpu_queue_execute(ID3D12CommandQueue* queue, u32 slot, u32 count, ID3D12Comm
     if (count && access != GpuListAccess::FenceOnly)
         follow_tiles(q);
     AcquireSRWLockExclusive(&g_submit_lock);
-    u64 number = ++q.submitted;
+    if (!number)
+        number = ++q.submitted;
     q.handing = number;
     if (count && access == GpuListAccess::Title)
         q.pt_writer = number;
@@ -1434,6 +1437,11 @@ u64 gpu_queue_execute(ID3D12CommandQueue* queue, u32 slot, u32 count, ID3D12Comm
             prof_record(PROF_GPU_COLLECT, prof_qpc_to_us(t_col1 - t_col0), retired_before, "gpu", "GpuCollect");
     }
     return number;
+}
+
+u64 gpu_queue_execute(ID3D12CommandQueue* queue, u32 slot, u32 count, ID3D12CommandList* const* lists,
+                      GpuListAccess access) {
+    return execute_submission(queue, slot, 0, count, lists, access);
 }
 
 u64 gpu_queue_reserve(u32 slot) {
@@ -1447,46 +1455,7 @@ u64 gpu_queue_reserve(u32 slot) {
 
 void gpu_queue_execute_reserved(ID3D12CommandQueue* queue, u32 slot, u64 number, u32 count,
                                 ID3D12CommandList* const* lists, GpuListAccess access) {
-    if (slot >= GPU_MAX_QUEUES) {
-        if (count)
-            queue->ExecuteCommandLists(count, lists);
-        return;
-    }
-    bool prof = prof_enabled();
-    GpuQueueSlot& q = g_queues[slot];
-    u64 t_lock0 = prof ? prof_now_qpc() : 0;
-    AcquireSRWLockExclusive(&q.exec_lock);
-    if (count && access != GpuListAccess::FenceOnly)
-        follow_tiles(q);
-    AcquireSRWLockExclusive(&g_submit_lock);
-    q.handing = number;
-    if (count && access == GpuListAccess::Title)
-        q.pt_writer = number;
-    ReleaseSRWLockExclusive(&g_submit_lock);
-    u64 t_lock1 = prof ? prof_now_qpc() : 0;
-    if (count)
-        q.queue->ExecuteCommandLists(count, lists);
-    q.queue->Signal(q.fence, number);
-    u64 t_exec1 = prof ? prof_now_qpc() : 0;
-    AcquireSRWLockExclusive(&g_submit_lock);
-    q.executed = number;
-    record_exec_op_locked(q, number, count, lists);
-    note_tile_submission_locked(slot, number);
-    u32 retired_before = g_retired_count;
-    u64 t_col0 = (prof && retired_before) ? prof_now_qpc() : 0;
-    IUnknown* released[256];
-    u32 rel_count = collect_take_locked(released, ARRAY_COUNT(released));
-    ReleaseSRWLockExclusive(&g_submit_lock);
-    ReleaseSRWLockExclusive(&q.exec_lock);
-    if (rel_count)
-        gpu_release_completed(released, rel_count);
-    u64 t_col1 = t_col0 ? prof_now_qpc() : 0;
-    if (prof) {
-        prof_record(PROF_SUBMIT_LOCK, prof_qpc_to_us(t_lock1 - t_lock0), 0, "gpu", "SubmitLock");
-        prof_record(PROF_D3D_EXEC, prof_qpc_to_us(t_exec1 - t_lock1), count, "gpu", "D3D12Execute");
-        if (t_col0)
-            prof_record(PROF_GPU_COLLECT, prof_qpc_to_us(t_col1 - t_col0), retired_before, "gpu", "GpuCollect");
-    }
+    execute_submission(queue, slot, number, count, lists, access);
 }
 
 u64 gpu_queue_completed(u32 slot) {
