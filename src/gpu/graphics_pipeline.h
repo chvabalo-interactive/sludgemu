@@ -241,6 +241,8 @@ void graphics_pipeline_digest(const GraphicsPipelineDesc& desc, PipelineDigest* 
 // (gpu/pipeline_store.h) under `key` (book_recipe_id; 0: compiled, not kept). `origin` says how.
 HRESULT graphics_pipeline_create(const GraphicsPipelineDesc& desc, u64 key, ID3D12PipelineState** out,
                                  PipelineOrigin* origin);
+// Stage a previous draw's verified driver blob for the first matching description.
+bool graphics_pipeline_prefetch(const GraphicsPipelineDesc& desc, u64 key);
 // The same without the pipeline store: nothing kept is used, nor is what it makes kept.
 HRESULT graphics_pipeline_compile(const GraphicsPipelineDesc& desc, ID3D12PipelineState** out);
 

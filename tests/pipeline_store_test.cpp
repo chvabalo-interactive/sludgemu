@@ -335,6 +335,32 @@ void test_pipeline_store() {
     CHECK(digest_a[0] == pipeline_digest_hash(da.CS.pShaderBytecode, da.CS.BytecodeLength));
     CHECK(digest_a[PIPELINE_DIGEST_SIGNATURE] == pipeline_digest_signature(signature));
     CHECK(!pipeline_store_read_digest(0xDEADull, digest_a));
+    // Start with no live objects. A mismatched replay must not reach the driver.
+    // The exact one survives unrelated inserts until demand uses it.
+    pipeline_store_close();
+    pipeline_store_open(driver);
+    ConcurrentMake replay = {};
+    replay.device = g.device;
+    replay.desc = da;
+    memcpy(replay.digest.parts, digest_a, sizeof(digest_a));
+    replay.digest.parts[0] ^= 1;
+    CHECK(!pipeline_store_prefetch(key_a, replay.digest, create_counted, &replay));
+    CHECK(replay.calls == 0);
+    replay.digest.parts[0] ^= 1;
+    replay.fail_first = true;
+    CHECK(!pipeline_store_prefetch(key_a, replay.digest, create_counted, &replay));
+    CHECK(replay.calls == 1);
+    CHECK(pipeline_store_prefetch(key_a, replay.digest, create_counted, &replay));
+    CHECK(replay.calls == 2);
+    CHECK(make(g.device, db, key_b, &origin) && origin == PIPELINE_COMPILED);
+    ID3D12PipelineState* consumed = nullptr;
+    CHECK(SUCCEEDED(pipeline_store_make(key_a, replay.digest, create_counted, &replay, &consumed, &origin)));
+    CHECK(consumed && replay.calls == 2);
+    if (consumed)
+        consumed->Release();
+    pipeline_store_drop(key_b);
+    pipeline_store_close();
+    pipeline_store_open(driver);
     // The header names its key: patched to b's.
     HANDLE f = CreateFileW(path_a, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
     DWORD size = GetFileSize(f, nullptr), read = 0;

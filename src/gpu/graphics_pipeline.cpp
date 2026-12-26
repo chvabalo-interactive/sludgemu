@@ -707,6 +707,14 @@ HRESULT graphics_pipeline_create(const GraphicsPipelineDesc& desc, u64 key, ID3D
     return hr;
 }
 
+bool graphics_pipeline_prefetch(const GraphicsPipelineDesc& desc, u64 key) {
+    if (desc.mesh ? !g_device2 || g_mesh_cache_refused : !g_device)
+        return false;
+    PipelineDigest digest;
+    graphics_pipeline_digest(desc, &digest);
+    return pipeline_store_prefetch(key, digest, create_described, (void*)&desc);
+}
+
 HRESULT graphics_pipeline_compile(const GraphicsPipelineDesc& desc, ID3D12PipelineState** out) {
     *out = nullptr;
     if (desc.mesh ? !g_device2 : !g_device)

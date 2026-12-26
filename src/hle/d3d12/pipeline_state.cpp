@@ -1438,11 +1438,14 @@ static void variant_arm_stall(PipelineVariant* v) {
     }
 }
 
-static void finish_variant(PipelineVariant* v, ID3D12PipelineState* desktop, ID3D12RootSignature* signature) {
+static void finish_variant(PipelineVariant* v, ID3D12PipelineState* desktop, ID3D12RootSignature* signature,
+                           bool abandoned = false) {
     // A guess no draw came for yet: the pipeline store and the driver keep what it took to make, not this
     // process its memory (most are never drawn with).
     // A speculative failure must not permanently fail a later real draw either.
-    bool let_go = v->guessed;
+    // A draw can clear guessed while a nonblocking admission is being refused.
+    // Publish LET_GO even then: the waiting draw retries through take_guess.
+    bool let_go = abandoned || v->guessed;
     if (let_go && desktop) {
         desktop->Release();
         desktop = nullptr;
@@ -1653,7 +1656,7 @@ static bool pipeline_kept(const ConsolePipelineState* pso, ID3D12RootSignature* 
 // variant still building meanwhile; a lost device is final.
 static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineVariant* v,
                                             ID3D12RootSignature* signature, ID3DBlob* serialized,
-                                            bool urgent) {
+                                            bool urgent, bool* abandoned) {
     // A program recorded flat after this pipeline was created with its branches: the pipeline store may
     // hold the pipeline made from the flat one, under the same key.
     if (pso->compute && pso->programs[0] && warm_log_is_flat(pso->programs[0]->key)) {
@@ -1682,7 +1685,15 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
         bool admitted = attempt > 0 ||
                         ((!kept || !store_loads_fast() || (pso->mesh && !graphics_pipeline_mesh_cached())) &&
                          !small_urgent_graphics);
-        if (admitted) {
+        // Guesses never take the progress slot or queue behind memory admission.
+        // Charge even a stored guess: the driver can recompile a cached mesh shader.
+        if (v->guessed && !v->wanted) {
+            if (!pipeline_compile_try_background(reserve)) {
+                *abandoned = true;
+                return nullptr;
+            }
+            admitted = true;
+        } else if (admitted) {
             u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
             ProfActivityGuard act("PipelineAdmission", key);
             pipeline_compile_begin(reserve, compile_priority, &want);
@@ -1734,7 +1745,7 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
                     LOG_I("d3d12", "compute program %016llx (%u KiB DXIL) %s; built flat for this driver",
                           (unsigned long long)branchy->key, (unsigned)(branchy->binary.dxil_size >> 10),
                           isolated_status_text(iso_status));
-                    return compile_variant(pso, v, signature, serialized, urgent);
+                    return compile_variant(pso, v, signature, serialized, urgent, abandoned);
                 }
                 // A refusal (an error from the driver) is left for the next run to try again: only what
                 // crashes, hangs or runs away with memory is never tried again.
@@ -1855,6 +1866,11 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
             pipeline_compile_end(reserve);
         if (desktop || hr != E_OUTOFMEMORY || FAILED(g_device->GetDeviceRemovedReason()))
             return desktop;
+        if (v->guessed && !v->wanted) {
+            *abandoned = true;
+            LOG_W_ONCE("d3d12", "driver ran out of memory guessing a graphics pipeline; retry on demand");
+            return nullptr;
+        }
         bool final = attempt == PIPELINE_COMPILE_OOM_RETRIES;
         pipeline_compile_out_of_memory(final);
         const char* kind = pso->compute ? "compute" : pso->mesh ? "mesh" : "graphics";
@@ -1932,7 +1948,7 @@ static struct {
     bool ahead_ranked_next; // ranked turn: ranked and FIFO lanes alternate when both are pending
     u32 ahead_active;
     u32 max_ahead;
-    u32 threads;
+    u32 recipes_left; // startup snapshot, newest first; book entries are append-only by index
     ColdGuess guesses[GUESSES_KEPT]; // the latest last
     u32 guess_count;
     volatile long draws_waiting;
@@ -2056,9 +2072,10 @@ static ColdCompileJob* cold_unlink_ahead(const PipelineVariant* v) {
 }
 
 static void run_cold_job_claimed(ColdCompileJob* job) {
+    bool abandoned = false;
     ID3D12PipelineState* desktop =
-        compile_variant(job->pso, job->variant, job->signature, job->serialized, job->urgent);
-    finish_variant(job->variant, desktop, job->signature);
+        compile_variant(job->pso, job->variant, job->signature, job->serialized, job->urgent, &abandoned);
+    finish_variant(job->variant, desktop, job->signature, abandoned);
     if (job->remember && job->variant->state == VARIANT_READY)
         remember_variant(job->pso, job->variant->outputs);
     if (job->count_ahead)
@@ -2096,21 +2113,75 @@ static void cold_compile_wake() {
         WakeAllConditionVariable(&g_cold.ready);
 }
 
-// Whether to make a guess now (the caller holds the lock). The frame's draws are recorded one after another
-// behind the one that waits, while its dispatches' pipelines are made side by side: with all of those first,
-// the draws' would only start after them. So guesses share the threads with them.
+// Do not let neighbors occupy the workers reserved for the draw or queue
+// that is actually waiting. The memory gate separately rejects excess work.
 static bool cold_guess_ready() {
-    u32 most = g_cold.held_head ? g_cold.threads / 2 : g_cold.threads - 2;
-    return g_cold.guess_count && g_cold.draws_waiting && g_cold.ahead_active < most;
+    return g_cold.guess_count && g_cold.draws_waiting && g_cold.ahead_active < g_cold.max_ahead &&
+           !g_cold.held_head && !g_cold.urgent_head && !g_cold.pass_head;
 }
 
 static void build_guess(const ColdGuess& guess);
+
+// Creation may precede the first draw by only milliseconds. During spare
+// driver capacity replay the book's multi-second draws without needing a
+// console PSO. Never borrow book storage across I/O or call into the driver
+// with its lock held. The store compares the complete desktop description.
+static void prefetch_recipe(u32 index) {
+    const PipelineBook* book = pipeline_book_hold();
+    const BookRecipe& entry = book->recipes[index];
+    if (entry.driver_ms < 2000 || !entry.programs[0] || entry.outputs.rect_list) {
+        pipeline_book_release();
+        return;
+    }
+    BookRecipe r = entry;
+    const BookSignature* sig = book_find_signature(book, r.signature);
+    u32 size = sig ? sig->size : 0;
+    void* bytes = size ? malloc(size) : nullptr;
+    if (bytes)
+        memcpy(bytes, book->blobs.data + sig->offset, size);
+    pipeline_book_release();
+    if (!bytes)
+        return;
+
+    u64 key = book_recipe_id(r);
+    ID3D12RootSignature* rs = nullptr;
+    if (book_hash(bytes, size) == r.signature && !warm_log_is_bad(key) && pipeline_store_has(key) &&
+        SUCCEEDED(g_device->CreateRootSignature(0, bytes, size, IID_PPV_ARGS(&rs))))
+        pipeline_note_signature(rs, bytes, size);
+    free(bytes);
+    if (!rs)
+        return;
+    ShaderBinary first = {}, pixel = {};
+    bool ready = false;
+    if (shader_cache_load(r.programs[0], r.code_sizes[0], &first) &&
+        (!r.programs[1] || shader_cache_load(r.programs[1], r.code_sizes[1], &pixel))) {
+        GraphicsPipelineDesc desc;
+        if (graphics_pipeline_describe(r.fixed, r.outputs, (r.flags & RECIPE_MESH) != 0, rs, first,
+                                       r.programs[1] ? &pixel : nullptr, nullptr, &desc)) {
+            u64 reserve = pipeline_compile_reserve(false, first.dxil_size + pixel.dxil_size);
+            if (pipeline_compile_try_background(reserve)) {
+                ready = graphics_pipeline_prefetch(desc, key);
+                pipeline_compile_end(reserve);
+            }
+        }
+    }
+    shader_binary_free(&pixel);
+    shader_binary_free(&first);
+    rs->Release();
+    if (ready) {
+        static volatile LONG staged;
+        long n = InterlockedIncrement(&staged);
+        if (!(n & (n - 1)))
+            LOG_I("d3d12", "%ld recorded graphics pipelines found live or prepared before demand", n);
+    }
+}
 
 static DWORD WINAPI cold_worker_main(void*) {
     thread_opt_out_eco_qos();
     for (;;) {
         ColdCompileJob* job = nullptr;
         ColdGuess guess = {};
+        u32 recipe = 0;
         bool is_ahead = false;
         AcquireSRWLockExclusive(&g_cold.lock);
         for (;;) {
@@ -2136,7 +2207,15 @@ static DWORD WINAPI cold_worker_main(void*) {
                 is_ahead = true;
                 break;
             }
-            DWORD wait_ms = (cold_ahead_pending() && g_cold.ahead_active < g_cold.max_ahead) ? 250 : INFINITE;
+            if (g_cold.recipes_left && g_cold.ahead_active < g_cold.max_ahead &&
+                !shader_translation_stall_active()) {
+                recipe = g_cold.recipes_left--;
+                g_cold.ahead_active++;
+                is_ahead = true;
+                break;
+            }
+            bool pending = g_cold.recipes_left || cold_ahead_pending();
+            DWORD wait_ms = (pending && g_cold.ahead_active < g_cold.max_ahead) ? 250 : INFINITE;
             SleepConditionVariableSRW(&g_cold.ready, &g_cold.lock, wait_ms, 0);
         }
         bool more = g_cold.held_head || g_cold.urgent_head || cold_ahead_ready() || cold_guess_ready();
@@ -2146,6 +2225,8 @@ static DWORD WINAPI cold_worker_main(void*) {
 
         if (job)
             run_cold_job(job);
+        else if (recipe)
+            prefetch_recipe(recipe - 1);
         else
             build_guess(guess);
 
@@ -2167,7 +2248,9 @@ static void cold_compile_init() {
     ShaderSchedule schedule = shader_programs_schedule();
     u32 threads = schedule.workers < 4 ? 4 : schedule.workers;
     g_cold.max_ahead = schedule.background;
-    g_cold.threads = threads;
+    const PipelineBook* book = pipeline_book_hold();
+    g_cold.recipes_left = book->recipes.count;
+    pipeline_book_release();
     u32 made = 0;
     for (u32 i = 0; i < threads; i++) {
         DWORD tid = 0;
@@ -2341,8 +2424,9 @@ static void build_variant(ConsolePipelineState* pso, PipelineVariant* v, bool ur
         }
         free(cjob);
     }
-    ID3D12PipelineState* desktop = compile_variant(pso, v, signature, serialized, urgent);
-    finish_variant(v, desktop, signature);
+    bool abandoned = false;
+    ID3D12PipelineState* desktop = compile_variant(pso, v, signature, serialized, urgent, &abandoned);
+    finish_variant(v, desktop, signature, abandoned);
     if (remember && v->state == VARIANT_READY)
         remember_variant(pso, v->outputs);
     if (count_ahead)

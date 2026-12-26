@@ -66,5 +66,8 @@ void test_pipeline_admission() {
     // The gate: begin and end balance, and a lone compile is never held back.
     pipeline_compile_begin(reserve, nullptr, nullptr);
     pipeline_compile_end(reserve);
+    // A speculative request must not inherit the unconditional progress slot
+    // even if no compiler is running. This exceeds physical RAM on Windows.
+    CHECK(!pipeline_compile_try_background(UINT64_MAX - PIPELINE_COMPILE_FLOOR));
     printf("pipeline admission: decisions as specified\n");
 }

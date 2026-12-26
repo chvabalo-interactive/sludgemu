@@ -99,6 +99,12 @@ HRESULT pipeline_store_make(u64 key, const PipelineDigest& digest,
                                               ID3D12PipelineState** out),
                             void* context, ID3D12PipelineState** out, PipelineOrigin* origin);
 
+// Prepare a previously drawn description before the title creates it. Only a verified
+// matching blob may enter the driver; failure never poisons a later demand build.
+bool pipeline_store_prefetch(u64 key, const PipelineDigest& digest,
+                             HRESULT (*create)(void*, const D3D12_CACHED_PIPELINE_STATE&, ID3D12PipelineState**),
+                             void* context);
+
 // A compute pipeline made through the store (`desc.CachedPSO` is set by this). A cached-only request
 // returns PIPELINE_E_CACHE_MISS rather than entering the driver without a blob.
 #define PIPELINE_E_CACHE_MISS ((HRESULT)0xE0534C45L)

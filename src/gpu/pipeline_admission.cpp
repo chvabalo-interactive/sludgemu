@@ -94,6 +94,21 @@ static BOOL CALLBACK alloc_tls(PINIT_ONCE, void*, void**) {
     return TRUE;
 }
 
+bool pipeline_compile_try_background(u64 reserve) {
+    InitOnceExecuteOnce(&g_tls_once, alloc_tls, nullptr, nullptr);
+    AcquireSRWLockExclusive(&g_lock);
+    bool fits = !g_wanted_waiting &&
+                pipeline_compile_fits(available_memory(true), g_reserved, reserve, COMPILE_AHEAD);
+    if (fits) {
+        g_running++;
+        g_reserved += reserve;
+    }
+    ReleaseSRWLockExclusive(&g_lock);
+    if (fits && g_held_tls != TLS_OUT_OF_INDEXES)
+        TlsSetValue(g_held_tls, nullptr);
+    return fits;
+}
+
 void pipeline_compile_begin(u64 reserve, u32 (*priority)(void* context, u64* rank), void* context) {
     InitOnceExecuteOnce(&g_tls_once, alloc_tls, nullptr, nullptr);
     bool deferred = false, counted = false;
