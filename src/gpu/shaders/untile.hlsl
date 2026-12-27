@@ -104,13 +104,15 @@ ByteAddressBuffer src : register(t0);
 
 uint pattern_bits(uint first, uint count, uint v) {
     uint r = 0;
-    for (uint bit = 0; bit < count && (v >> bit) != 0; bit++) {
-        if ((v >> bit) & 1) {
-            uint i = first + bit;
-            r ^= (p.bits[i >> 3][(i >> 1) & 3] >> ((i & 1) * 16)) & 0xffff;
-        }
+    // Each axis starts and ends on a packed pair. Keep the two XOR reductions in
+    // separate halves until the end, with constant root indices and no per-lane loop exit.
+    [unroll] for (uint bit = 0; bit < count; bit += 2) {
+        uint pair = (first + bit) >> 1;
+        uint mask = ((v >> bit) & 1) ? 0x0000ffffu : 0;
+        mask |= ((v >> (bit + 1)) & 1) ? 0xffff0000u : 0;
+        r ^= p.bits[pair >> 2][pair & 3] & mask;
     }
-    return r;
+    return (r ^ (r >> 16)) & 0xffff;
 }
 
 uint element_address(uint x, uint y, uint z) {
@@ -119,8 +121,9 @@ uint element_address(uint x, uint y, uint z) {
     uint sx = p.shifts & 31, sy = (p.shifts >> 5) & 31, sz = (p.shifts >> 10) & 31, sb = (p.shifts >> 15) & 31;
     uint tx = p.tail & 1023, ty = (p.tail >> 10) & 1023, tz = p.tail >> 20;
     uint block = (y >> sy) * p.row_blocks + (x >> sx);
-    uint in_block = pattern_bits(0, 14, x + tx) ^ pattern_bits(14, 14, y + ty) ^ pattern_bits(28, 12, z + tz) ^
-                    p.block_xor;
+    uint in_block = pattern_bits(0, 14, x + tx) ^ pattern_bits(14, 14, y + ty) ^ p.block_xor;
+    [branch] if (z + tz != 0)
+        in_block ^= pattern_bits(28, 12, z + tz);
     uint rotation = ((z >> sz) * (p.slice_rotation & 0xffff)) & (p.slice_rotation >> 16);
     return p.base + (z >> sz) * p.slice_stride + (block << sb) + ((in_block << p.element_shift) ^ rotation);
 }

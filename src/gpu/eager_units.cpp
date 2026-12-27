@@ -1,6 +1,8 @@
 #include "gpu/eager_units.h"
 #include "gpu/pix_events.h"
 
+#include <bit>
+#include <intrin.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -31,7 +33,8 @@ static_assert(SHADER_EAGER_SUMMARY_OFFSET == 1056768 && SHADER_EAGER_BITS_OFFSET
 static_assert(LIVE_SLOTS <= SHADER_EAGER_SLOTS, "live slots are slots the tables can name");
 
 #define INFO_BYTES       (LIVE_SLOTS * 4u) // cs_flush's t0: a dword per slot, non-zero while it is live
-#define SYNC_ENTRY_BYTES 8u // cs_sync's t0: the slot, the 4 KiB to sync and (high half) to fill, a bit each
+// One cs_sync group per selected 4 KiB, packed as slot:27, fill:1, part:4.
+static_assert(LIVE_SLOTS * 16 <= D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION);
 
 #define GRANULE_ENTRIES (SHADER_DIRECTORY_GRANULES + 1)
 #define BLOCK_ENTRIES   (SHADER_DIRECTORY_BLOCK_BYTES / 4)
@@ -420,14 +423,16 @@ bool gpu_eager_record(ID3D12GraphicsCommandList* list, GpuRing* staging) {
     AcquireSRWLockExclusive(&g_eager.lock);
     settle_slots();
     // Syncs of slots removed since they were asked for are dropped.
-    u32 syncs = 0, seeds = 0;
+    u32 syncs = 0, groups = 0, seeds = 0;
     for (u32 i = 0; i < g_eager.sync_count; i++) {
         u32 slot = g_eager.syncs[i];
         g_eager.synced[slot] = false;
-        if (g_eager.slots[slot].page)
+        Slot& s = g_eager.slots[slot];
+        if (s.page) {
             g_eager.syncs[syncs++] = slot;
-        else
-            g_eager.slots[slot].parts = g_eager.slots[slot].fills = 0;
+            groups += std::popcount((u32)s.parts | s.fills);
+        } else
+            s.parts = s.fills = 0;
     }
     for (u32 s = 0; s < g_eager.high; s++)
         seeds += g_eager.slots[s].seed != nullptr;
@@ -436,7 +441,7 @@ bool gpu_eager_record(ID3D12GraphicsCommandList* list, GpuRing* staging) {
     for (u32 b = 1; b < g_eager.block_count; b++)
         for (u32 c = 0; c < CHUNKS; c++)
             bytes += (g_eager.dirty[b] >> c & 1) ? CHUNK_ENTRIES * 4 : 0;
-    bytes = ALIGN_UP(bytes, 256) + (u64)syncs * SYNC_ENTRY_BYTES;
+    bytes = ALIGN_UP(bytes, 256) + groups * sizeof(u32);
     bool any = bytes > 0 || g_eager.clear_count;
     u64 at = 0;
     if (!any || !gpu_ring_alloc(staging, bytes ? bytes : 256, 256, &at)) {
@@ -513,10 +518,15 @@ bool gpu_eager_record(ID3D12GraphicsCommandList* list, GpuRing* staging) {
     if (syncs) {
         u64 entries = ALIGN_UP(pos, 256);
         u32* e = (u32*)(staging->mapped + entries);
-        for (u32 i = 0; i < syncs; i++, e += 2) {
-            Slot& slot = g_eager.slots[g_eager.syncs[i]];
-            e[0] = g_eager.syncs[i];
-            e[1] = slot.parts | (u32)slot.fills << 16;
+        for (u32 i = 0; i < syncs; i++) {
+            u32 index = g_eager.syncs[i];
+            Slot& slot = g_eager.slots[index];
+            // A fill supersedes a merge of the same part; never give two groups the same dword.
+            for (u32 parts = slot.parts | slot.fills; parts; parts &= parts - 1) {
+                unsigned long part;
+                _BitScanForward(&part, parts);
+                *e++ = (index << 5) | (((slot.fills >> part) & 1u) << 4) | part;
+            }
             slot.parts = 0;
             slot.fills = 0;
         }
@@ -531,7 +541,7 @@ bool gpu_eager_record(ID3D12GraphicsCommandList* list, GpuRing* staging) {
         l7->SetComputeRootShaderResourceView(ROOT_LIST, staging->buffer->GetGPUVirtualAddress() + entries);
         l7->SetComputeRootUnorderedAccessView(ROOT_EAGER, g_eager.eager_address);
         l7->SetComputeRootUnorderedAccessView(ROOT_SNAPSHOTS, g_eager.snapshots_address);
-        l7->Dispatch(syncs, 1, 1);
+        l7->Dispatch(groups, 1, 1);
         g_eager.stats.merges += syncs;
     }
     g_eager.sync_count = 0;
@@ -567,9 +577,9 @@ bool gpu_eager_record_flush(ID3D12GraphicsCommandList7* list) {
     return true;
 }
 
-// Dwords a thread group of cs_mark notes, and the most one pass notes (larger writes go untracked).
-#define MARK_GROUP_DWORDS 256u
-#define MARK_MAX_BYTES    ((u64)65535 * MARK_GROUP_DWORDS * 4)
+// Keep the existing cutoff for untracked writes. Each cs_mark thread owns one bitmap word.
+#define MARK_MAX_BYTES   ((u64)65535 * 1024)
+#define MARK_GROUP_WORDS 64u
 
 bool gpu_eager_record_mark(ID3D12GraphicsCommandList7* list, u64 address, u64 bytes) {
     if (!g_eager.ready || !bytes || bytes > MARK_MAX_BYTES)
@@ -583,8 +593,8 @@ bool gpu_eager_record_mark(ID3D12GraphicsCommandList7* list, u64 address, u64 by
     u32 constants[3] = {(u32)address, (u32)(address >> 32), (u32)bytes};
     list->SetComputeRoot32BitConstants(MARK_PARAMS, 3, constants, 0);
     list->SetComputeRootUnorderedAccessView(MARK_EAGER, g_eager.eager_address);
-    u64 dwords = ((address & 3) + bytes + 3) / 4;
-    list->Dispatch((u32)((dwords + MARK_GROUP_DWORDS - 1) / MARK_GROUP_DWORDS), 1, 1);
+    u64 words = ((address & 127) + bytes + 127) / 128;
+    list->Dispatch((u32)((words + MARK_GROUP_WORDS - 1) / MARK_GROUP_WORDS), 1, 1);
     return true;
 }
 

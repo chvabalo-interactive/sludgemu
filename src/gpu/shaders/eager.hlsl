@@ -11,14 +11,14 @@
 // cs_flush: each group takes a stripe of live slots' summaries, then visits only the dirty slots. For
 // each 4 KiB the summary names it takes the bits and copies the dwords they name from the tile to title
 // memory and the slot's snapshot (u2).
-// cs_sync (a group per entry of t0: the slot, then the 4 KiB to sync, a bit each): the slot's snapshot
+// cs_sync (one group per selected 4 KiB, not a serial loop per slot): the slot's snapshot
 // holds what the tile and title memory last agreed on. A dword of title memory that differs from it was
 // written by the CPU since: it goes to the tile. A dword of the tile that differs from it was written by GPU
 // work (one that noted nothing, or whose flush hasn't run yet): it goes to title memory. Either way the
 // snapshot takes the new value. GPU work running meanwhile on other queues (the page tables' queue doesn't
 // wait for it) loses nothing: a dword it writes later than the pass reads it still differs from the
-// snapshot. A dword both wrote is the CPU's (the title raced its own GPU work there). The 4 KiB in the
-// entry's high half just joined the unit's reach: no GPU work wrote them, and the tile and the snapshot
+// snapshot. A dword both wrote is the CPU's (the title raced its own GPU work there). Parts marked for
+// fill just joined the unit's reach: no GPU work wrote them, and the tile and the snapshot
 // hold nothing of them, so title memory goes to both as it is.
 
 // cs_mark (written by copies and other non-shader writes): notes the dwords of [a + b << 32, + c bytes)
@@ -118,44 +118,42 @@ void cs_flush(uint t : SV_GroupIndex, uint3 group : SV_GroupID) {
 [RootSignature(PASS_SIGNATURE)]
 [numthreads(256, 1, 1)]
 void cs_sync(uint t : SV_GroupIndex, uint3 group : SV_GroupID) {
-    uint2 entry = list.Load2(group.x * 8);
-    uint slot = entry.x;
-    uint fills = entry.y >> 16;
+    uint entry = list.Load(group.x * 4);
+    uint slot = entry >> 5;
+    uint at = (entry & 15) * 4096 + t * 16;
+    uint snap = slot * SNAPSHOT_BYTES + at;
     RWByteAddressBuffer tile = ResourceDescriptorHeap[slot * 2];
     RWByteAddressBuffer mem = ResourceDescriptorHeap[slot * 2 + 1];
-    for (uint parts = (entry.y | fills) & 0xFFFF; parts != 0; parts &= parts - 1) {
-        uint part = firstbitlow(parts);
-        uint at = part * 4096 + t * 16;
-        uint snap = slot * SNAPSHOT_BYTES + at;
-        uint4 mv = mem.Load4(at);
-        if ((fills >> part) & 1) {
-            tile.Store4(at, mv);
-            snapshots.Store4(snap, mv);
-            continue;
-        }
-        uint4 s = snapshots.Load4(snap);
-        uint4 tv = tile.Load4(at);
-        [unroll] for (uint k = 0; k < 4; k++) {
-            if (mv[k] != s[k]) {
-                tile.Store(at + k * 4, mv[k]);
-                snapshots.Store(snap + k * 4, mv[k]);
-            } else if (tv[k] != s[k]) {
-                mem.Store(at + k * 4, tv[k]);
-                snapshots.Store(snap + k * 4, tv[k]);
-            }
+    uint4 mv = mem.Load4(at);
+    if (entry & 16) {
+        tile.Store4(at, mv);
+        snapshots.Store4(snap, mv);
+        return;
+    }
+    uint4 s = snapshots.Load4(snap);
+    uint4 tv = tile.Load4(at);
+    [unroll] for (uint k = 0; k < 4; k++) {
+        if (mv[k] != s[k]) {
+            tile.Store(at + k * 4, mv[k]);
+            snapshots.Store(snap + k * 4, mv[k]);
+        } else if (tv[k] != s[k]) {
+            mem.Store(at + k * 4, tv[k]);
+            snapshots.Store(snap + k * 4, tv[k]);
         }
     }
 }
 
 [RootSignature(MARK_SIGNATURE)]
-[numthreads(256, 1, 1)]
+[numthreads(64, 1, 1)]
 void cs_mark(uint3 id : SV_DispatchThreadID) {
-    uint first = p.a >> 2;
-    uint dwords = (((p.a & 3) + p.c + 3) >> 2);
-    if (id.x >= dwords)
+    // Each aligned 128-byte span lies in one page and one summary part. Claim its written
+    // dwords with one OR instead of contending on the same pair of atomics up to 32 times.
+    uint first = p.a & 127;
+    uint last = first + p.c - 1;
+    if (id.x > (last >> 7))
         return;
-    uint lo = (first + id.x) << 2;
-    uint hi = p.b + (lo < (p.a & ~3u) ? 1u : 0u); // carried when the low half wrapped
+    uint lo = (p.a & ~127u) + (id.x << 7);
+    uint hi = p.b + (lo < (p.a & ~127u) ? 1u : 0u);
     uint granule = hi < 256 ? ((hi << 1) | (lo >> 31)) : 512;
     uint block = eager.Load(EAGER_GRANULES + granule * 4);
     uint entry = eager.Load(EAGER_BLOCKS + block * EAGER_BLOCK_BYTES + ((lo >> 14) & 0x1FFFC));
@@ -163,6 +161,9 @@ void cs_mark(uint3 id : SV_DispatchThreadID) {
         return;
     uint slot = entry - 1;
     uint in_page = lo & 0xFFFF;
-    eager.InterlockedOr(EAGER_BITS + slot * EAGER_SLOT_BITS + (in_page >> 7) * 4, 1u << ((in_page >> 2) & 31));
+    uint bits = id.x == 0 ? 0xFFFFFFFFu << (first >> 2) : 0xFFFFFFFFu;
+    if (id.x == (last >> 7))
+        bits &= 0xFFFFFFFFu >> (31 - ((last >> 2) & 31));
+    eager.InterlockedOr(EAGER_BITS + slot * EAGER_SLOT_BITS + (in_page >> 7) * 4, bits);
     eager.InterlockedOr(EAGER_SUMMARY + slot * 4, 1u << (in_page >> 12));
 }

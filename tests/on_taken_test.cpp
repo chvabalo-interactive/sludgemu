@@ -2489,6 +2489,8 @@ static void run_partial_reach(ID3D12Device* device, ID3D12CommandQueue* queue, u
         FATAL("cannot record eager replay");
     CHECK(SUCCEEDED(flush->Reset(replay.allocator, nullptr)));
     CHECK(gpu_eager_record_mark(flush, (u64)wpage + 2 * PART + 124, 8));
+    // Unaligned endpoints include their dwords, with a complete bitmap word between them.
+    CHECK(gpu_eager_record_mark(flush, (u64)wpage + 2 * PART + 255, 130));
     CHECK(gpu_eager_record_flush(flush));
     CHECK(SUCCEEDED(flush->Close()));
     flush->Release();
@@ -2522,13 +2524,19 @@ static void run_partial_reach(ID3D12Device* device, ID3D12CommandQueue* queue, u
 
     volatile u32* pair = (volatile u32*)(wpage + 2 * PART + 124);
     u32 before = pair[-1], after = pair[2];
+    volatile u32* span = (volatile u32*)(wpage + 2 * PART + 252);
+    u32 left = span[-1], right = span[34];
     const u32 values[] = {0xABCD1234u, 0x1234ABCDu};
     for (u32 value : values) {
         gpu_fill(device, allocator, list, queue, slot, w, wpage_offset, 2 * PART + 120, value, 16);
+        gpu_fill(device, allocator, list, queue, slot, w, wpage_offset, 2 * PART + 248, value, 144);
         ID3D12CommandList* lists[] = {replay.list};
         gpu_queue_wait(slot, gpu_queue_execute(queue, slot, 1, lists));
         CHECK(pair[0] == value && pair[1] == value);
         CHECK(pair[-1] == before && pair[2] == after);
+        for (u32 i = 0; i < 34; i++)
+            CHECK(span[i] == value);
+        CHECK(span[-1] == left && span[34] == right);
     }
     free_recorder(&replay);
 
