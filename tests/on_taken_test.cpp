@@ -2481,6 +2481,18 @@ static void run_partial_reach(ID3D12Device* device, ID3D12CommandQueue* queue, u
         readback->Release();
         return;
     }
+    // Record before promotion. Replaying this list must find the current slot, not the set of slots
+    // live at recording time. The marked pair straddles a bitmap word; its neighbours stay untouched.
+    Recorder replay = {};
+    ID3D12GraphicsCommandList7* flush = nullptr;
+    if (!make_recorder(device, &replay) || FAILED(replay.list->QueryInterface(IID_PPV_ARGS(&flush))))
+        FATAL("cannot record eager replay");
+    CHECK(SUCCEEDED(flush->Reset(replay.allocator, nullptr)));
+    CHECK(gpu_eager_record_mark(flush, (u64)wpage + 2 * PART + 124, 8));
+    CHECK(gpu_eager_record_flush(flush));
+    CHECK(SUCCEEDED(flush->Close()));
+    flush->Release();
+
     EagerStats stats = {};
     gpu_eager_stats(&stats);
     for (u32 round = 0; round < 3; round++) {
@@ -2491,6 +2503,7 @@ static void run_partial_reach(ID3D12Device* device, ID3D12CommandQueue* queue, u
     gpu_eager_stats(&stats);
     CHECK(stats.added == 1 && stats.live == 1);
     if (stats.live != 1) {
+        free_recorder(&replay);
         readback->Release();
         return;
     }
@@ -2506,6 +2519,18 @@ static void run_partial_reach(ID3D12Device* device, ID3D12CommandQueue* queue, u
     read_tile(allocator, list, queue, slot, readback, w, wpage_offset);
     CHECK(watch_faults() == faults + 1);
     CHECK(tile_dword(readback, 2 * PART + 32) == 0x22222222u);
+
+    volatile u32* pair = (volatile u32*)(wpage + 2 * PART + 124);
+    u32 before = pair[-1], after = pair[2];
+    const u32 values[] = {0xABCD1234u, 0x1234ABCDu};
+    for (u32 value : values) {
+        gpu_fill(device, allocator, list, queue, slot, w, wpage_offset, 2 * PART + 120, value, 16);
+        ID3D12CommandList* lists[] = {replay.list};
+        gpu_queue_wait(slot, gpu_queue_execute(queue, slot, 1, lists));
+        CHECK(pair[0] == value && pair[1] == value);
+        CHECK(pair[-1] == before && pair[2] == after);
+    }
+    free_recorder(&replay);
 
     // Part 9's tile now holds bytes title memory and the snapshot don't (as a tile may outside its reach). A
     // view adds part 9: it is filled from title memory, which keeps what the CPU wrote there.
@@ -3144,6 +3169,29 @@ static void test_upload_retirement(ID3D12Device* device, ID3D12CommandQueue* que
     CHECK(on_taken_test_upload_holds() == 0);
     CHECK(gpu_queue_completed(slot) < held);
     gpu_queue_execute_reserved(queue, slot, held, 0, nullptr);
+
+    // Independent work passes an unfinished upload without consuming its dependency. Replaying
+    // the same list as a texture consumer must still wait for that producer.
+    Recorder rec = {};
+    if (!make_recorder(device, &rec))
+        FATAL("cannot record tile dependency test");
+    gpu_queue_follow_tiles(slot);
+    CHECK(SUCCEEDED(tiles->Wait(gate, 3)));
+    gpu_queue_execute(tiles, tile_slot, 0, nullptr);
+    ID3D12CommandList* lists[] = {rec.list};
+    GpuRetirePoint consumer = {};
+    consumer.generation[slot] = gpu_queue_generation(slot);
+    consumer.after[slot] = gpu_queue_execute(queue, slot, 1, lists, GpuListAccess::Independent);
+    bool passed = gpu_retire_point_wait(consumer, GetTickCount64() + WAIT_MS) == GpuWaitResult::Complete;
+    CHECK(passed);
+    if (passed) {
+        consumer.after[slot] = gpu_queue_reserve(slot);
+        gpu_queue_execute_reserved(queue, slot, consumer.after[slot], 1, lists, GpuListAccess::Texture);
+        CHECK(gpu_retire_point_wait(consumer, GetTickCount64() + WAIT_MS) == GpuWaitResult::Timeout);
+    }
+    CHECK(SUCCEEDED(gate->Signal(3)));
+    gpu_queue_wait(slot, consumer.after[slot]);
+    free_recorder(&rec);
     gate->Release();
 }
 

@@ -104,9 +104,9 @@ void gpu_queue_unregister(u32 slot);
 bool gpu_clock_calibration(u64* gpu, u64* gpu_frequency, u64* cpu);
 u64 gpu_queue_submitted(u32 slot); // returns the submission's number
 // Unknown, mixed and translated-page reads retain the full handoff dependency.
-// Texture work uses independent resources only. Fence-only lists touch
-// coherent memory and do not consume texture mappings.
-enum class GpuListAccess { Title, Texture, FenceOnly };
+// Texture work follows tile mappings and uploads but doesn't write translated pages.
+// Independent work (coherent fence writes, whole display targets) consumes neither.
+enum class GpuListAccess { Title, Texture, Independent };
 // Executes `lists` (none: a submission of nothing) on `queue`, registered in `slot`, and counts the
 // submission before the driver call, so a retire point or handed point taken meanwhile includes it.
 // Returns the submission's number (0 for a queue without a slot, whose work runs uncounted).

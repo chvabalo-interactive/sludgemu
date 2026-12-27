@@ -387,7 +387,7 @@ static void submit_tiles_and_pt(ConsoleCommandQueue* self, bool* pt_synced, u64 
 // A copy queue's fence list only writes the coherent fence. Other queues also
 // flush eager pages, so keep them in the conservative class.
 static GpuListAccess list_access(const ConsoleCommandQueue* self, bool internal) {
-    return internal && self->type == D3D12_COMMAND_LIST_TYPE_COPY ? GpuListAccess::FenceOnly
+    return internal && self->type == D3D12_COMMAND_LIST_TYPE_COPY ? GpuListAccess::Independent
                                                                  : GpuListAccess::Title;
 }
 
@@ -1496,6 +1496,11 @@ HRESULT WINAPI queue_present_x(ConsoleCommandQueue* self, UINT plane_count, cons
             LOG_W_ONCE("present", "plane color space %d is shown as SDR", in.color_space);
         u64 offset;
         out[i].texture = console_resource_desktop(in.resources[0], &offset, GPU_READ);
+        // Classify the materialized backing, not the view. Keep the decision with the retained
+        // desktop texture through backlog and presentation; the console wrapper may die meanwhile.
+        const ConsoleResource* backing = console_resource_backing(in.resources[0]);
+        out[i].independent = backing->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
+                             !texture_sync_tracks(backing->desc) && !backing->target;
         if (in.source_rects)
             out[i].source = in.source_rects[0];
         static const f32 k_full[4] = {0.0f, 0.0f, 1.0f, 1.0f};

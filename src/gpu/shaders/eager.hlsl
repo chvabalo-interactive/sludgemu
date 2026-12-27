@@ -8,9 +8,9 @@
 // title memory, through a window (at 2 * slot + 1). The passes reach them through the heap directly, so
 // one dispatch serves every slot.
 //
-// cs_flush (a group per slot): a slot that is live (t0, a dword per slot) takes its summary, then the bits
-// of each 4 KiB the summary names, and copies the dwords they name from the tile to title memory and the
-// slot's snapshot (u2).
+// cs_flush: each group takes a stripe of live slots' summaries, then visits only the dirty slots. For
+// each 4 KiB the summary names it takes the bits and copies the dwords they name from the tile to title
+// memory and the slot's snapshot (u2).
 // cs_sync (a group per entry of t0: the slot, then the 4 KiB to sync, a bit each): the slot's snapshot
 // holds what the tile and title memory last agreed on. A dword of title memory that differs from it was
 // written by the CPU since: it goes to the tile. A dword of the tile that differs from it was written by GPU
@@ -37,7 +37,7 @@
 #endif
 
 struct Params {
-    uint a; // cs_mark: address, low half
+    uint a; // cs_mark: address, low half; cs_flush: group count (stride between slots)
     uint b; // cs_mark: high half
     uint c; // cs_mark: bytes
 };
@@ -47,23 +47,9 @@ ByteAddressBuffer list : register(t0); // cs_flush: a dword per slot, non-zero w
 RWByteAddressBuffer eager : register(u1);
 RWByteAddressBuffer snapshots : register(u2); // SNAPSHOT_BYTES per slot
 
-groupshared uint g_summary;
 groupshared uint g_words[32];
 
-[RootSignature(PASS_SIGNATURE)]
-[numthreads(256, 1, 1)]
-void cs_flush(uint t : SV_GroupIndex, uint3 group : SV_GroupID) {
-    uint slot = group.x;
-    if (t == 0) {
-        uint summary = 0;
-        if (list.Load(slot * 4) != 0)
-            eager.InterlockedExchange(EAGER_SUMMARY + slot * 4, 0, summary);
-        g_summary = summary;
-    }
-    GroupMemoryBarrierWithGroupSync();
-    uint summary = g_summary;
-    if (summary == 0)
-        return;
+void flush_slot(uint t, uint slot, uint summary) {
     RWByteAddressBuffer tile = ResourceDescriptorHeap[slot * 2];
     RWByteAddressBuffer mem = ResourceDescriptorHeap[slot * 2 + 1];
     while (summary != 0) {
@@ -98,6 +84,34 @@ void cs_flush(uint t : SV_GroupIndex, uint3 group : SV_GroupID) {
                 }
             }
         }
+    }
+}
+
+groupshared uint g_active;
+groupshared uint g_summaries[32];
+
+[RootSignature(PASS_SIGNATURE)]
+[numthreads(256, 1, 1)]
+void cs_flush(uint t : SV_GroupIndex, uint3 group : SV_GroupID) {
+    if (t == 0)
+        g_active = 0;
+    GroupMemoryBarrierWithGroupSync();
+    // Distribute consecutive dirty slots across groups. No global append buffer or reset:
+    // each live summary is claimed exactly once per dispatch, even on replay.
+    if (t < 32) {
+        uint slot = group.x + t * p.a;
+        uint summary = 0;
+        if (list.Load(slot * 4) != 0)
+            eager.InterlockedExchange(EAGER_SUMMARY + slot * 4, 0, summary);
+        if (summary != 0) {
+            g_summaries[t] = summary;
+            InterlockedOr(g_active, 1u << t);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    for (uint active = g_active; active != 0; active &= active - 1) {
+        uint bit = firstbitlow(active);
+        flush_slot(t, group.x + bit * p.a, g_summaries[bit]);
     }
 }
 

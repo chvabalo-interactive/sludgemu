@@ -1137,21 +1137,18 @@ static ID3D12CommandQueue* g_setup_queue = nullptr;
 static u32 g_setup_slot = GPU_NO_QUEUE;
 static INIT_ONCE g_setup_once = INIT_ONCE_STATIC_INIT;
 
-// Before a follower runs lists: waits for the tile mapping changes counted so far (once per change: a
-// queue's later work is behind its earlier waits). The tile queue waits for no title work, so the wait ends
-// without the CPU (see gpu_fence_wait_covered); its number is counted only once signaled, so the wait
-// never comes before its signal. The slot's exec_lock held, not g_submit_lock.
-static void follow_tiles(GpuQueueSlot& q) {
-    if (!q.follows_tiles)
-        return;
-    AcquireSRWLockShared(&g_submit_lock);
-    u64 last = g_tile_last;
-    ID3D12Fence* fence = g_tile_slot < GPU_MAX_QUEUES ? g_queues[g_tile_slot].fence : nullptr;
-    ReleaseSRWLockShared(&g_submit_lock);
-    if (!fence || last <= q.tiles_waited)
-        return;
-    q.queue->Wait(fence, last);
-    q.tiles_waited = last;
+// Capture the producer edge in the same critical section that counts the consumer for retirement.
+// Otherwise an unmap and its retire point can both slip between sampling the fence and counting a
+// new submission. The tile queue and its fence live for the device's lifetime.
+struct TileDependency {
+    ID3D12Fence* fence;
+    u64 value;
+};
+
+static TileDependency tile_dependency_locked(const GpuQueueSlot& q, GpuListAccess access) {
+    if (!q.follows_tiles || access == GpuListAccess::Independent || g_tile_last <= q.tiles_waited)
+        return {};
+    return {g_queues[g_tile_slot].fence, g_tile_last};
 }
 
 // Submission `number` was counted on `slot`. g_submit_lock held exclusively.
@@ -1426,15 +1423,21 @@ static u64 execute_submission(ID3D12CommandQueue* queue, u32 slot, u64 number, u
     GpuQueueSlot& q = g_queues[slot];
     u64 t_lock0 = prof ? prof_now_qpc() : 0;
     AcquireSRWLockExclusive(&q.exec_lock);
-    if (count && access != GpuListAccess::FenceOnly)
-        follow_tiles(q);
     AcquireSRWLockExclusive(&g_submit_lock);
+    TileDependency tiles = count ? tile_dependency_locked(q, access) : TileDependency{};
     if (!number)
         number = ++q.submitted;
     q.handing = number;
     if (count && access == GpuListAccess::Title)
         q.pt_writer = number;
     ReleaseSRWLockExclusive(&g_submit_lock);
+    // exec_lock orders this wait with later lists on the same queue. Never hold the submission
+    // lock across a driver call; the producer has already signaled this value.
+    if (tiles.fence) {
+        if (tiles.fence->GetCompletedValue() < tiles.value)
+            q.queue->Wait(tiles.fence, tiles.value);
+        q.tiles_waited = tiles.value;
+    }
     u64 t_lock1 = prof ? prof_now_qpc() : 0;
     if (count)
         q.queue->ExecuteCommandLists(count, lists);

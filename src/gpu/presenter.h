@@ -16,6 +16,7 @@ struct PresentPlane {
     D3D12_RECT source;       // texels to show; empty for the whole texture
     f32 dest[4];             // left, top, right, bottom, normalized to the display
     bool hdr;                // HDR10 (BT.2020 primaries, ST 2084) instead of SDR
+    bool independent;        // whole GPU target: neither tile mappings nor streaming uploads
 };
 
 #define PRESENT_MAX_PLANES 2

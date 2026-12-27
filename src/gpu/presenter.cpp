@@ -242,8 +242,7 @@ static bool setup_resources(Presenter* p) {
             LOG_E("present", "no queue slot for the presentation queue");
             return false;
         }
-        // The planes are reserved textures: the presentation work follows their tile mappings, as title
-        // work does.
+        // A frame may include reserved or streamed planes.
         gpu_queue_follow_tiles(p->slot);
         for (u32 i = 0; i < QUEUED_FRAMES; i++)
             if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&p->incoming[i])))) {
@@ -861,14 +860,20 @@ static void draw_front(Presenter* p) {
     // While the back buffer's allocator and descriptors are still in use, or a resize waits for the GPU,
     // frames are dropped; the GPU catches up meanwhile.
     u32 frame = p->swap_chain->GetCurrentBackBufferIndex();
+    GpuListAccess access = GpuListAccess::Independent;
     HRESULT hr = E_FAIL;
     if (!fit_window(p) || p->fence->GetCompletedValue() < p->frame_fence[frame]) {
         LOG_W_ONCE("present", "the GPU is behind the presents; presents are dropped until it catches up");
     } else {
         frame = p->swap_chain->GetCurrentBackBufferIndex(); // resizing starts the buffers over
         bool hdr = false;
-        for (u32 i = 0; i < f.count; i++)
-            hdr |= f.planes[i].texture && f.planes[i].hdr;
+        for (u32 i = 0; i < f.count; i++) {
+            if (!f.planes[i].texture)
+                continue;
+            hdr |= f.planes[i].hdr;
+            if (!f.planes[i].independent)
+                access = GpuListAccess::Texture;
+        }
         set_output_hdr(p, hdr);
         p->allocators[frame]->Reset();
         p->list->Reset(p->allocators[frame], nullptr);
@@ -922,7 +927,7 @@ static void draw_front(Presenter* p) {
     if (SUCCEEDED(hr)) {
         gpu_queue_wait_on(p->queue, f.ready, f.ready_value);
         ID3D12CommandList* lists[1] = {p->list};
-        gpu_queue_execute(p->queue, p->slot, 1, lists, GpuListAccess::Texture);
+        gpu_queue_execute(p->queue, p->slot, 1, lists, access);
         capture_frame(); // called under the presenter lock
         p->front_shown = true;
     }

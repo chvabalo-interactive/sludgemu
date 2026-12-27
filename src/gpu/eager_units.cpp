@@ -553,8 +553,11 @@ bool gpu_eager_record_flush(ID3D12GraphicsCommandList7* list) {
     list->SetComputeRootShaderResourceView(ROOT_LIST, g_eager.info->GetGPUVirtualAddress());
     list->SetComputeRootUnorderedAccessView(ROOT_EAGER, g_eager.eager_address);
     list->SetComputeRootUnorderedAccessView(ROOT_SNAPSHOTS, g_eager.snapshots_address);
-    // Every slot, live or not when the list was recorded: a group finds out from the info.
-    list->Dispatch(LIVE_SLOTS, 1, 1);
+    // cs_flush takes 32 slot summaries per group, one bit each in its local work mask.
+    static_assert(LIVE_SLOTS % 32 == 0);
+    constexpr u32 groups = LIVE_SLOTS / 32;
+    list->SetComputeRoot32BitConstant(0, groups, 0);
+    list->Dispatch(groups, 1, 1);
     // Title memory written before what follows (the fence value write, then the signal).
     global_barrier(list, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
                    D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON);
