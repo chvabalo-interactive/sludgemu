@@ -3,6 +3,7 @@
 <img src="docs/images/logo.png" alt="sludgemu" width="200">
 
 ### Xbox One and Xbox Series X|S compatibility layer for Windows
+Supports NVIDIA and AMD.
 
 [Getting started](#getting-started) · [Building from source](#building-from-source) · [Documentation](#documentation) · [Contributing](#contributing)
 
