@@ -99,7 +99,6 @@ static u32 g_gpu_holds;   // pipelines GPU work is held back for
 
 // Scoped stall tracking for watchdog mitigation: active only while a title wait, GPU queue hold, or
 // urgent PSO compile is in flight, bounded by a hard failsafe ceiling so real deadlocks still surface.
-#define STALL_NO_PROGRESS_FAILSAFE_US 180000000ull // 180 s without any shader/PSO finishing
 #define STALL_TOTAL_FAILSAFE_US       600000000ull // 10 min hard total ceiling
 static volatile long g_active_stalls = 0;
 static volatile LONG64 g_stall_begin_us = 0;

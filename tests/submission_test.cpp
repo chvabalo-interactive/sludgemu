@@ -5,6 +5,7 @@
 #include "test.h"
 
 #include "gpu/list_pool.h"
+#include "gpu/pix_capture.h"
 #include "gpu/reuse_order.h"
 #include "gpu/ring_space.h"
 #include "hle/d3d12/allocator_spill.h"
@@ -1079,7 +1080,42 @@ static void test_backlog_coalesce_execute() {
 }
 
 
+static void test_pix_capture_clock() {
+    PixCapture state;
+    {
+        PixDriverCall ordinary(state);
+        CHECK(!state.stalled(1));
+    }
+    state.requested(100);
+    CHECK(!state.stalled(10));
+    {
+        PixDriverCall present(state);
+        CHECK(state.stalled(10));
+    }
+    state.presented(false);
+    CHECK(!state.stalled(20));
+    {
+        PixDriverCall execute(state);
+        {
+            PixDriverCall concurrent(state);
+            CHECK(state.stalled(30));
+        }
+        CHECK(state.stalled(40));
+        CHECK(!state.stalled(100)); // a hung driver cannot stop the title clock indefinitely
+    }
+    state.presented(false);
+    {
+        PixDriverCall ordinary(state);
+        CHECK(!state.stalled(110));
+    }
+    state.requested(250);
+    state.presented(true);
+    PixDriverCall after_failure(state);
+    CHECK(!state.stalled(120));
+}
+
 void test_submission() {
+    test_pix_capture_clock();
     test_reuse_order();
     test_reuse_wait_point();
     test_reuse_drop_oldest();

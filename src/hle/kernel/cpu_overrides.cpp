@@ -16,6 +16,7 @@
 #include "common/thread_slot.h"
 #include "core/memory.h"
 #include "core/thread_parking.h"
+#include "gpu/pix_capture.h"
 #include "gpu/shader_programs.h"
 #include "hle/kernel/overrides.h"
 #include "loader/crash.h"
@@ -232,10 +233,11 @@ static void WINAPI hk_RaiseFailFastException(PEXCEPTION_RECORD er, PCONTEXT ctx,
     RaiseFailFastException(er, ctx, flags);
 }
 
-// Monotonic virtual QPC and GetTickCount64 clocks for the title: frozen strictly while a title thread
-// or GPU queue is stalled on active shader/PSO compilation (bounded by shader_translation_stall_active's
-// failsafe ceiling), so cold-cache shader compiles never trip title hang-detect watchdogs while genuine
-// deadlocks still surface and dump.
+// Only the title's virtual clocks discount blocking host work. Actual GPU waits, diagnostic deadlines
+// and shader scheduling continue to use host time, even while PIX is capturing.
+static bool title_clock_stalled() {
+    return shader_translation_stall_active() || (g_pix_capture.calls && g_pix_capture.stalled(GetTickCount64()));
+}
 static SRWLOCK g_qpc_lock = SRWLOCK_INIT;
 static s64 g_qpc_offset = 0;
 static s64 g_qpc_freeze_start = 0;
@@ -262,7 +264,7 @@ static BOOL WINAPI hk_QueryPerformanceCounter(LARGE_INTEGER* out) {
     // The counter may be read with RDTSC, after which loads aren't ordered: the fast path's test below
     // must not see the flag from before the counter value it returns.
     _mm_lfence();
-    bool stalled = shader_translation_stall_active();
+    bool stalled = title_clock_stalled();
     // Lock-free fast path while no shader/PSO stall dilation has ever occurred: hardware QPC is already
     // monotonic, avoiding shared-SRWLOCK and global atomic CAS cache-line ping-pong across game threads.
     if (!stalled && !*(const volatile long*)&g_qpc_ever_dilated) {
@@ -313,7 +315,7 @@ static BOOL WINAPI hk_QueryPerformanceCounter(LARGE_INTEGER* out) {
             if (disc_ms >= 1000)
                 LOG_I("kernel",
                       "watchdog mitigation: dilated title QPC clock (discounted %lld ms of %lld ms) during "
-                      "active shader/PSO compile stall",
+                      "host compilation or PIX capture",
                       (long long)disc_ms, (long long)tot_ms);
         }
     }
@@ -348,7 +350,7 @@ static u64 bump_monotonic_tick(u64 candidate) {
 
 static ULONGLONG WINAPI hk_GetTickCount64() {
     u64 raw = GetTickCount64();
-    bool stalled = shader_translation_stall_active();
+    bool stalled = title_clock_stalled();
     if (!stalled && !*(const volatile long*)&g_tick_ever_dilated)
         return raw;
     if ((!stalled && !g_tick_frozen) || (stalled && g_tick_frozen)) {
@@ -401,16 +403,16 @@ static DWORD WINAPI hk_SleepEx(DWORD ms, BOOL alertable) {
     bool is_worker = tid && !is_present && prof_is_present_signaler(tid);
     u64 t0 = (is_present || is_worker) ? prof_now_qpc() : 0;
     DWORD rc = SleepEx(ms, alertable);
-    if (rc == 0 && !alertable && ms >= 500 && shader_translation_stall_active()) {
+    if (rc == 0 && !alertable && ms >= 500 && title_clock_stalled()) {
         u64 w0 = GetTickCount64();
-        while (shader_translation_stall_active()) {
+        while (title_clock_stalled()) {
             SleepEx(100, FALSE);
         }
         u64 extra = GetTickCount64() - w0;
         if (extra >= 1000)
             LOG_I("kernel",
                   "watchdog mitigation: extended title Sleep(%lu ms) by %llu ms on thread %lu during "
-                  "held shader/PSO compile stall",
+                  "host compilation or PIX capture",
                   ms, (unsigned long long)extra, GetCurrentThreadId());
     }
     if (t0) {

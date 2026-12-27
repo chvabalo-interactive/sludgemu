@@ -121,6 +121,8 @@ void shader_wait_end(ShaderWait* wait);
 // until shader_hold_end, the workers schedule as if a title thread waited. Once per pipeline held for.
 void shader_hold_begin();
 void shader_hold_end();
+// Bound host-only stalls discounted by the virtual title clocks, even if a driver call never returns.
+#define STALL_NO_PROGRESS_FAILSAFE_US 180000000ull
 // Tracks urgent in-flight desktop PSO compiles and compile completion progress for scoped watchdog
 // mitigation (only active while a title thread or GPU queue is genuinely stalled on shader/PSO work).
 void shader_urgent_pso_begin();

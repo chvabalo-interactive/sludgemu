@@ -10,6 +10,7 @@
 #include "core/title.h"
 #include "gpu/driver_cache_pages.h"
 #include "gpu/presenter.h"
+#include "gpu/pix_capture.h"
 #include "gpu/shader_cache.h"
 #include "gpu/pipeline_store.h"
 #include "gpu/shader_programs.h"
@@ -1452,9 +1453,12 @@ static u64 execute_submission(ID3D12CommandQueue* queue, u32 slot, u64 number, u
         q.tiles_waited = tiles.value;
     }
     u64 t_lock1 = prof ? prof_now_qpc() : 0;
-    if (count)
-        q.queue->ExecuteCommandLists(count, lists);
-    q.queue->Signal(q.fence, number);
+    {
+        PixDriverCall capture(g_pix_capture);
+        if (count)
+            q.queue->ExecuteCommandLists(count, lists);
+        q.queue->Signal(q.fence, number);
+    }
     u64 t_exec1 = prof ? prof_now_qpc() : 0;
     AcquireSRWLockExclusive(&g_submit_lock);
     q.executed = number;

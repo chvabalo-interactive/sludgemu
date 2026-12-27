@@ -1,4 +1,5 @@
 #include "gpu/presenter.h"
+#include "gpu/pix_capture.h"
 #include "gpu/pix_events.h"
 
 #include <dxgi1_6.h>
@@ -447,6 +448,7 @@ static void capture_frame() {
                   (unsigned long)hr);
             return;
         }
+        g_pix_capture.requested(GetTickCount64() + STALL_NO_PROGRESS_FAILSAFE_US / 1000);
     }
     LOG_I("present", "%s: capturing frame %llu", s_renderdoc ? "RenderDoc" : "PIX", (unsigned long long)s_frame + 1);
 }
@@ -948,7 +950,12 @@ static void show_frames(Presenter* p, u64 value) {
         const QueuedFrame& f = p->queued[p->queued_first];
         if (p->front_shown) {
             UINT flags = p->unsynced && p->tearing ? DXGI_PRESENT_ALLOW_TEARING : 0;
-            HRESULT hr = p->swap_chain->Present(p->unsynced ? 0 : 1, flags);
+            HRESULT hr;
+            {
+                PixDriverCall capture(g_pix_capture);
+                hr = p->swap_chain->Present(p->unsynced ? 0 : 1, flags);
+            }
+            g_pix_capture.presented(FAILED(hr));
             // DXGI_STATUS_OCCLUDED is not a displayed frame. Neither are failed closes or presents.
             if (p->front_overlay && hr == S_OK)
                 overlay_presented(f.present_us);
