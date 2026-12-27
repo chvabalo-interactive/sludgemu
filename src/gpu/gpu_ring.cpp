@@ -86,20 +86,6 @@ static void drop_buffer(GpuRing* r) {
     ring_space_move(&r->space, 0);
 }
 
-static bool ring_is_uma() {
-    static volatile long s_uma_state = 0; // 1 = non-UMA, 2 = UMA
-    long st = s_uma_state;
-    if (!st) {
-        D3D12_FEATURE_DATA_ARCHITECTURE1 arch = {};
-        bool uma =
-            SUCCEEDED(gpu_device()->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE1, &arch, sizeof(arch))) &&
-            arch.UMA != FALSE;
-        st = uma ? 2 : 1;
-        InterlockedExchange(&s_uma_state, st);
-    }
-    return st == 2;
-}
-
 static bool create(GpuRing* r, u64 size) {
     D3D12_RESOURCE_DESC1 desc = {};
     desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
@@ -115,7 +101,7 @@ static bool create(GpuRing* r, u64 size) {
     // standard upload heap for upload rings; UMA and non-upload rings try only their one heap.
     // Nothing is counted until an attempt succeeds.
     UploadHeapAttemptSpec specs[3];
-    u32 spec_count = upload_heap_attempt_specs(r->upload, r->upload && ring_is_uma(), gpu_upload_heap(),
+    u32 spec_count = upload_heap_attempt_specs(r->upload, r->upload && gpu_uma(), gpu_upload_heap(),
                                                true, specs);
     UploadHeapDeviceCtx ctx = {gpu_device(), &desc, (void**)&mapped, r->upload};
     UploadHeapOps ops = {upload_heap_device_create, upload_heap_device_map, upload_heap_device_release,

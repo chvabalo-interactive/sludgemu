@@ -3,6 +3,7 @@
 #include <intrin.h>
 
 #include "gpu/gpu.h"
+#include "gpu/residency.h"
 
 // VRAM for reserved and placed textures, handed out in 64 KiB tiles from heaps of GPU_TILE_HEAP_TILES tiles.
 //
@@ -133,10 +134,9 @@ bool gpu_tiles_pack_frame_reads(bool (*eligible)(u32 tile), u32* old_tiles, u32*
 // Seals pending freed tiles and reclaims completed batches, releasing empty heaps beyond spares.
 void gpu_tiles_reclaim();
 
-// When the title's process is over its dynamic local video-memory budget (a valid nonzero budget and
-// local usage above it), releases every empty spare heap of the tile pool; live or pending tiles and
-// their heaps are never touched. A no-op otherwise.
-void gpu_tiles_trim_empty(const GpuVideoMemory& video);
+// Trim cold empty spares under pressure, even hot spares when critical. Returns whether nonempty
+// frame-read heaps have a whole heap of slack for an opportunistic pack. `now` is GetTickCount64().
+bool gpu_tiles_trim_empty(GpuPressure pressure, u64 now);
 
 // Live tile-pool accounting, read under the pool lock. Everything is in tiles (GPU_TILE_SIZE each) and
 // covers the reserved-texture heaps only. A 4 KiB slot lives in a tile that was handed out for it, so
@@ -168,7 +168,7 @@ void gpu_tiles_pool_stats(GpuTilePoolStats* out);
 
 // Heap turnover, cumulative since start and read under the pool lock. `made` counts heaps created per
 // class, `released` counts heaps given back to D3D12 per class. `trims` counts budget-triggered trims
-// that found the pool over the dynamic local budget; `trim_retired` counts empty heaps such a trim
+// under local pressure; `trim_retired` counts empty heaps such a trim
 // marked retiring (viewed pinned heaps wait for their view to unmap them), `trim_released` those it
 // released at once, and `trim_view_released` those released later when the view unmapped them - so
 // trim_retired = trim_released + trim_view_released plus whatever is still waiting. Same-class churn

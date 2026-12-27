@@ -16,6 +16,7 @@ struct TileHeap {
     ID3D12Heap* heap; // nullptr: an empty slot
     u32 serial; // of the heap, counting every heap made
     u32 free;
+    u64 empty_since; // GetTickCount64 when the last completed tile returned; only read while empty
     u8 kind; // GpuTileClass
     // Affinity hint, not a partition: a pinned heap whose tiles are handed to page-table frame reads
     // (the churn) so its whole backing can be released once those tiles are unmapped and freed. Tiles
@@ -79,7 +80,8 @@ static void release_tile_locked(u32 tile) {
     TileHeap& h = g_pool.heaps[tile / GPU_TILE_HEAP_TILES];
     u32 i = gpu_tile_offset(tile);
     h.taken[i / 64] &= ~(1ull << (i % 64));
-    h.free++;
+    if (++h.free == GPU_TILE_HEAP_TILES)
+        h.empty_since = GetTickCount64();
     g_pool.taken--;
     if (h.kind == GPU_TILE_TEXTURE)
         g_pool.tex_taken--;
@@ -148,12 +150,18 @@ static void release_heap_locked(TileHeap& h) {
 // their view to unmap them (gpu_tile_heap_unviewed).
 // Pinned heaps pack 0..up (keep the lowest empty spares, release higher ones).
 // Texture heaps pack 255..down (keep the highest empty spares, release lower tail heaps immediately).
-static void release_empty_heaps_locked(u32 spares, bool trim) {
-    u32 empty_pinned = 0;
+static bool release_empty_heaps_locked(u32 spares, bool trim, u64 empty_before = ~0ull) {
+    u32 empty_pinned = 0, pack_free = 0;
     for (u32 i = 0; i < MAX_TILE_HEAPS; i++) {
         TileHeap& h = g_pool.heaps[i];
-        if (!h.heap || h.retiring || h.kind != GPU_TILE_PINNED || h.free != GPU_TILE_HEAP_TILES ||
-            ++empty_pinned <= spares)
+        if (!h.heap || h.retiring || h.kind != GPU_TILE_PINNED)
+            continue;
+        if (h.free != GPU_TILE_HEAP_TILES) {
+            if (trim && h.frame_read && h.viewed && !h.evacuating)
+                pack_free += h.free;
+            continue;
+        }
+        if (++empty_pinned <= spares || h.empty_since > empty_before)
             continue;
         if (h.viewed) {
             h.retiring = true; // released once the view unmapped it
@@ -174,7 +182,7 @@ static void release_empty_heaps_locked(u32 spares, bool trim) {
         TileHeap& h = g_pool.heaps[i];
         if (!h.heap || h.retiring || h.kind != GPU_TILE_TEXTURE || h.free != GPU_TILE_HEAP_TILES)
             continue;
-        if (++empty_tex <= spares) {
+        if (++empty_tex <= spares || h.empty_since > empty_before) {
             set_draining_locked(h, false); // an empty spare has nothing to drain
             continue;
         }
@@ -189,6 +197,7 @@ static void release_empty_heaps_locked(u32 spares, bool trim) {
             release_heap_locked(h);
         }
     }
+    return pack_free >= GPU_TILE_HEAP_TILES;
 }
 
 // Takes back the tiles of batches the GPU is done with (oldest first), and releases (or retires) empty
@@ -215,16 +224,16 @@ static void reclaim_locked() {
     release_empty_heaps_locked(SPARE_HEAPS_PER_CLASS, false);
 }
 
-// Over the dynamic local budget (valid, nonzero, and usage above it): give back every empty spare heap,
-// keeping only what live owners hold. Pending tiles stay where they are - only empty heaps are released -
-// and viewed pinned heaps retire until their view unmaps them.
-void gpu_tiles_trim_empty(const GpuVideoMemory& video) {
-    if (!video.local_budget || video.local_usage <= video.local_budget)
-        return;
+bool gpu_tiles_trim_empty(GpuPressure pressure, u64 now) {
+    if (pressure != GpuPressure::Tight && pressure != GpuPressure::Critical)
+        return false;
+    // Give streaming a full second to reuse a recently emptied heap unless the reserve is exhausted.
+    u64 cutoff = pressure == GpuPressure::Critical ? ~0ull : (now >= 1000 ? now - 1000 : 0);
     AcquireSRWLockExclusive(&g_pool.lock);
     g_pool.stats.trims++;
-    release_empty_heaps_locked(0, true);
+    bool pack = release_empty_heaps_locked(0, true, cutoff);
     ReleaseSRWLockExclusive(&g_pool.lock);
+    return pack;
 }
 
 // Marks sparse GPU_TILE_TEXTURE heaps draining when free headroom exceeds GPU_TEX_COMPACT_HEADROOM_TILES,

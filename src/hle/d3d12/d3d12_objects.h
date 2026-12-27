@@ -837,6 +837,8 @@ bool console_resource_buffer_cached(const ConsoleResource* resource, GpuAccess a
 // texture and texture sync locks: call them with neither held.
 void console_memory_report(const char* why);
 void console_memory_check();
+// Throttled DXGI sample before submission, outside queue and page-table locks.
+void console_memory_relief();
 
 // The texture can't keep UAV access on desktop (depth textures that are also UAVs on the console).
 bool console_texture_loses_uav(const D3D12_RESOURCE_DESC1& desc);

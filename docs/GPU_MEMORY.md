@@ -123,8 +123,20 @@ Render target, depth and UAV textures never take part: the textures that compact
 whose only writers are those uploads and copies.
 
 Views of placed memory that is all mapped when their texture is made get one placed in a run of tiles
-instead (up to 8 MiB), while video memory has 512 MiB to spare: creating it costs the driver far less than
-mapping and unmapping a reserved texture's tiles. It keeps its tiles until the title drops the views.
+instead (up to 8 MiB) while there is room in the local video-memory budget. Creating one costs the
+driver far less than mapping and unmapping a reserved texture's tiles. It keeps its tiles until the
+title drops the views.
+
+On discrete GPUs, submissions check DXGI's local budget once a second. Below one eighth of the
+budget in headroom (at most 512 MiB), new views use reserved textures and empty tile heaps get a
+second for reuse. Placement resumes with an extra quarter of that margin to avoid switching back
+and forth. Within the last quarter of the margin, even recently emptied tile heaps and fully free
+acceleration-structure blocks can go. Sustained pressure allows packing one frame-read heap per
+sample when the queues are idle. Missing budget information disables optional placement and trimming.
+
+On these GPUs acceleration-structure buffers and the shader address directory get higher residency
+priority than their defaults. These are hints, not pins; the driver still controls residency.
+Unified memory keeps driver priorities and trims only after sustained over-budget readings.
 
 Render target, depth and UAV textures (`hle/d3d12/target_tiles.h`) are reserved textures too, and
 their tiles belong to the title memory under them (`gpu/shared_tiles.h`): tile *i* of such a texture

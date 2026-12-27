@@ -358,6 +358,9 @@ bool rt_structure_top_submitted(u64 address, u64 source);
 // pending. Ranges a recording still leases (RtLease) stay in `dropped` until it is reset or destroyed.
 void rt_structures_submitted();
 
+// Give back fully free spare blocks under critical local pressure, without waiting for builds.
+void rt_structures_trim_empty();
+
 // The desktop structure of title structure `address`: its location, capacity, title memory, level and
 // (`nodes` may be null) stand-in nodes; false if it has none. `*lease` (may be null) gets its ranges,
 // pinned as in rt_structure_target — a copy or update recorded from the returned location reads them.

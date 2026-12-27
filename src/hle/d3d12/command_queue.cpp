@@ -1165,7 +1165,8 @@ static GroupPreparation prepare_group(const QueueCall* calls, u32 count) {
     }
     // First: the CPU writes and translations the group's work needs were made before its calls.
     group.pt_epoch = gpu_page_tables_epoch();
-    // Opportunistic frame-read heap packing requested under memory pressure (see relieve_video_memory):
+    console_memory_relief(); // even a group with no texture uploads can change residency demand
+    // Opportunistic frame-read heap packing requested under memory pressure:
     // tries the page-table locks, never waits, and does nothing when nothing is requested. Called here
     // with no lock held, before any of this submission's own locks.
     gpu_page_tables_pack();
@@ -1216,9 +1217,6 @@ static GroupPreparation prepare_group(const QueueCall* calls, u32 count) {
             prev = now;
         }
     }
-    // The preparation above (uploads, console_memory_check) may have requested a pack: run it now, still
-    // with no lock held and outside any page-table admission.
-    gpu_page_tables_pack();
     return group;
 }
 

@@ -188,6 +188,9 @@ static ID3D12Resource* create_structure_buffer(u64 bytes) {
                   (unsigned long long)(bytes >> 20), (unsigned long)hr);
         return nullptr;
     }
+    // Traversal follows dependent reads through these buffers. UAVs already default to HIGH;
+    // distinguish the actual structures from scratch, build inputs and auxiliary hit data.
+    gpu_prioritize(buffer, D3D12_RESIDENCY_PRIORITY_MAXIMUM);
     gpu_set_name(buffer, "acceleration structures");
     return buffer;
 }
@@ -255,10 +258,10 @@ static ID3D12Resource* create_node_block(u32 index, u64* title) {
 
 // --- block memory ------------------------------------------------------------------------------------
 
-// Releases empty RT_BLOCK_BYTES blocks of `heap` beyond RT_EMPTY_BLOCK_SPARES lowest-index spares. Slot
+// Releases empty RT_BLOCK_BYTES blocks of `heap` beyond the lowest-index spares. Slot
 // indices stay stable (vacated slots have `buffer == nullptr`) so existing block indices remain valid. Lock
 // held.
-static void reclaim_empty_blocks(HeapKind heap) {
+static void reclaim_empty_blocks(HeapKind heap, u32 spares = RT_EMPTY_BLOCK_SPARES) {
     Array<Block>& blocks = g_rt.blocks[heap];
     u32 spares_kept = 0;
     for (u32 bi = 0; bi < blocks.count; bi++) {
@@ -266,7 +269,7 @@ static void reclaim_empty_blocks(HeapKind heap) {
         bool live = b.buffer != nullptr;
         bool empty = live && rt_block_is_empty(b.free.count, b.free.count ? b.free[0].offset : 0,
                                                b.free.count ? b.free[0].bytes : 0, RT_BLOCK_BYTES);
-        if (!rt_block_should_reclaim(live, empty, &spares_kept, RT_EMPTY_BLOCK_SPARES))
+        if (!rt_block_should_reclaim(live, empty, &spares_kept, spares))
             continue;
         if (heap == HEAP_NODES) {
             for (u64 page = 0; page < RT_BLOCK_BYTES; page += 1ull << SHADER_DIRECTORY_PAGE_SHIFT)
@@ -279,6 +282,15 @@ static void reclaim_empty_blocks(HeapKind heap) {
         b.free.clear();
         g_rt.bytes -= RT_BLOCK_BYTES;
     }
+}
+
+void rt_structures_trim_empty() {
+    // Don't wait behind a build or change how ranges become free (recording leases, then fences).
+    if (!TryAcquireSRWLockExclusive(&g_rt.lock))
+        return;
+    reclaim_empty_blocks(HEAP_STRUCTURES, 0);
+    reclaim_empty_blocks(HEAP_NODES, 0);
+    ReleaseSRWLockExclusive(&g_rt.lock);
 }
 
 // Ranges the GPU is done with go back to their blocks / pools. Lock held.

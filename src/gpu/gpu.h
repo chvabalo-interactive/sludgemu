@@ -52,6 +52,9 @@ bool gpu_aniso_point_mip();
 // Whether the device supports CPU-writable video memory (D3D12_HEAP_TYPE_GPU_UPLOAD / ReBAR,
 // D3D12 OPTIONS16; after gpu_device()).
 bool gpu_upload_heap();
+// Both false if the device's memory architecture could not be queried.
+bool gpu_uma();
+bool gpu_discrete();
 // Whether shader-visible resource heaps have room for the read-only views of buffers scalar loads read
 // (SHADER_READ_VIEW_OFFSET).
 bool gpu_read_views();
@@ -71,6 +74,9 @@ struct GpuVideoMemory {
     u64 shared_budget;
 };
 bool gpu_video_memory(GpuVideoMemory* out);
+
+// A hint for exceptional committed buffers only. No change to ownership or residency counts.
+void gpu_prioritize(ID3D12Pageable* object, D3D12_RESIDENCY_PRIORITY priority);
 
 // True if `hr` says the device is lost. The first time, logs why (DRED details with the debug
 // layer). The removal is also reported on its own once the runtime notices it.

@@ -31,8 +31,8 @@
 // --tile-reclaim measures the completed-slot reclaim path: one heap of each class (1024 tiles = 64 MiB
 // each) and a 4 KiB slot are taken, then freed while a reserved number is outstanding, held pending,
 // and reclaimed once an empty submission reaches that number. The slot's tile returns to the pool, the
-// pool drops from 192 to its 128 MiB spare floor (one empty heap per class), and an over-budget trim
-// gives back both empty spares (128 -> 0) while zero/equal budgets are no-ops and a held (non-empty)
+// pool drops from 192 to its 128 MiB spare floor (one empty heap per class), and a near-budget trim
+// gives back both cold spares (128 -> 0) while unknown/healthy budgets are no-ops and a held (non-empty)
 // pool is left untouched. A viewed empty spare pinned heap retires on trim and is released when its view
 // unmaps it. Frame-read heap affinity is measured too: 1024 stable page-table tiles interleaved with 1024
 // frame-read tiles fill two heaps exactly; the viewed frame-read heap holds through a pending fence,
@@ -408,11 +408,24 @@ static bool tile_domains_conserve(const GpuTilePoolStats* s) {
     return true;
 }
 
-static void trim_probe(u64 usage, u64 budget) {
-    GpuVideoMemory v = {};
-    v.local_usage = usage;
-    v.local_budget = budget;
-    gpu_tiles_trim_empty(v);
+static void trim_probe(u64 usage, u64 budget, u64 now = 0) {
+    gpu_tiles_trim_empty(gpu_pressure({usage, budget}, GpuPressure::Room, true), now);
+}
+
+static void check_pressure() {
+    const u64 budget = GiB(7);
+    CHECK(gpu_pressure({}, GpuPressure::Critical, true) == GpuPressure::Unknown);
+    CHECK(gpu_pressure({budget - MiB(512), budget}, GpuPressure::Room, true) == GpuPressure::Room);
+    CHECK(gpu_pressure({budget - MiB(511), budget}, GpuPressure::Room, true) == GpuPressure::Tight);
+    CHECK(gpu_pressure({budget - MiB(512), budget}, GpuPressure::Tight, true) == GpuPressure::Tight);
+    CHECK(gpu_pressure({budget - MiB(640), budget}, GpuPressure::Tight, true) == GpuPressure::Room);
+    CHECK(gpu_pressure({budget - MiB(128), budget}, GpuPressure::Room, true) == GpuPressure::Critical);
+    CHECK(gpu_pressure({budget, budget}, GpuPressure::Unknown, true) == GpuPressure::Critical);
+    CHECK(gpu_pressure({~0ull, budget}, GpuPressure::Room, true) == GpuPressure::Critical);
+    CHECK(gpu_pressure({MiB(800), GiB(1)}, GpuPressure::Tight, true) == GpuPressure::Room);
+    CHECK(gpu_pressure({budget, budget}, GpuPressure::Room, false) == GpuPressure::Unknown);
+    CHECK(gpu_pressure({budget + 1, budget}, GpuPressure::Room, false) == GpuPressure::Critical);
+    CHECK(gpu_pressure({budget - MiB(512), budget}, GpuPressure::Critical, false) == GpuPressure::Room);
 }
 
 // --- the ring's drained shrink ------------------------------------------------------------------------
@@ -635,6 +648,7 @@ static void run_ring_parts_case(ID3D12CommandQueue* queue, u32 slot) {
 // pool, the pool drops to its 128 MiB spare floor (one empty heap per class) and its backing is zero.
 // DXGI is measured again after the retirement list is drained.
 static int run_tile_reclaim(ID3D12Device13* device) {
+    check_pressure();
     D3D12_COMMAND_QUEUE_DESC qd = {D3D12_COMMAND_LIST_TYPE_DIRECT};
     ID3D12CommandQueue* queue = nullptr;
     CHECK(SUCCEEDED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue))));
@@ -709,11 +723,11 @@ static int run_tile_reclaim(ID3D12Device13* device) {
     CHECK(backing == GPU_TILE_SIZE);
     CHECK(gpu_queue_completed(slot) < held);
 
-    // Budget trim while tiles are live/pending: zero and equal budgets do nothing, and an exceeded
+    // Budget trim while tiles are live/pending: unknown and healthy budgets do nothing, and an exceeded
     // budget has no empty heap to release, so the held pool is left untouched.
     const u64 heap_bytes = (u64)GPU_TILE_HEAP_TILES * GPU_TILE_SIZE;
     trim_probe(heap_bytes + 1, 0);
-    trim_probe(heap_bytes, heap_bytes);
+    trim_probe(heap_bytes, heap_bytes * 2);
     trim_probe(heap_bytes + 1, heap_bytes);
     GpuTilePoolStats held_trimmed = {};
     gpu_tiles_pool_stats(&held_trimmed);
@@ -774,19 +788,22 @@ static int run_tile_reclaim(ID3D12Device13* device) {
     GpuVideoMemory reclaim_vm = {};
     bool have_reclaim_vm = have_vm && gpu_video_memory(&reclaim_vm);
 
-    // Completed and holding only the two spare heaps: zero and equal budgets keep them, an exceeded
-    // budget gives back every empty spare (capacity 128 -> 0) and touches no live or pending tile.
+    // The two spare heaps survive missing telemetry and healthy budgets. Near the budget, keep
+    // newly empty heaps for reuse, then give back cold ones without waiting for an overshoot.
     trim_probe(heap_bytes * 2 + 1, 0);
     GpuTilePoolStats spare_zero = {};
     gpu_tiles_pool_stats(&spare_zero);
     CHECK(tile_capacity_mib(&spare_zero) == 128);
-    trim_probe(heap_bytes * 2, heap_bytes * 2);
-    GpuTilePoolStats spare_equal = {};
-    gpu_tiles_pool_stats(&spare_equal);
-    CHECK(tile_capacity_mib(&spare_equal) == 128);
-    CHECK(tile_domains_conserve(&spare_equal));
+    trim_probe(heap_bytes * 2, GiB(7));
+    GpuTilePoolStats hot = {};
+    gpu_tiles_pool_stats(&hot);
+    CHECK(tile_capacity_mib(&hot) == 128);
+    trim_probe(GiB(7) - MiB(256), GiB(7));
+    gpu_tiles_pool_stats(&hot);
+    CHECK(tile_capacity_mib(&hot) == 128);
+    CHECK(tile_domains_conserve(&hot));
 
-    trim_probe(heap_bytes * 2 + 1, heap_bytes * 2);
+    trim_probe(GiB(7) - MiB(256), GiB(7), GetTickCount64() + 1000);
     GpuTilePoolStats trimmed = {};
     gpu_tiles_pool_stats(&trimmed);
     CHECK(tile_capacity_mib(&trimmed) == 0);
@@ -803,7 +820,7 @@ static int run_tile_reclaim(ID3D12Device13* device) {
     // single texture heap, which is that class's spare.
     GpuTileHeapStats trim_heaps = {};
     gpu_tile_heap_stats(&trim_heaps);
-    CHECK(trim_heaps.trims == held_heaps.trims + 1);
+    CHECK(trim_heaps.trims == held_heaps.trims + 2);
     CHECK(trim_heaps.released[GPU_TILE_PINNED] == held_heaps.released[GPU_TILE_PINNED] + 2);
     CHECK(trim_heaps.released[GPU_TILE_TEXTURE] == held_heaps.released[GPU_TILE_TEXTURE] + 1);
     for (u32 c = 0; c < 2; c++) {
@@ -824,8 +841,8 @@ static int run_tile_reclaim(ID3D12Device13* device) {
     CHECK(churned.trim_released[GPU_TILE_TEXTURE] == trim_heaps.trim_released[GPU_TILE_TEXTURE]);
     gpu_tiles_free(GPU_TILE_DOMAIN_TEXTURE, GPU_TILE_HEAP_TILES, churn);
     gpu_tiles_reclaim();
-    // The rebuilt spare is trimmed away again: one more trim_released of that class, no retirement.
-    trim_probe(heap_bytes * 2 + 1, heap_bytes * 2);
+    // At the budget even a just-rebuilt spare goes: one more trim_released, no retirement.
+    trim_probe(heap_bytes * 2, heap_bytes * 2);
     GpuTilePoolStats churn_trimmed = {};
     gpu_tiles_pool_stats(&churn_trimmed);
     GpuTileHeapStats churn_trim_heaps = {};

@@ -31,6 +31,8 @@ static bool g_texture_view[256];   // by DXGI format
 static bool g_relaxed_format_casting = false;
 static bool g_aniso_point_mip = false;
 static bool g_gpu_upload_heap = false;
+static bool g_uma = false;
+static bool g_discrete = false;
 static bool g_read_views = false;
 
 void gpu_set_options(const GpuOptions& options) {
@@ -104,6 +106,10 @@ static bool check_features(ID3D12Device* device) {
         SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, &o16, sizeof(o16))) &&
         o16.GPUUploadHeapSupported != FALSE;
     LOG_I("gpu", "GPU upload heap (ReBAR): %s", g_gpu_upload_heap ? "yes" : "no");
+    D3D12_FEATURE_DATA_ARCHITECTURE1 arch = {};
+    bool known = SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE1, &arch, sizeof(arch)));
+    g_uma = known && arch.UMA;
+    g_discrete = known && !arch.UMA;
     g_read_views = o19.MaxViewDescriptorHeapSize >= SHADER_READ_VIEW_HEAP_SIZE; // 0 without OPTIONS19
     LOG_I("gpu", "read-only views of buffers in resource heaps: %s", g_read_views ? "yes" : "no");
     return true;
@@ -131,6 +137,14 @@ bool gpu_aniso_point_mip() {
 
 bool gpu_upload_heap() {
     return g_gpu_upload_heap;
+}
+
+bool gpu_uma() {
+    return g_uma;
+}
+
+bool gpu_discrete() {
+    return g_discrete;
 }
 
 bool gpu_read_views() {
@@ -886,6 +900,14 @@ void gpu_shutdown_helper() {
         g_factory->Release();
         g_factory = nullptr;
     }
+}
+
+void gpu_prioritize(ID3D12Pageable* object, D3D12_RESIDENCY_PRIORITY priority) {
+    if (!gpu_discrete())
+        return;
+    HRESULT hr = gpu_device()->SetResidencyPriority(1, &object, &priority);
+    if (FAILED(hr) && !gpu_device_lost(hr))
+        LOG_W_ONCE("gpu", "residency priority unavailable (0x%08lx); keeping driver defaults", (unsigned long)hr);
 }
 
 bool gpu_video_memory(GpuVideoMemory* out) {

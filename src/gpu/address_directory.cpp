@@ -166,6 +166,8 @@ void gpu_directory_init() {
             directory->Release();
         return;
     }
+    // Computed shader addresses and ray queries share this lookup, not the diagnostic copies.
+    gpu_prioritize(directory, D3D12_RESIDENCY_PRIORITY_HIGH);
     memset(copies, 0, REPORT_SLOTS * REPORT_SLOT_BYTES);
     memset(zeros, 0, REPORT_SLOT_BYTES);
     g_dir.copies = (u32*)copies;
