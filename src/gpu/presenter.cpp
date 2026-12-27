@@ -1,4 +1,5 @@
 #include "gpu/presenter.h"
+#include "gpu/pix_events.h"
 
 #include <dxgi1_6.h>
 #include <stdio.h>
@@ -622,6 +623,7 @@ static void draw_plane(Presenter* p, u32 frame, u32 index, const PresentPlane& p
     p->list->SetPipelineState(index == 0 ? p->opaque : p->blend);
     p->list->SetGraphicsRoot32BitConstants(0, ARRAY_COUNT(constants), constants, 0);
     p->list->SetGraphicsRootDescriptorTable(1, gpu);
+    SLUDGE_PIX_GPU(p->list, "Present/Composite plane");
     p->list->DrawInstanced(4, 1, 0, 0);
 }
 
@@ -910,8 +912,10 @@ static void draw_front(Presenter* p) {
                 draw_plane(p, frame, i, f.planes[i], display, panel);
         // On top of the planes, before the optional capture copy below (so captures show the HUD).
         // Same list and queue slot: the presenter's fence signal after Close covers the overlay too.
-        if (p->front_overlay)
+        if (p->front_overlay) {
+            SLUDGE_PIX_GPU(p->list, "Present/Overlay");
             overlay_draw(p->list);
+        }
         p->front_capture_index = g_capture.presented;
         p->front_captured = capture_this_frame(buffer);
         if (p->front_captured)

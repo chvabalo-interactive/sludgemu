@@ -23,6 +23,7 @@
 #include "common/log.h"
 #include "gpu/page_tables.h"
 #include "gpu/address_directory.h"
+#include "gpu/pix_events.h"
 #include "gpu/rt_structures.h"
 #include "hle/d3d12/allocator_scratch.h"
 #include "hle/d3d12/command_list.h"
@@ -881,8 +882,11 @@ static void record_builds(BvhBuilder* self, ConsoleCommandList* list, u32 count,
         if (builds[i].move)
             size.DestBuffer = rt_structure_size_target(
                 builds[i].address, builds[i].desc.DestAccelerationStructureData, list->allocator->moves);
-        list->desktop->BuildRaytracingAccelerationStructure(&builds[i].desc, size.DestBuffer ? 1 : 0,
-                                                            size.DestBuffer ? &size : nullptr);
+        {
+            SLUDGE_PIX_GPU(list->desktop.list, "RT/Build %s", builds[i].top ? "TLAS" : "BLAS");
+            list->desktop->BuildRaytracingAccelerationStructure(&builds[i].desc, size.DestBuffer ? 1 : 0,
+                                                                size.DestBuffer ? &size : nullptr);
+        }
         if (!builds[i].top)
             note_structure(list, builds[i].address, builds[i].desc.DestAccelerationStructureData,
                            builds[i].nodes_title, false, 0, builds[i].lease, builds[i].source_lease);
@@ -935,7 +939,10 @@ static void bvh_copy(BvhBuilder* self, ConsoleCommandList* list, u64 dest, u64 s
     }
     list_end_indirect_batch(list);
     barrier_before(list);
-    list->desktop->CopyRaytracingAccelerationStructure(location, from, mode);
+    {
+        SLUDGE_PIX_GPU(list->desktop.list, "RT/Copy %s", top ? "TLAS" : "BLAS");
+        list->desktop->CopyRaytracingAccelerationStructure(location, from, mode);
+    }
     // The stand-in nodes go along: a top-level structure's in the title memory both have, a bottom-level
     // one's from memory of their own to memory of their own.
     // (A destination kept from before may have room for more than the source holds.)

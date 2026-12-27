@@ -2,6 +2,7 @@
 // depth_plane_pass.h).
 
 #include "gpu/depth_plane_pass.h"
+#include "gpu/pix_events.h"
 
 #include "common/log.h"
 #include "shaders/depth_plane_floats_ps.h"
@@ -153,6 +154,7 @@ bool depth_plane_take_record(ID3D12GraphicsCommandList* list, ID3D12Resource* bu
                      width, height};
     u32 columns = steps ? (width + 1) / 2 : width; // threads a row
     list->SetPipelineState(pipeline);
+    SLUDGE_PIX_GPU(list, "Depth/Extract plane");
     list->SetComputeRootSignature(g_take_signature);
     list->SetComputeRoot32BitConstants(0, 6, params, 0);
     list->SetComputeRootUnorderedAccessView(1, buffer->GetGPUVirtualAddress());
@@ -189,6 +191,7 @@ bool depth_plane_pass_record(ID3D12GraphicsCommandList* list, ID3D12Resource* de
     D3D12_VIEWPORT viewport = {0.0f, 0.0f, (f32)width, (f32)height, 0.0f, 1.0f};
     D3D12_RECT scissor = {0, 0, (LONG)width, (LONG)height};
     list->SetPipelineState(pipeline);
+    SLUDGE_PIX_GPU(list, "Depth/Restore plane");
     list->SetGraphicsRootSignature(g_signature);
     list->SetGraphicsRoot32BitConstant(0, row_pitch, 0);
     list->SetGraphicsRootShaderResourceView(1, source);

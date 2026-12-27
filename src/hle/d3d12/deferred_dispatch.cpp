@@ -1,4 +1,5 @@
 #include "hle/d3d12/deferred_dispatch.h"
+#include "gpu/pix_events.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -94,6 +95,7 @@ bool deferred_dispatch_record(const DeferredDispatch* d, ID3D12GraphicsCommandLi
         console_pipeline_report_skip(d->pso, false);
         return false;
     }
+    SLUDGE_PIX_GPU(l, "D3D12/Deferred compute %016llx", d->pso->programs[0] ? d->pso->programs[0]->key : 0ull);
     // In its own list: no state carries over from the title's lists, and nothing it writes may be read
     // before it is done (it ran between two submissions where it was recorded).
     console_record_full_barrier(l);

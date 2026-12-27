@@ -19,6 +19,7 @@
 #include "gpu/graphics_pipeline.h"
 #include "gpu/page_tables.h"
 #include "gpu/pipeline_book.h"
+#include "gpu/pix_events.h"
 #include "hle/d3d11/d3d11_translated.h"
 #include "hle/d3d12/barriers.h"
 #include "hle/d3d12/views.h"
@@ -1069,6 +1070,7 @@ void d3d11_pause_sample_count(D3d11Context* c) {
     l->SetPipelineState(g_count_pipeline);
     l->SetComputeRootShaderResourceView(0, g_slot_counts->GetGPUVirtualAddress() + (u64)s->count_slot * 8);
     l->SetComputeRootUnorderedAccessView(1, g_total_count->GetGPUVirtualAddress());
+    SLUDGE_PIX_GPU(l, "D3D11/Sample count");
     l->Dispatch(1, 1, 1);
     d3d11_full_barrier(c);
     d3d11_draw_state_unbound(c);
@@ -1161,6 +1163,7 @@ static void convert_float_10(D3d11Context* c, D3d11Resource* twin, bool pack) {
     ID3D12PipelineState* pipeline = float_10_pipeline(pack, t.SampleDesc.Count);
     ID3D12GraphicsCommandList8* l = c->list->desktop;
     l->SetDescriptorHeaps(1, &table.heap);
+    SLUDGE_PIX_GPU(l, "D3D11/Float10 conversion");
     l->SetGraphicsRootSignature(g_float_10_signature);
     l->SetGraphicsRootDescriptorTable(0, table.gpu);
     l->SetPipelineState(pipeline);
@@ -1948,6 +1951,7 @@ static void draw_expanded(D3d11Context* c, ID3D12GraphicsCommandList8* l, u32 co
                                  DXGI_FORMAT_R32_UINT};
     l->IASetIndexBuffer(&v);
     memset(&c->draw->bound.index_buffer, 0, sizeof(c->draw->bound.index_buffer));
+    SLUDGE_PIX_GPU(l, "D3D11/Expanded draw");
     l->DrawIndexedInstanced(n, instances, 0, base, first_instance);
 }
 
@@ -1962,8 +1966,10 @@ static void draw(D3d11Context* c, u32 count, u32 instances, u32 first, u32 first
     ID3D12GraphicsCommandList8* l = prepare_draw(c, false, first, first_instance);
     if (l && needs_expanding(c))
         draw_expanded(c, l, count, instances, (s32)first, first_instance, [](u32 i) { return i; });
-    else if (l)
+    else if (l) {
+        SLUDGE_PIX_GPU(l, "D3D11/Draw");
         l->DrawInstanced(count, instances, first, first_instance);
+    }
 }
 
 static void draw_indexed(D3d11Context* c, u64 indices, u64 base, u32 instances) {
@@ -1985,6 +1991,7 @@ static void draw_indexed(D3d11Context* c, u64 indices, u64 base, u32 instances) 
                 return !s->no_index_reset && v == reset ? ~0u : v;
             });
     } else if (l && bind_indices(c, l, (u32)indices, count)) {
+        SLUDGE_PIX_GPU(l, "D3D11/Draw indexed");
         l->DrawIndexedInstanced(count, instances, 0, (s32)(u32)base, (u32)(base >> 32));
     }
 }
@@ -2028,6 +2035,7 @@ static void execute_indirect(D3d11Context* c, ID3D12GraphicsCommandList8* l,
     if (!list_translate_gpu(c->list, arguments, sizeof(D3D12_DRAW_INDEXED_ARGUMENTS), GPU_READ, &a, true,
                             false, true))
         return;
+    SLUDGE_PIX_GPU(l, "D3D11/Indirect");
     l->ExecuteIndirect(signature, 1, a.buffer, a.offset, nullptr, 0);
     if (!a.permanent && a.buffer)
         a.buffer->Release();
@@ -2086,8 +2094,10 @@ static ID3D12GraphicsCommandList8* prepare_dispatch(D3d11Context* c) {
 static void WINAPI context_dispatch(D3d11Context* self, UINT x, UINT y, UINT z) {
     if (!x || !y || !z || bundle_record(self, BUNDLE_DISPATCH, x, y, z))
         return;
-    if (ID3D12GraphicsCommandList8* l = prepare_dispatch(self))
+    if (ID3D12GraphicsCommandList8* l = prepare_dispatch(self)) {
+        SLUDGE_PIX_GPU(l, "D3D11/Compute");
         l->Dispatch(x, y, z);
+    }
 }
 
 static void dispatch_indirect(D3d11Context* c, u64 arguments) {
@@ -3019,6 +3029,7 @@ static void WINAPI context_generate_mips(D3d11Context* self, D3d11View* view) {
             D3D12_RECT scissor = {0, 0, (LONG)width, (LONG)height};
             ID3D12GraphicsCommandList8* l = self->list->desktop;
             l->SetDescriptorHeaps(1, &table.heap);
+            SLUDGE_PIX_GPU(l, "D3D11/Generate mip");
             l->SetGraphicsRootSignature(g_mip_signature);
             l->SetGraphicsRootDescriptorTable(0, table.gpu);
             l->SetPipelineState(pipeline);

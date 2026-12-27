@@ -1,4 +1,5 @@
 #include "gpu/rt_structures.h"
+#include "gpu/pix_events.h"
 
 #include <string.h>
 
@@ -784,6 +785,7 @@ void rt_structures_move(ID3D12GraphicsCommandList4* list, Array<RtMove>& moves) 
         }
         g_rt.slots[move.slot] = 0;
         move.source = rt_lease_pool_issue(g_rt.lease_pool, s->lease_index);
+        SLUDGE_PIX_GPU(list, "RT/Move BLAS");
         list->CopyRaytracingAccelerationStructure(move.location, s->location,
                                                   D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT);
         D3D12_WRITEBUFFERIMMEDIATE_PARAMETER mark = {g_rt.slots_address + move.slot * sizeof(u64), 1};
@@ -1000,6 +1002,7 @@ bool rt_instances_record(ID3D12GraphicsCommandList* list, u64 src, u64 dst, u64 
         return false;
     u32 params[5] = {count, (u32)gpu_directory_bottom_offset(), GPU_DIRECTORY_BOTTOM_BITS,
                      GPU_DIRECTORY_BOTTOM_PROBES, SHADER_DIRECTORY_MISS_HASH};
+    SLUDGE_PIX_GPU(list, "RT/Translate instances");
     list->SetComputeRootSignature(g_instance_pass.signature);
     list->SetPipelineState(g_instance_pass.pipeline);
     list->SetComputeRoot32BitConstants(0, 5, params, 0);
@@ -1015,6 +1018,7 @@ bool rt_leaves_record(ID3D12GraphicsCommandList* list, u64 nodes, u64 vertices, 
                       const RtLeafParams& params, u32 groups) {
     if (!pass_ready(g_leaf_pass))
         return false;
+    SLUDGE_PIX_GPU(list, "RT/Build hit nodes");
     list->SetComputeRootSignature(g_leaf_pass.signature);
     list->SetPipelineState(g_leaf_pass.pipeline);
     list->SetComputeRoot32BitConstants(0, 4, &params, 0);
@@ -1030,6 +1034,7 @@ bool rt_nodes_copy_record(ID3D12GraphicsCommandList* list, u64 src, u64 dst, u64
         return true;
     if (!pass_ready(g_node_copy_pass))
         return false;
+    SLUDGE_PIX_GPU(list, "RT/Copy nodes");
     list->SetComputeRootSignature(g_node_copy_pass.signature);
     list->SetPipelineState(g_node_copy_pass.pipeline);
     list->SetComputeRootShaderResourceView(1, src);
@@ -1054,6 +1059,7 @@ bool rt_vertices_record(ID3D12GraphicsCommandList* list, u64 src, u32 stride, Rt
     if (!pass_ready(g_vertex_pass))
         return false;
     u32 params[5] = {count, stride, (u32)kind, (u32)(src & 3), transform ? 1u : 0u};
+    SLUDGE_PIX_GPU(list, "RT/Sanitize vertices");
     list->SetComputeRootSignature(g_vertex_pass.signature);
     list->SetPipelineState(g_vertex_pass.pipeline);
     list->SetComputeRoot32BitConstants(0, 5, params, 0);
@@ -1071,6 +1077,7 @@ bool rt_indices_record(ID3D12GraphicsCommandList* list, u64 src, RtIndexKind kin
     if (!pass_ready(g_index_pass))
         return false;
     u32 params[5] = {triangles, vertices, (u32)kind, (u32)(src & 3), flip ? 1u : 0u};
+    SLUDGE_PIX_GPU(list, "RT/Sanitize indices");
     list->SetComputeRootSignature(g_index_pass.signature);
     list->SetPipelineState(g_index_pass.pipeline);
     list->SetComputeRoot32BitConstants(0, 5, params, 0);

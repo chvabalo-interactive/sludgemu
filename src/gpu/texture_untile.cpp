@@ -1,4 +1,5 @@
 #include "gpu/texture_untile.h"
+#include "gpu/pix_events.h"
 
 #include <string.h>
 
@@ -241,6 +242,7 @@ bool gpu_retile(ID3D12GraphicsCommandList* list, D3D12_GPU_DESCRIPTOR_HANDLE vie
     make_params(a, 0, 0, &p);
     p.units = (u32)format.channels | (u32)format.channel_bits << 4 | (u32)format.kind << 12; // the encoding
     list->SetComputeRootSignature(g_retile_signature);
+    SLUDGE_PIX_GPU(list, "Coherence/Retile texture");
     list->SetPipelineState(g_retile[format.float_view ? 1 : 0]);
     list->SetComputeRoot32BitConstants(ROOT_PARAMS, sizeof(p) / 4, &p, 0);
     list->SetComputeRootDescriptorTable(ROOT_SOURCE, view);

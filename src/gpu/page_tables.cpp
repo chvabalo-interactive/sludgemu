@@ -1,4 +1,5 @@
 #include "gpu/page_tables.h"
+#include "gpu/pix_events.h"
 
 #include <intrin.h>
 #include <stdio.h>
@@ -3120,6 +3121,11 @@ static bool record_upload_slice(ID3D12GraphicsCommandList* list, u32 start, u32 
                                 u64* alloc_ticks, u64* copy_ticks, bool required) {
     if (start >= end)
         return false;
+#ifdef SLUDGE_PIX_EVENTS
+    // A failed list acquisition still runs the CPU rollback path. Never mark a null list.
+    if (list)
+        PIXBeginEvent(list, PIX_COLOR_DEFAULT, "SludgeMu/Coherence/Upload pages");
+#endif
     u64 pt2 = alloc_ticks ? prof_now_qpc() : 0;
     // One region of the staging ring for this slice: growing the ring retires its buffer, which a list
     // being recorded can't lose.
@@ -3269,6 +3275,10 @@ static bool record_upload_slice(ID3D12GraphicsCommandList* list, u32 start, u32 
     flush_whole_run();
     if (copy_ticks)
         *copy_ticks += prof_now_qpc() - pt3;
+#ifdef SLUDGE_PIX_EVENTS
+    if (list)
+        PIXEndEvent(list);
+#endif
     return recorded;
 }
 
@@ -3395,6 +3405,7 @@ static bool returns_ready() {
 static u32 record_returns(ID3D12GraphicsCommandList* list) {
     if (!returns_ready())
         return 0;
+    SLUDGE_PIX_GPU(list, "Coherence/Return tiles");
     u32 n = 0, checked = 0xFFFFFFFFu;
     bool reached = false;
     for (u32 i = 0; i < g_pt.returns.count && n < RETURN_TILES; i++) {
@@ -4612,7 +4623,10 @@ static void on_taken(const void* addr) {
     bool recorded = host && pool && begin_list(g_pt.download);
     if (recorded) {
         memcpy(s_download_before, host, GPU_TILE_SIZE);
-        g_pt.download.list->CopyBufferRegion(g_pt.readback, 0, pool, src, GPU_TILE_SIZE);
+        {
+            SLUDGE_PIX_GPU(g_pt.download.list, "Coherence/Read back tile");
+            g_pt.download.list->CopyBufferRegion(g_pt.readback, 0, pool, src, GPU_TILE_SIZE);
+        }
         hr = g_pt.download.list->Close();
         if (SUCCEEDED(hr)) {
             ID3D12CommandList* lists[] = {g_pt.download.list};

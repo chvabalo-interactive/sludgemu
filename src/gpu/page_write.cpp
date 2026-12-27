@@ -1,4 +1,5 @@
 #include "gpu/page_write.h"
+#include "gpu/pix_events.h"
 
 #include <string.h>
 
@@ -27,6 +28,7 @@ void page_write_stage(u8* staged, const u32* contents, const PageRun* runs, u32 
 }
 
 void page_write_record(ID3D12GraphicsCommandList* list, u64 page, u64 staged) {
+    SLUDGE_PIX_GPU(list, "Coherence/Page write");
     list->SetComputeRootSignature(g_signature);
     list->SetPipelineState(g_pipeline);
     list->SetComputeRootShaderResourceView(0, staged);

@@ -56,6 +56,7 @@ Illinois at Urbana-Champaign. Distributed under the University of Illinois/NCSA 
 | [AMD addrlib](https://gitlab.freedesktop.org/mesa/mesa/-/tree/main/src/amd/addrlib) (Mesa) | GPU surface tiling | MIT |
 | Microsoft.Direct3D.D3D12 (Agility SDK) 1.620.2 | Direct3D 12 runtime (`D3D12Core.dll` and `d3d12SDKLayers.dll`) | Microsoft software license terms |
 | Microsoft.Direct3D.DirectStorage 1.3.0 | DirectStorage runtime (`dstorage.dll` and `dstoragecore.dll`) | Microsoft software license terms |
+| WinPixEventRuntime 1.0.240308001 | Optional PIX instrumentation (`WinPixEventRuntime.dll`) | MIT |
 | Microsoft.Direct3D.DXC 1.9.2609.5 | Shader compiler and validator (`dxcompiler.dll` and `dxil.dll`) | Microsoft, LLVM and MIT terms in the NuGet package |
 | [AMD FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/v2.4.0) 2.4.0 | Signed loader and upscaler binaries used for FSR | AMD binary redistribution terms; see `fidelityfx-LICENSE.txt` and `fidelityfx-NOTICES.txt` |
 | [Visual C++ runtime](https://learn.microsoft.com/visualstudio/releases/2026/redistribution) | App-local `msvcp140.dll`, `vcruntime140.dll` and `vcruntime140_1.dll` for FidelityFX | Unmodified x64 release CRT from `VC/Redist`; distribution requires a licensed Visual Studio installation and is subject to its terms. Do not distribute preview builds. |

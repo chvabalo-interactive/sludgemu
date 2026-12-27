@@ -11,6 +11,7 @@
 #include "gpu/gpu.h"
 #include "gpu/gpu_window.h"
 #include "gpu/page_tables.h"
+#include "gpu/pix_events.h"
 #include "gpu/indirect_check.h"
 #include "gpu/shader_programs.h"
 #include "gpu/timestamps.h"
@@ -277,10 +278,17 @@ static void emit_pipeline_marker(ConsoleCommandList* self, ID3D12GraphicsCommand
     }
 }
 
+// Identify translated passes even without title markers. Keep the keys binary until PIX displays them.
+#define PIX_PASS(kind)                                                                                     \
+    SLUDGE_PIX_GPU(self->desktop.list, "D3D12/" kind " %016llx PS %016llx",                                \
+                   self->state.pipeline->programs[0] ? self->state.pipeline->programs[0]->key : 0ull,       \
+                   self->state.pipeline->programs[1] ? self->state.pipeline->programs[1]->key : 0ull)
+
 static void WINAPI list_draw_instanced(ConsoleCommandList* self, UINT vertices, UINT instances,
                                        UINT first_vertex, UINT first_instance) {
     if (prepare(self, true)) {
         emit_pipeline_marker(self, self->desktop, "GFX", self->state.pipeline, vertices, instances, 0, false);
+        PIX_PASS("Draw");
         u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
         self->desktop->DrawInstanced(vertices, instances, first_vertex, first_instance);
         if (t0) {
@@ -294,6 +302,7 @@ static void WINAPI list_draw_indexed_instanced(ConsoleCommandList* self, UINT in
                                                UINT first_index, INT base_vertex, UINT first_instance) {
     if (prepare(self, true)) {
         emit_pipeline_marker(self, self->desktop, "GFXI", self->state.pipeline, indices, instances, 0, false);
+        PIX_PASS("Draw indexed");
         u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
         self->desktop->DrawIndexedInstanced(indices, instances, first_index, base_vertex, first_instance);
         if (t0) {
@@ -315,6 +324,7 @@ static void WINAPI list_draw_indexed_x(ConsoleCommandList* self, UINT64 index_bu
     view.Format = format;
     self->desktop->IASetIndexBuffer(&view);
     emit_pipeline_marker(self, self->desktop, "GFXX", self->state.pipeline, indices, 1, 0, false);
+    PIX_PASS("Draw indexed X");
     u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
     self->desktop->DrawIndexedInstanced(indices, 1, first_index, 0, 0);
     if (t0) {
@@ -333,6 +343,7 @@ static void WINAPI list_dispatch(ConsoleCommandList* self, UINT x, UINT y, UINT 
     switch (prepare_dispatch(self, &deferred)) {
     case DISPATCH_NOW: {
         emit_pipeline_marker(self, self->desktop, "CS", self->state.pipeline, x, y, z, true);
+        PIX_PASS("Compute");
         u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
         self->desktop->Dispatch(x, y, z);
         if (t0) {
@@ -377,6 +388,7 @@ static void WINAPI list_dispatch_mesh(ConsoleCommandList* self, UINT x, UINT y, 
         return;
     ID3D12GraphicsCommandList8* l = self->desktop;
     emit_pipeline_marker(self, l, "MS", self->state.pipeline, x, 1, 1, false);
+    PIX_PASS("Mesh");
     u64 dt0 = prof_enabled() ? prof_now_qpc() : 0;
     if (x <= SHADER_MESH_GROUP_ROW) {
         l->DispatchMesh(x, 1, 1);
@@ -524,6 +536,7 @@ static void WINAPI list_execute_indirect(ConsoleCommandList* self, void* signatu
         sig->byte_stride == gpu_indirect_check_record_bytes(INDIRECT_CHECK_DRAW)) {
         if (prepare(self, graphics)) {
             emit_pipeline_marker(self, self->desktop, "EI GFX", self->state.pipeline, max_count, 0, 0, false);
+            PIX_PASS("Indirect draw");
             u64 dt0 = prof_enabled() ? prof_now_qpc() : 0;
             self->desktop->ExecuteIndirect(sig->desktop, max_count, args, args_off, count,
                                            count ? count_off : 0);
@@ -569,6 +582,7 @@ static void WINAPI list_execute_indirect(ConsoleCommandList* self, void* signatu
         }
         emit_pipeline_marker(self, self->desktop, !graphics ? "EI CS" : mesh ? "EI MS" : "EI GFX",
                              self->state.pipeline, max_count, 0, 0, false);
+        PIX_PASS("Indirect");
         u64 dt0 = prof_enabled() ? prof_now_qpc() : 0;
         self->desktop->ExecuteIndirect(sig->desktop, max_count, args, args_off, count, count ? count_off : 0);
         if (dt0) {
@@ -644,6 +658,7 @@ static void WINAPI list_execute_indirect(ConsoleCommandList* self, void* signatu
     }
     emit_pipeline_marker(self, self->desktop, !graphics ? "EI CS" : mesh ? "EI MS" : "EI GFX",
                          self->state.pipeline, max_count, 0, 0, false);
+    PIX_PASS("Checked indirect");
     u64 dt0 = prof_enabled() ? prof_now_qpc() : 0;
     self->desktop->ExecuteIndirect(sig->desktop, max_count, c.destination, c.offset, checked_count,
                                    count ? count_at : 0);

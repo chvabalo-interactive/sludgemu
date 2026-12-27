@@ -1,4 +1,5 @@
 #include "hle/d3d12/texture_sync.h"
+#include "gpu/pix_events.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -4774,6 +4775,7 @@ u32 texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, GpuLis
 static u64 stage_part(const UploadPart& part) {
     if (!s_recording.staging)
         return 0;
+    SLUDGE_PIX_CPU("Streaming/Stage textures");
     u8* staged = s_recording.staging->mapped + s_recording.staged_base;
     u64 bytes = 0;
     for (u32 l = part.first; l < part.end; l++) {
@@ -4822,6 +4824,7 @@ static void detile_part(const UploadPart& part) {
     ID3D12GraphicsCommandList8* list = part.detile;
     if (!s_recording.detiles || !gpu_untile_begin(list))
         return;
+    SLUDGE_PIX_GPU(list, "Streaming/Detile textures");
     u64 scratch = s_recording.scratch->address + s_recording.base;
     u64 bound_source = 0;
     bool mixed_bound = false;
@@ -4891,12 +4894,15 @@ static void CALLBACK record_parts(PTP_CALLBACK_INSTANCE, void*, PTP_WORK) {
         u64 bytes = s_recording.stage_async ? 0 : stage_part(part);
         u64 t1 = t0 ? prof_now_qpc() : 0;
         detile_part(part);
-        if (i == 0)
-            part.copy->Barrier(s_recording.group_count, s_recording.before);
-        for (u32 l = part.first; l < part.end; l++)
-            copy_load(part.copy, s_loads[l]);
-        if (i + 1 == s_recording.count)
-            part.copy->Barrier(s_recording.group_count, s_recording.after);
+        {
+            SLUDGE_PIX_GPU(part.copy, "Streaming/Upload textures");
+            if (i == 0)
+                part.copy->Barrier(s_recording.group_count, s_recording.before);
+            for (u32 l = part.first; l < part.end; l++)
+                copy_load(part.copy, s_loads[l]);
+            if (i + 1 == s_recording.count)
+                part.copy->Barrier(s_recording.group_count, s_recording.after);
+        }
         // The driver finishes a list's commands as it closes. The caller closes the first.
         HRESULT hr = i ? part.detile->Close() : S_OK;
         if (SUCCEEDED(hr) && s_recording.count > 1)
@@ -5611,6 +5617,7 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
         if (!s_recording.stage_async)
             stage_part(s_recording.parts[0]);
         detile_part(s_recording.parts[0]);
+        SLUDGE_PIX_GPU(list, "Streaming/Upload textures");
         if (total > 0) {
             scratch_barrier(list, scratch->buffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
                             D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_SYNC_COPY,

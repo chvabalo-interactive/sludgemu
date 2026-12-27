@@ -5,6 +5,9 @@ target_include_directories(sludge_runtime_compile INTERFACE "${CMAKE_CURRENT_SOU
 target_compile_options(sludge_runtime_compile INTERFACE /Zc:threadSafeInit-)
 target_link_libraries(sludge_runtime_compile INTERFACE sludge_options agility nlohmann_json::nlohmann_json
     dstorage libdeflate::libdeflate_static opus addrlib dxc fidelityfx streamline_headers imgui implot)
+if(SLUDGE_PIX_EVENTS)
+    target_link_libraries(sludge_runtime_compile INTERFACE winpix)
+endif()
 
 add_library(sludge_runtime_link INTERFACE)
 target_link_libraries(sludge_runtime_link INTERFACE sludge_runtime_compile sludge_shader

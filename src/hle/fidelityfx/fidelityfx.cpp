@@ -24,6 +24,7 @@
 #include "common/types.h"
 #include "gpu/dlss_params.h"
 #include "gpu/gpu.h"
+#include "gpu/pix_events.h"
 #include "gpu/streamline.h"
 #include "hle/d3d12/barriers.h"
 #include "hle/d3d12/command_list.h"
@@ -435,6 +436,7 @@ static bool dispatch_dlss(u32 viewport, u32 create_flags, bool last_dlss, const 
         LOG_I("ffx", "DLSS input formats: color %u depth %u motion %u output %u", d.color.description.format,
               d.depth.description.format, d.motionVectors.description.format, d.output.description.format);
     }
+    SLUDGE_PIX_GPU(list, "Upscale/DLSS");
     return streamline_dlss_upscale(u);
 }
 
@@ -523,7 +525,11 @@ static ffxReturnCode_t ffx_dispatch(ffxContext* context, const ffxDispatchDescHe
     bool by_dlss = dispatch_dlss(viewport, flags, history == UpscaleHistory::Dlss, d, list->desktop);
     if (!by_dlss && viewport != DLSS_NO_VIEWPORT && history != UpscaleHistory::FidelityFX)
         d.reset = true;
-    ffxReturnCode_t code = by_dlss ? FFX_API_RETURN_OK : host->fn.Dispatch(context, &d.header);
+    ffxReturnCode_t code = FFX_API_RETURN_OK;
+    if (!by_dlss) {
+        SLUDGE_PIX_GPU(list->desktop.list, "Upscale/FSR");
+        code = host->fn.Dispatch(context, &d.header);
+    }
     UpscaleHistory next = by_dlss ? UpscaleHistory::Dlss : UpscaleHistory::FidelityFX;
     if (code != FFX_API_RETURN_OK)
         next = UpscaleHistory::None;

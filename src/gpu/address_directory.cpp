@@ -1,4 +1,5 @@
 #include "gpu/address_directory.h"
+#include "gpu/pix_events.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -605,6 +606,7 @@ bool gpu_directory_record(ID3D12GraphicsCommandList* list, GpuRing* staging) {
     u64 at = 0;
     bool recorded = bytes && gpu_ring_alloc(staging, bytes, 256, &at);
     if (recorded) {
+        SLUDGE_PIX_GPU(list, "Coherence/Upload address directory");
         if (g_dir.header_dirty) {
             memcpy(staging->mapped + at, g_dir.header, SHADER_DIRECTORY_BLOCKS_OFFSET);
             if (g_dir.structure_table_uploaded) {

@@ -18,6 +18,7 @@
 #include <libdeflate.h>
 
 #include "common/log.h"
+#include "gpu/pix_events.h"
 #include "core/memory.h"
 #include "core/vfs.h"
 #include "gpu/gpu.h"
@@ -848,6 +849,7 @@ void ConsoleQueue::process_locked() {
         drop_pending();
         return;
     }
+    SLUDGE_PIX_CPU("Streaming/DirectStorage submit");
     ConsolePriorityStats sent = {};
     u32 decompressions = 0;
     for (u32 i = 0; i < m_pending_count; i++) {
@@ -1420,6 +1422,7 @@ static HRESULT decode_format(Decoder* d, const DSTORAGE_CUSTOM_DECOMPRESSION_REQ
 
 // Decodes a request; a scattered one is spread over its pages, before the request completes.
 static HRESULT decode(Decoder* d, const DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST& req) {
+    SLUDGE_PIX_CPU("Streaming/DirectStorage decode and scatter");
     HRESULT hr = decode_format(d, req);
     Scatter s;
     if (!scatter_take(req.DstBuffer, &s))

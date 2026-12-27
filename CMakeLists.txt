@@ -32,6 +32,7 @@ option(SLUDGE_BUILD_LAUNCHER "Build the desktop app and its private session host
 option(SLUDGE_RUNTIME_TESTS "Build the GPU runtime integration tests" OFF)
 option(SLUDGE_BUILD_TESTS "Build native tests" ${SLUDGE_RUNTIME_TESTS})
 option(SLUDGE_BUILD_TOOLS "Build developer tools including shader_tool" OFF)
+option(SLUDGE_PIX_EVENTS "Instrument native hosts with PIX CPU and GPU events" OFF)
 if(SLUDGE_RUNTIME_TESTS AND NOT SLUDGE_BUILD_TESTS)
     message(FATAL_ERROR "SLUDGE_RUNTIME_TESTS requires SLUDGE_BUILD_TESTS=ON")
 endif()
@@ -153,6 +154,17 @@ target_compile_options(opus PRIVATE /w ${SLUDGE_ARCH}) # /w: not our warnings to
 include(cmake/addrlib.cmake)
 
 include(cmake/nuget.cmake)
+
+if(SLUDGE_PIX_EVENTS)
+    sludge_fetch_nuget(pix_pkg WinPixEventRuntime 1.0.240308001
+        726acc93d6968e2146261a1e415521747d50ad69894c2b42b5d0d4c29fd66ec4)
+    add_library(winpix SHARED IMPORTED)
+    set_target_properties(winpix PROPERTIES
+        IMPORTED_IMPLIB "${pix_pkg_SOURCE_DIR}/bin/x64/WinPixEventRuntime.lib"
+        IMPORTED_LOCATION "${pix_pkg_SOURCE_DIR}/bin/x64/WinPixEventRuntime.dll"
+        INTERFACE_INCLUDE_DIRECTORIES "${pix_pkg_SOURCE_DIR}/Include"
+        INTERFACE_COMPILE_DEFINITIONS SLUDGE_PIX_EVENTS)
+endif()
 
 # DirectStorage (desktop): backs the console DirectStorage API. Redistributable DLLs are copied
 # next to the native hosts.

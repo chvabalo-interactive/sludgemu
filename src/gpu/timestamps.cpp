@@ -1,4 +1,5 @@
 #include "gpu/timestamps.h"
+#include "gpu/pix_events.h"
 
 #include "common/log.h"
 #include "gpu/gpu.h"
@@ -120,6 +121,7 @@ bool gpu_timestamp_write(ID3D12GraphicsCommandList7* list, D3D12_COMMAND_LIST_TY
         InterlockedIncrement(&g.gpu_writes);
         return true;
     }
+    SLUDGE_PIX_GPU(list, "Queries/Convert timestamp");
     // Resolves write as copies do; the shader reads the timestamp after them.
     list->ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, slot, 1, scratch, scratch_offset);
     buffer_barrier(list, scratch, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_DEST,

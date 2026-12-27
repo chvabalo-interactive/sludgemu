@@ -46,6 +46,32 @@ otherwise (override with `--model=`).
 | `--trace-exec=SPEC[,SPEC...]` | Log registers when up to 3 code locations execute; each is `module.dll+0xRVA` or `0xADDRESS` |
 | `--xbox-sign-in` | Opt in, for this launch only, to the official Windows Xbox sign-in (see [Xbox sign-in](#xbox-sign-in)) |
 
+## PIX performance captures
+
+Build the optimized native host with optional Microsoft PIX events (off by default):
+
+```powershell
+cmake --preset vs2026 -DSLUDGE_PIX_EVENTS=ON
+cmake --build --preset vs2026-release --target sludgemu-cli
+```
+
+Keep `WinPixEventRuntime.dll` beside the executable and point PIX at the matching
+`build\vs2026\bin\RelWithDebInfo` PDBs. Launch `sludgemu-cli.exe` with the usual
+title arguments, not the library UI. Use the same input script, save and cache
+state for comparisons. Leave `--gpu-debug`, `--gpu-dred`, `--gpu-serialize`
+and `--profile` off. Reconfigure with `-DSLUDGE_PIX_EVENTS=OFF` and rebuild
+for a baseline without the additional events.
+
+Start with a short **Timing Capture** over the target scene: GPU timings and
+GPU memory, CPU samples (1 kHz), context switches and their stacks. Enable
+file I/O for streaming; add page faults or virtual allocations in a separate
+memory investigation. In PIX 2612.02, `--no-gpu-only-events` on
+`pixtool take-new-timing-capture` also shows GPU event recording on CPU threads.
+Those intervals measure recording, not GPU execution. Search for `SludgeMu/`;
+D3D12 draw and dispatch names include translated shader keys. Title PIX events
+remain separate. Use a single-frame **GPU Capture** for bindings, resources
+and individual draws, not as a timing baseline.
+
 ## Keyboard and mouse
 
 By default the keyboard plays the controller and the title sees neither a

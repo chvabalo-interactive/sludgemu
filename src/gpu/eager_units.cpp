@@ -1,4 +1,5 @@
 #include "gpu/eager_units.h"
+#include "gpu/pix_events.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -519,6 +520,7 @@ bool gpu_eager_record(ID3D12GraphicsCommandList* list, GpuRing* staging) {
             slot.parts = 0;
             slot.fills = 0;
         }
+        SLUDGE_PIX_GPU(l7, "Coherence/Merge eager tiles");
         // After this list's copies (snapshots, uploads into tiles); before the title's work, which waits
         // for the list.
         global_barrier(l7, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_DEST,
@@ -542,6 +544,7 @@ bool gpu_eager_record_flush(ID3D12GraphicsCommandList7* list) {
     if (!g_eager.ready)
         return false;
     InterlockedIncrement((volatile long*)&g_eager.stats.flushes);
+    SLUDGE_PIX_GPU(list, "Coherence/Eager writeback");
     // The queue's earlier work, whatever it wrote: done before the bits and tiles are read.
     global_barrier(list, D3D12_BARRIER_SYNC_ALL,
                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_COPY_DEST,
@@ -571,6 +574,7 @@ bool gpu_eager_record_flush(ID3D12GraphicsCommandList7* list) {
 bool gpu_eager_record_mark(ID3D12GraphicsCommandList7* list, u64 address, u64 bytes) {
     if (!g_eager.ready || !bytes || bytes > MARK_MAX_BYTES)
         return false;
+    SLUDGE_PIX_GPU(list, "Coherence/Mark writes");
     // After the write: a flush on another queue that takes the bits finds what they name written.
     global_barrier(list, D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COPY_DEST | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
                    D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);

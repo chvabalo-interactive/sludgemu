@@ -1,4 +1,5 @@
 #include "gpu/indirect_check.h"
+#include "gpu/pix_events.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -250,6 +251,7 @@ bool gpu_indirect_check(ID3D12GraphicsCommandList7* list, const IndirectCheck& c
         return false;
     CheckRow row = check_row(c);
     InterlockedIncrement(&g.per_call);
+    SLUDGE_PIX_GPU(list, "Indirect/Validate arguments");
     list->SetComputeRootSignature(g.signature);
     list->SetPipelineState(g.pipeline);
     list->SetComputeRoot32BitConstants(ROOT_CHECK, sizeof(row) / 4, &row, 0);
@@ -335,6 +337,7 @@ bool gpu_indirect_check_batch_begin(ID3D12GraphicsCommandList7* list, IndirectCh
     *b = opened;
     gpu_indirect_check_batch_put(b, c);
     InterlockedIncrement(&g.batches);
+    SLUDGE_PIX_GPU(list, "Indirect/Validate batch");
     list->SetComputeRootSignature(g.signature);
     list->SetPipelineState(g.batch_pipeline);
     list->SetComputeRootShaderResourceView(ROOT_RECORDS, b->records_base);
