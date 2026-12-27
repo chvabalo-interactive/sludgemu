@@ -12,6 +12,7 @@
 #include "gpu/formats.h"
 #include "gpu/gpu.h"
 #include "gpu/frame_dump.h"
+#include "gpu/pix_events.h"
 #include "hle/d3d12/target_readback.h"
 #include "hle/d3d12/target_tiles.h"
 #include "gpu/shader_programs.h"
@@ -443,6 +444,7 @@ static void record_depth_stencil_copy(ConsoleCommandList* self, TwinCopy* t) {
 
 // Records the copy immediately after its entry barriers, then restores its final layouts.
 static void record_twin_copy(ConsoleCommandList* self, TwinCopy* t) {
+    SLUDGE_PIX_GPU(self->desktop.list, "Depth/Copy %s", t->copy == DEPTH_TWIN_COPY_TO_DEPTH ? "to depth" : "to UAV");
     if (t->copy == DEPTH_TWIN_COPY_TO_DEPTH) {
         target_tiles_touch(t->r);
         depth_twins_count(DEPTH_TWIN_COPIES_TO_DEPTH);
