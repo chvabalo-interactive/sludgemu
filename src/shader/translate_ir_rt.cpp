@@ -150,13 +150,13 @@ static IrVal as_bits(IrTranslator& x, IrVal f) {
 static IrVal structure_slot(IrTranslator& x, IrVal key) {
     IrVal view = x.k(SHADER_RT_EMPTY_VIEW);
     IrVal start = x.lshri(x.mul(key, x.k(SHADER_DIRECTORY_MISS_HASH)), 32 - SHADER_RT_TABLE_BITS);
-    IrVal found = x.kbool(false);
-    for (u32 p = 0; p < SHADER_RT_PROBES; p++) {
+    // Each aligned entry holds the key and view together. Select in reverse probe order so the first
+    // match wins without carrying a separate "found" predicate through the probes.
+    for (u32 p = SHADER_RT_PROBES; p-- > 0;) {
         IrVal entry = x.band(x.add(start, x.k(p)), x.k(SHADER_RT_TABLE_ENTRIES - 1));
         IrVal at = x.add(x.k(SHADER_RT_TABLE_OFFSET), x.shli(entry, 3));
-        IrVal match = x.land(x.lnot(found), x.eq(ti_directory_dword(x, at), key));
-        view = x.sel(match, ti_directory_dword(x, x.add(at, x.k(4))), view);
-        found = x.lor(found, match);
+        IrVal pair = ti_directory_raw(x, at, 3);
+        view = x.sel(x.eq(ir_extract(x.m, pair, 0), key), ir_extract(x.m, pair, 1), view);
     }
     // Directory dword 0: the heap slot of view 0.
     return x.add(ti_directory_dword(x, x.k(0)), view);

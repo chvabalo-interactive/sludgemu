@@ -823,11 +823,15 @@ IrVal ti_shadow_load(IrTranslator& x, IrVal address, u32 mask) {
 }
 
 // The directory too is filled by the host only (see shadow_raw_load).
-IrVal ti_directory_dword(IrTranslator& x, IrVal offset) {
+IrVal ti_directory_raw(IrTranslator& x, IrVal offset, u32 mask) {
     x.t.out->uses_address_directory = true;
-    IrVal args[5] = {binding_handle(x, directory_resource(false)), offset, ir_undef(x.m, IR_I32), x.k(1),
+    IrVal args[5] = {binding_handle(x, directory_resource(false)), offset, ir_undef(x.m, IR_I32), x.k(mask),
                      x.k(4)};
-    return ir_extract(x.m, ir_dxop_invariant(x.m, DXOP_RawBufferLoad, IR_I32, args, 5), 0);
+    return ir_dxop_invariant(x.m, DXOP_RawBufferLoad, IR_I32, args, 5);
+}
+
+IrVal ti_directory_dword(IrTranslator& x, IrVal offset) {
+    return ir_extract(x.m, ti_directory_raw(x, offset, 1), 0);
 }
 
 IrVal ti_directory_misses(IrTranslator& x) {

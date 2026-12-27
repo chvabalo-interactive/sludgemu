@@ -1183,15 +1183,17 @@ static void directory_miss(IrTranslator& x, IrVal cond, IrVal lo, IrVal hi) {
     ti_end_guard(x);
 }
 
-// The dword at title GPU address `a` through directory entry `e`: through the entry's view, or from the
-// descriptor shadow for a page of descriptor heap memory (SHADER_DIRECTORY_DESCRIPTORS). Both are read; the
-// one not taken reads the null view, or the shadow's first dword (the same for every lane), costing little.
-static IrVal directory_read(IrTranslator& x, IrVal e, IrVal a) {
+static IrVal directory_offset(IrTranslator& x, IrVal entry, IrVal address) {
+    return x.bor(x.shli(entry, 16), x.band(address, x.k(0xFFFCu)));
+}
+
+// Slow path: adjacent words can name unrelated views, including a descriptor page on either side.
+static IrVal directory_read(IrTranslator& x, IrVal base, IrVal e, IrVal a) {
     IrVal view = x.lshri(e, 16);
     IrVal descriptors = x.eq(view, x.k(SHADER_DIRECTORY_DESCRIPTORS));
-    IrVal index = x.add(ti_directory_dword(x, x.k(0)), x.sel(descriptors, x.k(0), view));
+    IrVal index = x.add(base, x.sel(descriptors, x.k(0), view));
     IrVal handle = ti_heap_handle(x, index, raw_shape(false), true);
-    IrVal offset = x.bor(x.shli(x.band(e, x.k(0xFFFFu)), 16), x.band(a, x.k(0xFFFCu)));
+    IrVal offset = directory_offset(x, e, a);
     IrVal memory = ir_extract(x.m, ti_raw_load(x, handle, offset, 1), 0);
     return x.sel(descriptors, ti_shadow_dword(x, x.sel(descriptors, offset, x.k(0))), memory);
 }
@@ -1201,28 +1203,76 @@ static IrVal directory_read(IrTranslator& x, IrVal e, IrVal a) {
 // note no misses; `record` (i1) is whether the lane runs the instruction.
 static void directory_read_dwords(IrTranslator& x, IrVal lo, IrVal hi, u32 dwords, const IrVal* in_range,
                                   IrVal record, IrVal* out) {
+    IrModule* m = x.m;
     IrVal e0 = directory_entry(x, lo, hi);
-    IrVal first = in_range ? x.land(record, in_range[0]) : record;
-    directory_miss(x, x.land(first, x.eq(x.lshri(e0, 16), x.k(0))), lo, hi);
-    IrVal e1 = e0;
+    IrVal base = ti_directory_dword(x, x.k(0));
+    IrVal view = x.lshri(e0, 16);
+    IrVal offset = directory_offset(x, e0, lo);
     IrVal low = x.band(lo, x.k(0xFFFFu));
+    u32 last = 4 * (dwords - 1);
+    IrVal straddle = last ? x.icmp(IR_ICMP_UGE, low, x.k(0x10000u - last)) : x.kbool(false);
+    // Views 1..0xfffe are ordinary mappings. A single page guarantees contiguous dwords even when the
+    // original address isn't aligned: the low two bits are discarded for every word.
+    IrVal mapped = x.icmp(IR_ICMP_ULT, x.sub(view, x.k(1)), x.k(SHADER_DIRECTORY_DESCRIPTORS - 1));
+    ti_flush_lazy_vgprs(x);
+    IrBlock memory = ir_block(m), special = ir_block(m), join = ir_block(m);
+    ir_cbr(m, x.land(mapped, x.lnot(straddle)), memory, special);
+    ir_seal(m, memory);
+    ir_seal(m, special);
+    ir_set_block(m, memory);
+    IrVar result[16];
+    IrVal handle = ti_heap_handle(x, x.add(base, view), raw_shape(false), true);
+    for (u32 i = 0; i < dwords; i += 4) {
+        u32 n = dwords - i < 4 ? dwords - i : 4;
+        IrVal load = ti_raw_load(x, handle, x.add(offset, x.k(4 * i)), dword_mask(n));
+        for (u32 k = 0; k < n; k++) {
+            result[i + k] = ir_var(m, IR_I32);
+            ir_var_write(m, result[i + k], ir_extract(m, load, k));
+        }
+    }
+    ir_br(m, join);
+
+    ir_set_block(m, special);
+    IrVal first = in_range ? x.land(record, in_range[0]) : record;
+    directory_miss(x, x.land(first, x.eq(view, x.k(0))), lo, hi);
+    IrVal e1 = e0;
     if (dwords > 1) {
-        u32 last = 4 * (dwords - 1);
+        IrBlock split = ir_block(m), read = ir_block(m);
+        IrVar entry = ir_var(m, IR_I32);
+        ir_var_write(m, entry, e0);
+        ir_cbr(m, straddle, split, read);
+        ir_seal(m, split);
+        ir_set_block(m, split);
         IrVal bl = x.add(lo, x.k(last));
         IrVal bh = x.add(hi, x.bool32(x.icmp(IR_ICMP_ULT, bl, lo)));
-        IrVal straddle = x.icmp(IR_ICMP_UGE, x.add(low, x.k(last)), x.k(0x10000u));
-        IrVar entry = ir_var(x.m, IR_I32);
-        ir_var_write(x.m, entry, e0);
-        ti_begin_guard(x, straddle);
-        ir_var_write(x.m, entry, directory_entry(x, bl, bh));
-        ti_end_guard(x);
-        e1 = ir_var_read(x.m, entry);
+        IrVal next = directory_entry(x, bl, bh);
         IrVal end = in_range ? x.land(record, in_range[dwords - 1]) : record;
-        directory_miss(x, x.land(x.land(end, straddle), x.eq(x.lshri(e1, 16), x.k(0))), bl, bh);
+        directory_miss(x, x.land(end, x.eq(x.lshri(next, 16), x.k(0))), bl, bh);
+        ir_var_write(m, entry, next);
+        ir_br(m, read);
+        ir_seal(m, read);
+        ir_set_block(m, read);
+        e1 = ir_var_read(m, entry);
     }
     for (u32 i = 0; i < dwords; i++) {
-        IrVal e = i == 0 ? e0 : x.sel(x.icmp(IR_ICMP_UGE, x.add(low, x.k(4 * i)), x.k(0x10000u)), e1, e0);
-        IrVal value = directory_read(x, e, x.add(lo, x.k(4 * i)));
+        IrVal e = i == 0            ? e0
+                  : i == dwords - 1 ? e1
+                                    : x.sel(x.icmp(IR_ICMP_UGE, low, x.k(0x10000u - 4 * i)), e1, e0);
+        IrVal word;
+        if (dwords == 1) {
+            // The only special single-word views are the null view and the descriptor shadow.
+            IrVal missing = x.eq(view, x.k(0));
+            word = x.sel(missing, x.k(0), ti_shadow_dword(x, x.sel(missing, x.k(0), offset)));
+        } else {
+            word = directory_read(x, base, e, x.add(lo, x.k(4 * i)));
+        }
+        ir_var_write(m, result[i], word);
+    }
+    ir_br(m, join);
+    ir_seal(m, join);
+    ir_set_block(m, join);
+    for (u32 i = 0; i < dwords; i++) {
+        IrVal value = ir_var_read(m, result[i]);
         out[i] = in_range ? x.sel(in_range[i], value, x.k(0)) : value;
     }
 }
@@ -1346,8 +1396,21 @@ static bool emit_scalar_memory(IrTranslator& x, const RdnaInst& in) {
         note_table_reach(t, in);
         // Descriptors: each destination dword holds its own heap byte address.
         IrVal a = x.add(ti_sgpr(x, base), x.add(x.k((u32)in.mem.offset), soffset(x, in, 1)));
-        for (u32 i = 0; i < dwords; i++)
-            ti_write_sgpr(x, in.dst[0], i, x.add(a, x.k(4 * i)));
+        // A known table starts at a whole slot. Remember the actual SSA addresses, not just the slot:
+        // a program may replace individual fields, including with another dword of the same descriptor.
+        bool aligned = t.tags.descriptor[base & 127] != NO_DESCRIPTOR && in.src[1].kind == OPND_SPECIAL &&
+                       in.src[1].reg == SRC_NULL && in.mem.offset % SHADER_SHADOW_DESCRIPTOR_BYTES == 0 &&
+                       in.dst[0].reg % 4 == 0 && (tag_payload(lo) & 1) == HEAP_RESOURCES;
+        for (u32 i = 0; i < dwords; i++) {
+            IrVal address = x.add(a, x.k(4 * i));
+            ti_write_sgpr(x, in.dst[0], i, address);
+            u32 field = i % (SHADER_SHADOW_DESCRIPTOR_BYTES / 4);
+            if (aligned && field == 2) {
+                IrVal* pair = x.bounds_pair[((in.dst[0].reg + i) & 127) / 4];
+                pair[0] = x.add(a, x.k(4 * (i - 1)));
+                pair[1] = address;
+            }
+        }
         return true;
     }
     if (!buffer && tag_kind(lo) == TAG_USER_DATA) {
@@ -1967,9 +2030,19 @@ IrVal ti_direct_read(IrTranslator& x) {
 // records. The record's first byte decides (formatted accesses may be narrower than a dword); the desktop
 // view bounds the rest. A stride of 0 (which the shadow gives raw views, with OOB_SELECT 0 and records in
 // bytes) checks the byte offset.
-static IrVal indexed_offset(IrTranslator& x, u32 rsrc, IrVal index, IrVal stride, IrVal offset,
-                            bool oob_zero) {
-    IrVal records = ti_sgpr_data(x, rsrc + 2);
+static IrVal indexed_offset(IrTranslator& x, u32 rsrc, IrVal index, IrVal offset, bool oob_zero) {
+    IrVal d1, records;
+    const IrVal* pair = x.bounds_pair[(rsrc & 127) / 4];
+    if (oob_zero && pair[0] == ti_sgpr(x, rsrc + 1) && pair[1] == ti_sgpr(x, rsrc + 2)) {
+        // Both words stay in the same 32-byte slot. Past the heap the entire null record is zero.
+        IrVal bounds = ti_shadow_load(x, pair[0], 3);
+        d1 = ir_extract(x.m, bounds, 0);
+        records = ir_extract(x.m, bounds, 1);
+    } else {
+        d1 = ti_sgpr_data(x, rsrc + 1);
+        records = ti_sgpr_data(x, rsrc + 2);
+    }
+    IrVal stride = x.band(x.lshri(d1, 16), x.k(0x3FFFu));
     // index * stride + offset must not wrap past 32 bits. The stride has 14 bits, so the product's high
     // half is zero exactly when (index_hi * stride + (index_lo * stride >> 16)) fits in 16 bits; the add
     // wraps exactly when the sum ends below the offset. 32-bit math only: NVIDIA's compiler refuses some
@@ -2140,14 +2213,16 @@ static bool emit_buffer(IrTranslator& x, const RdnaInst& in) {
             // Indexed: the console's stride, from the descriptor's second dword as the program has it
             // (the shadow's copy of the slot's while it is unchanged), and the console's bounds.
             IrVal offset = x.add(x.add(voffset, x.k((u32)in.mem.offset)), soffset(x, in, 2));
-            IrVal stride =
-                in.mem.idxen ? x.band(x.lshri(ti_sgpr_data(x, rsrc + 1), 16), x.k(0x3FFFu)) : x.k(0);
-            IrVal b;
-            if (in.mem.idxen && buffer_bounds_readable(t, rsrc)) {
-                bool oob_zero = descriptor_origin(t, rsrc, 4, HEAP_RESOURCES, 0) == ORIGIN_HEAP;
-                b = indexed_offset(x, rsrc, index, stride, offset, oob_zero);
-            } else
-                b = x.add(x.mul(index, stride), offset);
+            IrVal b = offset;
+            if (in.mem.idxen) {
+                if (buffer_bounds_readable(t, rsrc)) {
+                    bool oob_zero = descriptor_origin(t, rsrc, 4, HEAP_RESOURCES, 0) == ORIGIN_HEAP;
+                    b = indexed_offset(x, rsrc, index, offset, oob_zero);
+                } else {
+                    IrVal stride = x.band(x.lshri(ti_sgpr_data(x, rsrc + 1), 16), x.k(0x3FFFu));
+                    b = x.add(x.mul(index, stride), offset);
+                }
+            }
             address = view_offset(x, rsrc, b);
             written_at = b;
             u32 bytes = atomic ? 4 : dwords * 4;

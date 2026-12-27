@@ -766,11 +766,10 @@ static void test_memory(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out,
     };
     CHECK(translate_with(ir, k_bias_unbounded, sizeof(k_bias_unbounded), wave32, false, &desc, &out, &dump));
     CHECK(count(dump, "i32 0x80000000)") == 1);
-    // Indexed: the stride, the bias, and the record count (unmodified heap descriptor has OOB_SELECT == 0,
-    // skipping the dword-3 shadow load), three shadow reads for both accesses; out of range is a select, not
-    // a branch.
+    // Indexed: both accesses share the stride/count pair and the bias, with no OOB_SELECT read.
     CHECK(translate_with(ir, k_bias_indexed, sizeof(k_bias_indexed), wave32, false, &desc, &out, &dump));
-    CHECK(count(dump, "rawBufferLoad") == 5 && count(dump, "br i1") == 0);
+    CHECK(count(dump, "rawBufferLoad") == 4 && count(dump, "i8 3, i32 4") == 1);
+    CHECK(count(dump, "br i1") == 0);
 
     // A root read of four dwords: one load with all four components, no guard under the full EXEC.
     CHECK(translate_with(ir, k_root_load, sizeof(k_root_load), wave32, false, &desc, &out, &dump));

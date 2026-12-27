@@ -245,6 +245,10 @@ struct IrTranslator {
     u32 capture_count;
     u32 capture_reg[TI_MAX_CAPTURE];
     IrVal capture_value[TI_MAX_CAPTURE];
+    // SSA addresses of adjacent stride/count dwords from one aligned descriptor load, by SGPR quartet.
+    // Both must still match at the indexed access; a tag alone doesn't prove adjacency after moves.
+    IrVal bounds_pair[32][2];
+
     // The kind conditions of the regions in one program block (kind_cache_block: that block + 1), by
     // descriptor value: tested once per value (see region_kind_is_uav).
     u32 kind_cache_block;
@@ -538,7 +542,9 @@ IrVal ti_shadow_load(IrTranslator& x, IrVal address, u32 mask);
 // The raw view of root descriptor parameter `parameter` (a ByteAddressBuffer, or an RW one for root
 // UAVs); records the use.
 IrVal ti_root_handle(IrTranslator& x, u32 parameter);
-// The address directory (see translate.h): a dword of it at a byte offset, and the miss record's handle.
+// The host-filled address directory (see translate.h): raw ResRet.i32 at a byte offset, a single
+// dword, and the miss record's handle.
+IrVal ti_directory_raw(IrTranslator& x, IrVal offset, u32 mask);
 IrVal ti_directory_dword(IrTranslator& x, IrVal offset);
 IrVal ti_directory_misses(IrTranslator& x);
 // `dwords` dwords at title GPU address (lo, hi) through the directory, into `out`; `record` (i1): whether the

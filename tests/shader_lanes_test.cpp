@@ -1001,7 +1001,8 @@ static const u32 k_ray_tracing_program[] = {
 // put together at run time (its base from a VGPR) whose 40 records end before the last lanes' indices
 // (OOB_SELECT 1, index checked): zeros past them. Regions 5 and 6: a raw buffer dwordx2 (OOB_SELECT 3) at
 // 0x1_8001_fff8 + lane * 4 through a descriptor of 256 bytes: lane 1 straddles the pages, dwords from byte
-// 256 on read 0.
+// 256 on read 0. Regions 7-10: four dwords crossing the same page boundary at three different splits.
+// Regions 11-14: four dwords from descriptor slots 32-40, skipping the shadow's kind at each slot end.
 static const u32 k_directory_program[] = {
     0xbe8203c1,             // 0x0: s_mov_b32 s2, -1
     0xbe830380,             // 0x4: s_mov_b32 s3, 0
@@ -1030,15 +1031,27 @@ static const u32 k_directory_program[] = {
     0xbe9203ff, 0x00000100, // 0x94: s_mov_b32 s18, 0x100
     0xbe9303ff, 0x30000000, // 0x9c: s_mov_b32 s19, 0x30000000
     0xe0341000, 0x80041002, // 0xa4: buffer_load_dwordx2 v[16:17], v2, s[16:19], 0 offen
-    0xbf8c3f70,             // 0xac: s_waitcnt vmcnt(0)
-    0xe0701000, 0x80000602, // 0xb0: buffer_store_dword v6, v2, s[0:3], 0 offen
-    0xe0701100, 0x80000a02, // 0xb8: buffer_store_dword v10, v2, s[0:3], 0 offen offset:256
-    0xe0701200, 0x80000b02, // 0xc0: buffer_store_dword v11, v2, s[0:3], 0 offen offset:512
-    0xe0701300, 0x80000e02, // 0xc8: buffer_store_dword v14, v2, s[0:3], 0 offen offset:768
-    0xe0701400, 0x80000f02, // 0xd0: buffer_store_dword v15, v2, s[0:3], 0 offen offset:1024
-    0xe0701500, 0x80001002, // 0xd8: buffer_store_dword v16, v2, s[0:3], 0 offen offset:1280
-    0xe0701600, 0x80001102, // 0xe0: buffer_store_dword v17, v2, s[0:3], 0 offen offset:1536
-    0xbf810000,             // 0xe8: s_endpgm
+    0xdc388000, 0x167d0008, // global_load_dwordx4 v[22:25], v[8:9], off
+    0x4a3404ff, 0x80040400, // v_add_nc_u32 v26, 0x80040400, v2
+    0x7e360281,             // v_mov_b32 v27, 1
+    0xdc388000, 0x1c7d001a, // global_load_dwordx4 v[28:31], v[26:27], off
+    0xbf8c3f70,             // s_waitcnt vmcnt(0)
+    0xe0701000, 0x80000602, // buffer_store_dword v6, v2, s[0:3], 0 offen
+    0xe0701100, 0x80000a02, // buffer_store_dword v10, v2, s[0:3], 0 offen offset:256
+    0xe0701200, 0x80000b02, // buffer_store_dword v11, v2, s[0:3], 0 offen offset:512
+    0xe0701300, 0x80000e02, // buffer_store_dword v14, v2, s[0:3], 0 offen offset:768
+    0xe0701400, 0x80000f02, // buffer_store_dword v15, v2, s[0:3], 0 offen offset:1024
+    0xe0701500, 0x80001002, // buffer_store_dword v16, v2, s[0:3], 0 offen offset:1280
+    0xe0701600, 0x80001102, // buffer_store_dword v17, v2, s[0:3], 0 offen offset:1536
+    0xe0701700, 0x80001602, // buffer_store_dword v22, v2, s[0:3], 0 offen offset:1792
+    0xe0701800, 0x80001702, // buffer_store_dword v23, v2, s[0:3], 0 offen offset:2048
+    0xe0701900, 0x80001802, // buffer_store_dword v24, v2, s[0:3], 0 offen offset:2304
+    0xe0701a00, 0x80001902, // buffer_store_dword v25, v2, s[0:3], 0 offen offset:2560
+    0xe0701b00, 0x80001c02, // buffer_store_dword v28, v2, s[0:3], 0 offen offset:2816
+    0xe0701c00, 0x80001d02, // buffer_store_dword v29, v2, s[0:3], 0 offen offset:3072
+    0xe0701d00, 0x80001e02, // buffer_store_dword v30, v2, s[0:3], 0 offen offset:3328
+    0xe0701e00, 0x80001f02, // buffer_store_dword v31, v2, s[0:3], 0 offen offset:3584
+    0xbf810000,             // s_endpgm
 };
 
 // Program Q: one console wave of 64 lanes, regions as in program A. Constant data in the code at code
@@ -1275,7 +1288,8 @@ static const u32 k_loop_descriptor_program[] = {
 // in dword n; the descriptor has 16 bytes of records and a stride of 4. Loads, each stored in a region of
 // its own: offsets 0, 4, 12, 16 (past the end), -4 (before the base), a dwordx2 at 4, index 1, and scalar
 // loads at 0, 16 and -4 (a negative soffset). Then 0x77 is stored at offsets 0, 16 and -4: only the first
-// lands.
+// lands. Region 7 adds a second indexed read with the count replaced by slot dword 4 (zero).
+// The fields still name the same slot but aren't adjacent: reusing the original count would add data.
 static const u32 k_raw_view_bias_program[] = {
     0xbe880400,             // s_mov_b64 s[8:9], s[0:1]
     0xbe8a03c1,             // s_mov_b32 s10, -1
@@ -1302,6 +1316,11 @@ static const u32 k_raw_view_bias_program[] = {
     0xf42004c6, 0x24000000, // s_buffer_load_dword s19, s[12:15], s18
     0xf4280506, 0xfa000008, // s_buffer_load_dwordx4 s[20:23], s[12:15], 0x8 (straddles 16-byte end)
     0xbf8c0070,             // s_waitcnt vmcnt(0) lgkmcnt(0)
+    0xf4000381, 0xfa0000d0, // s_load_dword s14, s[2:3], 0xd0
+    0xbf8cc07f,             // s_waitcnt lgkmcnt(0)
+    0xe0302000, 0x8003100c, // buffer_load_dword v16, v12, s[12:15], 0 idxen
+    0xbf8c3f70,             // s_waitcnt vmcnt(0)
+    0x4a1a210d,             // v_add_nc_u32 v13, v13, v16
     0xe0701000, 0x80020402, // buffer_store_dword v4, v2, s[8:11], 0 offen
     0xe0701100, 0x80020502, // buffer_store_dword v5, v2, s[8:11], 0 offen offset:256
     0xe0701200, 0x80020602, // buffer_store_dword v6, v2, s[8:11], 0 offen offset:512
@@ -1487,6 +1506,16 @@ static u32 directory_expected(u32 r, u32 i) {
         u32 k = r - 5;
         return 4 * i + 4 * k + 4 <= 0x100 ? directory_read(DIRECTORY_FIRST_PAGE + 0xFFF8 + 4 * i + 4 * k) : 0;
     }
+    case 7:
+    case 8:
+    case 9:
+    case 10:
+        return directory_read(DIRECTORY_FIRST_PAGE + 0xFFF0 + 4 * (i + r - 7));
+    case 11:
+    case 12:
+    case 13:
+    case 14:
+        return 0x51000000u + i + r - 11;
     default:
         return UNWRITTEN;
     }
@@ -1933,6 +1962,7 @@ static bool make_directory(GpuBench& b) {
         (u32)(DIRECTORY_FIRST_PAGE >> SHADER_DIRECTORY_PAGE_SHIFT) % (SHADER_DIRECTORY_BLOCK_BYTES / 4);
     block[page] = 1u << 16 | 1u;
     block[page + 1] = 1u << 16 | 0u;
+    block[page + 3] = SHADER_DIRECTORY_DESCRIPTORS << 16;
     b.directory->Unmap(0, nullptr);
     for (u32 i = 0; i < DIRECTORY_MEMORY_BYTES / 4; i++)
         m[i] = directory_memory(4ull * i);
@@ -2079,6 +2109,8 @@ static bool make_shadow(GpuBench& b) {
         shadow_record(slot, bits, record);
         memcpy(p + WRITE_MISS_FMT_SLOT * SHADER_SHADOW_RECORD_BYTES / 4, record, sizeof(record));
     }
+    for (u32 i = 0; i < 67; i++)
+        p[(32 + i / 8) * (SHADER_SHADOW_RECORD_BYTES / 4) + i % 8] = 0x51000000u + i;
     b.shadow->Unmap(0, nullptr);
     return true;
 }
@@ -4298,9 +4330,17 @@ void test_shader_lanes() {
     if (!check_directory_misses(b))
         g_failures++;
     // Program V reads region 15 as it starts: a pattern there for it alone.
+    ShaderInfo table = compute_info(64, 0);
+    table.user_sgprs = 3;
+    table.parameter_count = 2;
+    table.parameters[1].kind = USER_DATA_RESOURCE_TABLE;
+    table.parameters[1].sgpr = 2;
+    table.parameters[1].dwords = 1;
+    table.parameters[1].range_count = 1;
+    table.parameters[1].ranges[0] = {RANGE_UAV, 0, ~0u};
     bool patterned = set_initial_pattern(b, BIAS_VIEW_REGION, true);
     if (!patterned || !run_program(b, "program V", k_raw_view_bias_program, sizeof(k_raw_view_bias_program),
-                                   traced, raw_view_bias_at, nullptr))
+                                   table, raw_view_bias_at, nullptr))
         g_failures++;
     if (!set_initial_pattern(b, BIAS_VIEW_REGION, false))
         g_failures++;
