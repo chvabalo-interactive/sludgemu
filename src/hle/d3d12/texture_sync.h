@@ -88,7 +88,6 @@ void texture_sync_mark_resource(ConsoleResource* r, TextureMarkReason reason,
 void texture_sync_wake_resource(ConsoleResource* r);
 u64 texture_sync_wake_gen();         // bumped only by successful wake pushes (real resurrections)
 u32 texture_sync_wake_urgent_count(); // dirty entries resurrected from dormant, awaiting upload
-u32 texture_sync_dirty_count();       // textures with new contents not uploaded yet
 
 // In-place wake priority for a dirty list: move the `marked` prefix entries (new wakes in
 // inbox order, each present in list exactly once) to the front, keeping all other entries'
@@ -182,11 +181,11 @@ bool texture_sync_record(u32 slot, u64* number, ID3D12GraphicsCommandList8* list
 // and calls gpu_list_pool_submitted before other threads go on, so that textures let go of meanwhile are
 // retired after it. `*number` is the submission (0 if nothing was submitted); the caller gives the rings
 // gpu_ring_submitted, retires `sources`, and runs console_memory_check after releasing its lock. `*more` is
-// whether textures past what one list takes still wait for another call. Returns whether anything was
-// recorded.
-bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, GpuListPool* lists,
-                         TextureUploadSources* sources, GpuRing* scratch, GpuRing* staging,
-                         bool* all_drained, bool* more);
+// whether textures past what one list takes still wait for another call. Returns the dirty count
+// for a progress-bounded retry after a recording failure or device-write completion, zero otherwise.
+u32 texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, GpuListPool* lists,
+                        TextureUploadSources* sources, GpuRing* scratch, GpuRing* staging,
+                        bool* all_drained, bool* more);
 
 // One coherent sample of the tiles this keeps: `pool` as gpu_tiles_pool_stats reports it, taken while the
 // sync lock is held so the tiles counted below are the ones that sample has in `used`. `*deferred_bytes`

@@ -1892,10 +1892,6 @@ u64 texture_sync_wake_gen() {
     return (u64)InterlockedCompareExchange64(&g_sync_wake_gen, 0, 0);
 }
 
-u32 texture_sync_dirty_count() {
-    return (u32)g_sync.dirty;
-}
-
 u32 texture_sync_wake_urgent_count() {
     AcquireSRWLockShared(&g_sync.lock);
     u32 n = g_sync.wake_urgent;
@@ -3864,6 +3860,8 @@ static struct {
     GpuRing* staging; // null for batches with no staged copies
     u64 base, staged_base;
     bool detiles;
+    bool stage_async;
+    volatile LONG stage_claimed;
     D3D12_BARRIER_GROUP before[2], after[2];
     u32 group_count;
 } s_recording; // under g_sync.lock
@@ -4605,9 +4603,9 @@ bool texture_sync_tile_usage(GpuTilePoolStats* pool, u64* deferred_bytes) {
     return valid;
 }
 
-bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, GpuListPool* lists,
-                         TextureUploadSources* sources, GpuRing* scratch, GpuRing* staging,
-                         bool* all_drained, bool* more) {
+u32 texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, GpuListPool* lists,
+                        TextureUploadSources* sources, GpuRing* scratch, GpuRing* staging,
+                        bool* all_drained, bool* more) {
     *number = 0;
     *all_drained = *more = false;
     report_refused();
@@ -4625,7 +4623,7 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, GpuLi
         // done_gen (a fresh requester's number always exceeds it) and is re-polled on every
         // submission through texture_sync_pending, then executed by the submit below.
         *all_drained = !compaction_active_lockfree();
-        return false;
+        return 0;
     }
     u64 ref_base = 0, ref_size = 0;
     DemotedStrip demoted[16];
@@ -4642,6 +4640,7 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, GpuLi
     u64 ts3 = prof ? prof_now_qpc() : 0;
     PtDependency dependency = PtDependency::None;
     bool hit_limit = false;
+    u32 finished = mem_device_writes_finished();
     UploadListAcquire acq = {lists, slot, nullptr, 0, lists == nullptr};
     bool recorded =
         g_sync.dirty && record_uploads(&acq, sources, scratch, staging, true, &dependency,
@@ -4747,6 +4746,7 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, GpuLi
     *all_drained = (!hit_limit && !compact_waiting && g_sync.dirty == 0 && g_sync.removed_count == 0 &&
                     (!g_sync.pending_count || !unmaps_due()));
     *more = hit_limit && recorded;
+    u32 retry = *more ? 0 : (u32)g_sync.dirty;
     ReleaseSRWLockExclusive(&g_sync.lock);
     if (demoted_n)
         unwatch_demoted_strips(demoted, demoted_n);
@@ -4759,7 +4759,15 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, GpuLi
         prof_record(PROF_TS_UNMAPS, prof_qpc_to_us((ts3 - ts2) + unmap_post_ticks));
         prof_record(PROF_TS_EXEC_CLOSE, prof_qpc_to_us((ts6 - ts4) - unmap_post_ticks), sources->count);
     }
-    return recorded;
+    if (retry && !hit_limit) {
+        // Only blocked writes remained. A completion during recording can make even
+        // a bindless source ready. Poll outside the sync lock (it calls us back), but
+        // don't walk the dirty list again when no writes have finished.
+        mem_poll_device_writes();
+        if (finished == mem_device_writes_finished())
+            retry = 0;
+    }
+    return retry;
 }
 
 // Copies what a part's loads read from staging there.
@@ -4795,6 +4803,18 @@ static u64 stage_part(const UploadPart& part) {
     if (bytes)
         mem_wc_fence();
     return bytes;
+}
+
+// Recording references GPU addresses, not the contents of the staging range. A large
+// single part can populate that range concurrently, even with too few copies to split
+// command lists. The recording thread takes the job itself if the pool hasn't started it.
+static void CALLBACK stage_single(PTP_CALLBACK_INSTANCE, void*, PTP_WORK) {
+    if (InterlockedExchange(&s_recording.stage_claimed, 1))
+        return;
+    u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
+    u64 bytes = stage_part(s_recording.parts[0]);
+    if (t0)
+        prof_record(PROF_TS_REC_COPY, prof_qpc_to_us(prof_now_qpc() - t0), bytes);
 }
 
 // Detiles a part's swizzled loads into the scratch ring.
@@ -4868,7 +4888,7 @@ static void CALLBACK record_parts(PTP_CALLBACK_INSTANCE, void*, PTP_WORK) {
             return;
         const UploadPart& part = s_recording.parts[i];
         u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
-        u64 bytes = stage_part(part);
+        u64 bytes = s_recording.stage_async ? 0 : stage_part(part);
         u64 t1 = t0 ? prof_now_qpc() : 0;
         detile_part(part);
         if (i == 0)
@@ -4884,7 +4904,8 @@ static void CALLBACK record_parts(PTP_CALLBACK_INSTANCE, void*, PTP_WORK) {
         if (FAILED(hr))
             InterlockedExchange(&s_recording.closed, hr);
         if (t0) {
-            prof_record(PROF_TS_REC_COPY, prof_qpc_to_us(t1 - t0), bytes);
+            if (!s_recording.stage_async)
+                prof_record(PROF_TS_REC_COPY, prof_qpc_to_us(t1 - t0), bytes);
             prof_record(PROF_TS_REC_CMD, prof_qpc_to_us(prof_now_qpc() - t1), part.end - part.first);
         }
     }
@@ -5501,6 +5522,16 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
     s_recording.staged_base = staged_base;
     s_recording.detiles = total > 0;
     split_loads(acq, load_count, copy_count, has_dup_tex);
+    static PTP_WORK stage_work;
+    // Keep small copies inline. Multi-part recording already stages on its workers.
+    bool overlap = s_recording.count == 1 && staged_total >= MiB(1);
+    if (overlap && !stage_work)
+        stage_work = CreateThreadpoolWork(stage_single, nullptr, nullptr);
+    s_recording.stage_async = overlap && stage_work;
+    if (s_recording.stage_async) {
+        s_recording.stage_claimed = 0;
+        SubmitThreadpoolWork(stage_work);
+    }
     if (!has_dup_tex) {
         D3D12_BUFFER_BARRIER pre_buf = {D3D12_BARRIER_SYNC_COMPUTE_SHADING,
                                         D3D12_BARRIER_SYNC_COPY,
@@ -5577,7 +5608,8 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
         if (s_recording.count > 1 && s_helpers)
             WaitForThreadpoolWorkCallbacks(s_helpers, TRUE); // those not started have nothing left to do
     } else {
-        stage_part(s_recording.parts[0]);
+        if (!s_recording.stage_async)
+            stage_part(s_recording.parts[0]);
         detile_part(s_recording.parts[0]);
         if (total > 0) {
             scratch_barrier(list, scratch->buffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
@@ -5594,6 +5626,11 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
             scratch_barrier(list, scratch->buffer, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_SOURCE,
                             D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_ACCESS_NO_ACCESS);
         }
+    }
+    if (s_recording.stage_async) {
+        stage_single(nullptr, nullptr, nullptr);
+        // Join under g_sync.lock, before Close, rollback, submission or reuse of the plan.
+        WaitForThreadpoolWorkCallbacks(stage_work, TRUE);
     }
     if (prof) {
         u64 r2 = prof_now_qpc();

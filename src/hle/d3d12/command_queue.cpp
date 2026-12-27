@@ -187,7 +187,9 @@ static volatile LONG64 g_uploads_trim_ms = 0;
 // completely drained (not waiting for device writes and not skipped due to `try_only` lock contention).
 // A caller that just polled can skip the initial probe, never the recheck under the lock.
 static bool run_uploads_on_tile_queue(bool try_only = false, bool* all_drained_out = nullptr,
-                                      bool pending = false) {
+                                      bool pending = false, u32* retry_out = nullptr) {
+    if (retry_out)
+        *retry_out = 0;
     if (all_drained_out)
         *all_drained_out = false;
     ID3D12CommandQueue* queue = gpu_tile_queue();
@@ -268,8 +270,10 @@ static bool run_uploads_on_tile_queue(bool try_only = false, bool* all_drained_o
     for (bool more = true; more;) {
         u64 number = 0;
         sources.count = 0;
-        texture_sync_submit(queue, slot, &number, &g_uploads.lists, &sources, &g_uploads.scratch,
-                            &g_uploads.staging, &all_drained, &more);
+        u32 retry = texture_sync_submit(queue, slot, &number, &g_uploads.lists, &sources, &g_uploads.scratch,
+                                        &g_uploads.staging, &all_drained, &more);
+        if (retry_out)
+            *retry_out = retry;
         if (number) {
             gpu_ring_submitted(&g_uploads.scratch, number);
             gpu_ring_submitted(&g_uploads.staging, number);
@@ -1083,8 +1087,14 @@ static void execute_lists(ConsoleCommandQueue* self, UINT count, ListRecording* 
                 break;
             if (seg.sync == LIST_SYNC_WAIT) {
                 u64 comp = seg.fence->GetCompletedValue();
-                if (comp != UINT64_MAX && comp >= seg.value)
+                if (comp != UINT64_MAX && comp >= seg.value) {
+                    // A storage fence can become satisfied after preparation skipped
+                    // its still-being-written textures. No backlog replay or descriptor
+                    // fill necessarily follows for a bindless read.
+                    if (group.uploads_done && !group.uploads_drained)
+                        upload_textures(self);
                     continue; // wait is already satisfied; keep coalescing SubmitBatch
+                }
             }
             if (list->segments[s + 1].signal_only)
                 continue; // signaled together with the next
@@ -1203,19 +1213,16 @@ static GroupPreparation prepare_group(const QueueCall* calls, u32 count) {
     }
     // Copy queues too: a load left waiting would run after their copies into its texture, and undo them.
     group.upload_gen = texture_sync_release_gen();
-    if (run_uploads_on_tile_queue(false, &group.uploads_drained)) {
-        group.uploads_done = true;
-        // A pass uploads a budget's worth. What the title wrote before these submissions is in memory
-        // for their work on console, whatever the GPU reads it through (bindless reads included, which
-        // no table mirror wakes): passes go on while they make progress. What is still being written
-        // (device writes) or written meanwhile stays for later submissions.
-        for (u32 prev = texture_sync_dirty_count(); !group.uploads_drained && prev;) {
-            run_uploads_on_tile_queue(false, &group.uploads_drained);
-            u32 now = texture_sync_dirty_count();
-            if (now >= prev)
-                break;
-            prev = now;
-        }
+    // The tile-queue drain already submits every budget-limited list, including
+    // bindless sources. Retry a failed recording or newly finished device writes
+    // only while the remainder shrinks, not unchanged writes or compaction.
+    u32 retry;
+    group.uploads_done = run_uploads_on_tile_queue(false, &group.uploads_drained, false, &retry);
+    while (retry) {
+        u32 prev = retry;
+        run_uploads_on_tile_queue(false, &group.uploads_drained, false, &retry);
+        if (retry >= prev)
+            break;
     }
     return group;
 }

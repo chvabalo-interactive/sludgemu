@@ -1439,28 +1439,62 @@ static HRESULT decode(Decoder* d, const DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST& r
     return hr;
 }
 
+// One waiter on DirectStorage, one shared pull at a time. A pull reserves at most one
+// wave of work, not a private batch per decoder. Whoever finishes first takes the next
+// request, even while the slowest request from an earlier wave is still decoding.
+static struct {
+    SRWLOCK lock;
+    CONDITION_VARIABLE ready;
+    DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST requests[8];
+    UINT32 width, next, count;
+    bool fetching;
+} g_decode = {SRWLOCK_INIT, CONDITION_VARIABLE_INIT};
+
+static DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST take_request(HANDLE event) {
+    AcquireSRWLockExclusive(&g_decode.lock);
+    while (g_decode.next == g_decode.count) {
+        if (g_decode.fetching) {
+            SleepConditionVariableSRW(&g_decode.ready, &g_decode.lock, INFINITE, 0);
+            continue;
+        }
+        g_decode.fetching = true;
+        ReleaseSRWLockExclusive(&g_decode.lock);
+        UINT32 count = 0;
+        do {
+            HRESULT hr = g_decompression_queue->GetRequests(g_decode.width, g_decode.requests, &count);
+            if (FAILED(hr))
+                FATAL("cannot fetch DirectStorage requests (0x%08lx)", (unsigned long)hr);
+            if (!count && WaitForSingleObject(event, INFINITE) != WAIT_OBJECT_0)
+                FATAL("cannot wait for DirectStorage requests (%lu)", GetLastError());
+        } while (!count);
+        AcquireSRWLockExclusive(&g_decode.lock);
+        g_decode.fetching = false;
+        g_decode.next = 0;
+        g_decode.count = count;
+        // We take one. Wake peers for the rest and one to watch for the next arrival.
+        for (UINT32 i = 0; i < count; i++)
+            WakeConditionVariable(&g_decode.ready);
+    }
+    auto request = g_decode.requests[g_decode.next++];
+    ReleaseSRWLockExclusive(&g_decode.lock);
+    return request;
+}
+
 static DWORD WINAPI decoder_thread(void*) {
     Decoder decoder = {libdeflate_alloc_decompressor(), {}, {}};
     if (!decoder.inflater)
         FATAL("out of memory starting a DirectStorage decoder");
     HANDLE event = g_decompression_queue->GetEvent();
-    DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST requests[16];
-    DSTORAGE_CUSTOM_DECOMPRESSION_RESULT results[16];
     for (;;) {
-        WaitForSingleObject(event, INFINITE);
-        for (;;) {
-            UINT32 count = 0;
-            if (FAILED(g_decompression_queue->GetRequests(ARRAY_COUNT(requests), requests, &count)) ||
-                count == 0)
-                break;
-            for (UINT32 i = 0; i < count; i++) {
-                results[i].Id = requests[i].Id;
-                results[i].Result = decode(&decoder, requests[i]);
-                if (FAILED(results[i].Result))
-                    InterlockedIncrement(&g_stats.decompression_errors);
-            }
-            g_decompression_queue->SetRequestResults(count, results);
-        }
+        auto request = take_request(event);
+        DSTORAGE_CUSTOM_DECOMPRESSION_RESULT result = {};
+        result.Id = request.Id;
+        result.Result = decode(&decoder, request);
+        if (FAILED(result.Result))
+            InterlockedIncrement(&g_stats.decompression_errors);
+        HRESULT hr = g_decompression_queue->SetRequestResults(1, &result);
+        if (FAILED(hr))
+            FATAL("cannot complete DirectStorage request (0x%08lx)", (unsigned long)hr);
     }
 }
 
@@ -1579,22 +1613,22 @@ static BOOL CALLBACK init_desktop(PINIT_ONCE, void*, void**) {
         return FALSE;
     }
 
-    // Decoding stands in for the console's hardware decoders. Requests are independent, so they
-    // spread over a few threads, which give way to the title's: they share its cores here.
+    // Keep the existing per-host ceiling on inflaters and retained scratch. Only workers
+    // with requests run, at normal priority: the title may be waiting on their results.
     u32 threads = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) / 4;
     if (threads < 2)
         threads = 2;
-    if (threads > 8)
-        threads = 8;
+    if (threads > ARRAY_COUNT(g_decode.requests))
+        threads = ARRAY_COUNT(g_decode.requests);
+    g_decode.width = threads;
     for (u32 i = 0; i < threads; i++) {
         HANDLE t = CreateThread(nullptr, 0, decoder_thread, nullptr, 0, nullptr);
         if (!t)
             FATAL("cannot create DirectStorage decoder thread (%lu)", GetLastError());
         SetThreadDescription(t, L"sludgemu dstorage decoder");
-        SetThreadPriority(t, THREAD_PRIORITY_BELOW_NORMAL);
         CloseHandle(t);
     }
-    LOG_I("dstorage", "desktop DirectStorage ready, %u decoder threads", threads);
+    LOG_I("dstorage", "desktop DirectStorage ready, up to %u concurrent decoders", threads);
     return TRUE;
 }
 
