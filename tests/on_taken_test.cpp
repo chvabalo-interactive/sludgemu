@@ -216,6 +216,21 @@ static bool record_copy(Recorder* r, ID3D12Resource* dst, u64 dst_offset, ID3D12
 // queues may run. Armed, it reports the cut and parks the faulting thread until the test releases it;
 // disarmed, it does nothing (every other fault in this test passes straight through).
 
+static ID3D12Fence* g_drain_gate;
+static GpuRetirePoint g_drain_point;
+static u32 g_drain_slot = GPU_NO_QUEUE;
+
+void on_taken_test_queue_drain(u32 slot) {
+    if (slot != g_drain_slot)
+        return;
+    CHECK(!gpu_retire_point_reached(g_drain_point));
+    GpuRetirePoint during;
+    gpu_handed_point(&during);
+    CHECK(during.after[slot] == g_drain_point.after[slot]);
+    CHECK(!gpu_retire_point_reached(during));
+    CHECK(SUCCEEDED(g_drain_gate->Signal(1)));
+}
+
 static HANDLE g_cut_reached;
 static HANDLE g_cut_release;
 static volatile LONG g_cut_armed;
@@ -3029,7 +3044,25 @@ static void run_coverage_epochs(ID3D12Device* device, ID3D12CommandQueue* queue,
     CHECK(!gpu_page_tables_covers(later));
     gpu_page_tables_submit(queue);
     CHECK(gpu_page_tables_covers(later));
+    // A gated last submission must remain visible to both old and new retirement snapshots. Release
+    // the gate at the unregister wait boundary so no scheduling or sleep can race the assertions.
+    CHECK(SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_drain_gate))));
+    if (g_drain_gate) {
+        g_drain_slot = other_slot;
+        CHECK(SUCCEEDED(other->Wait(g_drain_gate, 1)));
+        u64 last = gpu_queue_execute(other, other_slot, 0, nullptr);
+        gpu_handed_point(&g_drain_point);
+        CHECK(g_drain_point.after[other_slot] == last);
+        CHECK(!gpu_retire_point_reached(g_drain_point));
+    }
     gpu_queue_unregister(other_slot);
+    if (g_drain_gate) {
+        CHECK(g_drain_gate->GetCompletedValue() == 1);
+        CHECK(gpu_retire_point_reached(g_drain_point));
+        g_drain_slot = GPU_NO_QUEUE;
+        g_drain_gate->Release();
+        g_drain_gate = nullptr;
+    }
     other->Release();
     readback->Release();
 }

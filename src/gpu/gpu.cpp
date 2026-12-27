@@ -1352,21 +1352,34 @@ void gpu_queue_unregister(u32 slot) {
     // itself stays as it is while the slot is cleared.
     SRWLOCK* exec = &g_queues[slot].exec_lock;
     AcquireSRWLockExclusive(exec);
-    AcquireSRWLockExclusive(&g_submit_lock);
-    GpuQueueSlot q = g_queues[slot];
-    memset(&g_queues[slot], 0, offsetof(GpuQueueSlot, exec_lock));
-    g_queues[slot].generation = q.generation;
-    // Whatever waited on this queue now only waits for it to drain, which happens below.
-    if (g_retired_count) {
-        u32 mask = g_retired_capacity - 1;
-        for (u32 i = 0; i < g_retired_count; i++)
-            g_retired[(g_retired_head + i) & mask].point.after[slot] = 0;
+    AcquireSRWLockShared(&g_submit_lock);
+    GpuQueueSlot& q = g_queues[slot];
+    ID3D12Fence* fence = q.fence;
+    u64 last = q.submitted;
+    ReleaseSRWLockShared(&g_submit_lock);
+
+    // Empty and reused slots mean complete to every retire point, including deferred tile unmaps.
+    // Keep this generation visible until it drains. Other queues must be free to signal its waits.
+    if (fence->GetCompletedValue() < last) {
+#ifdef SLUDGE_ON_TAKEN_TEST
+        extern void on_taken_test_queue_drain(u32 slot);
+        on_taken_test_queue_drain(slot);
+#endif
+        HRESULT hr = fence->SetEventOnCompletion(last, nullptr);
+        if (FAILED(hr) && fence->GetCompletedValue() < last) {
+            LOG_E("gpu", "cannot drain queue slot %u (0x%08lx); unsafe to release its resources", slot,
+                  (unsigned long)hr);
+            abort();
+        }
     }
+
+    AcquireSRWLockExclusive(&g_submit_lock);
+    u32 generation = q.generation;
+    memset(&q, 0, offsetof(GpuQueueSlot, exec_lock));
+    q.generation = generation;
     ReleaseSRWLockExclusive(&g_submit_lock);
     ReleaseSRWLockExclusive(exec);
-    if (q.fence->GetCompletedValue() < q.submitted)
-        q.fence->SetEventOnCompletion(q.submitted, nullptr); // blocks until the queue is idle
-    q.fence->Release();
+    fence->Release();
 }
 
 u64 gpu_queue_submitted(u32 slot) {
