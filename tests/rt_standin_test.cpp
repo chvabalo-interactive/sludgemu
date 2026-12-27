@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "dxil_test_gpu.h"
+#include "gpu/rt_structures.h"
 #include "shaders/rt_instances_cs.h"
 #include "shaders/rt_leaves_cs.h"
 #include "shaders/rt_vertices_cs.h"
@@ -267,7 +268,7 @@ static void test_rt_vertices_and_leaves(Gpu& g, ID3D12GraphicsCommandList7* list
                                         const RtComputePass& lpass) {
     const u32 upload_bytes = 4096;
     const u32 dst_bytes = 256;
-    const u32 nodes_bytes = 512;
+    const u32 nodes_bytes = 80 * 64;
 
     ID3D12Resource* up = rt_buffer(g.device, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE,
                                    D3D12_RESOURCE_STATE_GENERIC_READ, upload_bytes);
@@ -348,6 +349,23 @@ static void test_rt_vertices_and_leaves(Gpu& g, ID3D12GraphicsCommandList7* list
         u32 pair[2] = {q0, q1};
         memcpy(up_ptr + 768 + 32 + i * 8, pair, 8);
     }
+    const u16 snorm4[][4] = {{0x8000, 0, 32767, 123}, {0, 32767, 0, 456}, {32767, 0, 0x8001, 789}};
+    const u16 snorm2[][2] = {{0x8000, 0}, {0, 32767}, {32767, 0}};
+    const u16 order[] = {2, 1, 0, 1, 0, 2};
+    memcpy(up_ptr + 1024, snorm4, sizeof(snorm4));
+    memcpy(up_ptr + 1088, snorm2, sizeof(snorm2));
+    memcpy(up_ptr + 1152, order, sizeof(order));
+    // Two geometries share indices. Only lane zero of the second group is live.
+    const RtLeafRow rows[] = {
+        {{65, 2, 1, RT_LEAF_HEADER | RT_LEAF_INDEXED}, 1280, 1536, 0},
+        {{65, 2, 1, RT_LEAF_HEADER | RT_LEAF_INDEXED}, 1280, 1536, 64},
+        {{1, 67, 0x201, RT_LEAF_INDEXED}, 1344, 1536, 0},
+    };
+    memcpy(up_ptr + 1280, f3_in, 36);
+    memcpy(up_ptr + 1344, q_decoded, 36);
+    for (u32 i = 0; i < 65 * 3; i++)
+        ((u32*)(up_ptr + 1536))[i] = 2 - i % 3;
+    memcpy(up_ptr + 2560, rows, sizeof(rows));
     up->Unmap(0, nullptr);
 
     const u64 up_va = up->GetGPUVirtualAddress();
@@ -446,6 +464,40 @@ static void test_rt_vertices_and_leaves(Gpu& g, ID3D12GraphicsCommandList7* list
         for (u32 i = 0; i < 3; i++)
             CHECK(((const u32*)out)[i * 3] == 0x7FC00000u);
 
+        auto leaves = [&](u32 src, u32 second, RtLeafParams params, u32 groups) {
+            g.allocator->Reset();
+            list->Reset(g.allocator, nullptr);
+            list->SetComputeRootSignature(lpass.signature);
+            list->SetPipelineState(lpass.pipeline);
+            list->SetComputeRoot32BitConstants(0, 4, &params, 0);
+            list->SetComputeRootShaderResourceView(1, up_va + src);
+            list->SetComputeRootShaderResourceView(2, up_va + second);
+            list->SetComputeRootUnorderedAccessView(3, nodes_va);
+            list->Dispatch(groups, 1, 1);
+            rt_buffer_barrier(list, nodes_uav, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                              D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_SYNC_COPY,
+                              D3D12_BARRIER_ACCESS_COPY_SOURCE);
+            list->CopyBufferRegion(rb, dst_bytes, nodes_uav, 0, nodes_bytes);
+            return rt_submit_and_wait(g, list);
+        };
+        for (u32 dim = 2; dim <= 3; dim++) {
+            u32 flags = RT_LEAF_INDEXED | RT_LEAF_HEADER | RT_LEAF_INDEX16 |
+                        (dim == 2 ? RT_LEAF_SNORM2 : RT_LEAF_SNORM4);
+            CHECK(leaves(dim == 2 ? 1088 : 1024, 1152, {2, 2, 1, flags}, 1));
+            const f32 positions[][3] = {{-1, 0, 1}, {0, 1, 0}, {1, 0, -1}};
+            for (u32 i = 0; i < 6; i++)
+                for (u32 c = 0; c < 3; c++)
+                    CHECK(lv[(i / 3) * 16 + (i % 3) * 3 + c] ==
+                          (c < dim ? positions[order[i]][c] : 0));
+        }
+        CHECK(leaves(0, 2560, {0, 0, 0, RT_LEAF_BATCH}, 3));
+        const u32* table = (const u32*)(out + dst_bytes + 64);
+        CHECK(table[0] == 2 && table[2] == 67);
+        CHECK(lmeta[64 * 16 + 1] == 64 && lmeta[65 * 16] == 0x201 && lmeta[65 * 16 + 1] == 0);
+        for (u32 i = 0; i < 3; i++) {
+            CHECK(!memcmp(lv + 64 * 16 + i * 3, f3_in[2 - i], 12));
+            CHECK(!memcmp(lv + 65 * 16 + i * 3, q_decoded[2 - i], 12));
+        }
         rb->Unmap(0, nullptr);
     }
 

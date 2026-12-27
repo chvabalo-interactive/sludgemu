@@ -24,6 +24,7 @@
 #include "gpu/page_tables.h"
 #include "gpu/address_directory.h"
 #include "gpu/rt_structures.h"
+#include "hle/d3d12/allocator_scratch.h"
 #include "hle/d3d12/command_list.h"
 #include "hle/d3d12/d3d12_objects.h"
 #include "hle/hle.h"
@@ -118,6 +119,15 @@ console_geometry(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS& inp
                                                              : *inputs.ppGeometryDescs[i];
 }
 
+// A conversion names its own geometry, an earlier identical conversion, or no copy.
+static constexpr u32 DIRECT = UINT32_MAX;
+struct GeometryPlan {
+    u32 vertex, index;
+    RtVertexKind kind;
+    RtIndexKind indices;
+    bool flip;
+};
+
 // Desktop inputs of console build inputs, geometries in one array: clustered indices stand as the 32-bit
 // ones the index pass makes of them, strides lose the console's flag bit; with `translate`, the geometries'
 // title addresses made desktop ones (top-level inputs keep theirs: the instance pass reads them), quantized
@@ -133,7 +143,8 @@ static bool desktop_inputs(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_I
     if (inputs->Type != D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL || !inputs->NumDescs)
         return true;
     D3D12_RAYTRACING_GEOMETRY_DESC* g =
-        (D3D12_RAYTRACING_GEOMETRY_DESC*)malloc(inputs->NumDescs * sizeof(*g));
+        (D3D12_RAYTRACING_GEOMETRY_DESC*)malloc(inputs->NumDescs *
+                                                (sizeof(*g) + (translate ? sizeof(GeometryPlan) : 0)));
     if (!g)
         return false;
     bool ok = true;
@@ -179,7 +190,6 @@ static bool desktop_inputs(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_I
     return true;
 }
 
-// Sizes of the structure `inputs` describe, as the desktop driver builds it.
 // Triangles of console triangle geometry `t`.
 static u32 triangle_count(const D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC& t) {
     return (t.IndexFormat != DXGI_FORMAT_UNKNOWN ? t.IndexCount : t.VertexCount) / 3;
@@ -385,7 +395,9 @@ static void barrier_after(ConsoleCommandList* list) {
 static bool scratch(ConsoleCommandList* list, u64 bytes, u64 alignment, u64* address) {
     ID3D12Resource* buffer;
     u64 offset;
-    if (!console_allocator_scratch(list->allocator, bytes + alignment, &buffer, &offset))
+    // Allocator offsets and resource bases already meet the input passes' alignment.
+    u64 padding = alignment > ALLOCATOR_SCRATCH_ALIGNMENT ? alignment - ALLOCATOR_SCRATCH_ALIGNMENT : 0;
+    if (!console_allocator_scratch(list->allocator, bytes + padding, &buffer, &offset))
         return false;
     *address = (buffer->GetGPUVirtualAddress() + offset + alignment - 1) & ~(alignment - 1);
     return true;
@@ -398,11 +410,174 @@ struct PreparedBuild {
     u64 address;                                // the title structure
     u64 nodes;       // bottom-level: desktop address of its stand-in nodes (0: none)
     u64 nodes_title; // and their title GPU address
+    u64 packed;      // common base of converted geometry, or 0 for separate allocations/direct inputs
+    u64 reported;    // prebuild result for the title, before desktop-only conversions
+    u32 ordinal;
+    u32 leaf_groups;
     bool top;
     bool move;            // built to be moved into memory of its compacted size (RtMove)
     RtLease lease;        // pinned destination ranges, handed to the list's BuiltStructure at record time
     RtLease source_lease; // pinned update-source ranges (none: built afresh, or source is the destination)
 };
+
+static u64 copy_bytes(u32 count) {
+    return ALIGN_UP((u64)count * 12, 16);
+}
+
+// Only a build's own inputs are immutable through all its conversions. Never retain a translated
+// address or scratch copy across calls, lists or replays. A collision just costs another conversion.
+static bool prepare_triangles(ConsoleCommandList* list,
+                              const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS& in,
+                              PreparedBuild* out, bool* pass_ran, bool* changed) {
+    auto* geometries = out->geometries;
+    auto* plan = (GeometryPlan*)(geometries + in.NumDescs);
+    u32 vertices[32] = {}, indices[32] = {};
+    auto slot = [](u64 address) { return (u32)((address >> 2) * 0x9E3779B9u) >> 27; };
+    u64 bytes = 0;
+    bool packed = true;
+    // Updates must keep the original DXR formats, even when alignment or transforms change.
+    bool fixed = !(in.Flags & (D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE |
+                               D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE));
+    for (u32 i = 0; i < in.NumDescs; i++) {
+        if (geometries[i].Type != D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES)
+            continue;
+        auto& t = geometries[i].Triangles;
+        GeometryPlan& p = plan[i];
+        p.vertex = p.index = DIRECT;
+        if (t.VertexCount) {
+            switch (t.VertexFormat) {
+            case DXGI_FORMAT_R32G32B32_FLOAT: p.kind = RT_VERTEX_FLOAT3; break;
+            case CONSOLE_VERTEX_QUANTIZED: p.kind = RT_VERTEX_QUANTIZED; break;
+            case DXGI_FORMAT_R16G16B16A16_FLOAT: p.kind = RT_VERTEX_HALF4; break;
+            case DXGI_FORMAT_R16G16_FLOAT: p.kind = RT_VERTEX_HALF2; break;
+            case DXGI_FORMAT_R16G16B16A16_SNORM: p.kind = RT_VERTEX_SNORM4; break;
+            case DXGI_FORMAT_R16G16_SNORM: p.kind = RT_VERTEX_SNORM2; break;
+            default:
+                LOG_W_ONCE("d3d12", "unsupported acceleration structure vertex format %d; geometry omitted",
+                           t.VertexFormat);
+                t.VertexCount = 0;
+                *changed = true;
+                break;
+            }
+        }
+        if (!t.VertexCount) {
+            if (t.IndexFormat != DXGI_FORMAT_UNKNOWN) {
+                t.IndexBuffer = 0;
+                t.IndexFormat = DXGI_FORMAT_UNKNOWN;
+                t.IndexCount = 0;
+                *changed = true;
+            }
+            continue;
+        }
+        const auto& v = t.VertexBuffer;
+        // SNORM is finite by construction. The direct leaf reader takes tightly packed dwords.
+        if (fixed && v.StartAddress && !t.Transform3x4 && !(v.StartAddress & 3) &&
+            ((p.kind == RT_VERTEX_SNORM4 && v.StrideInBytes == 8) ||
+             (p.kind == RT_VERTEX_SNORM2 && v.StrideInBytes == 4))) {
+            packed = false;
+        } else {
+            u32& prev = vertices[slot(v.StartAddress)];
+            p.vertex = i;
+            if (prev) {
+                const auto& a = geometries[prev - 1].Triangles;
+                if (a.VertexBuffer.StartAddress == v.StartAddress &&
+                    a.VertexBuffer.StrideInBytes == v.StrideInBytes && a.VertexFormat == t.VertexFormat &&
+                    a.Transform3x4 == t.Transform3x4 && a.VertexCount == t.VertexCount)
+                    p.vertex = prev - 1;
+            }
+            if (p.vertex == i) {
+                prev = i + 1;
+                bytes += copy_bytes(t.VertexCount);
+            }
+            *changed |= t.VertexFormat != DXGI_FORMAT_R32G32B32_FLOAT || v.StrideInBytes != 12 ||
+                        t.Transform3x4 != 0 || !v.StartAddress;
+        }
+        u32 triangles = triangle_count(t);
+        out->leaf_groups += (triangles + 63) / 64;
+        if (!t.IndexBuffer || t.IndexFormat == DXGI_FORMAT_UNKNOWN)
+            continue;
+        const auto& c = console_geometry(in, i).Triangles;
+        p.indices = c.IndexFormat == CONSOLE_INDEX_CLUSTERS ? RT_INDEX_CLUSTERS
+                    : t.IndexFormat == DXGI_FORMAT_R32_UINT ? RT_INDEX_32 : RT_INDEX_16;
+        p.flip = p.indices == RT_INDEX_CLUSTERS && (c.VertexBuffer.StrideInBytes & CONSOLE_STRIDE_FLIP);
+        // Every possible 16-bit index is in range. Require whole dwords for the leaf reader.
+        if (fixed && t.IndexFormat == DXGI_FORMAT_R16_UINT && t.VertexCount >= 65536 &&
+            !(t.IndexBuffer & 3) && t.IndexCount && t.IndexCount % 6 == 0) {
+            packed = false;
+            continue;
+        }
+        u32& prev = indices[slot(t.IndexBuffer)];
+        p.index = i;
+        if (prev) {
+            const auto& a = geometries[prev - 1].Triangles;
+            if (a.IndexBuffer == t.IndexBuffer && a.IndexCount == t.IndexCount &&
+                a.VertexCount == t.VertexCount && plan[prev - 1].indices == p.indices &&
+                plan[prev - 1].flip == p.flip)
+                p.index = prev - 1;
+        }
+        if (p.index == i) {
+            prev = i + 1;
+            bytes += copy_bytes(t.IndexCount / 3 ? t.IndexCount / 3 : 1);
+        }
+        *changed |= t.IndexFormat != DXGI_FORMAT_R32_UINT || t.IndexCount % 3 != 0;
+    }
+
+    // One reservation for the whole BLAS. Don't force dedicated oversized resources or require
+    // contiguous room where the allocator could satisfy the individual requests instead.
+    u64 next = 0;
+    if (bytes && bytes <= ALLOCATOR_SCRATCH_BLOCK_BYTES && scratch(list, bytes, 16, &next))
+        out->packed = packed ? next : 0;
+    auto reserve = [&](u32 n, u64* dst) {
+        if (!next)
+            return scratch(list, copy_bytes(n), 16, dst);
+        *dst = next;
+        next += copy_bytes(n);
+        return true;
+    };
+    for (u32 i = 0; i < in.NumDescs; i++) {
+        if (geometries[i].Type != D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES || plan[i].index == DIRECT)
+            continue;
+        auto& t = geometries[i].Triangles;
+        const auto& p = plan[i];
+        u32 triangles = t.IndexCount / 3;
+        if (p.index == i) {
+            u64 copy;
+            if (!reserve(triangles ? triangles : 1, &copy) ||
+                !rt_indices_record(list->desktop, t.IndexBuffer, p.indices, p.flip, triangles, t.VertexCount,
+                                   copy))
+                return false;
+            t.IndexBuffer = copy;
+            *pass_ran |= triangles != 0;
+        } else {
+            t.IndexBuffer = geometries[p.index].Triangles.IndexBuffer;
+        }
+        t.IndexFormat = DXGI_FORMAT_R32_UINT;
+        t.IndexCount = triangles * 3;
+    }
+    for (u32 i = 0; i < in.NumDescs; i++) {
+        if (geometries[i].Type != D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES || plan[i].vertex == DIRECT)
+            continue;
+        auto& t = geometries[i].Triangles;
+        const auto& p = plan[i];
+        if (p.vertex == i) {
+            u64 copy, src = t.VertexBuffer.StartAddress;
+            if (p.kind == RT_VERTEX_QUANTIZED)
+                src -= QUANTIZED_HEADER_BYTES;
+            if (!reserve(t.VertexCount, &copy) ||
+                !rt_vertices_record(list->desktop, src, (u32)t.VertexBuffer.StrideInBytes, p.kind,
+                                    t.VertexCount, t.Transform3x4, copy))
+                return false;
+            t.VertexBuffer.StartAddress = copy;
+            *pass_ran = true;
+        } else {
+            t.VertexBuffer.StartAddress = geometries[p.vertex].Triangles.VertexBuffer.StartAddress;
+        }
+        t.VertexBuffer.StrideInBytes = 12;
+        t.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
+        t.Transform3x4 = 0;
+    }
+    return true;
+}
 
 // Prepares the build of title structure `b.DestAccelerationStructureData`; for a top-level one, records
 // the copy of its instance descriptions (setting `*pass_ran`). A rehydration (`rehydrate`) builds into the
@@ -422,86 +597,21 @@ static bool prepare_build(BvhBuilder* self, ConsoleCommandList* list,
     memset(&d, 0, sizeof(d));
     if (!desktop_inputs(&in, true, list, &d.Inputs, &out->geometries))
         return false;
-    // Index buffers go through the index pass: what the build reads stays inside the vertex buffers.
-    for (u32 g = 0; !top && g < d.Inputs.NumDescs; g++) {
-        D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC& t = out->geometries[g].Triangles;
-        if (out->geometries[g].Type != D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES || !t.IndexBuffer ||
-            t.IndexFormat == DXGI_FORMAT_UNKNOWN)
-            continue;
-        if (!t.VertexCount) { // no vertex for any index to name: an empty geometry
-            t.IndexBuffer = 0;
-            t.IndexFormat = DXGI_FORMAT_UNKNOWN;
-            t.IndexCount = 0;
-            continue;
-        }
-        const D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC& c = console_geometry(in, g).Triangles;
-        RtIndexKind kind = c.IndexFormat == CONSOLE_INDEX_CLUSTERS ? RT_INDEX_CLUSTERS
-                           : t.IndexFormat == DXGI_FORMAT_R32_UINT ? RT_INDEX_32
-                                                                   : RT_INDEX_16;
-        bool flip = kind == RT_INDEX_CLUSTERS && (c.VertexBuffer.StrideInBytes & CONSOLE_STRIDE_FLIP);
-        u32 triangles = t.IndexCount / 3;
-        u64 copy;
-        if (!scratch(list, triangles ? triangles * 12ull : 12, 16, &copy) ||
-            !rt_indices_record(list->desktop, t.IndexBuffer, kind, flip, triangles, t.VertexCount, copy)) {
-            free(out->geometries);
-            return false;
-        }
-        t.IndexBuffer = copy;
-        t.IndexFormat = DXGI_FORMAT_R32_UINT;
-        t.IndexCount = triangles * 3;
-        *pass_ran = true;
-    }
-    // So do vertices, as packed float3: whatever the title's stride and format, the build reads what the pass
-    // wrote, and positions no scene has make their triangles inactive (shaders/rt_vertices.hlsl).
-    for (u32 g = 0; !top && g < d.Inputs.NumDescs; g++) {
-        D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC& t = out->geometries[g].Triangles;
-        if (out->geometries[g].Type != D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES || !t.VertexCount)
-            continue;
-        RtVertexKind kind;
-        u64 src = t.VertexBuffer.StartAddress;
-        switch (t.VertexFormat) {
-        case DXGI_FORMAT_R32G32B32_FLOAT:
-            kind = RT_VERTEX_FLOAT3;
-            break;
-        case CONSOLE_VERTEX_QUANTIZED:
-            kind = RT_VERTEX_QUANTIZED;
-            src -= QUANTIZED_HEADER_BYTES;
-            break;
-        case DXGI_FORMAT_R16G16B16A16_FLOAT:
-            kind = RT_VERTEX_HALF4;
-            break;
-        case DXGI_FORMAT_R16G16_FLOAT:
-            kind = RT_VERTEX_HALF2;
-            break;
-        case DXGI_FORMAT_R16G16B16A16_SNORM:
-            kind = RT_VERTEX_SNORM4;
-            break;
-        case DXGI_FORMAT_R16G16_SNORM:
-            kind = RT_VERTEX_SNORM2;
-            break;
-        default:
-            LOG_W_ONCE("d3d12",
-                       "acceleration structure vertex format %d is not supported; such geometries are left "
-                       "out of builds",
-                       t.VertexFormat);
-            t.VertexCount = 0;
-            t.IndexCount = 0;
-            t.IndexBuffer = 0;
-            t.IndexFormat = DXGI_FORMAT_UNKNOWN;
-            continue;
-        }
-        u64 copy;
-        if (!scratch(list, t.VertexCount * 12ull, 16, &copy) ||
-            !rt_vertices_record(list->desktop, src, (u32)t.VertexBuffer.StrideInBytes, kind, t.VertexCount,
-                                t.Transform3x4, copy)) {
-            free(out->geometries);
-            return false;
-        }
-        t.VertexBuffer.StartAddress = copy;
-        t.VertexBuffer.StrideInBytes = 12;
-        t.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
-        t.Transform3x4 = 0;
-        *pass_ran = true;
+    out->packed = 0;
+    out->leaf_groups = 0;
+    u64 nodes = 0, nodes_bytes = node_bytes(in);
+    // Prebuild may inspect every CPU field, but GPU addresses only for nullness. Query the
+    // translated, unconverted description once, before mutating it for the desktop build.
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO info = {};
+    if (!rehydrate)
+        self->device->GetRaytracingAccelerationStructurePrebuildInfo(&d.Inputs, &info);
+    out->reported = rehydrate ? console_bytes : info.ResultDataMaxSizeInBytes;
+    if (!rehydrate && top && out->reported < nodes_bytes)
+        out->reported = nodes_bytes;
+    bool changed = false;
+    if (!top && in.NumDescs && !prepare_triangles(list, in, out, pass_ran, &changed)) {
+        free(out->geometries);
+        return false;
     }
     // Bottom-level structures the title neither updates nor compacts itself are compacted for it.
     out->move =
@@ -509,8 +619,8 @@ static bool prepare_build(BvhBuilder* self, ConsoleCommandList* list,
                                     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION));
     if (out->move)
         d.Inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION;
-    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO info;
-    self->device->GetRaytracingAccelerationStructurePrebuildInfo(&d.Inputs, &info);
+    if (rehydrate || changed || out->move)
+        self->device->GetRaytracingAccelerationStructurePrebuildInfo(&d.Inputs, &info);
     // An update reads the structure it updates: the desktop one of its source (the destination itself where
     // there is none), as large as the build needs. Otherwise it is built afresh.
     bool update = (d.Inputs.Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE) != 0;
@@ -527,23 +637,13 @@ static bool prepare_build(BvhBuilder* self, ConsoleCommandList* list,
     // its own inputs (the desktop build of the copied inputs may take more). A rehydrated structure is where
     // the title loaded the console's dehydrated one, of the size its header gives (smaller than the
     // desktop's); where that is unknown, only its start is certain.
-    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO told = {};
-    if (rehydrate)
-        told.ResultDataMaxSizeInBytes = console_bytes;
-    else
-        prebuild_info(self, &in, &told);
-    if (!told.ResultDataMaxSizeInBytes)
-        told.ResultDataMaxSizeInBytes = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT;
-    // Where the stand-in nodes go: a top-level structure's in its title memory (title code reads the
-    // instance node at the structure's address), a bottom-level one's in memory of their own (a rehydrated
-    // structure's title memory holds the console's own nodes, which title code must not read as ours).
-    u64 nodes = 0, nodes_bytes = node_bytes(in);
-    if (top && nodes_bytes > told.ResultDataMaxSizeInBytes) {
+    u64 title_bytes = out->reported ? out->reported : D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT;
+    if (top && nodes_bytes > title_bytes) {
         LOG_W_ONCE("d3d12",
                    "top-level acceleration structure 0x%llx (%llu bytes) can't hold the %llu bytes of hit "
                    "data title code reads; it finds none there",
                    (unsigned long long)b.DestAccelerationStructureData,
-                   (unsigned long long)told.ResultDataMaxSizeInBytes, (unsigned long long)nodes_bytes);
+                   (unsigned long long)title_bytes, (unsigned long long)nodes_bytes);
     } else if (top && nodes_bytes &&
                !translate_nodes(list, b.DestAccelerationStructureData, nodes_bytes, &nodes)) {
         LOG_W_ONCE("d3d12",
@@ -557,7 +657,7 @@ static bool prepare_build(BvhBuilder* self, ConsoleCommandList* list,
     RtDroppedTops dropped;
     RtLease lease;
     bool targeted = rt_structure_target(list->desktop, b.DestAccelerationStructureData,
-                                        told.ResultDataMaxSizeInBytes, info.ResultDataMaxSizeInBytes, top,
+                                        title_bytes, info.ResultDataMaxSizeInBytes, top,
                                         top ? 0 : nodes_bytes, &location, &leaves, &dropped, &lease);
     note_dropped(list, dropped);
     if (!targeted) {
@@ -630,6 +730,22 @@ static void record_leaves(ConsoleCommandList* list, const PreparedBuild& b) {
     const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS& in = b.desc.Inputs;
     u32 first = first_leaf_node(in.NumDescs);
     bool header = true;
+    // One row per thread group keeps the lookup constant-time even with disparate geometry sizes.
+    // Upload and scratch have the same allocator lifetime, including command list replays.
+    RtLeafRow* rows = nullptr;
+    u64 table = 0;
+    u32 row = 0;
+    if (b.packed && in.NumDescs > 1 &&
+        b.leaf_groups <= D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION) {
+        ID3D12Resource* buffer;
+        u64 offset;
+        u8* cpu;
+        if (console_allocator_upload(list->allocator, b.leaf_groups * sizeof(RtLeafRow), 16, &cpu, &buffer,
+                                     &offset)) {
+            rows = (RtLeafRow*)cpu;
+            table = buffer->GetGPUVirtualAddress() + offset;
+        }
+    }
     for (u32 g = 0; g < in.NumDescs; g++) {
         const D3D12_RAYTRACING_GEOMETRY_DESC& d = b.geometries[g];
         if (d.Type != D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES)
@@ -639,12 +755,28 @@ static void record_leaves(ConsoleCommandList* list, const PreparedBuild& b) {
         if (!triangles || !t.VertexCount)
             continue;
         u64 indices = t.IndexFormat != DXGI_FORMAT_UNKNOWN ? t.IndexBuffer : 0;
-        if (!rt_leaves_record(list->desktop, b.nodes, t.VertexBuffer.StartAddress, indices, triangles, first,
-                              (g << 8) | (u32)d.Flags, header))
-            return;
+        RtLeafParams params = {triangles, first, (g << 8) | (u32)d.Flags,
+                               (indices ? RT_LEAF_INDEXED : 0u) | (header ? RT_LEAF_HEADER : 0u)};
+        if (rows) {
+            for (u32 at = 0; at < triangles; at += 64)
+                rows[row++] = {params, (u32)(t.VertexBuffer.StartAddress - b.packed),
+                               indices ? (u32)(indices - b.packed) : 0, at};
+        } else {
+            if (t.IndexFormat == DXGI_FORMAT_R16_UINT && indices)
+                params.options |= RT_LEAF_INDEX16;
+            if (t.VertexFormat == DXGI_FORMAT_R16G16_SNORM)
+                params.options |= RT_LEAF_SNORM2;
+            if (t.VertexFormat == DXGI_FORMAT_R16G16B16A16_SNORM)
+                params.options |= RT_LEAF_SNORM4;
+            if (!rt_leaves_record(list->desktop, b.nodes, t.VertexBuffer.StartAddress, indices, params,
+                                  (triangles + 63) / 64))
+                return;
+        }
         header = false;
         first += triangles;
     }
+    if (rows)
+        rt_leaves_record(list->desktop, b.nodes, b.packed, table, {0, 0, 0, RT_LEAF_BATCH}, row);
 }
 
 // The size of the console structure at `source` (CPU-readable), from its header; 0 if it can't be read.
@@ -658,16 +790,41 @@ static __declspec(noinline) u64 console_structure_bytes(const void* source) {
     return nodes <= (1u << 22) ? (u64)nodes * 64 : 0; // a structure of more than 256 MiB isn't one
 }
 
+static void report_builds(BvhBuilder* self, ConsoleCommandList* list, u32 count,
+                          const ConsoleBatchedBuildDesc* descs, const PreparedBuild* builds, u32 ready) {
+    u32 next = 0;
+    for (u32 i = 0; i < count; i++) {
+        const auto& b = descs[i];
+        const PreparedBuild* built = next < ready && builds[next].ordinal == i ? &builds[next++] : nullptr;
+        if (!b.postbuild_count || !b.postbuild)
+            continue;
+        u64 bytes;
+        if (built) {
+            bytes = built->reported;
+        } else {
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO info;
+            prebuild_info(self, &b.desc.Inputs, &info);
+            bytes = info.ResultDataMaxSizeInBytes;
+        }
+        for (u32 p = 0; p < b.postbuild_count; p++)
+            write_postbuild_info(list, b.postbuild[p], bytes);
+    }
+}
+
 // Records the builds of `count` descriptions (`stride` bytes apart from `descs`) on the list, in one batch.
 // Rehydrations (`rehydrate`) build into the console structures the title loaded, at `sources` (CPU
 // addresses, or nullptr: the descriptions' sources).
 static void record_builds(BvhBuilder* self, ConsoleCommandList* list, u32 count, const u8* descs,
                           usize stride, bool rehydrate, const u64* sources) {
-    if (!self->device || !list->recording || list->type == D3D12_COMMAND_LIST_TYPE_COPY || !count)
+    if (!count)
         return;
-    PreparedBuild* builds = (PreparedBuild*)malloc(count * sizeof(PreparedBuild));
+    bool can_build = self->device && list->recording && list->type != D3D12_COMMAND_LIST_TYPE_COPY;
+    PreparedBuild* builds = can_build ? (PreparedBuild*)malloc(count * sizeof(PreparedBuild)) : nullptr;
     if (!builds) {
-        LOG_E("d3d12", "out of memory recording acceleration structure builds");
+        if (can_build)
+            LOG_E("d3d12", "out of memory recording acceleration structure builds");
+        if (!rehydrate)
+            report_builds(self, list, count, (const ConsoleBatchedBuildDesc*)descs, nullptr, 0);
         return;
     }
     list_end_indirect_batch(list); // work of ours on the list (see list_restore_state)
@@ -682,34 +839,42 @@ static void record_builds(BvhBuilder* self, ConsoleCommandList* list, u32 count,
             u64 source = sources ? sources[i] : b.SourceAccelerationStructureData;
             console_bytes = source ? console_structure_bytes((const void*)source) : 0;
         }
-        if (prepare_build(self, list, b, rehydrate, console_bytes, &builds[ready], &pass_ran))
+        if (prepare_build(self, list, b, rehydrate, console_bytes, &builds[ready], &pass_ran)) {
+            builds[ready].ordinal = i;
             ready++;
+        }
     }
-    if (pass_ran) {
-        global_barrier(list, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                       D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE |
-                           D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                       D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE);
-        // The leaf passes read the copies the passes made (and write title memory only).
-        for (u32 i = 0; i < ready; i++)
-            if (builds[i].nodes)
-                record_leaves(list, builds[i]);
-        list_restore_state(list); // the passes set their own pipeline and root signature
-    }
-    // Bottom-level structures first, then the top-level ones, which may name them: builds between two
-    // barriers run together on desktop, while the console's batched builder orders a batch's levels.
-    bool any_bottom = false, any_top = false;
+    bool any_bottom = false, any_top = false, leaves = false;
     for (u32 i = 0; i < ready; i++) {
         any_bottom |= !builds[i].top;
         any_top |= builds[i].top;
+        leaves |= builds[i].nodes && builds[i].leaf_groups;
     }
+    if (pass_ran && ready) {
+        auto consumers = D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE;
+        if (leaves)
+            consumers |= D3D12_BARRIER_SYNC_COMPUTE_SHADING;
+        global_barrier(list, D3D12_BARRIER_SYNC_COMPUTE_SHADING, consumers,
+                       D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE);
+    }
+    if (leaves)
+        for (u32 i = 0; i < ready; i++)
+            if (builds[i].nodes && builds[i].leaf_groups)
+                record_leaves(list, builds[i]);
+    if (pass_ran || leaves)
+        list_restore_state(list);
+    // Only TLAS builds consume the BLAS results here. Leaf writes are independent, and are
+    // published to title shaders along with all the structures at the end of the batch.
     if (any_top)
         rt_structures_move(list->desktop, list->allocator->moves);
-    for (u32 n = 0; n < 2 * ready; n++) {
-        u32 i = n % ready;
-        if (n == ready && any_bottom && any_top)
-            barrier_after(list);
-        if (builds[i].top != (n >= ready))
+    for (u32 n = 0; n < (any_bottom && any_top ? 2 * ready : ready); n++) {
+        u32 i = n < ready ? n : n - ready;
+        if (n == ready)
+            global_barrier(list, D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+                           D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+                           D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+                           D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ);
+        if (builds[i].top != (!any_bottom || n >= ready))
             continue;
         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC size = {
             0, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE};
@@ -728,6 +893,8 @@ static void record_builds(BvhBuilder* self, ConsoleCommandList* list, u32 count,
         if (builds[i].top)
             name_structure(list, builds[i].address, builds[i].desc.DestAccelerationStructureData,
                            builds[i].nodes_title, builds[i].lease, builds[i].source_lease);
+    if (!rehydrate)
+        report_builds(self, list, count, (const ConsoleBatchedBuildDesc*)descs, builds, ready);
     free(builds);
 }
 
@@ -735,17 +902,7 @@ static void bvh_build_batched2(BvhBuilder* self, ConsoleCommandList* list, u32 c
                                const ConsoleBatchedBuildDesc* descs) {
     if (!list || !list->recording || !descs)
         return;
-    record_builds(self, list, count, (const u8*)&descs[0].desc, sizeof(ConsoleBatchedBuildDesc), false,
-                  nullptr);
-    for (u32 i = 0; i < count; i++) {
-        const ConsoleBatchedBuildDesc& b = descs[i];
-        if (!b.postbuild_count || !b.postbuild)
-            continue;
-        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO info;
-        prebuild_info(self, &b.desc.Inputs, &info);
-        for (u32 p = 0; p < b.postbuild_count; p++)
-            write_postbuild_info(list, b.postbuild[p], info.ResultDataMaxSizeInBytes);
-    }
+    record_builds(self, list, count, (const u8*)descs, sizeof(ConsoleBatchedBuildDesc), false, nullptr);
 }
 
 static void bvh_copy(BvhBuilder* self, ConsoleCommandList* list, u64 dest, u64 source,

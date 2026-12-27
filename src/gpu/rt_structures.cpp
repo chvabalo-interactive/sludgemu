@@ -1011,20 +1011,17 @@ bool rt_instances_record(ID3D12GraphicsCommandList* list, u64 src, u64 dst, u64 
     return true;
 }
 
-bool rt_leaves_record(ID3D12GraphicsCommandList* list, u64 nodes, u64 vertices, u64 indices, u32 triangles,
-                      u32 first, u32 geometry, bool header) {
-    if (!triangles)
-        return true;
+bool rt_leaves_record(ID3D12GraphicsCommandList* list, u64 nodes, u64 vertices, u64 second,
+                      const RtLeafParams& params, u32 groups) {
     if (!pass_ready(g_leaf_pass))
         return false;
-    u32 params[4] = {triangles, first, geometry, (indices ? 1u : 0u) | (header ? 2u : 0u)};
     list->SetComputeRootSignature(g_leaf_pass.signature);
     list->SetPipelineState(g_leaf_pass.pipeline);
-    list->SetComputeRoot32BitConstants(0, 4, params, 0);
+    list->SetComputeRoot32BitConstants(0, 4, &params, 0);
     list->SetComputeRootShaderResourceView(1, vertices);
-    list->SetComputeRootShaderResourceView(2, indices ? indices : vertices);
+    list->SetComputeRootShaderResourceView(2, second ? second : vertices);
     list->SetComputeRootUnorderedAccessView(3, nodes);
-    list->Dispatch((triangles + 63) / 64, 1, 1);
+    list->Dispatch(groups, 1, 1);
     return true;
 }
 

@@ -374,14 +374,28 @@ bool rt_structure_find(u64 address, u64* location, u64* capacity, u64* title_byt
 // restores. The caller orders the copy with its reads. False (logged once) if the pass can't run.
 bool rt_instances_record(ID3D12GraphicsCommandList* list, u64 src, u64 dst, u64 nodes, u32 count);
 
-// Records the writing of a bottom-level build's geometry's stand-in triangle nodes and its table dword (with
-// `header`, the header node too) to `nodes` (the title structure's memory; see SHADER_RT_NODE_BYTES in
-// shader/translate.h): `triangles` from node `first` on, for geometry `geometry` ((index << 8) | flags),
-// from the index and vertex passes' copies at `indices` (0 without indices) and `vertices`, on `list`: sets
-// its compute pipeline and root signature, which the caller restores. False (logged once) if the pass can't
-// run.
-bool rt_leaves_record(ID3D12GraphicsCommandList* list, u64 nodes, u64 vertices, u64 indices, u32 triangles,
-                      u32 first, u32 geometry, bool header);
+// rt_nodes.hlsl: a leaf dispatch takes one geometry in root constants, or one row per group
+// in upload memory. In a batch both inputs are byte offsets from the same scratch reservation.
+enum : u32 {
+    RT_LEAF_INDEXED = 1,
+    RT_LEAF_HEADER = 2,
+    RT_LEAF_INDEX16 = 4,
+    RT_LEAF_SNORM2 = 8,
+    RT_LEAF_SNORM4 = 16,
+    RT_LEAF_BATCH = 32,
+};
+struct RtLeafParams {
+    u32 count, first, geometry, options;
+};
+struct RtLeafRow {
+    RtLeafParams params;
+    u32 vertex_offset, index_offset, triangle;
+};
+static_assert(sizeof(RtLeafRow) == 28);
+
+// Sets compute state (caller restores). `second` is the index buffer, or the row table in batch mode.
+bool rt_leaves_record(ID3D12GraphicsCommandList* list, u64 nodes, u64 vertices, u64 second,
+                      const RtLeafParams& params, u32 groups);
 
 // Records the copy of a structure's `bytes` of title memory at desktop address `src` to `dst` (both 16-byte
 // aligned; the stand-in nodes of a structure copy), on `list`: sets its compute pipeline and root signature,

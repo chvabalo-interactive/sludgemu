@@ -1,8 +1,7 @@
 // Stand-in console nodes in title structures' memory, which title code reads after its queries (see
 // SHADER_RT_NODE_BYTES in shader/translate.h).
 //
-// cs_leaves: a bottom-level build's geometry's triangle nodes, from the index and vertex passes' copies
-// (32-bit indices, or none: triangle t is vertices 3t to 3t + 2; packed float3 vertices), the geometry's
+// cs_leaves: a bottom-level build's triangle nodes, from packed copies or bounded direct inputs, the geometry's
 // dword of the structure's table and, for the build's first geometry, the zeroed header node. One thread per
 // triangle.
 //
@@ -18,7 +17,7 @@ struct Params {
     uint count;    // triangles (cs_leaves) or 16-byte units (cs_copy)
     uint first;    // the node index of the geometry's first triangle (cs_copy: the first unit)
     uint geometry; // (geometry index << 8) | geometry flags
-    uint options;  // bit 0: the triangles have indices; bit 1: write the header node
+    uint options;  // RT_LEAF_* in rt_structures.h
 };
 
 ConstantBuffer<Params> p : register(b0);
@@ -26,23 +25,58 @@ ByteAddressBuffer vertices : register(t0); // cs_copy: the source nodes
 ByteAddressBuffer indices : register(t1);
 RWByteAddressBuffer nodes : register(u0); // the title structure's memory
 
+uint3 position(uint base, uint i, uint options) {
+    if (options & 24) {
+        bool xyz = (options & 16) != 0;
+        uint at = base + i * (xyz ? 8 : 4);
+        uint xy = vertices.Load(at);
+        uint z = 0;
+        if (xyz)
+            z = vertices.Load(at + 4);
+        int3 s = int3(xy << 16, xy, z << 16) >> 16;
+        return asuint(max(float3(s) / 32767.0, -1.0));
+    }
+    return vertices.Load3(base + i * 12);
+}
+
 [RootSignature(ROOT_SIGNATURE)]
 [numthreads(64, 1, 1)]
-void cs_leaves(uint3 id : SV_DispatchThreadID) {
+void cs_leaves(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID) {
     uint t = id.x;
-    if (t >= p.count)
+    uint4 a = uint4(p.count, p.first, p.geometry, p.options);
+    uint base = 0, index_base = 0;
+    bool batch = (p.options & 32) != 0;
+    if (batch) {
+        uint at = group.x * 28; // RtLeafRow
+        a = indices.Load4(at);
+        uint3 offsets = indices.Load3(at + 16);
+        base = offsets.x;
+        index_base = offsets.y;
+        t = offsets.z + (id.x & 63);
+    }
+    if (t >= a.x)
         return;
-    uint3 v = (p.options & 1) ? indices.Load3(t * 12) : uint3(3 * t, 3 * t + 1, 3 * t + 2);
-    uint3 c = vertices.Load3(v.z * 12);
-    uint node = (p.first + t) * NODE_BYTES;
-    nodes.Store3(node, vertices.Load3(v.x * 12));
-    nodes.Store3(node + 12, vertices.Load3(v.y * 12));
+    uint3 v = uint3(3 * t, 3 * t + 1, 3 * t + 2);
+    if (a.w & 4) {
+        uint2 pair = indices.Load2((t * 6) & ~3u);
+        v = (t & 1) ? uint3(pair.x >> 16, pair.y & 65535, pair.y >> 16)
+                    : uint3(pair.x & 65535, pair.x >> 16, pair.y & 65535);
+    } else if (a.w & 1) {
+        if (batch)
+            v = vertices.Load3(index_base + t * 12);
+        else
+            v = indices.Load3(t * 12);
+    }
+    uint3 c = position(base, v.z, a.w);
+    uint node = (a.y + t) * NODE_BYTES;
+    nodes.Store3(node, position(base, v.x, a.w));
+    nodes.Store3(node + 12, position(base, v.y, a.w));
     nodes.Store3(node + 24, c);
     nodes.Store3(node + 36, c);
-    nodes.Store4(node + 48, uint4(p.geometry, t, t, LEAF_ORDER));
+    nodes.Store4(node + 48, uint4(a.z, t, t, LEAF_ORDER));
     if (t == 0) {
-        nodes.Store(NODE_BYTES + (p.geometry >> 8) * 4, p.first);
-        if (p.options & 2)
+        nodes.Store(NODE_BYTES + (a.z >> 8) * 4, a.y);
+        if (a.w & 2)
             for (uint h = 0; h < NODE_BYTES; h += 16)
                 nodes.Store4(h, uint4(0, 0, 0, 0));
     }
