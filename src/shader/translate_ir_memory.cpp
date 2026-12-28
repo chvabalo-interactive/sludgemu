@@ -2030,7 +2030,8 @@ IrVal ti_direct_read(IrTranslator& x) {
 // records. The record's first byte decides (formatted accesses may be narrower than a dword); the desktop
 // view bounds the rest. A stride of 0 (which the shadow gives raw views, with OOB_SELECT 0 and records in
 // bytes) checks the byte offset.
-static IrVal indexed_offset(IrTranslator& x, u32 rsrc, IrVal index, IrVal offset, bool oob_zero) {
+static IrVal indexed_offset(IrTranslator& x, u32 rsrc, IrVal index, IrVal offset, bool oob_zero,
+                            bool load) {
     IrVal d1, records;
     const IrVal* pair = x.bounds_pair[(rsrc & 127) / 4];
     if (oob_zero && pair[0] == ti_sgpr(x, rsrc + 1) && pair[1] == ti_sgpr(x, rsrc + 2)) {
@@ -2043,15 +2044,23 @@ static IrVal indexed_offset(IrTranslator& x, u32 rsrc, IrVal index, IrVal offset
         records = ti_sgpr_data(x, rsrc + 2);
     }
     IrVal stride = x.band(x.lshri(d1, 16), x.k(0x3FFFu));
-    // index * stride + offset must not wrap past 32 bits. The stride has 14 bits, so the product's high
-    // half is zero exactly when (index_hi * stride + (index_lo * stride >> 16)) fits in 16 bits; the add
-    // wraps exactly when the sum ends below the offset. 32-bit math only: NVIDIA's compiler refuses some
-    // programs (E_OUTOFMEMORY) whose bounds used a 64-bit product here.
-    IrVal low = x.mul(x.band(index, x.k(0xFFFFu)), stride);
-    IrVal high = x.add(x.mul(x.lshri(index, 16), stride), x.lshri(low, 16));
     IrVal b = x.add(x.mul(index, stride), offset);
-    IrVal fits = x.land(x.eq(x.lshri(high, 16), x.k(0)), x.icmp(IR_ICMP_UGE, b, offset));
     IrVal stride_zero = x.eq(stride, x.k(0));
+    IrVal high = x.mul(x.lshri(index, 16), stride);
+    IrVal fits;
+    if (load && oob_zero) {
+        // view_offset clamps at 2^31 before adding the bias. Reject any index
+        // whose high partial product alone reaches that limit, before wrapping.
+        // Otherwise the low product plus a valid offset is below 2^30 (14-bit
+        // stride and offset < stride), so b cannot wrap. Zero stride leaves
+        // just offset. Writes still need the exact offset for eager tracking.
+        static_assert(SHADER_RAW_VIEW_OFFSET_LIMIT <= 0x80000000u);
+        fits = x.icmp(IR_ICMP_ULT, high, x.k(SHADER_RAW_VIEW_OFFSET_LIMIT >> 16));
+    } else {
+        IrVal low = x.mul(x.band(index, x.k(0xFFFFu)), stride);
+        high = x.add(high, x.lshri(low, 16));
+        fits = x.land(x.eq(x.lshri(high, 16), x.k(0)), x.icmp(IR_ICMP_UGE, b, offset));
+    }
     IrVal lhs, off_ok;
     if (oob_zero) {
         // Heap descriptors written by shadow_buffer_descriptor() / NATIVE_CBV_FORMAT_BITS always have
@@ -2217,7 +2226,7 @@ static bool emit_buffer(IrTranslator& x, const RdnaInst& in) {
             if (in.mem.idxen) {
                 if (buffer_bounds_readable(t, rsrc)) {
                     bool oob_zero = descriptor_origin(t, rsrc, 4, HEAP_RESOURCES, 0) == ORIGIN_HEAP;
-                    b = indexed_offset(x, rsrc, index, offset, oob_zero);
+                    b = indexed_offset(x, rsrc, index, offset, oob_zero, !store && !atomic);
                 } else {
                     IrVal stride = x.band(x.lshri(ti_sgpr_data(x, rsrc + 1), 16), x.k(0x3FFFu));
                     b = x.add(x.mul(index, stride), offset);
