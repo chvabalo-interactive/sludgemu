@@ -723,6 +723,19 @@ static void test_memory(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out,
     CHECK(translate_with(ir, invalidating, sizeof(invalidating), wave32, false, &desc, &out, &dump, false,
                          read_views));
     CHECK(count(dump, "createHandleFromHeap") == 1 && count(dump, ", 0xF4240") == 0);
+    const ShaderTarget sparse = {32, 32, false, false, false, true};
+    CHECK(translate_with(ir, k_scalar_run, sizeof(k_scalar_run), wave32, false, &desc, &out, &dump, false,
+                         sparse));
+    CHECK(count(dump, "br i1") == 1 && count(dump, "icmp sge") == 1);
+    ShaderInfo constants = wave32;
+    constants.parameters[1].ranges[0].kind = RANGE_CBV;
+    CHECK(translate_with(ir, k_scalar_run, sizeof(k_scalar_run), constants, false, &desc, &out, &dump, false,
+                         sparse));
+    CHECK(count(dump, "ResourceProperties { i32 13, i32 65536 }") == 1);
+    CHECK(count(dump, "br i1") == 1);
+    CHECK(translate_with(ir, invalidating, sizeof(invalidating), wave32, false, &desc, &out, &dump, false,
+                         sparse));
+    CHECK(count(dump, "br i1") == 0 && count(dump, "createHandleFromHeap") == 1);
     CHECK(translate_with(ir, k_scalar_split, sizeof(k_scalar_split), wave32, false, &desc, &out, &dump));
     CHECK(count(dump, "br i1") == 0 && count(dump, "rawBufferLoad") == 3 && count(dump, "select") == 0);
 
@@ -766,9 +779,9 @@ static void test_memory(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out,
     };
     CHECK(translate_with(ir, k_bias_unbounded, sizeof(k_bias_unbounded), wave32, false, &desc, &out, &dump));
     CHECK(count(dump, "i32 0x80000000)") == 1);
-    // Indexed: both accesses share the stride/count pair and the bias, with no OOB_SELECT read.
+    // Both indexed accesses use one header for the bias, stride and count.
     CHECK(translate_with(ir, k_bias_indexed, sizeof(k_bias_indexed), wave32, false, &desc, &out, &dump));
-    CHECK(count(dump, "rawBufferLoad") == 4 && count(dump, "i8 3, i32 4") == 1);
+    CHECK(count(dump, "rawBufferLoad") == 3 && count(dump, "i8 15, i32 4") == 1);
     CHECK(count(dump, "br i1") == 0);
 
     // A root read of four dwords: one load with all four components, no guard under the full EXEC.

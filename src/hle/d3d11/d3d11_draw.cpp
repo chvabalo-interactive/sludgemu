@@ -1560,17 +1560,18 @@ static void write_translated_tables(D3d11Context* c, const Program* p, const Des
         const u64* h = program_view(c->draw, v);
         D3D12_CPU_DESCRIPTOR_HANDLE out = {table.cpu.ptr + (usize)v.place * g_view_stride};
         u32 record[2][SHADER_SHADOW_RECORD_BYTES / sizeof(u32)] = {};
+        u32* data = record[0] + SHADER_SHADOW_DATA_OFFSET / 4;
         if (v.address) {
             // The program makes a descriptor of its own from it, for less memory than a page has.
             gpu_page_tables_route((h[0] & IMAGE_ADDRESS_MASK) << 8);
-            memcpy(record[0], h, sizeof(h[0]));
+            memcpy(data, h, sizeof(h[0]));
             write_raw_uav_descriptor(nullptr, 0, 1, out, read_view(out));
         } else if (!v.image) {
-            record[0][SHADER_SHADOW_KIND_OFFSET / 4] = write_translated_buffer(c, h, v, out, record[0]);
+            record[0][SHADER_SHADOW_KIND_OFFSET / 4] = write_translated_buffer(c, h, v, out, data);
         } else {
             D3d11TranslatedView view;
             if (d3d11_translated_view(h, &view)) {
-                memcpy(record[0], view.descriptor, SHADER_SHADOW_DESCRIPTOR_BYTES);
+                memcpy(data, view.descriptor, SHADER_SHADOW_DESCRIPTOR_BYTES);
                 record[0][SHADER_SHADOW_KIND_OFFSET / 4] = view.kind;
                 memcpy(record[1], record[0], sizeof(record[0]));
             } else {

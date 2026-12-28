@@ -1598,12 +1598,11 @@ static void write_declarations(Translator& t, Text& h) {
         h.put("0u};\n");
     }
     if (t.needs_descriptor_info) {
-        // A record holds a slot's descriptor, then its kind (see SHADER_SHADOW_RECORD_BYTES): the dword
-        // at heap byte address a comes after the kinds of the a / 32 slots before it.
+        // The kind precedes each slot's console bytes, including the first slot.
         h.put("ByteAddressBuffer g_descriptor_info : register(t0, space%d);\n",
               SHADER_DESCRIPTOR_SHADOW_SPACE);
         // Addresses from the null slot on read its record (see ti_shadow_at).
-        h.put("uint shadow_at(uint a) { a = min(a, %uu); return a + a / %uu * %uu; }\n",
+        h.put("uint shadow_at(uint a) { a = min(a, %uu); return a + (a / %uu + 1u) * %uu; }\n",
               SHADER_HEAP_NULL_SLOT * SHADER_SHADOW_DESCRIPTOR_BYTES, SHADER_SHADOW_DESCRIPTOR_BYTES,
               SHADER_SHADOW_RECORD_BYTES - SHADER_SHADOW_DESCRIPTOR_BYTES);
     }

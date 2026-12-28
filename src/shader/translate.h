@@ -313,17 +313,18 @@ struct InlineSampler {
 #define SHADER_INLINE_SAMPLER_SPACE 103 // register s<i> holds inline sampler i
 
 // The descriptor shadow (see the model above): a raw buffer at register t0 of this space, a record per
-// desktop resource heap slot. Dwords 0-7: the slot's 32 bytes as console memory holds them (an image
-// descriptor whole; a buffer descriptor in dwords 0-3, then the title's own bytes; slots holding no
-// descriptor, their bytes as they are, with kind SHADOW_VIEW_UAV for the null view they get); dword 8: the
+// desktop resource heap slot. Dwords 1-8: the slot's 32 bytes as console memory holds them (an image
+// descriptor whole; a buffer descriptor then the title's own bytes; slots holding no descriptor,
+// their bytes as they are, with kind SHADOW_VIEW_UAV for the null view they get); dword 0: the
 // desktop view's kind (ShadowViewKind, bits 0-7), its bias (bits 8-11, see SHADER_SHADOW_BIAS_SHIFT),
 // SHADER_SHADOW_READ_ONLY, the type of its values (bits 13-14, see SHADER_SHADOW_ELEMENT_SHIFT), and
-// SHADER_SHADOW_BUFFER_R32. The dword at console heap byte address A (a slot's 32 bytes, then the next
-// slot's) is at A + A / 32 * 4 in the shadow.
+// SHADER_SHADOW_BUFFER_R32, then the optional scalar window. One four-dword read therefore
+// supplies kind, bias, base, stride and count. Console byte A is at A + (A / 32 + 1) * 4.
 #define SHADER_DESCRIPTOR_SHADOW_SPACE 101
 #define SHADER_SHADOW_DESCRIPTOR_BYTES 32
 #define SHADER_SHADOW_RECORD_BYTES     36
-#define SHADER_SHADOW_KIND_OFFSET      32
+#define SHADER_SHADOW_KIND_OFFSET      0
+#define SHADER_SHADOW_DATA_OFFSET      4
 #define SHADER_SHADOW_KIND_MASK        0xFFu
 // A desktop raw view of a console buffer descriptor starts at the descriptor's base address rounded down to
 // 16 bytes, the alignment desktop raw views need: the byte at console offset o is at view offset o + bias,
@@ -356,6 +357,15 @@ struct InlineSampler {
 // The live desktop view is a typed buffer UAV of exactly R32_UINT or R32_SINT (signedness comes from
 // ShadowElement). A stride of 4 and integer values alone also describe packed formats like R16G16_UINT.
 #define SHADER_SHADOW_BUFFER_R32 (1u << 15)
+// High half of the kind: a shared read-only window in the unused end of this heap.
+// Bits 16..26 count down from the null slot; 27..30 give the log2 of the guaranteed
+// readable prefix (0: no window); bit 31 selects CBV instead of raw SRV. A signed
+// comparison against a positive prefix threshold therefore excludes CBVs.
+#define SHADER_SCALAR_SLOT_MASK 0x7FFu
+#define SHADER_SCALAR_REACH_SHIFT 27
+#define SHADER_SCALAR_CBV (1u << 31)
+#define SHADER_SCALAR_CBV_SHIFT 16
+#define SHADER_SCALAR_SRV_SHIFT 29
 // In dword 1 of a GFX7 buffer descriptor, above the bits of an address: how the bytes of each dword
 // change places in loads and stores: 0 not at all, 3 only its halves.
 #define GFX7_BUFFER_SWAP_SHIFT 14
@@ -594,6 +604,7 @@ struct ShaderTarget {
     bool native_16bit;
     // Resource heaps hold SHADER_READ_VIEW_HEAP_SIZE views, buffers' read-only ones among them.
     bool read_views;
+    bool scalar_companions; // sparse, shadow-selected views; no full heap mirror required
 };
 
 // Translates `code` (RDNA 2 instructions, `size` bytes) for `target`. Returns false with `out->error`

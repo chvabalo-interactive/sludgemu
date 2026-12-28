@@ -154,8 +154,8 @@ ShadowElement desktop_view_element(DXGI_FORMAT format);
 // Format bits for the marker of a live typed buffer view (not an image, raw view or null view).
 u32 typed_buffer_marker_format(ShadowViewKind kind, DXGI_FORMAT format);
 
-// The shadow record (SHADER_SHADOW_RECORD_BYTES) of a console resource slot: its 32 bytes as the console
-// GPU would read them, then the kind of the desktop view the slot gets. `slot` is the console slot itself;
+// The shadow record (SHADER_SHADOW_RECORD_BYTES) of a console resource slot: its desktop kind followed
+// by its 32 bytes as the console GPU would read them. `slot` is the console slot itself;
 // `view` the console descriptor (8 dwords) of the view record a marker in the slot names (see
 // DESCRIPTOR_MARKER_RECORD), nullptr where the record is gone, unused for other slots. The layout is in
 // descriptor_shadow.cpp.
@@ -164,8 +164,9 @@ void shadow_record(const u8* slot, const u32* view, u32 record[SHADER_SHADOW_REC
 // Pre-decoded inline builders matching shadow_record() bit-for-bit when the caller already classified the
 // console descriptor slot (avoiding cross-TU calls and redundant native_buffer_kind() tag hashing).
 inline void shadow_record_cbv(const u8* slot, u32 record[SHADER_SHADOW_RECORD_BYTES / 4]) {
-    memcpy(record, slot, SHADER_SHADOW_DESCRIPTOR_BYTES);
-    u32 bias = record[0] & SHADER_RAW_VIEW_BIAS_MASK;
+    u32* data = record + SHADER_SHADOW_DATA_OFFSET / 4;
+    memcpy(data, slot, SHADER_SHADOW_DESCRIPTOR_BYTES);
+    u32 bias = data[0] & SHADER_RAW_VIEW_BIAS_MASK;
     record[SHADER_SHADOW_KIND_OFFSET / 4] = SHADOW_VIEW_UAV | (bias << SHADER_SHADOW_BIAS_SHIFT) |
                                             SHADER_SHADOW_READ_ONLY |
                                             ((u32)SHADOW_ELEMENT_FLOAT << SHADER_SHADOW_ELEMENT_SHIFT);
@@ -173,11 +174,12 @@ inline void shadow_record_cbv(const u8* slot, u32 record[SHADER_SHADOW_RECORD_BY
 
 inline void shadow_record_native_buf(const u8* slot, u32 buf_kind, bool zero_records,
                                      u32 record[SHADER_SHADOW_RECORD_BYTES / 4]) {
-    memcpy(record, slot, SHADER_SHADOW_DESCRIPTOR_BYTES);
+    u32* data = record + SHADER_SHADOW_DATA_OFFSET / 4;
+    memcpy(data, slot, SHADER_SHADOW_DESCRIPTOR_BYTES);
     if (zero_records)
-        record[2] = 0;
-    record[3] = (u32)NATIVE_CBV_FORMAT_BITS;
-    u32 bias = record[0] & SHADER_RAW_VIEW_BIAS_MASK;
+        data[2] = 0;
+    data[3] = (u32)NATIVE_CBV_FORMAT_BITS;
+    u32 bias = data[0] & SHADER_RAW_VIEW_BIAS_MASK;
     u32 read_only = buf_kind != NATIVE_BUF_KIND_UAV ? SHADER_SHADOW_READ_ONLY : 0u;
     record[SHADER_SHADOW_KIND_OFFSET / 4] = SHADOW_VIEW_UAV | (bias << SHADER_SHADOW_BIAS_SHIFT) | read_only |
                                             ((u32)SHADOW_ELEMENT_FLOAT << SHADER_SHADOW_ELEMENT_SHIFT);
@@ -185,12 +187,13 @@ inline void shadow_record_native_buf(const u8* slot, u32 buf_kind, bool zero_rec
 
 inline void shadow_record_view(const u8* slot, u32 type_word, const u32* view,
                                u32 record[SHADER_SHADOW_RECORD_BYTES / 4]) {
-    memcpy(record, slot, SHADER_SHADOW_DESCRIPTOR_BYTES);
+    u32* data = record + SHADER_SHADOW_DATA_OFFSET / 4;
+    memcpy(data, slot, SHADER_SHADOW_DESCRIPTOR_BYTES);
     u32 hidden = (type_word & DESCRIPTOR_MARKER_IMAGE ? 8u : 4u) * sizeof(u32);
     if (view)
-        memcpy(record, view, hidden);
+        memcpy(data, view, hidden);
     else
-        memset(record, 0, hidden);
+        memset(data, 0, hidden);
     u32 kind = (type_word >> 8) & 0xFFu;
     u32 bias = 0;
     u32 read_only = 0;
@@ -198,7 +201,7 @@ inline void shadow_record_view(const u8* slot, u32 type_word, const u32* view,
     u32 buffer_r32 = 0;
     if (view) {
         if (type_word & DESCRIPTOR_MARKER_RAW_VIEW)
-            bias = record[0] & SHADER_RAW_VIEW_BIAS_MASK;
+            bias = data[0] & SHADER_RAW_VIEW_BIAS_MASK;
         if (!(type_word & DESCRIPTOR_MARKER_IMAGE) && (type_word & DESCRIPTOR_MARKER_READ_ONLY))
             read_only = SHADER_SHADOW_READ_ONLY;
         element = (type_word >> DESCRIPTOR_MARKER_ELEMENT_SHIFT) & SHADER_SHADOW_ELEMENT_MASK;
@@ -212,7 +215,8 @@ inline void shadow_record_view(const u8* slot, u32 type_word, const u32* view,
 }
 
 inline void shadow_record_data(const u8* slot, u32 record[SHADER_SHADOW_RECORD_BYTES / 4]) {
-    memcpy(record, slot, SHADER_SHADOW_DESCRIPTOR_BYTES);
+    u32* data = record + SHADER_SHADOW_DATA_OFFSET / 4;
+    memcpy(data, slot, SHADER_SHADOW_DESCRIPTOR_BYTES);
     record[SHADER_SHADOW_KIND_OFFSET / 4] =
         SHADOW_VIEW_UAV | ((u32)SHADOW_ELEMENT_FLOAT << SHADER_SHADOW_ELEMENT_SHIFT);
 }

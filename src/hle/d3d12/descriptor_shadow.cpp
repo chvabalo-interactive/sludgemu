@@ -353,13 +353,13 @@ void shadow_texture_uav(const D3D12_RESOURCE_DESC1& texture, u64 address,
 //
 // A shadow record holds what the console GPU would read from the slot's memory, so that programs reading
 // descriptor memory as values (translate.h) see the console bytes:
-//   dwords 0-3  the slot's first 16 bytes: a buffer descriptor whole, an image descriptor's first half. Our
+//   dwords 1-4  the slot's first 16 bytes: a buffer descriptor whole, an image descriptor's first half. Our
 //               marker hides them in slots of views we made: there they are the view record's dwords 0-3,
 //               zeros (a null view's) where the record is gone.
-//   dwords 4-7  the slot's last 16 bytes, verbatim: titles keep their own data after a buffer descriptor
+//   dwords 5-8  the slot's last 16 bytes, verbatim: titles keep their own data after a buffer descriptor
 //               (16 bytes) and read it back. Only an image view's slot takes them from its view record (an
 //               image descriptor fills the slot), zeros where the record is gone.
-//   dword 8     the desktop view's kind (ShadowViewKind, bits 0-7), a raw view's bias (from
+//   dword 0     the desktop view's kind (ShadowViewKind, bits 0-7), a raw view's bias (from
 //               SHADER_SHADOW_BIAS_SHIFT, the base's low bits), SHADER_SHADOW_READ_ONLY, the desktop
 //               view's element type and the R32 typed buffer UAV flag, all from the view's marker.
 // The kind and bias: a constant buffer view the title wrote is a raw unordered access view, biased by its
@@ -409,10 +409,10 @@ u32 typed_buffer_marker_format(ShadowViewKind kind, DXGI_FORMAT format) {
     return bits;
 }
 
-void shadow_record(const u8* slot, const u32* view, u32 record[SHADER_SHADOW_RECORD_BYTES / 4]) {
-    static_assert(SHADER_SHADOW_DESCRIPTOR_BYTES == 32 &&
-                      SHADER_SHADOW_KIND_OFFSET == SHADER_SHADOW_DESCRIPTOR_BYTES,
-                  "a record is a console resource slot (32 bytes), then the kind");
+void shadow_record(const u8* slot, const u32* view, u32 out[SHADER_SHADOW_RECORD_BYTES / 4]) {
+    static_assert(SHADER_SHADOW_DESCRIPTOR_BYTES == 32 && SHADER_SHADOW_DATA_OFFSET == 4 &&
+                  SHADER_SHADOW_KIND_OFFSET == 0 && SHADER_SHADOW_RECORD_BYTES == 36);
+    u32* record = out + SHADER_SHADOW_DATA_OFFSET / 4;
     memcpy(record, slot, SHADER_SHADOW_DESCRIPTOR_BYTES);
     u64 q0, q1;
     memcpy(&q0, slot, 8);
@@ -453,6 +453,6 @@ void shadow_record(const u8* slot, const u32* view, u32 record[SHADER_SHADOW_REC
                 buffer_r32 = SHADER_SHADOW_BUFFER_R32;
         }
     }
-    record[SHADER_SHADOW_KIND_OFFSET / 4] = kind | bias << SHADER_SHADOW_BIAS_SHIFT | read_only |
+    out[SHADER_SHADOW_KIND_OFFSET / 4] = kind | bias << SHADER_SHADOW_BIAS_SHIFT | read_only |
                                            element << SHADER_SHADOW_ELEMENT_SHIFT | buffer_r32;
 }

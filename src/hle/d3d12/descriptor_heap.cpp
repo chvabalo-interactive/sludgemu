@@ -2127,7 +2127,10 @@ static ID3D12Resource* create_shadow_buffer(u64 bytes, u8** mapped) {
 // one; the desktop heap holds no view of that heap's at that slot either way, and nothing faults.
 #define SHARED_SHADOW_BYTES   MiB(4)
 #define SHARED_SHADOW_LARGEST MiB(1) // the largest shadow (of visible slots) shared
-#define SHARED_SHADOW_GRAIN   KiB(4)
+// Regions must start on a record boundary as well as a root SRV boundary:
+// a stray slot past a small heap must never mistake another heap's payload
+// for a window tag. 1024 records are also a whole number of 4 KiB pages.
+#define SHARED_SHADOW_GRAIN_SLOTS 1024ull
 #define SHARED_SHADOW_REGIONS 64
 static_assert(SHARED_SHADOW_BYTES <= (u64)SHADER_HEAP_NULL_SLOT * SHADER_SHADOW_RECORD_BYTES,
               "small heaps' null records must lie past every shared record");
@@ -2198,7 +2201,8 @@ ID3D12Resource* console_create_shadow(u32 visible_count, u8** mapped, u64* gpu) 
     u64 own = (u64)visible_count * SHADER_SHADOW_RECORD_BYTES;
     u64 offset;
     bool fits_shared = own <= SHARED_SHADOW_LARGEST;
-    if (fits_shared && shared_shadow_take(ALIGN_UP(own ? own : 1, SHARED_SHADOW_GRAIN), &offset)) {
+    u64 slots = ALIGN_UP(visible_count ? visible_count : 1, SHARED_SHADOW_GRAIN_SLOTS);
+    if (fits_shared && shared_shadow_take(slots * SHADER_SHADOW_RECORD_BYTES, &offset)) {
         ID3D12Resource* shadow = g_shared_shadow.buffer;
         shadow->AddRef();
         *mapped = g_shared_shadow.mapped + offset;
@@ -2264,31 +2268,87 @@ static inline u32* shadow_batch_slot(ConsoleDescriptorHeap* heap, ShadowWriteBat
     return swb->records[idx];
 }
 
+// Many unrelated slots can read the same permanent segment through one view. A window
+// never changes or owns pages: only the primary's live pin authorizes access, and the
+// shadow certifies no more than its byte range and the remaining room in the window.
+// Unpublished, colliding and out-of-range accesses keep the bounded primary UAV.
+static u32 scalar_companion(ConsoleDescriptorHeap* heap, const GpuAddress& w, u64 address,
+                            u64 bytes, bool constant) {
+    if (!heap->scalar_windows || !heap->native || !w.permanent || bytes < 4)
+        return 0;
+    static_assert(SHADER_SCALAR_SRV_SHIFT == D3D12_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP + 2);
+    u32 shift = constant ? SHADER_SCALAR_CBV_SHIFT : SHADER_SCALAR_SRV_SHIFT;
+    u64 size = 1ull << shift;
+    u64 within = w.offset & (size - 1);
+    if ((address & (size - 1)) != within || (within & (constant ? 15u : 3u)))
+        return 0;
+    u64 start = w.offset - within;
+    if (size > PT_SEGMENT_SIZE - start)
+        size = PT_SEGMENT_SIZE - start;
+    u64 gpu = w.desktop_address - within;
+    u64 key = gpu | (constant ? 2ull : 0ull);
+    u32 slot = (u32)(((gpu >> shift) * 2654435761u) % heap->scalar_count);
+    volatile LONG64* entry = &heap->scalar_windows[slot];
+    u64 current = (u64)*entry;
+    if (!current && !InterlockedCompareExchange64(entry, 1, 0)) {
+        D3D12_CPU_DESCRIPTOR_HANDLE dst = {
+            heap->visible_cpu_start + (u64)(SHADER_HEAP_NULL_SLOT - 1 - slot) * heap->desktop_stride};
+        if (constant) {
+            D3D12_CONSTANT_BUFFER_VIEW_DESC cbv = {gpu, (UINT)size};
+            gpu_device()->CreateConstantBufferView(&cbv, dst);
+        } else {
+            D3D12_SHADER_RESOURCE_VIEW_DESC srv = {};
+            srv.Format = DXGI_FORMAT_R32_TYPELESS;
+            srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+            srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            srv.Buffer.FirstElement = start / 4;
+            srv.Buffer.NumElements = (u32)(size / 4);
+            srv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+            gpu_device()->CreateShaderResourceView(w.buffer, &srv, dst);
+        }
+        InterlockedExchange64(entry, (LONG64)key);
+    } else if (current != key) {
+        return 0;
+    }
+    u64 reach = size - within;
+    if (reach > bytes)
+        reach = bytes;
+    unsigned long exponent;
+    _BitScanReverse(&exponent, (u32)(reach > 0xFFFF ? 0xFFFF : reach));
+    return (constant ? SHADER_SCALAR_CBV : 0) | (exponent << SHADER_SCALAR_REACH_SHIFT) |
+           ((slot + 1) << 16);
+}
+
 static inline void push_shadow_cbv(ConsoleDescriptorHeap* heap, ShadowWriteBatch* swb, u32 desktop_index,
-                                   const u8* console) {
+                                   const u8* console, u32 companion = 0) {
     if (!heap->shadow_cpu)
         return;
     if (swb) {
-        shadow_record_cbv(console, shadow_batch_slot(heap, swb, desktop_index));
+        u32* record = shadow_batch_slot(heap, swb, desktop_index);
+        shadow_record_cbv(console, record);
+        record[SHADER_SHADOW_KIND_OFFSET / 4] |= companion;
         return;
     }
     u32 rec[SHADER_SHADOW_RECORD_BYTES / 4];
     shadow_record_cbv(console, rec);
+    rec[SHADER_SHADOW_KIND_OFFSET / 4] |= companion;
     memcpy(heap->shadow_cpu + (u64)desktop_index * SHADER_SHADOW_RECORD_BYTES, rec, sizeof(rec));
 }
 
 static inline void push_shadow_native_buf(ConsoleDescriptorHeap* heap, ShadowWriteBatch* swb,
                                           u32 desktop_index, const u8* console, u32 buf_kind,
-                                          bool zero_records) {
+                                          bool zero_records, u32 companion = 0) {
     if (!heap->shadow_cpu)
         return;
     if (swb) {
-        shadow_record_native_buf(console, buf_kind, zero_records,
-                                 shadow_batch_slot(heap, swb, desktop_index));
+        u32* record = shadow_batch_slot(heap, swb, desktop_index);
+        shadow_record_native_buf(console, buf_kind, zero_records, record);
+        record[SHADER_SHADOW_KIND_OFFSET / 4] |= companion;
         return;
     }
     u32 rec[SHADER_SHADOW_RECORD_BYTES / 4];
     shadow_record_native_buf(console, buf_kind, zero_records, rec);
+    rec[SHADER_SHADOW_KIND_OFFSET / 4] |= companion;
     memcpy(heap->shadow_cpu + (u64)desktop_index * SHADER_SHADOW_RECORD_BYTES, rec, sizeof(rec));
 }
 
@@ -2318,13 +2378,14 @@ static inline void push_shadow_data(ConsoleDescriptorHeap* heap, ShadowWriteBatc
     memcpy(heap->shadow_cpu + (u64)desktop_index * SHADER_SHADOW_RECORD_BYTES, rec, sizeof(rec));
 }
 
-// Writes dwords 4-7 of the shadow record of shader-visible slot `desktop_index` from the console slot: the
+// Writes the last four dwords of the shadow record of shader-visible slot `desktop_index`: the
 // title's own bytes after a buffer descriptor, which it may change without touching the descriptor (and so
 // without changing the slot's view).
 static void write_shadow_tail(ConsoleDescriptorHeap* heap, u32 desktop_index, const u8* console) {
     if (!heap->shadow_cpu)
         return;
-    memcpy(heap->shadow_cpu + (u64)desktop_index * SHADER_SHADOW_RECORD_BYTES + DESCRIPTOR_MARKER_BYTES,
+    memcpy(heap->shadow_cpu + (u64)desktop_index * SHADER_SHADOW_RECORD_BYTES + SHADER_SHADOW_DATA_OFFSET +
+               DESCRIPTOR_MARKER_BYTES,
            console + DESCRIPTOR_MARKER_BYTES, SHADER_SHADOW_DESCRIPTOR_BYTES - DESCRIPTOR_MARKER_BYTES);
 }
 
@@ -2720,7 +2781,9 @@ static bool mirror_native_constant_buffer(ConsoleDescriptorHeap* heap, u32 deskt
             write_constant_buffer_view(viewed, bytes, dst, read_dst, seen && !keep_pin, &new_is_pt);
         }
     }
-    push_shadow_cbv(heap, swb, desktop_index, console);
+    u32 companion = new_is_pt && fast == GPU_PT_FAST_READY
+                        ? scalar_companion(heap, w, address, bytes, true) : 0;
+    push_shadow_cbv(heap, swb, desktop_index, console, companion);
     queue_show_record(heap, desktop_index, 0, 0, 0, batch, psb, sb, nullptr, 0, swb);
     if (seen) {
         if (had_pt_pin && (!new_is_pt || !keep_pin))
@@ -2918,7 +2981,9 @@ static bool mirror_native_buffer(ConsoleDescriptorHeap* heap, u32 desktop_index,
     }
     if (set_tracked)
         gpu_page_tables_tracked_writes(false);
-    push_shadow_native_buf(heap, swb, desktop_index, console, kind, !viewed && records != 0);
+    u32 companion = viewed && fast == GPU_PT_FAST_READY && access == GPU_READ
+                        ? scalar_companion(heap, w, base, bytes, false) : 0;
+    push_shadow_native_buf(heap, swb, desktop_index, console, kind, !viewed && records != 0, companion);
     queue_show_record(heap, desktop_index, 0, 0, 0, batch, psb, sb, nullptr, 0, swb);
     if (seen) {
         if (had_pt_pin && (!(viewed && new_is_pt) || !keep_pin))
@@ -3453,7 +3518,9 @@ void console_descriptor_write_cbv(const DescriptorSlot& slot, u64 cbv_addr, u64 
                                                &new_is_pt);
                 }
             }
-            push_shadow_cbv(heap, nullptr, index, console_snap);
+            u32 companion = new_is_pt && fast == GPU_PT_FAST_READY
+                                ? scalar_companion(heap, w, cbv_addr, cbv_size, true) : 0;
+            push_shadow_cbv(heap, nullptr, index, console_snap, companion);
             show_record(heap, index, 0);
             if (seen) {
                 if (!new_is_pt || !keep_pin)
@@ -3547,7 +3614,10 @@ void console_descriptor_write_native_buffer(const DescriptorSlot& slot, u64 q0, 
                                                         slot.type);
                 bool viewed = write_raw_buffer_view_translated(base, bytes, *pretranslated, slot.visible_cpu,
                                                                slot_read_view(slot.type, slot.visible_cpu));
-                push_shadow_native_buf(heap, nullptr, index, console_snap, kind, !viewed && records != 0);
+                u32 companion = viewed && !is_uav && (keep_pin || acquired_pin)
+                                    ? scalar_companion(heap, *pretranslated, base, bytes, false) : 0;
+                push_shadow_native_buf(heap, nullptr, index, console_snap, kind, !viewed && records != 0,
+                                       companion);
                 show_record(heap, index, 0);
                 if (seen) {
                     if (viewed && (keep_pin || acquired_pin)) {
@@ -4571,6 +4641,7 @@ static void descriptor_heap_destroy(void* object) {
             native_view_release_pt_pin(&heap->native[i]);
         free(heap->native);
     }
+    free((void*)heap->scalar_windows);
     free(heap->relocation_owned);
     if (heap->slot_locks)
         _aligned_free(heap->slot_locks);
@@ -4785,6 +4856,15 @@ HRESULT console_create_descriptor_heap(ConsoleDevice* device, const D3D12_DESCRI
     heap->relocation_count = heap->visible_count - heap->identity_count;
     InitializeSRWLock(&heap->relocation_lock);
     heap->relocation_blocks = heap->relocation_count / RELOCATION_BLOCK;
+    // Never take a relocation block or a directory slot. A shared shadow can see
+    // another heap's tags past its own end; only private shadows publish windows.
+    if (visible && directory_views && !gpu_read_views() && shadow && shadow != g_shared_shadow.buffer) {
+        u32 used = heap->identity_count + heap->relocation_blocks * RELOCATION_BLOCK;
+        u32 spare = SHADER_HEAP_NULL_SLOT - used;
+        heap->scalar_count = spare < SHADER_SCALAR_SLOT_MASK ? spare : SHADER_SCALAR_SLOT_MASK;
+        if (heap->scalar_count)
+            heap->scalar_windows = (LONG64*)calloc(heap->scalar_count, sizeof(LONG64));
+    }
     if (heap->relocation_blocks) {
         heap->relocation_owned = (u64*)calloc((heap->relocation_blocks + 63) / 64, sizeof(u64));
         if (!heap->relocation_owned)

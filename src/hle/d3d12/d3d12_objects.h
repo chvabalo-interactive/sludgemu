@@ -874,6 +874,8 @@ struct ConsoleDescriptorHeap {
     // copied into a ring above them when used.
     u32 visible_count; // shader-visible desktop slots
     u32 identity_count;
+    u32 scalar_count;
+    volatile LONG64* scalar_windows; // immutable PT window keys, published after descriptor creation
     u32 relocation_first; // the ring: [relocation_first, relocation_first + relocation_count)
     u32 relocation_count;
     // The ring goes to command allocators in blocks of RELOCATION_BLOCK slots, which they own until they

@@ -219,6 +219,8 @@ struct IrTranslator {
     // per arm of one branch on the kind, each arm with its view forced; the tags before the run.
     bool view_forced;
     bool view_read_write;
+    bool scalar_window, scalar_constant;
+    IrVal scalar_handle, scalar_base, scalar_kind;
     TagState region_tags;
     // A run of image loads, stores and gathers through one descriptor (ti_emit_element_region): emitted
     // once per arm of one branch on the type of value the slot's view holds, each arm with its type forced
@@ -245,9 +247,9 @@ struct IrTranslator {
     u32 capture_count;
     u32 capture_reg[TI_MAX_CAPTURE];
     IrVal capture_value[TI_MAX_CAPTURE];
-    // SSA addresses of adjacent stride/count dwords from one aligned descriptor load, by SGPR quartet.
-    // Both must still match at the indexed access; a tag alone doesn't prove adjacency after moves.
-    IrVal bounds_pair[32][2];
+    // SSA addresses of base, stride and count from one aligned descriptor load. A tag
+    // alone doesn't prove adjacency after moves, so compare all three at the access.
+    IrVal bounds_words[32][3];
 
     // The kind conditions of the regions in one program block (kind_cache_block: that block + 1), by
     // descriptor value: tested once per value (see region_kind_is_uav).
@@ -530,6 +532,7 @@ IrVal ti_quad_sample_mask(IrTranslator& x, IrVal px, IrVal py);
 IrVal ti_shadow_dword(IrTranslator& x, IrVal address);
 // The descriptor shadow at shadow byte offset `offset` (no shadow_at): for the kind dword of a record.
 IrVal ti_shadow_raw(IrTranslator& x, IrVal offset);
+IrVal ti_shadow_raw_load(IrTranslator& x, IrVal offset, u32 mask);
 // shadow_at: the shadow byte offset of the dword at console heap byte address `address`, addresses from the
 // slot SHADER_HEAP_NULL_SLOT on reading its (zero) record.
 IrVal ti_shadow_at(IrTranslator& x, IrVal address);

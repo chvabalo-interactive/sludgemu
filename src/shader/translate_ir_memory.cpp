@@ -200,9 +200,10 @@ static IrVal shadow_element(IrTranslator& x, u32 reg) {
 // shadow records with its kind (SHADER_SHADOW_BIAS_SHIFT; 0 for typed views), is added. Offsets clamp first
 // (SHADER_RAW_VIEW_OFFSET_LIMIT), so that negative ones stay out of bounds instead of reaching the bias
 // bytes.
-static IrVal view_offset(IrTranslator& x, u32 reg, IrVal offset) {
-    IrVal bias =
-        x.band(x.lshri(shadow_kind_dword(x, reg), SHADER_SHADOW_BIAS_SHIFT), x.k(SHADER_RAW_VIEW_BIAS_MASK));
+static IrVal view_offset(IrTranslator& x, u32 reg, IrVal offset, IrVal kind = IR_NONE) {
+    if (kind == IR_NONE)
+        kind = shadow_kind_dword(x, reg);
+    IrVal bias = x.band(x.lshri(kind, SHADER_SHADOW_BIAS_SHIFT), x.k(SHADER_RAW_VIEW_BIAS_MASK));
     // Constant offsets (most scalar loads) clamp here: nothing folds the min of constants later.
     u64 k = 0;
     IrVal clamped = ir_const_value(x.m, offset, &k)
@@ -716,9 +717,100 @@ static void restore_lazy_state(IrTranslator& x, const LazyVgprSnapshot& snap) {
     }
 }
 
+// A constant byte offset can name CBV rows directly, even for an unaligned group of
+// dwords. Leave register offsets, edited descriptors and cache-sensitive programs alone.
+static bool scalar_run(const Translator& t, const RdnaInst& in, u32 reg, u32 written) {
+    return in.op >= OP_S_BUFFER_LOAD_DWORD && in.op <= OP_S_BUFFER_LOAD_DWORDX16 &&
+           in.src[0].reg == reg && !(written & 15) && in.src[1].kind == OPND_SPECIAL &&
+           in.src[1].reg == SRC_NULL && in.mem.offset >= 0 &&
+           (u32)in.mem.offset <= 32768u - 4u * in.dst[0].count && in.dst[0].kind == OPND_SGPR &&
+           in.dst[0].reg + in.dst[0].count <= SRC_VCC_LO &&
+           tag_kind(sgpr_tag(t, reg)) == TAG_HEAP && (tag_payload(sgpr_tag(t, reg)) & 1) == HEAP_RESOURCES &&
+           descriptor_origin(t, reg, 4, HEAP_RESOURCES, 0) == ORIGIN_HEAP &&
+           !(slot_flags(t, t.tags, reg) & SLOT_WRITTEN);
+}
+
+static bool emit_scalar_region(IrTranslator& x, u32 first, u32 block_end, u32* next) {
+    Translator& t = x.t;
+    const RdnaInst& in = t.program.insts[first];
+    if (in.enc != ENC_SMEM || !t.target->scalar_companions || x.stub_memory || x.flat ||
+        t.coherent_loads || t.scalar_invalidation || t.info->gfx7_uses || !scalar_run(t, in, in.src[0].reg, 0))
+        return false;
+    u32 reg = in.src[0].reg;
+    // The range chooses which fast path to compile, never the type of the live
+    // descriptor. A misdeclared table, a changed slot or a short prefix falls back.
+    u32 parameter = heap_parameter(sgpr_tag(t, reg));
+    u32 index = t.tags.descriptor[reg & 127];
+    if (parameter == HEAP_NO_TABLE || parameter >= t.info->parameter_count || index == NO_DESCRIPTOR)
+        return false;
+    const UserDataParameter& table = t.info->parameters[parameter];
+    u32 range = 0;
+    while (range < table.range_count &&
+           (index < table.ranges[range].offset || index - table.ranges[range].offset >= table.ranges[range].count))
+        range++;
+    if (range == table.range_count || table.ranges[range].kind == RANGE_UAV)
+        return false;
+    bool constant = table.ranges[range].kind == RANGE_CBV;
+    x.region_tags = t.tags;
+    u32 end = run_end(t, first, block_end, reg, scalar_run, x.region_tags);
+    if (end == first + 1)
+        return false;
+    u32 exponent = 2;
+    for (u32 i = first; i < end; i++) {
+        const RdnaInst& load = t.program.insts[i];
+        if (load.enc == ENC_SMEM)
+            while ((1u << exponent) < ((u32)load.mem.offset & ~3u) + load.dst[0].count * 4)
+                exponent++;
+    }
+    // A hint between scalar reads may flush deferred writes. Commit them once,
+    // where they dominate every arm, rather than only on the first emitted path.
+    ti_flush_lazy_vgprs(x);
+    IrVal header = ti_shadow_raw_load(x, x.mul(descriptor_slot(x, reg), x.k(SHADER_SHADOW_RECORD_BYTES)), 3);
+    IrVal kind = ir_extract(x.m, header, 0);
+    x.scalar_kind = kind;
+    IrBlock arms[] = {ir_block(x.m), ir_block(x.m)};
+    IrBlock join = ir_block(x.m);
+    u32 threshold = (exponent << SHADER_SCALAR_REACH_SHIFT) | (constant ? SHADER_SCALAR_CBV : 0);
+    ir_cbr(x.m, x.icmp(constant ? IR_ICMP_UGE : IR_ICMP_SGE, kind, x.k(threshold)), arms[0], arms[1]);
+    for (u32 a = 0; a < 2 && !t.failed; a++) {
+        ir_seal(x.m, arms[a]);
+        ir_set_block(x.m, arms[a]);
+        t.tags = x.region_tags;
+        x.scalar_window = a == 0;
+        if (x.scalar_window) {
+            IrVal distance = x.band(x.lshri(kind, 16), x.k(SHADER_SCALAR_SLOT_MASK));
+            IrVal slot = x.sub(x.k(SHADER_HEAP_NULL_SLOT), distance);
+            IrVal base = ir_extract(x.m, header, 1);
+            x.scalar_constant = constant;
+            DxilResource shape = raw_shape(false);
+            if (constant) {
+                shape = {};
+                shape.resource_class = DXIL_CLASS_CBV;
+                shape.kind = DXIL_KIND_CBUFFER;
+                shape.size = 1u << SHADER_SCALAR_CBV_SHIFT;
+                x.scalar_base = x.band(x.lshri(base, 4), x.k((shape.size >> 4) - 1));
+            } else {
+                x.scalar_base = x.band(base, x.k((1u << SHADER_SCALAR_SRV_SHIFT) - 1));
+            }
+            x.scalar_handle = ti_heap_handle(x, slot, shape, false);
+        }
+        for (u32 i = first; i < end && !t.failed; i++)
+            ti_emit_one(x, i);
+        ir_br(x.m, join);
+    }
+    x.scalar_window = false;
+    x.scalar_kind = IR_NONE;
+    ir_seal(x.m, join);
+    ir_set_block(x.m, join);
+    *next = end;
+    return true;
+}
+
 bool ti_emit_view_region(IrTranslator& x, u32 first, u32 block_end, u32* next) {
     Translator& t = x.t;
     u32 reg, dwords;
+    if (emit_scalar_region(x, first, block_end, next))
+        return true;
     if (x.stub_memory || !reads_by_shadow(t, t.program.insts[first], &reg, &dwords))
         return false;
     x.region_tags = t.tags; // for subsequent arms
@@ -1406,9 +1498,10 @@ static bool emit_scalar_memory(IrTranslator& x, const RdnaInst& in) {
             ti_write_sgpr(x, in.dst[0], i, address);
             u32 field = i % (SHADER_SHADOW_DESCRIPTOR_BYTES / 4);
             if (aligned && field == 2) {
-                IrVal* pair = x.bounds_pair[((in.dst[0].reg + i) & 127) / 4];
-                pair[0] = x.add(a, x.k(4 * (i - 1)));
-                pair[1] = address;
+                IrVal* words = x.bounds_words[((in.dst[0].reg + i) & 127) / 4];
+                words[0] = x.add(a, x.k(4 * (i - 2)));
+                words[1] = x.add(a, x.k(4 * (i - 1)));
+                words[2] = address;
             }
         }
         return true;
@@ -1453,7 +1546,17 @@ static bool emit_scalar_memory(IrTranslator& x, const RdnaInst& in) {
                             origin_text(origin));
             return false;
         }
-        // Constant buffers too are raw buffer views on desktop, unordered access views as every buffer view.
+        if (x.scalar_window && x.scalar_constant) {
+            u32 word = (u32)in.mem.offset / 4;
+            IrVal row = IR_NONE;
+            for (u32 i = 0; i < dwords; i++, word++) {
+                if (!i || !(word & 3))
+                    row = x.dx(DXOP_CBufferLoadLegacy, IR_I32, x.scalar_handle,
+                               x.add(x.scalar_base, x.k(word / 4)));
+                ti_write_sgpr(x, in.dst[0], i, ir_extract(x.m, row, word & 3));
+            }
+            return true;
+        }
         // All loads (and the shadow read) before any write: the destination may be the descriptor.
         // Scalar loads ignore the offset's two low bits, and dwords at or past the descriptor's size read 0.
         // When dwords 0-2 come unmodified from the heap (every normal CBV/raw/structured view), the desktop
@@ -1468,8 +1571,8 @@ static bool emit_scalar_memory(IrTranslator& x, const RdnaInst& in) {
             RuntimeDescriptor d = runtime_descriptor(x, base);
             size = x.mul(d.records, x.umax(d.stride, x.k(1)));
         }
-        IrVal a = view_offset(x, base, o);
-        IrVal handle = scalar_load_view(x, base);
+        IrVal a = x.scalar_window ? x.add(x.scalar_base, o) : view_offset(x, base, o, x.scalar_kind);
+        IrVal handle = x.scalar_window ? x.scalar_handle : scalar_load_view(x, base);
         IrVal ret[4];
         for (u32 i = 0; i < dwords; i += 4)
             ret[i / 4] =
@@ -2031,14 +2134,17 @@ IrVal ti_direct_read(IrTranslator& x) {
 // view bounds the rest. A stride of 0 (which the shadow gives raw views, with OOB_SELECT 0 and records in
 // bytes) checks the byte offset.
 static IrVal indexed_offset(IrTranslator& x, u32 rsrc, IrVal index, IrVal offset, bool oob_zero,
-                            bool load) {
+                            bool load, IrVal* kind) {
     IrVal d1, records;
-    const IrVal* pair = x.bounds_pair[(rsrc & 127) / 4];
-    if (oob_zero && pair[0] == ti_sgpr(x, rsrc + 1) && pair[1] == ti_sgpr(x, rsrc + 2)) {
-        // Both words stay in the same 32-byte slot. Past the heap the entire null record is zero.
-        IrVal bounds = ti_shadow_load(x, pair[0], 3);
-        d1 = ir_extract(x.m, bounds, 0);
-        records = ir_extract(x.m, bounds, 1);
+    const IrVal* words = x.bounds_words[(rsrc & 127) / 4];
+    if (oob_zero && words[0] == ti_sgpr(x, rsrc) && words[1] == ti_sgpr(x, rsrc + 1) &&
+        words[2] == ti_sgpr(x, rsrc + 2)) {
+        // The handle and the packed metadata share one bounded slot calculation.
+        IrVal at = x.mul(descriptor_slot(x, rsrc), x.k(SHADER_SHADOW_RECORD_BYTES));
+        IrVal header = ti_shadow_raw_load(x, at, 15);
+        *kind = ir_extract(x.m, header, 0);
+        d1 = ir_extract(x.m, header, 2);
+        records = ir_extract(x.m, header, 3);
     } else {
         d1 = ti_sgpr_data(x, rsrc + 1);
         records = ti_sgpr_data(x, rsrc + 2);
@@ -2223,16 +2329,17 @@ static bool emit_buffer(IrTranslator& x, const RdnaInst& in) {
             // (the shadow's copy of the slot's while it is unchanged), and the console's bounds.
             IrVal offset = x.add(x.add(voffset, x.k((u32)in.mem.offset)), soffset(x, in, 2));
             IrVal b = offset;
+            IrVal kind = IR_NONE;
             if (in.mem.idxen) {
                 if (buffer_bounds_readable(t, rsrc)) {
                     bool oob_zero = descriptor_origin(t, rsrc, 4, HEAP_RESOURCES, 0) == ORIGIN_HEAP;
-                    b = indexed_offset(x, rsrc, index, offset, oob_zero, !store && !atomic);
+                    b = indexed_offset(x, rsrc, index, offset, oob_zero, !store && !atomic, &kind);
                 } else {
                     IrVal stride = x.band(x.lshri(ti_sgpr_data(x, rsrc + 1), 16), x.k(0x3FFFu));
                     b = x.add(x.mul(index, stride), offset);
                 }
             }
-            address = view_offset(x, rsrc, b);
+            address = view_offset(x, rsrc, b, kind);
             written_at = b;
             u32 bytes = atomic ? 4 : dwords * 4;
             MtbufFmt f = {};
@@ -3471,7 +3578,7 @@ static bool emit_heap_global_load(IrTranslator& x, const RdnaInst& in, IrVal add
         return false;
     }
     // Programs address slots whole, so the offset tells the dwords' place in the slot. The shadow keeps a
-    // slot's dwords together, but its record ends with the kind, not the next slot's first dwords.
+    // slot's dwords together, but the next slot begins with its kind, not the console bytes.
     if (at + 4 * dwords > SHADER_SHADOW_DESCRIPTOR_BYTES) {
         translator_fail(t, "%s at 0x%x reads across two descriptor slots", rdna_op_name(in.op), in.offset);
         return false;

@@ -136,8 +136,8 @@ bool view_access(Translator& t, const RdnaInst& in, u32 reg, bool writes, bool s
 // a uniform value.
 static const char* shadow_kind_dword(Translator& t, u32 reg) {
     t.needs_descriptor_info = true;
-    return fmt(t, "g_descriptor_info.Load(shadow_at(%s & ~%uu) + %uu)", sgpr(t, reg),
-               SHADER_SHADOW_DESCRIPTOR_BYTES - 1, SHADER_SHADOW_KIND_OFFSET);
+    return fmt(t, "g_descriptor_info.Load(shadow_at(%s & ~%uu) - %uu)", sgpr(t, reg),
+               SHADER_SHADOW_DESCRIPTOR_BYTES - 1, SHADER_SHADOW_DATA_OFFSET);
 }
 
 // The kind the shadow records for the slot of the loaded descriptor in `reg`.

@@ -1475,6 +1475,7 @@ static const DXGI_FORMAT k_atomic_formats[] = {DXGI_FORMAT_R32_UINT, DXGI_FORMAT
 // the first atomic view, but registered read-only in the shadow (DESCRIPTOR_MARKER_READ_ONLY).
 #define WRITE_MISS_RAW_SLOT (ATOMIC_VIEW_SLOT + ARRAY_COUNT(k_atomic_formats))
 #define WRITE_MISS_FMT_SLOT (WRITE_MISS_RAW_SLOT + 1)
+#define SCALAR_SLOT (WRITE_MISS_FMT_SLOT + 1)
 
 static u32 directory_memory(u64 m) {
     return 0x40000000u + (u32)(m / 4);
@@ -1945,7 +1946,7 @@ static bool make_directory(GpuBench& b) {
                            D3D12_RESOURCE_STATE_GENERIC_READ, DIRECTORY_MEMORY_BYTES);
     b.misses = make_buffer(b.device, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                            D3D12_RESOURCE_STATE_COMMON, SHADER_MISS_BUFFER_BYTES);
-    D3D12_DESCRIPTOR_HEAP_DESC hd = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, WRITE_MISS_FMT_SLOT + 1,
+    D3D12_DESCRIPTOR_HEAP_DESC hd = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, SHADER_HEAP_NULL_SLOT + 1,
                                      D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     u32* d = nullptr;
     u32* m = nullptr;
@@ -2037,6 +2038,19 @@ static bool make_directory(GpuBench& b) {
         view.Buffer.NumElements = 4;
         b.device->CreateUnorderedAccessView(b.output, nullptr, &view, at);
     }
+    u.Buffer.FirstElement = BIAS_VIEW_REGION * 64;
+    u.Buffer.NumElements = 64;
+    for (u32 i = 0; i < 3; i++) {
+        at.ptr += stride;
+        b.device->CreateUnorderedAccessView(b.output, nullptr, &u, at);
+    }
+    at = b.heap->GetCPUDescriptorHandleForHeapStart();
+    at.ptr += (SHADER_HEAP_NULL_SLOT - 1) * stride;
+    D3D12_CONSTANT_BUFFER_VIEW_DESC cb = {b.memory->GetGPUVirtualAddress(), 65536};
+    b.device->CreateConstantBufferView(&cb, at);
+    at.ptr -= stride;
+    v.Buffer.NumElements = DIRECTORY_MEMORY_BYTES / 4;
+    b.device->CreateShaderResourceView(b.memory, &v, at);
     return true;
 }
 
@@ -2109,8 +2123,18 @@ static bool make_shadow(GpuBench& b) {
         shadow_record(slot, bits, record);
         memcpy(p + WRITE_MISS_FMT_SLOT * SHADER_SHADOW_RECORD_BYTES / 4, record, sizeof(record));
     }
+    for (u32 i = 0; i < 3; i++) {
+        u32* r = p + (SCALAR_SLOT + i) * SHADER_SHADOW_RECORD_BYTES / 4;
+        u32 bias = i == 1 ? 8 : 0;
+        shadow_buffer_descriptor(0x20000000 + bias, 0, 256 - bias, r + SHADER_SHADOW_DATA_OFFSET / 4);
+        r[SHADER_SHADOW_KIND_OFFSET / 4] = SHADOW_VIEW_UAV | (bias << SHADER_SHADOW_BIAS_SHIFT);
+        if (i < 2)
+            r[SHADER_SHADOW_KIND_OFFSET / 4] |= (i == 0 ? SHADER_SCALAR_CBV : 0) |
+                ((8u - i) << SHADER_SCALAR_REACH_SHIFT) | ((i + 1) << 16);
+    }
     for (u32 i = 0; i < 67; i++)
-        p[(32 + i / 8) * (SHADER_SHADOW_RECORD_BYTES / 4) + i % 8] = 0x51000000u + i;
+        p[(32 + i / 8) * (SHADER_SHADOW_RECORD_BYTES / 4) + SHADER_SHADOW_DATA_OFFSET / 4 + i % 8] =
+            0x51000000u + i;
     b.shadow->Unmap(0, nullptr);
     return true;
 }
@@ -2312,9 +2336,11 @@ static void tally_reason(const char* what, const char* reason) {
     }
 }
 
-// Runs one group of compiled `bytecode`; `out` gets the output buffer. False if any step failed (reported).
+static bool execute_recording(GpuBench& b, const char* name, const char* path, u32* out);
+
+// Keep the PSO alive for callers that replay the closed list after changing shadow data.
 static bool dispatch(GpuBench& b, const char* name, const char* path, const void* bytecode, size_t size,
-                     u32* out) {
+                     u32* out, ID3D12PipelineState** replay = nullptr) {
     D3D12_COMPUTE_PIPELINE_STATE_DESC pd = {};
     pd.pRootSignature = b.root;
     pd.CS.pShaderBytecode = bytecode;
@@ -2344,6 +2370,15 @@ static bool dispatch(GpuBench& b, const char* name, const char* path, const void
     b.list->CopyResource(b.readback, b.output);
     barrier(b.list, b.output, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
     b.list->Close();
+    bool ok = execute_recording(b, name, path, out);
+    if (replay && ok)
+        *replay = pso;
+    else
+        release(pso);
+    return ok;
+}
+
+static bool execute_recording(GpuBench& b, const char* name, const char* path, u32* out) {
     ID3D12CommandList* lists[] = {b.list};
     b.queue->ExecuteCommandLists(1, lists);
     b.queue->Signal(b.fence, ++b.fence_value);
@@ -2351,7 +2386,6 @@ static bool dispatch(GpuBench& b, const char* name, const char* path, const void
     b.fence->SetEventOnCompletion(b.fence_value, done);
     WaitForSingleObject(done, 10000);
     CloseHandle(done);
-    release(pso);
     u64 completed = b.fence->GetCompletedValue();
     if (completed == UINT64_MAX || completed < b.fence_value) {
         HRESULT reason = b.device->GetDeviceRemovedReason();
@@ -2410,7 +2444,7 @@ static bool check_directory_misses(GpuBench& b) {
 }
 
 static int run_dxil(GpuBench& b, const char* name, const u32* code, u32 size, const ShaderInfo& info,
-                    bool dispatched, bool precise, u32* out);
+                    bool dispatched, bool precise, u32* out, ID3D12PipelineState** replay = nullptr);
 
 // Write-miss noting on the GPU (see test_write_miss_gpu below): the bench's misses buffer,
 // zeroed and read back around IR-path dispatches through the read-only-registered views.
@@ -2739,7 +2773,7 @@ static bool run_hlsl(GpuBench& b, const char* name, const u32* code, u32 size, c
 // DXIL path: IR front end (which optimizes), ir_verify, lowering, dxil.dll, the run. 1 if it ran (`out`
 // filled), 0 if the IR front end refused a dispatched graph, -1 on a failure (reported).
 static int run_dxil(GpuBench& b, const char* name, const u32* code, u32 size, const ShaderInfo& info,
-                    bool dispatched, bool precise, u32* out) {
+                    bool dispatched, bool precise, u32* out, ID3D12PipelineState** replay) {
     static IrShaderDesc desc; // desc.desc.resources points into it
     TranslatedShader t = {};
     IrTranslateOptions options = {};
@@ -2773,7 +2807,7 @@ static int run_dxil(GpuBench& b, const char* name, const u32* code, u32 size, co
         bytes.release();
         return -1;
     }
-    bool ran = dispatch(b, name, "DXIL", bytes.data, bytes.size, out);
+    bool ran = dispatch(b, name, "DXIL", bytes.data, bytes.size, out, replay);
     bytes.release();
     if (!ran) {
         tally_reason("D3D12", "pipeline creation or the run failed");
@@ -4153,6 +4187,85 @@ static u32 heap_atomic_at(const void* context, u32 n) {
     return UNWRITTEN;
 }
 
+static bool test_scalar_views(GpuBench& b, ShaderInfo info) {
+    info.wave_size = info.threads[0] = 32;
+    u32 code[] = {
+        0xbe830380, 0xf4080401, 0xfa000000, 0xbf8cc07f, // table descriptor into s[16:19]
+        0x7e060280, 0xbefe0381, 0x7e060287, // v3 = 0; EXEC = 1; pending v3 = 7
+        0xf4280508, 0xfa00000c, // cross a CBV row, s20..23
+        0xd8500000, 0x04030201, // ds_nop
+        0xf4280608, 0xfa0000fc, // cross the end, s24..27
+        0xbf8cc07f, 0xbefe03c1, 0x7e020214, // restore EXEC; v1 = s20
+        0x4a020215, 0x4a020218, 0x4a020219, // + s21 + s24 + s25
+        0x34040082, 0xe0701000, 0x80000102, 0xe0701100, 0x80000302, 0xbf810000,
+    };
+    auto expected = [](const void* ctx, u32 n) -> u32 {
+        if (n < 32)
+            return *(const u32*)ctx;
+        if (n >= 64 && n < 96)
+            return n == 64 ? 7 : 0;
+        if (n / 64 == BIAS_VIEW_REGION)
+            return directory_memory((n % 64) * 4);
+        return UNWRITTEN;
+    };
+    u32* p = nullptr;
+    if (FAILED(b.upload->Map(0, nullptr, (void**)&p)))
+        return false;
+    for (u32 i = 0; i < 64; i++)
+        p[BIAS_VIEW_REGION * 64 + i] = directory_memory(i * 4);
+    b.upload->Unmap(0, nullptr);
+    b.target.scalar_companions = true;
+    bool ok = true;
+    const char* names[] = {"scalar CBV", "biased scalar SRV", "scalar UAV fallback"};
+    for (u32 i = 0; i < 3; i++) {
+        info.parameters[1].ranges[0].kind = i == 0 ? RANGE_CBV : RANGE_SRV;
+        code[2] = 0xfa000000 | ((SCALAR_SLOT + i) * 32);
+        u32 sum = i == 1 ? directory_memory(20) + directory_memory(24)
+                         : directory_memory(12) + directory_memory(16) + directory_memory(252);
+        ok &= run_program(b, names[i], code, sizeof(code), info, expected, &sum);
+    }
+    // Shorten the run's reach to fit the shared window. Poison only the
+    // primary: selecting it instead of the promoted arm must now fail.
+    code[12] = 0xfa000070;
+    if (!set_initial_pattern(b, BIAS_VIEW_REGION, true))
+        return false;
+    for (u32 i = 0; i < 2; i++) {
+        code[2] = 0xfa000000 | ((SCALAR_SLOT + i) * 32);
+        u32 out[OUTPUT_BYTES / 4];
+        u32 bias = i ? 8 : 0;
+        u32 sum = directory_memory(bias + 12) + directory_memory(bias + 16) +
+                  directory_memory(bias + 112) + directory_memory(bias + 116);
+        info.parameters[1].ranges[0].kind = i ? RANGE_SRV : RANGE_CBV;
+        ID3D12PipelineState* replay = nullptr;
+        if (run_dxil(b, names[i], code, sizeof(code), info, false, false, out, &replay) != 1)
+            return false;
+        ok &= out[0] == sum;
+        // Repoint the same logical descriptor into the shared view. Then revoke
+        // promotion, as when a mutable view replaces it. Do not re-record the list.
+        u32 primary = 4 * (BIAS_PATTERN + bias / 4) + 3 + 4 + 28 + 29;
+        for (u32 step = 0; step < 3; step++) {
+            if (FAILED(b.shadow->Map(0, nullptr, (void**)&p))) {
+                release(replay);
+                return false;
+            }
+            u32* r = p + (SCALAR_SLOT + i) * SHADER_SHADOW_RECORD_BYTES / 4;
+            r[SHADER_SHADOW_DATA_OFFSET / 4] = 0x20000000 + bias + (step == 0 ? 256 : 0);
+            r[SHADER_SHADOW_KIND_OFFSET / 4] = SHADOW_VIEW_UAV | (bias << SHADER_SHADOW_BIAS_SHIFT);
+            if (step != 1)
+                r[SHADER_SHADOW_KIND_OFFSET / 4] |= (i ? 0 : SHADER_SCALAR_CBV) |
+                    ((8u - i) << SHADER_SCALAR_REACH_SHIFT) | ((i + 1) << 16);
+            b.shadow->Unmap(0, nullptr);
+            u32 expected_sum = step == 1 ? primary : sum + (step == 0 ? 256 : 0);
+            ok &= execute_recording(b, names[i], "replay", out) && out[0] == expected_sum;
+        }
+        release(replay);
+        info.parameters[1].ranges[0].kind = i ? RANGE_CBV : RANGE_SRV;
+        ok &= run_dxil(b, names[i], code, sizeof(code), info, false, false, out) == 1 && out[0] == primary;
+    }
+    b.target.scalar_companions = false;
+    return set_initial_pattern(b, BIAS_VIEW_REGION, false) && ok;
+}
+
 static bool test_heap_atomics_gpu(GpuBench& b, ShaderInfo info) {
     info.wave_size = info.threads[0] = 32;
     u32 code[] = {
@@ -4347,6 +4460,7 @@ void test_shader_lanes() {
     if (!run_program(b, "program W", k_image_elements_program, sizeof(k_image_elements_program), traced,
                      image_elements_at, nullptr))
         g_failures++;
+    CHECK(test_scalar_views(b, table));
     CHECK(test_heap_atomics_gpu(b, traced));
     CHECK(test_write_miss_gpu(b, traced));
     if (!run_program(b, "program X", k_divergent_lds_program, sizeof(k_divergent_lds_program),

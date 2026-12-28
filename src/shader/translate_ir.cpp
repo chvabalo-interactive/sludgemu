@@ -785,14 +785,13 @@ void ti_raw_store(IrTranslator& x, IrVal handle, IrVal offset, const IrVal value
 }
 
 IrVal ti_shadow_at(IrTranslator& x, IrVal address) {
-    // The dword at heap byte address a comes after the kinds of the a / 32 slots before it (shadow_at).
-    static_assert(SHADER_SHADOW_DESCRIPTOR_BYTES == 32 && SHADER_SHADOW_RECORD_BYTES == 36,
-                  "the shifts below assume 32-byte descriptors and a dword of kind after each");
+    static_assert(SHADER_SHADOW_DESCRIPTOR_BYTES == 32 && SHADER_SHADOW_RECORD_BYTES == 36 &&
+                  SHADER_SHADOW_DATA_OFFSET == 4);
     // Addresses past the null slot's start read its first dword (reads of a descriptor's dwords from there
     // stay in its record): the shadow has no bounds, and large addresses would wrap past 32 bits below.
     const u32 limit = SHADER_HEAP_NULL_SLOT * SHADER_SHADOW_DESCRIPTOR_BYTES;
     IrVal a = x.sel(x.icmp(IR_ICMP_ULT, address, x.k(limit)), address, x.k(limit));
-    return x.add(a, x.shli(x.lshri(a, 5u), 2u));
+    return x.add(x.add(a, x.shli(x.lshri(a, 5u), 2u)), x.k(SHADER_SHADOW_DATA_OFFSET));
 }
 
 // A select rather than umin: plain arithmetic is numbered and moved like the shifts around it (dx.op calls
@@ -804,14 +803,14 @@ IrVal ti_heap_slot(IrTranslator& x, IrVal address) {
 
 // The shadow is filled by the host only: its reads are numbered across blocks (ir_dxop_invariant), so a
 // descriptor's dwords and kind are read once where every use is dominated.
-static IrVal shadow_raw_load(IrTranslator& x, IrVal offset, u32 mask) {
+IrVal ti_shadow_raw_load(IrTranslator& x, IrVal offset, u32 mask) {
     x.uses_shadow = true;
     IrVal args[5] = {binding_handle(x, shadow_resource()), offset, ir_undef(x.m, IR_I32), x.k(mask), x.k(4)};
     return ir_dxop_invariant(x.m, DXOP_RawBufferLoad, IR_I32, args, 5);
 }
 
 IrVal ti_shadow_raw(IrTranslator& x, IrVal offset) {
-    return ir_extract(x.m, shadow_raw_load(x, offset, 1), 0);
+    return ir_extract(x.m, ti_shadow_raw_load(x, offset, 1), 0);
 }
 
 IrVal ti_shadow_dword(IrTranslator& x, IrVal address) {
@@ -819,7 +818,7 @@ IrVal ti_shadow_dword(IrTranslator& x, IrVal address) {
 }
 
 IrVal ti_shadow_load(IrTranslator& x, IrVal address, u32 mask) {
-    return shadow_raw_load(x, ti_shadow_at(x, address), mask);
+    return ti_shadow_raw_load(x, ti_shadow_at(x, address), mask);
 }
 
 // The directory too is filled by the host only (see shadow_raw_load).
