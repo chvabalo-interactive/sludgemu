@@ -6,6 +6,7 @@
 #include "hle/input/gameinput.h"
 #include "hle/input/hid_pad.h"
 #include "hle/input/pad_script.h"
+#include "hle/xgameruntime/message_dialog.h"
 #include "hle/xgameruntime/text_entry.h"
 #include "hle/xgameruntime/user.h"
 
@@ -342,12 +343,35 @@ static bool readable_kinds(u32* kinds) {
 
 static bool gamepad_state_active(const GiGamepadState& s) {
     return s.buttons != 0 || s.left_trigger != 0.0f || s.right_trigger != 0.0f ||
-           s.left_thumbstick_x != 0.0f || s.left_thumbstick_y != 0.0f ||
-           s.right_thumbstick_x != 0.0f || s.right_thumbstick_y != 0.0f;
+           s.left_thumbstick_x != 0.0f || s.left_thumbstick_y != 0.0f || s.right_thumbstick_x != 0.0f ||
+           s.right_thumbstick_y != 0.0f;
+}
+
+// The host's gamepad through GameInput; what `s` was if there is none.
+static void read_host_gamepad(GiGamepadState* s) {
+    void* reading = nullptr;
+    if (g_host_gi &&
+        SUCCEEDED(g_host_gi->vtbl->GetCurrentReading(g_host_gi, GI_KIND_GAMEPAD, nullptr, &reading)) &&
+        reading) {
+        typedef bool(WINAPI * GetGamepadStateFn)(void*, GiGamepadState*);
+        typedef ULONG(WINAPI * ReleaseFn)(void*);
+        void* const* vtbl = *(void* const* const*)reading;
+        GiGamepadState host = {};
+        if (((GetGamepadStateFn)vtbl[22])(reading, &host))
+            *s = host;
+        ((ReleaseFn)vtbl[2])(reading);
+    }
+}
+
+// The host's GameInput as the title may read it: not while a dialog has the input.
+static HostGameInput* readable_host() {
+    return message_dialog_open() ? nullptr : g_host_gi;
 }
 
 static GiGamepadState sample_live_gamepad_state() {
     GiGamepadState s = {};
+    if (message_dialog_open())
+        return s;
     HWND main_hwnd = window_main();
     if (main_hwnd && GetForegroundWindow() == main_hwnd) {
         if (key_down(VK_RETURN) || key_down(VK_SPACE))
@@ -434,19 +458,8 @@ static GiGamepadState sample_live_gamepad_state() {
 
     // Titles keep the gamepad they were first given: when no host pad was connected at startup that is
     // this one, so it follows a host pad connected since while the keyboard is idle.
-    if (g_local_play.players == 1 && g_host_gi && !gamepad_state_active(s)) {
-        void* reading = nullptr;
-        if (SUCCEEDED(g_host_gi->vtbl->GetCurrentReading(g_host_gi, GI_KIND_GAMEPAD, nullptr, &reading)) &&
-            reading) {
-            typedef bool(WINAPI * GetGamepadStateFn)(void*, GiGamepadState*);
-            typedef ULONG(WINAPI * ReleaseFn)(void*);
-            void* const* vtbl = *(void* const* const*)reading;
-            GiGamepadState host = {};
-            if (((GetGamepadStateFn)vtbl[22])(reading, &host))
-                s = host;
-            ((ReleaseFn)vtbl[2])(reading);
-        }
-    }
+    if (g_local_play.players == 1 && !gamepad_state_active(s))
+        read_host_gamepad(&s);
     return s;
 }
 
@@ -561,6 +574,7 @@ struct VirtualReading {
     u64 seq;
     u64 timestamp;
     GiGamepadState state;
+    void* host_reading; // referenced only for a neutral physical-device reading
 };
 
 static HRESULT WINAPI vread_QueryInterface(VirtualReading* self, const GUID* riid, void** out) {
@@ -581,17 +595,38 @@ static ULONG WINAPI vread_AddRef(VirtualReading* self) {
 
 static ULONG WINAPI vread_Release(VirtualReading* self) {
     LONG r = InterlockedDecrement(&self->refs);
-    if (r == 0)
+    if (r == 0) {
+        if (self->host_reading)
+            ((IUnknown*)self->host_reading)->Release();
         free(self);
+    }
     return (ULONG)r;
 }
 
-static u32 WINAPI vread_GetInputKind(VirtualReading*) { return GI_KIND_VIRTUAL_PAD; }
-static u64 WINAPI vread_GetSequenceNumber(VirtualReading* self, u32) { return self->seq; }
+static u32 WINAPI vread_GetInputKind(VirtualReading* self) {
+    if (self->host_reading) {
+        using GetKind = u32(WINAPI*)(void*);
+        return ((GetKind)(*(void***)self->host_reading)[3])(self->host_reading) & GI_KIND_VIRTUAL_PAD;
+    }
+    return GI_KIND_VIRTUAL_PAD;
+}
+static u64 WINAPI vread_GetSequenceNumber(VirtualReading* self, u32 kind) {
+    if (self->host_reading) {
+        using GetSeq = u64(WINAPI*)(void*, u32);
+        return ((GetSeq)(*(void***)self->host_reading)[4])(self->host_reading, kind);
+    }
+    return self->seq;
+}
 static u64 WINAPI vread_GetTimestamp(VirtualReading* self) { return self->timestamp; }
-static void WINAPI vread_GetDevice(VirtualReading*, void** device) {
-    if (device)
+static void WINAPI vread_GetDevice(VirtualReading* self, void** device) {
+    if (!device)
+        return;
+    if (self->host_reading) {
+        using GetDevice = void(WINAPI*)(void*, void**);
+        ((GetDevice)(*(void***)self->host_reading)[6])(self->host_reading, device);
+    } else {
         *device = &g_virtual_gamepad;
+    }
 }
 static bool WINAPI vread_GetRawReport(VirtualReading*, void** report) {
     if (report)
@@ -696,7 +731,33 @@ static VirtualReading* make_virtual_reading(const ReadingSnapshot& snap) {
     r->seq = snap.seq;
     r->timestamp = snap.timestamp;
     r->state = snap.state;
+    r->host_reading = nullptr;
     return r;
+}
+
+// Keep the physical reading's device and sequence identity while returning neutral
+// gamepad values to the title. Holding the host reading keeps its device alive.
+static HRESULT neutralize_host_reading(HRESULT hr, void** reading) {
+    if (FAILED(hr) || !*reading)
+        return hr;
+    void* host = *reading;
+    using GetKind = u32(WINAPI*)(void*);
+    if (!(((GetKind)(*(void***)host)[3])(host)&GI_KIND_VIRTUAL_PAD)) {
+        ((IUnknown*)host)->Release();
+        *reading = nullptr;
+        return GI_E_READING_NOT_FOUND;
+    }
+    using GetTimestamp = u64(WINAPI*)(void*);
+    u64 timestamp = ((GetTimestamp)(*(void***)host)[5])(host);
+    VirtualReading* neutral = make_virtual_reading({0, timestamp, {}});
+    if (!neutral) {
+        ((IUnknown*)host)->Release();
+        *reading = nullptr;
+        return E_OUTOFMEMORY;
+    }
+    neutral->host_reading = host;
+    *reading = neutral;
+    return S_OK;
 }
 
 // --- Reading ring buffer helpers (call with g_gi_lock held exclusive) ----------------------------
@@ -774,8 +835,15 @@ static HRESULT WINAPI gi_GetCurrentReading(WrapperGameInput*, u32 input_kind, vo
     }
 
     if (device != nullptr) {
-        if (g_host_gi)
-            return g_host_gi->vtbl->GetCurrentReading(g_host_gi, input_kind, device, reading);
+        if (HostGameInput* host = readable_host())
+            return host->vtbl->GetCurrentReading(host, input_kind, device, reading);
+        if (g_host_gi && message_dialog_open()) {
+            if (!(input_kind & GI_KIND_VIRTUAL_PAD))
+                return GI_E_READING_NOT_FOUND;
+            HRESULT hr = g_host_gi->vtbl->GetCurrentReading(g_host_gi, input_kind & GI_KIND_VIRTUAL_PAD,
+                                                            device, reading);
+            return neutralize_host_reading(hr, reading);
+        }
         return GI_E_DEVICE_NOT_FOUND;
     }
 
@@ -783,7 +851,7 @@ static HRESULT WINAPI gi_GetCurrentReading(WrapperGameInput*, u32 input_kind, vo
         AcquireSRWLockExclusive(&g_gi_lock);
         ReadingSnapshot snap = sample_and_record_locked();
         ReleaseSRWLockExclusive(&g_gi_lock);
-        if (!gamepad_state_active(snap.state) && g_host_gi) {
+        if (!gamepad_state_active(snap.state) && readable_host()) {
             HRESULT hr = g_host_gi->vtbl->GetCurrentReading(g_host_gi, input_kind, nullptr, reading);
             if (SUCCEEDED(hr) && *reading)
                 return hr;
@@ -795,8 +863,8 @@ static HRESULT WINAPI gi_GetCurrentReading(WrapperGameInput*, u32 input_kind, vo
         return S_OK;
     }
 
-    if (g_host_gi)
-        return g_host_gi->vtbl->GetCurrentReading(g_host_gi, input_kind, nullptr, reading);
+    if (HostGameInput* host = readable_host())
+        return host->vtbl->GetCurrentReading(host, input_kind, nullptr, reading);
     return GI_E_READING_NOT_FOUND;
 }
 
@@ -810,6 +878,29 @@ static HRESULT WINAPI gi_GetNextReading(WrapperGameInput*, void* ref_reading, u3
 
     if (!readable_kinds(&input_kind))
         return GI_E_READING_NOT_FOUND;
+
+    if (is_virtual_reading(ref_reading) && ((VirtualReading*)ref_reading)->host_reading) {
+        auto* ref = (VirtualReading*)ref_reading;
+        if (!g_host_gi)
+            return GI_E_READING_NOT_FOUND;
+        // Don't replay input accumulated while the dialog was open on its dismissal.
+        if (!message_dialog_open()) {
+            void* selected = device;
+            if (!selected)
+                vread_GetDevice(ref, &selected);
+            HRESULT hr = g_host_gi->vtbl->GetCurrentReading(g_host_gi, input_kind, selected, reading);
+            if (!device && selected)
+                ((IUnknown*)selected)->Release();
+            return hr;
+        }
+        ref_reading = ref->host_reading;
+    }
+    if (!is_virtual_reading(ref_reading) && message_dialog_open() && g_host_gi &&
+        (input_kind & GI_KIND_VIRTUAL_PAD)) {
+        HRESULT hr = g_host_gi->vtbl->GetNextReading(g_host_gi, ref_reading, input_kind & GI_KIND_VIRTUAL_PAD,
+                                                     device, reading);
+        return neutralize_host_reading(hr, reading);
+    }
 
     if (is_virtual_reading(ref_reading)) {
         if (!(input_kind & GI_KIND_VIRTUAL_PAD))
@@ -829,8 +920,8 @@ static HRESULT WINAPI gi_GetNextReading(WrapperGameInput*, void* ref_reading, u3
         return S_OK;
     }
 
-    if (g_host_gi)
-        return g_host_gi->vtbl->GetNextReading(g_host_gi, ref_reading, input_kind, device, reading);
+    if (HostGameInput* host = readable_host())
+        return host->vtbl->GetNextReading(host, ref_reading, input_kind, device, reading);
     return GI_E_READING_NOT_FOUND;
 }
 
@@ -843,6 +934,10 @@ static HRESULT WINAPI gi_GetPreviousReading(WrapperGameInput*, void* ref_reading
         return E_INVALIDARG;
 
     if (!readable_kinds(&input_kind))
+        return GI_E_READING_NOT_FOUND;
+
+    // A masked host reading has no guest-visible input history during the modal.
+    if (is_virtual_reading(ref_reading) && ((VirtualReading*)ref_reading)->host_reading)
         return GI_E_READING_NOT_FOUND;
 
     if (is_virtual_reading(ref_reading)) {
@@ -864,8 +959,8 @@ static HRESULT WINAPI gi_GetPreviousReading(WrapperGameInput*, void* ref_reading
         return S_OK;
     }
 
-    if (g_host_gi)
-        return g_host_gi->vtbl->GetPreviousReading(g_host_gi, ref_reading, input_kind, device, reading);
+    if (HostGameInput* host = readable_host())
+        return host->vtbl->GetPreviousReading(host, ref_reading, input_kind, device, reading);
     return GI_E_READING_NOT_FOUND;
 }
 
@@ -890,8 +985,12 @@ static HRESULT WINAPI gi_GetTemporalReading(WrapperGameInput*, u64 timestamp, vo
         *reading = r;
         return S_OK;
     }
-    if (g_host_gi)
-        return g_host_gi->vtbl->GetTemporalReading(g_host_gi, timestamp, device, reading);
+    if (HostGameInput* host = readable_host())
+        return host->vtbl->GetTemporalReading(host, timestamp, device, reading);
+    if (g_host_gi && device && message_dialog_open()) {
+        HRESULT hr = g_host_gi->vtbl->GetTemporalReading(g_host_gi, timestamp, device, reading);
+        return neutralize_host_reading(hr, reading);
+    }
     return GI_E_READING_NOT_FOUND;
 }
 
@@ -901,11 +1000,20 @@ static u64 register_token(bool has_host, u64 host_token) {
     for (u32 i = 0; i < TOKEN_SLOTS; i++) {
         if (!g_tokens[i].in_use) {
             g_tokens[i] = {true, tok, has_host, host_token};
-            break;
+            ReleaseSRWLockExclusive(&g_gi_lock);
+            return tok;
         }
     }
     ReleaseSRWLockExclusive(&g_gi_lock);
-    return tok;
+    return 0;
+}
+
+static void release_token(u64 token) {
+    AcquireSRWLockExclusive(&g_gi_lock);
+    for (CallbackSlot& s : g_tokens)
+        if (s.in_use && s.token == token)
+            s = {};
+    ReleaseSRWLockExclusive(&g_gi_lock);
 }
 
 static void set_host_token(u64 token, u64 host_token) {
@@ -931,6 +1039,7 @@ struct DeviceCallback {
     GiDeviceCallback cb;
     void* context;
     bool registering; // its events wait for the registration, which delivers them
+    u64 ready_at;     // initial asynchronous events wait until the title can finish registration
 };
 
 struct DeviceEvent {
@@ -960,7 +1069,7 @@ static DeviceCallback* find_device_callback_locked(u64 token) {
 static bool take_device_event_locked(u64 token, DeviceEvent* event, DeviceCallback* callback) {
     for (u32 i = 0; i < g_device_events.count; i++) {
         const DeviceCallback* c = find_device_callback_locked(g_device_events[i].token);
-        if (c && (token ? c->token != token : c->registering))
+        if (c && (token ? c->token != token : c->registering || GetTickCount64() < c->ready_at))
             continue;
         *event = g_device_events[i];
         *callback = c ? *c : DeviceCallback{};
@@ -1009,6 +1118,25 @@ static void CALLBACK host_device_changed(u64, void* token, void* device, u64 tim
     schedule_device_events();
 }
 
+// Keep the virtual connection at the head of the event queue, but allow a title
+// time to finish its registration before an asynchronous enumeration reaches it.
+static const u64 VIRTUAL_GAMEPAD_FOUND_MS = 100;
+
+static void CALLBACK deliver_initial_events(PTP_CALLBACK_INSTANCE, void* context) {
+    const u64 token = (u64)context;
+    for (;;) {
+        AcquireSRWLockShared(&g_device_lock);
+        DeviceCallback* c = find_device_callback_locked(token);
+        u64 due = c ? c->ready_at : 0;
+        ReleaseSRWLockShared(&g_device_lock);
+        u64 now = GetTickCount64();
+        if (due <= now)
+            break;
+        Sleep((DWORD)(due - now));
+    }
+    deliver_device_events(nullptr, nullptr);
+}
+
 // No call of the callback starts after this.
 static void remove_device_callback(u64 token) {
     AcquireSRWLockExclusive(&g_device_lock);
@@ -1042,12 +1170,18 @@ static HRESULT WINAPI gi_RegisterReadingCallback(WrapperGameInput*, void* device
                                                               context, cb, &host_tok);
         if (SUCCEEDED(hr)) {
             u64 tok = register_token(true, host_tok);
+            if (!tok) {
+                g_host_gi->vtbl->UnregisterCallback(g_host_gi, host_tok, UINT64_MAX);
+                return E_OUTOFMEMORY;
+            }
             if (out_token)
                 *out_token = tok;
         }
         return hr;
     }
     u64 tok = register_token(false, 0);
+    if (!tok)
+        return E_OUTOFMEMORY;
     if (out_token)
         *out_token = tok;
     return S_OK;
@@ -1060,42 +1194,78 @@ static HRESULT WINAPI gi_RegisterDeviceCallback(WrapperGameInput*, void* device,
         return E_INVALIDARG;
 
     u64 tok = register_token(false, 0);
+    if (!tok)
+        return E_OUTOFMEMORY;
+    AcquireSRWLockExclusive(&g_device_lock);
+    DeviceCallback* c = find_device_callback_locked(0);
+    if (c)
+        *c = {tok, cb, context, true, 0};
+    ReleaseSRWLockExclusive(&g_device_lock);
+    if (!c) {
+        release_token(tok);
+        return E_OUTOFMEMORY;
+    }
     if (out_token)
         *out_token = tok;
-    if (visible_kinds(&input_kind) && g_host_gi && device != &g_virtual_gamepad) {
-        AcquireSRWLockExclusive(&g_device_lock);
-        DeviceCallback* c = find_device_callback_locked(0);
-        if (c)
-            *c = {tok, cb, context, true};
-        ReleaseSRWLockExclusive(&g_device_lock);
-        u64 host_tok = 0;
-        if (c && SUCCEEDED(g_host_gi->vtbl->RegisterDeviceCallback(g_host_gi, device, input_kind,
-                                                                   status_filter, enum_kind, (void*)tok,
-                                                                   host_device_changed, &host_tok)))
-            set_host_token(tok, host_tok);
-        // A blocking enumeration's callbacks have run when the registration returns.
-        AcquireSRWLockExclusive(&g_device_lock);
-        DeviceEvent event;
-        DeviceCallback callback;
-        while (enum_kind == GI_BLOCKING_ENUMERATION && take_device_event_locked(tok, &event, &callback)) {
-            ReleaseSRWLockExclusive(&g_device_lock);
-            call_device_callback(event, callback);
-            AcquireSRWLockExclusive(&g_device_lock);
-        }
-        c = find_device_callback_locked(tok);
-        if (c)
-            c->registering = false;
-        ReleaseSRWLockExclusive(&g_device_lock);
-        schedule_device_events();
-    }
 
-    if ((device == nullptr || device == &g_virtual_gamepad) && (input_kind & GI_KIND_VIRTUAL_PAD) &&
-        (status_filter & GI_STATUS_CONNECTED) && enum_kind != 0) {
+    const bool virtual_pad = (device == nullptr || device == &g_virtual_gamepad) &&
+                             (input_kind & GI_KIND_VIRTUAL_PAD) && (status_filter & GI_STATUS_CONNECTED) &&
+                             enum_kind != 0;
+    auto enqueue_virtual = [&] {
         LOG_I("input", "GameInput: reporting virtual Xbox gamepad to device callback (kind=0x%x, enum=%u)",
               input_kind, enum_kind);
-        cb(tok, context, &g_virtual_gamepad, now_us(), GI_STATUS_CONNECTED | GI_STATUS_INPUT_ENABLED,
-           GI_STATUS_NO_STATUS);
+        host_device_changed(0, (void*)tok, &g_virtual_gamepad, now_us(),
+                            GI_STATUS_CONNECTED | GI_STATUS_INPUT_ENABLED, GI_STATUS_NO_STATUS);
+    };
+    // A single-player title often keeps the first gamepad forever. Queue the
+    // virtual one first, even if a warm host runtime enumerates synchronously.
+    if (virtual_pad && g_local_play.players == 1)
+        enqueue_virtual();
+    u64 host_tok = 0;
+    bool has_host = false;
+    if (visible_kinds(&input_kind) && g_host_gi && device != &g_virtual_gamepad) {
+        has_host = SUCCEEDED(g_host_gi->vtbl->RegisterDeviceCallback(g_host_gi, device, input_kind,
+                                                                     status_filter, enum_kind, (void*)tok,
+                                                                     host_device_changed, &host_tok));
+        if (has_host)
+            set_host_token(tok, host_tok);
     }
+    if (virtual_pad && g_local_play.players != 1)
+        enqueue_virtual();
+
+    AcquireSRWLockExclusive(&g_device_lock);
+    // A blocking enumeration's callbacks have run when the registration returns.
+    DeviceEvent event;
+    DeviceCallback callback;
+    while (enum_kind == GI_BLOCKING_ENUMERATION && take_device_event_locked(tok, &event, &callback)) {
+        ReleaseSRWLockExclusive(&g_device_lock);
+        call_device_callback(event, callback);
+        AcquireSRWLockExclusive(&g_device_lock);
+    }
+    c = find_device_callback_locked(tok);
+    HRESULT hr = S_OK;
+    if (c) {
+        // Use the time of this registration, not the age of the input singleton.
+        if (virtual_pad && enum_kind != GI_BLOCKING_ENUMERATION) {
+            c->ready_at = GetTickCount64() + VIRTUAL_GAMEPAD_FOUND_MS;
+            if (!TrySubmitThreadpoolCallback(deliver_initial_events, (void*)tok, nullptr)) {
+                hr = HRESULT_FROM_WIN32(GetLastError());
+                *c = {};
+            }
+        }
+        c->registering = false;
+    }
+    ReleaseSRWLockExclusive(&g_device_lock);
+    if (FAILED(hr)) {
+        if (has_host)
+            g_host_gi->vtbl->UnregisterCallback(g_host_gi, host_tok, UINT64_MAX);
+        release_token(tok);
+        if (out_token)
+            *out_token = 0;
+    }
+    schedule_device_events();
+    if (FAILED(hr))
+        return hr;
     return S_OK;
 }
 
@@ -1106,12 +1276,18 @@ static HRESULT WINAPI gi_RegisterGuideButtonCallback(WrapperGameInput*, void* de
         HRESULT hr = g_host_gi->vtbl->RegisterGuideButtonCallback(g_host_gi, device, context, cb, &host_tok);
         if (SUCCEEDED(hr)) {
             u64 tok = register_token(true, host_tok);
+            if (!tok) {
+                g_host_gi->vtbl->UnregisterCallback(g_host_gi, host_tok, UINT64_MAX);
+                return E_OUTOFMEMORY;
+            }
             if (out_token)
                 *out_token = tok;
         }
         return hr;
     }
     u64 tok = register_token(false, 0);
+    if (!tok)
+        return E_OUTOFMEMORY;
     if (out_token)
         *out_token = tok;
     return S_OK;
@@ -1125,12 +1301,18 @@ static HRESULT WINAPI gi_RegisterKeyboardLayoutCallback(WrapperGameInput*, void*
             g_host_gi->vtbl->RegisterKeyboardLayoutCallback(g_host_gi, device, context, cb, &host_tok);
         if (SUCCEEDED(hr)) {
             u64 tok = register_token(true, host_tok);
+            if (!tok) {
+                g_host_gi->vtbl->UnregisterCallback(g_host_gi, host_tok, UINT64_MAX);
+                return E_OUTOFMEMORY;
+            }
             if (out_token)
                 *out_token = tok;
         }
         return hr;
     }
     u64 tok = register_token(false, 0);
+    if (!tok)
+        return E_OUTOFMEMORY;
     if (out_token)
         *out_token = tok;
     return S_OK;
@@ -1167,10 +1349,9 @@ static bool WINAPI gi_UnregisterCallback(WrapperGameInput*, u64 token, u64 timeo
         }
     }
     ReleaseSRWLockExclusive(&g_gi_lock);
-    if (has_host && g_host_gi)
-        return g_host_gi->vtbl->UnregisterCallback(g_host_gi, host_tok, timeout_us) &&
-               wait_device_callback(token, timeout_us);
-    return true;
+    if (has_host && g_host_gi && !g_host_gi->vtbl->UnregisterCallback(g_host_gi, host_tok, timeout_us))
+        return false;
+    return wait_device_callback(token, timeout_us);
 }
 
 static HRESULT WINAPI gi_CreateDispatcher(WrapperGameInput*, void** out) {
@@ -1364,6 +1545,16 @@ GiGamepadState gameinput_gamepad_state() {
     AcquireSRWLockExclusive(&g_gi_lock);
     init_gameinput_locked();
     GiGamepadState state = sample_live_gamepad_state();
+    ReleaseSRWLockExclusive(&g_gi_lock);
+    return state;
+}
+
+GiGamepadState gameinput_host_pad_state() {
+    AcquireSRWLockExclusive(&g_gi_lock);
+    init_gameinput_locked();
+    GiGamepadState state = hid_pad_state();
+    if (!gamepad_state_active(state))
+        read_host_gamepad(&state);
     ReleaseSRWLockExclusive(&g_gi_lock);
     return state;
 }

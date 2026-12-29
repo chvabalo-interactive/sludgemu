@@ -4,10 +4,10 @@
 
 // Console file-system paths as seen by the title, mapped to host paths.
 //
-// On console the title's package is mounted at G:\, its temporary storage at T:\ and a development
-// build's scratch drive at D:\; the last two are kept in the title's data folder here. Everything else
-// a title touches comes from runtime APIs (persistent local storage, save data, ...) which hand out
-// host paths directly. Separators are normalized and repeated separators collapsed, since titles build
+// On console the title's package is mounted at G:\, its temporary storage at T:\, its persistent local
+// storage at P:\ and a development build's scratch drive at D:\; the last three are kept in the title's
+// data folder here. Everything else a title touches comes from runtime APIs (save data, ...) which hand
+// out host paths directly. Separators are normalized and repeated separators collapsed, since titles build
 // paths like "G://settings/".
 
 // Writes the host path for `path` to `out`. Paths that are not console paths are copied

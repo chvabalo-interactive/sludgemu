@@ -130,6 +130,16 @@ calls one vtable method. The HLE module describes every vtable as provider + int
 table; unimplemented methods are named logging stubs returning `E_NOTIMPL`. Task queues and async
 blocks are implemented natively on the Windows thread pool.
 
+For Xbox Live and PlayFab calls reaching our WinHTTP overrides without native sign-in, `live_http`
+points those connections at a loopback server in this process and `live_services` answers them
+(`title_storage` for the blobs titles keep there), so WinHTTP's callbacks and WebSockets stay the real
+ones. The local route requires an active local Xbox identity and listener, never falls back to the
+remote service if those fail, and disables proxies and redirects. A local HTTP exception to WinHTTP's
+secure-defaults flags retains the external TLS policy on other requests on the same session.
+No credentials are issued: these requests get a placeholder token, and any other URL is refused one.
+Signing out stops existing local service connections. This is a compatibility shim, not a network
+sandbox; native GDK authentication and title authorization remain separate.
+
 ## Dependencies
 
 Fetched at configure time, never vendored:

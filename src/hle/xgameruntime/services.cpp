@@ -9,6 +9,7 @@
 
 #include "hle/xgameruntime/achievements.h"
 #include "hle/xgameruntime/async.h"
+#include "hle/xgameruntime/message_dialog.h"
 #include "hle/xgameruntime/text_entry.h"
 #include "hle/xgameruntime/user.h"
 
@@ -134,6 +135,21 @@ static HRESULT WINAPI XSpeechSynthesizerGetStreamData(RuntimeSelf, void* stream,
     return S_OK;
 }
 
+// --- invites -------------------------------------------------------------------------------------
+
+// The local service has no other players, so an invite never arrives.
+static HRESULT WINAPI register_invites(RuntimeSelf, void*, void*, void* callback, u64* token) {
+    if (!callback || !token)
+        return E_INVALIDARG;
+    static std::atomic<u64> next;
+    *token = ++next;
+    return S_OK;
+}
+
+static bool WINAPI unregister_invites(RuntimeSelf, u64, bool) {
+    return true;
+}
+
 // --- interface tables ----------------------------------------------------------------------------
 
 static const GUID k_XGameUi_provider = {
@@ -152,8 +168,8 @@ static const GUID k_XGameUi_iids[] = {
     {0xdfcd4649, 0x4ff8, 0x4043, {0xba, 0x07, 0x35, 0xd6, 0x07, 0xdf, 0x98, 0xb0}},
 };
 static const RuntimeMethod k_XGameUi_methods[] = {
-    {3, "XGameUiShowMessageDialogAsync", nullptr},
-    {4, "XGameUiShowMessageDialogResult", nullptr},
+    {3, "XGameUiShowMessageDialogAsync", (void*)&XGameUiShowMessageDialogAsync},
+    {4, "XGameUiShowMessageDialogResult", (void*)&XGameUiShowMessageDialogResult},
     {5, "XGameUiShowSendGameInviteAsync", nullptr},
     {6, "XGameUiShowSendGameInviteResult", nullptr},
     {7, "XGameUiShowPlayerProfileCardAsync", nullptr},
@@ -163,8 +179,8 @@ static const RuntimeMethod k_XGameUi_methods[] = {
     {11, "XGameUiShowPlayerPickerAsync", nullptr},
     {12, "XGameUiShowPlayerPickerResultCount", nullptr},
     {13, "XGameUiShowPlayerPickerResult", nullptr},
-    {14, "XGameUiShowErrorDialogAsync", nullptr},
-    {15, "XGameUiShowErrorDialogResult", nullptr},
+    {14, "XGameUiShowErrorDialogAsync", (void*)&XGameUiShowErrorDialogAsync},
+    {15, "XGameUiShowErrorDialogResult", (void*)&XGameUiShowErrorDialogResult},
     {16, "XGameUiSetNotificationPositionHint", (void*)&XGameUiSetNotificationPositionHint},
     {17, "XGameUiShowTextEntryAsync", (void*)&XGameUiShowTextEntryAsync},
     {18, "XGameUiShowTextEntryResultSize", (void*)&XGameUiShowTextEntryResultSize},
@@ -285,8 +301,10 @@ static const GUID k_XGameInvite_iids[] = {
     {0x014d1cc3, 0xbcfe, 0x41ff, {0xb2, 0xf0, 0xe1, 0xef, 0x07, 0x15, 0x58, 0x28}},
 };
 static const RuntimeMethod k_XGameInvite_methods[] = {
-    {3, "XGameInviteRegisterForEvent", nullptr},        {4, "XGameInviteUnregisterForEvent", nullptr},
-    {5, "XGameInviteRegisterForPendingEvent", nullptr}, {6, "XGameInviteUnregisterForPendingEvent", nullptr},
+    {3, "XGameInviteRegisterForEvent", (void*)&register_invites},
+    {4, "XGameInviteUnregisterForEvent", (void*)&unregister_invites},
+    {5, "XGameInviteRegisterForPendingEvent", (void*)&register_invites},
+    {6, "XGameInviteUnregisterForPendingEvent", (void*)&unregister_invites},
     {7, "XGameInviteAcceptPendingInvite", nullptr},
 };
 extern const RuntimeApi g_runtime_api_XGameInvite =
@@ -321,6 +339,7 @@ static const GUID k_XGameStreaming_provider = {
     0x0a2192aa, 0xb2d5, 0x4d58, {0x83, 0xbe, 0x38, 0x3b, 0x6d, 0x80, 0x79, 0x9e}};
 static const GUID k_XGameStreaming_iids[] = {
     {0x57786622, 0x6605, 0x46d0, {0xb9, 0x17, 0x0f, 0x22, 0xbb, 0xcd, 0x9c, 0x52}},
+    {0x5f5e5169, 0x746c, 0x4001, {0xad, 0x1c, 0xda, 0x72, 0x8d, 0x01, 0xc9, 0xeb}},
 };
 static const RuntimeMethod k_XGameStreaming_methods[] = {
     {3, "XGameStreamingInitialize", nullptr},

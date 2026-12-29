@@ -76,7 +76,7 @@ std::wstring xbl_icon_path(const wchar_t* dir, const std::string& url) {
 }
 
 bool xbl_page(Json& response, Json& rows, std::string& next) {
-    if (!response.is_object() || !response["achievements"].is_array() || response["achievements"].empty())
+    if (!response.is_object() || !response["achievements"].is_array())
         return false;
     auto& page = response["achievements"];
     auto& paging = response["pagingInfo"];
@@ -94,13 +94,15 @@ bool xbl_page(Json& response, Json& rows, std::string& next) {
         if (next.empty() && !total.is_null() && total != rows.size() + page.size())
             return false;
     }
+    if (page.empty() && (!rows.empty() || !next.empty())) // Only a title without achievements has an empty page.
+        return false;
     for (auto& row : page)
         rows.push_back(std::move(row));
     return true;
 }
 
 bool xbl_catalog(u32 title_id, const Json& definitions, Json& catalog) {
-    if (!title_id || !definitions.is_array() || definitions.empty())
+    if (!title_id || !definitions.is_array())
         return false;
     std::unordered_set<std::string> ids;
     Json entries = Json::array();

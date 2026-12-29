@@ -1,6 +1,7 @@
 #include "core/title.h"
 #include "core/vfs.h"
 #include "hle/xmem/xmem_defs.h"
+#include "hle/hle.h"
 #include "runtime_test.h"
 #include "test.h"
 
@@ -41,15 +42,50 @@ static bool put(const wchar_t* path, const char* content) {
 }
 } // namespace
 
-// The scratch drive goes to the title's data folder, but the host's own D: keeps the package's paths.
-static void check_scratch_drive(const wchar_t* data_dir) {
+// The storage and scratch drives go to the title's data folder, but the host's own D: keeps the package's
+// paths.
+static void check_data_drives(const wchar_t* data_dir) {
     wchar_t previous[MAX_PATH] = L"", expected[MAX_PATH], out[MAX_PATH];
     GetEnvironmentVariableW(L"LOCALAPPDATA", previous, MAX_PATH);
     SetEnvironmentVariableW(L"LOCALAPPDATA", data_dir);
     wcscpy_s(g_title.dir, L"D:\\Games\\Title\\");
     strcpy_s(g_title.title_id, "00ABCDEF");
     swprintf_s(expected, L"%s\\sludgemu\\00ABCDEF\\scratch\\log.txt", data_dir);
-    g_title.xbox_one = false; // Xbox Series titles have no such drive
+    wchar_t stored[MAX_PATH];
+    swprintf_s(stored, L"%s\\sludgemu\\00ABCDEF\\storage\\Users\\1", data_dir);
+    CHECK(vfs_translate(L"P:/Users//1", out, MAX_PATH) && !_wcsicmp(out, stored));
+    CHECK(vfs_translate(L"P:Users/./1", out, MAX_PATH) && !_wcsicmp(out, stored));
+    CHECK(vfs_translate(L"P:/../Users/../Users/1", out, MAX_PATH) && !_wcsicmp(out, stored));
+    CHECK(!vfs_translate(L"P:/Users/.. /1", out, MAX_PATH));
+    auto create = (decltype(&CreateFileW))hle_find_host_override("CreateFileW");
+    auto move = (decltype(&MoveFileW))hle_find_host_override("MoveFileW");
+    auto replace = (decltype(&ReplaceFileW))hle_find_host_override("ReplaceFileW");
+    auto remove = (decltype(&DeleteFileW))hle_find_host_override("DeleteFileW");
+    using Rename = int(__cdecl*)(const char*, const char*);
+    auto rename = (Rename)hle_find_host_override("rename");
+    HMODULE crt = LoadLibraryW(L"ucrtbase.dll");
+    CHECK(create && move && replace && remove && rename && crt);
+    if (create && move && replace && remove && rename && crt) {
+        HANDLE f = create(L"P:\\temp-world", GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+        CHECK(f != INVALID_HANDLE_VALUE);
+        if (f != INVALID_HANDLE_VALUE)
+            CloseHandle(f);
+        CHECK(rename("P:/temp-world", "P:/world") == 0);
+        CHECK(move(L"P:/world", L"P:/old-world"));
+        f = create(L"P:/new-world", GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+        CHECK(f != INVALID_HANDLE_VALUE);
+        if (f != INVALID_HANDLE_VALUE)
+            CloseHandle(f);
+        CHECK(replace(L"P:/old-world", L"P:/new-world", L"P:/backup-world", 0, nullptr, nullptr));
+        f = create(L"P:/old-world", GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        CHECK(f != INVALID_HANDLE_VALUE);
+        if (f != INVALID_HANDLE_VALUE)
+            CloseHandle(f);
+        CHECK(remove(L"P:/old-world") && remove(L"P:/backup-world"));
+    }
+    if (crt)
+        FreeLibrary(crt);
+    g_title.xbox_one = false; // Xbox Series titles have no scratch drive
     CHECK(vfs_translate(L"d:/log.txt", out, MAX_PATH) && !wcscmp(out, L"d:/log.txt"));
     g_title.xbox_one = true;
     CHECK(vfs_translate(L"d:/log.txt", out, MAX_PATH) && !_wcsicmp(out, expected));
@@ -61,7 +97,8 @@ static void check_scratch_drive(const wchar_t* data_dir) {
     CHECK(vfs_translate(L"//a.bin", out, MAX_PATH) && !wcscmp(out, L"//a.bin")); // a server
     g_title.xbox_one = false;
     SetEnvironmentVariableW(L"LOCALAPPDATA", previous[0] ? previous : nullptr);
-    const wchar_t* levels[] = {L"\\sludgemu\\00ABCDEF\\scratch", L"\\sludgemu\\00ABCDEF", L"\\sludgemu"};
+    const wchar_t* levels[] = {L"\\sludgemu\\00ABCDEF\\scratch", L"\\sludgemu\\00ABCDEF\\storage",
+                               L"\\sludgemu\\00ABCDEF", L"\\sludgemu"};
     for (const wchar_t* level : levels) {
         swprintf_s(out, L"%s%s", data_dir, level);
         CHECK(RemoveDirectoryW(out));
@@ -132,7 +169,7 @@ void test_title() {
     CHECK(kernelx_console_protect(PAGE_READWRITE) == (PAGE_READWRITE | PAGE_GRAPHICS_READWRITE));
     CHECK(kernelx_console_protect(PAGE_READWRITE | 0x30000) ==
           (PAGE_READWRITE | PAGE_GRAPHICS_READONLY | PAGE_GRAPHICS_COHERENT));
-    check_scratch_drive(dir);
+    check_data_drives(dir);
     g_title = previous;
     CHECK(DeleteFileW(config) && DeleteFileW(first) && DeleteFileW(second) && RemoveDirectoryW(dir));
 }

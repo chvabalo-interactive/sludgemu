@@ -44,6 +44,45 @@ export function getAchievements(id: string): Promise<AchievementList> {
   return call("get_achievements", { id }) as Promise<AchievementList>;
 }
 
+export interface FriendList {
+  /** False without a connected Xbox profile. */
+  connected: boolean;
+  columns: { name: string; percent: boolean }[];
+  /** One value per column; null where Xbox has none. */
+  players: { name: string; you: boolean; minutes: number | null; values: (number | null)[] }[];
+}
+
+export function getFriends(id: string): Promise<FriendList> {
+  return call("get_friends", { id }) as Promise<FriendList>;
+}
+
+export interface CloudSave {
+  name: string;
+  label: string;
+  size: number;
+  /** ISO time of the last change on the console. */
+  time: string;
+  /** Milliseconds since 1970 of the local save it would replace, if there is one. */
+  local: number | null;
+  local_revision: string | null;
+}
+
+export interface CloudSaves {
+  /** False without a connected Xbox profile. */
+  connected: boolean;
+  saves: CloudSave[];
+  account: string | null;
+}
+
+export function getCloudSaves(id: string): Promise<CloudSaves> {
+  return call("get_cloud_saves", { id }) as Promise<CloudSaves>;
+}
+
+/** Resolves to the folder the replaced local saves were copied to, if any were. */
+export function downloadCloudSaves(id: string, account: string, names: string[], replace: [string, string][]): Promise<string | null> {
+  return call("download_cloud_saves", { id, account, names, replace }) as Promise<string | null>;
+}
+
 export function getState(): Promise<LauncherState> {
   return call("get_state") as Promise<LauncherState>;
 }

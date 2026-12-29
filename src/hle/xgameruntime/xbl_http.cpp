@@ -207,7 +207,7 @@ void xbl_sync(const wchar_t* dir, u32 title_id) {
             fclose(f);
         }
         if (!catalog.is_object() || catalog["titleId"] != title_id || catalog["mediaAssetsImported"] != true ||
-            !catalog["achievements"].is_array()) {
+            !catalog["achievements"].is_array() || catalog["achievements"].empty()) { // It may have some by now.
             if (n >= capacity || wcspbrk(key, L"\r\n") || !xuid_size || xuid_size >= ARRAY_COUNT(xuid) ||
                 wcsspn(xuid, L"0123456789") != xuid_size || !download(title_id, header, xuid, catalog, deadline)) {
                 LOG_W("xgr", "Xbox Live catalog unavailable or incomplete, continuing with local progress");

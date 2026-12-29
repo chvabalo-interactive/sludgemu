@@ -33,6 +33,8 @@ struct GiGamepadState {
 
 // What the player holds right now, on whichever of keyboard and pad is in use.
 GiGamepadState gameinput_gamepad_state();
+// The host's gamepad alone, also while the title may not read it (hle/xgameruntime/message_dialog.h).
+GiGamepadState gameinput_host_pad_state();
 
 // Stable non-zero 32-byte APP_LOCAL_DEVICE_ID for the virtual Xbox gamepad.
 inline constexpr u8 k_virtual_gamepad_id[32] = {

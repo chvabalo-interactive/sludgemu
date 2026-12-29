@@ -19,6 +19,10 @@ struct AccountProvider {
     wchar_t microsoft_folder[69];
     volatile LONG state;
     bool native_session() const { return kind == AccountKind::NativeGdk; }
+    // The offline player or the launcher's Xbox profile: both have an XUID and a gamertag, and neither has
+    // credentials for the title, so live.h serves them. A Microsoft account alone has no Xbox identity.
+    bool local_live() const { return kind == AccountKind::Offline || kind == AccountKind::XboxProfile; }
+    bool local_live_signed_in() const { return local_live() && state == 0; }
 };
 extern AccountProvider g_account;
 bool xuser_read_profile(HANDLE pipe);
@@ -44,6 +48,7 @@ bool network_unsubscribe(u64 token, bool wait);
 HRESULT port_subscribe(TaskQueue* queue, void* context, PortChanged* callback, u64* token);
 bool port_unsubscribe(u64 token, bool wait);
 HRESULT local_network(const LocalNetwork** api);
+NetworkHint host_connectivity();
 void xuser_notify_change(u64 local_id, u32 event);
 
 // Stable ID for the offline profile only. Native sign-in uses the account's own XUID.

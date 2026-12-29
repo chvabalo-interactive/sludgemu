@@ -19,6 +19,18 @@ Select a game and click **Achievements** beside Play to see local unlocks
 and Gamerscore, even when the game isn't running. The launcher and overlay
 share the same [offline catalog and progress](../docs/OVERLAY.md#local-achievements).
 
+**Friends**, in the same window, lists the hours and headline stats your Xbox
+friends have in the game. Opening it asks Xbox Live for your friends list and
+their stats; nothing is sent about your play, and nothing is stored.
+
+## Xbox cloud saves
+
+**Manage game → Download Xbox saves** lists the game's saves in the Xbox cloud of
+the connected profile and copies the chosen ones into that profile's local saves.
+Start the game once before, so that its save folder exists. Local saves that would
+be replaced are first copied to `save_backups` in the game's data folder. The cloud
+copy is only read: play in sludgemu is never uploaded.
+
 ## Accounts
 
 Open **Accounts → Sign in with Microsoft** and finish in the system browser.

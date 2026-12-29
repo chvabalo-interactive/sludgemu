@@ -8,6 +8,7 @@
 #include "gpu/overlay.h"
 #include "hle/kernel/overrides.h"
 #include "hle/xgameruntime/display_timeout.h"
+#include "hle/xgameruntime/message_dialog.h"
 #include "hle/xgameruntime/text_entry.h"
 #include "hle/xgameruntime/user.h"
 
@@ -256,6 +257,9 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         break;
     }
     if (hwnd == g_window.hwnd && text_entry_message(msg, wp, lp))
+        return 0;
+    // The key that answered a dialog can still be down, and repeating.
+    if (message_dialog_open() && (msg == WM_KEYDOWN || msg == WM_CHAR))
         return 0;
     // Panel open: mouse input is the overlay's (bounded handoff, gpu/overlay.h); the title must
     // not also react to it. Everything else, keys included, still goes to the title.

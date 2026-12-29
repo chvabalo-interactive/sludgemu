@@ -48,6 +48,8 @@ add_executable(sludgemu_tests
     task_queue_test.cpp
     hid_pad_test.cpp
     user_test.cpp
+    live_test.cpp
+    message_dialog_test.cpp
     sync_span_index_test.cpp
     depth_twins_test.cpp
     srgb_uav_test.cpp
@@ -78,7 +80,8 @@ target_include_directories(sludgemu_tests PRIVATE
 add_dependencies(sludgemu_tests sludge_runtime_headers sludgemu-cli) # warm_pool_test starts the CLI
 target_link_libraries(sludgemu_tests PRIVATE sludge_runtime_unit sludge_graphics_common sludge_achievement_common
     sludge_x86_length sludge_pipeline_store_test sludge_options sludge_shader opus addrlib agility dxc d3d12 dxgi
-    synchronization hid cfgmgr32 ole32 runtimeobject xmllite shlwapi ws2_32 nlohmann_json::nlohmann_json crypt32 windowscodecs)
+    synchronization hid cfgmgr32 ole32 runtimeobject xmllite shlwapi ws2_32 nlohmann_json::nlohmann_json crypt32 windowscodecs
+    winhttp iphlpapi bcrypt comctl32)
 add_test(NAME memory COMMAND sludgemu_tests)
 
 # Small guest PE, not a host unit test. Start it through two sludgemu instances.

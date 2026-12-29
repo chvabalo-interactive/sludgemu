@@ -20,6 +20,7 @@ import {
 } from "@/components/ui/dialog";
 import { ArtworkImage } from "@/components/ArtworkImage";
 import { AchievementsDialog } from "@/components/Achievements";
+import { CloudSavesDialog } from "@/components/CloudSaves";
 
 function errorText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
@@ -118,9 +119,11 @@ export function ManageDialog({
 }) {
   const titleId = title?.id;
   const [fileError, setFileError] = useState<string | null>(null);
+  const [savesOpen, setSavesOpen] = useState(false);
 
   useEffect(() => {
     setFileError(null);
+    setSavesOpen(false);
     if (!titleId) return;
     let active = true;
     checkTitle(titleId)
@@ -151,6 +154,10 @@ export function ManageDialog({
               <FolderOpen />
               Show game files
             </Button>
+            <Button variant="ghost" className="justify-start" onClick={() => setSavesOpen(true)}>
+              <FolderOpen />
+              Download Xbox saves…
+            </Button>
             <Button
               variant="ghost"
               className="justify-start text-destructive hover:text-destructive"
@@ -162,6 +169,7 @@ export function ManageDialog({
           </div>
         ) : null}
       </DialogContent>
+      {title && savesOpen ? <CloudSavesDialog title={title} onClose={() => setSavesOpen(false)} /> : null}
     </Dialog>
   );
 }

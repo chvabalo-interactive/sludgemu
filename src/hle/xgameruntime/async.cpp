@@ -35,9 +35,15 @@ static_assert(sizeof(AsyncInternal) == sizeof(((XAsyncBlock*)nullptr)->internal)
 struct AsyncState {
     volatile long refs;
     volatile long completing;
-    volatile long cleaned_up;
+    bool cleanup_requested;     // guarded by g_state_lock
+    u32 provider_calls;         // calls using context, including a concurrent Cancel
+    bool work_started;          // DoWork has entered the provider, guarded by g_state_lock
+    volatile long work_waiting; // scheduled and not started; whoever clears it runs or aborts the work
     u16 scalar;
     XAsyncBlock* block;
+    // What the provider sees as its block: the title's, with the queue in use even when the title
+    // named none. Providers take ports from it to run nested operations.
+    XAsyncBlock provider_block;
     XAsyncProvider* provider;
     void* context;
     const void* identity;
@@ -49,8 +55,7 @@ struct AsyncState {
     volatile LONG account_phase;
 };
 
-// Guards AsyncInternal::state against concurrent cleanup in XAsyncCancel, the only API that may
-// race with completion on another thread.
+// Guards AsyncInternal::state and provider-context lifetime across work, completion and cancellation.
 static SRWLOCK g_state_lock = SRWLOCK_INIT;
 
 static AsyncInternal* internal_of(XAsyncBlock* block) {
@@ -70,26 +75,62 @@ static void state_release(AsyncState* s) {
     }
 }
 
-static void call_provider(AsyncState* s, XAsyncOp op, usize buffer_size, void* buffer, HRESULT* result) {
+static HRESULT invoke_provider(AsyncState* s, XAsyncOp op, usize buffer_size, void* buffer) {
     XAsyncProviderData data;
-    data.async = s->block;
+    data.async = &s->provider_block;
     data.buffer_size = buffer_size;
     data.buffer = buffer;
     data.context = s->context;
-    HRESULT hr = s->provider(op, &data);
-    if (result)
-        *result = hr;
+    return s->provider(op, &data);
 }
 
-// Runs the provider's cleanup and drops the operation's own reference. Called at most once.
-static void cleanup(AsyncState* s) {
-    if (InterlockedExchange(&s->cleaned_up, 1))
-        return;
-    call_provider(s, XASYNC_OP_CLEANUP, 0, nullptr, nullptr);
+static void finish_cleanup(AsyncState* s) {
+    invoke_provider(s, XASYNC_OP_CLEANUP, 0, nullptr);
+    state_release(s); // the operation's own reference
+}
+
+static void call_provider(AsyncState* s, XAsyncOp op, usize buffer_size, void* buffer, HRESULT* result) {
     AcquireSRWLockExclusive(&g_state_lock);
-    internal_of(s->block)->state = nullptr;
+    // Complete may have raced the caller's pending-status check. Never enter a provider after
+    // cleanup has taken its context. GetResult is the exception to the completion gate.
+    bool enter =
+        !s->cleanup_requested && (!(op == XASYNC_OP_CANCEL || op == XASYNC_OP_DO_WORK) || !s->completing);
+    if (enter) {
+        ++s->provider_calls;
+        s->work_started |= op == XASYNC_OP_DO_WORK;
+    }
     ReleaseSRWLockExclusive(&g_state_lock);
-    state_release(s);
+    if (!enter) {
+        if (result)
+            *result = E_ABORT;
+        return;
+    }
+    HRESULT hr = invoke_provider(s, op, buffer_size, buffer);
+    if (result)
+        *result = hr;
+    AcquireSRWLockExclusive(&g_state_lock);
+    bool finish = --s->provider_calls == 0 && s->cleanup_requested;
+    ReleaseSRWLockExclusive(&g_state_lock);
+    if (finish)
+        finish_cleanup(s);
+}
+
+// Detaches both blocks before completion is published, so deferred cleanup never writes
+// to a guest block after it has been reused. The provider may complete reentrantly, or
+// cancel concurrently with completion; retain its context until every entered call returns.
+static void cleanup(AsyncState* s) {
+    AcquireSRWLockExclusive(&g_state_lock);
+    if (s->cleanup_requested) {
+        ReleaseSRWLockExclusive(&g_state_lock);
+        return;
+    }
+    s->cleanup_requested = true;
+    internal_of(s->block)->state = nullptr;
+    internal_of(&s->provider_block)->state = nullptr;
+    bool finish = s->provider_calls == 0;
+    ReleaseSRWLockExclusive(&g_state_lock);
+    if (finish)
+        finish_cleanup(s);
 }
 
 static void CALLBACK completion_callback(void* context, bool) {
@@ -98,21 +139,25 @@ static void CALLBACK completion_callback(void* context, bool) {
     state_release(s);
 }
 
-static void complete(AsyncState* s, HRESULT result, usize required_size) {
-    if (result == E_PENDING || InterlockedExchange(&s->completing, 1))
-        return;
-    state_add_ref(s);
+static void publish_status(AsyncState* s, HRESULT result) {
+    auto* provider_status = &internal_of(&s->provider_block)->status;
+    InterlockedExchange(provider_status, result);
+    WakeByAddressAll((void*)provider_status);
+    // Publishing the status hands the block back to the title.
+    auto* status = &internal_of(s->block)->status;
+    InterlockedExchange(status, result);
+    WakeByAddressAll((void*)status);
+}
 
-    XAsyncBlock* block = s->block;
-    AsyncInternal* in = internal_of(block);
+// Only the thread that wins the completing gate calls this.
+static void complete_claimed(AsyncState* s, HRESULT result, usize required_size) {
+    state_add_ref(s);
     s->result_size = SUCCEEDED(result) ? required_size : 0;
-    s->completion = block->callback;
+    s->completion = s->block->callback;
     if (s->result_size == 0)
         cleanup(s);
 
-    // Publishing the status hands the block back to the title.
-    InterlockedExchange(&in->status, result);
-    WakeByAddressAll((void*)&in->status);
+    publish_status(s, result);
 
     if (s->completion) {
         state_add_ref(s);
@@ -122,9 +167,14 @@ static void complete(AsyncState* s, HRESULT result, usize required_size) {
     state_release(s);
 }
 
+static void complete(AsyncState* s, HRESULT result, usize required_size) {
+    if (result != E_PENDING && InterlockedCompareExchange(&s->completing, 1, 0) == 0)
+        complete_claimed(s, result, required_size);
+}
+
 static void CALLBACK do_work_callback(void* context, bool canceled) {
     AsyncState* s = (AsyncState*)context;
-    if (!s->completing) {
+    if (InterlockedExchange(&s->work_waiting, 0) && !s->completing) {
         if (canceled) {
             complete(s, E_ABORT, 0);
         } else {
@@ -148,6 +198,17 @@ static AsyncState* pending_state(XAsyncBlock* block) {
     return in->state;
 }
 
+// A provider can schedule/complete from an external thread while the title
+// cancels. Acquire the operation before releasing the block's state lock.
+static AsyncState* pending_state_ref(XAsyncBlock* block) {
+    AcquireSRWLockShared(&g_state_lock);
+    AsyncState* s = pending_state(block);
+    if (s)
+        state_add_ref(s);
+    ReleaseSRWLockShared(&g_state_lock);
+    return s;
+}
+
 // --- API -----------------------------------------------------------------------------------------
 
 HRESULT WINAPI XAsyncBegin(RuntimeSelf, XAsyncBlock* block, void* context, const void* identity,
@@ -155,7 +216,7 @@ HRESULT WINAPI XAsyncBegin(RuntimeSelf, XAsyncBlock* block, void* context, const
     if (!block || !provider)
         return E_INVALIDARG;
     AsyncInternal* in = internal_of(block);
-    if (in->signature == ASYNC_SIGNATURE && in->status == E_PENDING && in->state) {
+    if (in->signature == ASYNC_SIGNATURE && in->status == E_PENDING) {
         LOG_E("xgr", "XAsyncBegin(%s): async block %p is still in use", identity_name ? identity_name : "?",
               block);
         return E_INVALIDARG;
@@ -169,7 +230,7 @@ HRESULT WINAPI XAsyncBegin(RuntimeSelf, XAsyncBlock* block, void* context, const
         task_queue_release(queue);
         return E_OUTOFMEMORY;
     }
-    s->refs = 1;
+    s->refs = 2; // operation and Begin, which may complete inline
     s->block = block;
     s->provider = provider;
     s->context = context;
@@ -181,19 +242,40 @@ HRESULT WINAPI XAsyncBegin(RuntimeSelf, XAsyncBlock* block, void* context, const
     in->state = s;
     in->status = E_PENDING;
     in->signature = ASYNC_SIGNATURE;
+    s->provider_block = *block;
+    s->provider_block.queue = queue;
     ReleaseSRWLockExclusive(&g_state_lock);
 
     HRESULT hr;
     call_provider(s, XASYNC_OP_BEGIN, 0, nullptr, &hr);
-    if (FAILED(hr)) {
-        // The operation never started: no cleanup, no completion callback.
+    if (FAILED(hr) && hr != E_PENDING) {
         AcquireSRWLockExclusive(&g_state_lock);
-        in->state = nullptr;
-        in->status = hr;
+        // A provider can complete inline or a scheduled worker can beat Begin's
+        // return. Claim the terminal transition before detaching either block.
+        bool claimed = InterlockedCompareExchange(&s->completing, 1, 0) == 0;
+        bool started = s->work_started || s->provider_calls != 0;
+        if (claimed && !started) {
+            // No provider work entered: preserve the HLE's synchronous failure
+            // convention. Queued work holds its own reference and skips the closed gate.
+            in->state = nullptr;
+            internal_of(&s->provider_block)->state = nullptr;
+            InterlockedExchange(&s->work_waiting, 0);
+        }
         ReleaseSRWLockExclusive(&g_state_lock);
-        state_release(s);
-        return hr;
+        if (claimed) {
+            if (started) {
+                // Work already owns the provider context. Its normal cleanup must
+                // finish when it returns, not be performed by a failed-call caller.
+                complete_claimed(s, hr, 0);
+            } else {
+                publish_status(s, hr);
+                state_release(s); // operation never started
+                state_release(s); // Begin's reference
+                return hr;
+            }
+        }
     }
+    state_release(s);
     return S_OK;
 }
 
@@ -262,20 +344,27 @@ HRESULT async_begin_account(XAsyncBlock* block, const void* identity, const Acco
 }
 
 HRESULT WINAPI XAsyncSchedule(RuntimeSelf, XAsyncBlock* block, u32 delay_ms) {
-    AsyncState* s = pending_state(block);
+    AsyncState* s = pending_state_ref(block);
     if (!s)
         return E_INVALIDARG;
-    state_add_ref(s);
-    HRESULT hr = task_queue_submit(s->queue, TASK_PORT_WORK, delay_ms, s, do_work_callback);
-    if (FAILED(hr))
+    if (InterlockedCompareExchange(&s->work_waiting, 1, 0) != 0) {
         state_release(s);
+        return E_UNEXPECTED; // one pending DoWork callback; it may schedule the next
+    }
+    HRESULT hr = task_queue_submit(s->queue, TASK_PORT_WORK, delay_ms, s, do_work_callback);
+    if (FAILED(hr)) {
+        InterlockedExchange(&s->work_waiting, 0);
+        state_release(s);
+    }
     return hr;
 }
 
 void WINAPI XAsyncComplete(RuntimeSelf, XAsyncBlock* block, HRESULT result, usize required_size) {
-    AsyncState* s = pending_state(block);
-    if (s)
+    AsyncState* s = pending_state_ref(block);
+    if (s) {
         complete(s, result, required_size);
+        state_release(s);
+    }
 }
 
 HRESULT WINAPI XAsyncGetStatus(RuntimeSelf, XAsyncBlock* block, bool wait) {
@@ -380,7 +469,10 @@ void WINAPI XAsyncCancel(RuntimeSelf, XAsyncBlock* block) {
     }
     if (!s->completing)
         call_provider(s, XASYNC_OP_CANCEL, 0, nullptr, nullptr);
-    complete(s, E_ABORT, 0); // no-op if the provider completed it already
+    // Once the work has started only the provider knows what is still in flight and may use its context,
+    // so it completes the operation itself.
+    if (InterlockedExchange(&s->work_waiting, 0))
+        complete(s, E_ABORT, 0); // no-op if the provider completed it already
     state_release(s);
 }
 
