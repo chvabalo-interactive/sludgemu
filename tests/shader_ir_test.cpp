@@ -318,6 +318,43 @@ static void test_ssa_diamond() {
                 "diamond");
 }
 
+static void test_float_register_loop() {
+    IrModule* m = g_m;
+    for (u32 raw = 0; raw < 2; raw++) {
+        begin(m);
+        IrVar reg = ir_var(m, IR_I32);
+        IrVal x = thread_id(m, 0);
+        IrVal f = ir_cast(m, IR_UITOFP, IR_F32, x);
+        IrVal bits = ir_cast(m, IR_BITCAST, IR_I32, f);
+        ir_var_write(m, reg, i32c(0x80000000));
+        IrBlock loop = ir_block(m), done = ir_block(m);
+        ir_br(m, loop);
+        ir_set_block(m, loop);
+        IrVal old = ir_var_read(m, reg);
+        IrVal next = ir_select(m, ir_icmp(m, IR_ICMP_EQ, x, i32c(1)), bits, old);
+        ir_var_write(m, reg, next);
+        IrVal result = ir_cast(m, IR_BITCAST, IR_F32, next);
+        ir_cbr(m, ir_fcmp(m, IR_FCMP_OLT, result, ir_const_f32(m, 0)), loop, done);
+        ir_seal(m, loop);
+        ir_seal(m, done);
+        ir_set_block(m, done);
+        if (raw)
+            ir_store(m, ir_array(m, IR_ARRAY_LOCAL, 1), i32c(0), old);
+        ir_ret(m);
+        ir_optimize(m);
+        CHECK(verifies(m));
+        CHECK(count_opcode(m, IR_OP_CAST) == (raw ? 3u : 1u));
+        CHECK(count_opcode(m, IR_OP_PHI) == 1);
+        CHECK(count_opcode(m, IR_OP_SELECT) == 1);
+        for (u32 b = 0; b < ir_block_count(m); b++)
+            for (u32 i = 0; i < ir_inst_count(m, b); i++) {
+                IrInstView in = ir_inst(m, b, i);
+                if (in.opcode == IR_OP_PHI || in.opcode == IR_OP_SELECT)
+                    CHECK(in.type == (raw ? IR_I32 : IR_F32));
+            }
+    }
+}
+
 static void test_ssa_loop() {
     IrModule* m = g_m;
     begin(m);
@@ -2378,6 +2415,7 @@ void test_shader_ir() {
     test_op_table();
     test_folding();
     test_ssa_diamond();
+    test_float_register_loop();
     test_ssa_loop();
     test_trivial_phi_chain();
     test_numbering_and_dce();

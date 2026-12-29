@@ -4074,6 +4074,92 @@ static bool hoist_loop_invariants(IrModule* m) {
     return changed;
 }
 
+// A register carried through selects and loop phis can stay float if its only boundaries
+// are bitcasts. Decide the whole connected component before changing any types: a single
+// integer observer (including a store of the raw bits) keeps the entire component integer.
+static void float_register_joins(IrModule* m) {
+    Array<u32>& parent = m->remap;
+    parent.clear();
+    parent.resize_zeroed(m->values.count);
+    Array<u32>& joins = m->work;
+    joins.clear();
+    for (u32 i = 1; i < m->insts.count; i++) {
+        const Inst& in = m->insts[i];
+        if (!(in.flags & INST_DEAD) && in.type == IR_I32 &&
+            (in.opcode == IR_OP_PHI || in.opcode == IR_OP_SELECT)) {
+            parent[in.value] = in.value;
+            joins.push(i);
+        }
+    }
+    if (!joins.count)
+        return;
+    auto root = [&](IrVal v) {
+        while (parent[v] != v) {
+            parent[v] = parent[parent[v]];
+            v = parent[v];
+        }
+        return v;
+    };
+    // Join the components first. Zero is reserved for non-joins until all edges are known.
+    for (u32 i = 0; i < joins.count; i++) {
+        const Inst& in = m->insts[joins[i]];
+        for (u32 a = in.opcode == IR_OP_SELECT; a < in.arg_count; a++) {
+            IrVal v = resolve_compress(m, m->operands[in.args + a]);
+            if (parent[v])
+                parent[root(v)] = root(in.value);
+        }
+    }
+    Array<u8>& reject = m->marks;
+    reject.clear();
+    reject.resize_zeroed(parent.count);
+    for (u32 i = 1; i < m->insts.count; i++) {
+        const Inst& in = m->insts[i];
+        if (in.flags & INST_DEAD)
+            continue;
+        bool join = parent[in.value] != 0;
+        for (u32 a = 0; a < in.arg_count; a++) {
+            IrVal v = resolve_compress(m, m->operands[in.args + a]);
+            if (parent[v]) {
+                if (!join && !(in.opcode == IR_OP_CAST && in.sub == IR_BITCAST && in.type == IR_F32))
+                    reject[root(v)] = 1;
+            } else if (join && (a || in.opcode == IR_OP_PHI) && !is_const(m, v) && !is_undef(m, v)) {
+                const Inst* src = def_of(m, v);
+                if (!src || src->opcode != IR_OP_CAST || src->sub != IR_BITCAST ||
+                    ir_type(m, m->operands[src->args]) != IR_F32)
+                    reject[root(in.value)] = 1;
+            }
+        }
+    }
+    for (u32 i = 0; i < joins.count; i++) {
+        Inst& in = m->insts[joins[i]];
+        if (reject[root(in.value)])
+            continue;
+        in.type = m->values[in.value].type = IR_F32;
+        for (u32 a = in.opcode == IR_OP_SELECT; a < in.arg_count; a++) {
+            IrVal& arg = m->operands[in.args + a];
+            IrVal v = resolve(m, arg);
+            if (parent[v])
+                arg = v;
+            else if (is_const(m, v))
+                arg = ir_const_f32(m, (u32)const_bits(m, v));
+            else if (is_undef(m, v))
+                arg = ir_undef(m, IR_F32);
+            else
+                arg = m->operands[def_of(m, v)->args];
+        }
+    }
+    for (u32 i = 1; i < m->insts.count; i++) {
+        Inst& in = m->insts[i];
+        if (in.opcode != IR_OP_CAST || in.sub != IR_BITCAST || in.type != IR_F32 || (in.flags & INST_DEAD))
+            continue;
+        IrVal v = resolve(m, m->operands[in.args]);
+        if (parent[v] && !reject[root(v)]) {
+            forward_value(m, in.value, v);
+            in.flags |= INST_DEAD;
+        }
+    }
+}
+
 // Dead code removal and the final layout in one go: marks what side effects and terminators need
 // (resolving operands on the way), then keeps only marked instructions, drops removed blocks and
 // renumbers values densely: referenced constants and undefs first (in creation order), then instruction
@@ -4293,6 +4379,7 @@ void ir_optimize(IrModule* m) {
     else if (hoisted)
         number_values(m, m->marks.data);
     remove_trivial_phis(m);
+    float_register_joins(m);
     sweep_and_compact(m);
     // Dominators of the final layout, for readers (ir_dominates).
     compute_dominators(m, m->dom);
