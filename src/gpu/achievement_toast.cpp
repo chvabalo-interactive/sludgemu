@@ -14,7 +14,7 @@
 
 // Private preview only: generated from exact assets supplied by the user.
 // No third-party artwork is included by the core source commit.
-#if __has_include("gpu/private_toast_assets/packed_art.h")
+#if defined(SLUDGE_PRIVATE_TOAST_ART_PRESENT) || __has_include("gpu/private_toast_assets/packed_art.h")
 #include "gpu/private_toast_assets/packed_art.h"
 #define SLUDGE_PRIVATE_TOAST_ART 1
 #endif

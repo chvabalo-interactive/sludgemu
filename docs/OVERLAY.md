@@ -156,7 +156,28 @@ fallbacks. Developers can optionally import their own or otherwise authorized
 local trophy/Gamerscore artwork and animated rare badge. The logo is always
 SludgeMu's: the importer does not accept an Xbox-logo replacement.
 
-In a local folder (outside the checkout), place any of:
+For the guided Windows workflow, run this from a SludgeMu source checkout:
+
+```powershell
+powershell -NoProfile -File .\tools\Import-Toast-Art.ps1
+```
+
+The wizard asks for the two trophy files (SVG or PNG) and the rare strip PNG,
+including paths containing spaces. It detects Python 3.10+ and Inkscape, or
+asks for their installed executable locations. Install Pillow if prompted.
+It stages temporary copies under the expected names and cleans them up,
+asks before replacing existing importer-generated artwork, and can configure
+and build `ninja-release` with optional native unit tests. That build needs
+Visual Studio 2026 with C++/Clang, CMake and Ninja (and Node.js, Rust and .NET
+for the full launcher); see the [build instructions](../README.md#building-from-source).
+The Ninja toolchain finds Visual Studio using `vswhere`; use a Developer
+PowerShell if CMake or the necessary build tools are not on PATH. The output
+is in `build/ninja-release/bin/`. The wizard does not launch a game, commit
+or push files, or change the project's logo. Imported custom Gamerscore art
+is reset to the built-in glyph when replacing via the three-file wizard.
+
+For the manual workflow or an optional custom Gamerscore icon, in a local
+folder (outside the checkout), place any of:
 
 - `G.svg` or `G.png`: Gamerscore icon.
 - `trophy_full.svg` or `trophy_full.png`: trophy with handles.

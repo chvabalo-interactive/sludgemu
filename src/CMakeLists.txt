@@ -275,6 +275,16 @@ set(SLUDGE_RUNTIME_SOURCES
     platform/window.cpp
 )
 
+# An absent optional header cannot appear in the compiler's dependency file.
+# Detect addition/removal on the next build and change only this source's compile
+# command; normal compiler dependencies cover edits to an already present header.
+file(GLOB local_toast_art CONFIGURE_DEPENDS LIST_DIRECTORIES false
+    "${CMAKE_CURRENT_SOURCE_DIR}/gpu/private_toast_assets/packed_art.h")
+if(local_toast_art)
+    set_property(SOURCE gpu/achievement_toast.cpp APPEND PROPERTY
+        COMPILE_DEFINITIONS SLUDGE_PRIVATE_TOAST_ART_PRESENT=1)
+endif()
+
 # Native TLS slot donor for hand-mapped title DLLs (see loader/tls_donor.cpp): an ordinary MSVC DLL
 # loaded natively once per title DLL that needs implicit TLS. /Zc:threadSafeInit- keeps the CRT's
 # own thread_local out of its TLS block, leaving the reserve at the block's start.
