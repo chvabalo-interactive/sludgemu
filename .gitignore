@@ -106,3 +106,10 @@ __pycache__/
 *.pyc
 Thumbs.db
 desktop.ini
+
+# --- local optional toast artwork/audio (never publish user-supplied payload) ---
+/assets/private-toast-preview/
+/src/gpu/private_toast_assets/
+/launcher/src/components/private-toast-assets/
+/assets/achievement.wav
+/assets/achievement-rare.wav

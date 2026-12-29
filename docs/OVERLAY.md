@@ -49,11 +49,15 @@ stores the explicit position as 0–5 in that order; removing the key restores G
 Add `"rare": true` to a `definitions.json` entry for the diamond and rare sound. Rarity is
 independent of medal tier. Without a rarity flag, unlocks use the standard trophy.
 
-For custom sounds, place PCM WAV files named `achievement.wav` and `achievement-rare.wav`
-in `%LOCALAPPDATA%\sludgemu\`. Use short clips. For a successfully started ordinary PCM WAV
-with a known duration longer than the 10.5-second animation (up to 30 seconds), the next
-queued notification waits for its audio tail plus a small playback guard. The visual
-animation remains unchanged. Missing files use the built-in chime.
+For custom sounds, place your own PCM WAV files named `achievement.wav` and
+`achievement-rare.wav` in `%LOCALAPPDATA%\sludgemu\`. No source rebuild is needed.
+Use short, ordinary uncompressed PCM clips (for example 16-bit, 44.1 kHz). An MP3 file
+renamed to .wav does not qualify: export actual PCM WAV from your audio editor. For a
+successfully started ordinary PCM WAV with a known duration longer than the 10.5-second
+animation (up to 30 seconds), the next queued notification waits for its audio tail
+plus a small playback guard. The visual animation remains unchanged. Missing files use
+the built-in chime. Keep local sounds separate from a distributed build unless you
+have redistribution rights to them.
 
 Combine a medal filter with **Locked**, **In progress** or **Unlocked**. Locked includes
 partially completed achievements. The summary always covers all known achievements.
@@ -145,18 +149,47 @@ Next to the native hosts (the build puts them there; keep them when redistributi
 
 If a font file is missing, the HUD falls back to a built-in font and the log says so.
 
-### Optional private artwork preview
+### Optional private artwork
 
-The normal build uses the original native drawing and original launcher
-Gamerscore glyph. A separate local artwork payload can optionally supply
-rasterized icons and a prepacked animated rare badge in
-`src/gpu/private_toast_assets/packed_art.h`, and an inline Gamerscore path
-in `launcher/src/components/private-toast-assets/gamerscore.ts`.
-The supplied artwork is never parsed as SVG at runtime. The native payload
-uses the existing one-time overlay atlas initialization; missing artwork or
-a failed allocation falls back to native drawing. No per-frame decoding,
-texture upload, download, or extra gameplay thread is involved.
+The normal build uses SludgeMu's own project logo and original vector
+fallbacks. Developers can optionally import their own or otherwise authorized
+local trophy/Gamerscore artwork and animated rare badge. The logo is always
+SludgeMu's: the importer does not accept an Xbox-logo replacement.
 
-Do not ship user-supplied third-party artwork unless its redistribution
-rights have been verified. Omit the separate payload and perform a clean
-build for normal public distribution.
+In a local folder (outside the checkout), place any of:
+
+- `G.svg` or `G.png`: Gamerscore icon.
+- `trophy_full.svg` or `trophy_full.png`: trophy with handles.
+- `trophy_no_handles.svg` or `trophy_no_handles.png`: trophy cup.
+- `spritesheet.png`: an opaque horizontal strip of 147 square frames, either
+  11025 × 75 pixels (75 px frames) or 22050 × 150 pixels (2× source).
+
+Use simple, standalone path/shape SVGs with a viewBox, or transparent square
+PNGs up to 1024 × 1024. The build tool rejects active SVG content and external
+references. PNG inputs need Pillow; SVG inputs additionally need a locally
+installed Inkscape. Neither is required by the normal build or runtime.
+From the repository root, using Python 3.10+:
+
+```powershell
+py -3 -m pip install Pillow
+py -3 tools/import_toast_art.py "C:\Games\MyToastArtwork"
+```
+
+If Inkscape is not on PATH, pass `--inkscape "C:\Program Files\Inkscape\bin\inkscape.exe"`.
+Use `--replace` only to replace the importer's own prior generated payload.
+The tool works offline on the named local files; it does not fetch artwork.
+
+Rebuild the native host and launcher after importing. The generated
+`src/gpu/private_toast_assets/packed_art.h` supplies rasterized masks and a
+packed rare badge to the one-time font atlas initialization. A supported
+single-path G SVG additionally supplies
+`launcher/src/components/private-toast-assets/gamerscore.ts` at launcher build time.
+Missing/unsupported art falls back to native drawing, and a complex G SVG
+uses the original launcher glyph. No runtime SVG parsing, per-frame decode,
+download, or extra gameplay thread is involved.
+
+The generated directories and `assets/private-toast-preview/` staging folder
+are deliberately ignored by Git. To return to the public fallback build,
+remove the two generated files (if present) and clean-rebuild both hosts and
+launcher. Do not force-add user-supplied artwork or audio to a distribution
+without verified redistribution rights and appropriate license notices.
