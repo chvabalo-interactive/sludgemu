@@ -15,9 +15,8 @@
 //   whole writes), so the code has no branches on EXEC. Values that may not be computed in lanes outside
 //   EXEC (side effects, faulting reads, derivatives) go inside ti_begin_guard / ti_end_guard, a real
 //   branch, where writes are plain.
-// - Blocks are the program's blocks 1:1 (plus edge blocks where joins convert registers, and a prologue
-//   block first). Branch conditions are wave-uniform as in the HLSL. Emitters only add blocks through
-//   the guard API.
+// - Branches stay wave-uniform except for single-entry EXEC regions proven lane-local. There the
+//   incoming edge supplies the guard and SSA at reconvergence preserves inactive register values.
 // - Wave operations (ballots, WaveAnyTrue, WaveReadLaneAt, ...) are side effects to the IR: never merged,
 //   never removed. Emitters compute them only where their value is used: ti_mask_bits/ti_wave_any reuse
 //   one ballot per mask value and block, and SCC results are only built where SCC is read before being
@@ -211,6 +210,7 @@ struct IrTranslator {
 
     // Guards (ti_begin_guard): the block after the guarded one, while inside.
     IrBlock guard_join;
+    bool exec_known; // inside the active arm of a lane-local EXEC branch
 
     bool stub_memory;  // IrTranslateOptions::stub_memory
     IrArray stub_sink; // its stand-in memory, ~0u until used

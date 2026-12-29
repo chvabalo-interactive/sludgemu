@@ -1060,9 +1060,13 @@ static void release_analysis(LaneAnalysis& a) {
 
 bool analyze_lane_writes(Translator& t) {
     const Program& p = t.program;
-    t.lane_write = (u8*)calloc(p.count + 1, 1);
+    // A held version does not prove which dword of a Wave64 mask was copied. Two copies
+    // of EXEC_LO must never be treated as restoring the original pair.
+    bool relations = t.exact && t.wave32 && !t.keep_exec_guards && !t.ray_tracing;
+    t.lane_write = (u8*)calloc(p.count + 1, relations ? 2 : 1);
     if (!t.lane_write)
         return false;
+    t.exec_relation = relations ? t.lane_write + p.count + 1 : nullptr;
     // Ray tracing programs keep the analysis for the traversal lifting (see exec_nesting_inside), with
     // or without the writes it decides.
     bool keep = t.ray_tracing && t.exact;
@@ -1092,6 +1096,23 @@ bool analyze_lane_writes(Translator& t) {
               find_predecessors(p, a) && forward(t, a) && backward(t, a);
     if (!ok || t.keep_exec_guards)
         memset(t.lane_write, 0, p.count + 1);
+    if (ok && relations) {
+        // Inside one block there is no back edge that could give a version a new meaning.
+        // Keep only the proof, not the snapshot graph, for emission.
+        for (u32 b = 0; b < p.block_count; b++) {
+            if (!a.reached[b])
+                continue;
+            const ExecChain& entry = a.entry[b].chain;
+            u32 v = current(entry);
+            for (u32 i = p.blocks[b].first; i < p.blocks[b].end; i++) {
+                const ExecChain& after = a.chains[a.chain_after[i]];
+                if ((entry.all && after.all) || (v != NO_VERSION && current(after) == v))
+                    t.exec_relation[i] = Translator::EXEC_SAME;
+                else if (entry.all || (v != NO_VERSION && !after.all && chain_has(after, v)))
+                    t.exec_relation[i] = Translator::EXEC_SUBSET;
+            }
+        }
+    }
     if (ok && keep) {
         // The states where blocks start and end aren't needed after.
         free(a.exit);

@@ -70,6 +70,8 @@ bool ti_sgpr_is_mask(IrTranslator& x, u32 reg) {
 }
 
 IrVal ti_exec_cond(IrTranslator& x) {
+    // Keep the real predicate even in an active arm: compare results can be consumed as
+    // packed mask bits, where folding an active lane's true to an all-ones wave is wrong.
     return x.ne(ti_sgpr(x, SRC_EXEC_LO + lane_mask_part(x.t)), x.k(0));
 }
 
@@ -562,7 +564,7 @@ void ti_write_vgpr(IrTranslator& x, const RdnaInst& in, u32 reg, IrVal value) {
             write_var(x, var, value);
         return;
     }
-    if (x.guard_join != IR_NO_BLOCK) {
+    if (x.exec_known || x.guard_join != IR_NO_BLOCK) {
         l.active = false;
         IrVal cur = ir_var_read(x.m, var);
         if (value != cur)
@@ -1362,13 +1364,17 @@ static void emit_block_body(IrTranslator& x, u32 b) {
     x.lds_written = x.lds_written_at[b] != 0;
     x.lazy_count = 0;
     x.lazy_vgpr_ok = false;
+    bool active_entry = x.exec_known;
     for (u32 i = blk.first; i < blk.end && !t.failed;) {
         // Reads whose view a descriptor's kind decides go in runs under one branch on it, image loads,
         // stores and gathers in runs under one branch on the type of value their view holds.
         if (!ti_emit_view_region(x, i, blk.end, &i) && !ti_emit_element_region(x, i, blk.end, &i))
             ti_emit_one(x, i++);
+        if (active_entry && t.exec_relation)
+            x.exec_known = t.exec_relation[i - 1] == Translator::EXEC_SAME;
     }
     ti_flush_lazy_vgprs(x);
+    x.exec_known = active_entry;
 }
 
 // --- control flow ------------------------------------------------------------------------------------
@@ -1624,8 +1630,72 @@ static void fill_edge(IrTranslator& x, u32 b, IrBlock edge, s32 next, bool skip_
         ir_br(x.m, x.block_ir[next]);
 }
 
+// EXECZ skips an arm when *all* lanes are off. Testing this lane instead is equivalent if the
+// skipped work has no effect on inactive lanes, including through scalars, and the same lanes
+// participate again at the join. EXEC may narrow and restore within a single arm, but must
+// never enable an incoming inactive lane. Those lanes carry zero EXEC through the bypass.
+// Return the exclusive RPO end of the active arm, or zero for the ordinary wave branch.
+static u32 lane_region(IrTranslator& x, u32 b, RdnaOp op, s32 taken, s32 other) {
+    const Translator& t = x.t;
+    if ((op != OP_S_CBRANCH_EXECZ && op != OP_S_CBRANCH_EXECNZ) || taken < 0 || other < 0 ||
+        t.lanes != 1 || t.keep_exec_guards || t.ray_tracing || t.spill_vgpr_count)
+        return 0;
+    s32 arm = op == OP_S_CBRANCH_EXECZ ? other : taken;
+    s32 join = op == OP_S_CBRANCH_EXECZ ? taken : other;
+    u32 pos = x.rpo_index[b] + 1;
+    if (x.rpo_index[join] <= pos || join_conversions(x, join, false) || join_conversions(x, arm, false))
+        return 0;
+    const Program& p = t.program;
+    bool single = p.blocks[arm].next[0] == join;
+    while (arm != join) {
+        if (arm < 0 || x.rpo_index[arm] != pos++ || x.edges_expected[arm] != 1 || x.loop_cap[arm])
+            return 0;
+        const Block& block = p.blocks[arm];
+        if (block.next[1] >= 0)
+            return 0;
+        for (u32 i = block.first; i < block.end; i++) {
+            const RdnaInst& in = p.insts[i];
+            if (in.op == OP_S_BRANCH || in.op == OP_S_NOP || in.op == OP_S_WAITCNT ||
+                in.op == OP_S_WAITCNT_DEPCTR || in.op == OP_S_CLAUSE)
+                continue;
+            bool changes = inst_writes_exec(in) || is_cmpx(in);
+            if (changes && (!single || !t.exec_relation || !t.exec_relation[i]))
+                return 0;
+            bool local = (is_pure_lane_local_valu(in) || is_cmpx(in)) && !picks_registers_at_run_time(in.op);
+            bool read = is_lazy_safe_mem_read(in) &&
+                        (in.enc != ENC_MIMG || !image_reads_neighbours(t, in.op));
+            bool scalar = in.op == OP_S_MOV_B32 || in.op == OP_S_MOV_B64 || in.op == OP_S_MOVK_I32 ||
+                          in.op == OP_S_CSELECT_B32 || in.op == OP_S_CSELECT_B64 ||
+                          (in.op >= OP_S_LOAD_DWORD && in.op <= OP_S_LOAD_DWORDX16) ||
+                          (in.op >= OP_S_BUFFER_LOAD_DWORD && in.op <= OP_S_BUFFER_LOAD_DWORDX16) ||
+                          (always_writes_scc(in) && !x.scc_live_after[block.end - 1]);
+            if (!local && !read && !scalar)
+                return 0;
+            // Even a compare writes zero to the inactive bits. A live mask must not get an
+            // incoming value from the bypass edge instead.
+            for (u32 d = 0; d < 2; d++) {
+                const RdnaOperand& dst = in.dst[d];
+                if (!is_scalar_register(dst))
+                    continue;
+                u32 count = writes_lane_mask(in, d) && !t.wave32 ? 2 : (dst.count ? dst.count : 1u);
+                for (u32 k = 0; k < count; k++) {
+                    u32 r = (dst.reg + k) & 127;
+                    if (r == SRC_EXEC_LO || r == SRC_EXEC_HI) {
+                        if (!changes)
+                            return 0;
+                    } else if (sgpr_live_in(t, join, r)) {
+                        return 0;
+                    }
+                }
+            }
+        }
+        arm = block.next[0];
+    }
+    return pos == x.rpo_index[join] ? pos : 0;
+}
+
 // Where block b goes, after its instructions (t.tags: the state at its end).
-static void emit_jump(IrTranslator& x, u32 b) {
+static void emit_jump(IrTranslator& x, u32 b, u32& lane_end) {
     const Program& p = x.t.program;
     const Block& blk = p.blocks[b];
     const RdnaInst& last = p.insts[blk.end - 1];
@@ -1649,7 +1719,10 @@ static void emit_jump(IrTranslator& x, u32 b) {
         return;
     }
     // A conditional jump at the program's last instruction falls through to the end (other < 0).
-    IrVal cond = branch_taken(x, last);
+    lane_end = lane_region(x, b, last.op, taken, other);
+    IrVal cond = lane_end ? ti_exec_cond(x) : branch_taken(x, last);
+    if (lane_end && last.op == OP_S_CBRANCH_EXECZ)
+        cond = x.lnot(cond);
     bool skip_cap = false;
     if (x.break_at_cap) {
         bool cap_taken = capped_back_edge(x, b, taken);
@@ -2950,6 +3023,19 @@ static bool describe(IrTranslator& x) {
     return true;
 }
 
+// A mask used as ordinary data (including in an edge conversion) can introduce a ballot
+// even for a lane-local guest opcode. Check the actual lowering, including generated arms.
+static bool needs_peers(IrModule* m, IrBlock block) {
+    for (u32 i = 0; i < ir_inst_count(m, block); i++) {
+        IrInstView in = ir_inst(m, block, i);
+        if (in.opcode == IR_OP_DXOP &&
+            (is_wave_op(in.aux) || in.aux == DXOP_Barrier ||
+             (in.aux >= DXOP_DerivCoarseX && in.aux <= DXOP_DerivFineY)))
+            return true;
+    }
+    return false;
+}
+
 // --- driver ------------------------------------------------------------------------------------------
 
 // Prologue, blocks in reverse postorder, jumps. False on failure (t.failed or an allocation).
@@ -3177,6 +3263,7 @@ static bool build(IrTranslator& x) {
     } else {
         ir_br(m, x.block_ir[0]);
         edge_done(x, 0);
+        u32 lane_end = 0;
         for (u32 i = 0; i < reached && !t.failed; i++) {
             u32 b = rpo[i];
             ir_set_block(m, x.block_ir[b]);
@@ -3188,9 +3275,17 @@ static bool build(IrTranslator& x) {
                 if (!x.rt_feeds[query])
                     continue;
             }
+            x.exec_known = i < lane_end;
+            u32 first_new = ir_block_count(m);
             emit_block_body(x, b);
             if (!t.failed)
-                emit_jump(x, b);
+                emit_jump(x, b, lane_end);
+            if (x.exec_known) {
+                t.lane_check_failed |= needs_peers(m, x.block_ir[b]);
+                for (u32 k = first_new; k < ir_block_count(m); k++)
+                    t.lane_check_failed |= needs_peers(m, k);
+                x.exec_known = false;
+            }
         }
     }
     free(rpo);

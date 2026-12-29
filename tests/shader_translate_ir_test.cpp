@@ -1886,6 +1886,42 @@ void test_shader_translate_ir() {
     CHECK(translate(ir, k_partial_exec, sizeof(k_partial_exec), true, &desc, &out, &dump));
     CHECK(strstr(dump.data, "select") != nullptr);
 
+    // The branch itself protects v4. Lanes 20..31 retain 7 at reconvergence (also exercised
+    // on the GPU by k_flow32_program). A scalar live at the join or a peer read forbids this.
+    const u32 local[] = {0x7e080287, 0x7d880094, 0xbe8a3c6a, 0xbf880002, ADD_V4_V0,
+                         0x887e0a7e, STORE_V4, END};
+    CHECK(translate_with(ir, local, sizeof(local), memory_info(32), true, &desc, &out, &dump));
+    CHECK(!count(dump, "waveAnyTrue") && count(dump, "add i32"));
+    const u32 live[] = {0x7d880094, 0xbe8a3c6a, 0xbf880001, 0xbe9403b7, 0x887e0a7e,
+                        0x7e080214, STORE_V4, END};
+    CHECK(translate_with(ir, live, sizeof(live), memory_info(32), true, &desc, &out, &dump));
+    CHECK(count(dump, "waveAnyTrue"));
+    const u32 peer[] = {0x7d880094, 0xbe8a3c6a, 0xbf880003, 0xd7600017, 0x02010b00,
+                        0x7e080217, 0x887e0a7e, STORE_V4, END};
+    CHECK(translate_with(ir, peer, sizeof(peer), memory_info(32), true, &desc, &out, &dump));
+    CHECK(count(dump, "waveAnyTrue") && count(dump, "waveReadLaneAt"));
+    // True in every participating lane is not an all-ones ballot. Reading the compare as
+    // bits must see exactly the low 20 bits, even though VCC is dead at the join.
+    const u32 bits[] = {0x7d880094, 0xbe8a3c6a, 0xbf880002, 0x7d8e0000, 0x7e08026a,
+                        0x887e0a7e, STORE_V4, END};
+    CHECK(translate_with(ir, bits, sizeof(bits), memory_info(32), true, &desc, &out, &dump));
+    CHECK(count(dump, "waveActiveBallot") && count(dump, "waveAnyTrue"));
+    // A narrower compare, then a restore of the arm's EXEC. Restoring -1 instead would
+    // re-enable the bypassed lanes and requires the original wave branch.
+    u32 nested[] = {0x7e080287, 0x7d880094, 0xbe8a3c6a, 0xbf880005, 0xbe8b037e, 0x7da8008a,
+                    ADD_V4_V0, 0xbefe030b, 0x887e0a7e, STORE_V4, END};
+    CHECK(translate_with(ir, nested, sizeof(nested), memory_info(32), true, &desc, &out, &dump));
+    CHECK(!count(dump, "waveAnyTrue") && count(dump, "add i32"));
+    nested[8] = 0xbefe03c1;
+    CHECK(translate_with(ir, nested, sizeof(nested), memory_info(32), true, &desc, &out, &dump));
+    CHECK(count(dump, "waveAnyTrue"));
+    // Duplicating the low half into both dwords enables lanes 32..51, not just 0..19.
+    const u32 halves[] = {0x7d880094, 0xbe8a246a, 0xbe8c037e, 0xbe8d037e, 0xbf880001,
+                          0xbefe040c, STORE_V4, END};
+    CHECK(translate_with(ir, halves, sizeof(halves), wave64_info(), true, &desc, &out, &dump,
+                         false, {32, 64}));
+    CHECK(count(dump, "waveAnyTrue"));
+
     CHECK(translate(ir, k_dead_scc, sizeof(k_dead_scc), true, &desc, &out, &dump));
     CHECK(strstr(dump.data, "waveAnyTrue") == nullptr);
     CHECK(translate(ir, k_live_scc, sizeof(k_live_scc), true, &desc, &out, &dump));

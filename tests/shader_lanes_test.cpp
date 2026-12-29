@@ -359,6 +359,27 @@ static const u32 k_flow32_program[] = {
     0xe0701800, 0x80000602, // 0x198: buffer_store_dword v6, v2, s[0:3], 0 offen offset:2048
     0xbf810000,             // 0x1a0: s_endpgm
 };
+
+// The first ten lanes write twice, the next ten only after restoring the arm's EXEC.
+// The last twelve must keep their original v4 even after the outer restore.
+static const u32 k_nested_exec[] = {
+    0xbe8203c1, 0xbe830380, // s[2:3] = {-1, 0}
+    0xd7650001, 0x020100c1, // v_mbcnt_lo_u32_b32 v1, -1, 0
+    0x34040282,             // v_lshlrev_b32 v2, 2, v1
+    0x7e080287,             // v_mov_b32 v4, 7
+    0x7d880294,             // v_cmp_gt_u32 vcc_lo, 20, v1
+    0xbe8a3c6a,             // s_and_saveexec_b32 s10, vcc_lo
+    0xbf880005,             // s_cbranch_execz +5
+    0xbe8b037e,             // s_mov_b32 s11, exec_lo
+    0x7da8028a,             // v_cmpx_gt_u32 10, v1
+    0x7e080301,             // v_mov_b32 v4, v1
+    0xbefe030b,             // s_mov_b32 exec_lo, s11
+    0x4a080881,             // v_add_nc_u32 v4, 1, v4
+    0x887e0a7e,             // s_or_b32 exec_lo, exec_lo, s10
+    0xe0701000, 0x80000402, // buffer_store_dword v4, v2, s[0:3], 0 offen
+    0xbf810000,
+};
+
 // Program E: a loop entered at two blocks, which only the dispatcher takes.
 static const u32 k_irreducible_program[] = {
     0xbe8203c1,             // 0x0: s_mov_b32 s2, -1
@@ -2918,6 +2939,9 @@ static u32 flow64_at(const void*, u32 n) {
 static u32 flow32_at(const void*, u32 n) {
     return flow_expected(n / 64, n % 64, 32, 12);
 }
+static u32 nested_exec_at(const void*, u32 n) {
+    return n < 10 ? n + 1 : n < 20 ? 8 : n < 32 ? 7 : UNWRITTEN;
+}
 static u32 irreducible_at(const void*, u32 n) {
     return n < 64 ? 34 : UNWRITTEN;
 }
@@ -4393,6 +4417,7 @@ void test_shader_lanes() {
         {"program C", k_forms_program, sizeof(k_forms_program), compute_info(64, 0), forms_at, nullptr},
         {"program D (wave64)", k_flow_program, sizeof(k_flow_program), flow64, flow64_at, k_go},
         {"program D (wave32)", k_flow32_program, sizeof(k_flow32_program), flow32, flow32_at, k_go},
+        {"nested EXEC (wave32)", k_nested_exec, sizeof(k_nested_exec), flow32, nested_exec_at, nullptr},
         {"program E", k_irreducible_program, sizeof(k_irreducible_program), compute_info(64, 0),
          irreducible_at, k_dispatched},
         {"program G", k_lane_writes_program, sizeof(k_lane_writes_program), compute_info(64, 64),

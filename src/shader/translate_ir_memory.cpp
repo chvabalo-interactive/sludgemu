@@ -118,6 +118,8 @@ static u32 address_high_bits(const IrTranslator& x) {
 // The guard on EXEC around side effects and reads that may fault: none where every lane is known to run
 // (EXEC as at the start), whose writes fold to plain ones anyway. Returns whether one was opened.
 static bool begin_exec_guard(IrTranslator& x) {
+    if (x.exec_known)
+        return false;
     IrVal cond = ti_exec_cond(x);
     u64 all;
     if (ir_const_value(x.m, cond, &all) && all)
@@ -827,7 +829,7 @@ bool ti_emit_view_region(IrTranslator& x, u32 first, u32 block_end, u32* next) {
     // Pure read-only view regions never alter EXEC or open guards: preserve lazy EXEC-masked VGPRs across
     // arms so address computations avoid pre-branch selects and loaded results join as raw values before
     // staying lazy under the same EXEC.
-    bool preserve_lazy = (x.guard_join == IR_NO_BLOCK && t.lanes == 1);
+    bool preserve_lazy = !x.exec_known && x.guard_join == IR_NO_BLOCK && t.lanes == 1;
     IrVal exec_val = IR_NONE;
     IrVal exec_cond = IR_NONE;
     u8 written_regs[64];

@@ -423,6 +423,9 @@ struct Translator {
     // instruction being emitted. keep_exec_guards turns the analysis off; lane_check_failed: emission
     // found an instruction the analysis modelled wrongly (translation starts over without it).
     u8* lane_write;
+    // EXEC following each instruction relative to its block's entry mask (exact Wave32).
+    enum ExecRelation : u8 { EXEC_UNKNOWN, EXEC_SUBSET, EXEC_SAME };
+    u8* exec_relation; // tail of lane_write
     bool keep_exec_guards;
     bool write_all_lanes;
     bool lane_check_failed;
