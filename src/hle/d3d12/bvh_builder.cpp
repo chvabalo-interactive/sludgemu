@@ -98,18 +98,26 @@ static u32 vertex_bytes(DXGI_FORMAT format) {
 
 // Title memory a build reads, as the desktop address of `bytes` at `address`; false (logged once) if it
 // isn't GPU-visible.
-static bool input_address(ConsoleCommandList* list, u64* address, u64 bytes) {
+static bool input_address(ConsoleCommandList* list, u64* address, u64 bytes, u64* index_window = nullptr) {
+    if (index_window)
+        *index_window = 0;
     if (!*address || !bytes)
         return true;
-    u64 desktop;
-    if (!list_translate_gpu_address(list, *address, bytes, GPU_READ, &desktop)) {
+    GpuAddress a;
+    if (!list_translate_gpu(list, *address, bytes, GPU_READ, &a, true)) {
         LOG_W_ONCE("d3d12",
                    "acceleration structure build input at 0x%llx (%llu bytes) is not GPU-visible; the "
                    "structure is not built",
                    (unsigned long long)*address, (unsigned long long)bytes);
         return false;
     }
-    *address = desktop;
+    *address = a.desktop_address;
+    // A batch must fit the shader's 32-bit byte offsets within one resource. Never infer
+    // common ownership from adjacent GPU addresses or extend any input's pinned range.
+    if (index_window && a.permanent && a.buffer && bytes - 1 <= UINT32_MAX - (u32)a.offset)
+        *index_window = a.desktop_address - (u32)a.offset;
+    if (!a.permanent && a.buffer)
+        a.buffer->Release();
     return true;
 }
 
@@ -123,6 +131,7 @@ console_geometry(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS& inp
 // A conversion names its own geometry, an earlier identical conversion, or no copy.
 static constexpr u32 DIRECT = UINT32_MAX;
 struct GeometryPlan {
+    u64 index_window;
     u32 vertex, index;
     RtVertexKind kind;
     RtIndexKind indices;
@@ -169,8 +178,10 @@ static bool desktop_inputs(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_I
                                      : (u64)t.IndexCount * (t.IndexFormat == DXGI_FORMAT_R16_UINT ? 2 : 4);
             if (vertices && t.VertexBuffer.StartAddress)
                 t.VertexBuffer.StartAddress -= header;
+            auto* plan = (GeometryPlan*)(g + inputs->NumDescs);
             ok = input_address(list, &t.VertexBuffer.StartAddress, vertices) &&
-                 input_address(list, &t.IndexBuffer, indices) && input_address(list, &t.Transform3x4, 48);
+                 input_address(list, &t.IndexBuffer, indices, &plan[i].index_window) &&
+                 input_address(list, &t.Transform3x4, 48);
             if (vertices && t.VertexBuffer.StartAddress)
                 t.VertexBuffer.StartAddress += header;
         } else if (translate) {
@@ -434,7 +445,9 @@ static bool prepare_triangles(ConsoleCommandList* list,
     auto* plan = (GeometryPlan*)(geometries + in.NumDescs);
     u32 vertices[32] = {}, indices[32] = {};
     auto slot = [](u64 address) { return (u32)((address >> 2) * 0x9E3779B9u) >> 27; };
-    u64 bytes = 0;
+    u64 bytes = 0, last_window = 0;
+    u32 index_groups = 0;
+    bool batch_indices = false;
     bool packed = true;
     // Updates must keep the original DXR formats, even when alignment or transforms change.
     bool fixed = !(in.Flags & (D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE |
@@ -519,6 +532,11 @@ static bool prepare_triangles(ConsoleCommandList* list,
         if (p.index == i) {
             prev = i + 1;
             bytes += copy_bytes(t.IndexCount / 3 ? t.IndexCount / 3 : 1);
+            if (triangles) {
+                batch_indices |= p.index_window && p.index_window == last_window;
+                last_window = p.index_window;
+                index_groups += (triangles + 63) / 64;
+            }
         }
         *changed |= t.IndexFormat != DXGI_FORMAT_R32_UINT || t.IndexCount % 3 != 0;
     }
@@ -528,12 +546,39 @@ static bool prepare_triangles(ConsoleCommandList* list,
     u64 next = 0;
     if (bytes && bytes <= ALLOCATOR_SCRATCH_BLOCK_BYTES && scratch(list, bytes, 16, &next))
         out->packed = packed ? next : 0;
+    // Match the leaf pass's allocator lifetime: table and scratch survive every replay;
+    // each dispatch reads the current index data, not a CPU copy of the input.
+    RtIndexRow* rows = nullptr;
+    u64 table = 0, index_dst = next;
+    u32 row = 0;
+    if (next && batch_indices && index_groups <= D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION) {
+        ID3D12Resource* buffer;
+        u64 offset;
+        u8* cpu;
+        if (console_allocator_upload(list->allocator, index_groups * sizeof(RtIndexRow), 16, &cpu, &buffer,
+                                     &offset)) {
+            rows = (RtIndexRow*)cpu;
+            table = buffer->GetGPUVirtualAddress() + offset;
+        }
+    }
     auto reserve = [&](u32 n, u64* dst) {
         if (!next)
             return scratch(list, copy_bytes(n), 16, dst);
         *dst = next;
         next += copy_bytes(n);
         return true;
+    };
+    // A build may span multiple page-table segments. Close a run at a resource boundary,
+    // keeping distinct upload rows for each dispatch even when the list is replayed.
+    u64 window = 0;
+    u32 first_row = 0;
+    auto flush_indices = [&]() {
+        if (first_row == row)
+            return true;
+        bool ok = rt_indices_batch(list->desktop, window, index_dst, table + first_row * sizeof(RtIndexRow),
+                                   row - first_row);
+        first_row = row;
+        return ok;
     };
     for (u32 i = 0; i < in.NumDescs; i++) {
         if (geometries[i].Type != D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES || plan[i].index == DIRECT)
@@ -543,10 +588,21 @@ static bool prepare_triangles(ConsoleCommandList* list,
         u32 triangles = t.IndexCount / 3;
         if (p.index == i) {
             u64 copy;
-            if (!reserve(triangles ? triangles : 1, &copy) ||
-                !rt_indices_record(list->desktop, t.IndexBuffer, p.indices, p.flip, triangles, t.VertexCount,
-                                   copy))
+            if (!reserve(triangles ? triangles : 1, &copy))
                 return false;
+            if (rows && triangles && p.index_window != window) {
+                if (!flush_indices())
+                    return false;
+                window = p.index_window;
+            }
+            if (rows && p.index_window) {
+                for (u32 at = 0; at < triangles; at += 64)
+                    rows[row++] = {triangles, t.VertexCount, p.indices, (u32)(t.IndexBuffer - window),
+                                   p.flip, (u32)(copy - index_dst), at};
+            } else if (!rt_indices_record(list->desktop, t.IndexBuffer, p.indices, p.flip, triangles,
+                                          t.VertexCount, copy)) {
+                return false;
+            }
             t.IndexBuffer = copy;
             *pass_ran |= triangles != 0;
         } else {
@@ -555,6 +611,8 @@ static bool prepare_triangles(ConsoleCommandList* list,
         t.IndexFormat = DXGI_FORMAT_R32_UINT;
         t.IndexCount = triangles * 3;
     }
+    if (!flush_indices())
+        return false;
     for (u32 i = 0; i < in.NumDescs; i++) {
         if (geometries[i].Type != D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES || plan[i].vertex == DIRECT)
             continue;

@@ -408,6 +408,13 @@ enum RtIndexKind : u32 {
     RT_INDEX_32,
     RT_INDEX_CLUSTERS, // the console builder's clustered triangles (see the pass)
 };
+// One row per 64 triangles. Both offsets are relative to the batch's root descriptors.
+struct RtIndexRow {
+    u32 triangles, vertices, kind, bias, flip, output, first;
+};
+static_assert(sizeof(RtIndexRow) == 28);
+bool rt_indices_batch(ID3D12GraphicsCommandList* list, u64 src, u64 dst, u64 table, u32 groups);
+
 // Records the copy of a bottom-level build's index buffer of `kind` at desktop address `src` (title memory)
 // to `dst` (4-byte aligned unordered access memory, 12 bytes per triangle) as 32-bit indices, triangles with
 // an index at or past `vertices` made degenerate and, with `flip`, clustered triangles' first and last

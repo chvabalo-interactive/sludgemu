@@ -1070,19 +1070,29 @@ bool rt_vertices_record(ID3D12GraphicsCommandList* list, u64 src, u32 stride, Rt
     return true;
 }
 
-bool rt_indices_record(ID3D12GraphicsCommandList* list, u64 src, RtIndexKind kind, bool flip, u32 triangles,
-                       u32 vertices, u64 dst) {
-    if (!triangles)
-        return true;
+static bool record_indices(ID3D12GraphicsCommandList* list, u64 src, u64 dst, u64 table, u32 groups,
+                           const u32 (&params)[5]) {
     if (!pass_ready(g_index_pass))
         return false;
-    u32 params[5] = {triangles, vertices, (u32)kind, (u32)(src & 3), flip ? 1u : 0u};
     SLUDGE_PIX_GPU(list, "RT/Sanitize indices");
     list->SetComputeRootSignature(g_index_pass.signature);
     list->SetPipelineState(g_index_pass.pipeline);
     list->SetComputeRoot32BitConstants(0, 5, params, 0);
-    list->SetComputeRootShaderResourceView(1, src & ~3ull);
+    list->SetComputeRootShaderResourceView(1, src);
     list->SetComputeRootUnorderedAccessView(2, dst);
-    list->Dispatch((triangles + 63) / 64, 1, 1);
+    list->SetComputeRootShaderResourceView(3, table);
+    list->Dispatch(groups, 1, 1);
     return true;
+}
+
+bool rt_indices_batch(ID3D12GraphicsCommandList* list, u64 src, u64 dst, u64 table, u32 groups) {
+    return record_indices(list, src, dst, table, groups, {});
+}
+
+bool rt_indices_record(ID3D12GraphicsCommandList* list, u64 src, RtIndexKind kind, bool flip, u32 triangles,
+                       u32 vertices, u64 dst) {
+    if (!triangles)
+        return true;
+    u32 params[5] = {triangles, vertices, (u32)kind, (u32)(src & 3), flip ? 1u : 0u};
+    return record_indices(list, src & ~3ull, dst, src & ~3ull, (triangles + 63) / 64, params);
 }

@@ -7,6 +7,7 @@
 
 #include "dxil_test_gpu.h"
 #include "gpu/rt_structures.h"
+#include "shaders/rt_indices_cs.h"
 #include "shaders/rt_instances_cs.h"
 #include "shaders/rt_leaves_cs.h"
 #include "shaders/rt_vertices_cs.h"
@@ -265,7 +266,7 @@ static void test_rt_instances_layout(Gpu& g, ID3D12GraphicsCommandList7* list, c
 // post-transform non-finite/out-of-range coordinates with NaN in .x, and feeds transformed positions into
 // rt_nodes.hlsl (cs_leaves) so stand-in leaf nodes carry exact transformed vertices and normals.
 static void test_rt_vertices_and_leaves(Gpu& g, ID3D12GraphicsCommandList7* list, const RtComputePass& vpass,
-                                        const RtComputePass& lpass) {
+                                        const RtComputePass& lpass, const RtComputePass& indices) {
     const u32 upload_bytes = 4096;
     const u32 dst_bytes = 256;
     const u32 nodes_bytes = 80 * 64;
@@ -366,6 +367,18 @@ static void test_rt_vertices_and_leaves(Gpu& g, ID3D12GraphicsCommandList7* list
     for (u32 i = 0; i < 65 * 3; i++)
         ((u32*)(up_ptr + 1536))[i] = 2 - i % 3;
     memcpy(up_ptr + 2560, rows, sizeof(rows));
+    // Mixed index formats, with an unaligned halfword, a partial second group, a
+    // flipped cluster and an invalid vertex. Offsets refer to the same input buffer.
+    const u32 cluster[] = {1, 1, 3, 0, 0, 0, 0, (1 << 7) | (2 << 14), 1 << 16, 2};
+    const RtIndexRow index_rows[] = {
+        {65, 3, RT_INDEX_32, 1536, 0, 0, 0},
+        {65, 3, RT_INDEX_32, 1536, 0, 0, 64},
+        {1, 3, RT_INDEX_16, 1154, 0, 800, 0},
+        {1, 3, RT_INDEX_CLUSTERS, 2816, 1, 816, 0},
+        {1, 2, RT_INDEX_32, 1536, 0, 832, 0},
+    };
+    memcpy(up_ptr + 2816, cluster, sizeof(cluster));
+    memcpy(up_ptr + 3072, index_rows, sizeof(index_rows));
     up->Unmap(0, nullptr);
 
     const u64 up_va = up->GetGPUVirtualAddress();
@@ -498,6 +511,31 @@ static void test_rt_vertices_and_leaves(Gpu& g, ID3D12GraphicsCommandList7* list
             CHECK(!memcmp(lv + 64 * 16 + i * 3, f3_in[2 - i], 12));
             CHECK(!memcmp(lv + 65 * 16 + i * 3, q_decoded[2 - i], 12));
         }
+        auto convert = [&](u32 count, u32 groups) {
+            g.allocator->Reset();
+            list->Reset(g.allocator, indices.pipeline);
+            list->SetComputeRootSignature(indices.signature);
+            const u32 args[] = {count, 3, RT_INDEX_16, 1154, 0};
+            list->SetComputeRoot32BitConstants(0, 5, args, 0);
+            list->SetComputeRootShaderResourceView(1, up_va);
+            list->SetComputeRootUnorderedAccessView(2, nodes_va);
+            list->SetComputeRootShaderResourceView(3, up_va + 3072);
+            list->Dispatch(groups, 1, 1);
+            rt_buffer_barrier(list, nodes_uav, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                              D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_SYNC_COPY,
+                              D3D12_BARRIER_ACCESS_COPY_SOURCE);
+            list->CopyBufferRegion(rb, dst_bytes, nodes_uav, 0, nodes_bytes);
+            return rt_submit_and_wait(g, list);
+        };
+        const u32* result = (const u32*)(out + dst_bytes);
+        CHECK(convert(1, 1));
+        CHECK(result[0] == 1 && result[1] == 0 && result[2] == 1);
+        CHECK(convert(0, ARRAY_COUNT(index_rows)));
+        for (u32 j = 0; j < 65 * 3; j++)
+            CHECK(result[j] == 2 - j % 3);
+        CHECK(result[200] == 1 && result[201] == 0 && result[202] == 1);
+        CHECK(result[204] == 2 && result[205] == 1 && result[206] == 0);
+        CHECK(!result[208] && !result[209] && !result[210]);
         rb->Unmap(0, nullptr);
     }
 
@@ -515,17 +553,19 @@ void test_rt_standin() {
         return;
     }
     ID3D12GraphicsCommandList7* list = nullptr;
-    RtComputePass ipass = {}, vpass = {}, lpass = {};
+    RtComputePass ipass = {}, vpass = {}, lpass = {}, indices = {};
     if (SUCCEEDED(g.list->QueryInterface(IID_PPV_ARGS(&list))) &&
         rt_make_pass(g.device, k_rt_instances_cs, sizeof(k_rt_instances_cs), ipass) &&
         rt_make_pass(g.device, k_rt_vertices_cs, sizeof(k_rt_vertices_cs), vpass) &&
-        rt_make_pass(g.device, k_rt_leaves_cs, sizeof(k_rt_leaves_cs), lpass)) {
+        rt_make_pass(g.device, k_rt_leaves_cs, sizeof(k_rt_leaves_cs), lpass) &&
+        rt_make_pass(g.device, k_rt_indices_cs, sizeof(k_rt_indices_cs), indices)) {
         test_rt_instances_layout(g, list, ipass);
-        test_rt_vertices_and_leaves(g, list, vpass, lpass);
+        test_rt_vertices_and_leaves(g, list, vpass, lpass, indices);
         printf("rt standin: instance inverse layout and vertex Transform3x4 leaf baking match\n");
     } else {
         CHECK(false);
     }
+    rt_free_pass(indices);
     rt_free_pass(lpass);
     rt_free_pass(vpass);
     rt_free_pass(ipass);

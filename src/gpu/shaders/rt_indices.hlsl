@@ -15,7 +15,7 @@
 //
 // One thread per triangle.
 
-#define ROOT_SIGNATURE "RootConstants(num32BitConstants=5, b0), SRV(t0), UAV(u0)"
+#define ROOT_SIGNATURE "RootConstants(num32BitConstants=5, b0), SRV(t0), UAV(u0), SRV(t1)"
 
 // Kinds, as RtIndexKind in gpu/rt_structures.h.
 #define KIND_16       0
@@ -30,7 +30,8 @@ struct Params {
     uint flip; // clustered triangles: first and last corners swapped
 };
 
-ConstantBuffer<Params> p : register(b0);
+ConstantBuffer<Params> args : register(b0);
+ByteAddressBuffer rows : register(t1); // RtIndexRow per group when args.triangles == 0
 ByteAddressBuffer src : register(t0);
 RWByteAddressBuffer dst : register(u0);
 
@@ -40,18 +41,19 @@ uint read_16(uint at) {
     return (at & 2) ? word >> 16 : word & 0xFFFFu;
 }
 
-uint read_index(uint i) {
+uint read_index(Params p, uint i) {
     if (p.kind == KIND_32)
         return src.Load(p.bias + i * 4);
     return read_16(p.bias + i * 2);
 }
 
-uint3 clustered_triangle(uint t) {
-    uint2 header = src.Load2(0);
-    uint triangles_at = 12 + (header.x & 0x1FFFFu) * 16;
+uint3 clustered_triangle(Params p, uint t) {
+    uint base = p.bias & ~3u;
+    uint2 header = src.Load2(base);
+    uint triangles_at = base + 12 + (header.x & 0x1FFFFu) * 16;
     uint list_at = triangles_at + header.y * 4;
     uint corners = src.Load(triangles_at + t * 4);
-    uint2 cluster = src.Load2(12 + (corners >> 21) * 16);
+    uint2 cluster = src.Load2(base + 12 + (corners >> 21) * 16);
     uint first = (cluster.y & 0xFFFFu) | ((cluster.x << 2) & 0x10000u);
     uint at = list_at + first * 2;
     uint3 v = uint3(read_16(at + (corners & 0x7Fu) * 2), read_16(at + ((corners >> 7) & 0x7Fu) * 2),
@@ -62,13 +64,26 @@ uint3 clustered_triangle(uint t) {
 [RootSignature(ROOT_SIGNATURE)]
 [numthreads(64, 1, 1)]
 void cs_main(uint3 id : SV_DispatchThreadID) {
-    uint t = id.x;
+    Params p = {args.triangles, args.vertices, args.kind, args.bias, args.flip};
+    uint t = id.x, output = 0;
+    if (!args.triangles) {
+        uint at = (t / 64) * 28;
+        uint4 a = rows.Load4(at);
+        uint3 b = rows.Load3(at + 16);
+        p.triangles = a.x;
+        p.vertices = a.y;
+        p.kind = a.z;
+        p.bias = a.w;
+        p.flip = b.x;
+        output = b.y;
+        t = b.z + (t % 64);
+    }
     if (t >= p.triangles)
         return;
     uint3 v = p.kind == KIND_CLUSTERS
-                  ? clustered_triangle(t)
-                  : uint3(read_index(t * 3), read_index(t * 3 + 1), read_index(t * 3 + 2));
+                  ? clustered_triangle(p, t)
+                  : uint3(read_index(p, t * 3), read_index(p, t * 3 + 1), read_index(p, t * 3 + 2));
     if (any(v >= p.vertices))
         v = uint3(0, 0, 0);
-    dst.Store3(t * 12, v);
+    dst.Store3(output + t * 12, v);
 }
