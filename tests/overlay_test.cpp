@@ -2,6 +2,7 @@
 #include <string.h>
 
 #include "gpu/overlay_telemetry.h"
+#include "gpu/achievement_toast_motion.h"
 #include "test.h"
 
 // The overlay telemetry is pure timestamp math (gpu/overlay_telemetry.cpp): these tests pin the
@@ -11,7 +12,63 @@ static bool near(f32 a, f32 b, f32 eps) {
     return fabsf(a - b) <= eps;
 }
 
+static void test_achievement_banner() {
+    using namespace achievement_banner;
+    CHECK(motion(0).opacity == 0 && motion(duration).opacity == 0);
+    CHECK(near(motion(.42).scale, 1.10f, .001f));
+    CHECK(near(motion(.55).scale, 1.f, .001f) && motion(1.).expansion == 0);
+    CHECK(motion(1.7).expansion > 0 && motion(1.7).expansion < 1.f);
+    CHECK(motion(2.625).expansion == 1.f && motion(2.625).text == 1.f);
+    CHECK(motion(5).emblem == 1.f && motion(5).logo == 0);
+    CHECK(motion(8.55).text > 0 && motion(8.55).text < 1.f && motion(8.55).text_offset < 0);
+    CHECK(motion(9.345).expansion == 0 && motion(9.975).logo == 1.f);
+    CHECK(motion(10.49).opacity == 0);
+
+    // Independent of frame rate, the centered badge and expanded capsule have
+    // the same screen center. The other five guest-requested positions stay in bounds.
+    const auto closed = geometry(1920, 1080, 0, motion(1.));
+    const auto open = geometry(1920, 1080, 0, motion(5.));
+    CHECK(near(closed.width, 75.f, .01f) && near(open.width, 355.f, .01f));
+    CHECK(near(open.height, 75.f, .01f) && near(open.y + open.height, 1040.f, .01f));
+    CHECK(near(closed.x + closed.width * .5f, open.x + open.width * .5f, .01f));
+    CHECK(near(open.center_x, open.x + 37.5f, .01f));
+    struct ScreenSize { float width, height; };
+    for (u32 position = 0; position < 6; ++position) {
+        for (auto size : {ScreenSize{1920, 1080}, ScreenSize{320, 180}}) {
+            for (double t : {.42, 1.7, 5., 10.08}) {
+                auto bounds = geometry(size.width, size.height, position, motion(t));
+                CHECK(bounds.x >= 0 && bounds.y >= 0 && bounds.width >= bounds.height);
+                CHECK(bounds.x + bounds.width <= size.width + .01f &&
+                      bounds.y + bounds.height <= size.height + .01f);
+            }
+        }
+    }
+
+    // Only the explicit rarity flag identifies a rare achievement. Known zero
+    // percent is valid; missing, invalid and nonfinite percentages are omitted.
+    CHECK(!rarity(false, -1).rare && !rarity(false, 1).rare);
+    CHECK(rarity(true, -1).rare && !rarity(true, -1).percentage);
+    CHECK(rarity(true, 0).percentage && rarity(true, 1.25).percentage && rarity(true, 100).percentage);
+    CHECK(!rarity(true, 101).percentage && !rarity(true, NAN).percentage);
+
+    // No queue access at all while idle, no superseding an active animation,
+    // and no loss of a next notification when a present jumps past the deadline.
+    Playback player;
+    int pops = 0, queued = 2;
+    auto pop = [&] { ++pops; return queued-- > 0; };
+    CHECK(!player.needs_draw(false));
+    CHECK(!player.advance(0., false, pop) && pops == 0);
+    CHECK(player.needs_draw(true) && player.advance(1., true, pop) && pops == 1);
+    CHECK(!player.advance(1.5, true, pop) && pops == 1);
+    CHECK(player.advance(20., true, pop) && pops == 2 && player.elapsed(20.) == 0);
+    CHECK(player.needs_draw(false) && !player.advance(30., false, pop));
+    CHECK(player.active());
+    CHECK(!player.advance(30.5, false, pop) && !player.needs_draw(false) && pops == 2);
+    CHECK(!player.advance(31., false, pop) && pops == 2);
+}
+
 void test_overlay() {
+    test_achievement_banner();
     // Ring basics: intervals and counts at a steady 100 fps (10 ms).
     {
         OverlayFrames f;

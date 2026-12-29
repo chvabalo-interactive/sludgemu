@@ -215,6 +215,14 @@ int main() {
           toast.rare && toast.rarity_percent == 1.25 && toast.score == 35);
     view = Json::parse(achievements_launcher_json(false));
     CHECK(view["items"][0]["icon"] == view["items"][1]["icon"]);
+    CHECK(!achievements_pending());
+    CHECK(post(R"({"id":"2","percentComplete":100},{"id":"3","percentComplete":100},)"
+               R"({"id":"3","percentComplete":100},{"id":"4","percentComplete":100})") == 200);
+    CHECK(post(R"({"id":"4","percentComplete":100})") == 200);
+    CHECK(achievements_take_toast(toast) && toast.id == "3" && toast.name == "Achievement #3" &&
+          !toast.rare && toast.rarity_percent < 0 && !toast.score);
+    CHECK(achievements_take_toast(toast) && toast.id == "4");
+    CHECK(!achievements_pending() && !achievements_take_toast(toast));
     CHECK(DeleteFileW(icon.c_str()));
     CHECK(!xbl_catalog(43, rows, imported));
     rows[1]["id"] = "2";

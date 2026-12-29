@@ -35,13 +35,15 @@ Super Resolution does not generate frames. There is no generated FPS counter.
 
 Open **Home → Achievements** to view progress. **Preview notification** plays the standard
 trophy and **Preview rare** plays the animated diamond. Neither changes progress.
-Unlock notifications work with the HUD and settings closed.
+Unlock notifications work with the HUD and settings closed. They use a native animated
+green badge that expands into a two-line capsule, holds the achievement name and Gamerscore,
+then retracts. Actual unlocks remain queued one at a time; the position hint is respected.
 
 Add `"rare": true` to a `definitions.json` entry for the diamond and rare sound. Rarity is
 independent of medal tier. Without a rarity flag, unlocks use the standard trophy.
 
 For custom sounds, place PCM WAV files named `achievement.wav` and `achievement-rare.wav`
-in `%LOCALAPPDATA%\sludgemu\`. Use short clips (under 5 and 8 seconds respectively).
+in `%LOCALAPPDATA%\sludgemu\`. Use short clips (under 10 seconds) to avoid overlapping queued notifications.
 A missing file uses the built-in chime.
 
 Combine a medal filter with **Locked**, **In progress** or **Unlocked**. Locked includes

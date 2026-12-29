@@ -1,4 +1,6 @@
 #include "gpu/achievement_ui.h"
+#include "gpu/achievement_toast.h"
+#include "gpu/achievement_toast_motion.h"
 
 #include <windows.h>
 #include <mmsystem.h>
@@ -16,13 +18,10 @@
 
 namespace {
 Achievement toast;
-double started;
-float toast_duration() {
-    return toast.rare ? 8.f : 5.f;
-}
+achievement_banner::Playback playback;
 
 void start_toast(double now) {
-    started = now;
+    playback.begin(now);
     wchar_t base[MAX_PATH], file[MAX_PATH];
     DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
     // Async PlaySound can report success before it discovers a missing file.
@@ -66,11 +65,6 @@ void start_toast(double now) {
     }();
     if (!PlaySoundA((const char*)&chime, nullptr, SND_MEMORY | SND_ASYNC | SND_NODEFAULT | SND_NOSTOP))
         LOG_W_ONCE("overlay", "could not play achievement chime");
-}
-
-float ease(float x) {
-    x = std::clamp(x, 0.0f, 1.0f);
-    return x * x * (3 - 2 * x);
 }
 
 // A cut gem: offset its table and facets as the light moves across the face.
@@ -150,97 +144,19 @@ void achievement_trophy(ImDrawList* dl, ImVec2 center, float radius, u32 color) 
 }
 
 bool achievement_toast_active() {
-    return !toast.name.empty() || achievements_pending();
+    return playback.needs_draw(achievements_pending());
 }
 
 void achievement_toast(ImFont* heading) {
-    double now = ImGui::GetTime();
-    if (!toast.name.empty() && now - started >= toast_duration())
-        toast = {};
-    if (toast.name.empty()) {
-        if (!achievements_take_toast(toast))
-            return;
+    const double now = ImGui::GetTime();
+    if (playback.advance(now, achievements_pending(), [&] { return achievements_take_toast(toast); }))
         start_toast(now);
-    }
-    // Expand the trophy medallion into a capsule, then reverse the motion on dismissal.
-    float t = (float)(now - started);
-    float phase = std::min(t, toast_duration() - t);
-    float alpha = ease(phase / .18f);
-    float open = ease((phase - (toast.rare ? .65f : .18f)) / .34f);
-    if (!alpha)
+    if (!playback.active()) {
+        toast = {};
         return;
-    ImDrawList* dl = ImGui::GetForegroundDrawList();
-    ImVec2 screen = ImGui::GetIO().DisplaySize;
-    float scale = std::min(screen.x / 550.f, std::max(.8f, screen.y / 1080.f));
-    float r = 40 * scale;
-    ImFont* regular = ImGui::GetFont();
-    if (!heading)
-        heading = regular;
-    float size = 21 * scale;
-    char score[32] = {};
-    if (toast.score)
-        snprintf(score, sizeof(score), "%u", toast.score);
-    float points = heading->CalcTextSizeA(size, FLT_MAX, 0, score).x;
-    float prefix = toast.score ? points + 48 * scale : 0;
-    const char* text = toast.name.c_str();
-    const char* end = nullptr;
-    float length = heading->CalcTextSizeA(size, 390 * scale - prefix, 0, text, nullptr, &end).x;
-    char rarity[64];
-    const char* label = toast.rare ? "Rare achievement unlocked" : "Achievement unlocked";
-    if (toast.rare && toast.rarity_percent >= 0) {
-        snprintf(rarity, sizeof(rarity), "Rare achievement unlocked  (%.2f%%)", toast.rarity_percent);
-        label = rarity;
     }
-    float label_width = regular->CalcTextSizeA(18 * scale, FLT_MAX, 0, label).x;
-    float full = std::max(340 * scale, 125 * scale + std::max(label_width, length + prefix + (*end ? 20 * scale : 0)));
-    float w = 2 * r + open * (full - 2 * r);
-    u32 pos = achievements_position();
-    float margin = 30 * scale;
-    float x = pos % 3 == 1 ? margin : pos % 3 == 2 ? screen.x - margin - w : (screen.x - w) * .5f;
-    float inset = r + margin + (alpha - 1) * r;
-    float y = pos >= 3 ? inset : screen.y - inset;
-    ImVec2 a(x, y - r), b(x + w, y + r);
-    auto white = IM_COL32(255, 255, 255, (int)(255 * alpha));
-    dl->AddRectFilled(ImVec2(x - 2 * scale, a.y + 2 * scale), ImVec2(b.x + 2 * scale, b.y + 5 * scale),
-                      IM_COL32(0, 0, 0, (int)(65 * alpha)), r + 2 * scale);
-    dl->AddRectFilled(a, b, IM_COL32(16, 124, 16, (int)(255 * alpha)), r);
-    dl->AddCircleFilled(ImVec2(x + r, y), r * .8f, IM_COL32(0, 0, 0, (int)(38 * alpha)));
-    if (toast.rare) {
-        float pulse = std::fmod(t * .75f, 1.f);
-        dl->AddCircle(ImVec2(x + r, y), r * (.65f + .34f * pulse),
-                      IM_COL32(205, 255, 248, (int)(180 * alpha * (1 - pulse))), 0, 2 * scale);
-        diamond(dl, ImVec2(x + r, y), 22 * scale * ease(t / .36f), t, alpha);
-    } else {
-        achievement_trophy(dl, ImVec2(x + r, y), 19 * scale, white);
-    }
-    if (open <= .62f)
-        return;
-    float reveal = ease((open - .62f) / .38f);
-    white = IM_COL32(255, 255, 255, (int)(255 * reveal));
-    float tx = x + (76 + 12 * reveal) * scale;
-    dl->PushClipRect(ImVec2(tx, a.y), ImVec2(b.x - 24 * scale, b.y), true);
-    dl->AddText(regular, 18 * scale, ImVec2(tx, y - 23 * scale), white, label);
-    if (toast.score) {
-        dl->AddText(heading, size, ImVec2(tx, y + scale), white, score);
-        ImVec2 g(tx + points + 15 * scale, y + 12 * scale);
-        dl->AddCircle(g, 9 * scale, white, 0, 1.6f * scale);
-        // Center the ink, not the advance or line height. Keep the same subpixel center as the ring.
-        float glyph_size = 14 * scale;
-        ImFontBaked* baked = heading->GetFontBaked(glyph_size);
-        const ImFontGlyph* glyph = baked->FindGlyph('G');
-        float half_scale = glyph_size / (2 * baked->Size);
-        ImVec2 origin(g.x - (glyph->X0 + glyph->X1) * half_scale,
-                      g.y - (glyph->Y0 + glyph->Y1) * half_scale);
-        ImDrawListFlags flags = dl->Flags;
-        dl->Flags |= ImDrawListFlags_TextNoPixelSnap;
-        dl->AddText(heading, glyph_size, origin, white, "G");
-        dl->Flags = flags;
-        dl->AddCircleFilled(ImVec2(g.x + 20 * scale, g.y), 2 * scale, white);
-    }
-    dl->AddText(heading, size, ImVec2(tx + prefix, y + scale), white, text, end);
-    if (*end)
-        dl->AddText(heading, size, ImVec2(tx + prefix + length, y + scale), white, "...");
-    dl->PopClipRect();
+    draw_achievement_toast(ImGui::GetForegroundDrawList(), ImGui::GetFont(), heading,
+                          ImGui::GetIO().DisplaySize, toast, achievements_position(), playback.elapsed(now));
 }
 
 namespace {
