@@ -1,9 +1,12 @@
-import { useEffect, useState } from "react";
-import type { ReactNode } from "react";
+import { useEffect, useRef, useState } from "react";
+import "./achievements.css";
+import type { ReactNode, RefObject } from "react";
 import {
   AlertTriangle,
+  ArrowLeft,
   Award,
   Check,
+  ChevronRight,
   LoaderCircle,
   Lock,
   RefreshCw,
@@ -16,6 +19,7 @@ import { getAchievements } from "@/lib/api";
 import type { AchievementItem, AchievementList } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { FriendsTable } from "@/components/Friends";
 import {
   Dialog,
@@ -47,9 +51,7 @@ function catalogWarning(source: AchievementList["source"]) {
 const unlockDate = new Intl.DateTimeFormat(undefined, { year: "numeric", month: "short", day: "numeric" });
 
 function FilterPill({
-  active,
-  onClick,
-  children,
+  active, onClick, children,
 }: {
   active: boolean;
   onClick: () => void;
@@ -60,12 +62,7 @@ function FilterPill({
       type="button"
       aria-pressed={active}
       onClick={onClick}
-      className={cn(
-        "rounded-full border px-2.5 py-1 text-[11px] font-medium transition-[color,background-color,border-color,scale] focus-visible:ring-2 focus-visible:ring-ring active:scale-95",
-        active
-          ? "border-primary/40 bg-primary/15 text-primary"
-          : "border-transparent text-muted-foreground hover:bg-accent/60 hover:text-foreground"
-      )}
+      className="achievement-filter rounded-lg px-3 font-medium text-xs focus-visible:outline-2 focus-visible:outline-ring"
     >
       {children}
     </button>
@@ -80,95 +77,169 @@ function achievementIconSrc(icon: string | undefined): string | null {
 }
 
 function AchievementImage({
-  item,
-  unlocked,
+  item, hero = false,
 }: {
   item: AchievementItem;
-  unlocked: boolean;
+  hero?: boolean;
 }) {
   const src = achievementIconSrc(item.icon);
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  const visible = Boolean(src && failedSrc !== src);
 
-  if (src && failedSrc !== src) {
-    return (
-      <span className="block aspect-video w-28 shrink-0 overflow-hidden rounded-lg bg-secondary">
+  if (hero && !visible) return null;
+
+  return (
+    <span className={cn("achievement-art", hero && "achievement-art-hero")}>
+      {src && visible ? (
         <img
           src={src}
           alt=""
           draggable={false}
           decoding="async"
-          className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+          loading={hero ? "eager" : "lazy"}
+          className="h-full w-full object-contain"
           onError={() => setFailedSrc(src)}
         />
-      </span>
-    );
-  }
-
-  return (
-    <Award
-      className={cn(
-        "size-7",
-        unlocked ? MEDAL_TONE[item.medal] : "text-muted-foreground/50"
+      ) : (
+        <Award
+          className={cn("size-8", item.unlocked > 0 ? MEDAL_TONE[item.medal] : "text-muted-foreground/60")}
+          aria-hidden="true"
+        />
       )}
-      aria-hidden="true"
-    />
+    </span>
   );
 }
 
-function AchievementCard({ item }: { item: AchievementItem }) {
+function AchievementMetadata({ item }: { item: AchievementItem }) {
   const unlocked = item.unlocked > 0;
-  const { medal, progress, rarity } = item;
-
   return (
-    <li
-      className={cn(
-        "group flex items-center gap-4 rounded-xl border p-3 transition-colors hover:border-white/15 hover:bg-accent/40",
-        unlocked ? "border-primary/25 bg-primary/5" : "border-white/5 bg-card/50"
-      )}
-    >
-      <div className="grid aspect-video w-28 shrink-0 place-items-center rounded-lg bg-black/15">
-        <AchievementImage item={item} unlocked={unlocked} />
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] leading-relaxed text-muted-foreground">
+      <span className={cn("inline-flex items-center gap-1", unlocked && "text-foreground")}>
+        {unlocked ? <Check className="size-3.5 text-primary" aria-hidden="true" /> : <Lock className="size-3.5" aria-hidden="true" />}
+        {unlocked ? `Unlocked ${unlockDate.format(item.unlocked * 1000)}` : "Locked"}
+      </span>
+      <span className={cn("inline-flex items-center gap-1", MEDAL_TONE[item.medal])}>
+        <Award className="size-3.5" aria-hidden="true" />
+        {item.medal}
+      </span>
+      {item.rare ? (
+        <span className="rounded-full border border-primary/40 bg-primary/10 px-2 py-px font-medium text-primary">
+          Rare
+        </span>
+      ) : null}
+      {item.rarity >= 0 ? <span className="tabular-nums">{item.rarity.toFixed(2)}% of players</span> : null}
+    </div>
+  );
+}
+
+function AchievementProgress({ item }: { item: AchievementItem }) {
+  if (item.unlocked > 0 || item.progress <= 0) return null;
+  return (
+    <div className="flex max-w-[360px] items-center gap-2">
+      <div
+        className="achievement-progress-track h-1.5 flex-1 overflow-hidden rounded-full"
+        role="progressbar"
+        aria-label={`${item.name} progress`}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={item.progress}
+      >
+        <div className="h-full rounded-full bg-primary" style={{ width: `${item.progress}%` }} />
       </div>
-      <div className="min-w-0 flex-1">
-        <div className="flex items-start gap-2">
-          <p className="min-w-0 flex-1 text-[13px] font-medium text-foreground">{item.name}</p>
-          <span className="shrink-0 text-[11px] font-medium tabular-nums text-muted-foreground">
-            {item.score}G
-          </span>
-        </div>
-        {item.description ? (
-          <p className="mt-0.5 text-[11px] leading-relaxed text-muted-foreground">{item.description}</p>
-        ) : null}
-        {!unlocked && progress > 0 ? (
-          <div className="mt-1.5">
-            <div className="h-1 overflow-hidden rounded-full bg-secondary">
-              <div className="h-full rounded-full bg-primary" style={{ width: `${progress}%` }} />
-            </div>
-            <p className="mt-1 text-[10px] text-muted-foreground">{progress}% complete</p>
+      <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">{item.progress}% complete</span>
+    </div>
+  );
+}
+
+function AchievementCard({ item, onSelect }: { item: AchievementItem; onSelect: () => void }) {
+  const unlocked = item.unlocked > 0;
+  return (
+    <li className="achievement-row">
+      <button
+        type="button"
+        onClick={onSelect}
+        data-achievement-id={item.id}
+        aria-label={`View ${item.name}, ${unlocked ? "unlocked" : "locked"}, ${item.score} Gamerscore${!unlocked && item.progress > 0 ? `, ${item.progress}% complete` : ""}`}
+        className={cn("achievement-row-button w-full text-left", unlocked && "achievement-row-earned")}
+      >
+        <AchievementImage item={item} />
+        <div className="min-w-0 flex-1 space-y-1.5">
+          <div className="flex min-w-0 items-start justify-between gap-3">
+            <p className="min-w-0 break-words text-sm font-semibold leading-5 text-foreground">{item.name}</p>
+            <span className="achievement-score shrink-0 text-xs font-medium tabular-nums">
+              {item.score} <span className="text-[10px] text-muted-foreground">G</span>
+            </span>
           </div>
-        ) : null}
-        <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[10px] text-muted-foreground">
-          <span className="inline-flex items-center gap-1">
-            {unlocked ? <Check className="size-3 text-primary" /> : <Lock className="size-3" />}
-            {unlocked ? `Unlocked ${unlockDate.format(item.unlocked * 1000)}` : "Locked"}
-          </span>
-          <span className={cn("inline-flex items-center gap-1", MEDAL_TONE[medal])}>
-            <Award className="size-3" aria-hidden="true" />
-            {medal}
-          </span>
-          {item.rare ? (
-            <span className="rounded-full border border-primary/40 bg-primary/10 px-1.5 py-px font-medium text-primary">
-              Rare
-            </span>
+          {item.description ? (
+            <p className="break-words text-xs leading-[1.4] text-muted-foreground">{item.description}</p>
           ) : null}
-          {rarity >= 0 ? (
-            <span className="tabular-nums">
-              {rarity.toFixed(2)}% of players
-            </span>
-          ) : null}
+          <AchievementProgress item={item} />
+          <AchievementMetadata item={item} />
+        </div>
+        <ChevronRight className="achievement-row-arrow size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+      </button>
+    </li>
+  );
+}
+
+function AchievementOverview({ unlockedCount, count, completion, earnedScore, totalScore, warning }: {
+  unlockedCount: number;
+  count: number;
+  completion: number;
+  earnedScore: number;
+  totalScore: number;
+  warning: string | null;
+}) {
+  return (
+    <section aria-label="Achievement progress" className="achievement-overview shrink-0 px-5 pt-4 pb-3 tabular-nums">
+      <div className="flex flex-wrap items-center justify-between gap-x-5 gap-y-2">
+        <div className="flex items-baseline gap-2">
+          <span className="text-xl font-semibold leading-none text-foreground">{unlockedCount}<span className="text-sm font-normal text-muted-foreground"> / {count}</span></span>
+          <span className="text-xs text-muted-foreground">Unlocked</span>
+          <span className="achievement-complete rounded-full px-2 py-0.5 text-xs font-semibold text-primary">{completion}%</span>
+        </div>
+        <div className="flex items-baseline gap-2">
+          <span className="text-xs text-muted-foreground">Gamerscore</span>
+          <span className="text-xl font-semibold leading-none text-foreground">{earnedScore}<span className="text-sm font-normal text-muted-foreground"> / {totalScore}</span></span>
+          <span className="achievement-g text-xs font-semibold text-primary">G</span>
         </div>
       </div>
-    </li>
+      <div
+        role="progressbar"
+        aria-label="Achievements unlocked"
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={completion}
+        className="achievement-progress-track mt-3 h-1.5 overflow-hidden rounded-full"
+      >
+        <div className="h-full rounded-full bg-primary" style={{ width: `${completion}%` }} />
+      </div>
+      {warning ? <p className="mt-2 text-xs leading-relaxed text-muted-foreground">{warning}</p> : null}
+    </section>
+  );
+}
+
+function AchievementDetail({ item, onBack, backRef }: {
+  item: AchievementItem;
+  onBack: () => void;
+  backRef: RefObject<HTMLButtonElement | null>;
+}) {
+  return (
+    <section aria-label="Achievement details" className="achievement-detail min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 pb-5 pt-3">
+      <Button ref={backRef} variant="ghost" size="sm" className="-ml-2 mb-3" onClick={onBack}>
+        <ArrowLeft /> Back to achievements
+      </Button>
+      <div className="space-y-2">
+        <div className="flex items-start justify-between gap-3">
+          <h2 className="min-w-0 break-words text-2xl font-semibold leading-tight tracking-tight">{item.name}</h2>
+          <span className="achievement-score achievement-score-large shrink-0 font-semibold tabular-nums">{item.score} <span className="text-xs text-muted-foreground">G</span></span>
+        </div>
+        {item.description ? <p className="max-w-2xl break-words text-sm leading-relaxed text-muted-foreground">{item.description}</p> : null}
+        <AchievementMetadata item={item} />
+        <AchievementProgress item={item} />
+      </div>
+      <AchievementImage item={item} hero />
+    </section>
   );
 }
 
@@ -200,10 +271,16 @@ export function AchievementsDialog({
   const [friendsReload, setFriendsReload] = useState(0);
   const [status, setStatus] = useState<StatusFilter>("all");
   const [medal, setMedal] = useState<MedalFilter>("all");
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const listRef = useRef<HTMLUListElement>(null);
+  const backRef = useRef<HTMLButtonElement>(null);
+  const returnRow = useRef<{ id: string; top: number } | null>(null);
 
   useEffect(() => {
     setStatus("all");
     setMedal("all");
+    setSelectedId(null);
+    returnRow.current = null;
     setFriends(false);
     setFriendsReload(0);
     setError(null);
@@ -246,16 +323,40 @@ export function AchievementsDialog({
     if (status === "locked" && item.unlocked > 0) return false;
     return medal === "all" || item.medal === medal;
   });
+  const selected = items.find(item => item.id === selectedId);
   const warning = list && catalogWarning(list.source);
+
+  // The detail view replaces the list inside the same dialog. Return keyboard
+  // focus and scroll position to the previously selected row when going back.
+  useEffect(() => {
+    if (selectedId) {
+      backRef.current?.focus();
+    } else if (returnRow.current && listRef.current) {
+      const row = returnRow.current;
+      returnRow.current = null;
+      listRef.current.scrollTop = row.top;
+      for (const button of listRef.current.querySelectorAll<HTMLButtonElement>("[data-achievement-id]")) {
+        if (button.dataset.achievementId === row.id) {
+          button.focus({ preventScroll: true });
+          break;
+        }
+      }
+    }
+  }, [selectedId]);
+
+  const openDetail = (id: string) => {
+    returnRow.current = { id, top: listRef.current?.scrollTop ?? 0 };
+    setSelectedId(id);
+  };
   const refresh = () => (friends ? setFriendsReload : setReload)((count) => count + 1);
 
   return (
     <Dialog open={title !== null} onOpenChange={(open) => !open && onClose()}>
-      <DialogContent showClose={false} className="flex h-[min(760px,calc(100dvh-48px))] max-w-[800px] flex-col gap-0 overflow-hidden p-0">
-        <div className="flex shrink-0 items-center gap-3 border-b border-white/10 px-5 py-4">
-          <Trophy className="size-6 shrink-0 text-primary" aria-hidden="true" />
+      <DialogContent showClose={false} className="achievements-dialog flex h-[min(760px,calc(100dvh-48px))] max-w-[880px] flex-col gap-0 overflow-hidden p-0">
+        <div className="achievement-header flex shrink-0 items-center gap-3 border-b border-border px-5 py-3.5">
+          <span className="achievement-trophy-icon grid size-10 shrink-0 place-items-center rounded-lg"><Trophy className="size-5 text-primary" aria-hidden="true" /></span>
           <div className="min-w-0 flex-1">
-            <DialogTitle className="truncate text-base font-semibold">{friends ? "Friends’ progress" : "Achievements"}</DialogTitle>
+            <DialogTitle className="truncate text-xl font-semibold tracking-tight">{friends ? "Friends’ progress" : "Achievements"}</DialogTitle>
             <DialogDescription className="truncate text-xs text-muted-foreground">
               {title?.displayName ?? ""}{!friends && list?.progressOwner ? ` · Local progress: ${list.progressOwner}` : ""}
             </DialogDescription>
@@ -279,17 +380,21 @@ export function AchievementsDialog({
           </DialogClose>
         </div>
 
-        <div className="flex shrink-0 gap-1 border-b border-white/10 px-5 py-2" role="group" aria-label="View">
-          <FilterPill active={!friends} onClick={() => setFriends(false)}>Achievements</FilterPill>
-          <FilterPill
-            active={friends}
+        <div className="achievement-tabs flex shrink-0 items-center gap-2 border-b border-border px-5" role="group" aria-label="View">
+          <button type="button" className="achievement-tab" aria-pressed={!friends} onClick={() => setFriends(false)}>
+            Achievements
+          </button>
+          <button
+            type="button"
+            className="achievement-tab"
+            aria-pressed={friends}
             onClick={() => {
               setFriends(true);
               setFriendsReload((count) => count || 1);
             }}
           >
             Friends
-          </FilterPill>
+          </button>
         </div>
 
         {titleId && friendsReload > 0 ? (
@@ -326,40 +431,31 @@ export function AchievementsDialog({
               </p>
               {warning && <p className="max-w-md text-xs leading-relaxed text-muted-foreground">{warning}</p>}
             </div>
+          ) : selected ? (
+            <AchievementDetail item={selected} onBack={() => setSelectedId(null)} backRef={backRef} />
           ) : list ? (
             <>
-              <div className="shrink-0 px-5 pt-4 text-xs tabular-nums">
-                <div className="flex items-baseline gap-2">
-                  <span className="font-semibold">{unlockedCount} of {items.length} unlocked</span>
-                  <span className="text-primary">{completion}%</span>
-                  <span className="ml-auto text-muted-foreground">{earnedScore} of {totalScore} Gamerscore</span>
+              <AchievementOverview
+                unlockedCount={unlockedCount}
+                count={items.length}
+                completion={completion}
+                earnedScore={earnedScore}
+                totalScore={totalScore}
+                warning={warning}
+              />
+              <div className="achievement-filters flex shrink-0 flex-wrap items-center justify-between gap-2 px-5 py-2.5">
+                <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Filter achievements">
+                  <FilterPill active={status === "all"} onClick={() => setStatus("all")}>All {items.length}</FilterPill>
+                  <FilterPill active={status === "unlocked"} onClick={() => setStatus("unlocked")}>Unlocked {unlockedCount}</FilterPill>
+                  <FilterPill active={status === "locked"} onClick={() => setStatus("locked")}>Locked {items.length - unlockedCount}</FilterPill>
                 </div>
-                <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-white/10">
-                  <div className="achievement-fill h-full rounded-full bg-primary transition-[width] duration-500"
-                       style={{ width: `${completion}%` }} />
-                </div>
-                {warning && <p className="mt-2 text-muted-foreground">{warning}</p>}
-              </div>
-
-              <div className="flex shrink-0 flex-wrap items-center gap-1 px-5 py-3" role="group" aria-label="Filter achievements">
-                <FilterPill active={status === "all"} onClick={() => setStatus("all")}>
-                  All {items.length}
-                </FilterPill>
-                <FilterPill active={status === "unlocked"} onClick={() => setStatus("unlocked")}>
-                  Unlocked {unlockedCount}
-                </FilterPill>
-                <FilterPill active={status === "locked"} onClick={() => setStatus("locked")}>
-                  Locked {items.length - unlockedCount}
-                </FilterPill>
-                <span className="ml-auto h-4 w-px bg-white/15" aria-hidden="true" />
-                <FilterPill active={medal === "all"} onClick={() => setMedal("all")}>
-                  All medals
-                </FilterPill>
-                {MEDALS.map((value) => (
-                  <FilterPill key={value} active={medal === value} onClick={() => setMedal(value)}>
-                    {value}
-                  </FilterPill>
-                ))}
+                <Select value={medal} onValueChange={(value) => setMedal(value as MedalFilter)}>
+                  <SelectTrigger aria-label="Filter by medal" className="h-8 w-[144px] text-xs"><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="all">All medals</SelectItem>
+                    {MEDALS.map(value => <SelectItem key={value} value={value}>{value}</SelectItem>)}
+                  </SelectContent>
+                </Select>
               </div>
 
               {filtered.length === 0 ? (
@@ -377,9 +473,9 @@ export function AchievementsDialog({
                   </Button>
                 </div>
               ) : (
-                <ul key={`${status}-${medal}`} className="achievement-list min-h-0 flex-1 space-y-2 overflow-y-auto overscroll-contain px-5 pb-5">
+                <ul ref={listRef} key={`${status}-${medal}`} className="achievement-list min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 pb-4">
                   {filtered.map((item) => (
-                    <AchievementCard key={item.id} item={item} />
+                    <AchievementCard key={item.id} item={item} onSelect={() => openDetail(item.id)} />
                   ))}
                 </ul>
               )}
