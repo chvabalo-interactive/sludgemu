@@ -343,7 +343,9 @@ static void WINAPI list_dispatch(ConsoleCommandList* self, UINT x, UINT y, UINT 
     switch (prepare_dispatch(self, &deferred)) {
     case DISPATCH_NOW: {
         emit_pipeline_marker(self, self->desktop, "CS", self->state.pipeline, x, y, z, true);
-        PIX_PASS("Compute");
+        SLUDGE_PIX_GPU(self->desktop.list, "D3D12/Compute %016llx %ux%ux%u",
+                       self->state.pipeline->programs[0] ? self->state.pipeline->programs[0]->key : 0ull,
+                       x, y, z);
         u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
         self->desktop->Dispatch(x, y, z);
         if (t0) {
