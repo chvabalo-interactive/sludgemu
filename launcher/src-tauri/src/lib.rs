@@ -230,6 +230,20 @@ async fn save_offline_saves(app: tauri::AppHandle, offline: bool) -> Result<(), 
 }
 
 // Only these two fixed documents may be opened; the webview cannot supply a URL.
+/// Only the local player's display metadata changes; all save identity keys stay fixed.
+#[tauri::command]
+async fn save_offline_gamertag(app: tauri::AppHandle, name: Option<String>) -> Result<(), String> {
+    config::validate_offline_gamertag(name.as_deref())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        config::with_config(&app, true, |cfg| {
+            cfg.offline_gamertag = name;
+            Ok(())
+        })
+    })
+    .await
+    .map_err(|e| format!("Save failed: {}", e))?
+}
+
 #[tauri::command(async)]
 fn open_dlss_terms(nvidia: bool) -> Result<(), String> {
     let url = if nvidia {
@@ -246,12 +260,12 @@ fn open_dlss_terms(nvidia: bool) -> Result<(), String> {
 async fn launch_title(app: tauri::AppHandle, id: String, mode: launch::AccountMode) -> Result<LaunchOut, String> {
     validate_id(&id)?;
     let pid = tauri::async_runtime::spawn_blocking(move || {
-        let (entry, profile, hotkeys) = config::with_config(&app, false, |cfg| {
+        let (entry, profile, hotkeys, gamertag) = config::with_config(&app, false, |cfg| {
             let entry = find_title(cfg, &id)?.clone();
             let profile = cfg.profiles.get(&id).cloned().unwrap_or_default().effective(&cfg.defaults)?;
-            Ok((entry, profile, cfg.hotkeys.clone()))
+            Ok((entry, profile, cfg.hotkeys.clone(), cfg.offline_gamertag.clone()))
         })?;
-        session::launch(app, id, || launch::start(&entry, &profile, &hotkeys, mode))
+        session::launch(app, id, || launch::start(&entry, &profile, &hotkeys, mode, gamertag.as_deref()))
     })
     .await
     .map_err(|e| format!("Launch failed: {}", e))??;
@@ -259,11 +273,13 @@ async fn launch_title(app: tauri::AppHandle, id: String, mode: launch::AccountMo
 }
 
 #[tauri::command]
-async fn get_achievements(app: tauri::AppHandle, id: String) -> Result<serde_json::Value, String> {
+async fn get_achievements(app: tauri::AppHandle, id: String, force_offline: bool) -> Result<serde_json::Value, String> {
     validate_id(&id)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let title_id = config::with_config(&app, false, |cfg| Ok(find_title(cfg, &id)?.title_id.clone()))?;
-        achievements::list(&title_id)
+        let (title_id, gamertag) = config::with_config(&app, false, |cfg|
+            Ok((find_title(cfg, &id)?.title_id.clone(), cfg.offline_gamertag.clone())))?;
+        let identity = account::effective_local_identity(force_offline)?;
+        achievements::list(&title_id, &identity, gamertag.as_deref())
     })
     .await
     .map_err(|_| "Achievement lookup failed.")?
@@ -383,6 +399,7 @@ pub fn run() {
             open_app_data_folder,
             save_defaults,
             save_offline_saves,
+            save_offline_gamertag,
             open_dlss_terms,
             launch_title,
             get_achievements,

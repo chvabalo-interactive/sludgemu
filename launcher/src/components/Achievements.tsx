@@ -180,9 +180,15 @@ function AchievementCard({ item }: { item: AchievementItem }) {
 export function AchievementsDialog({
   title,
   onClose,
+  forceOffline,
+  identityPending,
+  identityKey,
 }: {
   title: TitleEntry | null;
   onClose: () => void;
+  forceOffline: boolean;
+  identityPending: boolean;
+  identityKey: string;
 }) {
   const titleId = title?.id ?? null;
   const [list, setList] = useState<AchievementList | null>(null);
@@ -210,7 +216,9 @@ export function AchievementsDialog({
     let cancelled = false;
     setLoading(true);
     setError(null);
-    getAchievements(titleId)
+    setList(null);
+    if (identityPending) return;
+    getAchievements(titleId, forceOffline)
       .then((result) => {
         if (!cancelled) setList(result);
       })
@@ -226,7 +234,7 @@ export function AchievementsDialog({
     return () => {
       cancelled = true;
     };
-  }, [titleId, reload]);
+  }, [titleId, reload, forceOffline, identityPending, identityKey]);
 
   const items = list?.items ?? [];
   const unlockedCount = items.reduce((count, item) => count + (item.unlocked > 0 ? 1 : 0), 0);
@@ -249,7 +257,7 @@ export function AchievementsDialog({
           <div className="min-w-0 flex-1">
             <DialogTitle className="truncate text-base font-semibold">{friends ? "Friends’ progress" : "Achievements"}</DialogTitle>
             <DialogDescription className="truncate text-xs text-muted-foreground">
-              {title?.displayName ?? ""}
+              {title?.displayName ?? ""}{!friends && list?.progressOwner ? ` · Local progress: ${list.progressOwner}` : ""}
             </DialogDescription>
           </div>
           <Button
@@ -300,7 +308,7 @@ export function AchievementsDialog({
           ) : loading && !list ? (
             <div className="flex items-center justify-center gap-2 py-10 text-sm text-muted-foreground">
               <LoaderCircle className="size-4 animate-spin" />
-              Loading achievements…
+              {identityPending ? "Checking the local profile…" : "Loading achievements…"}
             </div>
           ) : list && items.length === 0 ? (
             <div className="flex flex-col items-center gap-1.5 py-10 text-center">

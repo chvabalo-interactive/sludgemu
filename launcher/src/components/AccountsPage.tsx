@@ -2,9 +2,10 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowLeft, CircleUserRound, LoaderCircle, RefreshCw } from "lucide-react";
 import { accountAction, cancelAccount, saveOfflineSaves } from "@/lib/api";
 import type { AccountAction, AccountProfile } from "@/lib/api";
-import { profileNotice, saveIdentity } from "@/lib/account";
+import { offlineGamertagError, profileNotice, saveIdentity } from "@/lib/account";
 import type { TitleEntry } from "@/lib/types";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 
@@ -94,11 +95,27 @@ interface Props {
   onNativeLaunch?: (id: string) => void;
   returnTitle?: string;
   onReturn?: () => void;
+  offlineGamertag: string | null;
+  savingGamertag: boolean;
+  onSaveGamertag: (name: string | null) => Promise<void>;
 }
 
-export function AccountsPage({ account, titles, launching, launchDisabled, onNativeLaunch, returnTitle, onReturn }: Props) {
+export function AccountsPage({ account, titles, launching, launchDisabled, onNativeLaunch, returnTitle, onReturn, offlineGamertag, savingGamertag, onSaveGamertag }: Props) {
   const { profile, busy, error, run, cancel } = account;
   const [selected, setSelected] = useState("");
+  const [name, setName] = useState(offlineGamertag ?? "");
+  const [nameError, setNameError] = useState<string | null>(null);
+  useEffect(() => { setName(offlineGamertag ?? ""); }, [offlineGamertag]);
+  const validation = offlineGamertagError(name);
+  const saveName = async (value: string | null) => {
+    setNameError(null);
+    try {
+      await onSaveGamertag(value);
+      setName(value ?? "");
+    } catch (e) {
+      setNameError(e instanceof Error ? e.message : String(e));
+    }
+  };
   const interactive = busy === "signin" || busy === "xbox";
   const disabled = !!busy || launching;
   return (
@@ -175,7 +192,25 @@ export function AccountsPage({ account, titles, launching, launchDisabled, onNat
               </div>
               <Switch id="offline-saves" checked={account.offline} disabled={launching} onCheckedChange={account.setOffline} />
             </div>
-            <p className="mt-3 border-t border-border pt-3 text-xs text-muted-foreground" role="status">{saveIdentity(account.offline, profile, busy)}</p>
+            <p className="mt-3 border-t border-border pt-3 text-xs text-muted-foreground" role="status">{saveIdentity(account.offline, profile, busy, offlineGamertag)}</p>
+          </div>
+        </section>
+        <section aria-labelledby="offline-profile-title" className="space-y-2">
+          <h2 id="offline-profile-title" className="text-sm font-medium">Offline profile</h2>
+          <div className="launcher-surface space-y-3 rounded-xl border border-border bg-card/60 px-4 py-4">
+            <div>
+              <label htmlFor="offline-gamertag" className="text-sm font-medium">Gamertag</label>
+              <p className="mt-1 text-xs leading-relaxed text-muted-foreground">Customize the name games see when playing offline. Your saves, achievements and connected Xbox account stay unchanged.</p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Input id="offline-gamertag" className="min-w-[180px] flex-1" value={name} placeholder="Windows username (automatic)" maxLength={24}
+                disabled={launching || savingGamertag} aria-invalid={Boolean(name && validation)}
+                onChange={e => { setName(e.target.value); setNameError(null); }} />
+              <Button size="sm" disabled={launching || savingGamertag || !!validation || name === offlineGamertag} onClick={() => void saveName(name)}>{savingGamertag ? "Saving…" : "Save name"}</Button>
+              <Button size="sm" variant="secondary" disabled={launching || savingGamertag || (!offlineGamertag && !name)} onClick={() => void saveName(null)}>Use Windows username</Button>
+            </div>
+            <p className="text-xs text-muted-foreground">{[...name].length}/12 characters · {new TextEncoder().encode(name).length}/15 UTF-8 bytes. Applies on next launch.</p>
+            {nameError || (name && validation) ? <p role="alert" className="text-xs text-destructive">{nameError || validation}</p> : null}
           </div>
         </section>
         {onNativeLaunch && !account.offline ? (

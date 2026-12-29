@@ -231,6 +231,33 @@ int main() {
     rows[1]["serviceConfigId"] = "ABC";
     rows[0]["rewards"][1]["value"] = "35g";
     CHECK(!xbl_catalog(42, rows, imported));
+    // Metadata-only progress reads stay independent of the connected Xbox account/catalog.
+    auto offline = dir + L"progress.json";
+    const std::string msa_owner = "MSA-" + std::string(64, 'A');
+    auto msa = dir + L"progress." + std::wstring(msa_owner.begin(), msa_owner.end()) + L".json";
+    for (auto entry : {std::pair{offline, "17"}, std::pair{msa, "29"}}) {
+        f = _wfopen(entry.first.c_str(), L"wb");
+        if (!f)
+            return 1;
+        fprintf(f, R"({"serviceConfigId":"abc","progress":{"1":{"percent":%s,"unlocked":0}}})", entry.second);
+        CHECK(!fclose(f));
+    }
+    auto progress_for = [&](const std::string& folder) {
+        CHECK(achievements_init_for_owner(dir.c_str(), 42, folder));
+        auto view = Json::parse(achievements_launcher_json(false, true));
+        CHECK(view["identityProtocol"] == 1);
+        for (auto& item : view["items"])
+            if (item["id"] == "1")
+                return item["progress"].get<u32>();
+        return 0u;
+    };
+    CHECK(progress_for("0009000000000001") == 17);
+    CHECK(progress_for(msa_owner) == 29);
+    CHECK(progress_for("000000000000004D") == 100);
+    CHECK(!valid_achievement_owner("../progress.json") && !valid_achievement_owner("0000000000000000"));
+    CHECK(!valid_achievement_owner("MSA-" + std::string(64, 'X')));
+    DeleteFileW(offline.c_str());
+    DeleteFileW(msa.c_str());
     DeleteFileW(cache.c_str());
     DeleteFileW(legacy.c_str());
     DeleteFileW(state.c_str());

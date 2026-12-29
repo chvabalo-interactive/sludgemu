@@ -156,6 +156,7 @@ export interface LauncherState {
   profiles: { [id: string]: GameProfile };
   hotkeys: Hotkeys;
   offlineSaves: boolean;
+  offlineGamertag: string | null;
 }
 
 export interface LaunchResult {

@@ -28,6 +28,7 @@ import {
   resetProfile,
   setTitleFavorite,
   saveDefaults,
+  saveOfflineGamertag,
   saveProfile,
 } from "@/lib/api";
 import type { RuntimeSession } from "@/lib/api";
@@ -59,7 +60,7 @@ import { SessionPanel } from "@/components/SessionPanel";
 
 type Tab = PageRoute["tab"];
 type GameView = "details" | "progress" | "saves" | "manage";
-interface GameModal { id: string; view: GameView; fromDetails: boolean }
+interface GameModal { id: string; view: GameView; fromDetails: boolean; savesView?: "cloud" }
 
 function errorText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
@@ -92,6 +93,8 @@ export function App() {
   const [removeReturn, setRemoveReturn] = useState<GameModal | null>(null);
   const [formDirty, setFormDirty] = useState(false);
   const [savingDefaults, setSavingDefaults] = useState(false);
+  const [savingGamertag, setSavingGamertag] = useState(false);
+  const gamertagPending = useRef(false);
   const defaultsWritePending = useRef(false);
   const account = useAccount(state?.offlineSaves);
   const dlss = useDlssSetup(tab === "settings" && state !== null);
@@ -170,7 +173,11 @@ export function App() {
   const editorTitle = state?.titles.find((t) => t.id === editorId) ?? null;
   const modalTitle = state?.titles.find((t) => t.id === gameModal?.id) ?? null;
   const resumeTitle = state?.titles.find((t) => t.id === resumeSaves?.id) ?? null;
-  const playingAs = saveIdentity(account.offline, account.profile, account.busy);
+  const offlineGamertag = state?.offlineGamertag ?? null;
+  const playingAs = saveIdentity(account.offline, account.profile, account.busy, offlineGamertag);
+  const forceOffline = playMode(account.offline, account.profile) === "offline";
+  const identityPending = !account.offline && account.busy !== null;
+  const identityKey = forceOffline ? "offline" : account.profile?.xuid || account.profile?.name || "profile";
   const featuredTitle =
     !search.trim() && state && state.titles.length === 1 && titles.length === 1 ? titles[0] : null;
 
@@ -209,7 +216,7 @@ export function App() {
   };
   const connectForSaves = () => {
     if (gameModal?.view !== "saves") return;
-    setResumeSaves(gameModal);
+    setResumeSaves({ ...gameModal, savesView: "cloud" });
     setGameModal(null);
     setRoute({ tab: "accounts", editorId: null });
   };
@@ -317,6 +324,19 @@ export function App() {
     } finally {
       defaultsWritePending.current = false;
       setSavingDefaults(false);
+    }
+  };
+
+  const handleSaveGamertag = async (name: string | null) => {
+    if (gamertagPending.current) throw new Error("An offline name is already being saved.");
+    gamertagPending.current = true;
+    setSavingGamertag(true);
+    try {
+      await saveOfflineGamertag(name);
+      setState(current => current ? { ...current, offlineGamertag: name } : current);
+    } finally {
+      gamertagPending.current = false;
+      setSavingGamertag(false);
     }
   };
 
@@ -597,6 +617,9 @@ export function App() {
               ) : tab === "accounts" ? (
                 <AccountsPage
                   account={account}
+                  offlineGamertag={offlineGamertag}
+                  savingGamertag={savingGamertag}
+                  onSaveGamertag={handleSaveGamertag}
                   titles={state.titles}
                   launching={launchActive}
                   launchDisabled={launchDisabled}
@@ -648,9 +671,10 @@ export function App() {
           setRemoveTarget(title);
         }} />
       ) : null}
-      {gameModal?.view === "progress" ? <AchievementsDialog title={modalTitle} onClose={closeGameView} /> : null}
+      {gameModal?.view === "progress" ? <AchievementsDialog title={modalTitle} onClose={closeGameView} forceOffline={forceOffline} identityPending={identityPending} identityKey={identityKey} /> : null}
       {gameModal?.view === "saves" && modalTitle ? (
-        <CloudSavesDialog title={modalTitle} onClose={closeGameView} onConnect={connectForSaves} />
+        <CloudSavesDialog title={modalTitle} onClose={closeGameView} onConnect={connectForSaves}
+          {...{ forceOffline, identityPending, initialView: gameModal.savesView, profileLabel: playingAs.replace(/^Saves: /, "") }} />
       ) : null}
       <AddGameDialog open={showAdd} busy={adding} onClose={() => setShowAdd(false)} onPick={(kind) => void handleAdd(kind)} />
 

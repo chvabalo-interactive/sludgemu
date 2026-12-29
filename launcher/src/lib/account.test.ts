@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { AccountProfile } from "./api";
-import { playMode, profileNotice, saveIdentity } from "./account";
+import { playMode, profileNotice, saveIdentity, offlineGamertagError } from "./account";
 
 const signedIn: AccountProfile = { ready: true, name: "Player", tag: "", xuid: "", picture: "", error: "" };
 const failed: AccountProfile = { ...signedIn, ready: false, error: "network unreachable" };
@@ -44,5 +44,18 @@ describe("saveIdentity", () => {
   it("does not imply an Xbox-linked identity for a Microsoft-only profile", () => {
     expect(saveIdentity(false, signedIn, null)).toBe("Saves: Microsoft account (local)");
     expect(saveIdentity(false, { ...signedIn, tag: "TestPlayer", xuid: "123" }, null)).toBe("Saves: Xbox · TestPlayer");
+  });
+});
+
+describe("offline gamertag", () => {
+  it("keeps the custom display name strictly local", () => {
+    expect(saveIdentity(true, signedIn, null, "Chrona")).toBe("Saves: Offline · Chrona");
+    expect(saveIdentity(false, failed, null, "Chrona")).toBe("Saves: Offline · Chrona");
+    expect(saveIdentity(false, signedIn, null, "Chrona")).toBe("Saves: Microsoft account (local)");
+    expect(saveIdentity(false, { ...signedIn, tag: "XboxPlayer", xuid: "123" }, null, "Chrona")).toBe("Saves: Xbox · XboxPlayer");
+  });
+  it("rejects too many Unicode scalars, bytes, controls, empty and unpaired surrogates", () => {
+    for (const name of ["Chrona", "123456789012", "éééééééa", "😀😀😀abc"]) expect(offlineGamertagError(name)).toBeNull();
+    for (const name of ["", "   ", "1234567890123", "éééééééé", "😀😀😀😀", "bad\n", "bad\u0085", "bad\ud800"]) expect(offlineGamertagError(name)).not.toBeNull();
   });
 });

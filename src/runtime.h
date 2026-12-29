@@ -12,6 +12,7 @@ struct LaunchConfig {
     UserSettings settings = user_settings_load();
     LaunchAccount account;
     u64 selected_user;
+    wchar_t offline_gamertag[25]; // Optional v3 UTF-16 display label; never a save key.
     u32 local_players; // zero reads the CLI's environment instead
     u32 lan_port;
     bool console;

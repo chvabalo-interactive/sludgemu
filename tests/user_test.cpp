@@ -518,6 +518,20 @@ static void test_offline_fallback() {
     SaveOwner owner;
     CHECK(xuser_save_owner(nullptr, &owner) == S_OK && !wcscmp(owner.folder, L"0009000000000001"));
 
+    CHECK(valid_offline_gamertag(L"Chrona"));
+    CHECK(valid_offline_gamertag(L"123456789012"));
+    CHECK(valid_offline_gamertag(L"\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9a"));
+    CHECK(valid_offline_gamertag(L"\U0001F600\U0001F600\U0001F600abc"));
+    CHECK(!valid_offline_gamertag(L"1234567890123") && !valid_offline_gamertag(L"   "));
+    CHECK(!valid_offline_gamertag(L"\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9"));
+    CHECK(!valid_offline_gamertag(L"bad\n") && !valid_offline_gamertag(L"bad\x85"));
+    constexpr wchar_t orphan[] = {0xd800, 0};
+    CHECK(!valid_offline_gamertag(orphan));
+    xuser_name_offline(L"Chrona");
+    CHECK(!strcmp(g_account.tags[0], "Chrona") && !g_account.tags[2][0]);
+    CHECK(g_account.local_xuid == LOCAL_USER_XUID);
+    CHECK(xuser_save_owner(nullptr, &owner) == S_OK && !wcscmp(owner.folder, L"0009000000000001"));
+
     // The host user's name is cut to whole characters that fit both the modern and classic gamertag.
     xuser_name_offline(L"Jaiden");
     CHECK(!strcmp(g_account.tags[0], "Jaiden") && !strcmp(g_account.tags[3], "Jaiden") && !g_account.tags[2][0]);

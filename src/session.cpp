@@ -1,5 +1,6 @@
 // Private desktop adapter. No paths, settings or title arguments on the host command line.
 #include "runtime.h"
+#include "hle/xgameruntime/user.h"
 #include "common/str.h"
 
 #include <stdlib.h>
@@ -7,8 +8,9 @@
 namespace {
 HANDLE events;
 
-// One bounded v2 request on stdin (launcher/src-tauri/src/launch.rs): little-endian u32
+// One bounded v2/v3 request on stdin (launcher/src-tauri/src/launch.rs): little-endian u32
 // scalars, text_units of NUL-terminated UTF-16 fields, and the optional account payload.
+// v3 appends a validated offline-only gamertag; the v2 layout remains accepted.
 struct Request {
     u32 version, console, break_on_stub, gpu_warp, profile, frame_dump, frame_dump_at, dump_threads_after;
     u32 gpu_debug, gpu_dred, gpu_serialize, frame_stats, no_warm_pipelines, dxil_validate;
@@ -64,11 +66,12 @@ bool decode(const Request& r, const wchar_t* text, LaunchConfig& opt) {
         r.lan_port > 65535)
         return false;
 
-    enum Field { Path, Model, Upscaler, Level, Watch, Trace, Args, Overlay, Cache, Backend, HudKey, PanelKey, Count };
-    const wchar_t* field[Count];
+    enum Field { Path, Model, Upscaler, Level, Watch, Trace, Args, Overlay, Cache, Backend, HudKey, PanelKey, Gamertag, Count };
+    const wchar_t* field[Count]{};
+    const usize field_count = r.version == 3 ? Count : Gamertag;
     const wchar_t* end = text + r.text_units;
-    for (auto& f : field) {
-        f = text;
+    for (usize i = 0; i < field_count; ++i) {
+        field[i] = text;
         while (text != end && *text)
             ++text;
         if (text == end)
@@ -80,6 +83,11 @@ bool decode(const Request& r, const wchar_t* text, LaunchConfig& opt) {
         wcslen(field[Args]) >= ARRAY_COUNT(opt.title_args) || !valid_key(field[HudKey]) || !valid_key(field[PanelKey]) ||
         !wcscmp(field[HudKey], field[PanelKey]))
         return false;
+    if (r.version == 3) {
+        if (r.account_mode != (u32)LaunchAccount::Offline || !valid_offline_gamertag(field[Gamertag]))
+            return false;
+        str_copy_w(opt.offline_gamertag, ARRAY_COUNT(opt.offline_gamertag), field[Gamertag]);
+    }
     opt.title_path = field[Path];
     opt.model_given = wcscmp(field[Model], L"auto") != 0;
     if (opt.model_given && !console_model_parse(field[Model], &opt.model))
@@ -170,7 +178,7 @@ int launch_main(int argc, wchar_t**) {
     LaunchConfig config{};
     constexpr wchar_t invalid_request[] = L"Invalid or incompatible sludgemu launch request.";
     const wchar_t* error = nullptr;
-    if (!read_exact(input, &request, sizeof(request)) || request.version != 2 ||
+    if (!read_exact(input, &request, sizeof(request)) || (request.version != 2 && request.version != 3) ||
         request.text_units > ARRAY_COUNT(text) ||
         !read_exact(input, text, (DWORD)(request.text_units * sizeof(wchar_t))) ||
         !decode(request, text, config)) {

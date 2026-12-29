@@ -26,6 +26,32 @@ struct AccountProvider {
 };
 extern AccountProvider g_account;
 bool xuser_read_profile(HANDLE pipe);
+// A custom name is an offline display label, never a save key. The UTF-16 wire value
+// must represent at most 12 Unicode scalars and 15 UTF-8 bytes, with no control codes.
+constexpr bool valid_offline_gamertag(const wchar_t* name) {
+    if (!name || !*name)
+        return false;
+    u32 scalars = 0, bytes = 0;
+    bool content = false;
+    for (; *name; ++name) {
+        u32 cp = *name;
+        if (cp >= 0xD800 && cp <= 0xDBFF) {
+            u32 lo = *++name;
+            if (lo < 0xDC00 || lo > 0xDFFF)
+                return false;
+            cp = 0x10000 + ((cp - 0xD800) << 10) + lo - 0xDC00;
+        } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+            return false;
+        }
+        if (cp <= 0x1F || (cp >= 0x7F && cp <= 0x9F) || cp > 0x10FFFF)
+            return false;
+        content |= cp != ' ';
+        bytes += cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+        if (++scalars > 12 || bytes > 15)
+            return false;
+    }
+    return content;
+}
 void xuser_name_offline(const wchar_t* name);
 bool xuser_read_selector(HANDLE pipe, u64* selected);
 HRESULT xuser_sign_in(const wchar_t* exe_dir, const char* title_id, u64 selected = 0, SignInStage* failure = nullptr);

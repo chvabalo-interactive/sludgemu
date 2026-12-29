@@ -74,6 +74,32 @@ static bool title_image_of(u64 rip, StorePatchImage* out) {
     return out->function_count != 0;
 }
 
+// A new metadata-only child receives one explicit local owner selector, independent of
+// the existing catalog credentials. Old launchers (with no stdin pipe) remain supported.
+static bool read_progress_selector(HANDLE input, char (&folder)[69]) {
+    auto read = [&](void* dest, DWORD size) {
+        auto* p = (u8*)dest;
+        while (size) {
+            DWORD n;
+            if (!ReadFile(input, p, size, &n, nullptr) || !n)
+                return false;
+            size -= n;
+            p += n;
+        }
+        return true;
+    };
+    u8 header[5];
+    if (!read(header, sizeof(header)) || memcmp(header, "SMI1", 4) ||
+        (header[4] != 16 && header[4] != 68) || !read(folder, header[4]))
+        return false;
+    folder[header[4]] = 0;
+    if (!valid_achievement_owner(std::string_view(folder, header[4])))
+        return false;
+    u8 extra;
+    DWORD n;
+    return ReadFile(input, &extra, sizeof(extra), &n, nullptr) ? !n : GetLastError() == ERROR_BROKEN_PIPE;
+}
+
 // A desktop query shares the runtime's cache, progress and metadata rules. No title is loaded.
 static int launcher_achievements(const wchar_t* id) {
     if (!*id || wcslen(id) > 8 || id[wcsspn(id, L"0123456789abcdefABCDEF")])
@@ -88,10 +114,15 @@ static int launcher_achievements(const wchar_t* id) {
     DWORD count = GetEnvironmentVariableW(L"SLUDGE_XBL_XUID", xuid, ARRAY_COUNT(xuid));
     u64 selected = count && count < ARRAY_COUNT(xuid) && xuid[wcsspn(xuid, L"0123456789")] == 0
         ? _wcstoui64(xuid, nullptr, 10) : 0;
-    xbl_sync(dir, title_id); // Also clears the environment variables.
-    if (!achievements_init(dir, title_id, selected))
+    HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
+    bool explicit_owner = GetFileType(input) == FILE_TYPE_PIPE;
+    char folder[69]{};
+    if (explicit_owner && !read_progress_selector(input, folder))
         return 1;
-    auto response = achievements_launcher_json(requested);
+    xbl_sync(dir, title_id); // Also clears the environment variables.
+    if (explicit_owner ? !achievements_init_for_owner(dir, title_id, folder) : !achievements_init(dir, title_id, selected))
+        return 1;
+    auto response = achievements_launcher_json(requested, explicit_owner);
     DWORD written = 0;
     return WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), response.data(), (DWORD)response.size(), &written, nullptr)
            && written == response.size() ? 0 : 1;
@@ -191,8 +222,13 @@ int runtime_run(const LaunchConfig& opt, LaunchReport observer) {
     };
     wchar_t user_name[257]; // UNLEN + 1
     DWORD user_name_size = ARRAY_COUNT(user_name);
-    if (GetUserNameW(user_name, &user_name_size))
+    if (opt.account == LaunchAccount::Offline && opt.offline_gamertag[0]) {
+        if (!valid_offline_gamertag(opt.offline_gamertag))
+            return fail(L"Invalid offline gamertag.");
+        xuser_name_offline(opt.offline_gamertag);
+    } else if (GetUserNameW(user_name, &user_name_size)) {
         xuser_name_offline(user_name);
+    }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
     if (opt.console && AllocConsole()) {

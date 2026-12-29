@@ -138,15 +138,9 @@ Json serialize(const Achievement& a, const std::string& service) {
 }
 } // namespace
 
-bool achievements_init(const wchar_t* dir, u32 title_id, u64 selected_xuid) {
+static bool init_progress(const wchar_t* dir, u32 title_id, u64 selected, const wchar_t* file) {
     title = 0;
-    owner = selected_xuid ? selected_xuid : g_account.native_session() ? g_account.native.xuid : g_account.local_xuid;
-    wchar_t file[96] = L"progress.json"; // existing progress belongs to the legacy offline player only
-    if (g_account.kind == AccountKind::Microsoft && !owner) {
-        swprintf_s(file, L"progress.%s.json", g_account.microsoft_folder);
-    } else if (owner && owner != LOCAL_USER_XUID) {
-        swprintf_s(file, L"progress.%016llX.json", owner);
-    }
+    owner = selected;
     path = std::wstring(dir) + file;
     Json defs = Json::object(), state = Json::object();
     if (!title_id || !load(std::wstring(dir) + L"definitions.json", defs) || !load(path, state))
@@ -238,6 +232,41 @@ bool achievements_init(const wchar_t* dir, u32 title_id, u64 selected_xuid) {
     return true;
 }
 
+bool achievements_init(const wchar_t* dir, u32 title_id, u64 selected_xuid) {
+    u64 selected = selected_xuid ? selected_xuid : g_account.native_session() ? g_account.native.xuid : g_account.local_xuid;
+    wchar_t file[96] = L"progress.json"; // existing progress belongs to the legacy offline player only
+    if (g_account.kind == AccountKind::Microsoft && !selected) {
+        swprintf_s(file, L"progress.%s.json", g_account.microsoft_folder);
+    } else if (selected && selected != LOCAL_USER_XUID) {
+        swprintf_s(file, L"progress.%016llX.json", selected);
+    }
+    return init_progress(dir, title_id, selected, file);
+}
+
+bool valid_achievement_owner(std::string_view folder) {
+    auto hex = [](char c) { return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F'); };
+    if (folder.size() == 16)
+        return folder != "0000000000000000" && std::all_of(folder.begin(), folder.end(), hex);
+    return folder.size() == 68 && folder.starts_with("MSA-") &&
+           std::all_of(folder.begin() + 4, folder.end(), hex);
+}
+
+bool achievements_init_for_owner(const wchar_t* dir, u32 title_id, std::string_view folder) {
+    if (!valid_achievement_owner(folder))
+        return false;
+    u64 selected = 0;
+    if (folder.size() == 16) {
+        for (char c : folder)
+            selected = (selected << 4) | (c <= '9' ? c - '0' : c - 'A' + 10);
+        if (selected == LOCAL_USER_XUID)
+            return init_progress(dir, title_id, selected, L"progress.json");
+    }
+    wchar_t file[96]{};
+    std::wstring stem(folder.begin(), folder.end());
+    swprintf_s(file, L"progress.%s.json", stem.c_str());
+    return init_progress(dir, title_id, selected, file);
+}
+
 u32 achievements_title_id() { return title; }
 
 static std::string launcher_icon(const std::wstring& file, usize& remaining) {
@@ -272,7 +301,7 @@ static std::string launcher_icon(const std::wstring& file, usize& remaining) {
     return result;
 }
 
-std::string achievements_launcher_json(bool lookup_requested) {
+std::string achievements_launcher_json(bool lookup_requested, bool identity_protocol) {
     constexpr const char* medals[] = {"Unranked", "Bronze", "Silver", "Gold", "Platinum"};
     Json rows = Json::array();
     usize remaining = MiB(8); // Bound the launcher's base64 IPC payload for large catalogs.
@@ -291,7 +320,10 @@ std::string achievements_launcher_json(bool lookup_requested) {
         }
     }
     const char* source = catalog_source ? catalog_source : lookup_requested ? "failed" : "offline";
-    return Json{{"source", source}, {"items", std::move(rows)}}.dump();
+    Json view{{"source", source}, {"items", std::move(rows)}};
+    if (identity_protocol)
+        view["identityProtocol"] = 1;
+    return view.dump();
 }
 
 void achievements_snapshot(std::vector<Achievement>& out, u64& version) {

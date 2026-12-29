@@ -49,10 +49,82 @@ pub fn selection() -> Result<Arc<Vec<u8>>, String> {
         .ok_or_else(|| "No verified profile. Check Accounts before playing.".into())
 }
 
+/// The legacy offline profile owns existing saves across emulator layers.
+pub const OFFLINE_XUID: u64 = 0x0009000000000001;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalIdentity {
+    Offline,
+    Microsoft { folder: String },
+    Xbox { xuid: u64 },
+}
+
+impl LocalIdentity {
+    pub fn owner_folder(&self) -> String {
+        match self {
+            Self::Offline => format!("{OFFLINE_XUID:016X}"),
+            Self::Microsoft { folder } => folder.clone(),
+            Self::Xbox { xuid } => format!("{xuid:016X}"),
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Offline => "Offline player",
+            Self::Microsoft { .. } => "Microsoft account (local)",
+            Self::Xbox { .. } => "Xbox profile",
+        }
+    }
+
+    /// Separate versioned metadata-only pipe request; never includes a token or display name.
+    pub fn progress_selector(&self) -> Vec<u8> {
+        let folder = self.owner_folder();
+        let mut bytes = b"SMI1".to_vec();
+        bytes.push(folder.len() as u8);
+        bytes.extend(folder.as_bytes());
+        bytes
+    }
+}
+
+fn identity_from_snapshot(bytes: Option<&[u8]>) -> Result<LocalIdentity, String> {
+    let Some(bytes) = bytes else { return Ok(LocalIdentity::Offline) };
+    if !(76..=8 * 1024 * 1024).contains(&bytes.len()) || !bytes.starts_with(b"SMU1") {
+        return Err("Invalid local account snapshot".into());
+    }
+    let id = u64::from_le_bytes(bytes[36..44].try_into().unwrap());
+    if id == OFFLINE_XUID {
+        return Err("Invalid local account identity".into());
+    }
+    if id != 0 {
+        return Ok(LocalIdentity::Xbox { xuid: id });
+    }
+    if bytes.len() != 76 {
+        return Err("Invalid Microsoft save identity".into());
+    }
+    let mut folder = String::from("MSA-");
+    use std::fmt::Write;
+    for value in &bytes[44..76] {
+        write!(folder, "{value:02X}").unwrap();
+    }
+    Ok(LocalIdentity::Microsoft { folder })
+}
+
+/// Resolve the exact local namespace a settled normal Play would use. Explicit offline
+/// never touches account state; an unfinished account request must not guess an owner.
+pub fn effective_local_identity(offline: bool) -> Result<LocalIdentity, String> {
+    if offline { return Ok(LocalIdentity::Offline); }
+    let active = ACTIVE.lock().map_err(|_| "Account manager unavailable")?;
+    if active.is_some() {
+        return Err("Wait for the account request to finish.".into());
+    }
+    let selected = SELECTED.lock().map_err(|_| "Account manager unavailable")?;
+    identity_from_snapshot(selected.as_deref().map(Vec::as_slice))
+}
+
 // SMU1 has a four-byte format tag and 32-byte session generation before the XUID.
 // A Microsoft-only save key is never a selector for the native account picker.
 pub fn xbox_selector(bytes: &[u8]) -> Result<&[u8], String> {
-    bytes.get(36..44).filter(|id| id.iter().any(|b| *b != 0))
+    bytes.get(36..44).filter(|id| id.iter().any(|b| *b != 0) && *id != OFFLINE_XUID.to_le_bytes())
         .ok_or_else(|| "Connect the Xbox profile before using native sign-in.".into())
 }
 
@@ -70,7 +142,7 @@ fn snapshot(profile: &Profile) -> Result<Option<Arc<Vec<u8>>>, String> {
         return Err(invalid.into());
     }
     let id = u64::from_le_bytes(bytes[36..44].try_into().unwrap());
-    if id != profile.xuid.parse::<u64>().unwrap_or(0) || (id == 0 && bytes.len() != 76) {
+    if id == OFFLINE_XUID || id != profile.xuid.parse::<u64>().unwrap_or(0) || (id == 0 && bytes.len() != 76) {
         return Err(invalid.into());
     }
     Ok(Some(Arc::new(bytes)))
@@ -124,6 +196,11 @@ fn run(action: Action) -> Result<Profile, String> {
     if active.is_some() {
         return Err("Another account request is in progress.".into());
     }
+    // A restore must invalidate the previous snapshot even if starting the helper fails.
+    if matches!(action, Action::Restore) {
+        *SELECTED.lock().map_err(|_| "Account manager unavailable")? = None;
+        *AUTHORIZATION.lock().map_err(|_| "Account manager unavailable")? = None;
+    }
     let mut child = command
         .arg(arg)
         .current_dir(helper.parent().unwrap())
@@ -166,6 +243,23 @@ pub async fn account_action(action: Action) -> Result<Profile, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identity_uses_fixed_offline_and_exact_microsoft_or_xbox_namespace() {
+        assert_eq!(identity_from_snapshot(None).unwrap().owner_folder(), "0009000000000001");
+        let mut bytes = vec![0; 76];
+        bytes[..4].copy_from_slice(b"SMU1");
+        bytes[44..76].fill(0xa5);
+        let local = identity_from_snapshot(Some(&bytes)).unwrap();
+        assert_eq!(local.owner_folder(), format!("MSA-{}", "A5".repeat(32)));
+        assert_eq!(&local.progress_selector()[..5], b"SMI1\x44");
+        bytes[36..44].copy_from_slice(&0xabcdu64.to_le_bytes());
+        assert_eq!(identity_from_snapshot(Some(&bytes)).unwrap().owner_folder(), "000000000000ABCD");
+        bytes[36..44].copy_from_slice(&OFFLINE_XUID.to_le_bytes());
+        assert!(identity_from_snapshot(Some(&bytes)).is_err());
+        assert!(xbox_selector(&bytes).is_err());
+        assert_eq!(effective_local_identity(true).unwrap(), LocalIdentity::Offline);
+    }
 
     #[test]
     fn private_snapshot_never_reaches_webview() {

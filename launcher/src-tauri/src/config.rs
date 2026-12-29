@@ -225,6 +225,17 @@ pub fn validate_profile(p: &Profile) -> Result<(), String> {
     Ok(())
 }
 
+/// None keeps the original Windows username fallback. The runtime validates these same
+/// limits before accepting the optional versioned launch field.
+pub fn validate_offline_gamertag(name: Option<&str>) -> Result<(), String> {
+    let Some(name) = name else { return Ok(()) };
+    if name.is_empty() || name.chars().all(|c| c == ' ') || name.chars().count() > 12 ||
+        name.len() > 15 || name.chars().any(char::is_control) {
+        return Err("Gamertag needs 1–12 characters, at most 15 UTF-8 bytes, and no control characters.".into());
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TitleEntry {
@@ -256,6 +267,7 @@ pub struct LauncherState {
     pub profiles: BTreeMap<String, GameProfile>,
     pub hotkeys: Hotkeys,
     pub offline_saves: bool,
+    pub offline_gamertag: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -271,6 +283,8 @@ pub struct ConfigFile {
     /// Play with the original offline player even when a launcher profile is signed in.
     #[serde(default)]
     pub offline_saves: bool,
+    #[serde(default)]
+    pub offline_gamertag: Option<String>,
 }
 
 // Only launcher-specific defaults belong in launcher.json. Deserialize the
@@ -335,6 +349,7 @@ impl Default for ConfigFile {
             profiles: BTreeMap::new(),
             hotkeys: Hotkeys::default(),
             offline_saves: false,
+            offline_gamertag: None,
         }
     }
 }
@@ -387,6 +402,7 @@ fn load_config(path: &Path) -> Result<ConfigFile, String> {
             cfg.profiles.insert(id, GameProfile::legacy(profile));
         }
     }
+    validate_offline_gamertag(cfg.offline_gamertag.as_deref())?;
     Ok(cfg)
 }
 
@@ -539,6 +555,7 @@ pub fn load_state(app: &tauri::AppHandle) -> Result<LauncherState, String> {
             profiles: cfg.profiles.clone(),
             hotkeys: cfg.hotkeys.clone(),
             offline_saves: cfg.offline_saves,
+            offline_gamertag: cfg.offline_gamertag.clone(),
         })
     })
 }
@@ -600,6 +617,26 @@ pub fn now_unix() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod offline_gamertag_tests {
+    use super::*;
+
+    #[test]
+    fn validates_scalar_and_byte_limits_and_legacy_default() {
+        assert!(validate_offline_gamertag(None).is_ok());
+        for name in ["Chrona", "123456789012", "éééééééa", "😀😀😀abc"] {
+            assert!(validate_offline_gamertag(Some(name)).is_ok(), "{name}");
+        }
+        for name in ["", "   ", "1234567890123", "éééééééé", "😀😀😀😀", "bad\0tag", "bad\n", "bad\u{0085}"] {
+            assert!(validate_offline_gamertag(Some(name)).is_err(), "{name}");
+        }
+        let mut persisted = serde_json::to_value(ConfigFile::default()).unwrap();
+        persisted.as_object_mut().unwrap().remove("offlineGamertag");
+        let legacy: ConfigFile = serde_json::from_value(persisted).unwrap();
+        assert!(legacy.offline_gamertag.is_none());
+    }
 }
 
 #[cfg(test)]

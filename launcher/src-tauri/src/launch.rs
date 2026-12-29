@@ -41,12 +41,13 @@ fn resolve_launch_target(entry: &TitleEntry) -> Result<PathBuf, String> {
 }
 
 // v2 wire format, decoded in src/session.cpp: little-endian u32 header,
-// twelve NUL-terminated UTF-16 fields, then an optional length-prefixed account
+// twelve NUL-terminated UTF-16 fields (v3 appends an offline gamertag), then an optional length-prefixed account
 // payload. The pipe EOF commits a complete packet; no settings go on argv.
 const TEXT_UNITS_OFFSET: usize = 19 * 4;
 const HEADER_BYTES: usize = 26 * 4;
 
-fn encode(title: &Path, p: &Profile, keys: &Hotkeys, mode: AccountMode) -> Vec<u8> {
+fn encode(title: &Path, p: &Profile, keys: &Hotkeys, mode: AccountMode, offline_gamertag: Option<&str>) -> Vec<u8> {
+    let gamertag = matches!(mode, AccountMode::Offline).then_some(offline_gamertag).flatten();
     let fields = [
         p.model.as_str(),
         &p.upscaler,
@@ -63,7 +64,7 @@ fn encode(title: &Path, p: &Profile, keys: &Hotkeys, mode: AccountMode) -> Vec<u
     let text_capacity = title.as_os_str().len() + 1 + fields.iter().map(|s| s.len() + 1).sum::<usize>();
     let mut bytes = Vec::with_capacity(HEADER_BYTES + text_capacity * 2);
     for value in [
-        2,
+        if gamertag.is_some() { 3 } else { 2 },
         p.console as u32,
         p.break_on_stub as u32,
         p.gpu_warp as u32,
@@ -96,12 +97,16 @@ fn encode(title: &Path, p: &Profile, keys: &Hotkeys, mode: AccountMode) -> Vec<u
     for field in fields {
         bytes.extend(field.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
     }
+    if let Some(name) = gamertag {
+        bytes.extend(name.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
+    }
     let text_units = ((bytes.len() - HEADER_BYTES) / 2) as u32;
     bytes[TEXT_UNITS_OFFSET..TEXT_UNITS_OFFSET + 4].copy_from_slice(&text_units.to_le_bytes());
     bytes
 }
 
-pub fn start(entry: &TitleEntry, profile: &Profile, hotkeys: &Hotkeys, mode: AccountMode) -> Result<Child, String> {
+pub fn start(entry: &TitleEntry, profile: &Profile, hotkeys: &Hotkeys, mode: AccountMode, offline_gamertag: Option<&str>) -> Result<Child, String> {
+    crate::config::validate_offline_gamertag(offline_gamertag)?;
     validate_profile(profile)?;
     validate_hotkeys(hotkeys)?;
     let exe = sludgemu_exe()?;
@@ -119,7 +124,7 @@ pub fn start(entry: &TitleEntry, profile: &Profile, hotkeys: &Hotkeys, mode: Acc
         (AccountMode::Linked, Some(bytes)) => Some(crate::account::xbox_selector(bytes)?),
         (_, snapshot) => snapshot.map(Vec::as_slice),
     };
-    let request = encode(&target, profile, hotkeys, mode);
+    let request = encode(&target, profile, hotkeys, mode, offline_gamertag);
     let mut command = Command::new(&exe);
     // Credentials never belong to a saved profile or a launch preview.
     crate::achievements::configure(&mut command);
@@ -150,6 +155,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn custom_tag_is_v3_only_for_offline_and_uses_utf16_fields() {
+        let title = Path::new(r"C:\games\title.exe");
+        let profile = Profile::default();
+        let keys = Hotkeys::default();
+        let name = "A😀é";
+        let old = encode(title, &profile, &keys, AccountMode::Offline, None);
+        let custom = encode(title, &profile, &keys, AccountMode::Offline, Some(name));
+        assert_eq!(&old[..4], &2u32.to_le_bytes());
+        assert_eq!(&custom[..4], &3u32.to_le_bytes());
+        let tail = name.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect::<Vec<_>>();
+        assert!(custom.ends_with(&tail));
+        let count = u32::from_le_bytes(custom[TEXT_UNITS_OFFSET..TEXT_UNITS_OFFSET + 4].try_into().unwrap());
+        assert_eq!(count as usize * 2, custom.len() - HEADER_BYTES);
+        for mode in [AccountMode::Profile, AccountMode::Native, AccountMode::Linked] {
+            assert_eq!(encode(title, &profile, &keys, mode, Some(name)), encode(title, &profile, &keys, mode, None));
+        }
+    }
+
+    #[test]
     fn request_preserves_inherit_zero_account_mode_and_utf16_boundaries() {
         let title = r"C:\games\遊🎮\title.exe";
         let profile = Profile {
@@ -161,7 +185,7 @@ mod tests {
             dlss_mode: Some(0),
             ..Profile::default()
         };
-        let stream = encode(Path::new(title), &profile, &Hotkeys::default(), AccountMode::Linked);
+        let stream = encode(Path::new(title), &profile, &Hotkeys::default(), AccountMode::Linked, Some("Ignored"));
         let read_u32 = |index: usize| {
             u32::from_le_bytes(stream[4 * index..4 * index + 4].try_into().unwrap())
         };

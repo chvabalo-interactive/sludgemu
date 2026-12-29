@@ -38,10 +38,11 @@ export interface AchievementItem {
 export interface AchievementList {
   source: "manual" | "cache" | "offline" | "failed";
   items: AchievementItem[];
+  progressOwner?: string;
 }
 
-export function getAchievements(id: string): Promise<AchievementList> {
-  return call("get_achievements", { id }) as Promise<AchievementList>;
+export function getAchievements(id: string, forceOffline: boolean): Promise<AchievementList> {
+  return call("get_achievements", { id, forceOffline }) as Promise<AchievementList>;
 }
 
 export interface FriendList {
@@ -125,6 +126,10 @@ export function saveDefaults(profile: Profile, hotkeys: Hotkeys): Promise<void> 
 
 export function saveOfflineSaves(offline: boolean): Promise<void> {
   return call("save_offline_saves", { offline }) as Promise<void>;
+}
+
+export function saveOfflineGamertag(name: string | null): Promise<void> {
+  return call("save_offline_gamertag", { name }) as Promise<void>;
 }
 
 export type SessionPhase =
