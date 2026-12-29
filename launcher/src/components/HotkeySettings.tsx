@@ -1,5 +1,7 @@
 import { HOTKEY_KEYS, type Hotkeys } from "@/lib/types";
 import { UserRow } from "@/components/ProfileEditor";
+import { SettingsGroup } from "@/components/SettingsLayout";
+import { validateHotkeys } from "@/lib/args";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 
 interface HotkeySettingsProps {
@@ -14,14 +16,11 @@ const shortcuts = [
 
 export function HotkeySettings({ hotkeys, onChange }: HotkeySettingsProps) {
   return (
-    <section className="mt-3 rounded-md border border-border bg-card/40">
-      <h3 className="px-4 pt-3 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
-        Shortcuts for all games
-      </h3>
+    <SettingsGroup title="Shortcuts" description="Global hotkeys for the overlay and in-game settings.">
       {shortcuts.map(([id, label, description]) => (
-        <UserRow key={id} label={label} description={description}>
+        <UserRow key={id} label={label} description={description} error={validateHotkeys(hotkeys)}>
           <Select value={hotkeys[id]} onValueChange={(key) => onChange({ ...hotkeys, [id]: key })}>
-            <SelectTrigger aria-label={`${label} shortcut`}>
+            <SelectTrigger aria-label={`${label} shortcut`} aria-invalid={Boolean(validateHotkeys(hotkeys))}>
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
@@ -30,6 +29,6 @@ export function HotkeySettings({ hotkeys, onChange }: HotkeySettingsProps) {
           </Select>
         </UserRow>
       ))}
-    </section>
+    </SettingsGroup>
   );
 }

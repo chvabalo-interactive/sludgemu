@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { Check, ChevronDown, FolderOpen, LoaderCircle } from "lucide-react";
+import { Check, Download, FolderOpen, LoaderCircle, Trash2 } from "lucide-react";
 import type { Hotkeys, Profile } from "@/lib/types";
 import { validateHotkeys, validateProfile } from "@/lib/args";
 import {
@@ -11,7 +11,10 @@ import {
   openLogFolder,
 } from "@/lib/api";
 import { Button } from "@/components/ui/button";
-import { ProfileEditor } from "@/components/ProfileEditor";
+import { ProfileEditor, UserRow } from "@/components/ProfileEditor";
+import { SettingsFooter, SettingsGroup, SettingsLayout, type SettingsArea } from "@/components/SettingsLayout";
+import { settingsAreaForError } from "@/lib/settings-model";
+import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { HotkeySettings } from "@/components/HotkeySettings";
 
 function errorText(e: unknown): string {
@@ -77,64 +80,81 @@ function DlssSettings({
 }) {
   const [consent, setConsent] = useState(false);
   const { state, check, install } = setup;
-
+  const [open, setOpen] = useState(false);
+  const busy = state.phase === "checking" || state.phase === "unchecked" || state.phase === "installing";
+  const allowed = state.phase === "available" || state.phase === "install-error";
+  const status = state.phase === "installed" ? "Installed" :
+    state.phase === "installing" ? "Installing…" :
+      busy ? "Checking…" : state.phase === "check-error" ? "Check failed" :
+        state.phase === "install-error" ? "Install failed" : "Not installed";
   return (
-    <section className="mt-3 space-y-3 rounded-md border border-border bg-card/40 px-4 py-3">
-      <div>
-        <h3 className="text-sm font-medium">NVIDIA DLSS</h3>
-        <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
-          Optional upscaling for supported NVIDIA RTX GPUs. FidelityFX (FSR) is included
-          and works without this download.
-        </p>
+    <UserRow label="NVIDIA DLSS support" description="Optional download for supported RTX GPUs. FSR is included.">
+      <div className="flex items-center justify-between gap-2">
+        <span role="status" className="flex items-center gap-1.5 whitespace-nowrap text-xs text-muted-foreground">
+          {state.phase === "installed" ? <Check className="size-3.5 text-primary" /> :
+            busy ? <LoaderCircle className="size-3.5 animate-spin" /> : <span className="size-1.5 rounded-full bg-muted-foreground" />}
+          {status}
+        </span>
+        <Dialog open={open} onOpenChange={(next) => {
+          setOpen(next);
+          if (!next) setConsent(false);
+        }}>
+          <DialogTrigger asChild>
+            <Button className="h-10 px-3" variant="secondary">
+              {state.phase === "installed" ? "Licenses" : busy ? "Details" : "Set up"}
+            </Button>
+          </DialogTrigger>
+          <DialogContent>
+            <DialogHeader>
+              <DialogTitle>NVIDIA DLSS</DialogTitle>
+              <DialogDescription>Optional upscaling for supported NVIDIA RTX GPUs. FidelityFX (FSR) works without this download.</DialogDescription>
+            </DialogHeader>
+            <div className="space-y-4 rounded-lg border border-border bg-card/60 p-4 text-sm">
+              <div className="space-y-2">
+                <h3 className="text-sm font-medium">License terms</h3>
+                {DLSS_TERMS.map(({ nvidia, label }) => (
+                  <button
+                    key={label}
+                    type="button"
+                    className="block text-left text-primary underline underline-offset-2"
+                    onClick={() => openDlssTerms(nvidia).catch((e) => onError(`Could not open the license terms: ${errorText(e)}`))}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              {state.phase === "install-error" || state.phase === "check-error" ? (
+                <p role="alert" className="break-words text-xs text-destructive">
+                  {state.phase === "install-error" ? "Could not install DLSS: " : "Could not check the DLSS installation: "}
+                  {state.message} You can still use FSR.
+                </p>
+              ) : null}
+              {allowed ? (
+                <label className="flex items-start gap-3 text-xs leading-relaxed">
+                  <input type="checkbox" className="mt-0.5 size-4 shrink-0 accent-primary" checked={consent} onChange={(e) => setConsent(e.target.checked)} />
+                  I agree to the license terms above and want to download and install DLSS from NVIDIA.
+                </label>
+              ) : state.phase === "installed" ? (
+                <p role="status" className="flex items-center gap-2 text-sm"><Check className="size-4 text-primary" /> NVIDIA DLSS installed</p>
+              ) : busy ? (
+                <p role="status" className="flex items-center gap-2 text-xs text-muted-foreground">
+                  <LoaderCircle className="size-4 animate-spin text-primary" />
+                  {state.phase === "installing" ? "Downloading and installing DLSS… Keep the launcher open." : "Checking for an existing DLSS installation…"}
+                </p>
+              ) : null}
+            </div>
+            <DialogFooter>
+              <DialogClose asChild><Button variant="secondary">{state.phase === "installed" ? "Done" : "Close"}</Button></DialogClose>
+              {allowed ? (
+                <Button disabled={!consent || launching} onClick={() => void install()}><Download /> {state.phase === "install-error" ? "Retry DLSS install" : "Install DLSS"}</Button>
+              ) : state.phase === "check-error" ? (
+                <Button onClick={() => void check()}>Check again</Button>
+              ) : null}
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
       </div>
-      <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs">
-        {DLSS_TERMS.map(({ nvidia, label }) => (
-          <button
-            key={label}
-            type="button"
-            className="text-primary underline underline-offset-2"
-            onClick={() => openDlssTerms(nvidia).catch((e) => onError(`Could not open the license terms: ${errorText(e)}`))}
-          >
-            {label}
-          </button>
-        ))}
-      </div>
-      {state.phase === "available" || state.phase === "install-error" ? (
-        <div className="space-y-2">
-          {state.phase === "install-error" ? (
-            <p role="alert" className="break-words text-xs text-destructive">
-              Could not install DLSS: {state.message} You can retry or keep using FidelityFX (FSR).
-            </p>
-          ) : null}
-          <label className="flex items-start gap-2 text-xs">
-            <input type="checkbox" className="mt-0.5" checked={consent} onChange={(e) => setConsent(e.target.checked)} />
-            I agree to the license terms above and want to download and install DLSS from NVIDIA.
-          </label>
-          <Button size="sm" disabled={!consent || launching} onClick={() => void install()}>
-            {state.phase === "install-error" ? "Retry DLSS install" : "Install DLSS"}
-          </Button>
-        </div>
-      ) : state.phase === "check-error" ? (
-        <div className="space-y-2">
-          <p role="alert" className="break-words text-xs text-destructive">
-            Could not check the DLSS installation: {state.message} FidelityFX (FSR) is still available.
-          </p>
-          <Button size="sm" variant="secondary" onClick={() => void check()}>Check again</Button>
-        </div>
-      ) : state.phase === "installed" ? (
-        <p role="status" className="flex items-center gap-2 text-xs font-medium">
-          <Check className="size-4 text-primary" />
-          NVIDIA DLSS installed
-        </p>
-      ) : (
-        <p role="status" className="flex items-center gap-2 text-xs text-muted-foreground">
-          <LoaderCircle className="size-4 animate-spin text-primary" />
-          {state.phase === "installing"
-            ? "Downloading and installing DLSS… Keep the launcher open."
-            : "Checking for an existing DLSS installation…"}
-        </p>
-      )}
-    </section>
+    </UserRow>
   );
 }
 
@@ -158,7 +178,7 @@ export function SettingsPage({
   launching,
 }: SettingsPageProps) {
   const [draft, setDraft] = useState(defaults);
-  const [devOpen, setDevOpen] = useState(false);
+  const [area, setArea] = useState<SettingsArea>("display");
   const [clearing, setClearing] = useState(false);
   const [cacheMsg, setCacheMsg] = useState<string | null>(null);
   const [shortcuts, setShortcuts] = useState(hotkeys);
@@ -185,68 +205,62 @@ export function SettingsPage({
       .finally(() => setClearing(false));
   };
 
+  const invalidArea = settingsAreaForError(validationError);
+  const review = () => {
+    if (!invalidArea) return;
+    setArea(invalidArea);
+    requestAnimationFrame(() => document.querySelector<HTMLElement>(".settings-form [aria-invalid='true']")?.focus());
+  };
+
   return (
-    <div className="min-h-0 flex-1 overflow-y-auto">
-      <div className="mx-auto w-full max-w-[880px] px-4 py-3">
-        <div className="flex items-start justify-between gap-3">
-          <div>
-            <h2 className="text-base font-medium text-foreground">Settings</h2>
-            <p className="mt-0.5 max-w-lg text-[11px] leading-relaxed text-muted-foreground">
-              Shared graphics and diagnostic preferences also update when you change
-              them in-game. Per-game overrides take priority.
-            </p>
+    <SettingsLayout
+      title="Settings"
+      description="Shared preferences for all games. Per-game overrides take priority."
+      scope="All games"
+      area={area}
+      onAreaChange={setArea}
+      maintenance
+      footer={
+        <SettingsFooter
+          dirty={dirty}
+          error={validationError}
+          onFix={invalidArea ? review : undefined}
+          onRevert={() => { setDraft(defaults); setShortcuts(hotkeys); }}
+          onSave={() => onSave(draft, shortcuts)}
+        />
+      }
+    >
+      {area === "display" ? (
+        <ProfileEditor value={draft} onChange={setDraft} variant="user" global section="display"
+          upscalerSetup={<DlssSettings setup={dlss} launching={launching} onError={onError} />} />
+      ) : area === "system" ? (
+        <>
+          <ProfileEditor value={draft} onChange={setDraft} variant="user" global section="system" />
+          <HotkeySettings hotkeys={shortcuts} onChange={setShortcuts} />
+        </>
+      ) : area === "advanced" ? (
+        <>
+          <div className="rounded-lg border border-border bg-background/30 px-4 py-3 text-xs leading-relaxed text-muted-foreground">
+            These settings are for troubleshooting and development. Graphics diagnostics can reduce performance or affect game compatibility.
           </div>
-          <Button size="sm" disabled={!dirty || validationError !== null} onClick={() => onSave(draft, shortcuts)}>
-            <Check />
-            Save settings
-          </Button>
-        </div>
-        {validationError ? (
-          <p className="mt-2 text-[11px] text-destructive">{validationError}</p>
-        ) : null}
-
-        <DlssSettings setup={dlss} launching={launching} onError={onError} />
-        <HotkeySettings hotkeys={shortcuts} onChange={setShortcuts} />
-
-        <div className="mt-3 rounded-md border border-border bg-card/40">
-          <ProfileEditor value={draft} onChange={setDraft} variant="user" global />
-          <div className="border-t border-border px-4 py-2.5">
-            <button
-              type="button"
-              onClick={() => setDevOpen(!devOpen)}
-              aria-expanded={devOpen}
-              className="flex w-full items-center gap-1.5 text-left text-[12px] font-medium text-foreground"
-            >
-              <ChevronDown className={devOpen ? "size-3.5 rotate-180" : "size-3.5"} />
-              Advanced settings
-            </button>
-            {devOpen ? (
-              <div className="-mx-4 mt-1 border-t border-border">
-                <ProfileEditor value={draft} onChange={setDraft} variant="developer" />
-              </div>
-            ) : null}
-          </div>
-        </div>
-
-        <section className="mt-3 space-y-2 rounded-md border border-border bg-card/40 px-4 py-3">
-          <h3 className="text-sm font-medium">Files and support</h3>
-          <div className="flex flex-wrap items-center gap-2">
-            <Button variant="secondary" size="sm" onClick={() => openLogFolder().catch((e) => onError(errorText(e)))}>
-              <FolderOpen />
-              Open logs folder
+          <ProfileEditor value={draft} onChange={setDraft} variant="developer" />
+        </>
+      ) : (
+        <SettingsGroup title="Files & support" description="Manage launcher data and open diagnostics.">
+          <UserRow label="Log files" description="Open the folder containing runtime and diagnostic logs.">
+            <Button variant="secondary" className="h-10 w-full" onClick={() => openLogFolder().catch((e) => onError(errorText(e)))}><FolderOpen /> Open logs folder</Button>
+          </UserRow>
+          <UserRow label="Launcher data" description="Open the folder containing the launcher's local settings and data.">
+            <Button variant="secondary" className="h-10 w-full" onClick={() => openAppDataFolder().catch((e) => onError(errorText(e)))}><FolderOpen /> Open app data</Button>
+          </UserRow>
+          <UserRow label="Artwork cache" description="Remove downloaded game artwork. Game files and saves are not removed.">
+            <Button variant="secondary" className="h-10 w-full" disabled={clearing} onClick={handleClearCache}>
+              {clearing ? <LoaderCircle className="animate-spin" /> : <Trash2 />} Clear artwork cache
             </Button>
-            <Button variant="ghost" size="sm" onClick={() => openAppDataFolder().catch((e) => onError(errorText(e)))}>
-              <FolderOpen />
-              Open app data folder
-            </Button>
-            <Button variant="ghost" size="sm" disabled={clearing} onClick={handleClearCache}>
-              {clearing ? <LoaderCircle className="animate-spin" /> : null}
-              Clear cached artwork
-            </Button>
-            {cacheMsg ? <span role="status" className="text-[11px] text-muted-foreground">{cacheMsg}</span> : null}
-          </div>
-        </section>
-      </div>
-    </div>
+          </UserRow>
+          {cacheMsg ? <p role="status" className="px-5 pb-3 text-xs text-muted-foreground">{cacheMsg}</p> : null}
+        </SettingsGroup>
+      )}
+    </SettingsLayout>
   );
 }

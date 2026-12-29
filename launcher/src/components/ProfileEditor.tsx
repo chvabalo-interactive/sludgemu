@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import { OUTPUT_HEIGHTS, UPSCALE_MODES, type GameProfile, type Profile } from "@/lib/types";
-import { LIMITS } from "@/lib/args";
+import { LIMITS, validateProfile } from "@/lib/args";
+import { SettingsGroup } from "@/components/SettingsLayout";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import {
@@ -18,12 +19,9 @@ interface SectionProps {
 
 function Section({ title, children }: SectionProps) {
   return (
-    <section className="border-b border-border px-4 py-3 last:border-b-0">
-      <h3 className="mb-2.5 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
-        {title}
-      </h3>
-      {children}
-    </section>
+    <SettingsGroup title={title}>
+      <div className="space-y-4 p-5">{children}</div>
+    </SettingsGroup>
   );
 }
 
@@ -37,10 +35,11 @@ interface ToggleRowProps {
 
 function ToggleRow({ label, hint, checked, onCheckedChange, source }: ToggleRowProps) {
   return (
-    <div className="flex items-center justify-between gap-3 py-1">
+    <div className="flex min-h-[56px] items-center justify-between gap-3 rounded-lg bg-background/25 px-3 py-2">
       <div className="min-w-0">
-        <div className="truncate text-[13px] text-foreground">{label}</div>
-        <div className="text-[11px] text-muted-foreground">{hint} {source}</div>
+        <div className="break-words text-[13px] font-medium text-foreground">{label}</div>
+        <div className="break-words text-[11px] leading-relaxed text-muted-foreground font-mono">{hint}</div>
+        {source}
       </div>
       <Switch checked={checked} onCheckedChange={onCheckedChange} aria-label={label} />
     </div>
@@ -49,15 +48,18 @@ function ToggleRow({ label, hint, checked, onCheckedChange, source }: ToggleRowP
 
 interface FieldProps {
   label: string;
+  error?: string | null;
   children: ReactNode;
   source?: ReactNode;
 }
 
-function Field({ label, children, source }: FieldProps) {
+function Field({ label, error, children, source }: FieldProps) {
   return (
-    <div className="min-w-0 py-1">
-      <span className="mb-1 block text-[13px] text-foreground">{label} {source}</span>
+    <div className="min-w-0 rounded-lg bg-background/25 px-3 py-2">
+      <span className="mb-2 block text-[13px] font-medium text-foreground">{label}</span>
+      {source}
       {children}
+      {error ? <p role="alert" className="mt-1 text-xs text-destructive">{error}</p> : null}
     </div>
   );
 }
@@ -65,19 +67,21 @@ function Field({ label, children, source }: FieldProps) {
 interface UserRowProps {
   label: string;
   description: string;
+  error?: string | null;
   children: ReactNode;
   source?: ReactNode;
 }
 
-export function UserRow({ label, description, children, source }: UserRowProps) {
+export function UserRow({ label, description, error, children, source }: UserRowProps) {
   return (
-    <div className="flex items-center justify-between gap-4 border-b border-border px-4 py-3 last:border-b-0">
-      <div className="min-w-0 max-w-md">
-        <div className="text-[13px] font-medium text-foreground">{label}</div>
-        <div className="mt-0.5 text-[11px] leading-relaxed text-muted-foreground">{description}</div>
+    <div className="settings-row grid min-h-[56px] grid-cols-[minmax(0,1fr)_208px] items-center gap-x-5 px-5 py-2">
+      <div className="min-w-0">
+        <div className="text-[13px] font-medium leading-5 text-foreground">{label}</div>
+        <p className="mt-0.5 text-xs leading-[1.4] text-muted-foreground">{description}</p>
         {source}
+        {error ? <p role="alert" className="mt-1 text-xs text-destructive">{error}</p> : null}
       </div>
-      <div className="w-[208px] shrink-0">{children}</div>
+      <div className="min-w-0">{children}</div>
     </div>
   );
 }
@@ -126,6 +130,8 @@ interface EditorProps {
   onChange: (next: Profile) => void;
   variant?: EditorVariant;
   global?: boolean;
+  section?: "display" | "system";
+  upscalerSetup?: ReactNode;
   onPatch?: (patch: GameProfile) => void;
   overrides?: GameProfile;
   defaults?: Profile;
@@ -139,7 +145,7 @@ interface EditorProps {
  * flag/environment spellings, shown only inside explicit disclosures.
  * Both variants edit the same Profile; the parent owns saving.
  */
-export function ProfileEditor({ value, onChange, variant = "full", global = false, onPatch, overrides, defaults, onInherit }: EditorProps) {
+export function ProfileEditor({ value, onChange, variant = "full", global = false, section, upscalerSetup, onPatch, overrides, defaults, onInherit }: EditorProps) {
   const inheritLabel = global ? "Built-in default" : "Use global setting";
   const globalChoice = <T,>(v: T | null | undefined, options: readonly (readonly [T, string])[]) => {
     const name = options.find(([option]) => option === v)?.[1];
@@ -148,7 +154,7 @@ export function ProfileEditor({ value, onChange, variant = "full", global = fals
   const source = (key: keyof Profile) => overrides && onInherit && (
     <span className="text-[11px] font-normal text-muted-foreground">
       {Object.hasOwn(overrides, key) ? (
-        <button type="button" className="underline underline-offset-2" onClick={() => onInherit(key)}>
+        <button type="button" aria-label={`Use global setting for ${key}`} className="underline underline-offset-2" onClick={() => onInherit(key)}>
           Game · Reset
         </button>
       ) : "Global"}
@@ -161,164 +167,184 @@ export function ProfileEditor({ value, onChange, variant = "full", global = fals
   };
   const showUser = variant === "user" || variant === "full";
   const showDeveloper = variant === "developer" || variant === "full";
+  const validationError = validateProfile(value);
+  const fieldError = (pattern: RegExp) => validationError && pattern.test(validationError) ? validationError : null;
 
   return (
     <div>
-      {showUser ? (
-        <div>
-          <UserRow
-            label="Console model" source={source("model")}
-            description="Which console profile games use. Auto picks the best match for your PC."
-          >
-            <Select value={value.model} onValueChange={(v) => set({ model: v as Profile["model"] })}>
-              <SelectTrigger aria-label="Console model">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="auto">Auto-detect</SelectItem>
-                <SelectItem value="series-x">Series X</SelectItem>
-                <SelectItem value="series-s">Series S</SelectItem>
-              </SelectContent>
-            </Select>
-          </UserRow>
-          <UserRow
-            label="Keyboard and mouse" source={source("kbm")}
-            description="For games that support them on the console. When off, the keyboard plays the controller. Alt+Tab releases the mouse."
-          >
-            <div className="flex justify-end">
-              <Switch
-                checked={value.kbm}
-                onCheckedChange={(kbm) => set({ kbm })}
-                aria-label="Keyboard and mouse"
-              />
-            </div>
-          </UserRow>
-          <UserRow
-            label="Local players" source={source("localPlayers")}
-            description="One player shares keyboard and controller. For local guests, player 1 uses the keyboard. Connect GameInput pads in player order. Native Xbox sign-in manages its own users."
-          >
-            <Select value={String(value.localPlayers)} onValueChange={(v) => set({ localPlayers: Number(v) })}>
-              <SelectTrigger aria-label="Local players"><SelectValue /></SelectTrigger>
-              <SelectContent>
-                <SelectItem value="1">1 · Shared input</SelectItem>
-                {[2, 3, 4].map((n) => <SelectItem key={n} value={String(n)}>{n} local players</SelectItem>)}
-              </SelectContent>
-            </Select>
-          </UserRow>
-          <UserRow
-            label="Preferred LAN port" source={source("lanPort")}
-            description="Host or join in the game's LAN menu. Leave blank for automatic UDP selection. Use distinct ports for instances on one PC if the game uses this preference."
-          >
-            <Input type="number" min={1024} max={65535} step={1} placeholder="Automatic"
-              aria-label="Preferred LAN port" value={value.lanPort || ""}
-              onChange={(e) => set({ lanPort: Number(e.target.value) })} />
-          </UserRow>
-          <UserRow
-            label="Upscaling"
-            description={global
-              ? "Shared with the in-game settings. With no saved choice, sludgemu prefers DLSS Quality when installed and supported, and falls back to FidelityFX (FSR)."
-              : "Follow the global preference or choose an upscaler for this game. DLSS requires a supported NVIDIA GPU and can be installed in Settings."}
-          >
-            <Select value={value.upscaler} onValueChange={(v) => set({ upscaler: v as Profile["upscaler"] })}>
-              <SelectTrigger aria-label="Upscaling">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="auto">{global ? "Keep saved preference" : globalChoice(defaults?.upscaler, [["dlss", "DLSS"], ["fsr", "FSR"]])}</SelectItem>
-                <SelectItem value="dlss">DLSS</SelectItem>
-                <SelectItem value="fsr">FidelityFX (FSR)</SelectItem>
-              </SelectContent>
-            </Select>
-          </UserRow>
-          <PreferenceRow
-            label="Window mode"
-            description="Borderless fullscreen fills the current monitor."
-            inheritLabel={globalChoice(defaults?.fullscreen, FULLSCREEN_CHOICES)}
-            value={value.fullscreen}
-            options={FULLSCREEN_CHOICES}
-            onChange={(fullscreen) => set({ fullscreen })}
-          />
-          <PreferenceRow
-            label="VSync"
-            description="Syncs presentation to your display. Turning it off can allow tearing."
-            inheritLabel={globalChoice(defaults?.vsync, VSYNC_CHOICES)}
-            value={value.vsync}
-            options={VSYNC_CHOICES}
-            onChange={(vsync) => set({ vsync })}
-          />
-          <PreferenceRow
-            label="Output resolution"
-            description="Caps the final presentation size without changing the game's internal resolution."
-            inheritLabel={globalChoice(defaults?.outputHeight, OUTPUT_CHOICES)}
-            value={value.outputHeight}
-            options={OUTPUT_CHOICES}
-            onChange={(outputHeight) => set({ outputHeight })}
-          />
-          <PreferenceRow
-            label="DLSS mode"
-            description="Prefers this quality mode when the game's render size is compatible."
-            inheritLabel={globalChoice(defaults?.dlssMode, MODE_CHOICES)}
-            value={value.dlssMode}
-            options={MODE_CHOICES}
-            onChange={(dlssMode) => set({ dlssMode })}
-          />
-          <PreferenceRow
-            label="FSR mode"
-            description="Uses this quality mode when the game lets FSR choose its render size."
-            inheritLabel={globalChoice(defaults?.fsrMode, MODE_CHOICES)}
-            value={value.fsrMode}
-            options={MODE_CHOICES}
-            onChange={(fsrMode) => set({ fsrMode })}
-          />
-          <UserRow
-            label="Prepare shaders before launching" source={source("noWarmPipelines")}
-            description="Compiles recorded pipelines ahead of time, so the first frames run smoothly."
-          >
-            <div className="flex justify-end">
-              <Switch
-                checked={!value.noWarmPipelines}
-                onCheckedChange={(checked) => set({ noWarmPipelines: !checked })}
-                aria-label="Prepare shaders before launching"
-              />
-            </div>
-          </UserRow>
-          <UserRow
-            label="Shader cache" source={source("shaderCache")}
-            description="Reuses compiled shaders between sessions. Off can cause hitches the first time effects appear."
-          >
-            <Select value={value.shaderCache} onValueChange={(v) => set({ shaderCache: v as Profile["shaderCache"] })}>
-              <SelectTrigger aria-label="Shader cache">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="inherit">Runtime default</SelectItem>
-                <SelectItem value="on">On</SelectItem>
-                <SelectItem value="off">Off</SelectItem>
-              </SelectContent>
-            </Select>
-          </UserRow>
-          <UserRow
-            label="In-game overlay" source={source("overlay")}
-            description="Show the sludgemu overlay when a game starts."
-          >
-            <Select value={value.overlay} onValueChange={(v) => set({ overlay: v as Profile["overlay"] })}>
-              <SelectTrigger aria-label="In-game overlay">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="inherit">Runtime default</SelectItem>
-                <SelectItem value="on">Show at startup</SelectItem>
-                <SelectItem value="off">Hide at startup</SelectItem>
-              </SelectContent>
-            </Select>
-          </UserRow>
+      {showUser && section !== "system" ? (
+        <div className="space-y-3">
+            <SettingsGroup title="Display">
+            <PreferenceRow
+              label="Output resolution"
+              description="Final display size. Does not change the game's internal resolution."
+              inheritLabel={globalChoice(defaults?.outputHeight, OUTPUT_CHOICES)}
+              value={value.outputHeight}
+              options={OUTPUT_CHOICES}
+              onChange={(outputHeight) => set({ outputHeight })}
+            />
+            <PreferenceRow
+              label="Window mode"
+              description="Borderless fullscreen fills your current monitor."
+              inheritLabel={globalChoice(defaults?.fullscreen, FULLSCREEN_CHOICES)}
+              value={value.fullscreen}
+              options={FULLSCREEN_CHOICES}
+              onChange={(fullscreen) => set({ fullscreen })}
+            />
+            <PreferenceRow
+              label="VSync"
+              description="Synchronize presentation with the display to reduce tearing."
+              inheritLabel={globalChoice(defaults?.vsync, VSYNC_CHOICES)}
+              value={value.vsync}
+              options={VSYNC_CHOICES}
+              onChange={(vsync) => set({ vsync })}
+            />
+            </SettingsGroup>
+            <SettingsGroup title="Upscaling">
+            <UserRow
+              label="Upscaling"
+              description={global
+                ? "Uses the saved in-game preference, otherwise DLSS Quality with FSR fallback when needed."
+                : "Use the global preference or select a backend. Install DLSS from global Settings."}
+            >
+              <Select value={value.upscaler} onValueChange={(v) => set({ upscaler: v as Profile["upscaler"] })}>
+                <SelectTrigger aria-label="Upscaling">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="auto">{global ? "Keep saved preference" : globalChoice(defaults?.upscaler, [["dlss", "DLSS"], ["fsr", "FSR"]])}</SelectItem>
+                  <SelectItem value="dlss">DLSS</SelectItem>
+                  <SelectItem value="fsr">FidelityFX (FSR)</SelectItem>
+                </SelectContent>
+              </Select>
+            </UserRow>
+              {upscalerSetup}
+            <PreferenceRow
+              label="DLSS mode"
+              description="Quality preference when the game's render size is compatible."
+              inheritLabel={globalChoice(defaults?.dlssMode, MODE_CHOICES)}
+              value={value.dlssMode}
+              options={MODE_CHOICES}
+              onChange={(dlssMode) => set({ dlssMode })}
+            />
+            <PreferenceRow
+              label="FSR mode"
+              description="Also used when DLSS is unavailable and the game lets FSR choose its render size."
+              inheritLabel={globalChoice(defaults?.fsrMode, MODE_CHOICES)}
+              value={value.fsrMode}
+              options={MODE_CHOICES}
+              onChange={(fsrMode) => set({ fsrMode })}
+            />
+            </SettingsGroup>
+            <SettingsGroup title="Shader preparation">
+            <UserRow
+              label="Prepare shaders before launching" source={source("noWarmPipelines")}
+              description="Compile recorded pipelines ahead of time to reduce first-run stutter."
+            >
+              <div className="flex justify-end">
+                <Switch
+                  checked={!value.noWarmPipelines}
+                  onCheckedChange={(checked) => set({ noWarmPipelines: !checked })}
+                  aria-label="Prepare shaders before launching"
+                />
+              </div>
+            </UserRow>
+            <UserRow
+              label="Shader cache" source={source("shaderCache")}
+              description="Reuse compiled shaders between sessions to reduce hitches."
+            >
+              <Select value={value.shaderCache} onValueChange={(v) => set({ shaderCache: v as Profile["shaderCache"] })}>
+                <SelectTrigger aria-label="Shader cache">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="inherit">Runtime default</SelectItem>
+                  <SelectItem value="on">On</SelectItem>
+                  <SelectItem value="off">Off</SelectItem>
+                </SelectContent>
+              </Select>
+            </UserRow>
+            </SettingsGroup>
+        </div>
+      ) : null}
+      {showUser && section !== "display" ? (
+        <div className="space-y-3">
+            <SettingsGroup title="Console & networking" description="Choose the console profile and local network behavior.">
+            <UserRow
+              label="Console model" source={source("model")}
+              description="Which console profile games use. Auto chooses the best match for your PC."
+            >
+              <Select value={value.model} onValueChange={(v) => set({ model: v as Profile["model"] })}>
+                <SelectTrigger aria-label="Console model">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="auto">Auto-detect</SelectItem>
+                  <SelectItem value="series-x">Series X</SelectItem>
+                  <SelectItem value="series-s">Series S</SelectItem>
+                </SelectContent>
+              </Select>
+            </UserRow>
+            <UserRow
+              label="Preferred LAN port" source={source("lanPort")}
+              error={fieldError(/automatic UDP port/)}
+              description="Leave blank for automatic UDP selection. Use distinct ports for separate instances if the game supports it."
+            >
+              <Input type="number" min={1024} max={65535} step={1} placeholder="Automatic"
+                aria-label="Preferred LAN port" aria-invalid={Boolean(fieldError(/automatic UDP port/))} value={value.lanPort || ""}
+                onChange={(e) => set({ lanPort: Number(e.target.value) })} />
+            </UserRow>
+            </SettingsGroup>
+            <SettingsGroup title="Input & local play" description="Configure keyboard, controller and local guests.">
+            <UserRow
+              label="Keyboard and mouse" source={source("kbm")}
+              description="Use native input when supported; otherwise keyboard emulates a controller. Alt+Tab releases the mouse."
+            >
+              <div className="flex justify-end">
+                <Switch
+                  checked={value.kbm}
+                  onCheckedChange={(kbm) => set({ kbm })}
+                  aria-label="Keyboard and mouse"
+                />
+              </div>
+            </UserRow>
+            <UserRow
+              label="Local players" source={source("localPlayers")}
+              description="Connect pads in player order; player 1 uses the keyboard with local guests. Native Xbox sign-in manages its own users."
+            >
+              <Select value={String(value.localPlayers)} onValueChange={(v) => set({ localPlayers: Number(v) })}>
+                <SelectTrigger aria-label="Local players"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="1">1 · Shared input</SelectItem>
+                  {[2, 3, 4].map((n) => <SelectItem key={n} value={String(n)}>{n} local players</SelectItem>)}
+                </SelectContent>
+              </Select>
+            </UserRow>
+            </SettingsGroup>
+            <SettingsGroup title="Performance overlay" description="Startup behavior for the in-game HUD.">
+            <UserRow
+              label="In-game overlay" source={source("overlay")}
+              description="Choose whether the performance HUD appears at startup."
+            >
+              <Select value={value.overlay} onValueChange={(v) => set({ overlay: v as Profile["overlay"] })}>
+                <SelectTrigger aria-label="In-game overlay">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="inherit">Runtime default</SelectItem>
+                  <SelectItem value="on">Show at startup</SelectItem>
+                  <SelectItem value="off">Hide at startup</SelectItem>
+                </SelectContent>
+              </Select>
+            </UserRow>
+            </SettingsGroup>
         </div>
       ) : null}
 
       {showDeveloper ? (
-        <>
+        <div className="space-y-3">
           <Section title="Logging & launch">
-            <div className="grid grid-cols-2 gap-x-4">
+            <div className="grid grid-cols-2 gap-3">
               <Field label="Log level" source={source("logLevel")}>
                 <Select value={value.logLevel} onValueChange={(v) => set({ logLevel: v as Profile["logLevel"] })}>
                   <SelectTrigger aria-label="Log level">
@@ -357,31 +383,27 @@ export function ProfileEditor({ value, onChange, variant = "full", global = fals
                 checked={value.frameStats}
                 onCheckedChange={(checked) => set({ frameStats: checked })}
               />
-              <ToggleRow
-                label="Skip pipeline warm-up" source={source("noWarmPipelines")}
-                hint="--no-warm-pipelines"
-                checked={value.noWarmPipelines}
-                onCheckedChange={(checked) => set({ noWarmPipelines: checked })}
-              />
             </div>
-            <div className="mt-1.5">
-              <label className="mb-1 block text-[13px] text-foreground" htmlFor="title-args">
+            <div className="rounded-lg bg-background/25 px-3 py-2">
+              <label className="mb-2 block text-[13px] font-medium text-foreground" htmlFor="title-args">
                 Title arguments
               </label>
-              {source("titleArgs")}
+                {source("titleArgs")}
               <Input
                 id="title-args"
+                  aria-invalid={Boolean(fieldError(/^Title arguments/))}
                 className="font-mono text-xs"
                 placeholder="Passed after --"
                 maxLength={LIMITS.titleArgs}
                 value={value.titleArgs}
                 onChange={(e) => set({ titleArgs: e.target.value })}
               />
+                {fieldError(/^Title arguments/) ? <p role="alert" className="mt-1 text-xs text-destructive">{fieldError(/^Title arguments/)}</p> : null}
             </div>
           </Section>
 
           <Section title="Graphics diagnostics">
-            <div className="grid grid-cols-2 gap-x-4">
+            <div className="grid grid-cols-2 gap-3">
               <ToggleRow
                 label="D3D12 debug layer" source={source("gpuDebug")}
                 hint="--gpu-debug"
@@ -416,20 +438,20 @@ export function ProfileEditor({ value, onChange, variant = "full", global = fals
           </Section>
 
           <Section title="Diagnostics">
-            <div className="grid grid-cols-2 gap-x-4">
+            <div className="grid grid-cols-2 gap-3">
               <ToggleRow
                 label="Dump a frame on F9" source={source("frameDump")}
                 hint="--frame-dump"
                 checked={value.frameDump}
                 onCheckedChange={(checked) => set({ frameDump: checked })}
               />
-              <Field label="Frame dump at (seconds)" source={source("frameDumpAt")}>
+              <Field label="Frame dump at (seconds)" source={source("frameDumpAt")} error={fieldError(/^Frame dump-at/)}>
                 <Input
                   className="w-full text-right"
                   type="number"
                   min={0}
                   max={LIMITS.frameDumpAtMax}
-                  aria-label="Frame dump at seconds, 0 means unset"
+                  aria-label="Frame dump at seconds, 0 means unset" aria-invalid={Boolean(fieldError(/^Frame dump-at/))}
                   value={value.frameDumpAt}
                   onChange={(e) => set({ frameDumpAt: num(e.target.value) })}
                 />
@@ -446,13 +468,13 @@ export function ProfileEditor({ value, onChange, variant = "full", global = fals
                 checked={value.profile}
                 onCheckedChange={(checked) => set({ profile: checked })}
               />
-              <Field label="Dump threads every (seconds)" source={source("dumpThreadsAfter")}>
+              <Field label="Dump threads every (seconds)" source={source("dumpThreadsAfter")} error={fieldError(/^Dump-threads/)}>
                 <Input
                   className="w-full text-right"
                   type="number"
                   min={0}
                   max={LIMITS.dumpThreadsAfterMax}
-                  aria-label="Dump threads interval seconds, 0 means off"
+                  aria-label="Dump threads interval seconds, 0 means off" aria-invalid={Boolean(fieldError(/^Dump-threads/))}
                   value={value.dumpThreadsAfter}
                   onChange={(e) => set({ dumpThreadsAfter: num(e.target.value) })}
                 />
@@ -460,36 +482,40 @@ export function ProfileEditor({ value, onChange, variant = "full", global = fals
             </div>
             <div className="mt-1.5 grid grid-cols-2 gap-4">
               <div>
-                <label className="mb-1 block text-[13px] text-foreground" htmlFor="watch-write">
+                <label className="mb-2 block text-[13px] font-medium text-foreground" htmlFor="watch-write">
                   Watch write (0 disables)
                 </label>
                 {source("watchWrite")}
                 <Input
                   id="watch-write"
+                  aria-invalid={Boolean(fieldError(/^Watch-write/))}
                   className="font-mono text-xs"
                   placeholder="module.dll+0xRVA"
                   maxLength={LIMITS.watchWrite}
                   value={value.watchWrite}
                   onChange={(e) => set({ watchWrite: e.target.value })}
                 />
+                {fieldError(/^Watch-write/) ? <p role="alert" className="mt-1 text-xs text-destructive">{fieldError(/^Watch-write/)}</p> : null}
               </div>
               <div>
-                <label className="mb-1 block text-[13px] text-foreground" htmlFor="trace-exec">
+                <label className="mb-2 block text-[13px] font-medium text-foreground" htmlFor="trace-exec">
                   Trace execution (0 disables)
                 </label>
                 {source("traceExec")}
                 <Input
                   id="trace-exec"
+                  aria-invalid={Boolean(fieldError(/^Trace-exec/))}
                   className="font-mono text-xs"
                   placeholder="0xADDR"
                   maxLength={LIMITS.traceExec}
                   value={value.traceExec}
                   onChange={(e) => set({ traceExec: e.target.value })}
                 />
+                {fieldError(/^Trace-exec/) ? <p role="alert" className="mt-1 text-xs text-destructive">{fieldError(/^Trace-exec/)}</p> : null}
               </div>
             </div>
           </Section>
-        </>
+        </div>
       ) : null}
     </div>
   );

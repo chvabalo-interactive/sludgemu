@@ -1,9 +1,11 @@
 import { useEffect, useState } from "react";
-import { ArrowLeft, Check, ChevronDown, Play } from "lucide-react";
+import { ArrowLeft, Play } from "lucide-react";
 import { effectiveGameProfile, inheritGameField, patchGameProfile, sameGameProfile, type GameProfile, type Profile, type TitleEntry } from "@/lib/types";
 import { validateProfile } from "@/lib/args";
 import { Button } from "@/components/ui/button";
 import { ProfileEditor } from "@/components/ProfileEditor";
+import { SettingsFooter, SettingsLayout, type SettingsArea } from "@/components/SettingsLayout";
+import { settingsAreaForError } from "@/lib/settings-model";
 
 export interface ConfirmState {
   title: string;
@@ -39,12 +41,13 @@ export function GameSettingsPage({
 }: GameSettingsPageProps) {
   const customized = !!savedProfile && Object.keys(savedProfile).length > 0;
   const [draft, setDraft] = useState<GameProfile>(() => ({ ...savedProfile }));
-  const [devOpen, setDevOpen] = useState(false);
+  const [area, setArea] = useState<SettingsArea>("display");
   const effective = effectiveGameProfile(defaults, draft);
   const dirty = !sameGameProfile(draft, savedProfile ?? {});
   const validationError = validateProfile(effective);
   const edit = (patch: GameProfile) => setDraft((current) => patchGameProfile(current, patch));
   const inherit = (key: keyof Profile) => setDraft((current) => inheritGameField(current, key));
+  const savedKey = JSON.stringify(Object.entries(savedProfile ?? {}).sort(([a], [b]) => a.localeCompare(b)));
 
   useEffect(() => {
     onDirtyChange(dirty);
@@ -52,8 +55,10 @@ export function GameSettingsPage({
   }, [dirty, onDirtyChange]);
 
   useEffect(() => {
+    // A launcher refresh may return an equivalent profile with a new object identity.
+    // Do not discard an unsaved draft unless its saved values actually changed.
     setDraft({ ...savedProfile });
-  }, [savedProfile]);
+  }, [savedKey]);
 
   const askResetToGlobal = () => {
     const doReset = () => onResetToGlobal(title.id);
@@ -69,72 +74,51 @@ export function GameSettingsPage({
     }
   };
 
-  return (
-    <div className="min-h-0 flex-1 overflow-y-auto">
-      <div className="mx-auto w-full max-w-[880px] px-4 pb-6 pt-3">
-        <Button variant="ghost" size="sm" onClick={onBack}>
-          <ArrowLeft />
-          Library
-        </Button>
-        <div className="mt-2 flex flex-wrap items-start justify-between gap-3">
-          <div className="min-w-0">
-            <h2 className="truncate text-xl font-semibold text-foreground">{title.displayName}</h2>
-            <p className="mt-0.5 text-[11px] text-muted-foreground">
-              {customized
-                ? "This game uses its overrides and inherits the rest."
-                : "This game uses the global settings."}
-            </p>
-          </div>
-          <div className="flex shrink-0 gap-2">
-            {customized ? (
-              <Button variant="ghost" size="sm" onClick={askResetToGlobal}>
-                Use global settings
-              </Button>
-            ) : null}
-            <Button
-              size="sm"
-              variant="secondary"
-              disabled={!dirty || validationError !== null}
-              onClick={() => onSave(title.id, draft)}
-            >
-              <Check />
-              Save profile
-            </Button>
-            <Button size="sm" disabled={launchDisabled || validationError !== null} onClick={() => onLaunch(draft)}>
-              <Play />
-              Play
-            </Button>
-          </div>
-        </div>
-        {dirty ? (
-          <p className="mt-1.5 text-[11px] text-muted-foreground">
-            Unsaved changes are saved automatically when you press Play.
-          </p>
-        ) : null}
-        {validationError ? (
-          <p className="mt-1.5 text-[11px] text-destructive">{validationError}</p>
-        ) : null}
+  const invalidArea = settingsAreaForError(validationError);
+  const review = () => {
+    if (!invalidArea) return;
+    setArea(invalidArea);
+    requestAnimationFrame(() => document.querySelector<HTMLElement>(".settings-form [aria-invalid='true']")?.focus());
+  };
 
-        <div className="mt-3 rounded-md border border-border bg-card/40">
-          <ProfileEditor value={effective} onChange={edit} onPatch={edit} defaults={defaults} overrides={draft} onInherit={inherit} variant="user" />
-          <div className="border-t border-border px-4 py-2.5">
-            <button
-              type="button"
-              onClick={() => setDevOpen(!devOpen)}
-              aria-expanded={devOpen}
-              className="flex w-full items-center gap-1.5 text-left text-[12px] font-medium text-foreground"
-            >
-              <ChevronDown className={devOpen ? "size-3.5 rotate-180" : "size-3.5"} />
-              Advanced settings
-            </button>
-            {devOpen ? (
-              <div className="-mx-4 mt-1 border-t border-border">
-                <ProfileEditor value={effective} onChange={edit} onPatch={edit} defaults={defaults} overrides={draft} onInherit={inherit} variant="developer" />
-              </div>
-            ) : null}
-          </div>
+  return (
+    <SettingsLayout
+      title={title.displayName}
+      description={customized ? "Game overrides take priority; all other fields follow global settings." : "This game currently uses global settings. Changing a field overrides only that setting."}
+      scope="Per game"
+      area={area}
+      onAreaChange={setArea}
+      before={
+        <div className="mb-2 flex items-center justify-between gap-2">
+          <Button variant="ghost" size="sm" className="-ml-2" onClick={onBack}><ArrowLeft /> Library</Button>
+          {customized ? (
+            <Button variant="ghost" size="sm" onClick={askResetToGlobal}>Use global settings</Button>
+          ) : null}
         </div>
-      </div>
-    </div>
+      }
+      footer={
+        <SettingsFooter
+          dirty={dirty}
+          error={validationError}
+          onFix={invalidArea ? review : undefined}
+          onRevert={() => setDraft({ ...savedProfile })}
+          onSave={() => onSave(title.id, draft)}
+          saveLabel="Save profile"
+          help={dirty ? "Play saves this draft before launching." : undefined}
+          trailing={<Button className="h-10" variant="secondary" disabled={launchDisabled || validationError !== null} onClick={() => onLaunch(draft)}><Play /> Play</Button>}
+        />
+      }
+    >
+      {area === "advanced" ? (
+        <>
+          <div className="rounded-lg border border-border bg-background/30 px-4 py-3 text-xs leading-relaxed text-muted-foreground">
+            These settings are for troubleshooting and development. Graphics diagnostics can reduce performance or affect game compatibility.
+          </div>
+          <ProfileEditor value={effective} onChange={edit} onPatch={edit} defaults={defaults} overrides={draft} onInherit={inherit} variant="developer" />
+        </>
+      ) : (
+        <ProfileEditor value={effective} onChange={edit} onPatch={edit} defaults={defaults} overrides={draft} onInherit={inherit} variant="user" section={area === "system" ? "system" : "display"} />
+      )}
+    </SettingsLayout>
   );
 }

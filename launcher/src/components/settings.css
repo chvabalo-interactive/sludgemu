@@ -1,0 +1,30 @@
+/* Settings surfaces: one row grid and control column throughout the launcher. */
+.settings-form :is([role="combobox"], input:not([type="checkbox"])) {
+  min-height: 40px;
+  background-color: #13252870;
+}
+.settings-form :is([role="combobox"], input:not([type="checkbox"])):hover {
+  border-color: #64848399;
+}
+.settings-form [role="switch"] {
+  width: 40px;
+  height: 24px;
+}
+.settings-form [role="switch"] > span {
+  width: 20px;
+  height: 20px;
+  background-color: #a4b9b8;
+}
+.settings-form [role="switch"][data-state="checked"] > span {
+  background-color: #152528;
+}
+.settings-form [role="switch"][data-state="unchecked"] {
+  background-color: #354e52;
+}
+.settings-form [aria-invalid="true"] {
+  border-color: var(--color-destructive);
+}
+.settings-rows > .settings-row + .settings-row {
+  border-top: 1px solid color-mix(in srgb, var(--color-border) 72%, transparent);
+}
+.settings-layout .settings-category:focus-visible { outline-offset: -2px; }
