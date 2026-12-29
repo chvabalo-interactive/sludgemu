@@ -80,7 +80,7 @@ function AchievementImage({ item }: { item: AchievementItem }) {
   const visible = Boolean(src && failedSrc !== src);
 
   return (
-    <div className="achievement-gallery-art">
+    <span className="achievement-art">
       {src && visible ? (
         <img
           src={src}
@@ -93,11 +93,11 @@ function AchievementImage({ item }: { item: AchievementItem }) {
         />
       ) : (
         <Award
-          className={cn("size-10", item.unlocked > 0 ? MEDAL_TONE[item.medal] : "text-muted-foreground/60")}
+          className={cn("size-8", item.unlocked > 0 ? MEDAL_TONE[item.medal] : "text-muted-foreground/60")}
           aria-hidden="true"
         />
       )}
-    </div>
+    </span>
   );
 }
 
@@ -139,11 +139,11 @@ function AchievementProgress({ item }: { item: AchievementItem }) {
 function AchievementCard({ item }: { item: AchievementItem }) {
   const unlocked = item.unlocked > 0;
   return (
-    <li className={cn("achievement-gallery-card", unlocked && "achievement-gallery-earned")}>
+    <li className={cn("achievement-row achievement-row-content", unlocked && "achievement-row-earned")}>
       <AchievementImage item={item} />
-      <div className="achievement-gallery-body">
-        <div className="flex min-w-0 items-start justify-between gap-2">
-          <h3 className="min-w-0 break-words text-sm font-semibold leading-5 text-foreground">{item.name}</h3>
+      <div className="min-w-0 flex-1 space-y-1.5">
+        <div className="flex min-w-0 items-start justify-between gap-3">
+          <p className="min-w-0 break-words text-sm font-semibold leading-5 text-foreground">{item.name}</p>
           <span className="achievement-score shrink-0 text-xs font-medium tabular-nums">
             {item.score} <span className="text-[10px] text-muted-foreground">G</span>
           </span>
@@ -151,10 +151,8 @@ function AchievementCard({ item }: { item: AchievementItem }) {
         {item.description ? (
           <p className="break-words text-xs leading-[1.4] text-muted-foreground">{item.description}</p>
         ) : null}
-        <div className="achievement-gallery-status">
-          <AchievementProgress item={item} />
-          <AchievementMetadata item={item} />
-        </div>
+        <AchievementProgress item={item} />
+        <AchievementMetadata item={item} />
       </div>
     </li>
   );
@@ -169,7 +167,7 @@ function AchievementOverview({ unlockedCount, count, completion, earnedScore, to
   warning: string | null;
 }) {
   return (
-    <section aria-label="Achievement progress" className="achievement-overview shrink-0 px-5 pt-3 pb-2.5 tabular-nums">
+    <section aria-label="Achievement progress" className="achievement-overview shrink-0 px-5 pt-4 pb-3 tabular-nums">
       <div className="flex flex-wrap items-center justify-between gap-x-5 gap-y-2">
         <div className="flex items-baseline gap-2">
           <span className="text-xl font-semibold leading-none text-foreground">{unlockedCount}<span className="text-sm font-normal text-muted-foreground"> / {count}</span></span>
@@ -188,7 +186,7 @@ function AchievementOverview({ unlockedCount, count, completion, earnedScore, to
         aria-valuemin={0}
         aria-valuemax={100}
         aria-valuenow={completion}
-        className="achievement-progress-track mt-2 h-1.5 overflow-hidden rounded-full"
+        className="achievement-progress-track mt-3 h-1.5 overflow-hidden rounded-full"
       >
         <div className="h-full rounded-full bg-primary" style={{ width: `${completion}%` }} />
       </div>
@@ -277,7 +275,7 @@ export function AchievementsDialog({
   return (
     <Dialog open={title !== null} onOpenChange={(open) => !open && onClose()}>
       <DialogContent showClose={false} className="achievements-dialog flex h-[min(760px,calc(100dvh-48px))] max-w-[880px] flex-col gap-0 overflow-hidden p-0">
-        <div className="achievement-header flex shrink-0 items-center gap-3 border-b border-border px-5 py-3">
+        <div className="achievement-header flex shrink-0 items-center gap-3 border-b border-border px-5 py-3.5">
           <span className="achievement-trophy-icon grid size-10 shrink-0 place-items-center rounded-lg"><Trophy className="size-5 text-primary" aria-hidden="true" /></span>
           <div className="min-w-0 flex-1">
             <DialogTitle className="truncate text-xl font-semibold tracking-tight">{friends ? "Friends’ progress" : "Achievements"}</DialogTitle>
@@ -365,7 +363,7 @@ export function AchievementsDialog({
                 totalScore={totalScore}
                 warning={warning}
               />
-              <div className="achievement-filters flex shrink-0 flex-wrap items-center justify-between gap-2 px-5 py-2">
+              <div className="achievement-filters flex shrink-0 flex-wrap items-center justify-between gap-2 px-5 py-2.5">
                 <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Filter achievements">
                   <FilterPill active={status === "all"} onClick={() => setStatus("all")}>All {items.length}</FilterPill>
                   <FilterPill active={status === "unlocked"} onClick={() => setStatus("unlocked")}>Unlocked {unlockedCount}</FilterPill>
@@ -395,7 +393,7 @@ export function AchievementsDialog({
                   </Button>
                 </div>
               ) : (
-                <ul key={`${status}-${medal}`} tabIndex={0} aria-label="Achievement gallery" className="achievement-list achievement-gallery min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 pb-4">
+                <ul key={`${status}-${medal}`} tabIndex={0} aria-label="Achievement list" className="achievement-list min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 pb-4">
                   {filtered.map((item) => (
                     <AchievementCard key={item.id} item={item} />
                   ))}
