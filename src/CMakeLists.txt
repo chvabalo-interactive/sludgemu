@@ -114,7 +114,6 @@ set(SLUDGE_RUNTIME_SOURCES
     hle/kernel/module_overrides.cpp
     hle/kernel/memory_overrides.cpp
     hle/kernel/cpu_overrides.cpp
-    hle/kernel/file_overrides.cpp
     hle/kernel/copy_overrides.cpp
     hle/kernel/registry_overrides.cpp
     hle/xmem/xmem.h

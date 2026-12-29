@@ -167,7 +167,7 @@ static void test_activity(HINTERNET session) {
 
 // Resolve the same hooks that guest imports use, rather than only testing the listener.
 template <typename Fn> static Fn hook(const char* name) {
-    auto fn = (Fn)hle_find_host_override(name);
+    auto fn = host_override<Fn>(g_live_overrides, g_live_override_count, name);
     CHECK(fn != nullptr);
     return fn;
 }
@@ -179,6 +179,8 @@ static void test_route_policy() {
     auto set = hook<decltype(&WinHttpSetOption)>("WinHttpSetOption");
     auto send = hook<decltype(&WinHttpSendRequest)>("WinHttpSendRequest");
     auto close = hook<decltype(&WinHttpCloseHandle)>("WinHttpCloseHandle");
+    if (!open_session || !connect || !request || !set || !send || !close)
+        return;
 
     // An explicit session proxy and later per-request proxy settings must not receive the
     // loopback key or body. The configured proxy below is deliberately local and unusable.
@@ -273,6 +275,8 @@ static void test_secure_session() {
     auto set = hook<decltype(&WinHttpSetOption)>("WinHttpSetOption");
     auto send = hook<decltype(&WinHttpSendRequest)>("WinHttpSendRequest");
     auto close = hook<decltype(&WinHttpCloseHandle)>("WinHttpCloseHandle");
+    if (!open_session || !connect || !open_request || !set || !send || !close)
+        return;
     HINTERNET session =
         open_session(L"test", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, WINHTTP_FLAG_SECURE_DEFAULTS);
     CHECK(session != nullptr);

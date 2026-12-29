@@ -1,7 +1,7 @@
 #include "core/title.h"
 #include "core/vfs.h"
 #include "hle/xmem/xmem_defs.h"
-#include "hle/hle.h"
+#include "hle/kernel/overrides.h"
 #include "runtime_test.h"
 #include "test.h"
 
@@ -57,12 +57,12 @@ static void check_data_drives(const wchar_t* data_dir) {
     CHECK(vfs_translate(L"P:Users/./1", out, MAX_PATH) && !_wcsicmp(out, stored));
     CHECK(vfs_translate(L"P:/../Users/../Users/1", out, MAX_PATH) && !_wcsicmp(out, stored));
     CHECK(!vfs_translate(L"P:/Users/.. /1", out, MAX_PATH));
-    auto create = (decltype(&CreateFileW))hle_find_host_override("CreateFileW");
-    auto move = (decltype(&MoveFileW))hle_find_host_override("MoveFileW");
-    auto replace = (decltype(&ReplaceFileW))hle_find_host_override("ReplaceFileW");
-    auto remove = (decltype(&DeleteFileW))hle_find_host_override("DeleteFileW");
+    auto create = host_override<decltype(&CreateFileW)>(g_file_overrides, g_file_override_count, "CreateFileW");
+    auto move = host_override<decltype(&MoveFileW)>(g_file_overrides, g_file_override_count, "MoveFileW");
+    auto replace = host_override<decltype(&ReplaceFileW)>(g_file_overrides, g_file_override_count, "ReplaceFileW");
+    auto remove = host_override<decltype(&DeleteFileW)>(g_file_overrides, g_file_override_count, "DeleteFileW");
     using Rename = int(__cdecl*)(const char*, const char*);
-    auto rename = (Rename)hle_find_host_override("rename");
+    auto rename = host_override<Rename>(g_file_overrides, g_file_override_count, "rename");
     HMODULE crt = LoadLibraryW(L"ucrtbase.dll");
     CHECK(create && move && replace && remove && rename && crt);
     if (create && move && replace && remove && rename && crt) {
