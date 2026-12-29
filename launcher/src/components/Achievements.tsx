@@ -247,7 +247,7 @@ export function AchievementsDialog({
         <div className="flex shrink-0 items-center gap-3 border-b border-white/10 px-5 py-4">
           <Trophy className="size-6 shrink-0 text-primary" aria-hidden="true" />
           <div className="min-w-0 flex-1">
-            <DialogTitle className="truncate text-base font-semibold">Achievements</DialogTitle>
+            <DialogTitle className="truncate text-base font-semibold">{friends ? "Friends’ progress" : "Achievements"}</DialogTitle>
             <DialogDescription className="truncate text-xs text-muted-foreground">
               {title?.displayName ?? ""}
             </DialogDescription>

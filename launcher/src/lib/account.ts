@@ -19,3 +19,13 @@ export function profileNotice(offline: boolean, profile: AccountProfile | null, 
   if (offline || !profile?.name || profile.ready) return "";
   return `${profile.tag || "Your account"} is not verified${error ? ` (${error})` : ""}: Play uses offline saves until you refresh it in Accounts.`;
 }
+
+/** Explain the local save identity without promising game-service authorization. */
+export function saveIdentity(offline: boolean, profile: AccountProfile | null, busy: string | null): string {
+  if (offline) return "Saves: Offline player";
+  if (busy === "restore") return "Checking save profile…";
+  if (busy) return "Account request in progress";
+  if (!profile?.ready) return "Saves: Offline player";
+  if (profile.xuid) return profile.tag ? `Saves: Xbox · ${profile.tag}` : "Saves: Xbox profile";
+  return "Saves: Microsoft account (local)";
+}

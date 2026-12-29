@@ -104,3 +104,13 @@ body {
     scroll-behavior: auto !important;
   }
 }
+
+@keyframes launcher-enter {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes launcher-art-enter {
+  from { opacity: .55; transform: scale(.995); }
+  to { opacity: 1; transform: scale(1); }
+}

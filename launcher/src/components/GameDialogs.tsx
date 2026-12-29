@@ -1,13 +1,8 @@
 import { useEffect, useState } from "react";
-import { motion } from "motion/react";
 import {
   File,
   FolderOpen,
-  MoreHorizontal,
-  Play,
-  Settings as SettingsIcon,
   Trash2,
-  Trophy,
 } from "lucide-react";
 import type { TitleEntry } from "@/lib/types";
 import { checkTitle, revealTitle } from "@/lib/api";
@@ -19,91 +14,36 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { ArtworkImage } from "@/components/ArtworkImage";
-import { AchievementsDialog } from "@/components/Achievements";
-import { CloudSavesDialog } from "@/components/CloudSaves";
+import { GameActions, type GameActionsProps } from "@/components/GameActions";
 
 function errorText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
-interface GameDialogProps {
+interface GameDialogProps extends Omit<GameActionsProps, "title"> {
   title: TitleEntry | null;
-  launchDisabled: boolean;
   onClose: () => void;
-  onPlay: (title: TitleEntry) => void;
-  onGear: (title: TitleEntry) => void;
-  onManage: (title: TitleEntry) => void;
 }
 
-export function GameDialog({ title, launchDisabled, onClose, onPlay, onGear, onManage }: GameDialogProps) {
-  const [achievementsFor, setAchievementsFor] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (!title) setAchievementsFor(null);
-  }, [title]);
-
+export function GameDialog({ title, onClose, ...actions }: GameDialogProps) {
   return (
     <Dialog open={title !== null} onOpenChange={(open) => !open && onClose()}>
-      <DialogContent className="max-h-[calc(100dvh-48px)] max-w-[680px] gap-0 overflow-y-auto p-0">
+      <DialogContent className="max-h-[calc(100dvh-48px)] max-w-[min(680px,max(480px,calc((100dvh-270px)*16/9)))] gap-0 overflow-y-auto p-0">
         {title ? (
           <>
-            <motion.div
-              initial={{ opacity: 0.55, scale: 0.995 }}
-              animate={{ opacity: 1, scale: 1 }}
-              transition={{ duration: 0.2, ease: "easeOut" }}
-              className="mx-auto aspect-video bg-secondary [width:min(100%,calc((100dvh-330px)*16/9))]">
+            <div className="motion-safe:animate-[launcher-art-enter_250ms_ease-out] aspect-video w-full overflow-hidden rounded-t-xl bg-secondary">
               <ArtworkImage id={title.id} name={title.displayName} className="h-full w-full" />
-            </motion.div>
+            </div>
             <div className="px-5 pb-5 pt-4">
-              <DialogTitle className="truncate text-xl font-semibold">{title.displayName}</DialogTitle>
-              {title.publisher ? (
-                <p className="mt-0.5 truncate text-sm text-muted-foreground">{title.publisher}</p>
-              ) : null}
-              <div className="mt-4 flex items-center gap-2">
-                <Button size="lg" className="flex-1" disabled={launchDisabled} onClick={() => onPlay(title)}>
-                  <Play />
-                  Play
-                </Button>
-                <Button
-                  size="lg"
-                  variant="secondary"
-                  className="px-3"
-                  aria-label="Achievements"
-                  title="Achievements"
-                  onClick={() => setAchievementsFor(title.id)}
-                >
-                  <Trophy />
-                  Achievements
-                </Button>
-                <Button
-                  size="lg"
-                  variant="secondary"
-                  className="size-10 p-0 transition-transform hover:scale-105 active:scale-95"
-                  aria-label="Game settings"
-                  title="Game settings"
-                  onClick={() => onGear(title)}
-                >
-                  <SettingsIcon />
-                </Button>
-                <Button
-                  size="lg"
-                  variant="ghost"
-                  className="size-10 p-0 transition-transform hover:scale-105 active:scale-95"
-                  aria-label="Manage game"
-                  title="Manage game"
-                  onClick={() => onManage(title)}
-                >
-                  <MoreHorizontal />
-                </Button>
+              <DialogTitle className="break-words text-xl font-semibold">{title.displayName}</DialogTitle>
+              <DialogDescription className="mt-1 text-sm text-muted-foreground">{title.publisher || "Game actions"}</DialogDescription>
+              <div className="mt-4">
+                <GameActions title={title} {...actions} />
               </div>
             </div>
           </>
         ) : null}
       </DialogContent>
-      <AchievementsDialog
-        title={title && achievementsFor === title.id ? title : null}
-        onClose={() => setAchievementsFor(null)}
-      />
     </Dialog>
   );
 }
@@ -119,11 +59,9 @@ export function ManageDialog({
 }) {
   const titleId = title?.id;
   const [fileError, setFileError] = useState<string | null>(null);
-  const [savesOpen, setSavesOpen] = useState(false);
 
   useEffect(() => {
     setFileError(null);
-    setSavesOpen(false);
     if (!titleId) return;
     let active = true;
     checkTitle(titleId)
@@ -154,10 +92,7 @@ export function ManageDialog({
               <FolderOpen />
               Show game files
             </Button>
-            <Button variant="ghost" className="justify-start" onClick={() => setSavesOpen(true)}>
-              <FolderOpen />
-              Download Xbox saves…
-            </Button>
+            <div className="my-2 border-t border-border" />
             <Button
               variant="ghost"
               className="justify-start text-destructive hover:text-destructive"
@@ -169,7 +104,6 @@ export function ManageDialog({
           </div>
         ) : null}
       </DialogContent>
-      {title && savesOpen ? <CloudSavesDialog title={title} onClose={() => setSavesOpen(false)} /> : null}
     </Dialog>
   );
 }

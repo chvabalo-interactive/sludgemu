@@ -21,7 +21,7 @@ interface GameSettingsPageProps {
   launchDisabled: boolean;
   onLaunch: (draft: GameProfile) => void;
   onSave: (id: string, draft: GameProfile) => void;
-  onResetToGlobal: (id: string) => void;
+  onResetToGlobal: (id: string) => Promise<boolean>;
   onBack: () => void;
   onDirtyChange: (dirty: boolean) => void;
   onConfirmRequest: (state: ConfirmState) => void;
@@ -47,21 +47,22 @@ export function GameSettingsPage({
   const validationError = validateProfile(effective);
   const edit = (patch: GameProfile) => setDraft((current) => patchGameProfile(current, patch));
   const inherit = (key: keyof Profile) => setDraft((current) => inheritGameField(current, key));
-  const savedKey = JSON.stringify(Object.entries(savedProfile ?? {}).sort(([a], [b]) => a.localeCompare(b)));
+
 
   useEffect(() => {
     onDirtyChange(dirty);
     return () => onDirtyChange(false);
   }, [dirty, onDirtyChange]);
 
-  useEffect(() => {
-    // A launcher refresh may return an equivalent profile with a new object identity.
-    // Do not discard an unsaved draft unless its saved values actually changed.
-    setDraft({ ...savedProfile });
-  }, [savedKey]);
-
+  // The draft belongs to this editor until explicit Revert or Reset. Refreshing state or a
+  // delayed save confirmation must not overwrite edits made while work was pending.
   const askResetToGlobal = () => {
-    const doReset = () => onResetToGlobal(title.id);
+    const doReset = () => {
+      const requested = draft;
+      void onResetToGlobal(title.id).then((ok) => {
+        if (ok) setDraft((current) => sameGameProfile(current, requested) ? {} : current);
+      });
+    };
     if (dirty) {
       onConfirmRequest({
         title: "Use global settings?",

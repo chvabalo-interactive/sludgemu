@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { CircleUserRound, LoaderCircle, RefreshCw } from "lucide-react";
+import { ArrowLeft, CircleUserRound, LoaderCircle, RefreshCw } from "lucide-react";
 import { accountAction, cancelAccount, saveOfflineSaves } from "@/lib/api";
 import type { AccountAction, AccountProfile } from "@/lib/api";
-import { profileNotice } from "@/lib/account";
+import { profileNotice, saveIdentity } from "@/lib/account";
 import type { TitleEntry } from "@/lib/types";
 import { Button } from "@/components/ui/button";
+import { Switch } from "@/components/ui/switch";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 
 // Keep the request alive across tab changes. Only verified profile data reaches the webview.
@@ -91,39 +92,50 @@ interface Props {
   launching: boolean;
   launchDisabled: boolean;
   onNativeLaunch?: (id: string) => void;
+  returnTitle?: string;
+  onReturn?: () => void;
 }
 
-export function AccountsPage({ account, titles, launching, launchDisabled, onNativeLaunch }: Props) {
+export function AccountsPage({ account, titles, launching, launchDisabled, onNativeLaunch, returnTitle, onReturn }: Props) {
   const { profile, busy, error, run, cancel } = account;
   const [selected, setSelected] = useState("");
   const interactive = busy === "signin" || busy === "xbox";
   const disabled = !!busy || launching;
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
-      <div className="mx-auto w-full max-w-[820px] space-y-4 px-6 py-6">
+      <div className="mx-auto w-full max-w-[880px] space-y-5 px-6 py-6">
         <header>
-          <h1 className="text-xl font-semibold tracking-tight">Accounts</h1>
+          {returnTitle && onReturn ? (
+            <Button className="mb-3 max-w-full" size="sm" variant="ghost" onClick={onReturn} disabled={interactive}>
+              <ArrowLeft /> <span className="truncate">Back to {returnTitle}’s saves</span>
+            </Button>
+          ) : null}
+          <h1 className="text-2xl font-semibold tracking-tight">Accounts</h1>
           <p className="mt-1 text-sm text-muted-foreground">
             Sign in with Microsoft to connect your existing Xbox profile, or keep playing offline.
           </p>
         </header>
-        <section className="divide-y divide-border rounded-xl border border-border bg-card">
-          <div className="flex flex-wrap items-center gap-3 p-5">
+        <div>
+          <h2 className="mb-2 text-sm font-medium">Connected accounts</h2>
+          <section aria-label="Connected accounts" className="divide-y divide-border rounded-xl border border-border bg-card/60">
+          <div className="flex flex-wrap items-center gap-3 px-4 py-4">
             <CircleUserRound className="size-9 shrink-0 text-primary" />
             <div className="min-w-0 flex-1">
               <h2 className="truncate text-sm font-medium">Microsoft account</h2>
               <p className="text-xs text-muted-foreground">{profile?.name ? "Signed into sludgemu" : busy === "restore" ? "Checking saved session…" : "Not signed in"}</p>
             </div>
-            <Button size="sm" disabled={disabled} onClick={() => void run("signin")}>
-              {profile?.name ? "Switch account" : "Sign in with Microsoft"}
-            </Button>
-            {profile?.name || error ? (
-              <Button size="sm" variant="secondary" disabled={disabled} onClick={() => void run("signout")}>
-                {profile?.name ? "Sign out" : "Clear saved session"}
+            <div className="flex flex-wrap justify-end gap-2">
+              <Button size="sm" disabled={disabled} onClick={() => void run("signin")}>
+                {profile?.name ? "Switch account" : "Sign in with Microsoft"}
               </Button>
-            ) : null}
+              {profile?.name || error ? (
+                <Button size="sm" variant="secondary" disabled={disabled} onClick={() => void run("signout")}>
+                  {profile?.name ? "Sign out" : "Clear saved session"}
+                </Button>
+              ) : null}
+            </div>
           </div>
-          <div className="flex items-center gap-3 p-5">
+          <div className="flex flex-wrap items-center gap-3 px-4 py-4">
             {profile?.picture ? <img className="size-9 rounded-full" src={profile.picture} alt="Gamerpic" /> : <CircleUserRound className="size-9 text-muted-foreground" />}
             <div className="min-w-0 flex-1">
               <h2 className="truncate text-sm font-medium">{profile?.tag || "Xbox profile"}</h2>
@@ -135,43 +147,48 @@ export function AccountsPage({ account, titles, launching, launchDisabled, onNat
               {profile.xuid ? <><RefreshCw />Refresh profile</> : "Connect Xbox"}
             </Button> : null}
           </div>
-          <div className="space-y-2 p-5">
-            <label className="flex items-center gap-2 text-sm font-medium">
-              <input type="checkbox" checked={account.offline} disabled={launching}
-                onChange={(e) => account.setOffline(e.target.checked)} />
-              Always use my offline saves
-            </label>
-            <p className="text-xs leading-relaxed text-muted-foreground">
-              {account.offline ? "Play uses the original offline player." :
-                !profile?.ready ? (profile?.name ? "Not verified: Play uses offline saves until refreshed." :
-                  "Play uses offline saves.") :
-                profile.xuid ? "Play uses this Xbox profile, its own saves and the assigned controller. Online services require separate game authorization." :
-                "Play uses separate local saves for this Microsoft account. Connect Xbox to share your gamertag and use Xbox profile saves."}
-            </p>
-          </div>
           {busy || error ? (
-            <div role="status" className="flex items-center gap-3 px-5 py-3 text-xs">
+            <div role="status" className="flex items-center gap-3 px-4 py-3 text-xs">
               {busy ? <LoaderCircle className="size-4 animate-spin text-primary" /> : null}
               <span className="flex-1">{error || (interactive ? "Complete sign-in in your browser, then return here." : busy === "signout" ? "Removing this session…" : "Checking account…")}</span>
               {interactive ? <Button size="sm" variant="outline" onClick={() => void cancel()}>Cancel</Button> : null}
               {error && !busy ? <Button size="sm" variant="outline" onClick={() => void run("restore")}>Check session</Button> : null}
             </div>
           ) : null}
+          </section>
+          <p className="mt-2 text-xs leading-relaxed text-muted-foreground">
+            Windows protects your session on this PC. Signing out clears it here, not in your browser.
+          </p>
+        </div>
+        <section aria-labelledby="play-saves-title" className="space-y-2">
+          <h2 id="play-saves-title" className="text-sm font-medium">Play and saves</h2>
+          <div className="rounded-xl border border-border bg-card/60 px-4 py-4">
+            <div className="flex items-center justify-between gap-4">
+              <div className="min-w-0 flex-1">
+                <label htmlFor="offline-saves" className="text-sm font-medium">Always use my offline saves</label>
+                <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                  {account.offline ? "Play uses the original offline player." :
+                    !profile?.ready ? (profile?.name ? "Not verified: Play uses offline saves until refreshed." : "Play uses offline saves.") :
+                    profile.xuid ? "Play uses this Xbox profile, its own saves and the assigned controller. Online services require separate game authorization." :
+                    "Play uses separate local saves for this Microsoft account. Connect Xbox to share your gamertag and use Xbox profile saves."}
+                </p>
+              </div>
+              <Switch id="offline-saves" checked={account.offline} disabled={launching} onCheckedChange={account.setOffline} />
+            </div>
+            <p className="mt-3 border-t border-border pt-3 text-xs text-muted-foreground" role="status">{saveIdentity(account.offline, profile, busy)}</p>
+          </div>
         </section>
-        <p className="text-xs leading-relaxed text-muted-foreground">
-          Windows protects your session on this PC. Signing out clears it here, not in your browser.
-        </p>
         {onNativeLaunch && !account.offline ? (
-          <section className="space-y-3 rounded-xl border border-border p-5">
-            <h2 className="text-sm font-medium">Xbox sign-in for supported games</h2>
+          <section className="space-y-3 rounded-xl border border-border px-4 py-4">
+            <h2 className="text-sm font-medium">Native Xbox sign-in</h2>
             <p className="text-xs leading-relaxed text-muted-foreground">
-              Only for trusted games authorized to sign in through Windows. {profile?.xuid
+              Requires separate game authorization through Windows. Availability is not verified for all titles. {profile?.xuid
                 ? "Windows must sign in to the same Xbox profile shown above."
                 : "Windows will ask you to select an Xbox account."}
             </p>
-            {titles.length ? <div className="flex items-center gap-3">
+            {titles.length ? <div className="flex flex-wrap items-center gap-3">
               <Select value={selected} onValueChange={setSelected}>
-                <SelectTrigger aria-label="Trusted game" className="min-w-0 flex-1 text-xs"><SelectValue placeholder="Choose a trusted game" /></SelectTrigger>
+                <SelectTrigger aria-label="Game" className="min-w-[220px] flex-1 text-xs"><SelectValue placeholder="Choose an authorized game" /></SelectTrigger>
                 <SelectContent>{titles.map((title) => <SelectItem key={title.id} value={title.id}>{title.displayName}</SelectItem>)}</SelectContent>
               </Select>
               <Button size="sm" variant="secondary" disabled={disabled || launchDisabled || !selected} onClick={() => onNativeLaunch(selected)}>Launch with Xbox sign-in</Button>

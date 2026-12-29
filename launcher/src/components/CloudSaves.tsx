@@ -7,7 +7,7 @@ import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/compone
 
 const when = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
 
-export function CloudSavesDialog({ title, onClose }: { title: TitleEntry; onClose: () => void }) {
+export function CloudSavesDialog({ title, onClose, onConnect }: { title: TitleEntry; onClose: () => void; onConnect: () => void }) {
   const [cloud, setCloud] = useState<CloudSaves | null>(null);
   const [chosen, setChosen] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
@@ -46,10 +46,10 @@ export function CloudSavesDialog({ title, onClose }: { title: TitleEntry; onClos
 
   return (
     <Dialog open onOpenChange={(open) => !open && !busy && onClose()}>
-      <DialogContent className="flex max-h-[calc(100dvh-48px)] max-w-[560px] flex-col">
+      <DialogContent showClose={!busy} className="flex max-h-[calc(100dvh-48px)] max-w-[560px] flex-col">
         <DialogTitle>Download Xbox saves</DialogTitle>
         <DialogDescription>
-          Download selected saves. No upload.
+          Download {title.displayName}’s cloud saves to your Xbox profile on this PC. Nothing is uploaded.
         </DialogDescription>
         <div className="min-h-0 overflow-y-auto">
           {cloud?.saves.map((save) => (
@@ -79,9 +79,14 @@ export function CloudSavesDialog({ title, onClose }: { title: TitleEntry; onClos
                 : !cloud.saves.length && "No Xbox cloud saves.")}
         </p>
         <div className="flex items-center justify-end gap-2">
-          <Button disabled={busy || !cloud || !chosen.length} onClick={download}>
-            {busy ? "Downloading…" : `Download ${chosen.length}`}
-          </Button>
+          <Button variant="ghost" disabled={busy} onClick={onClose}>Close</Button>
+          {cloud && !cloud.account ? (
+            <Button onClick={onConnect}>Connect Xbox account</Button>
+          ) : (
+            <Button disabled={busy || !cloud || !chosen.length} onClick={download}>
+              {busy ? "Downloading…" : `Download ${chosen.length}`}
+            </Button>
+          )}
         </div>
       </DialogContent>
     </Dialog>

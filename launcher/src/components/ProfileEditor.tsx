@@ -37,9 +37,8 @@ function ToggleRow({ label, hint, checked, onCheckedChange, source }: ToggleRowP
   return (
     <div className="flex min-h-[56px] items-center justify-between gap-3 rounded-lg bg-background/25 px-3 py-2">
       <div className="min-w-0">
-        <div className="break-words text-[13px] font-medium text-foreground">{label}</div>
+        <div className="flex flex-wrap items-baseline gap-x-2 break-words text-[13px] font-medium text-foreground">{label}{source}</div>
         <div className="break-words text-[11px] leading-relaxed text-muted-foreground font-mono">{hint}</div>
-        {source}
       </div>
       <Switch checked={checked} onCheckedChange={onCheckedChange} aria-label={label} />
     </div>
@@ -56,8 +55,7 @@ interface FieldProps {
 function Field({ label, error, children, source }: FieldProps) {
   return (
     <div className="min-w-0 rounded-lg bg-background/25 px-3 py-2">
-      <span className="mb-2 block text-[13px] font-medium text-foreground">{label}</span>
-      {source}
+      <div className="mb-2 flex flex-wrap items-baseline gap-x-2 text-[13px] font-medium text-foreground">{label}{source}</div>
       {children}
       {error ? <p role="alert" className="mt-1 text-xs text-destructive">{error}</p> : null}
     </div>
@@ -76,9 +74,8 @@ export function UserRow({ label, description, error, children, source }: UserRow
   return (
     <div className="settings-row grid min-h-[56px] grid-cols-[minmax(0,1fr)_208px] items-center gap-x-5 px-5 py-2">
       <div className="min-w-0">
-        <div className="text-[13px] font-medium leading-5 text-foreground">{label}</div>
+        <div className="flex flex-wrap items-baseline gap-x-2 text-[13px] font-medium leading-5 text-foreground">{label}{source}</div>
         <p className="mt-0.5 text-xs leading-[1.4] text-muted-foreground">{description}</p>
-        {source}
         {error ? <p role="alert" className="mt-1 text-xs text-destructive">{error}</p> : null}
       </div>
       <div className="min-w-0">{children}</div>
@@ -154,7 +151,7 @@ export function ProfileEditor({ value, onChange, variant = "full", global = fals
   const source = (key: keyof Profile) => overrides && onInherit && (
     <span className="text-[11px] font-normal text-muted-foreground">
       {Object.hasOwn(overrides, key) ? (
-        <button type="button" aria-label={`Use global setting for ${key}`} className="underline underline-offset-2" onClick={() => onInherit(key)}>
+        <button type="button" aria-label={`Use global setting for ${key}`} className="rounded-sm text-primary underline underline-offset-2 focus-visible:outline-2 focus-visible:outline-ring" onClick={() => onInherit(key)}>
           Game · Reset
         </button>
       ) : "Global"}

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { AccountProfile } from "./api";
-import { playMode, profileNotice } from "./account";
+import { playMode, profileNotice, saveIdentity } from "./account";
 
 const signedIn: AccountProfile = { ready: true, name: "Player", tag: "", xuid: "", picture: "", error: "" };
 const failed: AccountProfile = { ...signedIn, ready: false, error: "network unreachable" };
@@ -32,5 +32,17 @@ describe("profileNotice", () => {
     expect(profileNotice(false, signedIn, "")).toBe("");
     expect(profileNotice(true, failed, "")).toBe("");
     expect(profileNotice(false, null, "Account helper unavailable.")).toBe("");
+  });
+});
+
+describe("saveIdentity", () => {
+  it("matches offline and unverified profile fallback", () => {
+    expect(saveIdentity(true, signedIn, "restore")).toBe("Saves: Offline player");
+    expect(saveIdentity(false, failed, null)).toBe("Saves: Offline player");
+    expect(saveIdentity(false, null, "restore")).toBe("Checking save profile…");
+  });
+  it("does not imply an Xbox-linked identity for a Microsoft-only profile", () => {
+    expect(saveIdentity(false, signedIn, null)).toBe("Saves: Microsoft account (local)");
+    expect(saveIdentity(false, { ...signedIn, tag: "TestPlayer", xuid: "123" }, null)).toBe("Saves: Xbox · TestPlayer");
   });
 });
