@@ -15,15 +15,19 @@ type Props = {
   title: TitleEntry;
   forceOffline: boolean;
   identityPending: boolean;
+  identityKey: string;
   profileLabel?: string;
   initialView?: View;
   onClose: () => void;
   onConnect: () => void;
 };
 
-export function CloudSavesDialog({ title, forceOffline, identityPending, profileLabel, initialView = "local", onClose, onConnect }: Props) {
+export function CloudSavesDialog({ title, forceOffline, identityPending, identityKey, profileLabel, initialView = "local", onClose, onConnect }: Props) {
   const [view, setView] = useState<View>(initialView);
-  const [local, setLocal] = useState<LocalSaves | null>(null);
+  const localScope = JSON.stringify([title.id, forceOffline, identityKey]);
+  const [localResult, setLocalResult] = useState<{ scope: string; data: LocalSaves } | null>(null);
+  // Do not display another owner's result even for the render before effects run.
+  const local = !identityPending && localResult?.scope === localScope ? localResult.data : null;
   const [cloud, setCloud] = useState<CloudSaves | null>(null);
   const [chosen, setChosen] = useState<string[]>([]);
   const [busy, setBusy] = useState<"backup" | "open" | "download" | null>(null);
@@ -37,15 +41,15 @@ export function CloudSavesDialog({ title, forceOffline, identityPending, profile
   // The default Local view makes no Xbox request, even if an account is connected.
   // Re-resolve on profile changes; native picker-only users are not guessed or mixed.
   useEffect(() => {
-    setLocal(null);
+    setLocalResult(null);
     if (view !== "local" || identityPending) return;
     setLoadError("");
     let active = true;
     getLocalSaves(title.id, forceOffline)
-      .then((result) => active && setLocal(result))
+      .then((result) => active && setLocalResult({ scope: localScope, data: result }))
       .catch((e) => active && setLoadError(String(e)));
     return () => { active = false; };
-  }, [title.id, view, forceOffline, identityPending, profileLabel, reload]);
+  }, [title.id, view, forceOffline, identityPending, profileLabel, localScope, reload]);
 
   useEffect(() => {
     if (view !== "cloud") return;

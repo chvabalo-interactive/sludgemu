@@ -671,10 +671,10 @@ export function App() {
           setRemoveTarget(title);
         }} />
       ) : null}
-      {gameModal?.view === "progress" ? <AchievementsDialog title={modalTitle} onClose={closeGameView} forceOffline={forceOffline} identityPending={identityPending} identityKey={identityKey} /> : null}
+      {gameModal?.view === "progress" ? <AchievementsDialog key={JSON.stringify([modalTitle?.id, forceOffline, identityKey, identityPending])} title={modalTitle} onClose={closeGameView} forceOffline={forceOffline} identityPending={identityPending} identityKey={identityKey} /> : null}
       {gameModal?.view === "saves" && modalTitle ? (
         <CloudSavesDialog title={modalTitle} onClose={closeGameView} onConnect={connectForSaves}
-          {...{ forceOffline, identityPending, initialView: gameModal.savesView, profileLabel: playingAs.replace(/^Saves: /, "") }} />
+          {...{ forceOffline, identityPending, identityKey, initialView: gameModal.savesView, profileLabel: playingAs.replace(/^Saves: /, "") }} />
       ) : null}
       <AddGameDialog open={showAdd} busy={adding} onClose={() => setShowAdd(false)} onPick={(kind) => void handleAdd(kind)} />
 
