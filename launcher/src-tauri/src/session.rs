@@ -1,7 +1,7 @@
 use serde::Serialize;
 use std::io::{self, ErrorKind, Read};
 use std::process::Child;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use tauri::{AppHandle, Manager};
 
 #[derive(Clone, Serialize)]
@@ -82,22 +82,26 @@ pub fn dismiss_session(pid: u32) {
     }
 }
 
+/// No game runs, and none can start until the guard is dropped.
+pub fn idle() -> Result<MutexGuard<'static, ()>, String> {
+    // Serialize the check and what follows without holding the UI's state lock over I/O.
+    static START: Mutex<()> = Mutex::new(());
+    let guard = START
+        .try_lock()
+        .map_err(|_| "A game is starting, or saves are being copied.".to_string())?;
+    let desktop = DESKTOP.lock().unwrap();
+    if desktop.releasing || desktop.released || desktop.session.as_ref().is_some_and(|s| !s.finished()) {
+        return Err("A game is already starting or running.".into());
+    }
+    Ok(guard)
+}
+
 pub fn launch(
     app: AppHandle,
     id: String,
     start: impl FnOnce() -> Result<Child, String>,
 ) -> Result<u32, String> {
-    // Serialize the check and spawn without holding the UI's state lock over I/O.
-    static START: Mutex<()> = Mutex::new(());
-    let _guard = START
-        .try_lock()
-        .map_err(|_| "A game is already starting.".to_string())?;
-    {
-        let desktop = DESKTOP.lock().unwrap();
-        if desktop.releasing || desktop.released || desktop.session.as_ref().is_some_and(|s| !s.finished()) {
-            return Err("A game is already starting or running.".into());
-        }
-    }
+    let _guard = idle()?;
     let child = start()?;
     let pid = child.id();
     DESKTOP.lock().unwrap().session = Some(Session {

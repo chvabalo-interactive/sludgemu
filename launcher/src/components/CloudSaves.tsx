@@ -1,0 +1,89 @@
+import { useEffect, useState } from "react";
+import type { TitleEntry } from "@/lib/types";
+import { downloadCloudSaves, getCloudSaves } from "@/lib/api";
+import type { CloudSaves } from "@/lib/api";
+import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
+
+const when = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
+
+export function CloudSavesDialog({ title, onClose }: { title: TitleEntry; onClose: () => void }) {
+  const [cloud, setCloud] = useState<CloudSaves | null>(null);
+  const [chosen, setChosen] = useState<string[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [done, setDone] = useState("");
+  const [reload, setReload] = useState(0);
+
+  useEffect(() => {
+    setCloud(null);
+    let active = true;
+    getCloudSaves(title.id)
+      .then((result) => {
+        if (!active) return;
+        setCloud(result);
+        // Replacing a local save is for the player to choose.
+        setChosen(result.saves.filter((save) => save.local === null).map((save) => save.name));
+      })
+      .catch((e) => active && setError(String(e)));
+    return () => {
+      active = false;
+    };
+  }, [title.id, reload]);
+
+  const download = () => {
+    setBusy(true);
+    setError("");
+    downloadCloudSaves(title.id, chosen)
+      .then((backup) => {
+        setDone(`Downloaded ${chosen.length}.${backup ? ` Your old saves are in ${backup}` : ""}`);
+        setReload((count) => count + 1);
+      })
+      .catch((e) => setError(String(e)))
+      .finally(() => setBusy(false));
+  };
+
+  return (
+    <Dialog open onOpenChange={(open) => !open && !busy && onClose()}>
+      <DialogContent className="flex max-h-[calc(100dvh-48px)] max-w-[560px] flex-col">
+        <DialogTitle>Download Xbox saves</DialogTitle>
+        <DialogDescription>
+          Copies {title.displayName}'s cloud saves to your local Xbox profile. Nothing is uploaded.
+        </DialogDescription>
+        <div className="min-h-0 overflow-y-auto">
+          {cloud?.saves.map((save) => (
+            <label key={save.name} className="flex items-center gap-3 py-2 text-xs text-muted-foreground">
+              <input
+                type="checkbox"
+                disabled={busy}
+                checked={chosen.includes(save.name)}
+                onChange={(e) =>
+                  setChosen(e.target.checked ? [...chosen, save.name] : chosen.filter((name) => name !== save.name))
+                }
+              />
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-sm text-foreground">{save.label || save.name}</span>
+                {save.time && when.format(new Date(save.time))} · {Math.ceil(save.size / 1024)} KB
+                {save.local !== null && ` · replaces your local save from ${when.format(new Date(save.local))}`}
+              </span>
+            </label>
+          ))}
+        </div>
+        <p role="status" className="break-words text-xs text-muted-foreground">
+          {error ||
+            done ||
+            (!cloud
+              ? "Loading…"
+              : !cloud.connected
+                ? "Connect your Xbox profile in Accounts first."
+                : !cloud.saves.length && "This game has no Xbox cloud saves.")}
+        </p>
+        <div className="flex items-center justify-end gap-2">
+          <Button disabled={busy || !cloud || !chosen.length} onClick={download}>
+            {busy ? "Downloading…" : `Download ${chosen.length}`}
+          </Button>
+        </div>
+      </DialogContent>
+    </Dialog>
+  );
+}

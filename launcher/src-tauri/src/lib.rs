@@ -1,5 +1,6 @@
 mod account;
 mod achievements;
+mod cloud_saves;
 mod friends;
 mod artwork;
 mod config;
@@ -9,6 +10,7 @@ mod launch;
 mod paths;
 mod session;
 mod title;
+mod xbox;
 
 use config::{find_title, generate_id, validate_hotkeys, validate_id, validate_profile, Hotkeys, Profile};
 use serde::Serialize;
@@ -239,6 +241,30 @@ async fn get_friends(app: tauri::AppHandle, id: String) -> Result<serde_json::Va
 }
 
 #[tauri::command]
+async fn get_cloud_saves(app: tauri::AppHandle, id: String) -> Result<cloud_saves::CloudSaves, String> {
+    validate_id(&id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let title_id = config::with_config(&app, false, |cfg| Ok(find_title(cfg, &id)?.title_id.clone()))?;
+        cloud_saves::list(&title_id)
+    })
+    .await
+    .map_err(|_| "Cloud save lookup failed.")?
+}
+
+/// Returns the folder the replaced local saves were copied to, if any were.
+#[tauri::command]
+async fn download_cloud_saves(app: tauri::AppHandle, id: String, names: Vec<String>) -> Result<Option<String>, String> {
+    validate_id(&id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let title_id = config::with_config(&app, false, |cfg| Ok(find_title(cfg, &id)?.title_id.clone()))?;
+        let _idle = session::idle()?;
+        cloud_saves::download(&title_id, &names)
+    })
+    .await
+    .map_err(|_| "Cloud save download failed.")?
+}
+
+#[tauri::command]
 async fn get_artwork(
     app: tauri::AppHandle,
     id: String,
@@ -319,6 +345,8 @@ pub fn run() {
             launch_title,
             get_achievements,
             get_friends,
+            get_cloud_saves,
+            download_cloud_saves,
             session::get_session,
             session::dismiss_session,
             get_artwork,
