@@ -7,14 +7,14 @@
 #include <cstdio>
 
 #include "generated/achievement_logo.h" // Project-owned sludgemu64.png, embedded at build time.
+#include "generated/achievement_toast_art.h"
 #include "gpu/achievement_toast_motion.h"
 #include "gpu/achievement_toast_asset.h"
 #include "hle/xgameruntime/achievements.h"
 #include "imgui.h"
 
-// Private preview only: generated from exact assets supplied by the user.
-// No third-party artwork is included by the core source commit.
-#if defined(SLUDGE_PRIVATE_TOAST_ART_PRESENT) || __has_include("gpu/private_toast_assets/packed_art.h")
+// Optional locally generated preview artwork can override individual bundled badge assets.
+#if __has_include("gpu/private_toast_assets/packed_art.h")
 #include "gpu/private_toast_assets/packed_art.h"
 #define SLUDGE_PRIVATE_TOAST_ART 1
 #endif
@@ -75,14 +75,22 @@ void project_logo(ImDrawList* dl, ImVec2 center, float radius, float alpha) {
                  ImVec2(rect.uv1.x - du, rect.uv1.y - dv), color(white, alpha));
 }
 
-#ifdef SLUDGE_PRIVATE_TOAST_ART
 using achievement_banner::PackedImage;
 struct AssetRect {
     ImFontAtlasRectId id = ImFontAtlasRectId_Invalid;
     bool ready = false;
 };
 std::array<AssetRect, (size_t)ToastArt::Count> asset_rects{};
-constexpr auto& supplied = private_toast_assets::images;
+constexpr auto supplied = [] {
+    auto images = default_toast_assets::images;
+#ifdef SLUDGE_PRIVATE_TOAST_ART
+    for (size_t i = 0; i < images.size(); ++i) {
+        if (!private_toast_assets::images[i].data.empty())
+            images[i] = private_toast_assets::images[i];
+    }
+#endif
+    return images;
+}();
 static_assert(supplied.size() == asset_rects.size());
 
 bool supplied_rect(ImFontAtlas* atlas, ToastArt art, ImFontAtlasRect& rect) {
@@ -91,21 +99,14 @@ bool supplied_rect(ImFontAtlas* atlas, ToastArt art, ImFontAtlasRect& rect) {
     return slot.ready && atlas->GetCustomRect(slot.id, &rect) &&
            rect.w == image.width && rect.h == image.height;
 }
-#endif
 
 bool supplied_present(ToastArt art) {
-#ifdef SLUDGE_PRIVATE_TOAST_ART
     const auto& slot = asset_rects[(size_t)art];
     return slot.ready;
-#else
-    (void)art;
-    return false;
-#endif
 }
 
 bool supplied_icon(ImDrawList* dl, ToastArt art, ImVec2 center, float radius, float alpha,
                    double elapsed = 0) {
-#ifdef SLUDGE_PRIVATE_TOAST_ART
     ImFontAtlas* atlas = ImGui::GetIO().Fonts;
     ImFontAtlasRect rect;
     if (!supplied_rect(atlas, art, rect))
@@ -134,14 +135,9 @@ bool supplied_icon(ImDrawList* dl, ToastArt art, ImVec2 center, float radius, fl
         dl->AddImage(atlas->TexRef, lo, hi, uv0, uv1, tint);
     }
     return true;
-#else
-    (void)dl; (void)art; (void)center; (void)radius; (void)alpha; (void)elapsed;
-    return false;
-#endif
 }
 
-// Original native vector fallbacks remain complete for builds without the
-// optional private-preview artwork or if the atlas cannot reserve it.
+// Original native vector fallbacks remain available if the atlas cannot reserve the artwork.
 void trophy(ImDrawList* dl, ImVec2 center, float radius, float alpha) {
     auto p = [&](float x, float y) { return ImVec2(center.x + x * radius, center.y + y * radius); };
     const ImU32 ink = color(white, alpha);
@@ -228,14 +224,12 @@ void achievement_toast_assets_init(ImFontAtlas* atlas) {
     project_logo_ready = false;
     // Transparent one-pixel gutter isolates the icon from neighboring glyphs.
     project_logo_rect = atlas->AddCustomRect(ACHIEVEMENT_LOGO_WIDTH + 2, ACHIEVEMENT_LOGO_HEIGHT + 2);
-#ifdef SLUDGE_PRIVATE_TOAST_ART
     for (size_t i = 0; i < asset_rects.size(); ++i) {
         asset_rects[i] = {};
         const auto& image = supplied[i];
         if (i != (size_t)ToastArt::ReservedLogo && !image.data.empty())
             asset_rects[i].id = atlas->AddCustomRect(image.width, image.height);
     }
-#endif
 }
 
 void achievement_toast_assets_ready(ImFontAtlas* atlas) {
@@ -258,7 +252,6 @@ void achievement_toast_assets_ready(ImFontAtlas* atlas) {
             }
         }
     }
-#ifdef SLUDGE_PRIVATE_TOAST_ART
     for (size_t i = 0; i < asset_rects.size(); ++i) {
         auto& slot = asset_rects[i];
         const auto& image = supplied[i];
@@ -268,7 +261,6 @@ void achievement_toast_assets_ready(ImFontAtlas* atlas) {
             rect.w == image.width && rect.h == image.height &&
             achievement_banner::unpack_image(image, (u8*)tex->GetPixelsAt(rect.x, rect.y), tex->GetPitch());
     }
-#endif
 }
 
 void draw_achievement_toast(ImDrawList* dl, ImFont* regular, ImFont* heading, ImVec2 screen,
@@ -357,3 +349,4 @@ void draw_achievement_toast(ImDrawList* dl, ImFont* regular, ImFont* heading, Im
                full_text_width - (x - text_x));
     dl->PopClipRect();
 }
+

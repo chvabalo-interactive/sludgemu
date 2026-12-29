@@ -275,16 +275,6 @@ set(SLUDGE_RUNTIME_SOURCES
     platform/window.cpp
 )
 
-# An absent optional header cannot appear in the compiler's dependency file.
-# Detect addition/removal on the next build and change only this source's compile
-# command; normal compiler dependencies cover edits to an already present header.
-file(GLOB local_toast_art CONFIGURE_DEPENDS LIST_DIRECTORIES false
-    "${CMAKE_CURRENT_SOURCE_DIR}/gpu/private_toast_assets/packed_art.h")
-if(local_toast_art)
-    set_property(SOURCE gpu/achievement_toast.cpp APPEND PROPERTY
-        COMPILE_DEFINITIONS SLUDGE_PRIVATE_TOAST_ART_PRESENT=1)
-endif()
-
 # Native TLS slot donor for hand-mapped title DLLs (see loader/tls_donor.cpp): an ordinary MSVC DLL
 # loaded natively once per title DLL that needs implicit TLS. /Zc:threadSafeInit- keeps the CRT's
 # own thread_local out of its TLS block, leaving the reserve at the block's start.
@@ -383,8 +373,21 @@ add_custom_command(OUTPUT "${achievement_logo}"
     DEPENDS "${achievement_logo_png}" "${PROJECT_SOURCE_DIR}/cmake/png_to_rgba_header.ps1"
     COMMENT "Embedding the SludgeMu achievement logo"
     VERBATIM)
+# Pack the bundled trophy icons and rare achievement strip into the same atlas format.
+set(toast_art_dir "${PROJECT_SOURCE_DIR}/assets/achievement-toast")
+set(toast_art "${runtime_generated}/generated/achievement_toast_art.h")
+add_custom_command(OUTPUT "${toast_art}"
+    COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass
+        -File "${PROJECT_SOURCE_DIR}/cmake/pack_toast_art.ps1"
+        -Source "${toast_art_dir}" -Out "${toast_art}"
+    DEPENDS "${PROJECT_SOURCE_DIR}/cmake/pack_toast_art.ps1"
+        "${toast_art_dir}/fulltrophynew.svg"
+        "${toast_art_dir}/nohandletrophynew.svg"
+        "${toast_art_dir}/newpritenew.png"
+    COMMENT "Embedding achievement trophy and rare badge artwork"
+    VERBATIM)
 add_custom_target(sludge_runtime_headers DEPENDS ${runtime_headers} "${translator_hash}" "${overlay_icon}"
-    "${achievement_logo}")
+    "${achievement_logo}" "${toast_art}")
 
 include(${PROJECT_SOURCE_DIR}/cmake/runtime-objects.cmake)
 
@@ -430,3 +433,4 @@ if(SLUDGE_GRDK)
     target_link_directories(sludgemu_account PRIVATE ${SLUDGE_GRDK}/Lib/amd64)
     add_dependencies(sludge_host_common sludgemu_account)
 endif()
+

@@ -5,8 +5,8 @@
 
 #include "common/types.h"
 
-// An optional private preview image, packed offline as short runs or literals.
-// The normal open-source build has no payload. Alpha masks expand to white RGBA;
+// A toast image packed as short runs or literals.
+// Alpha masks expand to white RGBA;
 // RGB expands to opaque RGBA. Decode directly into the already-reserved atlas.
 namespace achievement_banner {
 struct PackedImage {
@@ -67,3 +67,4 @@ inline SpriteOffset rare_frame_offset(double elapsed) {
     return {(index % sprite_columns) * sprite_stride + 1, (index / sprite_columns) * sprite_stride + 1};
 }
 } // namespace achievement_banner
+
