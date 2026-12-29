@@ -478,6 +478,7 @@ static char g_dump_dir[MAX_PATH]; // SLUDGE_SHADER_DUMP, or empty
 enum ShaderBackend : u8 {
     BACKEND_DXIL,
     BACKEND_HLSL,
+    BACKEND_PREDICATE,
 };
 
 static ShaderBackend g_backend;
@@ -701,7 +702,7 @@ ShaderProgram* shader_program_flat(const ShaderProgram* p) {
 }
 
 bool shader_program_compile_hlsl(const ShaderProgram* p, ShaderBinary* out) {
-    if (!p || !out || !g_ready || !g_dxc_create || g_backend != BACKEND_DXIL)
+    if (!p || !out || !g_ready || !g_dxc_create || g_backend == BACKEND_HLSL)
         return false;
     memset(out, 0, sizeof(*out));
     u8* code = nullptr;
@@ -1080,7 +1081,9 @@ static DxilBuild build_dxil(Worker& w, const ShaderProgram* p, TranslatedShader*
     {
         ProfActivityGuard act("shader_ir_lift", p->key);
         u64 t0 = prof_now_qpc();
-        bool ok = shader_translate_ir(p->code, p->code_size, *p->info, g_target, w.ir, w.ir_desc, t);
+        IrTranslateOptions options = {};
+        options.predicate = g_backend == BACKEND_PREDICATE && p->stage == SHADER_COMPUTE;
+        bool ok = shader_translate_ir(p->code, p->code_size, *p->info, g_target, w.ir, w.ir_desc, t, &options);
         prof_record(PROF_SHADER_IR_LIFT, prof_qpc_to_us(prof_now_qpc() - t0), p->key, "shader", "ir_lift");
         w.ir_populated = true;
         if (!ok) {
@@ -1182,7 +1185,7 @@ static void build_program(Worker& w, ShaderProgram* p, bool urgent) {
     }
     TranslatedShader t = {};
     // DXIL builds take a fraction of a compile's time and memory: nothing to put aside for memory.
-    if (g_backend == BACKEND_DXIL) {
+    if (g_backend != BACKEND_HLSL) {
         DxilBuild r = build_dxil(w, p, &t, &b);
         if (r != DXIL_REFUSED) {
             if (r == DXIL_BUILT)
@@ -1571,10 +1574,13 @@ static void choose_backend(ID3D12Device* device) {
     char setting[16];
     DWORD n = GetEnvironmentVariableA("SLUDGE_SHADER_BACKEND", setting, sizeof(setting));
     bool set = n > 0;
-    bool known = set && n < sizeof(setting) && (!_stricmp(setting, "dxil") || !_stricmp(setting, "hlsl"));
-    if (set && !known)
-        LOG_W("gpu", "SLUDGE_SHADER_BACKEND: unknown value (dxil or hlsl); programs use DXIL");
-    g_backend = known && !_stricmp(setting, "hlsl") ? BACKEND_HLSL : BACKEND_DXIL;
+    g_backend = BACKEND_DXIL;
+    if (set && n < sizeof(setting) && !_stricmp(setting, "predicate"))
+        g_backend = BACKEND_PREDICATE;
+    else if (set && n < sizeof(setting) && !_stricmp(setting, "hlsl"))
+        g_backend = BACKEND_HLSL;
+    else if (set && (n >= sizeof(setting) || _stricmp(setting, "dxil")))
+        LOG_W("gpu", "SLUDGE_SHADER_BACKEND: unknown value (dxil, predicate or hlsl); programs use DXIL");
     if (g_backend == BACKEND_HLSL) {
         LOG_I("gpu", "shader backend: HLSL for every program (SLUDGE_SHADER_BACKEND=hlsl)");
         return;
@@ -1632,7 +1638,8 @@ static void choose_backend(ID3D12Device* device) {
         if (!g_dxil_create)
             LOG_W("gpu", "SLUDGE_DXIL_VALIDATE=1, but dxil.dll is missing: programs are not validated");
     }
-    LOG_I("gpu", "shader backend: DXIL for every program (HLSL where it can't yet); %s container hash%s",
+    LOG_I("gpu", "shader backend: %s (HLSL where it can't yet); %s container hash%s",
+          g_backend == BACKEND_PREDICATE ? "predicate SSA compute, DXIL fallback" : "DXIL for every program",
           bypass_ok ? "bypass" : "retail", g_dxil_create ? "; every program validated by dxil.dll" : "");
 }
 
@@ -1751,7 +1758,7 @@ bool shader_programs_init(ID3D12Device* device, const ShaderTarget& target, cons
             LOG_E("gpu", "cannot create a shader compiler: shaders cannot be translated");
             return false;
         }
-        if (g_backend == BACKEND_DXIL) {
+        if (g_backend != BACKEND_HLSL) {
             w.ir = ir_create();
             w.ir_desc = (IrShaderDesc*)calloc(1, sizeof(IrShaderDesc));
             w.lowering = dxil_lowering_create();

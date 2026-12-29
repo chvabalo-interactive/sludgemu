@@ -1825,13 +1825,14 @@ static u32 compare_memory(const Memory& a, const Memory& b, bool verbose, const 
     return diffs;
 }
 
-int lane_diff_command(int argc, char** argv) {
+int lane_diff_command(int argc, char** argv, const ShaderTarget& target) {
     const char* dir = argv[2];
     const char* only = nullptr;
     bool verbose = false;
     bool graphics = false; // pixel and vertex shaders: the same translation run in waves of 32 and of 64
     bool split = false;    // compute and mesh programs: whole waves (two lanes per thread) and split ones
     bool flat = false;     // compute programs: the default lowering against one that is never flat
+    bool predicate = false; // identical desktop wave mapping, compatibility vs predicate SSA
     u32 group[3] = {1, 0, 0};
     u64 work_limit = 40000000;
     for (int i = 3; i < argc; i++) {
@@ -1845,6 +1846,8 @@ int lane_diff_command(int argc, char** argv) {
             split = true;
         else if (strcmp(argv[i], "--uniform") == 0)
             g_uniform_memory = true;
+        else if (strcmp(argv[i], "--predicate") == 0)
+            predicate = true;
         else if (strcmp(argv[i], "--flat") == 0)
             flat = true;
         else if (strcmp(argv[i], "--work") == 0 && i + 1 < argc)
@@ -1853,6 +1856,10 @@ int lane_diff_command(int argc, char** argv) {
             for (u32 k = 0; k < 3; k++)
                 group[k] = (u32)atoi(argv[++i]);
         }
+    }
+    if (predicate && (flat || split || graphics)) {
+        fprintf(stderr, "--predicate compares compute backends; do not combine with other modes\n");
+        return 1;
     }
     char pattern[MAX_PATH];
     snprintf(pattern, sizeof(pattern), "%s\\%s*.info", dir, only ? only : "");
@@ -1879,14 +1886,26 @@ int lane_diff_command(int argc, char** argv) {
         bool wanted =
             graphics ? info.stage == SHADER_PIXEL || info.stage == SHADER_VERTEX
             : split  ? info.stage == SHADER_MESH || (info.stage == SHADER_COMPUTE && info.wave_size != 32)
-                     : info.stage == SHADER_COMPUTE && (flat || info.wave_size == 64);
+                     : info.stage == SHADER_COMPUTE && (predicate || flat || info.wave_size == 64);
         if (!wanted) {
             free(code);
             continue;
         }
         n.programs++;
         bool ok;
-        if (flat) { // both with two lanes per thread where the program has 64; "two" is the flat one
+        if (predicate) {
+            IrTranslateOptions options = {};
+            options.predicate = true;
+            ok = shader_translate_ir(code, size, info, target, two, &desc_two, &out);
+            if (ok)
+                ok = shader_translate_ir(code, size, info, target, wide, &desc_wide, &out, &options);
+            if (ok && !desc_wide.predicate_backend) {
+                printf("%s: compatibility fallback (not compared)\n", key);
+                n.untranslated++;
+                free(code);
+                continue;
+            }
+        } else if (flat) { // both with two lanes per thread where the program has 64; "two" is the flat one
             IrTranslateOptions flat_options = {}, branchy = {};
             flat_options.flat = IR_FLAT_ALWAYS;
             branchy.flat = IR_FLAT_NEVER;
@@ -1915,7 +1934,7 @@ int lane_diff_command(int argc, char** argv) {
             n.programs--;
             continue; // its waves stay whole
         }
-        if (!ok || (!flat && !split && desc_wide.desc.wave_size != 64)) {
+        if (!ok || (!predicate && !flat && !split && desc_wide.desc.wave_size != 64)) {
             n.untranslated++;
             if (verbose)
                 printf("%s: not translated both ways (%s)\n", key, ok ? "no wave64 translation" : out.error);
@@ -1925,8 +1944,10 @@ int lane_diff_command(int argc, char** argv) {
         program_init(pa, two);
         program_init(pb, wide);
         static Run ra, rb;
-        bool a_ok = run_group(ra, pa, 32, desc_two.desc.numthreads, group, work_limit);
-        bool b_ok = run_group(rb, pb, flat || split ? 32 : 64, desc_wide.desc.numthreads, group, work_limit);
+        u32 wave_a = predicate ? desc_two.desc.wave_size : 32;
+        u32 wave_b = predicate ? desc_wide.desc.wave_size : (flat || split ? 32 : 64);
+        bool a_ok = run_group(ra, pa, wave_a, desc_two.desc.numthreads, group, work_limit);
+        bool b_ok = run_group(rb, pb, wave_b, desc_wide.desc.numthreads, group, work_limit);
         if (!a_ok || !b_ok) {
             bool away = (!a_ok && strcmp(ra.why, "ran away") == 0) || (!b_ok && strcmp(rb.why, "ran away") == 0);
             if (away)
@@ -1981,10 +2002,11 @@ int lane_diff_command(int argc, char** argv) {
     printf("lane-diff: %u %s programs: %u the same (%u stored nothing), %u differ, %u not translated "
            "both ways, %u not run, %u ran away\n",
            n.programs,
-           graphics ? "pixel and vertex"
+           predicate ? "compute backend"
+           : graphics ? "pixel and vertex"
            : flat   ? "compute"
            : split  ? "split"
                     : "wave64 compute",
            n.same, n.nothing_stored, n.different, n.untranslated, n.unrun, n.ran_away);
-    return n.different ? 1 : 0;
+    return n.different || (predicate && n.same == n.nothing_stored) ? 1 : 0;
 }

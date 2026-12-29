@@ -1092,6 +1092,16 @@ bool analyze_lane_writes(Translator& t) {
               find_predecessors(p, a) && forward(t, a) && backward(t, a);
     if (!ok || t.keep_exec_guards)
         memset(t.lane_write, 0, p.count + 1);
+    if (ok && t.plan_predicates && !t.ray_tracing) {
+        // Keep only the symbolic names. Equal nonzero names within a straight-line block
+        // denote the same active set, including after saving and restoring EXEC.
+        t.exec_version = a.chain_before;
+        a.chain_before = nullptr;
+        for (u32 i = 0; i < p.count; i++) {
+            const ExecChain& c = a.chains[t.exec_version[i]];
+            t.exec_version[i] = c.all ? ALL_VERSION : current(c);
+        }
+    }
     if (ok && keep) {
         // The states where blocks start and end aren't needed after.
         free(a.exit);

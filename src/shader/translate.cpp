@@ -3563,6 +3563,7 @@ void translate_release(Translator& t) {
     free(t.live_in);
     free(t.value_live_in);
     free(t.lane_write);
+    free(t.exec_version);
     free(t.lane_read_value);
     exec_nesting_release(t.exec_nesting);
     t.exec_nesting = nullptr;

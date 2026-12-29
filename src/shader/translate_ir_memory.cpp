@@ -244,7 +244,7 @@ static void note_read_only_store(IrTranslator& x, u32 reg, u32 site, bool whole_
     // between stores change the key (and ti_emit_one flushes the cache), so no dedup spans them.
     IrVal key_exec = (x.t.exact && x.t.lanes == 2 && x.subwave_base == IR_NONE)
                          ? write_miss_active(x, true)
-                         : ti_sgpr(x, SRC_EXEC_LO + lane_mask_part(x.t));
+                         : ir_var_definition(x.m, x.sgpr_var[SRC_EXEC_LO + lane_mask_part(x.t)]);
     bool can_cache = !x.element_forced && !x.view_forced && x.guard_join == IR_NO_BLOCK;
     if (can_cache) {
         if (x.write_miss_cache_block != x.block + 1) {
@@ -834,7 +834,7 @@ bool ti_emit_view_region(IrTranslator& x, u32 first, u32 block_end, u32* next) {
     IrVal pre_old[64];
     u32 written_count = 0;
     if (preserve_lazy) {
-        exec_val = ti_sgpr(x, SRC_EXEC_LO + lane_mask_part(t));
+        exec_val = ir_var_definition(x.m, x.sgpr_var[SRC_EXEC_LO + lane_mask_part(t)]);
         u64 c;
         if (ir_const_value(x.m, exec_val, &c))
             preserve_lazy = false;
@@ -875,7 +875,7 @@ bool ti_emit_view_region(IrTranslator& x, u32 first, u32 block_end, u32* next) {
             if (x.lazy_vgpr[r][h].active && x.lazy_vgpr[r][h].exec_val != exec_val)
                 ti_flush_lazy_vgpr(x, r, h);
         }
-        exec_cond = x.ne(exec_val, x.k(0));
+        exec_cond = x.pred.steps ? exec_val : x.nonzero(exec_val);
         save_lazy_state(x, snap);
         for (u32 w = 0; w < written_count; w++) {
             u8 r = written_regs[w];

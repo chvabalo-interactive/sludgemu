@@ -2310,6 +2310,8 @@ struct DxilTally {
     u32 reason_count;
 };
 static DxilTally g_tally;
+static bool g_predicate;
+static u32 g_predicate_runs, g_compat_runs;
 static IrModule* g_ir;
 static DxilLowering* g_lowering;
 static IDxcValidator* g_validator;
@@ -2778,6 +2780,7 @@ static int run_dxil(GpuBench& b, const char* name, const u32* code, u32 size, co
     TranslatedShader t = {};
     IrTranslateOptions options = {};
     options.precise = precise; // the IR folds as the precise lowering computes
+    options.predicate = g_predicate;
     if (!shader_translate_ir(code, size, info, b.target, g_ir, &desc, &t, &options)) {
         if (dispatched && strstr(t.error, "IR: control flow") != nullptr) {
             g_tally.refused++;
@@ -2812,6 +2815,14 @@ static int run_dxil(GpuBench& b, const char* name, const u32* code, u32 size, co
     if (!ran) {
         tally_reason("D3D12", "pipeline creation or the run failed");
         return -1;
+    }
+    if (g_predicate) {
+        if (desc.predicate_backend)
+            g_predicate_runs++;
+        else
+            g_compat_runs++;
+        if (code == k_lane_writes_program)
+            CHECK(desc.predicate_backend);
     }
     return 1;
 }
@@ -4309,6 +4320,9 @@ void test_shader_lanes() {
         return;
     }
     memset(&g_tally, 0, sizeof(g_tally));
+    const char* backend = getenv("SLUDGE_SHADER_BACKEND");
+    g_predicate = backend && !_stricmp(backend, "predicate");
+    g_predicate_runs = g_compat_runs = 0;
     g_ir = ir_create();
     g_lowering = dxil_lowering_create();
     DxcCreateInstanceProc create_validator = dxc_entry(L"dxil.dll");
@@ -4519,6 +4533,11 @@ void test_shader_lanes() {
     }
 
     const DxilTally& t = g_tally;
+    if (g_predicate) {
+        printf("shader lanes: %u predicate dispatches, %u compatibility dispatches\n",
+               g_predicate_runs, g_compat_runs);
+        CHECK(g_predicate_runs != 0);
+    }
     printf("shader lanes: %u programs run on the GPU (waves of %u-%u lanes); DXIL path: %u run, %u match, "
            "%u wrong, %u refused, %u failed\n",
            t.programs, b.target.wave_min, b.target.wave_max, t.ran, t.matched, t.differed, t.refused,

@@ -111,6 +111,7 @@ struct Var {
     IrVal last_value;   // the definition in last_block, newer than any entry in the map for that block
     IrVal unpredicated; // written under the write predicate: the value from before (else IR_NONE)
     bool stands;        // ir_var_unpredicated
+    bool word;
 };
 
 struct ArrayInfo {
@@ -2986,9 +2987,15 @@ void ir_ret(IrModule* m) {
 // -----------------------------------------------------------------------------------------
 
 IrVar ir_var(IrModule* m, IrType type) {
-    Var v = {type, IR_NO_BLOCK, IR_NONE, IR_NONE, false};
+    Var v = {type, IR_NO_BLOCK, IR_NONE, IR_NONE, false, false};
     m->vars.push(v);
     return m->vars.count - 1;
+}
+
+IrVar ir_word_var(IrModule* m, IrType storage) {
+    IrVar var = ir_var(m, storage);
+    m->vars[var].word = storage != IR_I32;
+    return var;
 }
 
 static IrVal get_def(const IrModule* m, IrVar var, IrBlock block) {
@@ -3174,6 +3181,12 @@ void ir_var_write(IrModule* m, IrVar var, IrVal value) {
         return;
     }
     value = resolve_compress(m, value);
+    if (m->vars[var].word && ir_type(m, value) == IR_I32) {
+        if (m->vars[var].type == IR_I1)
+            value = ir_icmp(m, IR_ICMP_NE, value, ir_const_i32(m, 0));
+        else if (m->vars[var].type == IR_F32)
+            value = ir_cast(m, IR_BITCAST, IR_F32, value);
+    }
     if (ir_type(m, value) != m->vars[var].type) {
         set_error(m, "variable %u of type %u written with type %u", var, m->vars[var].type,
                   ir_type(m, value));
@@ -3215,7 +3228,7 @@ IrVal ir_write_predicate(const IrModule* m) {
     return m->write_predicate;
 }
 
-IrVal ir_var_read(IrModule* m, IrVar var) {
+IrVal ir_var_definition(IrModule* m, IrVar var) {
     if (var >= m->vars.count) {
         set_error(m, "read of unknown variable %u", var);
         return ir_undef(m, IR_I32);
@@ -3225,6 +3238,15 @@ IrVal ir_var_read(IrModule* m, IrVar var) {
         return ir_undef(m, m->vars[var].type);
     }
     return read_var(m, var, m->current);
+}
+
+IrVal ir_var_read(IrModule* m, IrVar var) {
+    IrVal value = ir_var_definition(m, var);
+    if (var >= m->vars.count || !m->vars[var].word)
+        return value;
+    if (m->vars[var].type == IR_I1)
+        return ir_select(m, value, ir_const_i32(m, ~0u), ir_const_i32(m, 0));
+    return ir_cast(m, IR_BITCAST, IR_I32, value);
 }
 
 void ir_seal(IrModule* m, IrBlock block) {

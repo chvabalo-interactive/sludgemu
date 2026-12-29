@@ -423,6 +423,8 @@ struct Translator {
     // instruction being emitted. keep_exec_guards turns the analysis off; lane_check_failed: emission
     // found an instruction the analysis modelled wrongly (translation starts over without it).
     u8* lane_write;
+    bool plan_predicates;
+    u32* exec_version; // symbolic EXEC before each instruction, zero where unknown
     bool keep_exec_guards;
     bool write_all_lanes;
     bool lane_check_failed;

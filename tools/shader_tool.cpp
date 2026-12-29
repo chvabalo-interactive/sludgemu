@@ -72,7 +72,7 @@
 static ShaderTarget g_target = {32, 32, true, true, true};
 
 int dxil_all_command(int argc, char** argv, const ShaderTarget& target); // shader_tool_dxil.cpp
-int lane_diff_command(int argc, char** argv);                            // shader_tool_lanes.cpp
+int lane_diff_command(int argc, char** argv, const ShaderTarget& target); // shader_tool_lanes.cpp
 int ir_stats_command(int argc, char** argv, const ShaderTarget& target); // shader_tool_irstats.cpp
 
 static u8* read_file(const char* path, u32* size) {
@@ -1462,7 +1462,7 @@ int main(int argc, char** argv) {
     if (argc >= 4 && strcmp(argv[1], "ir-dump") == 0)
         return ir_dump_one(argv[2], argv[3], argc >= 5 && strcmp(argv[4], "--stub-memory") == 0);
     if (argc >= 3 && strcmp(argv[1], "lane-diff") == 0)
-        return lane_diff_command(argc, argv);
+        return lane_diff_command(argc, argv, g_target);
     if (argc >= 3 && strcmp(argv[1], "dxil-all") == 0)
         return dxil_all_command(argc, argv, g_target);
     if (argc >= 3 && strcmp(argv[1], "ir-stats") == 0)
@@ -1472,8 +1472,8 @@ int main(int argc, char** argv) {
             "translate <dir> <pipeline> <vs|ps> | translate-all <dir> <out> | retranslate <dir> <out> | "
             "pipelines <dir> | ir-all <dir> [-v] [-o <csv>] [--stage cs|ms] | ir-dump <dir> <key> "
             "[--stub-memory] | "
-            "ir-gpu <dir> [-v] | dxil-all <dir> [out] [--stages cvpm] [--dxc] [--pso] [-r <runs>] [-v] | "
-            "ir-stats <dir> [-o <csv>] [-l] [-b | -f] [key ...] | lane-diff <dir> [-v] [--key <k>] "
+            "ir-gpu <dir> [-v] | dxil-all <dir> [out] [--predicate] [--stages cvpm] [--dxc] [--pso] [-r <runs>] [-v] | "
+            "ir-stats <dir> [-o <csv>] [-l] [-b | -f] [key ...] | lane-diff <dir> [--predicate] [-v] [--key <k>] "
             "[--group x y z] [--flat] [--work <n>]\n");
     return 1;
 }

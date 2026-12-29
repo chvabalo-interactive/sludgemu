@@ -21,6 +21,7 @@ set(SLUDGE_SHADER_SOURCES
     shader/translate_ir.h
     shader/translate_ir_internal.h
     shader/translate_ir.cpp
+    shader/predicate.cpp
     shader/translate_ir_alu.cpp
     shader/translate_ir_memory.cpp
     shader/translate_ir_mesh.cpp

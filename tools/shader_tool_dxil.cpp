@@ -804,6 +804,7 @@ struct DxilAllOptions {
     u32 stages; // by ShaderStage bit
     u32 pairs;  // graphics pipelines --pso samples
     bool dxc;
+    bool predicate;
     u8 pso; // PSO_* bits
     u32 runs;
     bool verbose;
@@ -1205,8 +1206,12 @@ static int dxil_all(const char* sources, const DxilAllOptions& o, const ShaderTa
         r.front_ms = r.lower_ms = 1e30;
         for (u32 run = 0; run < o.runs; run++) {
             f64 t0 = milliseconds_now();
-            r.translated = shader_translate_ir(bin, size, info, target, ir, &desc, &out);
+            IrTranslateOptions options = {};
+            options.predicate = o.predicate;
+            r.translated = shader_translate_ir(bin, size, info, target, ir, &desc, &out, &options);
             f64 t1 = milliseconds_now();
+            if (!run && o.predicate && o.verbose && r.translated)
+                printf("%s: %s\n", key, desc.predicate_backend ? "predicate" : "compatibility");
             if (t1 - t0 < r.front_ms)
                 r.front_ms = t1 - t0;
             if (!r.translated)
@@ -1454,7 +1459,9 @@ int dxil_all_command(int argc, char** argv, const ShaderTarget& target) {
     o.pairs = 200;
     const char* sources = argc >= 3 ? argv[2] : nullptr;
     for (int i = 3; i < argc; i++) {
-        if (!strcmp(argv[i], "--dxc"))
+        if (!strcmp(argv[i], "--predicate"))
+            o.predicate = true;
+        else if (!strcmp(argv[i], "--dxc"))
             o.dxc = true;
         else if (!strcmp(argv[i], "--pso"))
             o.pso = PSO_OURS | PSO_DXC;
@@ -1484,7 +1491,7 @@ int dxil_all_command(int argc, char** argv, const ShaderTarget& target) {
     }
     if (!sources || !o.runs) {
         fprintf(stderr,
-                "usage: shader_tool dxil-all <dir|@list>[;...] [out dir] [--stages cvpm] [--dxc] [--pso | "
+                "usage: shader_tool dxil-all <dir|@list>[;...] [out dir] [--predicate] [--stages cvpm] [--dxc] [--pso | "
                 "--pso-ours | --pso-dxc] [-r <runs>] [-v]\n");
         return 1;
     }

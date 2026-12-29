@@ -558,8 +558,9 @@ static const u32 k_offset_in_quads[] = {
 
 static bool translate_with(IrModule* ir, const u32* code, u32 size, const ShaderInfo& info, bool stub_memory,
                            IrShaderDesc* desc, TranslatedShader* out, Text* dump, bool precise = false,
-                           ShaderTarget target = {32, 32}) {
+                           ShaderTarget target = {32, 32}, bool predicate = false) {
     IrTranslateOptions options = {};
+    options.predicate = predicate;
     options.stub_memory = stub_memory;
     options.precise = precise;
     bool ok = shader_translate_ir(code, size, info, target, ir, desc, out, &options);
@@ -1671,6 +1672,11 @@ static void test_write_miss_hoist_and_dedup(IrModule* ir, IrShaderDesc& desc, Tr
     // path every read-write store pays for.
     CHECK(dxop_behind_branch(ir, DXOP_WaveAnyTrue, DXOP_WavePrefixBitCount));
     check_dxil("write_miss_exec_lo_zero_native_w64");
+    CHECK(translate_with(ir, k_exec_lo_zero_two_stores, sizeof(k_exec_lo_zero_two_stores), w64, false,
+                         &desc, &out, &dump, false, w64_target, true));
+    CHECK(desc.predicate_backend && count(dump, "atomicCompareExchange") == 3 &&
+          count(dump, "atomicBinOp") == 1 + 2 * 3 && out.uses_miss_record);
+    check_dxil("write_miss_predicate_native_w64");
 
     if (validator)
         validator->Release();

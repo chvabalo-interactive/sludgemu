@@ -1667,7 +1667,15 @@ static IrVal finite(IrTranslator& x, IrVal v) {
 static void emit_compare_result(IrTranslator& x, const RdnaInst& in, IrVal condition) {
     bool cmpx = strstr(rdna_op_name(in.op), "_cmpx_") != nullptr;
     IrVal m = x.mask_of(x.land(lanes_enabled(x), condition));
-    if (cmpx && native_wave64(x.t)) {
+    if (cmpx && x.pred.steps && x.t.lanes == 1 && !in.has_dpp && !in.has_sdwa) {
+        // m = EXEC & comparison. Under m every pending definition made under the
+        // parent is still usable. Other readers merge against the saved predicate.
+        x.pred.parent = ti_exec_cond(x);
+        ir_var_write(x.m, x.sgpr_var[SRC_EXEC_LO], m);
+        if (native_wave64(x.t))
+            ir_var_write(x.m, x.sgpr_var[SRC_EXEC_HI], m);
+        x.pred.child = ti_exec_cond(x);
+    } else if (cmpx && native_wave64(x.t)) {
         ti_flush_lazy_vgprs(x);
         ir_var_write(x.m, x.sgpr_var[SRC_EXEC_LO], m);
         ir_var_write(x.m, x.sgpr_var[SRC_EXEC_HI], m);

@@ -21,13 +21,19 @@ static u32 exec_part_for_half(const Translator& t, u32 h) {
     return t.lanes == 2 ? (h & 1u) : lane_mask_part(t);
 }
 
+static IrVal merge_vgpr(IrTranslator& x, u32 reg, IrVal pred, IrVal value, IrVal old) {
+    if (x.pred.floating[reg])
+        return x.as_u(x.sel(pred, x.as_f(value), x.as_f(old)));
+    return x.sel(pred, value, old);
+}
+
 void ti_flush_lazy_vgpr(IrTranslator& x, u32 r, u32 h) {
     TiLazyVgpr& l = x.lazy_vgpr[r][h];
     if (!l.active)
         return;
     l.active = false;
     if (l.new_val != l.old_val)
-        write_var(x, x.vgpr_var[r][h], x.sel(l.exec_cond, l.new_val, l.old_val));
+        write_var(x, x.vgpr_var[r][h], merge_vgpr(x, r, l.exec_cond, l.new_val, l.old_val));
 }
 
 void ti_flush_lazy_vgprs(IrTranslator& x) {
@@ -49,8 +55,9 @@ IrVal ti_vgpr_half(IrTranslator& x, u32 reg, u32 half) {
     u32 h = x.t.lanes == 2 ? (half & 1u) : 0u;
     TiLazyVgpr& l = x.lazy_vgpr[r][h];
     if (l.active) {
-        IrVal cur_exec = ti_sgpr(x, SRC_EXEC_LO + exec_part_for_half(x.t, h));
-        if (x.lazy_vgpr_ok && l.exec_val == cur_exec)
+        IrVal cur_exec = ir_var_definition(x.m, x.sgpr_var[SRC_EXEC_LO + exec_part_for_half(x.t, h)]);
+        bool subset = cur_exec == x.pred.child && l.exec_val == x.pred.parent;
+        if (x.lazy_vgpr_ok && (l.exec_val == cur_exec || subset))
             return l.new_val;
         ti_flush_lazy_vgpr(x, r, h);
     }
@@ -70,7 +77,8 @@ bool ti_sgpr_is_mask(IrTranslator& x, u32 reg) {
 }
 
 IrVal ti_exec_cond(IrTranslator& x) {
-    return x.ne(ti_sgpr(x, SRC_EXEC_LO + lane_mask_part(x.t)), x.k(0));
+    IrVal value = ir_var_definition(x.m, x.sgpr_var[SRC_EXEC_LO + lane_mask_part(x.t)]);
+    return x.pred.steps ? value : x.nonzero(value);
 }
 
 // --- wave operations ---------------------------------------------------------------------------------
@@ -562,7 +570,7 @@ void ti_write_vgpr(IrTranslator& x, const RdnaInst& in, u32 reg, IrVal value) {
             write_var(x, var, value);
         return;
     }
-    if (x.guard_join != IR_NO_BLOCK) {
+    if (x.pred.active || x.guard_join != IR_NO_BLOCK) {
         l.active = false;
         IrVal cur = ir_var_read(x.m, var);
         if (value != cur)
@@ -570,7 +578,7 @@ void ti_write_vgpr(IrTranslator& x, const RdnaInst& in, u32 reg, IrVal value) {
         return;
     }
     if (x.lazy_vgpr_ok && !t.dpp_has_mask && !in.has_sdwa) {
-        IrVal exec_val = ti_sgpr(x, SRC_EXEC_LO + lane_mask_part(t));
+        IrVal exec_val = ir_var_definition(x.m, x.sgpr_var[SRC_EXEC_LO + lane_mask_part(t)]);
         u64 c;
         if (!ir_const_value(x.m, exec_val, &c)) {
             if (l.active && l.exec_val == exec_val) {
@@ -587,7 +595,7 @@ void ti_write_vgpr(IrTranslator& x, const RdnaInst& in, u32 reg, IrVal value) {
                 return;
             l.old_val = old;
             l.exec_val = exec_val;
-            l.exec_cond = x.ne(exec_val, x.k(0));
+            l.exec_cond = x.pred.steps ? exec_val : x.nonzero(exec_val);
             l.new_val = value;
             l.active = true;
             if (!l.in_list) {
@@ -605,7 +613,7 @@ void ti_write_vgpr(IrTranslator& x, const RdnaInst& in, u32 reg, IrVal value) {
     IrVal cond = ti_exec_cond(x);
     if (t.dpp_has_mask)
         cond = x.land(cond, x.dpp_enable);
-    write_var(x, var, x.sel(cond, value, old));
+    write_var(x, var, merge_vgpr(x, r, cond, value, old));
 }
 
 void ti_write_mask64(IrTranslator& x, const RdnaOperand& dst, IrVal value) {
@@ -1170,7 +1178,7 @@ static bool inst_writes_exec(const RdnaInst& in) {
            in.op == OP_S_QUADMASK_B64;
 }
 
-static bool is_pure_lane_local_valu(const RdnaInst& in) {
+bool ti_local_valu(const RdnaInst& in) {
     if (in.has_dpp || in.has_sdwa || inst_writes_exec(in))
         return false;
     RdnaEncoding base = rdna_op_encoding(in.op);
@@ -1236,12 +1244,16 @@ void ti_emit_one(IrTranslator& x, u32 i) {
     t.lane_written = 0;
     x.scc_live = x.scc_live_after[i] != 0;
     bool lazy_ok = (x.guard_join == IR_NO_BLOCK) &&
-                   (is_pure_lane_local_valu(in) || is_lazy_safe_mem_read(in) || is_cmpx(in));
+                   (ti_local_valu(in) || is_lazy_safe_mem_read(in) || is_cmpx(in));
     bool keep_lazy = lazy_ok || ((x.guard_join == IR_NO_BLOCK) && is_scalar_non_exec(in));
     if (!keep_lazy)
         ti_flush_lazy_vgprs(x);
     x.lazy_vgpr_ok = lazy_ok;
-    if (!t.exact || whole_wave(t, in))
+    if (x.pred.in_region) {
+        t.in_lane_op = true;
+        ti_emit_instruction(x, in);
+        t.in_lane_op = false;
+    } else if (!t.exact || whole_wave(t, in))
         ti_emit_instruction(x, in);
     else
         emit_lanes(x, in);
@@ -1249,7 +1261,7 @@ void ti_emit_one(IrTranslator& x, u32 i) {
         x.write_miss_cache_count = 0; // EXEC changed: no (descriptor, active) dedup may span it
     x.lazy_vgpr_ok = false;
     t.write_all_lanes = false;
-    if (x.guard_join != IR_NO_BLOCK) {
+    if (x.guard_join != IR_NO_BLOCK && !x.pred.in_region) {
         translator_fail(t, "IR: %s at 0x%x left a guard open", rdna_op_name(in.op), in.offset);
         return;
     }
@@ -1648,8 +1660,23 @@ static void emit_jump(IrTranslator& x, u32 b) {
         edge_done(x, taken);
         return;
     }
-    // A conditional jump at the program's last instruction falls through to the end (other < 0).
-    IrVal cond = branch_taken(x, last);
+    // A paired thread enters if either of its guest lanes is active. The body then
+    // selects or branches separately for each half; neither can observe the other.
+    IrVal cond;
+    if (x.pred.steps && x.pred.steps[blk.end - 1].skip &&
+        !join_conversions(x, taken, false) && !join_conversions(x, other, false)) {
+        cond = ti_exec_cond(x);
+        if (x.t.lanes == 2)
+            cond = x.lor(cond, ir_var_definition(x.m, x.sgpr_var[SRC_EXEC_HI]));
+        if (last.op == OP_S_CBRANCH_EXECZ)
+            cond = x.lnot(cond);
+    } else {
+        if (x.pred.steps && x.pred.steps[blk.end - 1].skip) {
+            s32 arm = last.op == OP_S_CBRANCH_EXECZ ? other : taken;
+            x.pred.steps[p.blocks[arm].first].arm = false;
+        }
+        cond = branch_taken(x, last);
+    }
     bool skip_cap = false;
     if (x.break_at_cap) {
         bool cap_taken = capped_back_edge(x, b, taken);
@@ -2773,7 +2800,7 @@ static void emit_prologue(IrTranslator& x) {
 
 // --- the module's description ------------------------------------------------------------------------
 
-static bool is_wave_op(u32 opcode) {
+bool ti_wave_op(u32 opcode) {
     return (opcode >= DXOP_WaveIsFirstLane && opcode <= DXOP_QuadOp) || opcode == DXOP_WaveAllBitCount ||
            opcode == DXOP_WavePrefixBitCount || opcode == DXOP_WaveMatch ||
            opcode == DXOP_WaveMultiPrefixOp || opcode == DXOP_WaveMultiPrefixBitCount ||
@@ -2874,7 +2901,7 @@ static bool module_flags(const IrModule* m, bool raw_buffers, u64* out, bool* re
                 }
                 break;
             default:
-                if (is_wave_op(in.aux))
+                if (ti_wave_op(in.aux))
                     flags |= DXIL_FLAG_WAVE_OPS;
                 break;
             }
@@ -3010,13 +3037,26 @@ static bool build(IrTranslator& x) {
         return false;
     }
 
-    // Variables, then the blocks: the prologue first (the IR's entry), one per reached program block.
-    for (u32 r = 0; r < 128; r++)
-        x.sgpr_var[r] = ir_var(m, IR_I32);
+    x.edges_expected[0] = 1; // from the prologue
+    for (u32 i = 0; i < reached; i++) {
+        const Block& blk = p.blocks[rpo[i]];
+        if (blk.next[0] >= 0)
+            x.edges_expected[blk.next[0]]++;
+        if (blk.next[1] >= 0 && blk.next[1] != blk.next[0])
+            x.edges_expected[blk.next[1]]++;
+    }
+    bool predicate = x.desc->predicate_backend && t.exact && cfg_reducible && !t.ray_tracing &&
+                     !t.keep_exec_guards && x.flat_choice != IR_FLAT_ALWAYS &&
+                     predicate_plan(x, rpo, reached);
+    x.desc->predicate_backend = predicate;
+    for (u32 r = 0; r < 128; r++) {
+        bool exec = r == SRC_EXEC_LO || (!t.wave32 && r == SRC_EXEC_HI);
+        x.sgpr_var[r] = predicate && exec ? ir_word_var(m, IR_I1) : ir_var(m, IR_I32);
+    }
     x.scc_var = ir_var(m, IR_I1);
     for (u32 r = 0; r < 256; r++)
         for (u32 h = 0; h < t.lanes; h++)
-            x.vgpr_var[r][h] = ir_var(m, IR_I32);
+            x.vgpr_var[r][h] = x.pred.floating[r] ? ir_word_var(m, IR_F32) : ir_var(m, IR_I32);
     for (u32 slot = 0; slot < t.spill_vgpr_count; slot++)
         for (u32 lane = 0; lane < 64; lane++)
             if (t.spill_lanes[slot] & (1ull << lane))
@@ -3104,15 +3144,6 @@ static bool build(IrTranslator& x) {
             if (!flat || i == 0 || flat[i].header)
                 x.block_ir[rpo[i]] = ir_block(m);
     }
-    x.edges_expected[0] = 1; // from the prologue
-    for (u32 i = 0; i < reached; i++) {
-        const Block& blk = p.blocks[rpo[i]];
-        if (blk.next[0] >= 0)
-            x.edges_expected[blk.next[0]]++;
-        if (blk.next[1] >= 0 && blk.next[1] != blk.next[0])
-            x.edges_expected[blk.next[1]]++;
-    }
-
     ir_set_block(m, prologue);
     ir_seal(m, prologue);
     if (!x.float_mode_const)
@@ -3188,9 +3219,21 @@ static bool build(IrTranslator& x) {
                 if (!x.rt_feeds[query])
                     continue;
             }
-            emit_block_body(x, b);
-            if (!t.failed)
-                emit_jump(x, b);
+            if (predicate) {
+                u32 first_new = ir_block_count(m);
+                predicate_emit_block(x, b);
+                if (!t.failed)
+                    emit_jump(x, b);
+                if (x.pred.steps[p.blocks[b].first].arm) {
+                    predicate_check_convergence(x, x.block_ir[b]);
+                    for (u32 j = first_new; j < ir_block_count(m); j++)
+                        predicate_check_convergence(x, j);
+                }
+            } else {
+                emit_block_body(x, b);
+                if (!t.failed)
+                    emit_jump(x, b);
+            }
         }
     }
     free(rpo);
@@ -3239,6 +3282,8 @@ static bool translate_ir_once(const void* code, u32 size, const ShaderInfo& info
     }
     x->m = ir;
     x->desc = desc;
+    desc->predicate_backend = options.predicate && info.stage == SHADER_COMPUTE;
+    x->t.plan_predicates = desc->predicate_backend;
     x->exit_block = IR_NO_BLOCK;
     x->capped_block = IR_NO_BLOCK;
     x->guard_join = IR_NO_BLOCK;
@@ -3281,6 +3326,7 @@ static bool translate_ir_once(const void* code, u32 size, const ShaderInfo& info
     }
     *recheck = x->t.lane_check_failed;
     translate_release(x->t);
+    free(x->pred.steps);
     free(x->block_ir);
     free(x->edges_expected);
     free(x->edges_emitted);
@@ -3318,6 +3364,10 @@ bool shader_translate_ir(const void* code, u32 size, const ShaderInfo& info, con
     for (;;) {
         ok = translate_ir_once(code, size, info, target, ir, desc, out, choice, keep_exec_guards, &recheck,
                                &too_big);
+        if (choice.predicate && (!ok || recheck || too_big)) {
+            choice.predicate = false;
+            continue;
+        }
         // The lane analysis is only an optimization: where emission disagrees with it, do without.
         if (recheck && !keep_exec_guards) {
             keep_exec_guards = true;

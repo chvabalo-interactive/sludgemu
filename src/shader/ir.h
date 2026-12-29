@@ -227,6 +227,9 @@ void ir_ret(IrModule* m);
 // --- variables (SSA construction) ------------------------------------------------------------------------
 
 IrVar ir_var(IrModule* m, IrType type);
+// A register with a word interface but typed SSA definitions and phis. IR_I1 represents
+// a broadcast mask (only 0 and ~0 are valid writes); IR_F32 preserves the word's bits.
+IrVar ir_word_var(IrModule* m, IrType storage);
 void ir_var_write(IrModule* m, IrVar var, IrVal value);
 // While a predicate (i1) is set, writes stand for code that runs only where it holds, emitted
 // unconditionally: reads see them, and when the predicate changes, each variable written under it takes
@@ -239,6 +242,8 @@ IrVal ir_write_predicate(const IrModule* m);
 void ir_var_unpredicated(IrModule* m, IrVar var);
 // The variable's value at the current position; undef if it was never written on some path.
 IrVal ir_var_read(IrModule* m, IrVar var);
+// The definition itself, before converting a word register back to bits.
+IrVal ir_var_definition(IrModule* m, IrVar var);
 
 // --- instructions ----------------------------------------------------------------------------------------
 //

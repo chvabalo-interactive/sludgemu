@@ -35,6 +35,7 @@ struct IrShaderDesc {
     // ir_optimize, for reports.
     u32 insts_built;
     u32 insts_final;
+    bool predicate_backend;
 };
 
 enum IrFlatChoice : u8 {
@@ -61,6 +62,8 @@ struct IrTranslateOptions {
     // Keep every wave64 program's waves whole, two lanes per thread on desktop waves of 32, where they
     // could be split (see waves_split), so that tools can compare the two.
     bool whole_waves;
+    // Opt into the predicate SSA compute front end. Check desc.predicate_backend for fallback.
+    bool predicate;
 };
 
 // Translates `code` to `ir` (reset first, optimized on success) and `desc`. `out` gets what the pipeline

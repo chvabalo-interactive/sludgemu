@@ -91,8 +91,8 @@ struct TiWaveEntry {
 
 struct TiLazyVgpr {
     IrVal old_val;   // committed vgpr_var value before deferred writes
-    IrVal exec_val;  // SSA IrVal of ti_sgpr(x, SRC_EXEC_LO + part) under which new_val was written
-    IrVal exec_cond; // cached i1 (exec_val != 0)
+    IrVal exec_val;  // current EXEC definition (i1 in predicate SSA, broadcast word otherwise)
+    IrVal exec_cond; // active predicate
     IrVal new_val;   // latest unmasked value written for active lanes
     bool active;
     bool in_list;
@@ -108,6 +108,18 @@ struct TiFeed {
     IrVar active, phase, was_triangle, t_before, triangle, results[4], fed_results[4], base[2], ray[9], tlas;
 };
 
+struct PredicateStep {
+    u32 end; // exclusive end of a lane-local region, zero at other instructions
+    bool local, skip, arm;
+};
+
+struct PredicatePlan {
+    PredicateStep* steps;
+    bool floating[256];
+    bool in_region, active;
+    IrVal parent, child; // a proven narrowing by CMPX, local to the current block
+};
+
 struct IrTranslator {
     // The analyses and the emission state shared with the HLSL emitter: tags before the instruction being
     // emitted (t.tags), the half (t.half), whether it is a per-lane instruction (t.in_lane_op), the lane
@@ -116,6 +128,7 @@ struct IrTranslator {
     Translator t;
     IrModule* m;
     IrShaderDesc* desc;
+    PredicatePlan pred;
 
     // Register variables.
     IrVar sgpr_var[128];
@@ -402,6 +415,11 @@ struct IrTranslator {
 
 // One instruction (both halves are the caller's business: see emit_lanes). Dispatches by encoding.
 bool ti_emit_instruction(IrTranslator& x, const RdnaInst& in);
+bool ti_local_valu(const RdnaInst& in);
+bool ti_wave_op(u32 opcode);
+void predicate_check_convergence(IrTranslator& x, IrBlock block);
+bool predicate_plan(IrTranslator& x, const u32* rpo, u32 reached);
+void predicate_emit_block(IrTranslator& x, u32 b);
 // Lifted ray queries (translate_ir_rt.cpp). ti_rt_redirect: before block order is decided, each lifted
 // region's header jumps straight to its exit (the rest of the region is left out), but for fed regions,
 // which keep their code (x.rt_feeds). ti_rt_prologue: the
