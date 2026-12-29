@@ -102,8 +102,8 @@ void depth_twin_formats(DXGI_FORMAT depth, bool steps, DXGI_FORMAT* plane, DXGI_
 // twin is drawn into it).
 bool depth_twin_plane_copies(DXGI_FORMAT depth);
 
-// The buffer a depth-stencil texture's planes are copied through: its stencil plane's subresources, then its
-// depth plane twin's, then (where the depth plane doesn't copy to its twin as it is) its depth plane's, as
+// The buffer holds the stencil plane's subresources. Only when depth needs conversion does it also
+// hold the depth plane twin's subresources and then the depth plane's, as
 // copies lay them out (subresource i is mip + slice * mips). Textures of more subresources get no twins.
 #define DEPTH_TWIN_THROUGH_MAX 64
 struct DepthTwinThrough {

@@ -264,18 +264,23 @@ bool depth_twin_through_layout(ID3D12Device* device, const D3D12_RESOURCE_DESC& 
     u32 count = (u32)depth.MipLevels * depth.DepthOrArraySize;
     if (!count || count > DEPTH_TWIN_THROUGH_MAX)
         return false;
-    u64 stencil_bytes = 0, plane_bytes = 0;
+    u64 stencil_bytes = 0;
     // The stencil plane's subresources follow the depth plane's.
     device->GetCopyableFootprints(&depth, count, count, 0, out->stencil, nullptr, nullptr, &stencil_bytes);
-    u64 base = (stencil_bytes + D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1) &
-               ~(u64)(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1);
-    device->GetCopyableFootprints(&plane, 0, count, base, out->plane, nullptr, nullptr, &plane_bytes);
-    if (stencil_bytes == UINT64_MAX || plane_bytes == UINT64_MAX)
+    if (stencil_bytes == UINT64_MAX)
         return false;
-    u64 size = base + plane_bytes;
+    // D32S8 copies depth directly between textures. Only stencil uses the buffer.
+    u64 size = stencil_bytes;
     if (!depth_twin_plane_copies(depth.Format)) {
+        constexpr u64 alignment = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
+        u64 plane_bytes = 0;
+        u64 base = ALIGN_UP(size, alignment);
+        device->GetCopyableFootprints(&plane, 0, count, base, out->plane, nullptr, nullptr, &plane_bytes);
+        if (plane_bytes == UINT64_MAX)
+            return false;
+        size = base + plane_bytes;
         u64 depth_bytes = 0;
-        base = (size + D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1) & ~(u64)(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1);
+        base = ALIGN_UP(size, alignment);
         device->GetCopyableFootprints(&depth, 0, count, base, out->depth, nullptr, nullptr, &depth_bytes);
         if (depth_bytes == UINT64_MAX)
             return false;

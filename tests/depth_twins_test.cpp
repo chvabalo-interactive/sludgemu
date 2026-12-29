@@ -290,6 +290,13 @@ static void run_round(TwinGpu& g, DXGI_FORMAT typeless) {
         make_texture(g, depth_twin_format(typeless), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                      D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS);
     D3D12_RESOURCE_DESC desc = depth ? depth->GetDesc() : D3D12_RESOURCE_DESC{};
+    if (stencil && depth && twin) {
+        DepthTwinThrough through = {};
+        CHECK(depth_twin_through_layout(g.device, desc, twin->GetDesc(), &through));
+        u64 bytes = 0;
+        g.device->GetCopyableFootprints(&desc, SUBRESOURCES, SUBRESOURCES, 0, nullptr, nullptr, nullptr, &bytes);
+        CHECK(through.count == SUBRESOURCES && through.size == bytes && bytes != UINT64_MAX);
+    }
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprints[SUBRESOURCES];
     u64 total = 0;
     if (depth)
