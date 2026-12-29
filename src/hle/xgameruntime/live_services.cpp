@@ -182,6 +182,11 @@ Json answer(const std::string& method, std::string_view service, std::string_vie
         if ((path.ends_with("/activities") && (method == "PUT" || method == "DELETE")) ||
             (post && path.ends_with("/recentplayers")))
             return Json::object();
+    } else if (service == "sessiondirectory") {
+        // Searches for sessions and for friends' activities: there is nobody to play with.
+        if ((post && (path == "/handles/query" || path.ends_with("/batch"))) ||
+            (get && path.ends_with("/sessions")))
+            return {{"results", Json::array()}};
     } else if (service == "client-strings") {
         // Text only this player will read.
         Json strings = list("stringsToVerify");
@@ -196,21 +201,23 @@ Json answer(const std::string& method, std::string_view service, std::string_vie
 }
 } // namespace
 
-u32 live_request(const std::string& method, const std::string& url, const std::string& body,
-                 std::string& response) {
+u32 live_request(const LiveRequest& request, LiveResponse& response) {
+    const auto& [method, url, body, if_match, if_none_match, range] = request;
     if (url.starts_with("https://achievements."))
         return achievement_request(method.c_str(), url.c_str(), (const u8*)body.data(), body.size(),
-                                   response);
+                                   response.body);
     std::string_view rest = url;
     rest.remove_prefix(sizeof("https://") - 1);
     usize slash = rest.find('/');
     std::string_view service = rest.substr(0, rest.find('.'));
     std::string_view path = slash == rest.npos ? "/" : rest.substr(slash);
+    if (service == "titlestorage")
+        return title_storage_request(request, path, response);
     path = path.substr(0, path.find('?'));
-    Json request = Json::parse(body, nullptr, false);
-    Json result = rest.substr(0, slash).ends_with(".playfabapi.com") ? playfab(path, request)
-                                                                     : answer(method, service, path, request);
-    response = result.is_null() ? "{}" : result.dump(-1, ' ', false, Json::error_handler_t::replace);
+    Json json = Json::parse(body, nullptr, false);
+    Json result = rest.substr(0, slash).ends_with(".playfabapi.com") ? playfab(path, json)
+                                                                     : answer(method, service, path, json);
+    response.body = result.is_null() ? "{}" : result.dump(-1, ' ', false, Json::error_handler_t::replace);
     return result.is_null() ? 404 : 200;
 }
 

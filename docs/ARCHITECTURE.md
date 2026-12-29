@@ -132,7 +132,7 @@ blocks are implemented natively on the Windows thread pool.
 
 Xbox Live and PlayFab are reached over WinHTTP, whichever HTTP library a title links. Without native
 sign-in, `live_http` points those connections at a loopback server in this process and `live_services`
-answers them, so WinHTTP's callbacks and WebSockets stay the real ones. No credentials are issued:
+answers them (`title_storage` for the blobs titles keep there), so WinHTTP's callbacks and WebSockets stay the real ones. No credentials are issued:
 these requests get a placeholder token, and any other URL is refused one.
 
 ## Dependencies

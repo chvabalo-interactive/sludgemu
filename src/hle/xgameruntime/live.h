@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <string_view>
 
 #include "common/types.h"
 
@@ -15,8 +16,22 @@ bool live_url(const wchar_t* url);
 // A WinHTTP request handle that goes to the local service.
 bool live_is_local_request(void* request);
 
-// Answers one request; `url` is absolute, as the title made it. Returns the HTTP status.
-u32 live_request(const std::string& method, const std::string& url, const std::string& body,
-                 std::string& response);
+struct LiveRequest {
+    std::string method;
+    std::string url; // absolute, as the title made it
+    std::string body;
+    std::string if_match, if_none_match, range; // headers, empty if absent
+};
+
+struct LiveResponse {
+    std::string body;
+    std::string type = "application/json";
+    std::string headers; // more of them, each with its line end
+};
+
+// Answers one request. Returns the HTTP status.
+u32 live_request(const LiveRequest& request, LiveResponse& response);
+// titlestorage.xboxlive.com's part of it (title_storage.cpp); `target` is the URL's path and query.
+u32 title_storage_request(const LiveRequest& request, std::string_view target, LiveResponse& response);
 // Answers one message of the real-time activity connection; empty when there is nothing to say.
 std::string live_activity_message(const std::string& message);

@@ -79,6 +79,10 @@ keyboard nor a mouse. With `--kbm` the title gets both as such, and the
 keyboard no longer plays the controller: use it with titles that support
 keyboard or mouse on the console. Controllers keep working.
 
+The console's message and error dialogs open as Windows dialogs, answered with the
+keyboard, the mouse or a controller (A, B, left and right). The title gets no input
+until then.
+
 When a title opens the console's on-screen keyboard, sludgemu shows a text box:
 type, then press Enter to accept or Esc to cancel. This needs `--kbm` too.
 
@@ -137,9 +141,10 @@ Without native sign-in, a title's requests to `*.xboxlive.com` and `*.playfabapi
 answered by a service inside sludgemu and never leave the PC. It serves the original local
 player, or the launcher's connected Xbox profile under its own gamertag and XUID. It covers
 the profile, presence, privileges, privacy, achievements, text checks, the real-time
-activity connection and the PlayFab login, for a player with no friends. Multiplayer
-sessions, invites, leaderboards, saved statistics and title storage aren't there: titles
-get an error for them, and the log names each one (`live`). Requests to a publisher's own
+activity connection and the PlayFab login, for a player with no friends. Searches for
+multiplayer sessions find none, and title storage is kept in `title_storage` in the title's
+data folder. Joining sessions, invites, leaderboards and saved statistics aren't there:
+titles get an error for them, and the log names each one (`live`). Requests to a publisher's own
 servers are not touched and get no Xbox token.
 
 Offline here means no Xbox service session, not a network firewall. Games see

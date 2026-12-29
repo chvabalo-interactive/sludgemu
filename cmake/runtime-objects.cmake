@@ -12,7 +12,7 @@ endif()
 add_library(sludge_runtime_link INTERFACE)
 target_link_libraries(sludge_runtime_link INTERFACE sludge_runtime_compile sludge_shader
     shell32 user32 hid cfgmgr32 winmm winhttp ws2_32 iphlpapi bcrypt synchronization delayimp runtimeobject xmllite shlwapi
-    windowscodecs ole32 crypt32 xaudio2 d3d12 dxgi)
+    windowscodecs ole32 crypt32 comctl32 xaudio2 d3d12 dxgi)
 # Loaded only when a title uses DirectStorage or XAudio2.
 target_link_options(sludge_runtime_link INTERFACE /DELAYLOAD:dstorage.dll /DELAYLOAD:xaudio2_9.dll)
 
@@ -85,6 +85,8 @@ set(unit_runtime_sources
     hle/xgameruntime/user.cpp
     hle/xgameruntime/live_http.cpp
     hle/xgameruntime/live_services.cpp
+    hle/xgameruntime/title_storage.cpp
+    hle/xgameruntime/message_dialog.cpp
     hle/xgameruntime/networking.cpp
     hle/xgameruntime/package.cpp
     hle/xgameruntime/launcher_profile.cpp

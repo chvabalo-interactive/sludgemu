@@ -6,6 +6,7 @@
 #include "hle/input/gameinput.h"
 #include "hle/input/hid_pad.h"
 #include "hle/input/pad_script.h"
+#include "hle/xgameruntime/message_dialog.h"
 #include "hle/xgameruntime/text_entry.h"
 #include "hle/xgameruntime/user.h"
 
@@ -342,12 +343,35 @@ static bool readable_kinds(u32* kinds) {
 
 static bool gamepad_state_active(const GiGamepadState& s) {
     return s.buttons != 0 || s.left_trigger != 0.0f || s.right_trigger != 0.0f ||
-           s.left_thumbstick_x != 0.0f || s.left_thumbstick_y != 0.0f ||
-           s.right_thumbstick_x != 0.0f || s.right_thumbstick_y != 0.0f;
+           s.left_thumbstick_x != 0.0f || s.left_thumbstick_y != 0.0f || s.right_thumbstick_x != 0.0f ||
+           s.right_thumbstick_y != 0.0f;
+}
+
+// The host's gamepad through GameInput; what `s` was if there is none.
+static void read_host_gamepad(GiGamepadState* s) {
+    void* reading = nullptr;
+    if (g_host_gi &&
+        SUCCEEDED(g_host_gi->vtbl->GetCurrentReading(g_host_gi, GI_KIND_GAMEPAD, nullptr, &reading)) &&
+        reading) {
+        typedef bool(WINAPI * GetGamepadStateFn)(void*, GiGamepadState*);
+        typedef ULONG(WINAPI * ReleaseFn)(void*);
+        void* const* vtbl = *(void* const* const*)reading;
+        GiGamepadState host = {};
+        if (((GetGamepadStateFn)vtbl[22])(reading, &host))
+            *s = host;
+        ((ReleaseFn)vtbl[2])(reading);
+    }
+}
+
+// The host's GameInput as the title may read it: not while a dialog has the input.
+static HostGameInput* readable_host() {
+    return message_dialog_open() ? nullptr : g_host_gi;
 }
 
 static GiGamepadState sample_live_gamepad_state() {
     GiGamepadState s = {};
+    if (message_dialog_open())
+        return s;
     HWND main_hwnd = window_main();
     if (main_hwnd && GetForegroundWindow() == main_hwnd) {
         if (key_down(VK_RETURN) || key_down(VK_SPACE))
@@ -434,19 +458,8 @@ static GiGamepadState sample_live_gamepad_state() {
 
     // Titles keep the gamepad they were first given: when no host pad was connected at startup that is
     // this one, so it follows a host pad connected since while the keyboard is idle.
-    if (g_local_play.players == 1 && g_host_gi && !gamepad_state_active(s)) {
-        void* reading = nullptr;
-        if (SUCCEEDED(g_host_gi->vtbl->GetCurrentReading(g_host_gi, GI_KIND_GAMEPAD, nullptr, &reading)) &&
-            reading) {
-            typedef bool(WINAPI * GetGamepadStateFn)(void*, GiGamepadState*);
-            typedef ULONG(WINAPI * ReleaseFn)(void*);
-            void* const* vtbl = *(void* const* const*)reading;
-            GiGamepadState host = {};
-            if (((GetGamepadStateFn)vtbl[22])(reading, &host))
-                s = host;
-            ((ReleaseFn)vtbl[2])(reading);
-        }
-    }
+    if (g_local_play.players == 1 && !gamepad_state_active(s))
+        read_host_gamepad(&s);
     return s;
 }
 
@@ -774,8 +787,8 @@ static HRESULT WINAPI gi_GetCurrentReading(WrapperGameInput*, u32 input_kind, vo
     }
 
     if (device != nullptr) {
-        if (g_host_gi)
-            return g_host_gi->vtbl->GetCurrentReading(g_host_gi, input_kind, device, reading);
+        if (HostGameInput* host = readable_host())
+            return host->vtbl->GetCurrentReading(host, input_kind, device, reading);
         return GI_E_DEVICE_NOT_FOUND;
     }
 
@@ -783,7 +796,7 @@ static HRESULT WINAPI gi_GetCurrentReading(WrapperGameInput*, u32 input_kind, vo
         AcquireSRWLockExclusive(&g_gi_lock);
         ReadingSnapshot snap = sample_and_record_locked();
         ReleaseSRWLockExclusive(&g_gi_lock);
-        if (!gamepad_state_active(snap.state) && g_host_gi) {
+        if (!gamepad_state_active(snap.state) && readable_host()) {
             HRESULT hr = g_host_gi->vtbl->GetCurrentReading(g_host_gi, input_kind, nullptr, reading);
             if (SUCCEEDED(hr) && *reading)
                 return hr;
@@ -795,8 +808,8 @@ static HRESULT WINAPI gi_GetCurrentReading(WrapperGameInput*, u32 input_kind, vo
         return S_OK;
     }
 
-    if (g_host_gi)
-        return g_host_gi->vtbl->GetCurrentReading(g_host_gi, input_kind, nullptr, reading);
+    if (HostGameInput* host = readable_host())
+        return host->vtbl->GetCurrentReading(host, input_kind, nullptr, reading);
     return GI_E_READING_NOT_FOUND;
 }
 
@@ -829,8 +842,8 @@ static HRESULT WINAPI gi_GetNextReading(WrapperGameInput*, void* ref_reading, u3
         return S_OK;
     }
 
-    if (g_host_gi)
-        return g_host_gi->vtbl->GetNextReading(g_host_gi, ref_reading, input_kind, device, reading);
+    if (HostGameInput* host = readable_host())
+        return host->vtbl->GetNextReading(host, ref_reading, input_kind, device, reading);
     return GI_E_READING_NOT_FOUND;
 }
 
@@ -864,8 +877,8 @@ static HRESULT WINAPI gi_GetPreviousReading(WrapperGameInput*, void* ref_reading
         return S_OK;
     }
 
-    if (g_host_gi)
-        return g_host_gi->vtbl->GetPreviousReading(g_host_gi, ref_reading, input_kind, device, reading);
+    if (HostGameInput* host = readable_host())
+        return host->vtbl->GetPreviousReading(host, ref_reading, input_kind, device, reading);
     return GI_E_READING_NOT_FOUND;
 }
 
@@ -890,8 +903,8 @@ static HRESULT WINAPI gi_GetTemporalReading(WrapperGameInput*, u64 timestamp, vo
         *reading = r;
         return S_OK;
     }
-    if (g_host_gi)
-        return g_host_gi->vtbl->GetTemporalReading(g_host_gi, timestamp, device, reading);
+    if (HostGameInput* host = readable_host())
+        return host->vtbl->GetTemporalReading(host, timestamp, device, reading);
     return GI_E_READING_NOT_FOUND;
 }
 
@@ -1378,6 +1391,16 @@ GiGamepadState gameinput_gamepad_state() {
     AcquireSRWLockExclusive(&g_gi_lock);
     init_gameinput_locked();
     GiGamepadState state = sample_live_gamepad_state();
+    ReleaseSRWLockExclusive(&g_gi_lock);
+    return state;
+}
+
+GiGamepadState gameinput_host_pad_state() {
+    AcquireSRWLockExclusive(&g_gi_lock);
+    init_gameinput_locked();
+    GiGamepadState state = hid_pad_state();
+    if (!gamepad_state_active(state))
+        read_host_gamepad(&state);
     ReleaseSRWLockExclusive(&g_gi_lock);
     return state;
 }

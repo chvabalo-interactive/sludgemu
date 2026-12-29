@@ -9,6 +9,7 @@
 
 #include "hle/xgameruntime/achievements.h"
 #include "hle/xgameruntime/async.h"
+#include "hle/xgameruntime/message_dialog.h"
 #include "hle/xgameruntime/text_entry.h"
 #include "hle/xgameruntime/user.h"
 
@@ -167,8 +168,8 @@ static const GUID k_XGameUi_iids[] = {
     {0xdfcd4649, 0x4ff8, 0x4043, {0xba, 0x07, 0x35, 0xd6, 0x07, 0xdf, 0x98, 0xb0}},
 };
 static const RuntimeMethod k_XGameUi_methods[] = {
-    {3, "XGameUiShowMessageDialogAsync", nullptr},
-    {4, "XGameUiShowMessageDialogResult", nullptr},
+    {3, "XGameUiShowMessageDialogAsync", (void*)&XGameUiShowMessageDialogAsync},
+    {4, "XGameUiShowMessageDialogResult", (void*)&XGameUiShowMessageDialogResult},
     {5, "XGameUiShowSendGameInviteAsync", nullptr},
     {6, "XGameUiShowSendGameInviteResult", nullptr},
     {7, "XGameUiShowPlayerProfileCardAsync", nullptr},
@@ -178,8 +179,8 @@ static const RuntimeMethod k_XGameUi_methods[] = {
     {11, "XGameUiShowPlayerPickerAsync", nullptr},
     {12, "XGameUiShowPlayerPickerResultCount", nullptr},
     {13, "XGameUiShowPlayerPickerResult", nullptr},
-    {14, "XGameUiShowErrorDialogAsync", nullptr},
-    {15, "XGameUiShowErrorDialogResult", nullptr},
+    {14, "XGameUiShowErrorDialogAsync", (void*)&XGameUiShowErrorDialogAsync},
+    {15, "XGameUiShowErrorDialogResult", (void*)&XGameUiShowErrorDialogResult},
     {16, "XGameUiSetNotificationPositionHint", (void*)&XGameUiSetNotificationPositionHint},
     {17, "XGameUiShowTextEntryAsync", (void*)&XGameUiShowTextEntryAsync},
     {18, "XGameUiShowTextEntryResultSize", (void*)&XGameUiShowTextEntryResultSize},

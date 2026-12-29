@@ -151,14 +151,16 @@ DWORD WINAPI serve(void* context) {
         while ((end = socket.buffer.find("\r\n\r\n")) == std::string::npos)
             if (socket.buffer.size() > 65536 || !socket.fill())
                 return 0;
-        std::string head, body, response;
+        std::string head;
+        LiveRequest request;
+        LiveResponse response;
         socket.take(end + 4, head);
         usize verb = head.find(' '), target = head.find(' ', verb + 1);
         if (verb == head.npos || target == head.npos || head.compare(verb + 1, prefix.size(), prefix))
             return 0;
-        std::string method = head.substr(0, verb);
-        std::string url =
-            "https://" + head.substr(verb + 1 + prefix.size(), target - verb - 1 - prefix.size());
+        request.method = head.substr(0, verb);
+        std::string& url = request.url;
+        url = "https://" + head.substr(verb + 1 + prefix.size(), target - verb - 1 - prefix.size());
         if (std::string key = header(head, "Sec-WebSocket-Key"); !key.empty()) {
             if (!url.starts_with("https://rta.xboxlive.com/")) {
                 LOG_W("live", "no local WebSocket service at %s", url.c_str());
@@ -179,18 +181,20 @@ DWORD WINAPI serve(void* context) {
         u64 size = strtoull(header(head, "Content-Length").c_str(), nullptr, 10);
         bool readable = header(head, "Transfer-Encoding").empty() && size <= k_max_request;
         if (readable) {
-            if (!socket.take((usize)size, body))
+            if (!socket.take((usize)size, request.body))
                 return 0;
-            status = live_request(method, url, body, response);
+            request.if_match = header(head, "If-Match");
+            request.if_none_match = header(head, "If-None-Match");
+            request.range = header(head, "Range");
+            status = live_request(request, response);
         }
         // Queries can hold what the player typed; the path names the service well enough.
-        log_printf(status == 200 ? LOG_LEVEL_INFO : LOG_LEVEL_WARN, "live", "%s %s: %u", method.c_str(),
-                   url.substr(0, url.find('?')).c_str(), status);
-        if (!socket.write("HTTP/1.1 " + std::to_string(status) +
-                          " \r\nContent-Type: application/json\r\n"
-                          "Content-Length: " +
-                          std::to_string(response.size()) + "\r\n\r\n" +
-                          (method == "HEAD" ? "" : response)) ||
+        log_printf(status < 400 ? LOG_LEVEL_INFO : LOG_LEVEL_WARN, "live", "%s %s: %u",
+                   request.method.c_str(), url.substr(0, url.find('?')).c_str(), status);
+        if (!socket.write("HTTP/1.1 " + std::to_string(status) + " \r\nContent-Type: " + response.type +
+                          "\r\n" + response.headers +
+                          "Content-Length: " + std::to_string(response.body.size()) + "\r\n\r\n" +
+                          (request.method == "HEAD" ? "" : response.body)) ||
             !readable)
             return 0;
     }

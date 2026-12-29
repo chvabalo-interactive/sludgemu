@@ -3,6 +3,7 @@
 
 #include <windows.h>
 #include <winhttp.h>
+#include <filesystem>
 #include <nlohmann/json.hpp>
 
 #include "hle/hle.h"
@@ -42,6 +43,89 @@ static u32 call(HINTERNET session, const wchar_t* host, const wchar_t* verb, con
     WinHttpCloseHandle(request);
     WinHttpCloseHandle(connection);
     return status;
+}
+
+struct Blob {
+    u32 status;
+    std::string body, tag;
+};
+
+static Blob storage(HINTERNET session, const wchar_t* verb, const std::string& path, std::string body = {},
+                    const wchar_t* headers = L"") {
+    HINTERNET connection;
+    HINTERNET request = open(session, L"titlestorage.xboxlive.com", verb,
+                             std::wstring(path.begin(), path.end()).c_str(), &connection);
+    DWORD size = sizeof(DWORD), read = 0;
+    char text[8192];
+    wchar_t tag[64] = {};
+    Blob out = {};
+    CHECK(WinHttpSendRequest(request, headers, (DWORD)-1, body.data(), (DWORD)body.size(), (DWORD)body.size(),
+                             0) &&
+          WinHttpReceiveResponse(request, nullptr) &&
+          WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr,
+                              &out.status, &size, nullptr) &&
+          WinHttpReadData(request, text, sizeof(text), &read));
+    out.body.assign(text, read);
+    size = sizeof(tag);
+    if (WinHttpQueryHeaders(request, WINHTTP_QUERY_ETAG, nullptr, tag, &size, nullptr))
+        for (const wchar_t* c = tag; *c; c++)
+            out.tag += (char)*c;
+    WinHttpCloseHandle(request);
+    WinHttpCloseHandle(connection);
+    return out;
+}
+
+static void test_title_storage(HINTERNET session) {
+    wchar_t temp[MAX_PATH], old[MAX_PATH];
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", old, MAX_PATH);
+    GetTempPathW(MAX_PATH, temp);
+    std::wstring data = std::wstring(temp) + L"sludgemu-storage-" + std::to_wstring(GetCurrentProcessId());
+    CHECK(CreateDirectoryW(data.c_str(), nullptr) && SetEnvironmentVariableW(L"LOCALAPPDATA", data.c_str()));
+    const std::string scope =
+        "/universalplatform/users/xuid(" + std::to_string(LOCAL_USER_XUID) + ")/scids/a";
+    const std::string blob = scope + "/data/dir/one.bin,binary";
+
+    CHECK(storage(session, L"GET", blob).status == 404);
+    // Two blocks: nothing is there before the last, and a block out of place is refused.
+    Blob part = storage(session, L"PUT", blob + "?finalBlock=false", std::string("ab\0\n", 4));
+    CHECK(part.status == 200 && Json::parse(part.body)["continuationToken"] == "4");
+    CHECK(storage(session, L"GET", blob).status == 404);
+    Blob put =
+        storage(session, L"PUT",
+                blob + "?clientFileTime=Tue%2C%2013%20Aug%202019%2009%3A01%3A23%20GMT&displayName=A%20b"
+                       "&continuationToken=4&finalBlock=true",
+                "cd");
+    CHECK(put.status == 200 && !put.tag.empty());
+    CHECK(storage(session, L"PUT", blob + "?continuationToken=9&finalBlock=true", "x").status == 400);
+    Blob got = storage(session, L"GET", blob);
+    CHECK(got.status == 200 && got.body == std::string("ab\0\ncd", 6) && got.tag == put.tag);
+    got = storage(session, L"GET", blob, {}, L"Range: bytes=4-99");
+    CHECK(got.status == 206 && got.body == "cd");
+    CHECK(storage(session, L"GET", blob, {}, L"Range: bytes=6-9").status == 416);
+
+    std::wstring tag(put.tag.begin(), put.tag.end());
+    CHECK(storage(session, L"GET", blob, {}, (L"If-None-Match: " + tag).c_str()).status == 304);
+    CHECK(storage(session, L"PUT", blob, "new", L"If-Match: \"other\"").status == 412);
+    CHECK(storage(session, L"PUT", scope + "/data/two,json", "{}").status == 200);
+    Json list = Json::parse(storage(session, L"GET", scope + "/data?maxItems=1").body);
+    CHECK(list["blobs"].size() == 1 && list["blobs"][0]["fileName"] == "dir/one.bin,binary" &&
+          list["blobs"][0]["displayName"] == "A b" && list["blobs"][0]["size"] == 6 &&
+          list["blobs"][0]["clientFileTime"] == "2019-08-13T09:01:23Z");
+    std::string next = list["pagingInfo"]["continuationToken"];
+    list = Json::parse(storage(session, L"GET", scope + "/data?maxItems=1&continuationToken=" + next).body);
+    CHECK(list["blobs"].size() == 1 && list["blobs"][0]["fileName"] == "two,json" &&
+          list["pagingInfo"]["continuationToken"].is_null());
+    CHECK(Json::parse(storage(session, L"GET", scope + "/data/dir").body)["blobs"].size() == 1);
+    CHECK(Json::parse(storage(session, L"GET", scope).body)["quotaInfo"]["usedBytes"] == 8);
+
+    CHECK(storage(session, L"PUT", "/global/scids/a/data/x,binary", "x").status == 403);
+    CHECK(storage(session, L"PUT", "/universalplatform/users/xuid(5)/scids/a/data/x,binary", "x").status ==
+          403);
+    CHECK(storage(session, L"DELETE", blob, {}, (L"If-Match: " + tag).c_str()).status == 200);
+    CHECK(storage(session, L"DELETE", blob).status == 404);
+    CHECK(SetEnvironmentVariableW(L"LOCALAPPDATA", n ? old : nullptr));
+    std::error_code error;
+    std::filesystem::remove_all(data, error);
 }
 
 static void test_activity(HINTERNET session) {
@@ -141,7 +225,11 @@ void test_live() {
     CHECK(out["data"]["FunctionResult"]["result"] == 0);
     CHECK(call(session, L"title.playfabapi.com", L"POST", L"/Client/ExecuteCloudScript", "{}", out) == 404);
     CHECK(call(session, L"unknown.xboxlive.com", L"GET", L"/", "", out) == 404);
+    CHECK(call(session, L"sessiondirectory.xboxlive.com", L"POST", L"/handles/query?include=relatedInfo",
+               "{}", out) == 200);
+    CHECK(out["results"].is_array() && out["results"].empty());
     test_activity(session);
+    test_title_storage(session);
 
     // Other hosts keep their address, even on a handle value a local connection had before.
     HINTERNET connection, request = open(session, L"example.invalid", L"GET", L"/", &connection);
