@@ -117,7 +117,7 @@ export function AccountsPage({ account, titles, launching, launchDisabled, onNat
         </header>
         <div>
           <h2 className="mb-2 text-sm font-medium">Connected accounts</h2>
-          <section aria-label="Connected accounts" className="divide-y divide-border rounded-xl border border-border bg-card/60">
+          <section aria-label="Connected accounts" className="launcher-surface divide-y divide-border rounded-xl border border-border bg-card/60">
           <div className="flex flex-wrap items-center gap-3 px-4 py-4">
             <CircleUserRound className="size-9 shrink-0 text-primary" />
             <div className="min-w-0 flex-1">
@@ -162,7 +162,7 @@ export function AccountsPage({ account, titles, launching, launchDisabled, onNat
         </div>
         <section aria-labelledby="play-saves-title" className="space-y-2">
           <h2 id="play-saves-title" className="text-sm font-medium">Play and saves</h2>
-          <div className="rounded-xl border border-border bg-card/60 px-4 py-4">
+          <div className="launcher-surface rounded-xl border border-border bg-card/60 px-4 py-4">
             <div className="flex items-center justify-between gap-4">
               <div className="min-w-0 flex-1">
                 <label htmlFor="offline-saves" className="text-sm font-medium">Always use my offline saves</label>

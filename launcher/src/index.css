@@ -27,7 +27,7 @@
 @theme {
   /* Terafox blurred: one translucent root tint over native acrylic. */
   --color-background: #152528e3;
-  --color-foreground: #e6eaea;
+  --color-foreground: #e9efee;
   --color-card: #1d3337b3;
   --color-card-foreground: #e6eaea;
   --color-popover: #0f1c1ee6;
@@ -37,7 +37,7 @@
   --color-secondary: #293e40b3;
   --color-secondary-foreground: #cbd9d8;
   --color-muted: #2d4f5680;
-  --color-muted-foreground: #93adad;
+  --color-muted-foreground: #9eb4b3;
   --color-accent: #2d4f5680;
   --color-accent-foreground: #e6eaea;
   --color-destructive: #e85c51;
@@ -106,11 +106,162 @@ body {
 }
 
 @keyframes launcher-enter {
-  from { opacity: 0; }
+  from { opacity: .8; }
   to { opacity: 1; }
 }
 
 @keyframes launcher-art-enter {
-  from { opacity: .55; transform: scale(.995); }
-  to { opacity: 1; transform: scale(1); }
+  from { opacity: .75; transform: translateY(3px) scale(.995); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+/* Refined launcher chrome. All gradients and shadows are static, with no
+   continuously promoted layer or backdrop-filter animation. */
+:root {
+  --launcher-ease: cubic-bezier(.2, .75, .25, 1);
+}
+.launcher-shell {
+  background-image:
+    radial-gradient(ellipse at 86% 0%, #46787728 0%, transparent 58%),
+    linear-gradient(155deg, #27444727 0%, #08191b4d 100%);
+}
+.launcher-shell > header[data-tauri-drag-region],
+.launcher-rail {
+  background-image: linear-gradient(145deg, #1732358f, #07191c60);
+}
+.launcher-rail {
+  border-right-color: #47696c74;
+}
+.launcher-toolbar {
+  background-image: linear-gradient(105deg, #203b3d60, #142a2a3d);
+}
+.launcher-nav-item {
+  transition: background-color 140ms var(--launcher-ease), color 140ms var(--launcher-ease);
+}
+.launcher-nav-item[aria-current="page"] {
+  background: linear-gradient(90deg, #935a462d, #456c683d);
+  box-shadow: inset 0 0 0 1px #8b65504d;
+}
+.launcher-nav-item:not([aria-current]):hover {
+  background-color: #456b663f;
+}
+.launcher-nav-marker {
+  transform-origin: center;
+}
+.launcher-surface {
+  background-image: linear-gradient(150deg, #40626030, #10282b3d);
+  border-color: #52797580;
+}
+.launcher-artwork {
+  background-image:
+    radial-gradient(ellipse at 30% 15%, #49787950, transparent 70%),
+    linear-gradient(145deg, #1d383950, #0d20276b);
+}
+.launcher-featured-art,
+.launcher-thumbnail {
+  border-color: #587d7d87;
+}
+.launcher-button,
+.launcher-select {
+  cursor: pointer;
+}
+.launcher-button:disabled,
+.launcher-select:disabled {
+  cursor: default;
+}
+.launcher-button[data-variant="default"]:not(:disabled):not([aria-disabled="true"]) {
+  background-image: linear-gradient(180deg, #ffd6b64d, transparent 75%);
+  box-shadow: inset 0 1px 0 #ffe2cc54, 0 2px 3px #091a1c66;
+}
+.launcher-button[data-variant="secondary"]:not(:disabled):not([aria-disabled="true"]) {
+  background-image: linear-gradient(180deg, #79a3a314, #13272b0a);
+  box-shadow: inset 0 0 0 1px #5d8a8642;
+}
+.launcher-select-menu {
+  border-color: #537b7e9c;
+  background-image: linear-gradient(160deg, #294a4d5e, transparent 75%);
+}
+.launcher-select[data-state="open"] {
+  border-color: var(--color-primary);
+}
+.launcher-tile-play {
+  translate: 0 4px;
+}
+.group:hover .launcher-tile-play,
+.group:focus-within .launcher-tile-play,
+.launcher-tile-play:focus-visible {
+  translate: 0 0;
+}
+
+/* Animation only on a user action or the one-time surface mount.
+   No persistent will-change, infinite animation, or animated layout/shadow. */
+@media (prefers-reduced-motion: no-preference) {
+  @keyframes launcher-nav-mark {
+    from { opacity: .5; transform: scaleY(.5); }
+    to { opacity: 1; transform: scaleY(1); }
+  }
+  @keyframes launcher-select-open {
+    from { opacity: .8; transform: translateY(-2px) scale(.985); }
+    to { opacity: 1; transform: none; }
+  }
+  .launcher-nav-marker {
+    animation: launcher-nav-mark 180ms var(--launcher-ease);
+  }
+  .launcher-nav-item svg {
+    transition: transform 140ms var(--launcher-ease);
+  }
+  .launcher-nav-item:hover svg {
+    transform: translateY(-1px);
+  }
+  .launcher-button {
+    transition: background-color 140ms var(--launcher-ease),
+      color 140ms var(--launcher-ease);
+  }
+  .launcher-button > svg {
+    transition: transform 130ms var(--launcher-ease);
+  }
+  .launcher-button:is([data-variant="default"], [data-variant="secondary"], [data-variant="outline"]):not(:disabled):not([aria-disabled="true"]):hover > svg {
+    transform: translateY(-1px);
+  }
+  .launcher-button:not(:disabled):not([aria-disabled="true"]):active > svg {
+    transform: scale(.92);
+  }
+  .launcher-select {
+    transition: background-color 140ms var(--launcher-ease),
+      border-color 140ms var(--launcher-ease);
+  }
+  .launcher-select-chevron {
+    transition: transform 160ms var(--launcher-ease);
+  }
+  .launcher-select[data-state="open"] .launcher-select-chevron {
+    transform: rotate(180deg);
+  }
+  .launcher-select-menu[data-state="open"] {
+    animation: launcher-select-open 140ms var(--launcher-ease);
+  }
+  .launcher-tile-play {
+    transition: opacity 140ms var(--launcher-ease), translate 160ms var(--launcher-ease);
+  }
+  .launcher-tile-play > svg {
+    transition: transform 130ms var(--launcher-ease);
+  }
+  .launcher-tile-play:active > svg {
+    transform: scale(.92);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .launcher-tile-play { translate: none; }
+}
+
+/* Static surface shadows must not obscure the keyboard focus indicator. Keep
+   hit targets stationary on hover/press; only the inner glyph responds. */
+.launcher-button:focus-visible,
+.launcher-nav-item:focus-visible {
+  outline: 2px solid var(--color-ring);
+  outline-offset: -2px;
+}
+.group:hover .launcher-thumbnail,
+.group:focus-within .launcher-thumbnail,
+.launcher-thumbnail.ring-primary {
+  border-color: var(--color-primary);
 }

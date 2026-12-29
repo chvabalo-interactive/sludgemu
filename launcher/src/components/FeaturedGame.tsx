@@ -11,7 +11,7 @@ export function FeaturedGame(props: GameActionsProps) {
           <h2 className="break-words text-2xl font-semibold tracking-tight text-foreground">{title.displayName}</h2>
           {title.publisher ? <p className="mt-0.5 text-sm text-muted-foreground">{title.publisher}</p> : null}
         </header>
-        <div className="motion-safe:animate-[launcher-art-enter_250ms_ease-out] aspect-video w-full overflow-hidden rounded-xl border border-border bg-secondary">
+        <div className="launcher-featured-art motion-safe:animate-[launcher-art-enter_180ms_ease-out] aspect-video w-full overflow-hidden rounded-xl border border-border bg-secondary">
           <ArtworkImage id={title.id} name={title.displayName} className="h-full w-full" />
         </div>
         <GameActions {...props} />

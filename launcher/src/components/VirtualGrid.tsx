@@ -84,7 +84,7 @@ export function VirtualGrid({ items, selectedId, launchDisabled, className, onSe
             >
               <div
                 className={cn(
-                  "relative aspect-video w-full overflow-hidden rounded-lg border border-border bg-secondary transition-colors group-hover:border-primary/60 group-focus-within:border-primary [&_img]:transition-transform [&_img]:duration-200 group-hover:[&_img]:scale-[1.03]",
+                  "launcher-thumbnail relative aspect-video w-full overflow-hidden rounded-lg border border-border bg-secondary transition-colors group-hover:border-primary/60 group-focus-within:border-primary [&_img]:transition-transform [&_img]:duration-180 group-hover:[&_img]:scale-[1.03]",
                   selectedId === title.id && "border-primary ring-1 ring-primary"
                 )}
               >
@@ -101,7 +101,7 @@ export function VirtualGrid({ items, selectedId, launchDisabled, className, onSe
                 aria-label={"Play " + title.displayName}
                 title={"Play " + title.displayName}
                 onClick={() => onPlay(title.id)}
-                className="absolute right-2.5 flex size-10 items-center justify-center rounded-full bg-primary text-primary-foreground opacity-0 shadow-lg transition-all duration-150 hover:scale-105 active:scale-95 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 [&_svg]:size-4"
+                className="launcher-tile-play absolute right-2.5 flex size-10 items-center justify-center rounded-full bg-primary text-primary-foreground opacity-0 shadow-lg group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 [&_svg]:size-4"
                 style={{ bottom: TEXT_BLOCK + 10 }}
               >
                 <Play />

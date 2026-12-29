@@ -373,14 +373,14 @@ export function App() {
       aria-current={tab === id ? "page" : undefined}
       onClick={() => requestNav({ tab: id, editorId: null })}
       className={cn(
-        "relative flex h-9 w-full items-center gap-3 rounded-lg px-3 text-[13px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring max-[800px]:justify-center max-[800px]:px-0",
+        "launcher-nav-item relative flex h-9 w-full items-center gap-3 rounded-lg px-3 text-[13px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring max-[800px]:justify-center max-[800px]:px-0",
         tab === id
           ? "bg-secondary font-medium text-foreground"
           : "text-muted-foreground hover:bg-accent/60 hover:text-foreground"
       )}
     >
       {tab === id ? (
-        <span className="absolute bottom-1.5 left-0 top-1.5 w-[3px] rounded-full bg-primary" />
+        <span className="launcher-nav-marker absolute bottom-1.5 left-0 top-1.5 w-[3px] rounded-full bg-primary" />
       ) : null}
       <Icon className={cn("size-4 shrink-0", tab === id && "text-primary")} />
       <span className="max-[800px]:hidden">{label}</span>
@@ -389,7 +389,7 @@ export function App() {
 
   const hasTitles = (state?.titles.length ?? 0) > 0;
   const libraryToolbar = (
-    <header className="flex h-14 shrink-0 items-center gap-3 border-b border-border px-6">
+    <header className="launcher-toolbar flex h-14 shrink-0 items-center gap-3 border-b border-border px-6">
       <h1 className="text-lg font-semibold tracking-tight text-foreground">Library</h1>
       <span className="rounded-full bg-secondary px-2 py-0.5 text-xs text-muted-foreground">
         {state?.titles.length ?? 0}
@@ -403,10 +403,10 @@ export function App() {
   );
 
   return (
-    <div className="flex h-screen flex-col overflow-hidden bg-background text-foreground">
+    <div className="launcher-shell flex h-screen flex-col overflow-hidden bg-background text-foreground">
       <Titlebar />
       <div className="flex min-h-0 flex-1">
-        <aside className="flex w-[176px] shrink-0 select-none flex-col gap-1 border-r border-border bg-[#0f1c1e]/35 p-3 min-[1180px]:w-[200px] max-[800px]:w-14 max-[800px]:p-2">
+        <aside className="launcher-rail flex w-[176px] shrink-0 select-none flex-col gap-1 border-r border-border bg-[#0f1c1e]/35 p-3 min-[1180px]:w-[200px] max-[800px]:w-14 max-[800px]:p-2">
           <div className="flex items-center gap-2.5 px-1 pb-5 pt-1 max-[800px]:justify-center max-[800px]:px-0">
             <img src={logoUrl} alt="" className="size-9 shrink-0 rounded-[10px]" draggable={false} />
             <span className="text-[15px] font-semibold tracking-tight text-foreground max-[800px]:hidden">
@@ -478,7 +478,7 @@ export function App() {
               Loading library…
             </div>
           ) : (
-            <div key={tab} className="flex min-h-0 flex-1 flex-col motion-safe:animate-[launcher-enter_150ms_ease-out]">
+            <div key={tab} className="flex min-h-0 flex-1 flex-col motion-safe:animate-[launcher-enter_180ms_ease-out]">
               {tab === "library" ? (
                 <AccountNotice account={account} />
               ) : null}

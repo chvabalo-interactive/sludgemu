@@ -96,7 +96,7 @@ export function ArtworkImage({ id, name, className }: ArtworkImageProps) {
   }, [id]);
 
   return (
-    <div ref={rootRef} className={cn("relative shrink-0 overflow-hidden bg-secondary", className)}>
+    <div ref={rootRef} className={cn("launcher-artwork relative shrink-0 overflow-hidden bg-secondary", className)}>
       {data ? (
         <img src={data} alt="" className="absolute inset-0 h-full w-full object-cover" draggable={false} />
       ) : (

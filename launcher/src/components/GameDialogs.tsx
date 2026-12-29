@@ -31,7 +31,7 @@ export function GameDialog({ title, onClose, ...actions }: GameDialogProps) {
       <DialogContent className="max-h-[calc(100dvh-48px)] max-w-[min(680px,max(480px,calc((100dvh-270px)*16/9)))] gap-0 overflow-y-auto p-0">
         {title ? (
           <>
-            <div className="motion-safe:animate-[launcher-art-enter_250ms_ease-out] aspect-video w-full overflow-hidden rounded-t-xl bg-secondary">
+            <div className="launcher-featured-art motion-safe:animate-[launcher-art-enter_180ms_ease-out] aspect-video w-full overflow-hidden rounded-t-xl bg-secondary">
               <ArtworkImage id={title.id} name={title.displayName} className="h-full w-full" />
             </div>
             <div className="px-5 pb-5 pt-4">

@@ -28,3 +28,76 @@
   border-top: 1px solid color-mix(in srgb, var(--color-border) 72%, transparent);
 }
 .settings-layout .settings-category:focus-visible { outline-offset: -2px; }
+
+/* A restrained surface hierarchy: static tonal variation, consistent borders,
+   and movement only when the user changes a settings category. */
+.settings-layout > header {
+  background-image: linear-gradient(105deg, #152e31b8, #28474958);
+  border-bottom-color: #54787880;
+}
+.settings-layout > footer {
+  background-image: linear-gradient(105deg, #102326d9, #1b383b96);
+  border-top-color: #54787880;
+}
+.settings-group {
+  background-image: linear-gradient(150deg, #385c5b36 0%, #10262a4d 100%);
+  border-color: #527b7a89;
+  box-shadow: 0 1px 2px #08191c40;
+}
+.settings-group > div:first-child {
+  background-image: linear-gradient(100deg, #456b672e, #162e2e25);
+  border-bottom-color: #4b767660;
+}
+.settings-group > div:first-child h2 {
+  letter-spacing: -.012em;
+}
+.settings-form :is([role="combobox"], input:not([type="checkbox"])) {
+  background-color: #11272a9e;
+  border-color: #547c7c75;
+}
+.settings-form :is([role="combobox"], input:not([type="checkbox"])):focus-visible,
+.settings-form [role="combobox"][data-state="open"] {
+  border-color: var(--color-primary);
+}
+.settings-form [aria-invalid="true"] {
+  border-color: var(--color-destructive);
+}
+.settings-form [aria-invalid="true"]:focus-visible,
+.settings-form [aria-invalid="true"][data-state="open"] {
+  border-color: var(--color-destructive);
+}
+.settings-layout .settings-category {
+  position: relative;
+  border-bottom-color: transparent;
+  border-radius: 7px 7px 0 0;
+  transition: background-color 150ms var(--launcher-ease), color 150ms var(--launcher-ease);
+}
+.settings-layout .settings-category[aria-pressed="true"] {
+  background-color: #a76b5120;
+}
+.settings-layout .settings-category::after {
+  content: "";
+  position: absolute;
+  height: 2px;
+  inset: auto 0 -2px;
+  background: var(--color-primary);
+  border-radius: 2px 2px 0 0;
+  opacity: 0;
+  transform: scaleX(.55);
+}
+.settings-layout .settings-category[aria-pressed="true"]::after {
+  opacity: 1;
+  transform: scaleX(1);
+}
+@media (prefers-reduced-motion: no-preference) {
+  @keyframes launcher-settings-enter {
+    from { opacity: .75; transform: translateY(4px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+  .settings-form {
+    animation: launcher-settings-enter 180ms var(--launcher-ease);
+  }
+  .settings-layout .settings-category::after {
+    transition: opacity 150ms var(--launcher-ease), transform 180ms var(--launcher-ease);
+  }
+}
