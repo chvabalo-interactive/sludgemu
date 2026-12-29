@@ -325,6 +325,9 @@ export function AchievementsDialog({
   });
   const selected = items.find(item => item.id === selectedId);
   const warning = list && catalogWarning(list.source);
+  useEffect(() => {
+    if (selectedId && list && !loading && !selected) setSelectedId(null);
+  }, [selectedId, list, loading, selected]);
 
   // The detail view replaces the list inside the same dialog. Return keyboard
   // focus and scroll position to the previously selected row when going back.

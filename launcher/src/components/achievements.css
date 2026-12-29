@@ -144,7 +144,7 @@
 .achievement-detail .achievement-art-hero {
   width: 100%;
   aspect-ratio: 16 / 9;
-  max-height: min(330px, 44dvh);
+  max-height: clamp(160px, calc(100dvh - 350px), 420px);
   margin-top: 16px;
   border-color: #7d999675;
   border-radius: 12px;
