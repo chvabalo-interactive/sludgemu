@@ -100,6 +100,7 @@ std::unordered_map<std::wstring, ImFontAtlasRectId> art;
 } // namespace
 
 void achievement_art_init(ImFontAtlas* atlas) {
+    achievement_toast_assets_init(atlas);
     art.clear();
     std::vector<Achievement> list;
     u64 version = 0;
@@ -119,6 +120,7 @@ void achievement_art_init(ImFontAtlas* atlas) {
 
 void achievement_art_ready() {
     ImFontAtlas* atlas = ImGui::GetIO().Fonts;
+    achievement_toast_assets_ready(atlas);
     ImTextureData* tex = atlas->TexData;
     std::erase_if(art, [&](const auto& entry) {
         ImFontAtlasRect r;

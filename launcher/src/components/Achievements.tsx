@@ -136,13 +136,19 @@ function AchievementProgress({ item }: { item: AchievementItem }) {
   );
 }
 
-/** Original launcher-drawn G-in-circle symbol, not an extracted Xbox asset or font. */
+// Optional exact user-supplied path compiled by Vite, not parsed in the UI.
+// The clean distributable checkout has no private payload and retains the
+// original launcher-drawn G-in-circle symbol.
+const suppliedGamerscore = Object.values(import.meta.glob<{ viewBox: string; path: string }>(
+  "./private-toast-assets/gamerscore.ts", { eager: true, import: "default" },
+))[0];
+
 function GamerscoreGlyph({ size = 16 }: { size?: number }) {
   return (
     <svg
       width={size}
       height={size}
-      viewBox="0 0 24 24"
+      viewBox={suppliedGamerscore?.viewBox ?? "0 0 24 24"}
       fill="currentColor"
       aria-hidden="true"
       focusable="false"
@@ -150,7 +156,7 @@ function GamerscoreGlyph({ size = 16 }: { size?: number }) {
     >
       <path
         fillRule="evenodd"
-        d="M12 1.5a10.5 10.5 0 1 0 0 21 10.5 10.5 0 0 0 0-21Zm4.5 6.75-1.6 1.35c-.75-.95-1.76-1.5-2.98-1.5-2.26 0-3.87 1.63-3.87 3.9 0 2.28 1.61 3.9 3.87 3.9 1.9 0 3.22-1.06 3.57-2.74h-3.44V11.2h5.65v.97c0 3.61-2.32 5.83-5.78 5.83-3.46 0-6.07-2.54-6.07-6s2.61-6 6.07-6c1.87 0 3.46.84 4.58 2.25Z"
+        d={suppliedGamerscore?.path ?? "M12 1.5a10.5 10.5 0 1 0 0 21 10.5 10.5 0 0 0 0-21Zm4.5 6.75-1.6 1.35c-.75-.95-1.76-1.5-2.98-1.5-2.26 0-3.87 1.63-3.87 3.9 0 2.28 1.61 3.9 3.87 3.9 1.9 0 3.22-1.06 3.57-2.74h-3.44V11.2h5.65v.97c0 3.61-2.32 5.83-5.78 5.83-3.46 0-6.07-2.54-6.07-6s2.61-6 6.07-6c1.87 0 3.46.84 4.58 2.25Z"}
       />
     </svg>
   );

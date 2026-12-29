@@ -135,3 +135,19 @@ Next to the native hosts (the build puts them there; keep them when redistributi
 - `assets/licenses/implot-LICENSE.txt` (ImPlot, MIT)
 
 If a font file is missing, the HUD falls back to a built-in font and the log says so.
+
+### Optional private artwork preview
+
+The normal build uses the original native drawing and original launcher
+Gamerscore glyph. A separate local artwork payload can optionally supply
+rasterized icons and a prepacked animated rare badge in
+`src/gpu/private_toast_assets/packed_art.h`, and an inline Gamerscore path
+in `launcher/src/components/private-toast-assets/gamerscore.ts`.
+The supplied artwork is never parsed as SVG at runtime. The native payload
+uses the existing one-time overlay atlas initialization; missing artwork or
+a failed allocation falls back to native drawing. No per-frame decoding,
+texture upload, download, or extra gameplay thread is involved.
+
+Do not ship user-supplied third-party artwork unless its redistribution
+rights have been verified. Omit the separate payload and perform a clean
+build for normal public distribution.

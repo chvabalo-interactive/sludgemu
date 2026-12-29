@@ -3,6 +3,7 @@
 
 #include "gpu/overlay_telemetry.h"
 #include "gpu/achievement_toast_motion.h"
+#include "gpu/achievement_toast_asset.h"
 #include "test.h"
 
 // The overlay telemetry is pure timestamp math (gpu/overlay_telemetry.cpp): these tests pin the
@@ -67,8 +68,44 @@ static void test_achievement_banner() {
     CHECK(!player.advance(31., false, pop) && pops == 2);
 }
 
+static void test_optional_toast_art() {
+    using namespace achievement_banner;
+    // A repeat may cross rows; literal pixels and row padding stay exact.
+    const u8 alpha[] = {0x82, 127, 0x00, 255};
+    u8 pixels[20];
+    memset(pixels, 0x35, sizeof(pixels));
+    CHECK(unpack_image({2, 2, 1, alpha}, pixels, 10));
+    CHECK(pixels[0] == 255 && pixels[3] == 127 && pixels[7] == 127);
+    CHECK(pixels[8] == 0x35 && pixels[9] == 0x35);
+    CHECK(pixels[10] == 255 && pixels[13] == 127 && pixels[17] == 255);
+    CHECK(pixels[18] == 0x35 && pixels[19] == 0x35);
+    const u8 literal[] = {0x01, 42, 175, 13, 210, 210, 210};
+    CHECK(unpack_image({2, 1, 3, literal}, pixels, 10));
+    CHECK(pixels[0] == 42 && pixels[1] == 175 && pixels[2] == 13 && pixels[3] == 255);
+    CHECK(pixels[4] == 210 && pixels[7] == 255);
+    CHECK(!unpack_image({2, 1, 3, literal}, pixels, 7));
+    CHECK(!unpack_image({2, 1, 1, alpha}, pixels, 10)); // repeat exceeds declared extent
+    CHECK(!unpack_image({2, 1, 3, {literal, 5}}, pixels, 10)); // truncated literal
+    CHECK(!unpack_image({1, 1, 2, literal}, pixels, 10)); // unsupported format
+
+    CHECK(rare_frame(0) == 0 && rare_frame(2.0) == 0);
+    CHECK(rare_frame(2.051) == 1 && rare_frame(5.7) == 73);
+    CHECK(rare_frame(9.4) == 146 && rare_frame(10.3) == 146);
+    CHECK(rare_frame(NAN) == 0);
+    for (u32 i = 0; i < rare_frame_count; ++i) {
+        const double t = 2.0 + (i + .5) * 7.4 / rare_frame_count;
+        const auto offset = rare_frame_offset(t);
+        CHECK(rare_frame(t) == i);
+        CHECK(offset.x == (i % sprite_columns) * sprite_stride + 1);
+        CHECK(offset.y == (i / sprite_columns) * sprite_stride + 1);
+        CHECK(offset.x + sprite_frame_size < sprite_columns * sprite_stride);
+        CHECK(offset.y + sprite_frame_size < sprite_rows * sprite_stride);
+    }
+}
+
 void test_overlay() {
     test_achievement_banner();
+    test_optional_toast_art();
     // Ring basics: intervals and counts at a steady 100 fps (10 ms).
     {
         OverlayFrames f;

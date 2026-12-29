@@ -1,13 +1,23 @@
 #include "gpu/achievement_toast.h"
 
 #include <algorithm>
+#include <array>
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
 
 #include "gpu/achievement_toast_motion.h"
+#include "gpu/achievement_toast_asset.h"
 #include "hle/xgameruntime/achievements.h"
 #include "imgui.h"
+
+// Private preview only: generated from exact assets supplied by the user.
+// No third-party artwork is included by the core source commit.
+#if __has_include("gpu/private_toast_assets/packed_art.h")
+#include "gpu/private_toast_assets/packed_art.h"
+#define SLUDGE_PRIVATE_TOAST_ART 1
+#endif
+
 
 namespace {
 struct Color {
@@ -28,8 +38,75 @@ Color blend(Color a, Color b, float t) {
     return {channel(a.r, b.r), channel(a.g, b.g), channel(a.b, b.b)};
 }
 
-// Native vector shapes drawn from simple curves; no console sprite, SVG,
-// external raster or third-party animation code is needed.
+enum class ToastArt { Gamerscore, Xbox, TrophyFull, TrophyCup, RareSheet, Count };
+
+#ifdef SLUDGE_PRIVATE_TOAST_ART
+using achievement_banner::PackedImage;
+struct AssetRect {
+    ImFontAtlasRectId id = ImFontAtlasRectId_Invalid;
+    bool ready = false;
+};
+std::array<AssetRect, (size_t)ToastArt::Count> asset_rects{};
+constexpr auto& supplied = private_toast_assets::images;
+static_assert(supplied.size() == asset_rects.size());
+
+bool supplied_rect(ImFontAtlas* atlas, ToastArt art, ImFontAtlasRect& rect) {
+    const auto& slot = asset_rects[(size_t)art];
+    const auto& image = supplied[(size_t)art];
+    return slot.ready && atlas->GetCustomRect(slot.id, &rect) &&
+           rect.w == image.width && rect.h == image.height;
+}
+#endif
+
+bool supplied_present(ToastArt art) {
+#ifdef SLUDGE_PRIVATE_TOAST_ART
+    const auto& slot = asset_rects[(size_t)art];
+    return slot.ready;
+#else
+    (void)art;
+    return false;
+#endif
+}
+
+bool supplied_icon(ImDrawList* dl, ToastArt art, ImVec2 center, float radius, float alpha,
+                   double elapsed = 0) {
+#ifdef SLUDGE_PRIVATE_TOAST_ART
+    ImFontAtlas* atlas = ImGui::GetIO().Fonts;
+    ImFontAtlasRect rect;
+    if (!supplied_rect(atlas, art, rect))
+        return false;
+    const float du = (rect.uv1.x - rect.uv0.x) / rect.w;
+    const float dv = (rect.uv1.y - rect.uv0.y) / rect.h;
+    // The alpha masks have a one-pixel transparent gutter. Sprite frames have
+    // extruded border texels, so bilinear sampling never sees the adjacent frame.
+    u32 x = 1, y = 1, w = rect.w - 2, h = rect.h - 2;
+    if (art == ToastArt::RareSheet) {
+        const auto offset = achievement_banner::rare_frame_offset(elapsed);
+        x = offset.x; y = offset.y;
+        w = h = achievement_banner::sprite_frame_size;
+    }
+    if (x + w >= rect.w || y + h >= rect.h)
+        return false;
+    const ImVec2 uv0(rect.uv0.x + x * du, rect.uv0.y + y * dv);
+    const ImVec2 uv1(uv0.x + w * du, uv0.y + h * dv);
+    const ImVec2 lo(center.x - radius, center.y - radius), hi(center.x + radius, center.y + radius);
+    const ImU32 tint = color(white, alpha);
+    if (art == ToastArt::RareSheet) {
+        // The supplied frames deliberately have an opaque green background.
+        // Clip the square to the existing circular badge; never draw a green box.
+        dl->AddImageRounded(atlas->TexRef, lo, hi, uv0, uv1, tint, radius);
+    } else {
+        dl->AddImage(atlas->TexRef, lo, hi, uv0, uv1, tint);
+    }
+    return true;
+#else
+    (void)dl; (void)art; (void)center; (void)radius; (void)alpha; (void)elapsed;
+    return false;
+#endif
+}
+
+// Original native vector fallbacks remain complete for builds without the
+// optional private-preview artwork or if the atlas cannot reserve it.
 void orb(ImDrawList* dl, ImVec2 center, float radius, Color background, float alpha) {
     auto p = [&](float x, float y) { return ImVec2(center.x + x * radius, center.y + y * radius); };
     const ImU32 ink = color(white, alpha), cut = color(background, alpha);
@@ -124,6 +201,36 @@ void gamerscore(ImDrawList* dl, ImFont* font, ImVec2 center, float unit, float a
 }
 } // namespace
 
+void achievement_toast_assets_init(ImFontAtlas* atlas) {
+#ifdef SLUDGE_PRIVATE_TOAST_ART
+    for (size_t i = 0; i < asset_rects.size(); ++i) {
+        asset_rects[i] = {};
+        const auto& image = supplied[i];
+        if (!image.data.empty())
+            asset_rects[i].id = atlas->AddCustomRect(image.width, image.height);
+    }
+#else
+    (void)atlas;
+#endif
+}
+
+void achievement_toast_assets_ready(ImFontAtlas* atlas) {
+#ifdef SLUDGE_PRIVATE_TOAST_ART
+    ImTextureData* tex = atlas->TexData;
+    for (size_t i = 0; i < asset_rects.size(); ++i) {
+        auto& slot = asset_rects[i];
+        const auto& image = supplied[i];
+        ImFontAtlasRect rect;
+        slot.ready = tex && tex->Pixels && tex->Format == ImTextureFormat_RGBA32 &&
+            slot.id != ImFontAtlasRectId_Invalid && atlas->GetCustomRect(slot.id, &rect) &&
+            rect.w == image.width && rect.h == image.height &&
+            achievement_banner::unpack_image(image, (u8*)tex->GetPixelsAt(rect.x, rect.y), tex->GetPitch());
+    }
+#else
+    (void)atlas;
+#endif
+}
+
 void draw_achievement_toast(ImDrawList* dl, ImFont* regular, ImFont* heading, ImVec2 screen,
                             const Achievement& achievement, u32 position, double elapsed) {
     using namespace achievement_banner;
@@ -137,20 +244,29 @@ void draw_achievement_toast(ImDrawList* dl, ImFont* regular, ImFont* heading, Im
     const float radius = g.height * .5f;
     const ImVec2 badge_center(g.center_x, g.center_y);
     const ImVec2 lo(g.x, g.y), hi(g.x + g.width, g.y + g.height);
-    const Color disk = blend(blend(shell, glow, m.pulse), badge, m.expansion);
+    const Rarity detail = rarity(achievement.rare, achievement.rarity_percent);
+    // The actual supplied rare frame's solid green background is #42AF0D.
+    const Color disk_color = detail.rare && supplied_present(ToastArt::RareSheet) ? Color{66, 175, 13} : badge;
+    const Color disk = blend(blend(shell, glow, m.pulse), disk_color, m.expansion);
     dl->AddRectFilled(lo, hi, color(shell, m.opacity), radius);
     dl->AddCircleFilled(badge_center, radius, color(disk, m.opacity));
     const float icon_radius = radius * .5f;
-    if (m.logo > 0.f)
+    if (m.logo > 0.f && !supplied_icon(dl, ToastArt::Xbox, badge_center, icon_radius, m.logo * m.opacity))
         orb(dl, badge_center, icon_radius, disk, m.logo * m.opacity);
-    const Rarity detail = rarity(achievement.rare, achievement.rarity_percent);
     if (m.emblem > 0.f) {
         const float alpha = m.emblem * m.opacity;
         const float size = icon_radius * (.78f + .22f * m.emblem);
-        if (detail.rare)
-            gem(dl, badge_center, size, disk, elapsed, alpha);
-        else
-            trophy(dl, badge_center, size, alpha);
+        if (detail.rare) {
+            if (!supplied_icon(dl, ToastArt::RareSheet, badge_center, radius, alpha, elapsed))
+                gem(dl, badge_center, size, disk, elapsed, alpha);
+        } else {
+            // The handleless cup leads the entrance silhouette; finish with
+            // the complete supplied trophy once the emblem has settled.
+            const ToastArt art = m.emblem < .65f ? ToastArt::TrophyCup : ToastArt::TrophyFull;
+            if (!supplied_icon(dl, art, badge_center, size, alpha) &&
+                !supplied_icon(dl, ToastArt::TrophyFull, badge_center, size, alpha))
+                trophy(dl, badge_center, size, alpha);
+        }
     }
 
     if (m.text <= 0.f || !regular)
@@ -184,7 +300,9 @@ void draw_achievement_toast(ImDrawList* dl, ImFont* regular, ImFont* heading, Im
     float x = text_x;
     const float size = 17.f * unit;
     if (achievement.score) {
-        gamerscore(dl, heading, ImVec2(x + 9.5f * unit, title_y + size * .5f), unit, alpha);
+        const ImVec2 score_center(x + 9.5f * unit, title_y + size * .5f);
+        if (!supplied_icon(dl, ToastArt::Gamerscore, score_center, 10.5f * unit, alpha))
+            gamerscore(dl, heading, score_center, unit, alpha);
         x += 25.f * unit;
         char score[24];
         snprintf(score, sizeof(score), "%u - ", achievement.score);
