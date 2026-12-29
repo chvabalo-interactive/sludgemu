@@ -1,4 +1,4 @@
-import { HOTKEY_KEYS, OUTPUT_HEIGHTS, UPSCALE_MODES } from "./types";
+import { ACHIEVEMENT_TOAST_POSITIONS, HOTKEY_KEYS, OUTPUT_HEIGHTS, UPSCALE_MODES } from "./types";
 import type { Hotkeys, Profile } from "./types";
 
 /** Frontend validation mirrors the limits enforced by the Rust launcher. */
@@ -38,6 +38,8 @@ export function validateProfile(p: Profile): string | null {
     if (mode !== null && (!Number.isInteger(mode) || mode < 0 || mode >= UPSCALE_MODES.length))
       return "Unknown upscaling mode.";
   }
+  if (p.achievementToastPosition !== null && !ACHIEVEMENT_TOAST_POSITIONS.includes(p.achievementToastPosition))
+    return "Unknown achievement toast position.";
   if (!["trace", "debug", "info", "warn", "error"].includes(p.logLevel)) return "Unknown log level.";
   if (!["inherit", "on", "off"].includes(p.overlay)) return "Unknown overlay setting.";
   if (!["inherit", "on", "off"].includes(p.shaderCache)) return "Unknown shader cache setting.";

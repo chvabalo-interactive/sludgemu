@@ -11,6 +11,14 @@ describe("per-game settings", () => {
       .toMatchObject({ vsync: false, gpuDebug: true, model: "series-s" });
   });
 
+  it("keeps toast position global across unchanged sparse game profiles", () => {
+    const game = patchGameProfile({}, { vsync: false });
+    expect(game).toEqual({ vsync: false });
+    expect(effectiveGameProfile({ ...DEFAULT_PROFILE, achievementToastPosition: 0 }, game).achievementToastPosition).toBe(0);
+    expect(effectiveGameProfile({ ...DEFAULT_PROFILE, achievementToastPosition: 4 }, game).achievementToastPosition).toBe(4);
+    expect(effectiveGameProfile(DEFAULT_PROFILE, game).achievementToastPosition).toBeNull();
+  });
+
   it("keeps explicit false and zero, and resets only the requested field", () => {
     const game = patchGameProfile({}, { vsync: false, outputHeight: 0, kbm: false });
     expect(patchGameProfile(game, { vsync: null })).toEqual({ outputHeight: 0, kbm: false });

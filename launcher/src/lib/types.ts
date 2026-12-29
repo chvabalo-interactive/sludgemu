@@ -3,6 +3,9 @@ export type Upscaler = "auto" | "fsr" | "dlss";
 export type LogLevel = "trace" | "debug" | "info" | "warn" | "error";
 export type TriState = "inherit" | "on" | "off";
 export type ShaderBackend = "inherit" | "dxil" | "hlsl";
+/** Native anchor order, not the presentation order in the 3×2 screen diagram. */
+export const ACHIEVEMENT_TOAST_POSITIONS = [0, 1, 2, 3, 4, 5] as const;
+export type AchievementToastPosition = typeof ACHIEVEMENT_TOAST_POSITIONS[number];
 
 export const OUTPUT_HEIGHTS = [0, 720, 900, 1080, 1440, 2160] as const;
 export const UPSCALE_MODES = ["Automatic", "Quality", "Balanced", "Performance", "Ultra Performance"] as const;
@@ -17,6 +20,7 @@ export interface Profile {
   outputHeight: number | null;
   dlssMode: number | null;
   fsrMode: number | null;
+  achievementToastPosition: AchievementToastPosition | null;
   logLevel: LogLevel;
   kbm: boolean;
   console: boolean;
@@ -50,6 +54,7 @@ export const DEFAULT_PROFILE: Profile = {
   outputHeight: null,
   dlssMode: null,
   fsrMode: null,
+  achievementToastPosition: null,
   logLevel: "info",
   kbm: false,
   console: false,
@@ -74,7 +79,7 @@ export const DEFAULT_PROFILE: Profile = {
 };
 
 /** Stored game settings contain only fields that the user explicitly overrides. */
-export type GameProfile = Partial<Profile>;
+export type GameProfile = Partial<Omit<Profile, "achievementToastPosition">>;
 
 /** A game without overrides follows freshly read defaults, while these native preferences
  * stay unset so the runtime can use its saved preference and allow in-game adjustments. */
@@ -91,17 +96,17 @@ export function gameProfileFromDefaults(defaults: Profile): Profile {
 }
 
 export function effectiveGameProfile(defaults: Profile, overrides: GameProfile): Profile {
-  return { ...gameProfileFromDefaults(defaults), ...overrides };
+  return { ...gameProfileFromDefaults(defaults), ...overrides, achievementToastPosition: defaults.achievementToastPosition };
 }
 
 export function sameGameProfile(a: GameProfile, b: GameProfile): boolean {
-  const keys = Object.keys(a) as (keyof Profile)[];
+  const keys = Object.keys(a) as (keyof GameProfile)[];
   return keys.length === Object.keys(b).length && keys.every((key) => a[key] === b[key]);
 }
 
 export function inheritGameField(overrides: GameProfile, key: keyof Profile): GameProfile {
   const next = { ...overrides };
-  delete next[key];
+  if (key !== "achievementToastPosition") delete next[key];
   return next;
 }
 

@@ -2,6 +2,7 @@ import { useId, type ReactNode } from "react";
 import { OUTPUT_HEIGHTS, UPSCALE_MODES, type GameProfile, type Profile } from "@/lib/types";
 import { LIMITS, validateProfile } from "@/lib/args";
 import { SettingsGroup } from "@/components/SettingsLayout";
+import { AchievementToastPositionPicker } from "@/components/AchievementToastPositionPicker";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import {
@@ -319,7 +320,7 @@ export function ProfileEditor({ value, onChange, variant = "full", global = fals
               </Select>
             </UserRow>
             </SettingsGroup>
-            <SettingsGroup title="Performance overlay" description="Startup behavior for the in-game HUD.">
+            <SettingsGroup title={global ? "Overlay & notifications" : "Performance overlay"} description={global ? "Startup HUD and achievement popup preferences." : "Startup behavior for the in-game HUD."}>
             <UserRow
               label="In-game overlay" source={source("overlay")}
               description="Choose whether the performance HUD appears at startup."
@@ -335,6 +336,19 @@ export function ProfileEditor({ value, onChange, variant = "full", global = fals
                 </SelectContent>
               </Select>
             </UserRow>
+            {global ? (
+              <UserRow
+                label="Achievement toast position"
+                description="Choose where achievement banners appear on screen. Game default lets the title choose, normally bottom center."
+                error={fieldError(/achievement toast position/i)}
+              >
+                <AchievementToastPositionPicker
+                  value={value.achievementToastPosition ?? null}
+                  invalid={Boolean(fieldError(/achievement toast position/i))}
+                  onChange={achievementToastPosition => onChange({ ...value, achievementToastPosition })}
+                />
+              </UserRow>
+            ) : null}
             </SettingsGroup>
         </div>
       ) : null}

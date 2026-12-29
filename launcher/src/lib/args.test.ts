@@ -36,6 +36,14 @@ describe("validateProfile", () => {
     expect(validateProfile(patched({ fsrMode: 5 }))).not.toBeNull();
   });
 
+  it("validates all six toast anchors and game-default inheritance", () => {
+    expect(DEFAULT_PROFILE.achievementToastPosition).toBeNull();
+    for (const achievementToastPosition of [0, 1, 2, 3, 4, 5, null] as const)
+      expect(validateProfile(patched({ achievementToastPosition }))).toBeNull();
+    for (const invalid of [-1, 6, 2.5, "top-left"])
+      expect(validateProfile(patched({ achievementToastPosition: invalid as Profile["achievementToastPosition"] }))).not.toBeNull();
+  });
+
   it("does not freeze shared preferences in a new game profile", () => {
     expect(gameProfileFromDefaults(patched({
       upscaler: "fsr", fullscreen: true, vsync: false, outputHeight: 900, dlssMode: 3, fsrMode: 4, console: true,
