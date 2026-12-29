@@ -1,5 +1,7 @@
 #pragma once
 
+#include "gpu/achievement_toast_position.h"
+
 enum class UpscaleMode : int { Automatic, Quality, Balanced, Performance, UltraPerformance };
 inline constexpr unsigned output_heights[] = {0, 720, 900, 1080, 1440, 2160};
 
@@ -14,6 +16,9 @@ struct UserSettings {
     bool gpu_debug = false, gpu_dred = false, gpu_serialize = false, frame_stats = false;
     // Normalized [0,1] position of the HUD within its margins.
     float hud_x = 0.0f, hud_y = 0.0f;
+    // Unset follows the title's notification hint (bottom-center initially).
+    // An explicit choice is shared by launcher and native CLI, not a game override.
+    AchievementToastPosition achievement_toast_position = AchievementToastPosition::GameDefault;
 };
 
 UserSettings user_settings_load();

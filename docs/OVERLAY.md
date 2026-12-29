@@ -37,7 +37,14 @@ Open **Home → Achievements** to view progress. **Preview notification** plays 
 trophy and **Preview rare** plays the animated diamond. Neither changes progress.
 Unlock notifications work with the HUD and settings closed. They use a native animated
 green badge that expands into a two-line capsule, holds the achievement name and Gamerscore,
-then retracts. Actual unlocks remain queued one at a time; the position hint is respected.
+then retracts. Actual unlocks remain queued one at a time.
+
+Choose **Achievement toast position** in the desktop launcher settings to use bottom-center,
+bottom-left, bottom-right, top-center, top-left, or top-right for all titles. **Game default**
+(the default) follows the title's notification-position hint, which starts at bottom-center.
+An explicit user choice takes precedence over that hint and remains fixed for the duration
+of each notification. The optional shared `settings.ini` key `achievement_toast_position`
+stores the explicit position as 0–5 in that order; removing the key restores Game default.
 
 Add `"rare": true` to a `definitions.json` entry for the diamond and rare sound. Rarity is
 independent of medal tier. Without a rarity flag, unlocks use the standard trophy.

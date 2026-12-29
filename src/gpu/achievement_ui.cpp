@@ -2,6 +2,7 @@
 #include "gpu/achievement_toast.h"
 #include "gpu/achievement_toast_motion.h"
 #include "gpu/achievement_sound_win.h"
+#include "gpu/user_settings.h"
 
 #include <windows.h>
 #include <mmsystem.h>
@@ -20,9 +21,14 @@
 namespace {
 Achievement toast;
 achievement_banner::Playback playback;
+u32 toast_position;
 
 void start_toast(double now) {
     playback.begin(now);
+    // Resolve the explicit user preference or the guest's hint once, when
+    // this toast starts. A changing guest hint cannot move an active toast.
+    toast_position = resolve_achievement_toast_position(
+        user_settings_current().achievement_toast_position, achievements_position());
     wchar_t base[MAX_PATH], file[MAX_PATH];
     DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
     // Async PlaySound can report success before it discovers a missing file.
@@ -163,7 +169,7 @@ void achievement_toast(ImFont* heading) {
         return;
     }
     draw_achievement_toast(ImGui::GetForegroundDrawList(), ImGui::GetFont(), heading,
-                          ImGui::GetIO().DisplaySize, toast, achievements_position(), playback.elapsed(now));
+                          ImGui::GetIO().DisplaySize, toast, toast_position, playback.elapsed(now));
 }
 
 namespace {

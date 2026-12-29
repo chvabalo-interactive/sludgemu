@@ -5,6 +5,7 @@
 #include "gpu/achievement_toast_motion.h"
 #include "gpu/achievement_toast_asset.h"
 #include "gpu/achievement_sound.h"
+#include "gpu/user_settings.h"
 #include "test.h"
 
 // The overlay telemetry is pure timestamp math (gpu/overlay_telemetry.cpp): these tests pin the
@@ -67,6 +68,40 @@ static void test_achievement_banner() {
     CHECK(player.active());
     CHECK(!player.advance(30.5, false, pop) && !player.needs_draw(false) && pops == 2);
     CHECK(!player.advance(31., false, pop) && pops == 2);
+}
+
+static void test_achievement_toast_position() {
+    using namespace achievement_banner;
+    constexpr AchievementToastPosition game_default = AchievementToastPosition::GameDefault;
+    CHECK(UserSettings{}.achievement_toast_position == game_default);
+    CHECK(resolve_achievement_toast_position(game_default, 0) == 0);
+    CHECK(resolve_achievement_toast_position(game_default, 5) == 5);
+    CHECK(resolve_achievement_toast_position(game_default, 6) == 0);
+    CHECK(!achievement_toast_position_from_ini(6));
+    CHECK(!achievement_toast_position_from_ini(~0u));
+    CHECK(parse_achievement_toast_position(L"game-default") == game_default);
+    CHECK(!parse_achievement_toast_position(L""));
+    CHECK(!parse_achievement_toast_position(L"7"));
+    CHECK(!parse_achievement_toast_position(L"bottom"));
+    CHECK(!parse_achievement_toast_position(L"top-left "));
+
+    constexpr const wchar_t* names[] = {
+        L"bottom-center", L"bottom-left", L"bottom-right",
+        L"top-center", L"top-left", L"top-right",
+    };
+    for (unsigned i = 0; i < 6; ++i) {
+        const auto preference = achievement_toast_position_from_ini(i);
+        CHECK(preference && parse_achievement_toast_position(names[i]) == preference);
+        for (unsigned hint = 0; hint < 6; ++hint) {
+            CHECK(resolve_achievement_toast_position(game_default, hint) == hint);
+            CHECK(resolve_achievement_toast_position(*preference, hint) == i);
+        }
+        const auto bounds = geometry(1920, 1080, resolve_achievement_toast_position(*preference, 0), motion(5.));
+        const float expected_x = i % 3 == 1 ? 40.f : i % 3 == 2 ? 1525.f : 782.5f;
+        const float expected_y = i >= 3 ? 40.f : 965.f;
+        CHECK(near(bounds.x, expected_x, .01f));
+        CHECK(near(bounds.y, expected_y, .01f));
+    }
 }
 
 static void test_optional_toast_art() {
@@ -155,6 +190,7 @@ static void test_achievement_sound() {
 
 void test_overlay() {
     test_achievement_banner();
+    test_achievement_toast_position();
     test_optional_toast_art();
     test_achievement_sound();
     // Ring basics: intervals and counts at a steady 100 fps (10 ms).

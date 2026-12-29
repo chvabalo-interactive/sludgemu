@@ -16,6 +16,7 @@
 //   --frame-dump[=DIR]   F9 dumps what every pass of the next frame wrote (default DIR: frame_dumps)
 //   --frame-dump-at=S    also dump the frame presented S seconds after the title's first present
 //   --model=MODEL        console to present as: series-x or series-s (default: what the host fits)
+//   --achievement-toast-position=POSITION  override the saved achievement notification placement for this run
 //   --no-warm-pipelines  skip precompiling the compute pipelines earlier runs recorded
 //   --warm-all-pipelines  first make every pipeline earlier runs recorded, used or not
 //   --kbm                give the title a keyboard and mouse instead of mapping them to gamepad input
@@ -73,6 +74,14 @@ static bool parse_options(int argc, wchar_t** argv, LaunchConfig* opt) {
                 cli_error(L"Unknown console model: %s\nUse series-x or series-s.", a + 8);
                 return false;
             }
+        } else if (std::wstring_view(a).starts_with(L"--achievement-toast-position=")) {
+            const auto value = std::wstring_view(a).substr(std::wstring_view(L"--achievement-toast-position=").size());
+            const auto position = parse_achievement_toast_position(value);
+            if (!position) {
+                cli_error(L"Unknown achievement toast position: %s\nUse game-default, bottom-center, bottom-left, bottom-right, top-center, top-left or top-right.", a);
+                return false;
+            }
+            opt->settings.achievement_toast_position = *position;
         } else if (wcscmp(a, L"--gpu-debug") == 0) {
             opt->settings.gpu_debug = true;
         } else if (wcscmp(a, L"--gpu-dred") == 0) {

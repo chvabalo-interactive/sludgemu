@@ -56,7 +56,10 @@ void parse_line(UserSettings& settings, char* line) {
         settings.hud_x = number / 1000.0f;
     else if (!strcmp(line, "hud_y") && number <= 1000)
         settings.hud_y = number / 1000.0f;
-    else if (number <= 1) {
+    else if (!strcmp(line, "achievement_toast_position")) {
+        if (const auto position = achievement_toast_position_from_ini((unsigned)number))
+            settings.achievement_toast_position = *position;
+    } else if (number <= 1) {
         for (const Toggle& toggle : toggles)
             if (!strcmp(line, toggle.name))
                 settings.*toggle.field = number != 0;
@@ -97,6 +100,8 @@ static bool save_preferences(const UserSettings& settings) {
     fprintf(file, "output_height=%u\n", settings.output_height);
     fprintf(file, "dlss_mode=%d\nfsr_mode=%d\n", (int)settings.dlss_mode, (int)settings.fsr_mode);
     fprintf(file, "hud_x=%.0f\nhud_y=%.0f\n", settings.hud_x * 1000.0, settings.hud_y * 1000.0);
+    if (valid_achievement_toast_anchor((unsigned)settings.achievement_toast_position))
+        fprintf(file, "achievement_toast_position=%u\n", (unsigned)settings.achievement_toast_position);
     for (const Toggle& toggle : toggles)
         fprintf(file, "%s=%d\n", toggle.name, settings.*toggle.field);
     bool ok = !ferror(file);
@@ -132,6 +137,7 @@ bool user_settings_save_edits(const UserSettings& settings) {
     merge(&UserSettings::fsr_mode);
     merge(&UserSettings::hud_x);
     merge(&UserSettings::hud_y);
+    merge(&UserSettings::achievement_toast_position);
     if (!save_preferences(saved))
         return false;
     current = settings;

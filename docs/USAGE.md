@@ -35,6 +35,7 @@ otherwise (override with `--model=`).
 | `--no-store-patches` | Leave title code that stores to GPU-visible memory unpatched. By default, store instructions that keep hitting write-watched pages are redirected at run time so they stop faulting; use this switch if a title misbehaves with it |
 | `--gpu-warp` | Run on the WARP software rasterizer instead of the GPU |
 | `--upscaler=fsr` \| `--upscaler=dlss` | Override the saved upscaler; default DLSS Quality where supported (see [DLSS](#dlss)) |
+| `--achievement-toast-position=POSITION` | Override the shared achievement toast position for this launch: `game-default`, `bottom-center`, `bottom-left`, `bottom-right`, `top-center`, `top-left` or `top-right` |
 | `--no-warm-pipelines` | Start the title without preparing recorded pipelines first (see [Shader preparation](#shader-preparation)) |
 | `--warm-all-pipelines` | Prepare every recorded pipeline first, used so far or not (see [Shader preparation](#shader-preparation)) |
 | `--frame-dump` | Enable frame dumps; press `F9` in the title window to dump the next frame |
@@ -220,8 +221,8 @@ RS_LEFT RS_RIGHT`. Limits: 4096 events, 256 KiB script file.
 
 ## Settings and startup progress
 
-Display, upscaler, pipeline preparation and graphics diagnostics preferences
-are shared with the desktop app through `%LOCALAPPDATA%\sludgemu\settings.ini`.
+Display, upscaler, achievement notification position, pipeline preparation and graphics
+diagnostics preferences are shared with the desktop app through `%LOCALAPPDATA%\sludgemu\settings.ini`.
 CLI options override the corresponding preferences for that run. Desktop
 per-game profiles are used only for launches from the library. Adjusting
 a setting in the in-game panel saves it to the shared preferences, not

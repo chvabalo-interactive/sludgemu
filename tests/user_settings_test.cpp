@@ -1,0 +1,109 @@
+#include "gpu/user_settings.h"
+
+#include <windows.h>
+#include <cstdio>
+#include <cstring>
+
+namespace {
+int failures;
+#define CHECK(test) do { if (!(test)) { std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #test); ++failures; } } while (0)
+
+struct IsolatedSettings {
+    wchar_t previous[MAX_PATH]{}, root[MAX_PATH]{}, folder[MAX_PATH]{}, ini[MAX_PATH]{};
+    bool redirected = false, created = false;
+
+    bool init() {
+        wchar_t temp[MAX_PATH]{};
+        const DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", previous, MAX_PATH);
+        const DWORD temp_length = GetTempPathW(MAX_PATH, temp);
+        if (length >= MAX_PATH || !temp_length || temp_length >= MAX_PATH ||
+            !GetTempFileNameW(temp, L"smu", 0, root) || !DeleteFileW(root) ||
+            !CreateDirectoryW(root, nullptr))
+            return false;
+        created = true;
+        if (_snwprintf_s(folder, MAX_PATH, _TRUNCATE, L"%s\\sludgemu", root) < 0 ||
+            _snwprintf_s(ini, MAX_PATH, _TRUNCATE, L"%s\\settings.ini", folder) < 0 ||
+            !CreateDirectoryW(folder, nullptr))
+            return false;
+        redirected = SetEnvironmentVariableW(L"LOCALAPPDATA", root) != FALSE;
+        return redirected;
+    }
+
+    ~IsolatedSettings() {
+        if (redirected)
+            SetEnvironmentVariableW(L"LOCALAPPDATA", previous[0] ? previous : nullptr);
+        if (created) {
+            DeleteFileW(ini);
+            RemoveDirectoryW(folder);
+            RemoveDirectoryW(root);
+        }
+    }
+
+    void write(const char* body) {
+        FILE* file = _wfopen(ini, L"wb");
+        CHECK(file);
+        if (file) {
+            CHECK(std::fputs(body, file) >= 0);
+            CHECK(std::fclose(file) == 0);
+        }
+    }
+
+    bool contains_position() {
+        FILE* file = _wfopen(ini, L"rb");
+        CHECK(file);
+        if (!file)
+            return false;
+        char data[4096]{};
+        const size_t n = std::fread(data, 1, sizeof(data) - 1, file);
+        std::fclose(file);
+        data[n] = 0;
+        return std::strstr(data, "achievement_toast_position=") != nullptr;
+    }
+};
+} // namespace
+
+int main() {
+    IsolatedSettings temp;
+    if (!temp.init()) {
+        std::fputs("Could not isolate settings.ini test; refusing to touch real user settings.\n", stderr);
+        return 1;
+    }
+    using Position = AchievementToastPosition;
+    // Legacy/missing settings retain guest hints, initially bottom-center.
+    CHECK(user_settings_load().achievement_toast_position == Position::GameDefault);
+    temp.write("scale=110\nachievement_toast_position=-1\nachievement_toast_position=6\n"
+               "achievement_toast_position=bogus\nachievement_toast_position=2x\n");
+    CHECK(user_settings_load().achievement_toast_position == Position::GameDefault);
+    CHECK(user_settings_load().scale == 1.10f);
+
+    for (unsigned i = 0; i < 6; ++i) {
+        char text[128];
+        std::snprintf(text, sizeof(text), "achievement_toast_position=%u\nachievement_toast_position=garbage\n", i);
+        temp.write(text);
+        CHECK(user_settings_load().achievement_toast_position == (Position)i);
+    }
+    // An effective CLI override is never written back by an unrelated overlay
+    // edit; the global user's explicit saved setting survives.
+    UserSettings effective = user_settings_load();
+    CHECK(effective.achievement_toast_position == Position::TopRight);
+    effective.achievement_toast_position = Position::BottomLeft;
+    user_settings_begin_session(effective);
+    effective.opacity = .81f;
+    CHECK(user_settings_save_edits(effective));
+    CHECK(user_settings_load().achievement_toast_position == Position::TopRight);
+
+    // Explicit native edits round-trip, including bottom-center (zero).
+    effective.achievement_toast_position = Position::BottomCenter;
+    CHECK(user_settings_save_edits(effective));
+    CHECK(user_settings_load().achievement_toast_position == Position::BottomCenter);
+    CHECK(temp.contains_position());
+
+    // Game default is absence, never the private sentinel on disk.
+    effective.achievement_toast_position = Position::GameDefault;
+    CHECK(user_settings_save_edits(effective));
+    CHECK(user_settings_load().achievement_toast_position == Position::GameDefault);
+    CHECK(!temp.contains_position());
+    if (!failures)
+        std::puts("native settings: missing/malformed, all six anchors, session override, reset round-trip PASS");
+    return failures != 0;
+}
