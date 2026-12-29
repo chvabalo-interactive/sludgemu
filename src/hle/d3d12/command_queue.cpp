@@ -88,8 +88,11 @@ void console_queues_wake() {
 // nullptr if there is nothing to run (the pipeline failed, logged; or no list). `*entry` is the list's
 // for gpu_list_pool_submitted. Queue lock held.
 static ID3D12CommandList* record_deferred(ConsoleCommandQueue* self, const DeferredDispatch* d, u32* entry) {
-    ID3D12GraphicsCommandList8* list =
-        gpu_list_pool_begin(&self->deferred_lists, gpu_queue_completed(self->slot), entry);
+    GpuListPool* pool = d->bindings ? &self->binding_lists : &self->deferred_lists;
+    u64 completed = gpu_queue_completed(self->slot);
+    if (completed == ~0ull) // removed device, not completion of staged lists
+        return nullptr;
+    ID3D12GraphicsCommandList8* list = gpu_list_pool_begin(pool, completed, entry);
     if (!list)
         return nullptr;
     bool recorded = deferred_dispatch_record(d, list);
@@ -97,6 +100,7 @@ static ID3D12CommandList* record_deferred(ConsoleCommandQueue* self, const Defer
     if (FAILED(hr)) {
         if (!gpu_device_lost(hr))
             LOG_E("d3d12", "cannot record a deferred dispatch (0x%08lx); it is lost", (unsigned long)hr);
+        gpu_list_pool_discard(pool, *entry);
         return nullptr;
     }
     return recorded ? list : nullptr; // one not submitted is taken again by the next begin
@@ -850,6 +854,7 @@ static void queue_destroy(void* object) {
     gpu_list_pool_release(&queue->writers);
     gpu_list_pool_release(&queue->uploaders);
     gpu_list_pool_release(&queue->deferred_lists);
+    gpu_list_pool_release(&queue->binding_lists);
     gpu_ring_release(&queue->scratch);
     gpu_ring_release(&queue->staging);
 }
@@ -916,6 +921,8 @@ static HRESULT WINAPI queue_copy_page_mappings_batch_x(ConsoleCommandQueue*, UIN
 struct SubmitBatch {
     ID3D12CommandList* lists[SUBMIT_BATCH];
     ListRecording* owners[SUBMIT_BATCH];
+    u32 binding_entries[SUBMIT_BATCH];
+    u32 binding_count;
     u32 count;
     u32 after_slot;
     u32 after_generation;
@@ -929,6 +936,10 @@ static u64 flush(ConsoleCommandQueue* self, SubmitBatch* b, u64 last, bool* pt_s
         return last;
     u64 number = submit(self, b->count, b->lists, b->after_slot, b->after_generation, b->after, b->upload_gen,
                         false, pt_synced);
+    if (b->binding_count) {
+        gpu_list_pool_commit_batch(&self->binding_lists, b->binding_entries, b->binding_count, number);
+        b->binding_count = 0;
+    }
     // Replay waits for the last batch containing this recording, not unrelated lists after
     // a queue wait. A reserved batch counts too: its fence cannot pass until it is handed.
     for (u32 i = 0; i < b->count; i++) {
@@ -1022,6 +1033,7 @@ static void execute_lists(ConsoleCommandQueue* self, UINT count, ListRecording* 
     gpu_ring_trim(&self->staging);
     SubmitBatch b;
     b.count = 0;
+    b.binding_count = 0;
     b.after_slot = GPU_NO_QUEUE;
     b.upload_gen = uploads_drained ? group.upload_gen : 0;
     bool pt_synced = false;
@@ -1085,6 +1097,21 @@ static void execute_lists(ConsoleCommandQueue* self, UINT count, ListRecording* 
             }
             if (s + 1 == list->segment_count)
                 break;
+            // Both variants are ready. Resolve the volatile snapshot at submission, after
+            // table mirroring, and append the selected work in the guest's original order.
+            // Unlike a compiler wait this is not a synchronization point or a queue signal.
+            if (seg.sync == LIST_SYNC_DEFERRED && seg.deferred->bindings) {
+                if (b.count == SUBMIT_BATCH)
+                    last = flush(self, &b, last, &pt_synced);
+                u32 entry;
+                if (ID3D12CommandList* dispatch = record_deferred(self, seg.deferred, &entry)) {
+                    gpu_list_pool_stage(&self->binding_lists, entry);
+                    b.binding_entries[b.binding_count++] = entry;
+                    b.owners[b.count] = list;
+                    b.lists[b.count++] = dispatch;
+                }
+                continue;
+            }
             if (seg.sync == LIST_SYNC_WAIT) {
                 u64 comp = seg.fence->GetCompletedValue();
                 if (comp != UINT64_MAX && comp >= seg.value) {
@@ -1702,5 +1729,7 @@ HRESULT console_create_command_queue(ConsoleDevice*, const D3D12_COMMAND_QUEUE_D
     queue->writers.name = "fence value writes";
     queue->uploaders.name = "texture uploads";
     queue->deferred_lists.name = "deferred dispatches";
+    queue->binding_lists.type = d.Type;
+    queue->binding_lists.name = "bound dispatches";
     return console_return(queue, iid, out);
 }

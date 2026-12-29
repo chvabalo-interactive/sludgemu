@@ -3817,10 +3817,17 @@ static void test_bound_physical_block() {
         // 1. Unmapped pages fail.
         MemBlock blk = {};
         CHECK(!mem_bound_physical_block(gpu_only, PAGE, &blk));
+        bool physical = false;
+        CHECK(!mem_unique_gpu_span(gpu_only, PAGE, &physical));
 
         // 2. Map f[0..3] pending in fl=0x3 gpu_only and f[0..1] in fl=0x7 coherent.
         CHECK(mem_map_physical(gpu_only, 4, f));
+        CHECK(mem_unique_gpu_span(gpu_only + 4, 4 * PAGE - 4, &physical) && physical);
         CHECK(mem_map_physical(coherent, 2, f));
+        CHECK(!mem_unique_gpu_span(coherent, PAGE, &physical));
+        CHECK(!mem_unique_gpu_span(gpu_only + 2 * PAGE - 1, 2, &physical));
+        CHECK(mem_unique_gpu_span(gpu_only + 2 * PAGE, 2 * PAGE, &physical));
+        CHECK(!mem_unique_gpu_span(gpu_only + 2 * PAGE, 2 * PAGE + 1, &physical));
 
         // Unbound frames must fail and stay unbound.
         CHECK(!mem_bound_physical_block(gpu_only, PAGE, &blk));

@@ -118,7 +118,9 @@ static void release_object_buffer(u8* ptr) {
 // record: LS HS ES GS VS PS at +0x08..+0x30, the mesh stage's at +0x48 and compute's at +0x60 (stages the
 // object doesn't hold have STAGE_ABSENT). A record holds the code's offset and size (u64s, from the
 // payload) and at +0x14 flags (bit 5: wave32), +0x4C the LDS bytes; the stage's data follows the
-// record, which is RECORD_SIZE long. From the end of the record:
+// record, which is RECORD_SIZE long. A record also holds the offset (u64, from the payload) of its root
+// layout table at +0x28 and of its used-resource table at +0x30, with their entry counts at +0x38 and
+// +0x3c; entries are 20 bytes each. From the end of the record:
 //   vertex:  +0x194 SPI_SHADER_PGM_RSRC2 of the hardware vertex stage, +0x1A0 PA_CL_VS_OUT_CNTL; a vertex
 //            shader compiled to feed a geometry shader holds an ES record alone, +0x1AC its LDS item size
 //            (dwords)
@@ -147,6 +149,10 @@ static void release_object_buffer(u8* ptr) {
 #define RECORD_VGPRS          0x50
 #define RECORD_FLAG_WAVE32    (1u << 5)
 #define RECORD_LDS            0x4C
+#define RECORD_LAYOUT         0x28
+#define RECORD_USED           0x30
+#define RECORD_COUNTS         0x38
+#define RECORD_NATIVE_BYTES   20
 #define VS_RSRC2              0x194
 #define VS_OUT_CNTL           0x1A0
 #define PS_RSRC2              0x128
@@ -209,6 +215,24 @@ static u32 stage_slot(ShaderStage stage) {
     default:
         return 0;
     }
+}
+
+// A root layout or used-resource table of the FSSM record: `count_at` holds the entry count, entries of
+// RECORD_NATIVE_BYTES from the u64 payload-relative offset at `at`. An empty table has no pointer and
+// doesn't read its offset.
+static bool read_native_table(const u8* payload, u64 payload_size, const u8* record, u32 at, u32 count_at,
+                              const u8** entries, u32* count) {
+    *entries = nullptr;
+    *count = 0;
+    u32 n = read_u32(record + count_at);
+    if (!n)
+        return true;
+    u64 offset = read_u64(record + at), bytes = (u64)n * RECORD_NATIVE_BYTES;
+    if (offset > payload_size || bytes > payload_size - offset)
+        return false;
+    *entries = payload + offset;
+    *count = n;
+    return true;
 }
 
 #define PART_DXIL 0x4C495844u // "DXIL"
@@ -861,6 +885,14 @@ bool console_container_open(const void* bytecode, usize size, ShaderStage stage,
     }
     out->code = (u8*)payload + code_at;
     out->code_size = (u32)code_size;
+    if (!read_native_table(payload, payload_size, record, RECORD_LAYOUT, RECORD_COUNTS, &out->native_layout,
+                           &out->native_layout_count) ||
+        !read_native_table(payload, payload_size, record, RECORD_USED, RECORD_COUNTS + 4, &out->native_used,
+                           &out->native_used_count)) {
+        *error = "console shader object with a root layout or used-resource table out of bounds";
+        console_container_close(out);
+        return false;
+    }
     out->wave32 = (read_u32(record + RECORD_FLAGS) & RECORD_FLAG_WAVE32) != 0;
     out->lds_bytes = read_u32(record + RECORD_LDS);
     // The FSSM layout records VGPR usage. Round to the programmed RSRC1 allocation,

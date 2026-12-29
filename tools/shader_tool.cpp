@@ -60,6 +60,7 @@
 #include <dxcapi.h>
 
 #include "gpu/code_store.h"
+#include "gpu/shader_bindings.h"
 #include "shader/console_pipeline.h"
 #include "shader/dxil/dxil_from_ir.h"
 #include "shader/dxil_ops.h"
@@ -215,42 +216,45 @@ static bool read_root_layout(const char* path, ConsoleRootLayout* layout) {
     FILE* f = fopen(path, "r");
     if (!f)
         return false;
-    char line[2048];
     unsigned flags = 0, params = 0;
-    if (!fgets(line, sizeof(line), f) || sscanf(line, "flags %x params %u", &flags, &params) != 2) {
-        fclose(f);
-        return false;
-    }
+    bool ok = fscanf(f, "flags %x params %u", &flags, &params) == 2 && params <= SHADER_MAX_ROOT_PARAMETERS;
     layout->flags = flags;
     layout->parameter_count = (u8)params;
-    for (u32 i = 0; i < params && fgets(line, sizeof(line), f); i++) {
+    for (u32 i = 0; ok && i < params; i++) {
+        int c;
+        while ((c = fgetc(f)) != EOF && c != '\n') {}
         unsigned index = 0, type = 0, vis = 0;
-        int used = 0;
-        if (sscanf(line, "param %u type %u vis %u%n", &index, &type, &vis, &used) != 3 ||
-            index >= SHADER_MAX_ROOT_PARAMETERS)
+        ok = fscanf(f, "param %u type %u vis %u", &index, &type, &vis) == 3 && index == i;
+        if (!ok)
             break;
         ConsoleRootParameter& p = layout->parameters[index];
-        const char* rest = line + used;
         switch (type) {
         case 0: { // table
             p.type = ROOT_TABLE;
-            int n = 0;
             unsigned rt, count, reg, space, offset;
-            while (sscanf(rest, " range %u %u %u %u %u%n", &rt, &count, &reg, &space, &offset, &n) == 5 &&
-                   p.range_count < SHADER_MAX_TABLE_RANGES) {
-                if (rt == 3)
-                    p.sampler_table = true;
-                TableRange& r = p.ranges[p.range_count++];
-                r.kind = rt == 0 ? RANGE_SRV : rt == 1 ? RANGE_UAV : RANGE_CBV;
-                r.count = count;
-                r.offset = offset;
-                rest += n;
+            while (true) {
+                int next = fgetc(f);
+                if (next != ' ') {
+                    if (next != EOF)
+                        ungetc(next, f);
+                    break;
+                }
+                if (fscanf(f, "range %u %u %u %u %u", &rt, &count, &reg, &space, &offset) != 5) {
+                    ok = false;
+                    break;
+                }
+                p.sampler_table |= rt == 3;
+                TableRange range = {};
+                range.kind = rt == 0 ? RANGE_SRV : rt == 1 ? RANGE_UAV : RANGE_CBV;
+                range.count = count;
+                range.offset = offset;
+                layout->append_range(p, range);
             }
             break;
         }
         case 1: {
             unsigned n = 0;
-            sscanf(rest, " constants %u", &n);
+            ok = fscanf(f, " constants %u", &n) == 1;
             p.type = ROOT_CONSTANTS;
             p.constants = (u8)n;
             break;
@@ -267,10 +271,10 @@ static bool read_root_layout(const char* path, ConsoleRootLayout* layout) {
         }
     }
     fclose(f);
-    return true;
+    return ok;
 }
 
-// ShaderInfo for one stage of a dumped graphics pipeline.
+// ShaderInfo for one stage of a dumped graphics pipeline. Caller owns info->ranges on success.
 static bool pipeline_info(const char* dir, const char* name, bool pixel, ShaderInfo* info) {
     char path[MAX_PATH];
     u32 packet_size = 0, meta_size = 0;
@@ -278,7 +282,7 @@ static bool pipeline_info(const char* dir, const char* name, bool pixel, ShaderI
     u8* packet = read_file(path, &packet_size);
     snprintf(path, sizeof(path), "%s\\%s_g_meta.bin", dir, name);
     u8* meta = read_file(path, &meta_size);
-    ConsoleRootLayout layout;
+    ConsoleRootLayout layout = {};
     snprintf(path, sizeof(path), "%s\\%s_rs.txt", dir, name);
     bool ok = packet && meta && read_root_layout(path, &layout);
     ConsoleGraphicsShaders g = {};
@@ -295,6 +299,8 @@ static bool pipeline_info(const char* dir, const char* name, bool pixel, ShaderI
         info->element_count = g.element_count;
         memcpy(info->elements, g.elements, sizeof(g.elements));
     }
+    if (!ok)
+        layout.ranges.release();
     free(packet);
     free(meta);
     return ok;
@@ -313,10 +319,12 @@ static int translate_one(const char* dir, const char* name, const char* stage) {
     u8* code = read_file(path, &size);
     if (!code) {
         fprintf(stderr, "cannot read %s\n", path);
+        free((void*)info.ranges);
         return 1;
     }
     TranslatedShader out = {};
     bool ok = shader_translate(code, size, info, g_target, &out);
+    free((void*)info.ranges);
     if (out.hlsl.data)
         fputs(out.hlsl.data, stdout);
     if (!ok)
@@ -388,7 +396,9 @@ static int translate_all(const char* dir, const char* out_dir) {
             }
             seen[slot] = h;
             programs++;
-            if (shader_translate(code, size, info, g_target, &out)) {
+            bool translated_ok = shader_translate(code, size, info, g_target, &out);
+            free((void*)info.ranges);
+            if (translated_ok) {
                 translated++;
                 snprintf(path, sizeof(path), "%s\\%s_%s.hlsl", out_dir, name, stage_name);
                 FILE* f = fopen(path, "w");
@@ -436,7 +446,7 @@ static int translate_all(const char* dir, const char* out_dir) {
 // doesn't show) to <out dir>.samplers.txt.
 static int retranslate(const char* dir, const char* out_dir, bool verbose) {
     static FailureCount failures[512];
-    u32 failure_kinds = 0, programs = 0, translated = 0, older_infos = 0;
+    u32 failure_kinds = 0, programs = 0, translated = 0;
     char pattern[MAX_PATH];
     snprintf(pattern, sizeof(pattern), "%s\\*.info", dir);
     WIN32_FIND_DATAA fd;
@@ -459,26 +469,19 @@ static int retranslate(const char* dir, const char* out_dir, bool verbose) {
         u8* info_bytes = read_file(path, &info_size);
         snprintf(path, sizeof(path), "%s\\%s.bin", dir, key);
         u8* code = read_file(path, &size);
-        // Fields are only ever appended to ShaderInfo: older builds' dumps are shorter, and what they
-        // lack is zero.
-        if (!info_bytes || !code || info_size < offsetof(ShaderInfo, flat_remap) ||
-            info_size > sizeof(ShaderInfo)) {
-            if (info_bytes && info_size > sizeof(ShaderInfo))
-                fprintf(stderr, "%s: dumped by a newer build (info of %u bytes)\n", key, info_size);
+        ShaderInfo info;
+        if (!info_bytes || !code || !shader_info_decode(info_bytes, info_size, &info)) {
+            fprintf(stderr, "%s: missing or incompatible input dump\n", key);
             free(info_bytes);
             free(code);
             continue;
         }
-        if (info_size < sizeof(ShaderInfo))
-            older_infos++;
-        ShaderInfo info;
-        memset(&info, 0, sizeof(info));
-        memcpy(&info, info_bytes, info_size);
-        free(info_bytes);
         programs++;
         static const char* const k_stage_names[4] = {"vs", "ps", "cs", "ms"};
         const char* stage = info.stage < 4 ? k_stage_names[info.stage] : "unknown";
-        if (shader_translate(code, size, info, g_target, &out)) {
+        bool translated_ok = shader_translate(code, size, info, g_target, &out);
+        free(info_bytes);
+        if (translated_ok) {
             translated++;
             snprintf(path, sizeof(path), "%s\\%s_%s.hlsl", out_dir, key, stage);
             FILE* f = fopen(path, "w");
@@ -523,8 +526,6 @@ static int retranslate(const char* dir, const char* out_dir, bool verbose) {
         fclose(sampler_list);
     out.hlsl.release();
     printf("%u programs, %u translated\n", programs, translated);
-    if (older_infos)
-        printf("%u programs dumped by an older build (what their info lacks is zero)\n", older_infos);
     for (;;) {
         u32 best = ~0u;
         for (u32 k = 0; k < failure_kinds; k++)
@@ -540,25 +541,36 @@ static int retranslate(const char* dir, const char* out_dir, bool verbose) {
 
 // --- IR front end ------------------------------------------------------------------------------------
 
-// Loads <key>.info and <key>.bin of a runtime dump (as retranslate does). The caller frees *code.
-static bool load_dump(const char* dir, const char* key, ShaderInfo* info, u8** code, u32* size) {
-    char path[MAX_PATH];
-    snprintf(path, sizeof(path), "%s\\%s.info", dir, key);
-    u32 info_size = 0;
-    u8* info_bytes = read_file(path, &info_size);
-    snprintf(path, sizeof(path), "%s\\%s.bin", dir, key);
-    *code = read_file(path, size);
-    bool ok = info_bytes && *code && info_size >= offsetof(ShaderInfo, flat_remap) &&
-              info_size <= sizeof(ShaderInfo);
-    if (ok) {
-        memset(info, 0, sizeof(*info));
-        memcpy(info, info_bytes, info_size);
-    } else {
+// The code allocation owns the decoded metadata until the caller frees it.
+bool shader_tool_load_path(const char* path, ShaderInfo* info, u8** code, u32* size) {
+    char name[MAX_PATH + 8];
+    snprintf(name, sizeof(name), "%s.info", path);
+    u32 bytes = 0;
+    u8* data = read_file(name, &bytes);
+    snprintf(name, sizeof(name), "%s.bin", path);
+    *code = read_file(name, size);
+    bool ok = data && *code && shader_info_decode(data, bytes, info);
+    if (ok && shader_info_tail_bytes(*info)) {
+        usize stride = ALIGN_UP((usize)*size, 4);
+        u8* storage = (u8*)realloc(*code, stride + shader_info_tail_bytes(*info));
+        ok = storage != nullptr;
+        if (ok) {
+            *code = storage;
+            shader_info_copy_tail(info, storage + stride);
+        }
+    }
+    if (!ok) {
         free(*code);
         *code = nullptr;
     }
-    free(info_bytes);
+    free(data);
     return ok;
+}
+
+static bool load_dump(const char* dir, const char* key, ShaderInfo* info, u8** code, u32* size) {
+    char path[MAX_PATH];
+    snprintf(path, sizeof(path), "%s\\%s", dir, key);
+    return shader_tool_load_path(path, info, code, size);
 }
 
 bool shader_tool_load_dump(const char* dir, const char* key, ShaderInfo* info, u8** code, u32* size) {
@@ -895,6 +907,8 @@ static bool make_root_signature(ID3D12Device* device, const DxilShaderDesc& desc
     u32 param_count = 0, sampler_count = 0;
     for (u32 i = 0; i < desc.resource_count; i++) {
         const DxilResource& r = desc.resources[i];
+        if (r.space == SHADER_BINDING_SPACE)
+            continue;
         if (r.resource_class == DXIL_CLASS_SAMPLER) {
             if (r.lower_bound >= out.sampler_count) {
                 snprintf(error, error_size, "sampler s%u past the program's %u inline samplers",
@@ -943,6 +957,15 @@ static bool make_root_signature(ID3D12Device* device, const DxilShaderDesc& desc
                      (u32)r.resource_class, (u32)r.kind);
             return false;
         }
+    }
+    D3D12_DESCRIPTOR_RANGE1 ranges[SHADER_ROOT_DWORDS] = {};
+    u32 dwords = 0;
+    for (u32 i = 0; i < param_count; i++)
+        dwords += params[i].ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS
+                      ? params[i].Constants.Num32BitValues : 2;
+    if (!append_shader_bindings(out.bindings, params, ranges, param_count, dwords)) {
+        snprintf(error, error_size, "promoted bindings exceed the root signature budget");
+        return false;
     }
     D3D12_VERSIONED_ROOT_SIGNATURE_DESC versioned = {};
     versioned.Version = D3D_ROOT_SIGNATURE_VERSION_1_2;
@@ -1325,7 +1348,12 @@ static bool export_one(const char* out, u64 key, bool quiet) {
     snprintf(path, sizeof(path), "%s\\%016llx.info", out, (unsigned long long)key);
     f = fopen(path, "wb");
     if (f) {
-        fwrite(&info, 1, sizeof(info), f);
+        usize bytes = shader_info_bytes(info);
+        if (u8* data = (u8*)malloc(bytes)) {
+            shader_info_encode(info, data);
+            fwrite(data, 1, bytes, f);
+            free(data);
+        }
         fclose(f);
     }
     if (!quiet)

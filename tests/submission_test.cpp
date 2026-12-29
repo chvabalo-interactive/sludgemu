@@ -687,6 +687,30 @@ static void test_backlog_upload_gate() {
     CHECK(calls == 1u);
 }
 
+static void test_batched_replay() {
+    ReuseOrder order = {};
+    bool created;
+    u32 entries[9];
+    for (u32 i = 0; i < ARRAY_COUNT(entries); i++) {
+        entries[i] = reuse_take(&order, 41, &created);
+        CHECK(created && entries[i] != ~0u);
+        reuse_stage(&order, entries[i]);
+    }
+    reuse_commit_batch(&order, entries, ARRAY_COUNT(entries), 43);
+    // An intervening fence (including a held-back queue submission) is not completion.
+    u32 next = reuse_take(&order, 42, &created);
+    CHECK(created && next != ~0u);
+    reuse_submitted(&order, next, 44);
+    for (u32 expected : entries) {
+        u32 slot = reuse_take(&order, 43, &created);
+        CHECK(!created && slot == expected);
+        reuse_stage(&order, slot);
+    }
+    reuse_commit_batch(&order, entries, ARRAY_COUNT(entries), 45);
+    CHECK(reuse_take(&order, 44, &created) == next && !created);
+    reuse_free(&order);
+}
+
 static void test_reuse_drop_oldest() {
     ReuseOrder r = {};
     u32 dropped = 0, moved_from = 0;
@@ -1119,6 +1143,7 @@ void test_submission() {
     test_reuse_order();
     test_reuse_wait_point();
     test_reuse_drop_oldest();
+    test_batched_replay();
     test_ring_space();
     test_ring_shrink();
     test_backlog_order();

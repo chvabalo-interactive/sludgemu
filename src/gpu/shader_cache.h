@@ -30,7 +30,8 @@ struct ShaderBinary {
     bool ps_writes_depth;
     u32 sampler_count; // inline samplers: static samplers in the pipeline's root signature
     InlineSampler samplers[SHADER_MAX_INLINE_SAMPLERS];
-    u16 table_reach[SHADER_MAX_ROOT_PARAMETERS]; // see TranslatedShader
+    u32 table_reach[SHADER_MAX_ROOT_PARAMETERS]; // see TranslatedShader
+    ShaderBindings* bindings; // optional, owned independently of shrinkable/interned DXIL
     u32 vs_param_mask;                           // vertex shaders: the parameters they export
     bool empty_acceleration_structure;           // see TranslatedShader
 };

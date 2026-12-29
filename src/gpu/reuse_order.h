@@ -32,6 +32,17 @@ u32 reuse_take(ReuseOrder* r, u64 completed, bool* created);
 // The entry reuse_take returned is used by submission `number`; the next take looks at the entry after.
 void reuse_submitted(ReuseOrder* r, u32 entry, u64 number);
 
+// Advance the cursor as each entry joins a batch, but keep the entries unavailable
+// until its fence is assigned. No trimming or unrelated submissions during the batch.
+inline void reuse_stage(ReuseOrder* r, u32 entry) {
+    reuse_submitted(r, entry, ~0ull);
+}
+
+inline void reuse_commit_batch(ReuseOrder* r, const u32* entries, u32 count, u64 number) {
+    for (u32 i = 0; i < count; i++)
+        r->submissions[entries[i]] = number;
+}
+
 // Drops the oldest entry when its last submission finished (`<= completed`), compacting entry indices
 // back into 0..count-1 by renaming the former last index (`*moved_from`) into `*dropped`. When
 // `*moved_from != *dropped`, the caller moves its per-entry data from `*moved_from` into `*dropped`

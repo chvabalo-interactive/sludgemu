@@ -24,13 +24,8 @@
 // whole. The store is listed once when opened (which programs it has, which are due a refresh), so that
 // programs already kept cost no disk access.
 //
-// ShaderInfo is stored as its bytes: an entry is read only by a build whose ShaderInfo has the layout
-// it was written with (its size, and the offset and size of every field, are part of the header and the
-// file name). A change in what a field means without a change in layout needs CODE_INFO_VERSION bumped.
-//
-// A field added to the end of ShaderInfo leaves the layout alone: what is past SHADER_INFO_BASE_BYTES is
-// stored, and part of a program's key, only where it isn't zero (code_store_info_bytes). Programs that don't
-// use the field keep their keys and entries, so an update costs users nothing.
+// ShaderInfo records contain the fixed prefix followed by root ranges, native layout and native
+// use records. The layout tag excludes incompatible entries. No host addresses are persisted.
 //
 // Two processes at once: entries are written whole and renamed (readers see a whole entry or none);
 // deletions happen only to entries that are damaged or past their age, and a reader that loses one to
@@ -44,12 +39,13 @@
 #define CODE_STORE_HEADER_BYTES 40
 #define CODE_STORE_MAX_CODE     (16u << 20) // console programs are far smaller; a larger one is damage
 
-// The size of ShaderInfo when entries of this layout were first written. It stays when fields are added.
-#define SHADER_INFO_BASE_BYTES 13444u
-
-// How many of the `size` bytes of a ShaderInfo are stored and hashed: the base, or all of them when any past
-// it is set.
-u32 code_store_info_bytes(const void* info, u32 size);
+usize shader_info_bytes(const ShaderInfo& info);
+usize shader_info_tail_bytes(const ShaderInfo& info);
+// Copy all borrowed spans to the supplied storage and point info at that copy.
+void shader_info_copy_tail(ShaderInfo* info, u8* out);
+void shader_info_encode(const ShaderInfo& info, u8* out);
+// As with code_entry_decode, returned spans borrow the aligned input bytes.
+bool shader_info_decode(const u8* data, usize size, ShaderInfo* info);
 
 // The ShaderInfo layout this build reads and writes (see above).
 u64 code_store_info_layout();

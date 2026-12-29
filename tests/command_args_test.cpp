@@ -4,6 +4,7 @@
 
 #include "hle/d3d12/allocator_scratch.h"
 #include "hle/d3d12/command_args.h"
+#include "hle/d3d12/command_list.h"
 #include "hle/d3d12/root_view_cache.h"
 #include "test.h"
 
@@ -363,6 +364,33 @@ static void test_allocator_scratch() {
     CHECK(scratch_slots_empty(s));
 }
 
+static void test_binding_replay() {
+    u32 words[2][8] = {{8, 16, 64, 0}, {24, 32, 128, 1}};
+    BindingSnapshot::Slot slots[2] = {};
+    BindingSnapshot b = {};
+    b.generation = 12;
+    b.mapping_epoch = 3;
+    b.count = ARRAY_COUNT(slots);
+    b.slots = slots;
+    for (u32 i = 0; i < b.count; i++) {
+        slots[i].location = (const u8*)words[i];
+        memcpy(slots[i].bytes, words[i], sizeof(slots[i].bytes));
+    }
+    CHECK(bindings_match(b, 12, 3));
+    words[0][7]++; // unrelated trailing data, not a descriptor change
+    CHECK(bindings_match(b, 12, 3));
+    words[1][2]--; // shortened view on replay, even though its base is unchanged
+    CHECK(!bindings_match(b, 12, 3));
+    words[1][2]++;
+    words[0][0]++; // new address or view marker
+    CHECK(!bindings_match(b, 12, 3));
+    words[0][0]--;
+    CHECK(bindings_match(b, 12, 3));
+    CHECK(!bindings_match(b, 12, 4));
+    b.generation++;
+    CHECK(!bindings_match(b, 12, 3));
+}
+
 void test_command_args() {
     test_copy_flags();
     test_quad_sample_mask();
@@ -374,4 +402,5 @@ void test_command_args() {
     test_copyable_footprints_match_desktop();
     test_root_view_cache();
     test_allocator_scratch();
+    test_binding_replay();
 }

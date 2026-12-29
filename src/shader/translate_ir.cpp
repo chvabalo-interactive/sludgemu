@@ -838,6 +838,56 @@ IrVal ti_directory_misses(IrTranslator& x) {
     return binding_handle(x, directory_resource(true));
 }
 
+static DxilResource promoted_resource(const ShaderBindings& plan, u32 index) {
+    const ShaderBinding& binding = plan.entries[index];
+    DxilResource r = {};
+    r.lower_bound = index;
+    r.space = SHADER_BINDING_SPACE;
+    r.count = 1;
+    r.resource_class = DXIL_CLASS_SRV;
+    r.kind = DXIL_KIND_RAW_BUFFER;
+    if (binding.kind == BIND_ROOT_CBV) {
+        r.resource_class = DXIL_CLASS_CBV;
+        r.kind = DXIL_KIND_CBUFFER;
+        r.size = ALIGN_UP(binding.bytes, 16) + 240;
+    } else if (binding.kind >= BIND_TABLE_FLOAT) {
+        r.kind = DXIL_KIND_TYPED_BUFFER;
+        r.component_type = binding.kind == BIND_TABLE_INT ? DXIL_COMP_U32 : DXIL_COMP_F32;
+        r.component_count = 4;
+    }
+    return r;
+}
+
+static DxilResource binding_bias_resource(const ShaderBindings& plan) {
+    DxilResource r = {};
+    r.lower_bound = SHADER_ROOT_DWORDS;
+    r.space = SHADER_BINDING_SPACE;
+    r.count = 1;
+    r.resource_class = DXIL_CLASS_CBV;
+    r.kind = DXIL_KIND_CBUFFER;
+    r.size = binding_bias_words(plan) * 4;
+    return r;
+}
+
+// Immutable for the entire invocation, including flattened loops and irreducible control flow.
+static void binding_prologue(IrTranslator& x) {
+    const ShaderBindings& plan = x.t.out->bindings;
+    IrVal handle = IR_NONE, row = IR_NONE;
+    u32 cbv = 0;
+    for (u32 i = 0; i < plan.count; i++) {
+        x.binding_handles[i] = binding_handle(x, promoted_resource(plan, i));
+        if (plan.entries[i].kind != BIND_ROOT_CBV)
+            continue;
+        if (!cbv)
+            handle = binding_handle(x, binding_bias_resource(plan));
+        if (cbv % 32 == 0)
+            row = x.dx(DXOP_CBufferLoadLegacy, IR_I32, handle, x.k(cbv / 32));
+        IrVal packed = ir_extract(x.m, row, (cbv / 8) % 4);
+        x.binding_bias[i] = x.band(x.lshri(packed, (cbv % 8) * 4), x.k(15));
+        cbv++;
+    }
+}
+
 IrVal ti_root_handle(IrTranslator& x, u32 parameter) {
     x.t.root_used |= 1ull << parameter;
     return binding_handle(x, root_resource(x.t, parameter, x.coherent_views));
@@ -2923,6 +2973,10 @@ static bool describe(IrTranslator& x) {
     for (u32 i = 0; i < t.info->parameter_count && i < SHADER_MAX_ROOT_PARAMETERS; i++)
         if (t.root_used & (1ull << i))
             d.resources[n++] = root_resource(t, i, x.coherent_views);
+    for (u32 i = 0; i < t.out->bindings.count; i++)
+        d.resources[n++] = promoted_resource(t.out->bindings, i);
+    if (binding_bias_words(t.out->bindings))
+        d.resources[n++] = binding_bias_resource(t.out->bindings);
     for (u32 i = 0; i < SHADER_MAX_INLINE_SAMPLERS; i++)
         if (x.inline_samplers_used & (1u << i))
             d.resources[n++] = sampler_resource(i, (t.sampler_compare >> i) & 1);
@@ -3002,6 +3056,7 @@ static bool build(IrTranslator& x) {
     }
     t.uses_lds = t.exact && program_uses_lds(t);
     plan_memory_ordering(x);
+    ti_plan_bindings(x);
     // (Mesh shaders' smaller limit is check_mesh_program's, after building, as in the HLSL.)
     if (t.info->stage != SHADER_MESH && program_lds_bytes(t) > DESKTOP_MAX_LDS_BYTES) {
         irred_release(irred);
@@ -3118,6 +3173,7 @@ static bool build(IrTranslator& x) {
     if (!x.float_mode_const)
         ir_var_write(m, x.float_mode, x.k(x.float_mode_init));
     emit_prologue(x);
+    binding_prologue(x);
     ti_rt_prologue(x);
     // (The prologue decides store_outputs.) Mesh shaders whose waves may leave a loop at its cap end in one
     // place, which that way out reaches too (see emit_capped).
@@ -3290,6 +3346,7 @@ static bool translate_ir_once(const void* code, u32 size, const ShaderInfo& info
     free(x->lds_written_at);
     free(x->no_barrier);
     free(x->scc_live_after);
+    free(x->promoted);
     x->conversions.release();
     free(x);
     return ok;

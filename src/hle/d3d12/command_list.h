@@ -1,6 +1,7 @@
 #pragma once
 
 #include "hle/d3d12/d3d12_objects.h"
+#include <string.h>
 
 // Shared by the command list sources: command_list.cpp (lifetime and state) and
 // command_list_work.cpp (draws, dispatches, copies, clears, queries).
@@ -24,6 +25,35 @@ void list_build_user_data(ConsoleCommandList* self, bool graphics, UserData* out
 void list_emit_user_data(ID3D12GraphicsCommandList8* list, bool graphics, const UserData& u);
 // Root arguments to the desktop list as user data, if they changed.
 void list_flush_user_data(ConsoleCommandList* self, bool graphics);
+// Volatile descriptors require a choice on every submission, not just at recording time.
+// Compare the exact marker (or native descriptor) including the bounds, not a hash.
+struct BindingSnapshot {
+    ConsolePipelineState* child; // owned transitively by the referenced generic PSO
+    u32 bias[SHADER_ROOT_DWORDS / 8];
+    PipelineVariant* variant;
+    u32 generation;
+    u64 mapping_epoch;
+    u32 count;
+    u64 values[SHADER_ROOT_DWORDS];
+    struct Slot { const u8* location; u8 bytes[16]; };
+    // Only the marker or native descriptor occupies these 16 bytes. The tail belongs to the title.
+    Slot* slots;
+};
+bool list_resolve_bindings(ConsoleCommandList* self, ConsolePipelineState* child, BindingSnapshot* out,
+                           bool can_defer);
+inline bool bindings_match(const BindingSnapshot& b, u32 generation, u64 mapping_epoch) {
+    if (b.generation != generation || (b.mapping_epoch && b.mapping_epoch != mapping_epoch))
+        return false;
+    for (u32 i = 0; i < b.count; i++) {
+        const auto& slot = b.slots[i];
+        if (memcmp(slot.location, slot.bytes, sizeof(slot.bytes)))
+            return false;
+    }
+    return true;
+}
+bool list_bindings_current(const BindingSnapshot& snapshot);
+void list_emit_bindings(ID3D12GraphicsCommandList8* list, const ConsolePipelineState* child,
+                        const BindingSnapshot& snapshot);
 // The desktop CPU-only handle for `count` console descriptors starting at `handle`.
 bool list_cpu_descriptor(u64 handle, u32 count, D3D12_CPU_DESCRIPTOR_HANDLE* out);
 

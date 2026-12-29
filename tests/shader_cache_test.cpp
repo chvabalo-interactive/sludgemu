@@ -23,6 +23,14 @@ static void make_binary(ShaderBinary* b, u32 seed) {
     b->samplers[1].filter = 0x55;
     b->samplers[1].max_lod = 13.5f;
     b->table_reach[7] = 300;
+    if (seed & 1) {
+        b->bindings = (ShaderBindings*)shader_binary_alloc(sizeof(ShaderBindings));
+        *b->bindings = {};
+        b->bindings->count = 2;
+        b->bindings->entries[0] = {70000, 256, 1, BIND_ROOT_CBV};
+        b->bindings->entries[1] = {8, 0, 3, BIND_TABLE_RAW};
+        b->bindings->writes[2] = {12, 14, 3ull << 12};
+    }
     b->table_reach[8] = 0xFFFF;
     b->vs_param_mask = 0x1F;
     b->empty_acceleration_structure = true;
@@ -35,6 +43,8 @@ static bool same(const ShaderBinary& a, const ShaderBinary& b) {
            a.ps_target_mask == b.ps_target_mask && a.ps_writes_depth == b.ps_writes_depth &&
            a.sampler_count == b.sampler_count && memcmp(a.samplers, b.samplers, sizeof(a.samplers)) == 0 &&
            memcmp(a.table_reach, b.table_reach, sizeof(a.table_reach)) == 0 &&
+           (!!a.bindings == !!b.bindings) &&
+           (!a.bindings || memcmp(a.bindings, b.bindings, sizeof(ShaderBindings)) == 0) &&
            a.vs_param_mask == b.vs_param_mask &&
            a.empty_acceleration_structure == b.empty_acceleration_structure;
 }

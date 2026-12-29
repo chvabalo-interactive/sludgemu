@@ -2003,6 +2003,30 @@ bool mem_frames_at(const void* va, u64 count, u64* pfns) {
     return ok;
 }
 
+bool mem_unique_gpu_span(const void* va, u64 bytes, bool* physical) {
+    AcquireSRWLockShared(&g_mem.range_lock);
+    RangeSlot* s = find_range_locked(va);
+    u64 offset = s ? (u64)((const u8*)va - s->info.base) : 0;
+    bool ok = s && bytes && bytes <= s->info.size - offset && (s->info.flags & MEM_RANGE_GPU) &&
+              !(s->info.flags & MEM_RANGE_SHIFTED);
+    *physical = ok && (s->info.flags & MEM_RANGE_PLACEHOLDER);
+    if (*physical) {
+        u64 last = (offset + bytes - 1) >> MEM_PAGE_SHIFT;
+        AcquireSRWLockShared(&g_mem.phys_lock);
+        for (u64 i = offset >> MEM_PAGE_SHIFT; i <= last; i++) {
+            u32 id = frame_at_locked(s, (u32)i);
+            if (id == MEM_INVALID_PFN || g_mem.frame_alias_head[id] != ALIAS_NONE ||
+                g_mem.frame_va[id] != (u64)s->info.base + (i << MEM_PAGE_SHIFT)) {
+                ok = false;
+                break;
+            }
+        }
+        ReleaseSRWLockShared(&g_mem.phys_lock);
+    }
+    ReleaseSRWLockShared(&g_mem.range_lock);
+    return ok;
+}
+
 static const u8* next_range_base_locked(const u8* p, const u8* end) {
     u32 lo = 0, hi = g_mem.range_count;
     while (lo < hi) {

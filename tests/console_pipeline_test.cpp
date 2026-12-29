@@ -147,8 +147,9 @@ static void test_mesh_user_data() {
     ConsoleRootLayout layout = {};
     layout.parameter_count = 3;
     layout.parameters[0].type = ROOT_TABLE;
-    layout.parameters[0].range_count = 1;
-    layout.parameters[0].ranges[0] = {RANGE_SRV, 0, ~0u};
+    for (u32 i = 0; i < 300; i++)
+        layout.append_range(layout.parameters[0], {RANGE_SRV, ~0u, 2});
+    layout.append_range(layout.parameters[0], {RANGE_CBV, ~0u, ~0u});
     layout.parameters[1].type = ROOT_CONSTANTS;
     layout.parameters[1].constants = 4;
     layout.parameters[2].type = ROOT_CBV;
@@ -159,6 +160,9 @@ static void test_mesh_user_data() {
     CHECK(info.parameters[0].sgpr == 16 && info.parameters[1].sgpr == 17 && info.parameters[2].sgpr == 21);
     CHECK(info.resource_heap_sgpr == 23 && info.sampler_heap_sgpr == NO_HEAP_SGPR);
     CHECK(end == CONSOLE_MESH_FIRST_USER_SGPR + 16); // what a packet with 16 user SGPRs needs
+    CHECK(info.range_count == 301 && info.parameters[0].range_count == 301);
+    CHECK(info.ranges[300].kind == RANGE_CBV && info.ranges[300].offset == 600);
+    layout.ranges.release();
 }
 
 void test_console_pipeline() {

@@ -115,8 +115,9 @@ struct TagState {
     Tag sgpr[128];
     Tag vgpr[256];
     // Registers loaded from a descriptor table at a known place: the descriptor's index in the table
-    // (by heap slot), or NO_DESCRIPTOR. Decides the HLSL resource type from the table's ranges.
-    u16 descriptor[128];
+    // (slot and dword in the slot), or NO_DESCRIPTOR. Keep field provenance through joins and
+    // moves: the same slot alone doesn't prove the bounds and base are unmodified.
+    u32 descriptor[128];
     // SGPRs holding a value known at translation time (moved from constants).
     u32 constant[128];
     u64 constant_known[2];
@@ -156,7 +157,7 @@ struct TagState {
     bool exec_quads;
     // Scalar tags and descriptors parked in lanes of spill VGPRs via v_writelane_b32.
     Tag spill_tag[SHADER_MAX_SPILL_VGPRS][64];
-    u16 spill_desc[SHADER_MAX_SPILL_VGPRS][64];
+    u32 spill_desc[SHADER_MAX_SPILL_VGPRS][64];
 };
 
 #define EXEC_ANY 0xFFFFFFFFu
@@ -199,7 +200,10 @@ inline bool sgpr_constant(const TagState& s, u32 reg, u32* value) {
     return true;
 }
 
-#define NO_DESCRIPTOR 0xFFFF
+#define NO_DESCRIPTOR (~0u)
+inline u32 descriptor_index(u32 place) {
+    return place == NO_DESCRIPTOR ? NO_DESCRIPTOR : place & 0x0FFFFFFFu;
+}
 
 // Mesh shaders (see write_mesh_head): the SGPR holding the wave's index in the group (bits 27:24), the
 // VGPR holding the thread's vertex index (the group's index times its threads, plus the thread's), the
@@ -286,7 +290,7 @@ enum : u8 {
 struct SlotUse {
     u8 parameter;
     u8 flags;
-    u16 index;
+    u32 index;
 };
 
 #define SHADER_MAX_SLOT_USES 256

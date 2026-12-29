@@ -114,7 +114,6 @@ struct TableRange {
 };
 
 #define SHADER_MAX_ROOT_PARAMETERS 64
-#define SHADER_MAX_TABLE_RANGES    16
 #define SHADER_MAX_VERTEX_ELEMENTS 32
 #define NO_HEAP_SGPR               0xFF
 
@@ -123,8 +122,8 @@ struct UserDataParameter {
     u8 sgpr;          // first user SGPR
     u8 dwords;        // SGPRs used
     u8 root_register; // root descriptors: desktop register (t or u) in the translated shader's space
-    u8 range_count;   // resource tables: the table's ranges
-    TableRange ranges[SHADER_MAX_TABLE_RANGES];
+    u32 range_count;
+    u32 range_start; // in ShaderInfo::ranges
 };
 
 struct VertexElement {
@@ -277,8 +276,21 @@ struct ShaderInfo {
     // of its own past the user SGPRs, in user data only. Root parameters start at s0. 0 for others.
     u8 gfx7_uses;
 
-    // Add fields here only, zero for programs they don't concern: users then keep their stored programs and
-    // pipelines (gpu/code_store.h).
+    // The host can refine a plan once it knows the actual descriptor shapes. Each bit
+    // names a selected root parameter, never a descriptor-table slot.
+    u64 integer_views;
+    u64 bounded_views;
+    u64 generic_views; // selected slots that must keep the original descriptor path
+    // Spare desktop root-signature DWORDs for a specialized compute variant. Zero: generic.
+    u32 binding_dwords;
+    // Variable input follows the fixed prefix on disk. These spans borrow the root signature
+    // and container until shader_program_get copies them into the program's input allocation.
+    u32 range_count;
+    u32 native_layout_count;
+    u32 native_used_count;
+    const TableRange* ranges;
+    const u8* native_layout; // FSSM root layout and used-resource records, 20 bytes each
+    const u8* native_used;
 };
 
 // Mesh shaders: groups along X per row of a desktop dispatch. A translated mesh program's group is
@@ -309,7 +321,7 @@ struct InlineSampler {
 };
 
 #define SHADER_MAX_INLINE_SAMPLERS  16
-#define TABLE_REACH_UNKNOWN         0xFFFF
+#define TABLE_REACH_UNKNOWN         0xFFFFFFFFu
 #define SHADER_INLINE_SAMPLER_SPACE 103 // register s<i> holds inline sampler i
 
 // The descriptor shadow (see the model above): a raw buffer at register t0 of this space, a record per
@@ -357,15 +369,6 @@ struct InlineSampler {
 // The live desktop view is a typed buffer UAV of exactly R32_UINT or R32_SINT (signedness comes from
 // ShadowElement). A stride of 4 and integer values alone also describe packed formats like R16G16_UINT.
 #define SHADER_SHADOW_BUFFER_R32 (1u << 15)
-// High half of the kind: a shared read-only window in the unused end of this heap.
-// Bits 16..26 count down from the null slot; 27..30 give the log2 of the guaranteed
-// readable prefix (0: no window); bit 31 selects CBV instead of raw SRV. A signed
-// comparison against a positive prefix threshold therefore excludes CBVs.
-#define SHADER_SCALAR_SLOT_MASK 0x7FFu
-#define SHADER_SCALAR_REACH_SHIFT 27
-#define SHADER_SCALAR_CBV (1u << 31)
-#define SHADER_SCALAR_CBV_SHIFT 16
-#define SHADER_SCALAR_SRV_SHIFT 29
 // In dword 1 of a GFX7 buffer descriptor, above the bits of an address: how the bytes of each dword
 // change places in loads and stores: 0 not at all, 3 only its halves.
 #define GFX7_BUFFER_SWAP_SHIFT 14
@@ -551,9 +554,44 @@ enum ShadowElement : u32 {
 // tag it reads back (gpu/shader_programs.h) to name them.
 u32 shader_code_tag(const void* code, u32 size);
 
+// One root parameter per promoted binding; the desktop root signature has at most 64 DWORDs.
+#define SHADER_BINDING_SPACE 105
+#define SHADER_ROOT_DWORDS 64
+
+enum ShaderBindingKind : u8 { BIND_ROOT_CBV, BIND_ROOT_SRV, BIND_TABLE_RAW, BIND_TABLE_FLOAT, BIND_TABLE_INT };
+struct ShaderBinding {
+    u32 slot;
+    u32 bytes; // root views: exclusive upper bound of all static accesses
+    u8 parameter;
+    ShaderBindingKind kind;
+};
+struct ShaderBindings {
+    u32 count;
+    ShaderBinding entries[SHADER_ROOT_DWORDS];
+    u32 converted_loads; // guest reads in units of one four-component buffer load
+    // Half-open spans of slots potentially written by this program, by root parameter.
+    // Resolution must rule out aliases before selecting the specialized PSO.
+    // A residue collision can only make us check additional slots, never miss one.
+    struct Writes { u32 first, end; u64 residues; } writes[SHADER_MAX_ROOT_PARAMETERS];
+    bool unknown_writes;
+};
+
+// A CBV's desktop root address is 256-byte aligned. Each nibble holds the displacement
+// in 16-byte rows for a console CBV, in declaration order. No descriptor metadata reads.
+inline u32 binding_cbvs(const ShaderBindings& plan, u32 end) {
+    u32 count = 0;
+    for (u32 i = 0; i < end; i++)
+        count += plan.entries[i].kind == BIND_ROOT_CBV;
+    return count;
+}
+inline u32 binding_bias_words(const ShaderBindings& plan) {
+    return (binding_cbvs(plan, plan.count) + 7) / 8;
+}
+
 // The translation's result: HLSL source plus what the pipeline needs to know about it.
 struct TranslatedShader {
     Text hlsl;
+    ShaderBindings bindings;
     u32 vertex_element_mask; // vertex shaders: input layout elements the shader reads (by index)
     u32 vs_param_mask;       // vertex shaders: exported parameters
     u32 ps_attribute_mask;   // pixel shaders: attributes read
@@ -568,7 +606,7 @@ struct TranslatedShader {
     InlineSampler samplers[SHADER_MAX_INLINE_SAMPLERS];
     // Per root parameter: descriptor tables' slots the program loads from (one past the last), which
     // can be more than the root signature declares; TABLE_REACH_UNKNOWN if not all at known places.
-    u16 table_reach[SHADER_MAX_ROOT_PARAMETERS];
+    u32 table_reach[SHADER_MAX_ROOT_PARAMETERS];
     // The wave size the code itself proves (32 or 64; 0 if it doesn't tell). ShaderInfo::wave_size
     // decides only where the code doesn't.
     u8 code_wave_size;
@@ -604,7 +642,6 @@ struct ShaderTarget {
     bool native_16bit;
     // Resource heaps hold SHADER_READ_VIEW_HEAP_SIZE views, buffers' read-only ones among them.
     bool read_views;
-    bool scalar_companions; // sparse, shadow-selected views; no full heap mirror required
 };
 
 // Translates `code` (RDNA 2 instructions, `size` bytes) for `target`. Returns false with `out->error`

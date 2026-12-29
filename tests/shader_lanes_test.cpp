@@ -32,6 +32,7 @@
 #include "shader/rdna.h"
 #include "shader/translate.h"
 #include "shader/translate_ir.h"
+#include "gpu/shader_bindings.h"
 #include "test.h"
 
 // Program A: one console wave of 64 lanes. Stores 16 regions of 64 dwords (one per lane, at lane * 4
@@ -1475,7 +1476,7 @@ static const DXGI_FORMAT k_atomic_formats[] = {DXGI_FORMAT_R32_UINT, DXGI_FORMAT
 // the first atomic view, but registered read-only in the shadow (DESCRIPTOR_MARKER_READ_ONLY).
 #define WRITE_MISS_RAW_SLOT (ATOMIC_VIEW_SLOT + ARRAY_COUNT(k_atomic_formats))
 #define WRITE_MISS_FMT_SLOT (WRITE_MISS_RAW_SLOT + 1)
-#define SCALAR_SLOT (WRITE_MISS_FMT_SLOT + 1)
+#define BOUNDED_SLOT (WRITE_MISS_FMT_SLOT + 1)
 
 static u32 directory_memory(u64 m) {
     return 0x40000000u + (u32)(m / 4);
@@ -1946,7 +1947,7 @@ static bool make_directory(GpuBench& b) {
                            D3D12_RESOURCE_STATE_GENERIC_READ, DIRECTORY_MEMORY_BYTES);
     b.misses = make_buffer(b.device, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                            D3D12_RESOURCE_STATE_COMMON, SHADER_MISS_BUFFER_BYTES);
-    D3D12_DESCRIPTOR_HEAP_DESC hd = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, SHADER_HEAP_NULL_SLOT + 1,
+    D3D12_DESCRIPTOR_HEAP_DESC hd = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, BOUNDED_SLOT + 1,
                                      D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     u32* d = nullptr;
     u32* m = nullptr;
@@ -2038,19 +2039,7 @@ static bool make_directory(GpuBench& b) {
         view.Buffer.NumElements = 4;
         b.device->CreateUnorderedAccessView(b.output, nullptr, &view, at);
     }
-    u.Buffer.FirstElement = BIAS_VIEW_REGION * 64;
-    u.Buffer.NumElements = 64;
-    for (u32 i = 0; i < 3; i++) {
-        at.ptr += stride;
-        b.device->CreateUnorderedAccessView(b.output, nullptr, &u, at);
-    }
-    at = b.heap->GetCPUDescriptorHandleForHeapStart();
-    at.ptr += (SHADER_HEAP_NULL_SLOT - 1) * stride;
-    D3D12_CONSTANT_BUFFER_VIEW_DESC cb = {b.memory->GetGPUVirtualAddress(), 65536};
-    b.device->CreateConstantBufferView(&cb, at);
-    at.ptr -= stride;
-    v.Buffer.NumElements = DIRECTORY_MEMORY_BYTES / 4;
-    b.device->CreateShaderResourceView(b.memory, &v, at);
+
     return true;
 }
 
@@ -2123,15 +2112,7 @@ static bool make_shadow(GpuBench& b) {
         shadow_record(slot, bits, record);
         memcpy(p + WRITE_MISS_FMT_SLOT * SHADER_SHADOW_RECORD_BYTES / 4, record, sizeof(record));
     }
-    for (u32 i = 0; i < 3; i++) {
-        u32* r = p + (SCALAR_SLOT + i) * SHADER_SHADOW_RECORD_BYTES / 4;
-        u32 bias = i == 1 ? 8 : 0;
-        shadow_buffer_descriptor(0x20000000 + bias, 0, 256 - bias, r + SHADER_SHADOW_DATA_OFFSET / 4);
-        r[SHADER_SHADOW_KIND_OFFSET / 4] = SHADOW_VIEW_UAV | (bias << SHADER_SHADOW_BIAS_SHIFT);
-        if (i < 2)
-            r[SHADER_SHADOW_KIND_OFFSET / 4] |= (i == 0 ? SHADER_SCALAR_CBV : 0) |
-                ((8u - i) << SHADER_SCALAR_REACH_SHIFT) | ((i + 1) << 16);
-    }
+
     for (u32 i = 0; i < 67; i++)
         p[(32 + i / 8) * (SHADER_SHADOW_RECORD_BYTES / 4) + SHADER_SHADOW_DATA_OFFSET / 4 + i % 8] =
             0x51000000u + i;
@@ -2186,7 +2167,7 @@ static bool bench_init(GpuBench& b, const char** why) {
     // in space 100, the descriptor shadow t0 space 101 (see shader/translate.h and make_shadow), and the
     // address directory with its miss
     // record (t0 and u0 of their space); the resource heap is indexed directly.
-    D3D12_ROOT_PARAMETER1 params[5] = {};
+    D3D12_ROOT_PARAMETER1 params[9] = {};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     params[0].Constants.ShaderRegister = 0;
     params[0].Constants.RegisterSpace = 100;
@@ -2205,7 +2186,19 @@ static bool bench_init(GpuBench& b, const char** why) {
     params[4].Descriptor.RegisterSpace = SHADER_DIRECTORY_SPACE;
     D3D12_VERSIONED_ROOT_SIGNATURE_DESC rs = {};
     rs.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
-    rs.Desc_1_1.NumParameters = 5;
+    // b0, t1 and t2 in the specialization space. Exercise the same ABI builder as the runtime.
+    ShaderBindings plan = {};
+    plan.count = 3;
+    plan.entries[0].kind = BIND_ROOT_CBV;
+    plan.entries[1].kind = BIND_ROOT_SRV;
+    plan.entries[2].kind = BIND_TABLE_RAW;
+    D3D12_DESCRIPTOR_RANGE1 ranges[3] = {};
+    u32 count = 5, cost = 12;
+    if (!append_shader_bindings(plan, params, ranges, count, cost)) {
+        *why = "binding layout exceeds root budget";
+        return false;
+    }
+    rs.Desc_1_1.NumParameters = count;
     rs.Desc_1_1.pParameters = params;
     rs.Desc_1_1.Flags = D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED;
     ID3DBlob* blob = nullptr;
@@ -2365,6 +2358,12 @@ static bool dispatch(GpuBench& b, const char* name, const char* path, const void
     b.list->SetComputeRootShaderResourceView(2, b.shadow->GetGPUVirtualAddress());
     b.list->SetComputeRootShaderResourceView(3, b.directory->GetGPUVirtualAddress());
     b.list->SetComputeRootUnorderedAccessView(4, b.misses->GetGPUVirtualAddress());
+    b.list->SetComputeRootConstantBufferView(5, b.memory->GetGPUVirtualAddress());
+    b.list->SetComputeRootShaderResourceView(6, b.memory->GetGPUVirtualAddress() + 256);
+    D3D12_GPU_DESCRIPTOR_HANDLE table = b.heap->GetGPUDescriptorHandleForHeapStart();
+    table.ptr += (u64)BOUNDED_SLOT * b.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    b.list->SetComputeRootDescriptorTable(7, table);
+    b.list->SetComputeRoot32BitConstant(8, 15, 0); // CBV begins 240 bytes into its aligned allocation
     b.list->Dispatch(1, 1, 1);
     barrier(b.list, b.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
     b.list->CopyResource(b.readback, b.output);
@@ -4187,83 +4186,74 @@ static u32 heap_atomic_at(const void* context, u32 n) {
     return UNWRITTEN;
 }
 
-static bool test_scalar_views(GpuBench& b, ShaderInfo info) {
+
+// Independent, nonconsecutive loads: a cross-row CBV pair, a raw SRV and a dynamic
+// load straddling a table view's last dword. Replace that volatile view and replay.
+static bool test_program_bindings(GpuBench& b, ShaderInfo info) {
     info.wave_size = info.threads[0] = 32;
-    u32 code[] = {
-        0xbe830380, 0xf4080401, 0xfa000000, 0xbf8cc07f, // table descriptor into s[16:19]
-        0x7e060280, 0xbefe0381, 0x7e060287, // v3 = 0; EXEC = 1; pending v3 = 7
-        0xf4280508, 0xfa00000c, // cross a CBV row, s20..23
-        0xd8500000, 0x04030201, // ds_nop
-        0xf4280608, 0xfa0000fc, // cross the end, s24..27
-        0xbf8cc07f, 0xbefe03c1, 0x7e020214, // restore EXEC; v1 = s20
-        0x4a020215, 0x4a020218, 0x4a020219, // + s21 + s24 + s25
-        0x34040082, 0xe0701000, 0x80000102, 0xe0701100, 0x80000302, 0xbf810000,
+    info.binding_dwords = 6;
+    static constexpr TableRange ranges[] = {{RANGE_CBV, 0, 1}, {RANGE_SRV, 1, 2}};
+    info.ranges = ranges;
+    info.range_count = info.parameters[1].range_count = ARRAY_COUNT(ranges);
+    const u32 code[] = {
+        0xbe830380, 0xf4080401, 0xfa000000, 0xbf8cc07f,
+        0xf4280508, 0xfa00000c, // s20:23, CBV slot 0
+        0xf4080401, 0xfa000020, 0xbf8cc07f,
+        0xf4200608, 0xfa000010, // s24, root SRV slot 1
+        0xf4080401, 0xfa000040, 0xbf8cc07f,
+        0xbe8303ff, 252, 0xf4240708, 0x06000000, // s28:29, dynamic slot 2, second word OOB
+        0xbf8cc07f, 0x7e020214, 0x4a020215, 0x4a020218, 0x4a02021c, 0x4a02021d,
+        0x34040082, 0xe0701000, 0x80000102, 0xbf810000,
     };
-    auto expected = [](const void* ctx, u32 n) -> u32 {
-        if (n < 32)
-            return *(const u32*)ctx;
-        if (n >= 64 && n < 96)
-            return n == 64 ? 7 : 0;
-        if (n / 64 == BIAS_VIEW_REGION)
-            return directory_memory((n % 64) * 4);
-        return UNWRITTEN;
-    };
-    u32* p = nullptr;
-    if (FAILED(b.upload->Map(0, nullptr, (void**)&p)))
-        return false;
-    for (u32 i = 0; i < 64; i++)
-        p[BIAS_VIEW_REGION * 64 + i] = directory_memory(i * 4);
-    b.upload->Unmap(0, nullptr);
-    b.target.scalar_companions = true;
+    D3D12_CPU_DESCRIPTOR_HANDLE dst = b.heap->GetCPUDescriptorHandleForHeapStart();
+    dst.ptr += (u64)BOUNDED_SLOT * b.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    D3D12_SHADER_RESOURCE_VIEW_DESC view = {};
+    view.Format = DXGI_FORMAT_R32_TYPELESS;
+    view.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    view.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+    view.Buffer.NumElements = 64;
+    ID3D12PipelineState* replay = nullptr;
+    u32 out[OUTPUT_BYTES / 4];
     bool ok = true;
-    const char* names[] = {"scalar CBV", "biased scalar SRV", "scalar UAV fallback"};
-    for (u32 i = 0; i < 3; i++) {
-        info.parameters[1].ranges[0].kind = i == 0 ? RANGE_CBV : RANGE_SRV;
-        code[2] = 0xfa000000 | ((SCALAR_SLOT + i) * 32);
-        u32 sum = i == 1 ? directory_memory(20) + directory_memory(24)
-                         : directory_memory(12) + directory_memory(16) + directory_memory(252);
-        ok &= run_program(b, names[i], code, sizeof(code), info, expected, &sum);
+    for (u32 step = 0; step < 2 && ok; step++) {
+        view.Buffer.FirstElement = 128 + step * 64;
+        b.device->CreateShaderResourceView(b.memory, &view, dst);
+        ok = step ? execute_recording(b, "program bindings", "replay", out)
+                  : run_dxil(b, "program bindings", code, sizeof(code), info, false, false, out, &replay) == 1;
+        u32 expected = directory_memory(252) + directory_memory(256) + directory_memory(272) +
+                       directory_memory(view.Buffer.FirstElement * 4 + 252);
+        for (u32 i = 0; ok && i < 32; i++)
+            ok = out[i] == expected;
     }
-    // Shorten the run's reach to fit the shared window. Poison only the
-    // primary: selecting it instead of the promoted arm must now fail.
-    code[12] = 0xfa000070;
-    if (!set_initial_pattern(b, BIAS_VIEW_REGION, true))
-        return false;
-    for (u32 i = 0; i < 2; i++) {
-        code[2] = 0xfa000000 | ((SCALAR_SLOT + i) * 32);
-        u32 out[OUTPUT_BYTES / 4];
-        u32 bias = i ? 8 : 0;
-        u32 sum = directory_memory(bias + 12) + directory_memory(bias + 16) +
-                  directory_memory(bias + 112) + directory_memory(bias + 116);
-        info.parameters[1].ranges[0].kind = i ? RANGE_SRV : RANGE_CBV;
-        ID3D12PipelineState* replay = nullptr;
-        if (run_dxil(b, names[i], code, sizeof(code), info, false, false, out, &replay) != 1)
-            return false;
-        ok &= out[0] == sum;
-        // Repoint the same logical descriptor into the shared view. Then revoke
-        // promotion, as when a mutable view replaces it. Do not re-record the list.
-        u32 primary = 4 * (BIAS_PATTERN + bias / 4) + 3 + 4 + 28 + 29;
-        for (u32 step = 0; step < 3; step++) {
-            if (FAILED(b.shadow->Map(0, nullptr, (void**)&p))) {
-                release(replay);
-                return false;
-            }
-            u32* r = p + (SCALAR_SLOT + i) * SHADER_SHADOW_RECORD_BYTES / 4;
-            r[SHADER_SHADOW_DATA_OFFSET / 4] = 0x20000000 + bias + (step == 0 ? 256 : 0);
-            r[SHADER_SHADOW_KIND_OFFSET / 4] = SHADOW_VIEW_UAV | (bias << SHADER_SHADOW_BIAS_SHIFT);
-            if (step != 1)
-                r[SHADER_SHADOW_KIND_OFFSET / 4] |= (i ? 0 : SHADER_SCALAR_CBV) |
-                    ((8u - i) << SHADER_SCALAR_REACH_SHIFT) | ((i + 1) << 16);
-            b.shadow->Unmap(0, nullptr);
-            u32 expected_sum = step == 1 ? primary : sum + (step == 0 ? 256 : 0);
-            ok &= execute_recording(b, names[i], "replay", out) && out[0] == expected_sum;
+    release(replay);
+    // Keep the two root reads, replacing the last scalar load with a typed per-lane
+    // fetch. An integer SRV must return the unpacked value, not float-converted bits.
+    const u32 typed[] = {
+        0xbe830380, 0xf4080401, 0xfa000000, 0xbf8cc07f,
+        0xf4280508, 0xfa00000c,
+        0xf4080401, 0xfa000020, 0xbf8cc07f,
+        0xf4200608, 0xfa000010,
+        0xf4080401, 0xfa000040, 0xbf8cc07f,
+        0xe0002000, 0x80040100, // buffer_load_format_x v1, v0, s[16:19], 0 idxen
+        0xbf8c3f70, 0x4a020214, 0x4a020218,
+        0x34040082, 0xe0701000, 0x80000102, 0xbf810000,
+    };
+    view.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_NONE;
+    view.Buffer.NumElements = 23;
+    for (u32 integer = 0; integer < 2 && ok; integer++) {
+        info.integer_views = (u64)integer << 2;
+        view.Format = integer ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_FLOAT;
+        b.device->CreateShaderResourceView(b.memory, &view, dst);
+        ok = run_dxil(b, "typed program bindings", typed, sizeof(typed), info, false, false, out) == 1;
+        for (u32 i = 0; i < 32 && ok; i++) {
+            u32 index = (u32)view.Buffer.FirstElement + i;
+            u32 value = integer ? (directory_memory(index / 2 * 4) >> (16 * (index % 2))) & 0xffff
+                                : directory_memory(index * 4);
+            ok = out[i] == directory_memory(252) + directory_memory(272) + (i < view.Buffer.NumElements ? value : 0);
         }
-        release(replay);
-        info.parameters[1].ranges[0].kind = i ? RANGE_CBV : RANGE_SRV;
-        ok &= run_dxil(b, names[i], code, sizeof(code), info, false, false, out) == 1 && out[0] == primary;
     }
-    b.target.scalar_companions = false;
-    return set_initial_pattern(b, BIAS_VIEW_REGION, false) && ok;
+    return ok;
 }
 
 static bool test_heap_atomics_gpu(GpuBench& b, ShaderInfo info) {
@@ -4449,8 +4439,10 @@ void test_shader_lanes() {
     table.parameters[1].kind = USER_DATA_RESOURCE_TABLE;
     table.parameters[1].sgpr = 2;
     table.parameters[1].dwords = 1;
-    table.parameters[1].range_count = 1;
-    table.parameters[1].ranges[0] = {RANGE_UAV, 0, ~0u};
+    static constexpr TableRange ranges[] = {{RANGE_UAV, 0, ~0u}};
+    table.ranges = ranges;
+    table.parameters[1].range_start = 0;
+    table.range_count = table.parameters[1].range_count = 1;
     bool patterned = set_initial_pattern(b, BIAS_VIEW_REGION, true);
     if (!patterned || !run_program(b, "program V", k_raw_view_bias_program, sizeof(k_raw_view_bias_program),
                                    table, raw_view_bias_at, nullptr))
@@ -4460,7 +4452,8 @@ void test_shader_lanes() {
     if (!run_program(b, "program W", k_image_elements_program, sizeof(k_image_elements_program), traced,
                      image_elements_at, nullptr))
         g_failures++;
-    CHECK(test_scalar_views(b, table));
+
+    CHECK(test_program_bindings(b, table));
     CHECK(test_heap_atomics_gpu(b, traced));
     CHECK(test_write_miss_gpu(b, traced));
     if (!run_program(b, "program X", k_divergent_lds_program, sizeof(k_divergent_lds_program),

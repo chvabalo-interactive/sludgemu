@@ -702,7 +702,7 @@ static bool list_note_table(ConsoleCommandList* self, ConsoleDescriptorHeap* hea
 // owns, which the list reuses while it binds the same table again (draws often rebind tables between
 // other root changes).
 static u32 list_place_table(ConsoleCommandList* self, ConsoleDescriptorHeap* heap, u32 first, u32 count) {
-    if (first + count <= heap->identity_count)
+    if (first <= heap->identity_count && count <= heap->identity_count - first)
         return first;
     if (!self->relocation_gen)
         self->relocation_gen = 1;
@@ -734,12 +734,17 @@ static u32 list_place_table(ConsoleCommandList* self, ConsoleDescriptorHeap* hea
 // The slots of table parameter `index` the pipeline's programs read: what they load from, when that
 // reaches past the root signature's ranges (`declared`).
 static u32 table_reach(const ConsolePipelineState* pso, u32 index, u32 declared) {
-    u32 extent = declared;
+    u32 extent = declared == ~0u ? 0 : declared;
     for (u32 i = 0; pso && i < PIPELINE_PROGRAMS && index < SHADER_MAX_ROOT_PARAMETERS; i++) {
         const ShaderProgram* p = pso->programs[i];
-        if (p && p->state == PROGRAM_READY && p->binary.table_reach[index] != TABLE_REACH_UNKNOWN &&
-            p->binary.table_reach[index] > extent)
+        if (!p)
+            continue;
+        if (p->state != PROGRAM_READY || p->binary.table_reach[index] == TABLE_REACH_UNKNOWN) {
+            if (declared == ~0u)
+                return ~0u;
+        } else if (p->binary.table_reach[index] > extent) {
             extent = p->binary.table_reach[index];
+        }
     }
     return extent;
 }
@@ -789,6 +794,9 @@ static u32 resolve_root_table(ConsoleCommandList* self, const ConsoleRootSignatu
         return 0; // no program reads it (list_bind_table_heaps)
     u64 v = args.value[param];
     u32 extent = table_reach(self->state.pipeline, param, rs->table_extent[param]);
+    // An unbounded range ends at the actual heap boundary, not a guessed slot count.
+    if (extent == ~0u && v < heap->desc.NumDescriptors)
+        extent = heap->desc.NumDescriptors - (u32)v;
     u32 desktop_first = list_place_table(self, heap, (u32)v, extent);
     if (desktop_first != ~0u) {
         list_note_table(self, heap, (u32)v, extent, desktop_first);

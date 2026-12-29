@@ -5,6 +5,8 @@
 u32 console_user_data_layout(const ConsoleRootLayout& layout, u32 first_sgpr, ShaderInfo* info) {
     u32 sgpr = first_sgpr;
     info->parameter_count = layout.parameter_count;
+    info->ranges = layout.ranges.data;
+    info->range_count = layout.ranges.count;
     for (u32 i = 0; i < layout.parameter_count && i < SHADER_MAX_ROOT_PARAMETERS; i++) {
         const ConsoleRootParameter& src = layout.parameters[i];
         UserDataParameter& p = info->parameters[i];
@@ -15,15 +17,8 @@ u32 console_user_data_layout(const ConsoleRootLayout& layout, u32 first_sgpr, Sh
         case ROOT_TABLE: {
             p.kind = src.sampler_table ? USER_DATA_SAMPLER_TABLE : USER_DATA_RESOURCE_TABLE;
             p.dwords = 1;
-            // Ranges appended to the previous one get their place now.
-            u32 next = 0;
             p.range_count = src.range_count;
-            for (u32 r = 0; r < src.range_count; r++) {
-                p.ranges[r] = src.ranges[r];
-                if (p.ranges[r].offset == ~0u)
-                    p.ranges[r].offset = next;
-                next = p.ranges[r].count == ~0u ? ~0u : p.ranges[r].offset + p.ranges[r].count;
-            }
+            p.range_start = src.range_start;
             break;
         }
         case ROOT_CONSTANTS:

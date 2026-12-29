@@ -508,7 +508,7 @@ static u32 descriptor_of(const TagState& s, const RdnaOperand& o, u32 part = 0) 
 
 static void set_descriptor(TagState& s, const RdnaOperand& o, u32 part, u32 index) {
     if (o.kind == OPND_SGPR || (o.kind == OPND_SPECIAL && o.reg < 128 && o.reg != SRC_NULL))
-        s.descriptor[(o.reg + part) & 127] = (u16)index;
+        s.descriptor[(o.reg + part) & 127] = index;
 }
 
 static bool is_exec_or_vcc(const RdnaOperand& o) {
@@ -1038,7 +1038,7 @@ static u32 operand_bvh_descriptors(const Translator& t, const TagState& s, const
         return bvh_descriptors(tag);
     if (!heap_loaded(tag) || (tag_payload(tag) & (1 | HEAP_MODIFIED)) != HEAP_RESOURCES)
         return 0;
-    u32 slot = descriptor_of(s, o, part);
+    u32 slot = descriptor_index(descriptor_of(s, o, part));
     return bvh_descriptor_bit(t,
                               heap_parameter(tag) << 6 | (slot < BVH_SLOT_UNKNOWN ? slot : BVH_SLOT_UNKNOWN));
 }
@@ -1369,7 +1369,7 @@ static void transfer(const Translator& t, TagState& s, const RdnaInst& in, u32 i
                 Tag st = s.sgpr[a];
                 s.sgpr[a] = s.sgpr[b];
                 s.sgpr[b] = st;
-                u16 sd = s.descriptor[a];
+                u32 sd = s.descriptor[a];
                 s.descriptor[a] = s.descriptor[b];
                 s.descriptor[b] = sd;
                 u32 sv = s.constant[a];
@@ -1560,7 +1560,7 @@ static void transfer(const Translator& t, TagState& s, const RdnaInst& in, u32 i
             u32 slot, lane;
             if (spill_access(t, in, inst_idx, &slot, &lane)) {
                 s.spill_tag[slot][lane] = tag_of(s, in.src[0]);
-                s.spill_desc[slot][lane] = (u16)descriptor_of(s, in.src[0]);
+                s.spill_desc[slot][lane] = descriptor_of(s, in.src[0]);
             } else {
                 clear_spill(t, s, in.dst[0], 0);
             }
@@ -1781,7 +1781,9 @@ static void transfer(const Translator& t, TagState& s, const RdnaInst& in, u32 i
         for (u32 i = 0; i < in.dst[0].count; i++) {
             Tag tag = vb_table ? make_tag(TAG_VB_DESC, ((u32)in.mem.offset + 4 * i) / 16) : result;
             set_tag(s, in.dst[0], i, tag);
-            set_descriptor(s, in.dst[0], i, first == NO_DESCRIPTOR ? NO_DESCRIPTOR : (first + 4 * i) / slot);
+            u32 address = first + 4 * i;
+            u32 place = address / slot | ((address % slot) / 4 << 28);
+            set_descriptor(s, in.dst[0], i, first == NO_DESCRIPTOR ? NO_DESCRIPTOR : place);
         }
         return;
     }
@@ -3411,7 +3413,7 @@ static bool name_image_dimensions(Translator& t) {
             RdnaInst& in = p.insts[i];
             if (in.enc == ENC_MIMG) {
                 Tag tag = tag_of(s, in.src[1]);
-                u32 index = descriptor_of(s, in.src[1]), dims = 0;
+                u32 index = descriptor_index(descriptor_of(s, in.src[1])), dims = 0;
                 for (u32 k = 0; heap_loaded(tag) && k < t.info->gfx7_images; k++)
                     if (images[k].parameter == heap_parameter(tag) &&
                         (index == NO_DESCRIPTOR || images[k].index == index))

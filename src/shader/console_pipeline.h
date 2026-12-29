@@ -13,6 +13,7 @@
 
 #pragma once
 
+#include "common/array.h"
 #include "common/types.h"
 #include "shader/translate.h"
 
@@ -29,8 +30,8 @@ struct ConsoleRootParameter {
     ConsoleRootParameterType type;
     bool sampler_table; // a table of samplers
     u8 constants;       // ROOT_CONSTANTS: dwords
-    u8 range_count;
-    TableRange ranges[SHADER_MAX_TABLE_RANGES];
+    u32 range_count;
+    u32 range_start;
 };
 
 #define CONSOLE_ROOT_HEAP_RESOURCES 0x400 // root signature flags: directly indexed heaps
@@ -40,6 +41,21 @@ struct ConsoleRootLayout {
     u32 flags;
     u8 parameter_count;
     ConsoleRootParameter parameters[SHADER_MAX_ROOT_PARAMETERS];
+    Array<TableRange> ranges;
+
+    void append_range(ConsoleRootParameter& table, TableRange range) {
+        if (!table.range_count)
+            table.range_start = ranges.count;
+        if (range.offset == ~0u) {
+            range.offset = 0;
+            if (table.range_count) {
+                const TableRange& prev = ranges.last();
+                range.offset = prev.count > ~0u - prev.offset ? ~0u : prev.offset + prev.count;
+            }
+        }
+        ranges.push(range);
+        table.range_count++;
+    }
 };
 
 // Where root parameters start in user SGPRs: graphics stages keep s0..s7 for the system (vertex

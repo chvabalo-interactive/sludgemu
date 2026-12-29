@@ -35,6 +35,7 @@ struct ShaderProgram {
     ShaderStage stage;
     u64 key;
     u32 code_tag; // shader_code_tag of the code: how translated programs name themselves to the host
+    usize input_bytes; // complete allocation, including variable binding metadata
 
     ShaderBinary binary; // ready programs (dxil null after a shrink: see binary_lock)
     SRWLOCK binary_lock; // binary.dxil: shared while pipeline creations read it, exclusive to let go or reload
@@ -81,6 +82,8 @@ bool shader_program_quad_mask_inputs(const ShaderProgram* p, u8** code_out, u32*
 // The same with `cs_flat = 1`, for a compute program whose pipeline the driver can't compile with its
 // branches. Nullptr also when `p` is flat already.
 ShaderProgram* shader_program_flat(const ShaderProgram* p);
+// Refine the original selection with the observed SRV types, limits and excluded bindings.
+ShaderProgram* shader_program_views(const ShaderProgram* p, u64 integer_views, u64 bounded_views, u64 generic_views);
 // shader_program_get for a program read from the code store (the pipeline warm-up): its use isn't noted
 // in the store (an entry only the warm-up reads ages out), until a title creates it too.
 ShaderProgram* shader_program_get_stored(const void* code, u32 code_size, const ShaderInfo& info);

@@ -109,6 +109,9 @@ struct TiFeed {
 };
 
 struct IrTranslator {
+    u8* promoted; // instruction -> 1 + index in TranslatedShader::bindings; zero is generic
+    IrVal binding_handles[SHADER_ROOT_DWORDS];
+    IrVal binding_bias[SHADER_ROOT_DWORDS];
     // The analyses and the emission state shared with the HLSL emitter: tags before the instruction being
     // emitted (t.tags), the half (t.half), whether it is a per-lane instruction (t.in_lane_op), the lane
     // analysis' verdict (t.write_all_lanes, t.lane_written, t.lane_check_failed), t.exec_bits, t.copying,
@@ -219,8 +222,6 @@ struct IrTranslator {
     // per arm of one branch on the kind, each arm with its view forced; the tags before the run.
     bool view_forced;
     bool view_read_write;
-    bool scalar_window, scalar_constant;
-    IrVal scalar_handle, scalar_base, scalar_kind;
     TagState region_tags;
     // A run of image loads, stores and gathers through one descriptor (ti_emit_element_region): emitted
     // once per arm of one branch on the type of value the slot's view holds, each arm with its type forced
@@ -545,6 +546,7 @@ IrVal ti_shadow_load(IrTranslator& x, IrVal address, u32 mask);
 // The raw view of root descriptor parameter `parameter` (a ByteAddressBuffer, or an RW one for root
 // UAVs); records the use.
 IrVal ti_root_handle(IrTranslator& x, u32 parameter);
+void ti_plan_bindings(IrTranslator& x);
 // The host-filled address directory (see translate.h): raw ResRet.i32 at a byte offset, a single
 // dword, and the miss record's handle.
 IrVal ti_directory_raw(IrTranslator& x, IrVal offset, u32 mask);

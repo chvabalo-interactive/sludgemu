@@ -15,7 +15,7 @@
 
 // Root-bound resources a translated program can declare: the user data constant buffer, the descriptor
 // shadow, a raw view per root descriptor and the inline samplers.
-#define IR_SHADER_MAX_RESOURCES (2 + SHADER_MAX_ROOT_PARAMETERS + SHADER_MAX_INLINE_SAMPLERS)
+#define IR_SHADER_MAX_RESOURCES (4 + SHADER_MAX_ROOT_PARAMETERS + SHADER_MAX_INLINE_SAMPLERS + SHADER_ROOT_DWORDS)
 
 // Signature elements a translated program declares, per signature. Vertex and pixel shaders: 32 attributes
 // or elements, plus the position and the system values. Mesh shader outputs: the position, two arrays each

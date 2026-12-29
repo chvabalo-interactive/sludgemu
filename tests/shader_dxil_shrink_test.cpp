@@ -122,6 +122,8 @@ static void put_u64(u8* at, u64 v) {
     memcpy(at, &v, 8);
 }
 
+static u8* wrap_object(const u8* object, usize decompressed, bool corrupt, usize* out_size);
+
 // A minimal console container for SHADER_COMPUTE: a DXBC whose DXIL part carries an XBCH object of
 // `decompressed` bytes (header, the compute record and its thread group, filler, and a seed-pattern
 // code at the very end). `corrupt` flips bytes inside the zlib stream. Malloc'ed; *out_size set.
@@ -143,6 +145,7 @@ static u8* make_container(usize decompressed, u32 seed, bool corrupt, usize* out
     put_u64(record, code_at);
     put_u64(record + 8, code_size);
     put_u32(record + 0x14, 0); // flags: wave64
+    put_u64(record + 0x38, 0); // neither layout nor used-resource records
     put_u32(record + 0x44, 0); // float mode
     put_u32(record + 0x4C, 0); // LDS bytes
     put_u32(record + 0x50, 0); // VGPRs used: none recorded
@@ -153,9 +156,15 @@ static u8* make_container(usize decompressed, u32 seed, bool corrupt, usize* out
     put_u32(data + 0x30, 2);
     for (u32 i = 0; i != code_size; i++)
         payload_at[code_at + i] = (u8)(i * 7 + seed);
+    u8* box = wrap_object(object, decompressed, corrupt, out_size);
+    free(object);
+    return box;
+}
 
-    // A zlib stream of stored (uncompressed) blocks: the app builds libdeflate decompress-only,
-    // so the fixture carries its own bytes instead of asking it to compress.
+// Wraps a decompressed FSSM object in a DXBC DXIL part's XBCH block: a zlib stream of stored
+// (uncompressed) blocks (the app builds libdeflate decompress-only, so the fixture carries its own
+// bytes instead of asking it to compress), then the DXBC header and the DXIL part.
+static u8* wrap_object(const u8* object, usize decompressed, bool corrupt, usize* out_size) {
     usize bound = decompressed + (decompressed / 65535 + 1) * 5 + 6;
     u8* packed = (u8*)malloc(bound);
     usize packed_size = 0;
@@ -192,7 +201,6 @@ static u8* make_container(usize decompressed, u32 seed, bool corrupt, usize* out
         packed[packed_size++] = (u8)(adler >> 8);
         packed[packed_size++] = (u8)adler;
     }
-    free(object);
     if (!packed_size) {
         free(packed);
         return nullptr;
@@ -221,6 +229,111 @@ static u8* make_container(usize decompressed, u32 seed, bool corrupt, usize* out
         dxil[24 + packed_size - 1] ^= 0xFF; // the stream's last byte is its Adler-32 checksum
     *out_size = total;
     return container;
+}
+
+// An FSSM compute object with a root layout table of `layout_count` entries at payload offset
+// `layout_at` and a used-resource table of `used_count` entries at `used_at`, wrapped in a container.
+// Entries are filled with a pattern where a table fits the payload, so callers test bounds with
+// offsets outside it. Malloc'ed; *out_size set.
+static u8* make_native_container(u32 layout_count, u64 layout_at, u32 used_count, u64 used_at,
+                                 usize* out_size) {
+    const usize payload = 0x240;
+    const usize decompressed = 0x10 + payload;
+    u8* object = (u8*)calloc(1, decompressed);
+    if (!object)
+        return nullptr;
+    put_u32(object, 0x4D535346u); // "FSSM"
+    put_u32(object + 4, 0x101);
+    put_u64(object + 8, payload);
+    u8* p = object + 0x10;
+    put_u64(p + 0x60, 0x68); // compute record offset in the payload
+    u8* record = p + 0x68;
+    put_u64(record, 0x140); // code offset in the payload
+    put_u64(record + 8, 0x40); // code size
+    put_u64(record + 0x28, layout_at);
+    put_u64(record + 0x30, used_at);
+    put_u32(record + 0x38, layout_count);
+    put_u32(record + 0x3C, used_count);
+    put_u32(record + 0x50, 4); // VGPRs used
+    u8* data = record + 0x54;
+    put_u32(data + 0x24, 16 << 1);
+    put_u32(data + 0x28, 8);
+    put_u32(data + 0x2C, 4);
+    put_u32(data + 0x30, 2);
+    for (u32 i = 0; i != 0x40; i++)
+        p[0x140 + i] = (u8)i;
+    if (layout_count && layout_at + 20ull * layout_count <= payload)
+        for (u32 i = 0; i != layout_count * 20; i++)
+            p[layout_at + i] = (u8)(0x40 + i);
+    if (used_count && used_at + 20ull * used_count <= payload)
+        for (u32 i = 0; i != used_count * 20; i++)
+            p[used_at + i] = (u8)(0x80 + i);
+    u8* box = wrap_object(object, decompressed, false, out_size);
+    free(object);
+    return box;
+}
+
+// FSSM root layout and used-resource tables: entries of 20 bytes at payload offsets in the record
+// (+0x28, +0x30), counts at +0x38 and +0x3c, borrowed from the object; empty tables have no pointer
+// and don't read their offset; a table reaching past the payload refuses the container.
+static void test_native_tables() {
+    const char* error = nullptr;
+    ConsoleContainerShader shader = {};
+    usize size = 0;
+
+    // Two layout entries at 0x1C0 and three used entries ending exactly at the payload's end.
+    u8* box = make_native_container(2, 0x1C0, 3, 0x240 - 60, &size);
+    CHECK(box != nullptr);
+    if (box) {
+        CHECK(console_container_open(box, size, SHADER_COMPUTE, &shader, &error));
+        CHECK(shader.native_layout_count == 2 && shader.native_used_count == 3);
+        CHECK(shader.native_layout == shader.object + 0x10 + 0x1C0);
+        CHECK(shader.native_used == shader.object + 0x10 + (0x240 - 60));
+        if (shader.native_layout && shader.native_used) {
+            CHECK(shader.native_layout[0] == 0x40 && shader.native_layout[39] == (u8)(0x40 + 39));
+            CHECK(shader.native_used[0] == 0x80 && shader.native_used[59] == (u8)(0x80 + 59));
+        }
+        console_container_close(&shader);
+        free(box);
+    }
+
+    // Counts zero: offsets aren't read, so empty tables at absent or wild offsets open with no spans.
+    box = make_native_container(0, 0xDEADBEEFDEADBEEFull, 0, 0x240 + 64, &size);
+    CHECK(box != nullptr);
+    if (box) {
+        CHECK(console_container_open(box, size, SHADER_COMPUTE, &shader, &error));
+        CHECK(shader.native_layout_count == 0 && shader.native_used_count == 0);
+        CHECK(shader.native_layout == nullptr && shader.native_used == nullptr);
+        console_container_close(&shader);
+        free(box);
+    }
+
+    // A table reaching past the payload, by one byte, or by wrapping: refused.
+    struct Case {
+        u32 layout_count;
+        u64 layout_at;
+        u32 used_count;
+        u64 used_at;
+    };
+    const Case bad[] = {
+        {1, 0x240, 0, 0},                  // starts at the payload's end
+        {1, 0x240 - 19, 0, 0},             // one byte past the end
+        {2, 0x240 - 20, 0, 0},             // second entry past the end
+        {0, 0, 1, 0x240},                  // used table at the payload's end
+        {0, 0, 1, ~0ull - 8},              // used table offset wrapping around 64 bits
+        {0, 0, 0xFFFFFFFFu, 0x100},        // count whose byte size overflows the payload
+        {1, 0x240 - 20, 1, 0x240 - 19},    // layout fits, used doesn't
+    };
+    for (const Case& c : bad) {
+        box = make_native_container(c.layout_count, c.layout_at, c.used_count, c.used_at, &size);
+        CHECK(box != nullptr);
+        if (!box)
+            continue;
+        error = nullptr;
+        CHECK(!console_container_open(box, size, SHADER_COMPUTE, &shader, &error));
+        CHECK(error != nullptr && shader.object == nullptr);
+        free(box);
+    }
 }
 
 // More successful opens held at once than the pool has slots (8): overflow opens allocate directly
@@ -392,6 +505,9 @@ static void test_xbox_one_container() {
     Gfx7Image image;
     memcpy(&image, shader.code + 4, sizeof(image));
     CHECK(image.parameter == 1 && image.dim == DIM_3D && image.index == 5);
+    // Not an FSSM object: no native root layout or used-resource spans.
+    CHECK(shader.native_layout_count == 0 && shader.native_used_count == 0);
+    CHECK(shader.native_layout == nullptr && shader.native_used == nullptr);
     console_container_close(&shader);
     // It has no pixel program, and an image without a known kind can't be translated.
     CHECK(!console_container_open(box, sizeof(box), SHADER_PIXEL, &shader, &error));
@@ -401,6 +517,7 @@ static void test_xbox_one_container() {
 
 void test_shader_dxil_shrink() {
     test_xbox_one_container();
+    test_native_tables();
     // Regression guards: cold ShaderInfo / PipelineFixedState / PipelineVariant storage must stay
     // outlined so tens of thousands of live programs and pipelines do not pin hundreds of MiB.
     CHECK(sizeof(ShaderProgram) <= 2048);

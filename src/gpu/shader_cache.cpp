@@ -10,7 +10,7 @@
 
 // File layouts. Bump a format when its layout changes (the generation covers what goes into them).
 #define PROGRAM_MAGIC  0x50434c53u // "SLCP"
-#define PROGRAM_FORMAT 2u
+#define PROGRAM_FORMAT 7u
 #define RECORDS_MAGIC  0x52434c53u // "SLCR"
 #define RECORDS_FORMAT 1u
 #define RECORDS_FILE   L"pipelines.log"
@@ -214,9 +214,9 @@ static void failed_load_locked(HANDLE f) {
     }
 }
 
-// The payload: fixed fields, then the DXIL.
+// Fixed fields, an optional plan (only specialized programs), then the DXIL.
 #define PAYLOAD_FIXED_BYTES                                                                                  \
-    (7 * 4 + SHADER_MAX_VERTEX_ELEMENTS * 4 + SHADER_MAX_ROOT_PARAMETERS * 2 +                               \
+    (7 * 4 + SHADER_MAX_VERTEX_ELEMENTS * 4 + SHADER_MAX_ROOT_PARAMETERS * 4 +                               \
      SHADER_MAX_INLINE_SAMPLERS * sizeof(InlineSampler))
 
 static u32 pack_hash(u64 key, u32 code_size) {
@@ -573,6 +573,8 @@ void shader_binary_heap_compact() {
 }
 
 void shader_binary_free(ShaderBinary* b) {
+    shader_binary_free_owner(b->bindings);
+    b->bindings = nullptr;
     shader_binary_free_owner(b->dxil_owner);
     b->dxil = nullptr;
     b->dxil_owner = nullptr;
@@ -602,14 +604,23 @@ static bool decode_program_owned(u8* file, usize file_size, u64 key, u32 code_si
     memset(&b, 0, sizeof(b));
     ReadCursor c = {file + sizeof(h), file + sizeof(h) + payload};
     u32 dxil_size = 0, writes_depth = 0, empty_structure = 0;
-    valid = take(&c, &dxil_size, 4) && dxil_size == payload - PAYLOAD_FIXED_BYTES &&
+    valid = take(&c, &dxil_size, 4) && dxil_size && dxil_size <= payload - PAYLOAD_FIXED_BYTES &&
             take(&c, &b.vertex_element_mask, 4) && take(&c, &b.ps_target_mask, 4) &&
             take(&c, &writes_depth, 4) && take(&c, &b.sampler_count, 4) &&
             b.sampler_count <= SHADER_MAX_INLINE_SAMPLERS && take(&c, &b.vs_param_mask, 4) &&
             take(&c, &empty_structure, 4) && take(&c, b.element_format, sizeof(b.element_format)) &&
-            take(&c, b.table_reach, sizeof(b.table_reach)) && take(&c, b.samplers, sizeof(b.samplers)) &&
-            (usize)(c.end - c.at) == dxil_size;
+            take(&c, b.table_reach, sizeof(b.table_reach)) && take(&c, b.samplers, sizeof(b.samplers));
+    if (valid && (usize)(c.end - c.at) != dxil_size) {
+        b.bindings = (ShaderBindings*)shader_binary_alloc(sizeof(ShaderBindings));
+        valid = b.bindings && take(&c, b.bindings, sizeof(ShaderBindings)) && b.bindings->count &&
+                b.bindings->count <= SHADER_ROOT_DWORDS && (usize)(c.end - c.at) == dxil_size;
+        for (u32 j = 0; valid && j < b.bindings->count; j++) {
+            const ShaderBinding& v = b.bindings->entries[j];
+            valid = v.parameter < SHADER_MAX_ROOT_PARAMETERS && v.kind <= BIND_TABLE_INT;
+        }
+    }
     if (!valid) {
+        shader_binary_free_owner(b.bindings);
         shader_binary_free_owner(file);
         return false;
     }
@@ -645,7 +656,7 @@ static bool pack_append_bytes(u64 key, u32 code_size, u32 payload_size, const u8
 bool shader_cache_store(u64 key, u32 code_size, const ShaderBinary& b) {
     if (!g_cache.open || !b.dxil || !b.dxil_size || b.dxil_size > PROGRAM_MAX_FILE / 2)
         return false;
-    usize payload = PAYLOAD_FIXED_BYTES + b.dxil_size;
+    usize payload = PAYLOAD_FIXED_BYTES + (b.bindings ? sizeof(ShaderBindings) : 0) + b.dxil_size;
     usize total = sizeof(ProgramHeader) + payload;
     u8* file = (u8*)malloc(total);
     if (!file)
@@ -661,6 +672,8 @@ bool shader_cache_store(u64 key, u32 code_size, const ShaderBinary& b) {
     put(&c, b.element_format, sizeof(b.element_format));
     put(&c, b.table_reach, sizeof(b.table_reach));
     put(&c, b.samplers, sizeof(b.samplers));
+    if (b.bindings)
+        put(&c, b.bindings, sizeof(ShaderBindings));
     put(&c, b.dxil, b.dxil_size);
     ProgramHeader h = {PROGRAM_MAGIC,
                        PROGRAM_FORMAT,

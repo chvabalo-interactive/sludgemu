@@ -82,10 +82,26 @@ static void skip_draw(ConsoleCommandList* self) {
     }
 }
 
+void list_emit_bindings(ID3D12GraphicsCommandList8* list, const ConsolePipelineState* child,
+                        const BindingSnapshot& snapshot) {
+    const ShaderBindings& plan = *child->programs[0]->binary.bindings;
+    if (u32 words = binding_bias_words(plan))
+        list->SetComputeRoot32BitConstants(child->root_signature->desktop_count + plan.count, words, snapshot.bias, 0);
+    for (u32 i = 0; i < plan.count; i++) {
+        u32 parameter = child->root_signature->desktop_count + i;
+        ShaderBindingKind kind = plan.entries[i].kind;
+        if (kind == BIND_ROOT_CBV)
+            list->SetComputeRootConstantBufferView(parameter, snapshot.values[i]);
+        else if (kind == BIND_ROOT_SRV)
+            list->SetComputeRootShaderResourceView(parameter, snapshot.values[i]);
+        else
+            list->SetComputeRootDescriptorTable(parameter, {snapshot.values[i]});
+    }
+}
 // Sets a desktop pipeline and its signature on the list for a draw or dispatch, then the user data.
 // False when a descriptor table has no shader-visible place: the work is skipped.
 static bool bind_pipeline(ConsoleCommandList* self, bool graphics, ID3D12PipelineState* desktop,
-                          ID3D12RootSignature* signature) {
+                          ID3D12RootSignature* signature, DeferredDispatch** deferred = nullptr) {
     ListState& s = self->state;
     if (!list_bind_table_heaps(self, graphics)) {
         if (graphics)
@@ -93,6 +109,37 @@ static bool bind_pipeline(ConsoleCommandList* self, bool graphics, ID3D12Pipelin
         else
             note_skipped(self);
         return false;
+    }
+    BindingSnapshot snapshot;
+    ConsolePipelineState* selected = nullptr;
+    if (!graphics && s.compute.signature && self->type != D3D12_COMMAND_LIST_TYPE_BUNDLE) {
+        ConsolePipelineState* base = s.pipeline->twin ? s.pipeline->twin : s.pipeline;
+        ConsolePipelineState* child = base->promoted;
+        if (child && child->root_signature == s.compute.signature && child->programs[0]->state == PROGRAM_READY &&
+            child->programs[0]->binary.bindings && list_resolve_bindings(self, child, &snapshot, deferred != nullptr)) {
+            if (snapshot.count || snapshot.mapping_epoch) {
+                // The ordinary variant and user data remain the fallback on every replay.
+                PipelineRequest generic;
+                BindingSnapshot* copy = (BindingSnapshot*)malloc(sizeof(snapshot));
+                if (copy && console_pipeline_request(base, &generic) == PIPELINE_MADE &&
+                    generic.pso == base && (*deferred = deferred_dispatch_capture(self, generic))) {
+                    *copy = snapshot;
+                    (*deferred)->bindings = copy;
+                    if (!self->table_unplaced)
+                        return true;
+                    deferred_dispatch_release(*deferred);
+                    *deferred = nullptr;
+                    note_skipped(self);
+                    return false;
+                }
+                free(copy);
+                free(snapshot.slots);
+            } else {
+                selected = snapshot.child;
+                desktop = snapshot.variant->desktop;
+                signature = snapshot.variant->signature;
+            }
+        }
     }
     // Pipelines with inline samplers have a signature of their own; changing signatures drops the
     // root arguments, which then go again.
@@ -110,6 +157,10 @@ static bool bind_pipeline(ConsoleCommandList* self, bool graphics, ID3D12Pipelin
         s.bound = desktop;
     }
     list_flush_user_data(self, graphics);
+    if (selected) {
+        list_emit_bindings(self->desktop, selected, snapshot);
+        console_pipeline_dispatched(selected, snapshot.variant);
+    }
     // Quad sample mask variants read the draw's quad mask, in user data no root parameter takes.
     if (graphics && s.resolved_quad_mask && s.emitted_user_data[0].valid) {
         u32* emitted = &s.emitted_user_data[0].image[SHADER_QUAD_MASK_SLOT];
@@ -211,9 +262,10 @@ static DispatchPrepared prepare_dispatch(ConsoleCommandList* self, DeferredDispa
     *deferred = nullptr;
     ListState& s = self->state;
     if (s.pipeline && s.resolved_pipeline[1] == s.pipeline) {
-        return bind_pipeline(self, false, s.resolved_desktop[1], s.resolved_signature[1])
-                   ? DISPATCH_NOW
-                   : DISPATCH_SKIPPED;
+        if (!bind_pipeline(self, false, s.resolved_desktop[1], s.resolved_signature[1],
+                           can_defer(self) ? deferred : nullptr))
+            return DISPATCH_SKIPPED;
+        return *deferred ? DISPATCH_DEFERRED : DISPATCH_NOW;
     }
     if (!can_defer(self))
         return prepare(self, false) ? DISPATCH_NOW : DISPATCH_SKIPPED;
@@ -228,7 +280,9 @@ static DispatchPrepared prepare_dispatch(ConsoleCommandList* self, DeferredDispa
         s.resolved_pipeline[1] = s.pipeline;
         s.resolved_desktop[1] = r.desktop;
         s.resolved_signature[1] = r.signature;
-        return bind_pipeline(self, false, r.desktop, r.signature) ? DISPATCH_NOW : DISPATCH_SKIPPED;
+        if (!bind_pipeline(self, false, r.desktop, r.signature, deferred))
+            return DISPATCH_SKIPPED;
+        return *deferred ? DISPATCH_DEFERRED : DISPATCH_NOW;
     }
     if (a == PIPELINE_BUILDING) {
         // Tables in two heaps of a type can't be judged before the programs say which they read:

@@ -116,7 +116,7 @@ static bool check_features(ID3D12Device* device) {
     device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options));
     LOG_I("gpu", "binding tier %u, MaxViewDescriptorHeapSize=%u, scalar buffer views: %s",
           (u32)options.ResourceBindingTier, o19.MaxViewDescriptorHeapSize,
-          g_read_views ? "full mirror" : "sparse");
+          g_read_views ? "full mirror" : "no mirror");
     return true;
 }
 
@@ -175,7 +175,6 @@ static ShaderTarget shader_target(ID3D12Device* device) {
         SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, &o4, sizeof(o4))) &&
         o4.Native16BitShaderOpsSupported != FALSE;
     target.read_views = g_read_views;
-    target.scalar_companions = !g_read_views;
     if (!target.helper_lane_waves)
         LOG_W("gpu", "adapter lacks shader model 6.7: helper lanes stay out of pixel shaders' wave operations, "
                      "which console helper lanes take part in");

@@ -10,7 +10,8 @@
 #include "common/array.h"
 
 #define CODE_MAGIC  0x43434c53u // "SLCC"
-#define CODE_FORMAT 1u
+#define CODE_FORMAT 2u
+static constexpr u32 INFO_PREFIX = offsetof(ShaderInfo, ranges);
 // Bump when a ShaderInfo field changes meaning without changing the layout (see code_store.h).
 #define CODE_INFO_VERSION 1u
 
@@ -46,14 +47,17 @@ static u64 hash_bytes(const void* data, usize size, u64 h) {
 #define INFO_FIELD(type, field) (u32) offsetof(type, field), (u32)sizeof(((type*)nullptr)->field)
 
 u64 code_store_info_layout() {
-    // The fields of ShaderInfo's first SHADER_INFO_BASE_BYTES and of the structures it holds. Changing any of
-    // them loses every program users have stored, and with those the pipelines recorded for the warm-up:
-    // everything is compiled again while the title runs. Fields are therefore added after the base, zero
-    // where they don't apply, and not listed here (code_store.h). A renamed field fails to compile here,
-    // which is the moment to check whether its meaning changed too (CODE_INFO_VERSION).
     static const u32 layout[] = {
         CODE_INFO_VERSION,
-        SHADER_INFO_BASE_BYTES,
+        INFO_PREFIX,
+        INFO_FIELD(ShaderInfo, gfx7_uses),
+        INFO_FIELD(ShaderInfo, integer_views),
+        INFO_FIELD(ShaderInfo, bounded_views),
+        INFO_FIELD(ShaderInfo, generic_views),
+        INFO_FIELD(ShaderInfo, binding_dwords),
+        INFO_FIELD(ShaderInfo, range_count),
+        INFO_FIELD(ShaderInfo, native_layout_count),
+        INFO_FIELD(ShaderInfo, native_used_count),
         INFO_FIELD(ShaderInfo, stage),
         INFO_FIELD(ShaderInfo, user_sgprs),
         INFO_FIELD(ShaderInfo, parameter_count),
@@ -100,7 +104,7 @@ u64 code_store_info_layout() {
         INFO_FIELD(UserDataParameter, dwords),
         INFO_FIELD(UserDataParameter, root_register),
         INFO_FIELD(UserDataParameter, range_count),
-        INFO_FIELD(UserDataParameter, ranges),
+        INFO_FIELD(UserDataParameter, range_start),
         (u32)sizeof(TableRange),
         INFO_FIELD(TableRange, kind),
         INFO_FIELD(TableRange, offset),
@@ -152,25 +156,72 @@ u64 code_store_cutoff(u64 newest, u32 max_age_days) {
 
 // --- entries -----------------------------------------------------------------------------------------
 
-static_assert(sizeof(ShaderInfo) >= SHADER_INFO_BASE_BYTES, "ShaderInfo lost fields that entries hold");
+usize shader_info_tail_bytes(const ShaderInfo& info) {
+    return sizeof(TableRange) * info.range_count + 20ull * ((usize)info.native_layout_count + info.native_used_count);
+}
 
-u32 code_store_info_bytes(const void* info, u32 size) {
-    const u8* p = (const u8*)info;
-    for (u32 i = SHADER_INFO_BASE_BYTES; i < size; i++)
-        if (p[i])
-            return size;
-    return SHADER_INFO_BASE_BYTES;
+usize shader_info_bytes(const ShaderInfo& info) {
+    return INFO_PREFIX + shader_info_tail_bytes(info);
+}
+
+static void bind_tail(ShaderInfo* info, const u8* data) {
+    info->ranges = info->range_count ? (const TableRange*)data : nullptr;
+    data += sizeof(TableRange) * info->range_count;
+    info->native_layout = info->native_layout_count ? data : nullptr;
+    data += 20ull * info->native_layout_count;
+    info->native_used = info->native_used_count ? data : nullptr;
+}
+
+void shader_info_copy_tail(ShaderInfo* info, u8* out) {
+    u8* p = out;
+    if (info->range_count) {
+        usize n = sizeof(TableRange) * info->range_count;
+        memcpy(p, info->ranges, n);
+        p += n;
+    }
+    if (info->native_layout_count) {
+        usize n = 20ull * info->native_layout_count;
+        memcpy(p, info->native_layout, n);
+        p += n;
+    }
+    if (info->native_used_count)
+        memcpy(p, info->native_used, 20ull * info->native_used_count);
+    bind_tail(info, out);
+}
+
+void shader_info_encode(const ShaderInfo& info, u8* out) {
+    memcpy(out, &info, INFO_PREFIX);
+    ShaderInfo copy = info;
+    shader_info_copy_tail(&copy, out + INFO_PREFIX);
+}
+
+bool shader_info_decode(const u8* data, usize size, ShaderInfo* info) {
+    if (size < INFO_PREFIX || (uintptr_t)data % alignof(TableRange))
+        return false;
+    ShaderInfo decoded = {};
+    memcpy(&decoded, data, INFO_PREFIX);
+    if (shader_info_bytes(decoded) != size || decoded.parameter_count > SHADER_MAX_ROOT_PARAMETERS ||
+        decoded.element_count > SHADER_MAX_VERTEX_ELEMENTS || decoded.binding_dwords > SHADER_ROOT_DWORDS)
+        return false;
+    for (u32 i = 0; i < decoded.parameter_count; i++) {
+        const UserDataParameter& p = decoded.parameters[i];
+        if (p.range_start > decoded.range_count || p.range_count > decoded.range_count - p.range_start)
+            return false;
+    }
+    bind_tail(&decoded, data + INFO_PREFIX);
+    *info = decoded;
+    return true;
 }
 
 usize code_entry_bytes(const ShaderInfo& info, u32 code_size) {
-    return sizeof(CodeHeader) + code_store_info_bytes(&info, sizeof(info)) + (usize)code_size;
+    return sizeof(CodeHeader) + shader_info_bytes(info) + code_size;
 }
 
 // Whether `h` heads an entry of program `key` this build reads, `size` bytes in all.
 static bool header_valid(const CodeHeader& h, u64 key, u64 size) {
     return h.magic == CODE_MAGIC && h.format == CODE_FORMAT && h.key == key &&
-           h.info_layout == code_store_info_layout() && h.info_size >= SHADER_INFO_BASE_BYTES &&
-           h.info_size <= sizeof(ShaderInfo) && h.code_size && h.code_size <= CODE_STORE_MAX_CODE &&
+           h.info_layout == code_store_info_layout() && h.info_size >= INFO_PREFIX &&
+           h.code_size && h.code_size <= CODE_STORE_MAX_CODE &&
            size == sizeof(CodeHeader) + (u64)h.info_size + h.code_size;
 }
 
@@ -180,8 +231,10 @@ static u64 payload_checksum(u64 key, const u8* payload, usize size) {
 
 usize code_entry_encode(u64 key, const void* code, u32 code_size, const ShaderInfo& info, u8* out) {
     u8* payload = out + sizeof(CodeHeader);
-    u32 info_size = code_store_info_bytes(&info, sizeof(info));
-    memcpy(payload, &info, info_size);
+    if (code_entry_bytes(info, code_size) > MAXDWORD)
+        return 0;
+    u32 info_size = (u32)shader_info_bytes(info);
+    shader_info_encode(info, payload);
     memcpy(payload + info_size, code, code_size);
     usize payload_size = info_size + (usize)code_size;
     CodeHeader h = {CODE_MAGIC,
@@ -206,8 +259,8 @@ bool code_entry_decode(const u8* data, usize size, u64 key, const u8** code, u32
     const u8* payload = data + sizeof(h);
     if (h.checksum != payload_checksum(key, payload, size - sizeof(h)))
         return false;
-    memset(info, 0, sizeof(ShaderInfo));
-    memcpy(info, payload, h.info_size);
+    if (!shader_info_decode(payload, h.info_size, info))
+        return false;
     *code = payload + h.info_size;
     *code_size = h.code_size;
     return true;
@@ -377,6 +430,10 @@ CodeStorePut code_store_put(u64 key, const void* code, u32 code_size, const Shad
     wchar_t path[MAX_PATH], temp[MAX_PATH], suffix[48];
     entry_path(path, key, L".code");
     usize bytes = code_entry_bytes(info, code_size);
+    if (bytes > MAXDWORD) {
+        SetLastError(ERROR_FILE_TOO_LARGE);
+        return CODE_PUT_FAILED;
+    }
     if (present(path, key, code_size))
         return CODE_PUT_PRESENT;
     u8* file = (u8*)malloc(bytes);
@@ -440,8 +497,8 @@ bool code_store_get(u64 key, u8** code, u32* code_size, ShaderInfo* info) {
     LARGE_INTEGER size;
     u8* file = nullptr;
     DWORD read = 0;
-    constexpr LONGLONG least = sizeof(CodeHeader) + SHADER_INFO_BASE_BYTES + 1;
-    constexpr LONGLONG most = sizeof(CodeHeader) + sizeof(ShaderInfo) + CODE_STORE_MAX_CODE;
+    constexpr LONGLONG least = sizeof(CodeHeader) + INFO_PREFIX + 1;
+    constexpr LONGLONG most = MAXDWORD; // ReadFile/WriteFile's byte count
     bool whole = GetFileSizeEx(f, &size) && size.QuadPart >= least && size.QuadPart <= most &&
                  (file = (u8*)malloc((usize)size.QuadPart)) != nullptr &&
                  ReadFile(f, file, (DWORD)size.QuadPart, &read, nullptr) && read == (DWORD)size.QuadPart;
@@ -453,9 +510,12 @@ bool code_store_get(u64 key, u8** code, u32* code_size, ShaderInfo* info) {
     // Removed, so that the program is kept again when a title next creates it.
     if (whole && !valid)
         DeleteFileW(path);
-    u8* copy = valid ? (u8*)malloc(stored_size) : nullptr;
-    if (copy)
+    usize stride = ALIGN_UP((usize)stored_size, 4);
+    u8* copy = valid ? (u8*)malloc(stride + shader_info_tail_bytes(*info)) : nullptr;
+    if (copy) {
         memcpy(copy, stored, stored_size);
+        shader_info_copy_tail(info, copy + stride);
+    }
     free(file);
     if (!copy)
         return false;

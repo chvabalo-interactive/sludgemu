@@ -29,6 +29,7 @@ struct DeferredDispatch {
     PipelineVariant* variant;
     ConsoleDescriptorHeap* heaps[2]; // referenced (or nullptr): the bound views and samplers heaps
     UserData user_data;
+    BindingSnapshot* bindings; // optional specialization, checked at each submission
     ID3D12Resource* predication; // referenced, or nullptr
     u64 predication_offset;
     D3D12_PREDICATION_OP predication_op;
@@ -62,7 +63,7 @@ bool deferred_dispatch_ready(const DeferredDispatch* d);
 // paths otherwise).
 void deferred_dispatch_wait(const DeferredDispatch* d);
 
-// Records the dispatch on `list` (recording, of the queue's own), between barriers covering everything,
-// as it would have run where it was recorded. False if it isn't recorded: its pipeline couldn't be made
+// Records the dispatch on `list` (recording, of the queue's own). Binding choices stay in the guest
+// batch; compiler waits between submissions get full barriers. False if its pipeline couldn't be made
 // (logged once per pipeline).
 bool deferred_dispatch_record(const DeferredDispatch* d, ID3D12GraphicsCommandList8* list);

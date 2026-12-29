@@ -10,8 +10,8 @@
 #define POOL_LARGE 64
 
 // Releases idle completed list/allocator pairs after a transient backlog burst stayed quiet (see
-// list_pool_trim_keep/due in list_pool.h). Runs only from gpu_list_pool_submitted, after
-// reuse_submitted, on the begin-time completed snapshot: no taken index is outstanding then (every
+// list_pool_trim_keep/due in list_pool.h). Runs only after submission of a list or complete
+// batch, on the begin-time completed snapshot: no taken index is outstanding then (every
 // pool pairs begin->submitted under its caller's lock), so renumbering cannot strand a caller's
 // entry, and a never-submitted entry is never trimmed away from under its recording. Dropped pairs
 // are proven completed against the snapshot (fence completion is monotonic), so they go through
@@ -107,6 +107,11 @@ ID3D12GraphicsCommandList8* gpu_list_pool_begin(GpuListPool* pool, u64 completed
 
 void gpu_list_pool_submitted(GpuListPool* pool, u32 entry, u64 number) {
     reuse_submitted(&pool->order, entry, number);
+    trim_idle(pool);
+}
+
+void gpu_list_pool_commit_batch(GpuListPool* pool, const u32* entries, u32 count, u64 number) {
+    reuse_commit_batch(&pool->order, entries, count, number);
     trim_idle(pool);
 }
 

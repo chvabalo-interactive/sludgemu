@@ -11,6 +11,7 @@
 #include "core/console_profile.h"
 #include "gpu/address_directory.h"
 #include "gpu/gpu.h"
+#include "gpu/shader_bindings.h"
 #include "gpu/pipeline_store.h"
 #include "gpu/static_samplers.h"
 #include "hle/d3d12/d3d12_objects.h"
@@ -85,6 +86,7 @@ static void root_signature_destroy(void* object) {
         free(rs->variants[i].sets);
     }
     free(rs->variants);
+    rs->layout.ranges.release();
     if (rs->desktop_blob)
         rs->desktop_blob->Release();
     if (rs->deserializer)
@@ -92,7 +94,8 @@ static void root_signature_destroy(void* object) {
 }
 
 static HRESULT create_desktop_signature(ConsoleRootSignature* rs, const SamplerSet* sets, u32 set_count,
-                                        ID3D12RootSignature** out, ID3DBlob** serialized);
+                                        ID3D12RootSignature** out, ID3DBlob** serialized,
+                                        const ShaderBindings* bindings = nullptr);
 
 // The sets as one byte string (each set's visibility, count and samplers), which identifies a variant.
 static u32 flatten_sets(const SamplerSet* sets, u32 set_count, u8* out) {
@@ -131,11 +134,12 @@ static bool add_variant(ConsoleRootSignature* rs, u64 key, const u8* sets, u32 s
 }
 
 ID3D12RootSignature* console_root_signature_desktop(ConsoleRootSignature* rs, const SamplerSet* sets,
-                                                    u32 set_count, ID3DBlob** serialized) {
+                                                    u32 set_count, ID3DBlob** serialized,
+                                                    const ShaderBindings* bindings) {
     u32 samplers = 0;
     for (u32 i = 0; i < set_count; i++)
         samplers += sets[i].count;
-    if (!samplers) {
+    if (!samplers && (!bindings || !bindings->count)) {
         if (serialized)
             *serialized = rs->desktop_blob;
         return rs->desktop;
@@ -150,8 +154,14 @@ ID3D12RootSignature* console_root_signature_desktop(ConsoleRootSignature* rs, co
             return nullptr;
         }
     }
-    u8 flat[ROOT_MAX_SAMPLER_SETS * (8 + SHADER_MAX_INLINE_SAMPLERS * sizeof(InlineSampler))];
-    u32 size = flatten_sets(sets, set_count, flat);
+    u8 flat[ROOT_MAX_SAMPLER_SETS * (8 + SHADER_MAX_INLINE_SAMPLERS * sizeof(InlineSampler)) +
+            2 + SHADER_ROOT_DWORDS];
+    flat[0] = (u8)set_count;
+    flat[1] = bindings ? (u8)bindings->count : 0;
+    u32 size = 2 + flatten_sets(sets, set_count, flat + 2);
+    // Locations and byte limits affect resolution, not the desktop signature.
+    for (u32 i = 0; bindings && i < bindings->count; i++)
+        flat[size++] = bindings->entries[i].kind;
     u64 key = 0xcbf29ce484222325ull; // FNV-1a
     for (u32 b = 0; b < size; b++)
         key = (key ^ flat[b]) * 0x100000001b3ull;
@@ -166,7 +176,7 @@ ID3D12RootSignature* console_root_signature_desktop(ConsoleRootSignature* rs, co
             blob = v.blob;
         }
     }
-    if (!desktop && SUCCEEDED(create_desktop_signature(rs, sets, set_count, &desktop, &blob)) &&
+    if (!desktop && SUCCEEDED(create_desktop_signature(rs, sets, set_count, &desktop, &blob, bindings)) &&
         !add_variant(rs, key, flat, size, desktop, blob)) {
         LOG_E("d3d12", "out of memory for a root signature variant");
         gpu_retire(desktop);
@@ -207,8 +217,7 @@ void console_root_signature_init() {
         g_unnormalized_samplers_supported = o17.NonNormalizedCoordinateSamplersSupported != FALSE;
 }
 
-// The console's root parameters as user data for shader translation. Tables with more ranges than
-// the translator keeps lose the last ones: shaders then guess their descriptor kinds.
+// Keep all ranges, including those unused by a particular stage.
 static void console_layout(const D3D12_ROOT_SIGNATURE_DESC1& desc, ConsoleRootLayout* layout) {
     memset(layout, 0, sizeof(*layout));
     layout->flags = desc.Flags;
@@ -219,18 +228,9 @@ static void console_layout(const D3D12_ROOT_SIGNATURE_DESC1& desc, ConsoleRootLa
         switch (p.ParameterType) {
         case D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE:
             out.type = ROOT_TABLE;
-            if (p.DescriptorTable.NumDescriptorRanges > SHADER_MAX_TABLE_RANGES)
-                LOG_W_ONCE("d3d12",
-                           "root signature table with %u ranges: translated shaders see the first %d",
-                           p.DescriptorTable.NumDescriptorRanges, SHADER_MAX_TABLE_RANGES);
             for (u32 r = 0; r < p.DescriptorTable.NumDescriptorRanges; r++) {
                 const D3D12_DESCRIPTOR_RANGE1& range = p.DescriptorTable.pDescriptorRanges[r];
-                if (r >= SHADER_MAX_TABLE_RANGES) {
-                    // The rest still decides whether this is a sampler table.
-                    out.sampler_table |= range.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
-                    continue;
-                }
-                TableRange& t = out.ranges[out.range_count++];
+                TableRange t = {};
                 if (range.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER)
                     out.sampler_table = true;
                 t.kind = range.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_UAV   ? RANGE_UAV
@@ -238,6 +238,7 @@ static void console_layout(const D3D12_ROOT_SIGNATURE_DESC1& desc, ConsoleRootLa
                                                                               : RANGE_SRV;
                 t.count = range.NumDescriptors;
                 t.offset = range.OffsetInDescriptorsFromTableStart; // ~0u: appended
+                layout->append_range(out, t);
             }
             break;
         case D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS:
@@ -260,7 +261,8 @@ static void console_layout(const D3D12_ROOT_SIGNATURE_DESC1& desc, ConsoleRootLa
 // The desktop signature translated shaders use: user data as root constants, then the root
 // descriptors, the console's static samplers, programs' inline samplers, and directly indexed heaps.
 static HRESULT create_desktop_signature(ConsoleRootSignature* rs, const SamplerSet* sets, u32 set_count,
-                                        ID3D12RootSignature** out, ID3DBlob** serialized) {
+                                        ID3D12RootSignature** out, ID3DBlob** serialized,
+                                        const ShaderBindings* bindings) {
     const D3D12_ROOT_SIGNATURE_DESC1& desc = *rs->desc;
     // The user data image starts at s0; compute shaders put root parameters lower than graphics ones,
     // so the image covers the graphics layout, the longer one.
@@ -366,6 +368,13 @@ static HRESULT create_desktop_signature(ConsoleRootSignature* rs, const SamplerS
               "read memory at addresses they compute%s fail to build",
               rs->misses_parameter < 0 ? " and its miss record" : "", dwords,
               rs->misses_parameter < 0 ? " or note stores in the record" : "");
+    if (!rs->desktop) {
+        rs->desktop_count = (u8)count;
+        rs->binding_dwords = (u8)(SHADER_ROOT_DWORDS - dwords);
+    }
+    D3D12_DESCRIPTOR_RANGE1 ranges[SHADER_ROOT_DWORDS] = {};
+    if (bindings && !append_shader_bindings(*bindings, params, ranges, count, dwords))
+        return E_INVALIDARG;
     D3D12_STATIC_SAMPLER_DESC1 samplers[64 + 3 * SHADER_MAX_INLINE_SAMPLERS];
     u32 sampler_count = desc.NumStaticSamplers < 64 ? desc.NumStaticSamplers : 64;
     for (u32 i = 0; i < sampler_count; i++) {
@@ -491,11 +500,10 @@ HRESULT console_create_root_signature(ConsoleDevice* device, const void* blob, u
         const ConsoleRootParameter& rp = rs->layout.parameters[i];
         if (rp.type == ROOT_TABLE) {
             rs->table_param_mask |= 1ull << i;
-            u32 extent = 0, next = 0;
+            u32 extent = 0;
             for (u32 r = 0; r < rp.range_count; r++) {
-                u32 offset = rp.ranges[r].offset == ~0u ? next : rp.ranges[r].offset;
-                u32 end = rp.ranges[r].count == ~0u ? offset + 64u : offset + rp.ranges[r].count;
-                next = end;
+                const TableRange& range = rs->layout.ranges[rp.range_start + r];
+                u32 end = range.count > ~0u - range.offset ? ~0u : range.offset + range.count;
                 if (end > extent)
                     extent = end;
             }

@@ -44,8 +44,10 @@ static ShaderInfo memory_info(u8 wave) {
     info.parameters[1].kind = USER_DATA_RESOURCE_TABLE;
     info.parameters[1].sgpr = 2;
     info.parameters[1].dwords = 1;
-    info.parameters[1].range_count = 1;
-    info.parameters[1].ranges[0] = {RANGE_SRV, 0, ~0u};
+    static constexpr TableRange ranges[] = {{RANGE_SRV, 0, ~0u}};
+    info.ranges = ranges;
+    info.parameters[1].range_start = 0;
+    info.range_count = info.parameters[1].range_count = 1;
     info.parameters[2].kind = USER_DATA_SAMPLER_TABLE;
     info.parameters[2].sgpr = 3;
     info.parameters[2].dwords = 1;
@@ -637,8 +639,10 @@ static void test_gfx7(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out, T
 
     info.parameters[0].kind = USER_DATA_RESOURCE_TABLE;
     info.parameters[0].dwords = 1;
-    info.parameters[0].range_count = 1;
-    info.parameters[0].ranges[0] = {RANGE_SRV, 0, ~0u};
+    static constexpr TableRange ranges[] = {{RANGE_SRV, 0, ~0u}};
+    info.ranges = ranges;
+    info.parameters[0].range_start = 0;
+    info.range_count = info.parameters[0].range_count = 1;
     info.parameters[1].sgpr = 6;
     info.gfx7_images = 1;
     struct {
@@ -723,19 +727,21 @@ static void test_memory(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out,
     CHECK(translate_with(ir, invalidating, sizeof(invalidating), wave32, false, &desc, &out, &dump, false,
                          read_views));
     CHECK(count(dump, "createHandleFromHeap") == 1 && count(dump, ", 0xF4240") == 0);
-    const ShaderTarget sparse = {32, 32, false, false, false, true};
-    CHECK(translate_with(ir, k_scalar_run, sizeof(k_scalar_run), wave32, false, &desc, &out, &dump, false,
-                         sparse));
-    CHECK(count(dump, "br i1") == 1 && count(dump, "icmp sge") == 1);
     ShaderInfo constants = wave32;
-    constants.parameters[1].ranges[0].kind = RANGE_CBV;
-    CHECK(translate_with(ir, k_scalar_run, sizeof(k_scalar_run), constants, false, &desc, &out, &dump, false,
-                         sparse));
-    CHECK(count(dump, "ResourceProperties { i32 13, i32 65536 }") == 1);
-    CHECK(count(dump, "br i1") == 1);
-    CHECK(translate_with(ir, invalidating, sizeof(invalidating), wave32, false, &desc, &out, &dump, false,
-                         sparse));
-    CHECK(count(dump, "br i1") == 0 && count(dump, "createHandleFromHeap") == 1);
+    static constexpr TableRange constant_ranges[] = {{RANGE_CBV, 0, ~0u}};
+    constants.ranges = constant_ranges;
+    constants.range_count = 1;
+    constants.binding_dwords = 3;
+    CHECK(translate_with(ir, k_scalar_split, sizeof(k_scalar_split), constants, false, &desc, &out, &dump));
+    CHECK(out.bindings.count == 1 && out.bindings.entries[0].kind == BIND_ROOT_CBV);
+    CHECK(out.bindings.converted_loads > 1);
+    CHECK(declares(desc, DXIL_CLASS_CBV, SHADER_BINDING_SPACE));
+    CHECK(count(dump, "createHandleFromHeap") == 0 && count(dump, "rawBufferLoad") == 0);
+    CHECK(count(dump, "br i1") == 0);
+    constants.generic_views = 1;
+    CHECK(translate_with(ir, k_scalar_split, sizeof(k_scalar_split), constants, false, &desc, &out, &dump));
+    CHECK(!out.bindings.count && count(dump, "createHandleFromHeap") == 1 && count(dump, "rawBufferLoad") == 3);
+    constants.generic_views = 0;
     CHECK(translate_with(ir, k_scalar_split, sizeof(k_scalar_split), wave32, false, &desc, &out, &dump));
     CHECK(count(dump, "br i1") == 0 && count(dump, "rawBufferLoad") == 3 && count(dump, "select") == 0);
 
@@ -758,6 +764,9 @@ static void test_memory(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out,
     CHECK(translate_with(ir, k_scalar_mod_bounds, sizeof(k_scalar_mod_bounds), wave32, false, &desc, &out,
                          &dump));
     CHECK(count(dump, "select") >= 1 && count(dump, "icmp") >= 1);
+    CHECK(translate_with(ir, k_scalar_mod_bounds, sizeof(k_scalar_mod_bounds), constants, false, &desc, &out,
+                         &dump));
+    CHECK(!out.bindings.count && count(dump, "select") >= 1 && count(dump, "createHandleFromHeap") == 1);
 
     // The bias is read once per descriptor where its uses are dominated: a shadow read and an AND for both
     // reads, no branch but the program's. v2 = lane << 2 ([0..124]) and +4 ([4..128]) are provably below

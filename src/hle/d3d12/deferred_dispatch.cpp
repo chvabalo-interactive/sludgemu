@@ -72,6 +72,10 @@ void deferred_dispatch_release(DeferredDispatch* d) {
     for (u32 i = 0; i < 2; i++)
         if (d->heaps[i])
             console_release(d->heaps[i]);
+    if (d->bindings) {
+        free(d->bindings->slots);
+        free(d->bindings);
+    }
     console_release(d->pso);
     free(d);
 }
@@ -96,9 +100,10 @@ bool deferred_dispatch_record(const DeferredDispatch* d, ID3D12GraphicsCommandLi
         return false;
     }
     SLUDGE_PIX_GPU(l, "D3D12/Deferred compute %016llx", d->pso->programs[0] ? d->pso->programs[0]->key : 0ull);
-    // In its own list: no state carries over from the title's lists, and nothing it writes may be read
-    // before it is done (it ran between two submissions where it was recorded).
-    console_record_full_barrier(l);
+    // Only missing pipelines split submissions. A binding choice is in the original
+    // batch, with the original guest barriers on either side of the dispatch.
+    if (!d->bindings)
+        console_record_full_barrier(l);
     ID3D12DescriptorHeap* heaps[2];
     u32 heap_count = 0;
     for (u32 i = 0; i < 2; i++)
@@ -106,13 +111,20 @@ bool deferred_dispatch_record(const DeferredDispatch* d, ID3D12GraphicsCommandLi
             heaps[heap_count++] = d->heaps[i]->visible;
     if (heap_count)
         l->SetDescriptorHeaps(heap_count, heaps);
-    l->SetComputeRootSignature(v->signature);
-    l->SetPipelineState(v->desktop);
+    const BindingSnapshot* b = d->bindings;
+    if (b && !list_bindings_current(*b))
+        b = nullptr;
+    const PipelineVariant* selected = b ? b->variant : v;
+    l->SetComputeRootSignature(selected->signature);
+    l->SetPipelineState(selected->desktop);
     if (d->predication)
         l->SetPredication(d->predication, d->predication_offset, d->predication_op);
     list_emit_user_data(l, false, d->user_data);
+    if (b)
+        list_emit_bindings(l, b->child, *b);
     if (gpu_markers()) {
-        u64 k0 = d->pso && d->pso->programs[0] ? d->pso->programs[0]->key : 0ull;
+        const ConsolePipelineState* active = b ? b->child : d->pso;
+        u64 k0 = active && active->programs[0] ? active->programs[0]->key : 0ull;
         char buf[96];
         if (d->signature)
             snprintf(buf, sizeof(buf), "DEF EI %016llx (max=%u)", (unsigned long long)k0, d->max_count);
@@ -126,7 +138,8 @@ bool deferred_dispatch_record(const DeferredDispatch* d, ID3D12GraphicsCommandLi
                            d->count_offset);
     else
         l->Dispatch(d->groups[0], d->groups[1], d->groups[2]);
-    console_record_full_barrier(l);
-    console_pipeline_dispatched(d->pso, v);
+    if (!d->bindings)
+        console_record_full_barrier(l);
+    console_pipeline_dispatched(b ? b->child : d->pso, selected);
     return true;
 }

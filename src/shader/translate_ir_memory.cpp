@@ -146,6 +146,181 @@ static DxilResource raw_shape(bool read_write) {
     return view_shape(read_write, DXIL_KIND_RAW_BUFFER, DXIL_COMP_INVALID, 0);
 }
 
+// A binding is a property of the whole program, not of a contiguous run of loads. Track every
+// instruction back to a particular descriptor and require the original words, including bounds.
+// A dynamic offset gets a hardware-bounded view; never send it through a root descriptor.
+struct BindingCandidate {
+    ShaderBinding view;
+    u32 reads;
+    u32 head; // 1-based list of instruction indices
+};
+
+static bool binding_source(const Translator& t, const RdnaInst& in, ShaderBinding* out) {
+    bool scalar = in.enc == ENC_SMEM && in.op >= OP_S_BUFFER_LOAD_DWORD && in.op <= OP_S_BUFFER_LOAD_DWORDX16;
+    bool typed = in.enc == ENC_MUBUF && in.op >= OP_BUFFER_LOAD_FORMAT_X && in.op <= OP_BUFFER_LOAD_FORMAT_XYZW;
+    bool raw = in.enc == ENC_MUBUF && (in.op == OP_BUFFER_LOAD_DWORD || in.op == OP_BUFFER_LOAD_DWORDX2 ||
+                                       in.op == OP_BUFFER_LOAD_DWORDX3 || in.op == OP_BUFFER_LOAD_DWORDX4);
+    if ((!scalar && !typed && !raw) || in.mem.glc || in.mem.dlc ||
+        (!scalar && (in.mem.lds || in.mem.tfe || in.mem.addr64)))
+        return false;
+    u32 r = in.src[scalar ? 0 : 1].reg;
+    Tag tag = sgpr_tag(t, r);
+    u32 param = heap_parameter(tag);
+    const ShaderInfo& info = *t.info;
+    if (!heap_loaded(tag) || param == HEAP_NO_TABLE || param >= info.parameter_count ||
+        info.parameters[param].kind != USER_DATA_RESOURCE_TABLE || (slot_flags(t, t.tags, r) & SLOT_WRITTEN))
+        return false;
+    u32 slot = t.tags.descriptor[r & 127];
+    if (slot == NO_DESCRIPTOR || descriptor_index(slot) != slot ||
+        descriptor_origin(t, r, 4, HEAP_RESOURCES) != ORIGIN_HEAP)
+        return false;
+    for (u32 j = 1; j < 4; j++)
+        if (t.tags.descriptor[(r + j) & 127] != (slot | j << 28))
+            return false;
+    // FSSM describes the stage's actual bindings, including ranges absent from, or differently
+    // ordered in, a pipeline's root layout. A register number by itself is not a table offset.
+    const UserDataParameter& p = info.parameters[param];
+    int kind = -1;
+    for (u32 i = 0; i < info.native_used_count; i++) {
+        const u8* use = info.native_used + 20ull * i;
+        u32 offset;
+        memcpy(&offset, use + 4, sizeof(offset));
+        if (use[1] != 3 || use[17] != p.sgpr || use[18] != param || offset != slot * 8)
+            continue;
+        if (use[16] != 4 || (use[0] != 0 && use[0] != 2) || (kind >= 0 && kind != use[0]))
+            return false;
+        kind = use[0];
+    }
+    if (!info.native_used_count) {
+        for (u32 i = 0; i < p.range_count; i++) {
+            const TableRange& range = info.ranges[p.range_start + i];
+            if (slot < range.offset || slot - range.offset >= range.count)
+                continue;
+            if (kind >= 0 || range.kind == RANGE_UAV)
+                return false;
+            kind = range.kind == RANGE_CBV ? 2 : 0;
+        }
+    }
+    if (kind < 0 || (typed && kind != 0))
+        return false;
+    const RdnaOperand& so = in.src[scalar ? 1 : 2];
+    bool fixed = (so.kind == OPND_SPECIAL && so.reg == SRC_NULL) || (so.kind == OPND_INLINE && so.reg == SRC_ZERO);
+    if (typed && (in.mem.offen || in.mem.offset || !fixed))
+        return false;
+    if (raw && in.mem.idxen)
+        return false; // indexed addressing needs the descriptor's stride and bounds mode
+    out->slot = slot;
+    out->parameter = (u8)param;
+    out->kind = typed ? BIND_TABLE_FLOAT : BIND_TABLE_RAW;
+    u32 offset = (u32)in.mem.offset;
+    if (scalar && fixed && offset < 65536 && offset + 4 * in.dst[0].count <= 65536) {
+        out->bytes = (offset & ~3u) + 4 * in.dst[0].count;
+        out->kind = kind == 2 && out->bytes <= 65536 - 240 ? BIND_ROOT_CBV : BIND_ROOT_SRV;
+    }
+    return true;
+}
+
+void ti_plan_bindings(IrTranslator& x) {
+    Translator& t = x.t;
+    ShaderBindings& plan = t.out->bindings;
+    plan = {};
+    u32 budget = t.info->binding_dwords;
+    if (!budget || budget > SHADER_ROOT_DWORDS || x.stub_memory || t.info->gfx7 || t.info->stage != SHADER_COMPUTE)
+        return;
+    const Program& p = t.program;
+    x.promoted = (u8*)calloc(p.count, 1);
+    if (!x.promoted)
+        return;
+    Array<BindingCandidate> candidates;
+    Array<u32> next;
+    next.reserve(p.count);
+    for (u32 b = 0; b < p.block_count; b++) {
+        if (!t.block_reached[b])
+            continue;
+        t.tags = t.block_entry[b];
+        for (u32 i = p.blocks[b].first; i < p.blocks[b].end; i++) {
+            const RdnaInst& in = p.insts[i];
+            if (stores_data(in)) {
+                u32 r = in.src[1].reg & 127;
+                Tag tag = t.tags.sgpr[r];
+                u32 parameter = heap_parameter(tag), slot = descriptor_index(t.tags.descriptor[r]);
+                if (!heap_loaded(tag) || parameter == HEAP_NO_TABLE || parameter >= t.info->parameter_count ||
+                    slot == NO_DESCRIPTOR || (tag_payload(tag) & (HEAP_MODIFIED | HEAP_EDITED))) {
+                    plan.unknown_writes = true;
+                } else {
+                    ShaderBindings::Writes& w = plan.writes[parameter];
+                    w.residues |= 1ull << (slot % 64);
+                    if (!w.end || slot < w.first)
+                        w.first = slot;
+                    if (slot >= w.end)
+                        w.end = slot + 1;
+                }
+            } else if (in.enc == ENC_GLOBAL) {
+                plan.unknown_writes = true; // no fixed table place to check against
+            }
+            ShaderBinding binding = {};
+            if (binding_source(t, in, &binding)) {
+                u32 j = 0;
+                while (j < candidates.count) {
+                    const ShaderBinding& v = candidates[j].view;
+                    if (v.parameter == binding.parameter && v.slot == binding.slot && v.kind == binding.kind)
+                        break;
+                    j++;
+                }
+                if (j == candidates.count)
+                    candidates.push({binding, 0, 0});
+                BindingCandidate& c = candidates[j];
+                if (c.view.bytes < binding.bytes)
+                    c.view.bytes = binding.bytes;
+                c.reads += (in.dst[0].count + 3) / 4;
+                next[i] = c.head;
+                c.head = i + 1;
+            }
+            tags_transfer(t, t.tags, in, i);
+        }
+    }
+    // Rank by eliminated loads. Each table is a single bounded range; no companion heap.
+    u32 cbvs = 0, selected = 0;
+    while (budget && candidates.count) {
+        u32 best = 0;
+        for (u32 i = 1; i < candidates.count; i++)
+            if (candidates[i].reads > candidates[best].reads ||
+                (candidates[i].reads == candidates[best].reads && candidates[i].head < candidates[best].head))
+                best = i;
+        BindingCandidate c = candidates[best];
+        candidates[best] = candidates.last();
+        candidates.pop();
+        u32 cost = c.view.kind == BIND_ROOT_CBV || c.view.kind == BIND_ROOT_SRV ? 2 : 1;
+        bool cbv = c.view.kind == BIND_ROOT_CBV;
+        if (cbv && cbvs % 8 == 0)
+            cost++;
+        if (cost > budget)
+            continue;
+        budget -= cost;
+        cbvs += cbv;
+        // Refinement must not renumber later candidates, even when a bounded view is cheaper.
+        u64 bit = 1ull << selected++;
+        if (t.info->generic_views & bit)
+            continue;
+        if (c.view.kind == BIND_TABLE_FLOAT && (t.info->integer_views & bit))
+            c.view.kind = BIND_TABLE_INT;
+        if (c.view.kind == BIND_ROOT_SRV && (t.info->bounded_views & bit)) {
+            c.view.kind = BIND_TABLE_RAW;
+            c.view.bytes = 0;
+        }
+        plan.entries[plan.count++] = c.view;
+        plan.converted_loads += c.reads;
+        for (u32 at = c.head; at; at = next[at - 1])
+            x.promoted[at - 1] = (u8)plan.count;
+    }
+    next.release();
+    candidates.release();
+}
+
+static u32 promoted_index(const IrTranslator& x, const RdnaInst& in) {
+    return x.promoted ? x.promoted[&in - x.t.program.insts] : 0;
+}
+
 // The slot of the resource descriptor in `reg`. An image with its number format set to UNORM has a view of
 // its own in the slot after (see descriptor_edit).
 static IrVal descriptor_slot(IrTranslator& x, u32 reg) {
@@ -679,7 +854,8 @@ static void emit_element_run(IrTranslator& x, u32 reg, u32 first, u32 end) {
 bool ti_emit_element_region(IrTranslator& x, u32 first, u32 block_end, u32* next) {
     Translator& t = x.t;
     u32 reg;
-    if (x.stub_memory || x.element_forced || !element_access(t, t.program.insts[first], &reg))
+    if (x.stub_memory || x.element_forced || promoted_index(x, t.program.insts[first]) ||
+        !element_access(t, t.program.insts[first], &reg))
         return false;
     x.element_tags = t.tags;
     u32 end = run_end(t, first, block_end, reg, continues_element_run, x.element_tags);
@@ -717,100 +893,10 @@ static void restore_lazy_state(IrTranslator& x, const LazyVgprSnapshot& snap) {
     }
 }
 
-// A constant byte offset can name CBV rows directly, even for an unaligned group of
-// dwords. Leave register offsets, edited descriptors and cache-sensitive programs alone.
-static bool scalar_run(const Translator& t, const RdnaInst& in, u32 reg, u32 written) {
-    return in.op >= OP_S_BUFFER_LOAD_DWORD && in.op <= OP_S_BUFFER_LOAD_DWORDX16 &&
-           in.src[0].reg == reg && !(written & 15) && in.src[1].kind == OPND_SPECIAL &&
-           in.src[1].reg == SRC_NULL && in.mem.offset >= 0 &&
-           (u32)in.mem.offset <= 32768u - 4u * in.dst[0].count && in.dst[0].kind == OPND_SGPR &&
-           in.dst[0].reg + in.dst[0].count <= SRC_VCC_LO &&
-           tag_kind(sgpr_tag(t, reg)) == TAG_HEAP && (tag_payload(sgpr_tag(t, reg)) & 1) == HEAP_RESOURCES &&
-           descriptor_origin(t, reg, 4, HEAP_RESOURCES, 0) == ORIGIN_HEAP &&
-           !(slot_flags(t, t.tags, reg) & SLOT_WRITTEN);
-}
-
-static bool emit_scalar_region(IrTranslator& x, u32 first, u32 block_end, u32* next) {
-    Translator& t = x.t;
-    const RdnaInst& in = t.program.insts[first];
-    if (in.enc != ENC_SMEM || !t.target->scalar_companions || x.stub_memory || x.flat ||
-        t.coherent_loads || t.scalar_invalidation || t.info->gfx7_uses || !scalar_run(t, in, in.src[0].reg, 0))
-        return false;
-    u32 reg = in.src[0].reg;
-    // The range chooses which fast path to compile, never the type of the live
-    // descriptor. A misdeclared table, a changed slot or a short prefix falls back.
-    u32 parameter = heap_parameter(sgpr_tag(t, reg));
-    u32 index = t.tags.descriptor[reg & 127];
-    if (parameter == HEAP_NO_TABLE || parameter >= t.info->parameter_count || index == NO_DESCRIPTOR)
-        return false;
-    const UserDataParameter& table = t.info->parameters[parameter];
-    u32 range = 0;
-    while (range < table.range_count &&
-           (index < table.ranges[range].offset || index - table.ranges[range].offset >= table.ranges[range].count))
-        range++;
-    if (range == table.range_count || table.ranges[range].kind == RANGE_UAV)
-        return false;
-    bool constant = table.ranges[range].kind == RANGE_CBV;
-    x.region_tags = t.tags;
-    u32 end = run_end(t, first, block_end, reg, scalar_run, x.region_tags);
-    if (end == first + 1)
-        return false;
-    u32 exponent = 2;
-    for (u32 i = first; i < end; i++) {
-        const RdnaInst& load = t.program.insts[i];
-        if (load.enc == ENC_SMEM)
-            while ((1u << exponent) < ((u32)load.mem.offset & ~3u) + load.dst[0].count * 4)
-                exponent++;
-    }
-    // A hint between scalar reads may flush deferred writes. Commit them once,
-    // where they dominate every arm, rather than only on the first emitted path.
-    ti_flush_lazy_vgprs(x);
-    IrVal header = ti_shadow_raw_load(x, x.mul(descriptor_slot(x, reg), x.k(SHADER_SHADOW_RECORD_BYTES)), 3);
-    IrVal kind = ir_extract(x.m, header, 0);
-    x.scalar_kind = kind;
-    IrBlock arms[] = {ir_block(x.m), ir_block(x.m)};
-    IrBlock join = ir_block(x.m);
-    u32 threshold = (exponent << SHADER_SCALAR_REACH_SHIFT) | (constant ? SHADER_SCALAR_CBV : 0);
-    ir_cbr(x.m, x.icmp(constant ? IR_ICMP_UGE : IR_ICMP_SGE, kind, x.k(threshold)), arms[0], arms[1]);
-    for (u32 a = 0; a < 2 && !t.failed; a++) {
-        ir_seal(x.m, arms[a]);
-        ir_set_block(x.m, arms[a]);
-        t.tags = x.region_tags;
-        x.scalar_window = a == 0;
-        if (x.scalar_window) {
-            IrVal distance = x.band(x.lshri(kind, 16), x.k(SHADER_SCALAR_SLOT_MASK));
-            IrVal slot = x.sub(x.k(SHADER_HEAP_NULL_SLOT), distance);
-            IrVal base = ir_extract(x.m, header, 1);
-            x.scalar_constant = constant;
-            DxilResource shape = raw_shape(false);
-            if (constant) {
-                shape = {};
-                shape.resource_class = DXIL_CLASS_CBV;
-                shape.kind = DXIL_KIND_CBUFFER;
-                shape.size = 1u << SHADER_SCALAR_CBV_SHIFT;
-                x.scalar_base = x.band(x.lshri(base, 4), x.k((shape.size >> 4) - 1));
-            } else {
-                x.scalar_base = x.band(base, x.k((1u << SHADER_SCALAR_SRV_SHIFT) - 1));
-            }
-            x.scalar_handle = ti_heap_handle(x, slot, shape, false);
-        }
-        for (u32 i = first; i < end && !t.failed; i++)
-            ti_emit_one(x, i);
-        ir_br(x.m, join);
-    }
-    x.scalar_window = false;
-    x.scalar_kind = IR_NONE;
-    ir_seal(x.m, join);
-    ir_set_block(x.m, join);
-    *next = end;
-    return true;
-}
 
 bool ti_emit_view_region(IrTranslator& x, u32 first, u32 block_end, u32* next) {
     Translator& t = x.t;
     u32 reg, dwords;
-    if (emit_scalar_region(x, first, block_end, next))
-        return true;
     if (x.stub_memory || !reads_by_shadow(t, t.program.insts[first], &reg, &dwords))
         return false;
     x.region_tags = t.tags; // for subsequent arms
@@ -1546,15 +1632,34 @@ static bool emit_scalar_memory(IrTranslator& x, const RdnaInst& in) {
                             origin_text(origin));
             return false;
         }
-        if (x.scalar_window && x.scalar_constant) {
-            u32 word = (u32)in.mem.offset / 4;
-            IrVal row = IR_NONE;
-            for (u32 i = 0; i < dwords; i++, word++) {
-                if (!i || !(word & 3))
-                    row = x.dx(DXOP_CBufferLoadLegacy, IR_I32, x.scalar_handle,
-                               x.add(x.scalar_base, x.k(word / 4)));
-                ti_write_sgpr(x, in.dst[0], i, ir_extract(x.m, row, word & 3));
+        if (u32 id = promoted_index(x, in)) {
+            const ShaderBinding& v = t.out->bindings.entries[id - 1];
+            IrVal handle = x.binding_handles[id - 1];
+            IrVal values[16];
+            if (v.kind == BIND_ROOT_CBV) {
+                IrVal row = IR_NONE;
+                IrVal bias = x.binding_bias[id - 1];
+                for (u32 i = 0; i < dwords; i++) {
+                    u32 word = (u32)in.mem.offset / 4 + i;
+                    if (!i || word % 4 == 0)
+                        row = x.dx(DXOP_CBufferLoadLegacy, IR_I32, handle, x.add(bias, x.k(word / 4)));
+                    values[i] = ir_extract(x.m, row, word % 4);
+                }
+            } else {
+                IrVal a = x.k((u32)in.mem.offset & ~3u);
+                if (v.kind == BIND_TABLE_RAW) {
+                    a = x.band(x.add(x.k((u32)in.mem.offset), soffset(x, in, 1)), x.k(~3u));
+                    a = x.umin(a, x.k(SHADER_RAW_VIEW_OFFSET_LIMIT));
+                }
+                for (u32 i = 0; i < dwords; i += 4) {
+                    u32 n = dwords - i < 4 ? dwords - i : 4;
+                    IrVal ret = ti_raw_load(x, handle, x.add(a, x.k(4 * i)), dword_mask(n));
+                    for (u32 j = 0; j < n; j++)
+                        values[i + j] = ir_extract(x.m, ret, j);
+                }
             }
+            for (u32 i = 0; i < dwords; i++)
+                ti_write_sgpr(x, in.dst[0], i, values[i]);
             return true;
         }
         // All loads (and the shadow read) before any write: the destination may be the descriptor.
@@ -1571,8 +1676,8 @@ static bool emit_scalar_memory(IrTranslator& x, const RdnaInst& in) {
             RuntimeDescriptor d = runtime_descriptor(x, base);
             size = x.mul(d.records, x.umax(d.stride, x.k(1)));
         }
-        IrVal a = x.scalar_window ? x.add(x.scalar_base, o) : view_offset(x, base, o, x.scalar_kind);
-        IrVal handle = x.scalar_window ? x.scalar_handle : scalar_load_view(x, base);
+        IrVal a = view_offset(x, base, o);
+        IrVal handle = scalar_load_view(x, base);
         IrVal ret[4];
         for (u32 i = 0; i < dwords; i += 4)
             ret[i / 4] =
@@ -2299,6 +2404,22 @@ static bool emit_buffer(IrTranslator& x, const RdnaInst& in) {
             translator_fail(t, "%s at 0x%x through a buffer descriptor %s", rdna_op_name(in.op), in.offset,
                             origin_text(origin));
             return false;
+        }
+        if (u32 id = promoted_index(x, in)) {
+            IrVal handle = x.binding_handles[id - 1];
+            if (typed) {
+                bool integer = t.out->bindings.entries[id - 1].kind == BIND_TABLE_INT;
+                IrVal ret = x.dx(DXOP_BufferLoad, integer ? IR_I32 : IR_F32, handle, index, undef_i(x));
+                for (u32 i = 0; i < dwords; i++) {
+                    IrVal v = ir_extract(x.m, ret, i);
+                    ti_write_vgpr(x, in, in.dst[0].reg + i, integer ? v : x.as_u(v));
+                }
+            } else {
+                IrVal a = x.add(x.add(voffset, x.k((u32)in.mem.offset)), soffset(x, in, 2));
+                a = x.umin(a, x.k(SHADER_RAW_VIEW_OFFSET_LIMIT));
+                write_loaded(x, in, in.dst[0].reg, ti_raw_load(x, handle, a, dword_mask(dwords)), dwords);
+            }
+            return true;
         }
         ViewAccess access = VIEW_READ_WRITE; // every buffer view is one (see ShadowViewKind)
         u32 comps = 0;

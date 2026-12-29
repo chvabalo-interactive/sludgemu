@@ -443,6 +443,10 @@ bool mem_committed_span(const void* addr, u64 lo_in, u64 hi_in, u64 step, u64 ma
 // (MEM_INVALID_PFN where nothing is mapped). False if the pages aren't all in one placeholder range.
 bool mem_frames_at(const void* va, u64 count, u64* pfns);
 
+// Whether this GPU range has no other title addresses for its bytes. Physical mappings
+// must be checked again after a mapping change. Never binds or commits a page.
+bool mem_unique_gpu_span(const void* va, u64 bytes, bool* physical);
+
 // Whether every page of [addr, addr + size) is tracked and has memory: committed, or mapped frames.
 bool mem_is_mapped(const void* addr, u64 size);
 

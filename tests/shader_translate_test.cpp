@@ -167,7 +167,9 @@ static ShaderInfo compute_info() {
     info.parameters[0].sgpr = 0;
     info.parameters[0].dwords = 1;
     info.parameters[0].range_count = 1;
-    info.parameters[0].ranges[0] = {RANGE_SRV, 0, ~0u};
+    static constexpr TableRange ranges[] = {{RANGE_SRV, 0, ~0u}};
+    info.ranges = ranges;
+    info.range_count = 1;
     info.parameters[1].kind = USER_DATA_SAMPLER_TABLE;
     info.parameters[1].sgpr = 1;
     info.parameters[1].dwords = 1;
@@ -716,7 +718,8 @@ static const char k_shadow_kind_branch[] =
 // views may be shader resource views.
 static void test_view_kinds() {
     ShaderInfo info = compute_info();
-    info.parameters[0].ranges[0] = {RANGE_CBV, 0, ~0u}; // labels that don't fit the use
+    static constexpr TableRange constants[] = {{RANGE_CBV, 0, ~0u}};
+    info.ranges = constants; // labels that don't fit the use
     {
         // An atomic through a slot labeled as a constant buffer: an unordered access view, indexed with
         // the stride the descriptor holds.
@@ -1376,7 +1379,7 @@ static void test_descriptors_on_paths() {
     ShaderInfo info = compute_info();
     info.parameters[1].kind = USER_DATA_RESOURCE_TABLE; // a second resource table in s1
     info.parameters[1].range_count = 1;
-    info.parameters[1].ranges[0] = {RANGE_SRV, 0, ~0u};
+    info.parameters[1].range_start = info.parameters[0].range_start;
     {
         // The table address comes from either table; the descriptor is loaded after the join.
         Asm a = {};

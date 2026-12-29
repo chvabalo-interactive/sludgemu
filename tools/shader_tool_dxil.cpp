@@ -46,6 +46,7 @@
 #include <ole2.h> // dxcapi.h needs COM types the lean Windows headers leave out
 #include <dxcapi.h>
 
+#include "gpu/shader_bindings.h"
 #include "shader/dxil/dxil_container.h"
 #include "shader/dxil/dxil_from_ir.h"
 #include "shader/translate.h"
@@ -53,22 +54,7 @@
 
 // --- helpers -----------------------------------------------------------------------------------------
 
-static u8* read_whole_file(const char* path, u32* size) {
-    FILE* f = fopen(path, "rb");
-    if (!f)
-        return nullptr;
-    fseek(f, 0, SEEK_END);
-    long n = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    u8* data = (u8*)malloc((usize)n + 4);
-    if (data && fread(data, 1, (usize)n, f) != (usize)n) {
-        free(data);
-        data = nullptr;
-    }
-    fclose(f);
-    *size = (u32)n;
-    return data;
-}
+bool shader_tool_load_path(const char* path, ShaderInfo* info, u8** code, u32* size);
 
 static void write_whole_file(const char* path, const void* data, usize size) {
     FILE* f = fopen(path, "wb");
@@ -78,26 +64,6 @@ static void write_whole_file(const char* path, const void* data, usize size) {
     }
 }
 
-// <path>.info and <path>.bin of a runtime dump; older builds' infos are shorter (what they lack is zero).
-static bool load_program(const char* path, ShaderInfo* info, u8** code, u32* size) {
-    char name[MAX_PATH + 8];
-    snprintf(name, sizeof(name), "%s.info", path);
-    u32 info_size = 0;
-    u8* info_bytes = read_whole_file(name, &info_size);
-    snprintf(name, sizeof(name), "%s.bin", path);
-    *code = read_whole_file(name, size);
-    bool ok = info_bytes && *code && info_size >= offsetof(ShaderInfo, flat_remap) &&
-              info_size <= sizeof(ShaderInfo);
-    if (ok) {
-        memset(info, 0, sizeof(*info));
-        memcpy(info, info_bytes, info_size);
-    } else {
-        free(*code);
-        *code = nullptr;
-    }
-    free(info_bytes);
-    return ok;
-}
 
 static f64 milliseconds_now() {
     static LARGE_INTEGER frequency;
@@ -413,7 +379,8 @@ static ID3D12RootSignature* program_root_signature(ID3D12Device* device, const S
         p.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         dwords += 2;
     }
-    if (dwords > 64) {
+    D3D12_DESCRIPTOR_RANGE1 ranges[SHADER_ROOT_DWORDS] = {};
+    if (!append_shader_bindings(t.bindings, params, ranges, count, dwords) || dwords > 64) {
         fprintf(stderr, "root signature over the desktop limit (%u dwords)\n", dwords);
         return nullptr;
     }
@@ -832,9 +799,18 @@ static void keep_graphics(u32 row, const ShaderInfo& info, const TranslatedShade
             (GraphicsProgram*)calloc(g_programs.count ? g_programs.count : 1, sizeof(GraphicsProgram));
     if (!g_graphics || g_graphics_count == g_programs.count)
         return;
+    usize bytes = sizeof(TableRange) * info.range_count;
+    TableRange* ranges = bytes ? (TableRange*)malloc(bytes) : nullptr;
+    if (bytes && !ranges)
+        return;
+    if (bytes)
+        memcpy(ranges, info.ranges, bytes);
     GraphicsProgram& g = g_graphics[g_graphics_count++];
     g.row = row;
     g.info = info;
+    g.info.ranges = ranges;
+    g.info.native_layout = g.info.native_used = nullptr;
+    g.info.native_layout_count = g.info.native_used_count = 0;
     g.t = t;
     g.t.hlsl = {};
     g.ours.append(ours.data, ours.size);
@@ -1029,6 +1005,9 @@ static void graphics_pipelines(ID3D12Device* device, const DxilRow* rows, u32 li
             const GraphicsProgram& vs = g_graphics[i];
             if (vs.info.stage != SHADER_VERTEX || vs.t.vs_param_mask != reads ||
                 vs.info.parameter_count != ps.info.parameter_count ||
+                vs.info.range_count != ps.info.range_count ||
+                (ps.info.range_count && memcmp(vs.info.ranges, ps.info.ranges,
+                                                sizeof(TableRange) * ps.info.range_count)) ||
                 memcmp(vs.info.parameters, ps.info.parameters,
                        sizeof(UserDataParameter) * ps.info.parameter_count))
                 continue;
@@ -1184,7 +1163,7 @@ static int dxil_all(const char* sources, const DxilAllOptions& o, const ShaderTa
         ShaderInfo info;
         u8* bin = nullptr;
         u32 size = 0;
-        if (!load_program(path, &info, &bin, &size))
+        if (!shader_tool_load_path(path, &info, &bin, &size))
             continue;
         if (!((o.stages >> info.stage) & 1)) {
             free(bin);
@@ -1222,6 +1201,15 @@ static int dxil_all(const char* sources, const DxilAllOptions& o, const ShaderTa
                 break;
         }
         // The emulator warns about these (the pipeline's register doesn't match the program).
+        if (o.verbose && r.translated && out.bindings.count) {
+            static const char* const kinds[] = {"cbv", "srv", "raw", "float", "integer"};
+            printf("%s: bindings%s", r.key, out.bindings.unknown_writes ? " (unresolved writes)" : "");
+            for (u32 j = 0; j < out.bindings.count; j++) {
+                const ShaderBinding& v = out.bindings.entries[j];
+                printf(" %s%u=%u:%u", kinds[v.kind], j, v.parameter, v.slot);
+            }
+            printf("\n");
+        }
         if (r.translated && out.dropped_position_exports && o.verbose)
             printf("%s: position exports 0x%x dropped: PA_CL_VS_OUT_CNTL 0x%08x places nothing on them\n",
                    r.key, out.dropped_position_exports, info.vs_out_cntl);
@@ -1428,6 +1416,7 @@ static int dxil_all(const char* sources, const DxilAllOptions& o, const ShaderTa
     if (device && g_graphics_count)
         graphics_pipelines(device, rows, o.pairs, o.verbose);
     for (u32 i = 0; i < g_graphics_count; i++) {
+        free((void*)g_graphics[i].info.ranges);
         g_graphics[i].ours.release();
         release_com(g_graphics[i].dxc);
     }

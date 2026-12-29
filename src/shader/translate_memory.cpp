@@ -37,13 +37,13 @@ DescriptorOrigin descriptor_origin(const Translator& t, u32 reg, u32 dwords, u32
     }
     if ((tag_payload(first) & 1) != heap)
         return ORIGIN_OTHER_HEAP;
-    u16 slot = t.tags.descriptor[reg & 127];
+    u32 slot = descriptor_index(t.tags.descriptor[reg & 127]);
     DescriptorOrigin origin = ORIGIN_HEAP;
     for (u32 i = 0; i < dwords; i++) {
         if ((may_change >> i) & 1)
             continue; // whatever it holds
         Tag tag = sgpr_tag(t, reg + i);
-        u16 d = t.tags.descriptor[(reg + i) & 127];
+        u32 d = descriptor_index(t.tags.descriptor[(reg + i) & 127]);
         if (sgpr_constant(t.tags, reg + i, &value))
             return ORIGIN_PARTLY_CONSTANT;
         // Arithmetic on a loaded dword gives a plain value (see carried).
@@ -98,7 +98,7 @@ const char* origin_text(DescriptorOrigin origin) {
 // --- view kinds --------------------------------------------------------------------------------------
 
 // What the program does through the descriptor at `index` of the heap tag's table (SLOT_* flags).
-static u8 slot_use(const Translator& t, Tag tag, u16 index) {
+static u8 slot_use(const Translator& t, Tag tag, u32 index) {
     if (index == NO_DESCRIPTOR || !heap_loaded(tag) || (tag_payload(tag) & 1) != HEAP_RESOURCES)
         return 0;
     for (u32 i = 0; i < t.slot_use_count; i++)
@@ -109,7 +109,7 @@ static u8 slot_use(const Translator& t, Tag tag, u16 index) {
 
 // What the program does through the descriptor in `reg` elsewhere, if it is at a known place.
 u8 slot_flags(const Translator& t, const TagState& s, u32 reg) {
-    return slot_use(t, s.sgpr[reg & 127], s.descriptor[reg & 127]);
+    return slot_use(t, s.sgpr[reg & 127], descriptor_index(s.descriptor[reg & 127]));
 }
 
 // The view for an image access through the descriptor in `reg` that writes, samples or only reads: writing
@@ -201,7 +201,7 @@ void find_slot_uses(Translator& t) {
             u8 flags = access_flags(in);
             u32 reg = in.src[1].reg & 127;
             Tag tag = s.sgpr[reg];
-            u16 index = s.descriptor[reg];
+            u32 index = descriptor_index(s.descriptor[reg]);
             if (flags && heap_loaded(tag) && (tag_payload(tag) & 1) == HEAP_RESOURCES &&
                 index != NO_DESCRIPTOR) {
                 u32 k = 0;
@@ -523,11 +523,11 @@ void note_table_reach(Translator& t, const RdnaInst& in) {
     u32 slot = (tag_payload(lo) & 1) == HEAP_SAMPLERS ? 16 : 32;
     u32 at = t.tags.descriptor[base & 127];
     bool constant = in.src[1].kind == OPND_SPECIAL && in.src[1].reg == SRC_NULL;
-    u16& reach = t.out->table_reach[parameter];
+    u32& reach = t.out->table_reach[parameter];
     if (at != NO_DESCRIPTOR && constant && in.mem.offset >= 0) {
-        u32 end = (at * slot + (u32)in.mem.offset + 4 * in.dst[0].count + slot - 1) / slot;
-        if (reach != TABLE_REACH_UNKNOWN && end > reach)
-            reach = (u16)(end < TABLE_REACH_UNKNOWN ? end : TABLE_REACH_UNKNOWN);
+        u64 end = (u64)at + ((u32)in.mem.offset + 4 * in.dst[0].count + slot - 1) / slot;
+        if (end > reach)
+            reach = end < TABLE_REACH_UNKNOWN ? (u32)end : TABLE_REACH_UNKNOWN;
     } else {
         reach = TABLE_REACH_UNKNOWN;
     }

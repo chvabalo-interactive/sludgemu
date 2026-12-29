@@ -63,6 +63,7 @@ struct ConsoleCommandQueue {
     GpuListPool writers;
     GpuListPool uploaders;
     GpuListPool deferred_lists;
+    GpuListPool binding_lists; // staged together; backlog processing uses deferred_lists independently
     GpuRing scratch; // detiled texture data on its way into textures
     GpuRing staging; // an upload ring
     QueueBacklog backlog;
@@ -874,10 +875,9 @@ struct ConsoleDescriptorHeap {
     // copied into a ring above them when used.
     u32 visible_count; // shader-visible desktop slots
     u32 identity_count;
-    u32 scalar_count;
-    volatile LONG64* scalar_windows; // immutable PT window keys, published after descriptor creation
     u32 relocation_first; // the ring: [relocation_first, relocation_first + relocation_count)
     u32 relocation_count;
+    u64 binding_tail[4]; // the final partial relocation block, never usable by a guest table
     // The ring goes to command allocators in blocks of RELOCATION_BLOCK slots, which they own until they
     // are reset (see console_descriptor_place): a bit per block, set while owned.
     SRWLOCK relocation_lock;
@@ -1127,6 +1127,8 @@ struct ConsoleRootSignature {
     u8 constant_offset[ROOT_MAX_PARAMETERS]; // root constants: where each parameter's values start
 
     ConsoleRootLayout layout;                  // for shader translation
+    u8 desktop_count; // first appended compute binding
+    u8 binding_dwords; // spare root-signature budget
     u8 user_dwords;                            // user data dwords in the desktop root constants
     bool user_memory;                          // they are in memory instead, bound as a root CBV
     u8 user_sgpr[ROOT_MAX_PARAMETERS];         // each parameter's first user SGPR, for graphics
@@ -1164,7 +1166,8 @@ struct SamplerSet {
 // itself without any. Nullptr (logged) if it can't be made. `serialized`, if given, gets its serialized form
 // (owned by `rs`).
 ID3D12RootSignature* console_root_signature_desktop(ConsoleRootSignature* rs, const SamplerSet* sets,
-                                                    u32 set_count, ID3DBlob** serialized = nullptr);
+                                                    u32 set_count, ID3DBlob** serialized = nullptr,
+                                                    const ShaderBindings* bindings = nullptr);
 
 void console_root_signature_init();
 
@@ -1222,6 +1225,9 @@ struct ConsolePipelineState {
     bool translated;            // programs were requested (otherwise draws with it are skipped)
     // Graphics: vertex, pixel (may be null), geometry (null without one); compute: compute.
     ShaderProgram* programs[PIPELINE_PROGRAMS];
+    ConsolePipelineState* promoted; // optional compute specialization; the original is always generic
+    volatile long views_requested;
+    u64 excluded_bindings; // source indices omitted from this refinement
     // Graphics pipelines: normalized fixed-function state interned (pipeline_fixed_intern), one
     // reference held here and released when this pipeline state is destroyed; nullptr for compute
     // or untranslated pipelines.
@@ -1312,6 +1318,8 @@ struct PipelineRequest {
     ID3D12RootSignature* signature;
 };
 PipelineAvailability console_pipeline_request(ConsolePipelineState* pso, PipelineRequest* out);
+bool console_pipeline_promoted(ConsolePipelineState* pso, PipelineRequest* out);
+ConsolePipelineState* console_pipeline_views(ConsolePipelineState* pso, u64 integers, u64 bounded, u64 generic);
 // A deferred dispatch of `pso` waiting for variant `v` is at the front of a queue's held-back work: its
 // compile goes before all others, on a thread of its own if no job took it on yet.
 void console_pipeline_front(ConsolePipelineState* pso, PipelineVariant* v);

@@ -101,6 +101,12 @@ struct ConsoleContainerShader {
     // stage data doesn't list them).
     u8 slot_count;
     ContainerSlot slots[CONTAINER_MAX_INPUTS];
+    // FSSM root layout and used-resource records, 20 bytes each, borrowed from `object`; zero for other
+    // containers. Empty tables have a null pointer.
+    u32 native_layout_count;
+    u32 native_used_count;
+    const u8* native_layout;
+    const u8* native_used;
 };
 
 // Where the driver's fetch subroutine leaves vertex shader inputs: four VGPRs per input register,

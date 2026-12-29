@@ -512,6 +512,17 @@ static void dump_file(const ShaderProgram* p, const char* extension, const void*
     }
 }
 
+static void dump_info(const ShaderProgram* p) {
+    if (!p->info)
+        return;
+    usize size = shader_info_bytes(*p->info);
+    if (u8* bytes = (u8*)malloc(size)) {
+        shader_info_encode(*p->info, bytes);
+        dump_file(p, "info", bytes, size);
+        free(bytes);
+    }
+}
+
 // Programs (code, what the translator was told about them, and HLSL with the error for failures) are
 // written to SLUDGE_SHADER_DUMP=<directory>; shader_tool retranslate translates them again. Programs
 // the DXIL backend builds leave their container (<key>.dxil) instead of HLSL.
@@ -519,8 +530,7 @@ static void dump(const ShaderProgram* p, const char* hlsl, const char* reason) {
     if (!g_dump_dir[0])
         return;
     dump_file(p, "bin", p->code, p->code_size);
-    if (p->info)
-        dump_file(p, "info", p->info, sizeof(*p->info));
+    dump_info(p);
     char path[MAX_PATH + 64];
     snprintf(path, sizeof(path), "%s\\%016llx.hlsl", g_dump_dir, (unsigned long long)p->key);
     FILE* f = fopen(path, "w");
@@ -537,8 +547,7 @@ static void dump_dxil(const ShaderProgram* p, const DxilBytes& dxil) {
     if (!g_dump_dir[0])
         return;
     dump_file(p, "bin", p->code, p->code_size);
-    if (p->info)
-        dump_file(p, "info", p->info, sizeof(*p->info));
+    dump_info(p);
     dump_file(p, "dxil", dxil.data, dxil.size);
 }
 
@@ -652,10 +661,12 @@ static bool program_inputs(const ShaderProgram* p, u8** code_out, u32* size_out,
     *size_out = 0;
     u8* code = nullptr;
     AcquireSRWLockShared(&g_code_lock);
-    if (p->code && p->info && (code = (u8*)malloc(p->code_size)) != nullptr) {
+    usize stride = ALIGN_UP((usize)p->code_size, 4);
+    if (p->code && p->info && (code = (u8*)malloc(stride + shader_info_tail_bytes(*p->info))) != nullptr) {
         memcpy(code, p->code, p->code_size);
         *size_out = p->code_size;
         *info_out = *p->info;
+        shader_info_copy_tail(info_out, code + stride);
     }
     ReleaseSRWLockShared(&g_code_lock);
     if (!code && !code_store_get(p->key, &code, size_out, info_out))
@@ -685,6 +696,20 @@ ShaderProgram* shader_program_with_quad_mask(ShaderProgram* p) {
     return other;
 }
 
+ShaderProgram* shader_program_views(const ShaderProgram* p, u64 integer_views, u64 bounded_views, u64 generic_views) {
+    u8* code;
+    u32 size;
+    ShaderInfo info;
+    if (!program_inputs(p, &code, &size, &info))
+        return nullptr;
+    info.integer_views = integer_views;
+    info.bounded_views = bounded_views;
+    info.generic_views = generic_views;
+    ShaderProgram* program = shader_program_get(code, size, info);
+    free(code);
+    return program;
+}
+
 ShaderProgram* shader_program_flat(const ShaderProgram* p) {
     u8* code = nullptr;
     u32 size = 0;
@@ -707,20 +732,8 @@ bool shader_program_compile_hlsl(const ShaderProgram* p, ShaderBinary* out) {
     u8* code = nullptr;
     u32 code_size = 0;
     ShaderInfo info = {};
-    if (!code_store_get(p->key, &code, &code_size, &info)) {
-        AcquireSRWLockShared(&g_code_lock);
-        if (p->code && p->info && p->code_size) {
-            code = (u8*)malloc(p->code_size);
-            if (code) {
-                memcpy(code, p->code, p->code_size);
-                code_size = p->code_size;
-                info = *p->info;
-            }
-        }
-        ReleaseSRWLockShared(&g_code_lock);
-        if (!code && !code_store_get(p->key, &code, &code_size, &info))
-            return false;
-    }
+    if (!program_inputs(p, &code, &code_size, &info))
+        return false;
     ShaderProgram tmp = {};
     tmp.stage = p->stage;
     tmp.key = p->key;
@@ -898,8 +911,12 @@ const ShaderBinary* shader_program_binary_lock(ShaderProgram* p) {
     if (!p->binary.dxil && p->stored) {
         ShaderBinary b = {};
         if (shader_cache_load(p->key, p->code_size, &b)) {
+            // Dispatch reads the immutable plan without binary_lock. Reload only the DXIL.
+            shader_binary_free_owner(b.bindings);
             p->dxil_interned = intern_dxil(b);
-            p->binary = b;
+            p->binary.dxil_owner = b.dxil_owner;
+            p->binary.dxil = b.dxil;
+            p->binary.dxil_size = b.dxil_size;
         }
     }
     bool loaded = p->binary.dxil != nullptr;
@@ -1833,7 +1850,7 @@ void shader_programs_memory_usage(u32* count, u64* owned_dxil_bytes, u64* code_b
             // freed only when the last holder drops it to zero, so no pointer reads (and no lock per
             // program) are needed; a zero read may transiently undercount one being freed.
             if (p->code_refs)
-                code += kProgramInfoStride + p->code_size;
+                code += p->input_bytes;
         }
         ReleaseSRWLockShared(&g_program_lock);
     }
@@ -1854,8 +1871,11 @@ static void note_title_use(ShaderProgram* p) {
 // shader_program_get, and for the warm-up's programs (`by_title` false) without noting a use in the code
 // store: an entry only the warm-up reads would never age out.
 static u64 program_key(const void* code, u32 code_size, const ShaderInfo& info) {
-    return hash_bytes(&info, code_store_info_bytes(&info, sizeof(info)),
-                      hash_bytes(code, code_size, 0xcbf29ce484222325ull));
+    u64 h = hash_bytes(code, code_size, 0xcbf29ce484222325ull);
+    h = hash_bytes(&info, offsetof(ShaderInfo, ranges), h);
+    h = hash_bytes(info.ranges, sizeof(TableRange) * info.range_count, h);
+    h = hash_bytes(info.native_layout, 20ull * info.native_layout_count, h);
+    return hash_bytes(info.native_used, 20ull * info.native_used_count, h);
 }
 
 static ShaderProgram* get_program(const void* code, u32 code_size, const ShaderInfo& info, bool by_title) {
@@ -1879,15 +1899,19 @@ static ShaderProgram* get_program(const void* code, u32 code_size, const ShaderI
     ShaderProgram* p = nullptr;
     if (g_program_count < PROGRAM_TABLE_SIZE / 2) {
         p = (ShaderProgram*)calloc(1, sizeof(ShaderProgram));
-        u8* inputs = p ? (u8*)shader_binary_alloc(kProgramInfoStride + code_size) : nullptr;
+        usize stride = ALIGN_UP((usize)code_size, 4);
+        usize bytes = kProgramInfoStride + stride + shader_info_tail_bytes(info);
+        u8* inputs = p ? (u8*)shader_binary_alloc(bytes) : nullptr;
         if (p && inputs) {
             ShaderInfo* info_copy = (ShaderInfo*)inputs;
             u8* copy = inputs + kProgramInfoStride;
             *info_copy = info;
+            shader_info_copy_tail(info_copy, copy + stride);
             memcpy(copy, code, code_size);
             p->info = info_copy;
             p->code = copy;
             p->code_size = code_size;
+            p->input_bytes = bytes;
             p->code_refs = need == STORE_PUT ? 2 : 1;
             p->store_noted = by_title || store_need(key) == STORE_NOTHING;
             p->stage = info.stage;

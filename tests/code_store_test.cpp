@@ -17,13 +17,12 @@ static void make_info(ShaderInfo* info, u32 seed) {
     info->parameter_count = 2;
     info->wave_size = 64;
     info->parameters[1].kind = USER_DATA_RESOURCE_TABLE;
-    info->parameters[1].ranges[3].count = 77 + seed;
     info->threads[0] = 64;
     info->threads[1] = 1;
     info->threads[2] = 1;
     info->lds_bytes = 4096;
     info->ps_input_param[31] = 9;
-    info->gfx7_uses = 1; // the last field: the whole structure is stored
+    info->gfx7_uses = 1;
 }
 
 static void make_code(u8* code, u32 size, u32 seed) {
@@ -32,9 +31,7 @@ static void make_code(u8* code, u32 size, u32 seed) {
 }
 
 static void test_entries() {
-    // The layout of the entries users have. If this fails, a change to ShaderInfo makes every one of them
-    // unreadable, and all their pipelines compile again in play: add fields at its end instead.
-    CHECK(code_store_info_layout() == 0xaf83679589ef3b03ull);
+    CHECK(code_store_info_layout() != 0xaf83679589ef3b03ull); // old inline, truncated layout
 
     const u64 key = 0x0123456789ABCDEFull;
     ShaderInfo info, got_info;
@@ -42,7 +39,7 @@ static void test_entries() {
     u8 code[300];
     make_code(code, sizeof(code), 1);
     usize bytes = code_entry_bytes(info, sizeof(code));
-    CHECK(bytes == CODE_STORE_HEADER_BYTES + sizeof(ShaderInfo) + sizeof(code));
+    CHECK(bytes == CODE_STORE_HEADER_BYTES + offsetof(ShaderInfo, ranges) + sizeof(code));
     u8* entry = (u8*)malloc(bytes + 1);
     CHECK(code_entry_encode(key, code, sizeof(code), info, entry) == bytes);
 
@@ -78,14 +75,32 @@ static void test_entries() {
     free(entry);
 }
 
-// Fields added past the base count only where they are set.
-static void test_added_fields() {
-    static u8 info[SHADER_INFO_BASE_BYTES + 8];
-    memset(info, 1, SHADER_INFO_BASE_BYTES);
-    CHECK(code_store_info_bytes(info, SHADER_INFO_BASE_BYTES) == SHADER_INFO_BASE_BYTES);
-    CHECK(code_store_info_bytes(info, sizeof(info)) == SHADER_INFO_BASE_BYTES);
-    info[sizeof(info) - 1] = 1;
-    CHECK(code_store_info_bytes(info, sizeof(info)) == sizeof(info));
+static void test_binding_records() {
+    TableRange ranges[301] = {};
+    ranges[300] = {RANGE_CBV, 901, ~0u};
+    u8 layout[40] = {17}, used[20] = {2, 3};
+    ShaderInfo info = {}, got = {};
+    make_info(&info, 1);
+    info.parameters[1].range_start = 1;
+    info.parameters[1].range_count = 300;
+    info.ranges = ranges;
+    info.range_count = 301;
+    info.native_layout = layout;
+    info.native_layout_count = 2;
+    info.native_used = used;
+    info.native_used_count = 1;
+    usize size = shader_info_bytes(info);
+    u8* data = (u8*)malloc(size);
+    shader_info_encode(info, data);
+    ranges[300].offset = 0;
+    CHECK(shader_info_decode(data, size, &got));
+    CHECK(got.range_count == 301 && got.ranges[300].offset == 901 && got.ranges[300].kind == RANGE_CBV);
+    CHECK(got.native_layout[0] == 17 && got.native_used[1] == 3);
+    CHECK(!shader_info_decode(data, size - 1, &got));
+    info.parameters[1].range_start = 2;
+    shader_info_encode(info, data);
+    CHECK(!shader_info_decode(data, size, &got));
+    free(data);
 }
 
 static void test_names() {
@@ -397,7 +412,7 @@ static void test_graphics_entries() {
 
 void test_code_store() {
     test_entries();
-    test_added_fields();
+    test_binding_records();
     test_names();
     test_files();
     test_graphics_entries();

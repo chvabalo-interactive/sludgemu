@@ -54,6 +54,13 @@ ID3D12GraphicsCommandList8* gpu_list_pool_begin(GpuListPool* pool, u64 completed
 // isn't submitted is taken again by the next begin.
 void gpu_list_pool_submitted(GpuListPool* pool, u32 entry, u64 number);
 
+// A single open batch owns its pool exclusively. Staged entries cannot be reused or
+// renumbered until the queue assigns the entire batch its actual fence value.
+inline void gpu_list_pool_stage(GpuListPool* pool, u32 entry) {
+    reuse_stage(&pool->order, entry);
+}
+void gpu_list_pool_commit_batch(GpuListPool* pool, const u32* entries, u32 count, u64 number);
+
 // Releases the list and allocator of `entry` (proven never in flight since begin: see
 // gpu_list_pool_discard in list_pool.cpp) and zeroes just that entry. For the pool's taken,
 // unsubmitted entry (its Close failed): the entry stays eligible in the reuse order, and the next

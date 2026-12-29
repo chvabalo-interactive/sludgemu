@@ -40,6 +40,15 @@ bool shader_build_binary(const TranslatedShader& t, const void* dxil, usize size
     out->sampler_count = t.sampler_count;
     memcpy(out->samplers, t.samplers, sizeof(out->samplers));
     memcpy(out->table_reach, t.table_reach, sizeof(out->table_reach));
+    out->bindings = nullptr;
+    if (t.bindings.count) {
+        out->bindings = (ShaderBindings*)shader_binary_alloc(sizeof(ShaderBindings));
+        if (!out->bindings) {
+            shader_binary_free(out);
+            return false;
+        }
+        *out->bindings = t.bindings;
+    }
     out->vs_param_mask = t.vs_param_mask;
     out->empty_acceleration_structure = t.empty_acceleration_structure;
     return true;

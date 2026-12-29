@@ -79,6 +79,8 @@ static void retire_variant_desktop(void* desktop) {
 static void pipeline_state_destroy(void* object) {
     ConsolePipelineState* pso = (ConsolePipelineState*)object;
     unlist_pipeline(pso);
+    if (pso->promoted)
+        console_release(pso->promoted);
     if (pso->twin)
         console_release(pso->twin);
     pipeline_variant_store_destroy(&pso->variant_store, retire_variant_desktop);
@@ -344,6 +346,48 @@ static void decode_fixed_state(const u8* ctx, const u8* metadata, PipelineFixedS
 // --- creation ----------------------------------------------------------------------------------------
 
 static void pipeline_created(ConsolePipelineState* pso);
+
+// Keep the generic program available for mutable tables, aliases and unrepresentable views.
+static u64 pipeline_identity(const ConsolePipelineState* pso);
+
+// Use the ordinary pipeline book and store. The program key includes all view masks;
+// the store also hashes the serialized signature, including the appended root parameters.
+static ConsolePipelineState* binding_pipeline(ConsoleRootSignature* rs, ShaderProgram* program) {
+    ConsolePipelineState* child = new_pipeline_state(true, rs, nullptr, 0);
+    child->programs[0] = program;
+    child->identity = pipeline_identity(child);
+    child->translated = true;
+    child->created_us = shader_wait_now_us();
+    return child;
+}
+
+static ShaderProgram* compute_program(ConsolePipelineState* pso, const void* code, u32 size, ShaderInfo& info) {
+    ShaderProgram* generic = shader_program_get(code, size, info);
+    ConsoleRootSignature* rs = pso->root_signature;
+    if (generic && rs && rs->binding_dwords && !info.gfx7 && info.parameter_count &&
+        (info.native_used_count || info.range_count)) {
+        info.binding_dwords = rs->binding_dwords;
+        ShaderProgram* specialized = shader_program_get(code, size, info);
+        if (specialized)
+            pso->promoted = binding_pipeline(rs, specialized);
+    }
+    return generic;
+}
+// One observed refinement per program layout. Never compile a Cartesian product of view
+// shapes: a later incompatible binding uses the ordinary shader. A racing dispatch never waits.
+ConsolePipelineState* console_pipeline_views(ConsolePipelineState* pso, u64 integers, u64 bounded, u64 generic) {
+    if (!pso->views_requested && !InterlockedExchange(&pso->views_requested, 1)) {
+        ShaderProgram* program = shader_program_views(pso->programs[0], integers, bounded, generic);
+        if (program) {
+            ConsolePipelineState* child = binding_pipeline(pso->root_signature, program);
+            child->excluded_bindings = generic;
+            InterlockedExchangePointer((void* volatile*)&pso->promoted, child);
+        }
+    }
+    auto* child = (ConsolePipelineState*)InterlockedCompareExchangePointer((void* volatile*)&pso->promoted, nullptr, nullptr);
+    return child && child->excluded_bindings == generic ? child : nullptr;
+}
+
 struct StreamPipeline;
 static void record_undrawn(ConsolePipelineState* pso);
 static PipelineOutputs stream_outputs(const StreamPipeline& sp);
@@ -479,7 +523,7 @@ HRESULT console_deserialize_pipeline_state(ConsoleDevice*, bool compute, const C
             info.thread_id_count = c.thread_id_count;
             info.lds_bytes = c.lds_bytes;
             info.wave_size = c.wave32 ? 32 : 64;
-            pso->programs[0] = shader_program_get(cs.code, (u32)cs.code_size, info);
+            pso->programs[0] = compute_program(pso, cs.code, (u32)cs.code_size, info);
             pso->translated = pso->programs[0] != nullptr;
             pipeline_created(pso);
         } else {
@@ -764,6 +808,10 @@ static void container_user_data(const ConsolePipelineState* pso, const ConsoleCo
                                 u32 first_sgpr, ShaderInfo* info) {
     info->gfx7 = shader.gfx7;
     info->gfx7_images = shader.gfx7_images;
+    info->native_layout = shader.native_layout;
+    info->native_layout_count = shader.native_layout_count;
+    info->native_used = shader.native_used;
+    info->native_used_count = shader.native_used_count;
     console_user_data_layout(pso->root_signature->layout,
                              shader.gfx7 ? CONSOLE_GFX7_FIRST_ROOT_SGPR : first_sgpr, info);
     info->user_sgprs = shader.user_sgprs;
@@ -958,7 +1006,7 @@ static bool request_compute_program(ConsolePipelineState* pso, const D3D12_SHADE
     info.has_initial_float_mode = true;
     container_user_data(pso, c, CONSOLE_FIRST_ROOT_SGPR_COMPUTE, &info);
     console_compute_launch(c, &info);
-    pso->programs[0] = shader_program_get(c.code, c.code_size, info);
+    pso->programs[0] = compute_program(pso, c.code, c.code_size, info);
     console_container_close(&c);
     return pso->programs[0] != nullptr;
 }
@@ -2318,8 +2366,9 @@ static void build_variant(ConsolePipelineState* pso, PipelineVariant* v, bool ur
     u32 set_count = program_samplers(pso, v->outputs.quad_mask ? pso->quad_program : pso->programs[1], sets);
     ID3DBlob* serialized = nullptr;
     ID3D12RootSignature* signature =
-        console_root_signature_desktop(pso->root_signature, sets, set_count, &serialized);
-    if (signature && serialized && pso->compute)
+        console_root_signature_desktop(pso->root_signature, sets, set_count, &serialized,
+                                       pso->compute ? pso->programs[0]->binary.bindings : nullptr);
+    if (signature && serialized && pso->compute && pso->identity)
         note_compute_pipeline(pso, serialized, 0);
     if (!signature) {
         if (v->outputs.quad_mask) // the base signature failing is reported where pipelines are created
@@ -2818,6 +2867,23 @@ PipelineAvailability console_pipeline_request(ConsolePipelineState* pso, Pipelin
     return PIPELINE_MADE;
 }
 
+// A speculative variant never makes dispatch wait. Cold, failed and unsupported translations
+// continue through the ordinary variant, including deferred and replayed dispatches.
+bool console_pipeline_promoted(ConsolePipelineState* child, PipelineRequest* out) {
+    PipelineOutputs key = variant_key(child, nullptr);
+    PipelineVariant* v = find_variant(child, key);
+    if (!v)
+        v = request_variant(child, key);
+    if (!v || v->state != VARIANT_READY)
+        return false;
+    _ReadBarrier();
+    out->pso = child;
+    out->variant = v;
+    out->desktop = v->desktop;
+    out->signature = v->signature;
+    return true;
+}
+
 void console_pipeline_dispatched(ConsolePipelineState* pso, const PipelineVariant* variant) {
     remember_dispatched(pso, variant);
 }
@@ -3038,7 +3104,8 @@ static void note_compute_pipeline_now(ConsolePipelineState* pso, u32 flags) {
     if (p && p->binary.sampler_count)
         sets[set_count++] = {p->binary.samplers, p->binary.sampler_count, D3D12_SHADER_VISIBILITY_ALL};
     ID3DBlob* serialized = nullptr;
-    console_root_signature_desktop(pso->root_signature, sets, set_count, &serialized);
+    console_root_signature_desktop(pso->root_signature, sets, set_count, &serialized,
+                                   p ? p->binary.bindings : nullptr);
     if (serialized)
         note_compute_pipeline(pso, serialized, 0, flags);
 }
