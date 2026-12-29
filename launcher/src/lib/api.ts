@@ -57,6 +57,30 @@ export function getFriends(id: string): Promise<FriendList> {
   return call("get_friends", { id }) as Promise<FriendList>;
 }
 
+export interface LocalSaves {
+  titleId: string;
+  owner: string;
+  profile: string;
+  folderExists: boolean;
+  backupExists: boolean;
+  providers: { name: string; files: number; bytes: number }[];
+  revision: string | null;
+  files: number;
+  bytes: number;
+}
+
+export function getLocalSaves(id: string, forceOffline: boolean): Promise<LocalSaves> {
+  return call("get_local_saves", { id, forceOffline }) as Promise<LocalSaves>;
+}
+
+export function openLocalSaveFolder(id: string, forceOffline: boolean, owner: string, backups = false): Promise<void> {
+  return call("open_local_save_folder", { id, forceOffline, owner, backups }) as Promise<void>;
+}
+
+export function backupLocalSaves(id: string, forceOffline: boolean, owner: string, revision: string): Promise<{ name: string; files: number; bytes: number }> {
+  return call("backup_local_saves", { id, forceOffline, owner, revision }) as Promise<{ name: string; files: number; bytes: number }>;
+}
+
 export interface CloudSave {
   name: string;
   label: string;

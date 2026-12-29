@@ -23,13 +23,24 @@ share the same [offline catalog and progress](../docs/OVERLAY.md#local-achieveme
 friends have in the game. Opening it asks Xbox Live for your friends list and
 their stats; nothing is sent about your play, and nothing is stored.
 
-## Xbox cloud saves
+## Save data
 
-**Manage game → Download Xbox saves** lists the game's saves in the Xbox cloud of
-the connected profile and copies the chosen ones into that profile's local saves.
-Start the game once before, so that its save folder exists. Local saves that would
-be replaced are first copied to `save_backups` in the game's data folder. The cloud
-copy is only read: play in sludgemu is never uploaded.
+**Saves → Local** shows the XGameSave storage for the profile used by Play,
+without contacting Xbox. It identifies the title and storage providers, and can
+open the profile's existing save folder or create a verified independent backup
+in `save_backups/local/<profile>` below that title's runtime data folder. The
+backup preserves file contents, modification times, provider directories, and
+older or incomplete versions. Its `saves/<profile>` layout is suitable for
+manual recovery. Backups never replace existing saves or another backup. Close
+all games before copying; automatic restore is not implemented. Titles without
+a unique valid Xbox title ID cannot use the shared `unknown` folder here.
+
+**Saves → Xbox cloud** lists the game's saves in the Xbox cloud of the connected
+profile and copies the chosen ones into that profile's local saves. Start the
+game once before, so that its save folder exists. Local saves that would be
+replaced are first copied to `save_backups` in the game's data folder. The cloud
+copy is only read: play in sludgemu is never uploaded. Offline Play data is not
+merged with the connected Xbox profile's saves.
 
 ## Accounts
 

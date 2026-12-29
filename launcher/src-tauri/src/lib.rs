@@ -7,6 +7,7 @@ mod config;
 mod diag;
 mod dlss;
 mod launch;
+mod local_saves;
 mod paths;
 mod session;
 mod title;
@@ -296,6 +297,38 @@ async fn get_friends(app: tauri::AppHandle, id: String) -> Result<serde_json::Va
     .map_err(|_| "Friends lookup failed.")?
 }
 
+/// Local save operations use the same Play identity and title lookup as the library, and
+/// cannot start while a launched game is running. The store additionally excludes CLI writes.
+#[tauri::command]
+async fn get_local_saves(app: tauri::AppHandle, id: String, force_offline: bool) -> Result<local_saves::LocalSaves, String> {
+    validate_id(&id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let title_id = config::with_config(&app, false, |cfg| Ok(find_title(cfg, &id)?.title_id.clone()))?;
+        let _idle = session::idle()?;
+        local_saves::list(&title_id, force_offline)
+    }).await.map_err(|_| "Local save lookup failed.")?
+}
+
+#[tauri::command]
+async fn open_local_save_folder(app: tauri::AppHandle, id: String, force_offline: bool, owner: String, backups: bool) -> Result<(), String> {
+    validate_id(&id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let title_id = config::with_config(&app, false, |cfg| Ok(find_title(cfg, &id)?.title_id.clone()))?;
+        let _idle = session::idle()?;
+        local_saves::open_folder(&title_id, force_offline, &owner, backups)
+    }).await.map_err(|_| "Could not open local saves.")?
+}
+
+#[tauri::command]
+async fn backup_local_saves(app: tauri::AppHandle, id: String, force_offline: bool, owner: String, revision: String) -> Result<local_saves::Backup, String> {
+    validate_id(&id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let title_id = config::with_config(&app, false, |cfg| Ok(find_title(cfg, &id)?.title_id.clone()))?;
+        let _idle = session::idle()?;
+        local_saves::backup(&title_id, force_offline, &owner, &revision)
+    }).await.map_err(|_| "Local save backup failed.")?
+}
+
 #[tauri::command]
 async fn get_cloud_saves(app: tauri::AppHandle, id: String) -> Result<cloud_saves::CloudSaves, String> {
     validate_id(&id)?;
@@ -404,6 +437,9 @@ pub fn run() {
             launch_title,
             get_achievements,
             get_friends,
+            get_local_saves,
+            open_local_save_folder,
+            backup_local_saves,
             get_cloud_saves,
             download_cloud_saves,
             session::get_session,
