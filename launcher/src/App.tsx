@@ -263,8 +263,10 @@ export function App() {
     try {
       await saveProfile(id, draft);
       rememberProfile(id, draft);
+      return true;
     } catch (e) {
       setErrorDialog(errorText(e));
+      return false;
     }
   };
 
@@ -476,7 +478,7 @@ export function App() {
                     defaults={state.defaults}
                     launchDisabled={launchDisabled}
                     onLaunch={(draft) => void handleLaunch(editorTitle, draft)}
-                    onSave={(id, draft) => void handleSaveProfile(id, draft)}
+                    onSave={handleSaveProfile}
                     onResetToGlobal={handleResetProfile}
                     onBack={() => requestNav(libraryRoute)}
                     onDirtyChange={setFormDirty}

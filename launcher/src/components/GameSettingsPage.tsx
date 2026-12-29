@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ArrowLeft, Play } from "lucide-react";
 import { effectiveGameProfile, inheritGameField, patchGameProfile, sameGameProfile, type GameProfile, type Profile, type TitleEntry } from "@/lib/types";
 import { validateProfile } from "@/lib/args";
@@ -20,7 +20,7 @@ interface GameSettingsPageProps {
   defaults: Profile;
   launchDisabled: boolean;
   onLaunch: (draft: GameProfile) => void;
-  onSave: (id: string, draft: GameProfile) => void;
+  onSave: (id: string, draft: GameProfile) => Promise<boolean>;
   onResetToGlobal: (id: string) => Promise<boolean>;
   onBack: () => void;
   onDirtyChange: (dirty: boolean) => void;
@@ -42,6 +42,8 @@ export function GameSettingsPage({
   const customized = !!savedProfile && Object.keys(savedProfile).length > 0;
   const [draft, setDraft] = useState<GameProfile>(() => ({ ...savedProfile }));
   const [area, setArea] = useState<SettingsArea>("display");
+  const [saving, setSaving] = useState(false);
+  const pendingWrite = useRef(false);
   const effective = effectiveGameProfile(defaults, draft);
   const dirty = !sameGameProfile(draft, savedProfile ?? {});
   const validationError = validateProfile(effective);
@@ -54,25 +56,32 @@ export function GameSettingsPage({
     return () => onDirtyChange(false);
   }, [dirty, onDirtyChange]);
 
-  // The draft belongs to this editor until explicit Revert or Reset. Refreshing state or a
-  // delayed save confirmation must not overwrite edits made while work was pending.
-  const askResetToGlobal = () => {
-    const doReset = () => {
-      const requested = draft;
-      void onResetToGlobal(title.id).then((ok) => {
-        if (ok) setDraft((current) => sameGameProfile(current, requested) ? {} : current);
-      });
-    };
-    if (dirty) {
-      onConfirmRequest({
-        title: "Use global settings?",
-        message: "This discards your unsaved changes for this game and removes its custom profile. The game will follow the global settings from now on.",
-        confirmLabel: "Use global settings",
-        onConfirm: doReset,
-      });
-    } else {
-      doReset();
+  // Keep the draft across async save completion: edits made after submission remain dirty.
+  const write = async (operation: () => Promise<boolean>, after?: () => void) => {
+    if (pendingWrite.current) return;
+    pendingWrite.current = true;
+    setSaving(true);
+    try {
+      if (await operation()) after?.();
+    } finally {
+      pendingWrite.current = false;
+      setSaving(false);
     }
+  };
+  const askResetToGlobal = () => {
+    onConfirmRequest({
+      title: "Use global settings?",
+      message: dirty
+        ? "This discards your unsaved changes and removes the game's overrides."
+        : "This removes all overrides for this game. It will follow global settings instead.",
+      confirmLabel: "Use global settings",
+      onConfirm: () => {
+        const requested = draft;
+        void write(() => onResetToGlobal(title.id), () => {
+          setDraft((current) => sameGameProfile(current, requested) ? {} : current);
+        });
+      },
+    });
   };
 
   const invalidArea = settingsAreaForError(validationError);
@@ -93,20 +102,21 @@ export function GameSettingsPage({
         <div className="mb-2 flex items-center justify-between gap-2">
           <Button variant="ghost" size="sm" className="-ml-2" onClick={onBack}><ArrowLeft /> Library</Button>
           {customized ? (
-            <Button variant="ghost" size="sm" onClick={askResetToGlobal}>Use global settings</Button>
+            <Button variant="ghost" size="sm" disabled={saving} onClick={askResetToGlobal}>Use global settings</Button>
           ) : null}
         </div>
       }
       footer={
         <SettingsFooter
           dirty={dirty}
+          saving={saving}
           error={validationError}
           onFix={invalidArea ? review : undefined}
           onRevert={() => setDraft({ ...savedProfile })}
-          onSave={() => onSave(title.id, draft)}
+          onSave={() => void write(() => onSave(title.id, draft))}
           saveLabel="Save profile"
           help={dirty ? "Play saves this draft before launching." : undefined}
-          trailing={<Button className="h-10" variant="secondary" disabled={launchDisabled || validationError !== null} onClick={() => onLaunch(draft)}><Play /> Play</Button>}
+          trailing={<Button className="h-10" variant="secondary" disabled={saving || launchDisabled || validationError !== null} onClick={() => onLaunch(draft)}><Play /> Play</Button>}
         />
       }
     >
