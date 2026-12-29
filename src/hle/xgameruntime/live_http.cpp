@@ -10,6 +10,7 @@
 
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "common/log.h"
 #include "hle/kernel/overrides.h"
@@ -21,12 +22,37 @@ constexpr usize k_max_request = 16 * 1024 * 1024;
 INIT_ONCE g_start = INIT_ONCE_STATIC_INIT;
 SOCKET g_listener = INVALID_SOCKET;
 INTERNET_PORT g_port;
-// Leads every path, so other programs on this PC can't use the service.
+// An unguessable route prefix separates casual loopback clients; this is not a security sandbox.
 std::string g_key;
-std::string g_origin; // "http://127.0.0.1:<port>/<key>/", empty unless the service runs
 
-std::mutex g_lock;
-std::unordered_map<HINTERNET, std::wstring> g_connections; // WinHTTP connection -> the host asked for
+std::mutex g_client_lock;
+std::unordered_set<SOCKET> g_clients;
+
+enum class HttpKind { Unknown, Session, Connection, Request };
+struct HttpHandle {
+    HttpKind kind = HttpKind::Unknown;
+    bool secure = false; // original SECURE_DEFAULTS on a session relaxed only for loopback
+    bool local = false;
+    std::wstring host; // original service host for a local connection
+};
+std::mutex g_handle_lock;
+std::unordered_map<HINTERNET, HttpHandle> g_handles;
+
+HttpHandle http_handle(HINTERNET handle) {
+    std::lock_guard guard(g_handle_lock);
+    auto it = g_handles.find(handle);
+    return it == g_handles.end() ? HttpHandle{} : it->second;
+}
+
+void remember_handle(HINTERNET handle, HttpHandle info) {
+    if (!handle)
+        return;
+    std::lock_guard guard(g_handle_lock);
+    if (info.secure || info.local)
+        g_handles[handle] = std::move(info);
+    else
+        g_handles.erase(handle);
+}
 
 std::string narrow(const wchar_t* text) {
     std::string out;
@@ -35,10 +61,45 @@ std::string narrow(const wchar_t* text) {
     return out;
 }
 
+bool targets_service_host(std::string_view host) {
+    if (!host.empty() && host.back() == '.')
+        host.remove_suffix(1);
+    for (std::string_view domain : {".xboxlive.com", ".playfabapi.com"}) {
+        // The apex does not have a local implementation, but should also fail closed. Match the
+        // suffix before validating the labels, so a non-ASCII/invalid subdomain cannot escape routing.
+        if ((host.size() == domain.size() - 1 &&
+             !_strnicmp(host.data(), domain.data() + 1, host.size())) ||
+            (host.size() > domain.size() &&
+             !_strnicmp(host.data() + host.size() - domain.size(), domain.data(), domain.size())))
+            return true;
+    }
+    return false;
+}
+
+std::string service_host(std::string_view text) {
+    if (!text.empty() && text.back() == '.')
+        text.remove_suffix(1);
+    std::string host(text);
+    for (char& c : host) {
+        if (c >= 'A' && c <= 'Z')
+            c += 'a' - 'A';
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-'))
+            return {};
+    }
+    for (std::string_view domain : {".xboxlive.com", ".playfabapi.com"})
+        if (host.size() > domain.size() && host.ends_with(domain))
+            return host;
+    return {};
+}
+
 struct Socket {
     SOCKET s;
     std::string buffer; // received, not consumed yet
-    ~Socket() { closesocket(s); }
+    ~Socket() {
+        std::lock_guard guard(g_client_lock);
+        g_clients.erase(s);
+        closesocket(s);
+    }
 
     bool fill() {
         char chunk[16384];
@@ -107,7 +168,7 @@ bool send_frame(Socket& socket, u8 opcode, const std::string& payload) {
 void serve_activity(Socket& socket) {
     constexpr u8 CONTINUATION = 0, TEXT_FRAME = 1, CLOSE = 8, PING = 9, PONG = 10;
     std::string message, part, mask;
-    while (socket.take(2, part)) {
+    while (g_account.local_live_signed_in() && socket.take(2, part)) {
         u8 opcode = part[0] & 15;
         bool final = part[0] & 0x80;
         u64 size = part[1] & 127;
@@ -136,7 +197,6 @@ void serve_activity(Socket& socket) {
         if (!final)
             continue;
         std::string reply = live_activity_message(message);
-        LOG_D("live", "activity %s -> %s", message.c_str(), reply.c_str());
         message.clear();
         if (!reply.empty() && !send_frame(socket, TEXT_FRAME, reply))
             return;
@@ -146,7 +206,7 @@ void serve_activity(Socket& socket) {
 DWORD WINAPI serve(void* context) {
     Socket socket = {(SOCKET)context};
     const std::string prefix = "/" + g_key + "/";
-    for (;;) {
+    while (g_account.local_live_signed_in()) {
         usize end;
         while ((end = socket.buffer.find("\r\n\r\n")) == std::string::npos)
             if (socket.buffer.size() > 65536 || !socket.fill())
@@ -161,9 +221,13 @@ DWORD WINAPI serve(void* context) {
         request.method = head.substr(0, verb);
         std::string& url = request.url;
         url = "https://" + head.substr(verb + 1 + prefix.size(), target - verb - 1 - prefix.size());
+        std::string_view rest(url.data() + sizeof("https://") - 1, url.size() - (sizeof("https://") - 1));
+        std::string host = service_host(rest.substr(0, rest.find('/')));
+        if (host.empty() || !g_account.local_live_signed_in())
+            return 0;
         if (std::string key = header(head, "Sec-WebSocket-Key"); !key.empty()) {
             if (!url.starts_with("https://rta.xboxlive.com/")) {
-                LOG_W("live", "no local WebSocket service at %s", url.c_str());
+                LOG_W("live", "no local WebSocket service at %s", host.c_str());
                 return 0;
             }
             std::string protocol = header(head, "Sec-WebSocket-Protocol");
@@ -188,9 +252,9 @@ DWORD WINAPI serve(void* context) {
             request.range = header(head, "Range");
             status = live_request(request, response);
         }
-        // Queries can hold what the player typed; the path names the service well enough.
-        log_printf(status < 400 ? LOG_LEVEL_INFO : LOG_LEVEL_WARN, "live", "%s %s: %u",
-                   request.method.c_str(), url.substr(0, url.find('?')).c_str(), status);
+        // Paths as well as queries can contain identifiers and private blob names. Keep the
+        // origin and status, never request/response bodies or real-time activity payloads.
+        log_printf(status < 400 ? LOG_LEVEL_INFO : LOG_LEVEL_WARN, "live", "%s: %u", host.c_str(), status);
         if (!socket.write("HTTP/1.1 " + std::to_string(status) + " \r\nContent-Type: " + response.type +
                           "\r\n" + response.headers +
                           "Content-Length: " + std::to_string(response.body.size()) + "\r\n\r\n" +
@@ -198,6 +262,7 @@ DWORD WINAPI serve(void* context) {
             !readable)
             return 0;
     }
+    return 0;
 }
 
 DWORD WINAPI accept_loop(void*) {
@@ -205,11 +270,20 @@ DWORD WINAPI accept_loop(void*) {
         SOCKET s = accept(g_listener, nullptr, nullptr);
         if (s == INVALID_SOCKET)
             return 0;
+        {
+            std::lock_guard guard(g_client_lock);
+            if (!g_account.local_live_signed_in() || g_clients.size() == 128) {
+                closesocket(s);
+                continue;
+            }
+            g_clients.insert(s);
+        }
         HANDLE thread = CreateThread(nullptr, 0, serve, (void*)s, 0, nullptr);
         if (thread)
             CloseHandle(thread);
-        else
-            closesocket(s);
+        else {
+            Socket rejected = {s};
+        }
     }
 }
 
@@ -220,8 +294,8 @@ BOOL CALLBACK start(INIT_ONCE*, void*, void**) {
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     int size = sizeof(address);
     HANDLE thread = nullptr;
-    if (!WSAStartup(MAKEWORD(2, 2), &data) &&
-        !BCryptGenRandom(nullptr, (PUCHAR)key, sizeof(key), BCRYPT_USE_SYSTEM_PREFERRED_RNG)) {
+    bool winsock = WSAStartup(MAKEWORD(2, 2), &data) == 0;
+    if (winsock && !BCryptGenRandom(nullptr, (PUCHAR)key, sizeof(key), BCRYPT_USE_SYSTEM_PREFERRED_RNG)) {
         g_listener = socket(AF_INET, SOCK_STREAM, 0);
         if (g_listener != INVALID_SOCKET && !bind(g_listener, (sockaddr*)&address, sizeof(address)) &&
             !listen(g_listener, SOMAXCONN) && !getsockname(g_listener, (sockaddr*)&address, &size)) {
@@ -234,27 +308,39 @@ BOOL CALLBACK start(INIT_ONCE*, void*, void**) {
     }
     if (!thread) {
         LOG_E("live", "the local Xbox Live service could not start (%d)", WSAGetLastError());
+        if (g_listener != INVALID_SOCKET)
+            closesocket(g_listener);
+        g_listener = INVALID_SOCKET;
+        g_port = 0;
+        if (winsock)
+            WSACleanup();
         return TRUE;
     }
     CloseHandle(thread);
-    g_origin = "http://127.0.0.1:" + std::to_string(g_port) + "/" + g_key + "/";
     LOG_I("live", "local Xbox Live service on port %u", g_port);
     return TRUE;
 }
 
-// A native sign-in talks to the real services.
-bool live_host(std::string_view host) {
-    if (!g_account.local_live())
-        return false;
-    for (std::string_view domain : {".xboxlive.com", ".playfabapi.com"})
-        if (host.size() > domain.size() &&
-            !_strnicmp(host.data() + host.size() - domain.size(), domain.data(), domain.size()))
-            return InitOnceExecuteOnce(&g_start, start, nullptr, nullptr) && !g_origin.empty();
-    return false;
+// Mode and host classification are distinct from listener readiness. A failed initialization, or
+// a signed-out/Microsoft-only profile, must never turn a local service URL into a real connection.
+bool live_ready() {
+    return g_account.local_live_signed_in() &&
+           InitOnceExecuteOnce(&g_start, start, nullptr, nullptr) && g_port &&
+           g_account.local_live_signed_in();
 }
 
-// Sessions with secure defaults refuse plain HTTP, which is what carries requests to the service. Such a
-// session keeps the rest of what the flag asks for: asynchronous calls and no TLS version before 1.2.
+constexpr DWORD k_modern_tls = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+
+bool set_direct(HINTERNET request) {
+    WINHTTP_PROXY_INFO direct = {WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS};
+    DWORD redirects = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+    return WinHttpSetOption(request, WINHTTP_OPTION_PROXY, &direct, sizeof(direct)) &&
+           WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &redirects, sizeof(redirects));
+}
+
+// WinHTTP's secure-defaults flag forbids loopback HTTP. Keep the original policy in the handle
+// registry and restore its external constraints: secure requests, modern-only TLS, no TLS fallback,
+// and no HTTPS -> HTTP redirects. Native GDK sessions are forwarded unchanged.
 HINTERNET WINAPI hk_WinHttpOpen(LPCWSTR agent, DWORD access, LPCWSTR proxy, LPCWSTR bypass, DWORD flags) {
     bool secure =
         g_account.local_live() && (flags & WINHTTP_FLAG_SECURE_DEFAULTS) == WINHTTP_FLAG_SECURE_DEFAULTS;
@@ -263,60 +349,137 @@ HINTERNET WINAPI hk_WinHttpOpen(LPCWSTR agent, DWORD access, LPCWSTR proxy, LPCW
     HINTERNET session = WinHttpOpen(agent, access, proxy, bypass, flags);
     DWORD error = GetLastError();
     if (session && secure) {
-        DWORD modern = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+        DWORD modern = k_modern_tls;
         DWORD tls12 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2; // before Windows 11 there is no 1.3
-        if (!WinHttpSetOption(session, WINHTTP_OPTION_SECURE_PROTOCOLS, &modern, sizeof(modern)) &&
-            !WinHttpSetOption(session, WINHTTP_OPTION_SECURE_PROTOCOLS, &tls12, sizeof(tls12))) {
+        DWORD fallback = FALSE;
+        DWORD redirects = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+        if ((!WinHttpSetOption(session, WINHTTP_OPTION_SECURE_PROTOCOLS, &modern, sizeof(modern)) &&
+             !WinHttpSetOption(session, WINHTTP_OPTION_SECURE_PROTOCOLS, &tls12, sizeof(tls12))) ||
+            !WinHttpSetOption(session, WINHTTP_OPTION_TLS_PROTOCOL_INSECURE_FALLBACK, &fallback, sizeof(fallback)) ||
+            !WinHttpSetOption(session, WINHTTP_OPTION_REDIRECT_POLICY, &redirects, sizeof(redirects))) {
             error = GetLastError();
             WinHttpCloseHandle(session);
             session = nullptr;
         }
     }
+    remember_handle(session, {HttpKind::Session, secure});
     SetLastError(error);
     return session;
 }
 
 HINTERNET WINAPI hk_WinHttpConnect(HINTERNET session, LPCWSTR host, INTERNET_PORT port, DWORD reserved) {
-    bool local = live_host(narrow(host));
+    std::string raw = narrow(host);
+    std::string service = service_host(raw);
+    bool local = !g_account.native_session() && targets_service_host(raw);
+    if (local && (service.empty() || !live_ready())) {
+        SetLastError(ERROR_WINHTTP_CANNOT_CONNECT);
+        return nullptr;
+    }
     HINTERNET connection = local ? WinHttpConnect(session, L"127.0.0.1", g_port, reserved)
                                  : WinHttpConnect(session, host, port, reserved);
     DWORD error = GetLastError();
-    if (connection) {
-        // WinHTTP reuses handle values, so each new connection replaces what its handle meant before.
-        std::lock_guard guard(g_lock);
-        if (local)
-            g_connections[connection] = host;
-        else
-            g_connections.erase(connection);
-    }
+    remember_handle(connection, {HttpKind::Connection, http_handle(session).secure, local,
+                                 std::wstring(service.begin(), service.end())});
     SetLastError(error);
     return connection;
 }
 
 HINTERNET WINAPI hk_WinHttpOpenRequest(HINTERNET connection, LPCWSTR verb, LPCWSTR object, LPCWSTR version,
                                        LPCWSTR referrer, LPCWSTR* types, DWORD flags) {
-    std::wstring path;
-    {
-        std::lock_guard guard(g_lock);
-        if (auto it = g_connections.find(connection); it != g_connections.end())
-            path = L"/" + std::wstring(g_key.begin(), g_key.end()) + L"/" + it->second;
+    HttpHandle info = http_handle(connection);
+    if (info.local && !g_account.local_live_signed_in()) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return nullptr;
     }
-    if (path.empty())
-        return WinHttpOpenRequest(connection, verb, object, version, referrer, types, flags);
-    if (!object || *object != L'/')
-        path += L'/';
-    path += object ? object : L"";
-    return WinHttpOpenRequest(connection, verb, path.c_str(), version, referrer, types,
-                              flags & ~WINHTTP_FLAG_SECURE);
+    if (!info.local && info.secure && !(flags & WINHTTP_FLAG_SECURE)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return nullptr;
+    }
+    std::wstring path;
+    if (info.local) {
+        path = L"/" + std::wstring(g_key.begin(), g_key.end()) + L"/" + info.host;
+        if (!object || *object != L'/')
+            path += L'/';
+        path += object ? object : L"";
+        object = path.c_str();
+        flags &= ~WINHTTP_FLAG_SECURE;
+    }
+    HINTERNET request = WinHttpOpenRequest(connection, verb, object, version, referrer, types, flags);
+    DWORD error = GetLastError();
+    if (request && info.local && !set_direct(request)) {
+        error = GetLastError();
+        WinHttpCloseHandle(request);
+        request = nullptr;
+    }
+    remember_handle(request, {HttpKind::Request, info.secure, info.local});
+    SetLastError(error);
+    return request;
+}
+
+BOOL WINAPI hk_WinHttpSetOption(HINTERNET handle, DWORD option, LPVOID value, DWORD size) {
+    HttpHandle info = http_handle(handle);
+    if (info.local && info.kind == HttpKind::Request) {
+        // SDK proxy configuration sometimes runs after OpenRequest. Never give a caller-supplied
+        // proxy or redirect policy the loopback route key or title request body.
+        if (option == WINHTTP_OPTION_PROXY || option == WINHTTP_OPTION_REDIRECT_POLICY)
+            return set_direct(handle);
+#ifdef WINHTTP_OPTION_RESOLUTION_HOSTNAME
+        if (option == WINHTTP_OPTION_RESOLUTION_HOSTNAME) {
+            SetLastError(ERROR_ACCESS_DENIED);
+            return FALSE;
+        }
+#endif
+#ifdef WINHTTP_OPTION_PROXY_RESULT_ENTRY
+        if (option == WINHTTP_OPTION_PROXY_RESULT_ENTRY) {
+            SetLastError(ERROR_ACCESS_DENIED);
+            return FALSE;
+        }
+#endif
+    }
+    if (info.secure && value && size >= sizeof(DWORD)) {
+        DWORD setting;
+        memcpy(&setting, value, sizeof(setting));
+        if ((option == WINHTTP_OPTION_SECURE_PROTOCOLS && (!setting || (setting & ~k_modern_tls))) ||
+            (option == WINHTTP_OPTION_TLS_PROTOCOL_INSECURE_FALLBACK && setting) ||
+            (option == WINHTTP_OPTION_REDIRECT_POLICY && setting == WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS)) {
+            SetLastError(ERROR_ACCESS_DENIED);
+            return FALSE;
+        }
+    }
+    return WinHttpSetOption(handle, option, value, size);
+}
+
+BOOL WINAPI hk_WinHttpSendRequest(HINTERNET request, LPCWSTR headers, DWORD headers_length, LPVOID data,
+                                  DWORD data_length, DWORD total_length, DWORD_PTR context) {
+    if (http_handle(request).local) {
+        if (!g_account.local_live_signed_in()) {
+            SetLastError(ERROR_ACCESS_DENIED);
+            return FALSE;
+        }
+        if (!set_direct(request)) // pin direct transport again after any changes to the parent session
+            return FALSE;
+    }
+    return WinHttpSendRequest(request, headers, headers_length, data, data_length, total_length, context);
+}
+
+BOOL WINAPI hk_WinHttpCloseHandle(HINTERNET handle) {
+    // Drop before calling WinHTTP, which may run a callback that opens or closes another handle.
+    remember_handle(handle, {});
+    return WinHttpCloseHandle(handle);
 }
 } // namespace
 
 bool live_url(const char* text) {
+    if (!text)
+        return false;
     std::string_view url = text;
     for (std::string_view scheme : {"https://", "wss://"}) {
-        if (url.starts_with(scheme)) {
+        if (url.size() >= scheme.size() && !_strnicmp(url.data(), scheme.data(), scheme.size())) {
             url.remove_prefix(scheme.size());
-            return live_host(url.substr(0, url.find_first_of(":/?#")));
+            std::string_view authority = url.substr(0, url.find_first_of("/?#"));
+            if (authority.find('@') != authority.npos)
+                return false;
+            return !service_host(authority.substr(0, authority.find(':'))).empty() && live_ready();
         }
     }
     return false;
@@ -327,18 +490,24 @@ bool live_url(const wchar_t* text) {
 }
 
 bool live_is_local_request(void* request) {
-    if (g_origin.empty())
-        return false;
-    DWORD size = 0;
-    WinHttpQueryOption(request, WINHTTP_OPTION_URL, nullptr, &size);
-    std::wstring url(size / sizeof(wchar_t), L'\0');
-    return size && WinHttpQueryOption(request, WINHTTP_OPTION_URL, url.data(), &size) &&
-           url.starts_with(std::wstring(g_origin.begin(), g_origin.end()));
+    HttpHandle info = http_handle(request);
+    return info.kind == HttpKind::Request && info.local && g_account.local_live_signed_in();
+}
+
+void live_sign_out() {
+    std::lock_guard guard(g_client_lock);
+    // shutdown wakes a thread blocked in recv (including an idle activity WebSocket). Socket's
+    // owner does the close, under the same lock, so no recycled descriptor is ever shut down.
+    for (SOCKET s : g_clients)
+        shutdown(s, SD_BOTH);
 }
 
 const HleExport g_live_overrides[] = {
     HLE_EXPORT_AS(hk_WinHttpConnect, "WinHttpConnect"),
     HLE_EXPORT_AS(hk_WinHttpOpenRequest, "WinHttpOpenRequest"),
     HLE_EXPORT_AS(hk_WinHttpOpen, "WinHttpOpen"),
+    HLE_EXPORT_AS(hk_WinHttpSetOption, "WinHttpSetOption"),
+    HLE_EXPORT_AS(hk_WinHttpSendRequest, "WinHttpSendRequest"),
+    HLE_EXPORT_AS(hk_WinHttpCloseHandle, "WinHttpCloseHandle"),
 };
 const u32 g_live_override_count = ARRAY_COUNT(g_live_overrides);

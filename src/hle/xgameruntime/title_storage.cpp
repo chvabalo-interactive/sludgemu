@@ -23,7 +23,12 @@ constexpr u64 k_quota = 256ull << 20; // per user and service configuration
 
 std::mutex g_lock;
 // Uploads whose last block is still to come, by file. A new upload of a blob replaces its unfinished one.
-std::map<std::wstring, std::string> g_uploads;
+struct PendingUpload {
+    std::string data;
+    u64 touched;
+};
+std::map<std::wstring, PendingUpload> g_uploads;
+constexpr u64 k_upload_idle_ms = 15ull * 60 * 1000;
 
 std::string sha256(const std::string& data) {
     u8 digest[32];
@@ -158,19 +163,26 @@ u32 upload(const LiveRequest& request, std::string_view query, const std::string
            LiveResponse& response) {
     // Blocks come in order; the token each answer gives for the next one is how far the upload is.
     std::string token = parameter(query, "continuationToken");
-    std::string data = std::move(g_uploads[path]);
-    g_uploads.erase(path);
-    if (token.empty())
-        data.clear();
-    else if (token != std::to_string(data.size()))
+    const u64 now = GetTickCount64();
+    std::erase_if(g_uploads, [&](const auto& entry) { return now - entry.second.touched > k_upload_idle_ms; });
+    auto pending = g_uploads.find(path);
+    if (!token.empty() && (pending == g_uploads.end() || token != std::to_string(pending->second.data.size())))
         return 400;
+    const usize prefix = token.empty() ? 0 : pending->second.data.size();
     u64 used = used_bytes(blobs_in(folder)) - (current.is_null() ? 0 : current["size"].get<u64>());
-    if (used + data.size() + request.body.size() > k_quota)
+    u64 in_flight = 0;
+    for (const auto& [key, upload] : g_uploads)
+        if (key != path)
+            in_flight += upload.data.size();
+    // Do not discard a valid prefix on a stale token or quota failure, and bound abandoned blocks
+    // across scopes as well as within a single blob.
+    if (used + prefix + request.body.size() > k_quota || in_flight + prefix + request.body.size() > k_quota)
         return 413;
+    std::string data = token.empty() ? std::string() : pending->second.data;
     data += request.body;
     if (parameter(query, "finalBlock") == "false") {
         response.body = Json{{"continuationToken", std::to_string(data.size())}}.dump();
-        g_uploads[path] = std::move(data);
+        g_uploads[path] = {std::move(data), now};
         return 200;
     }
     std::string time = file_time(parameter(query, "clientFileTime"));
@@ -184,6 +196,7 @@ u32 upload(const LiveRequest& request, std::string_view query, const std::string
     CreateDirectoryW(folder.c_str(), nullptr);
     if (!write(path, info, data))
         return 500;
+    g_uploads.erase(path);
     response.headers = "ETag: " + tag + "\r\n";
     return 200;
 }
@@ -205,9 +218,11 @@ u32 title_storage_request(const LiveRequest& request, std::string_view target, L
     std::string_view rest = end == path.npos ? std::string_view() : path.substr(end);
     bool get = request.method == "GET";
     std::string user = "/users/xuid(" + std::to_string(g_account.local_xuid) + ")/scids/";
-    // Nobody else's data is here, and global data is the publisher's: both are empty and can't be written.
-    if (!get && !scope.starts_with("/trustedplatform" + user) &&
-        !scope.starts_with("/universalplatform" + user))
+    bool own = scope.starts_with("/trustedplatform" + user) || scope.starts_with("/universalplatform" + user);
+    bool global = scope.starts_with("/global/scids/");
+    // Previous Xbox profiles' files remain in this title directory. Enforce ownership before
+    // any filesystem lookup (including quota/list/read). Publisher data is always read-only.
+    if (g_account.state || (!own && !(get && global)))
         return 403;
 
     wchar_t root[MAX_PATH];

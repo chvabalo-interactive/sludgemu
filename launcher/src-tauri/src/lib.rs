@@ -253,12 +253,12 @@ async fn get_cloud_saves(app: tauri::AppHandle, id: String) -> Result<cloud_save
 
 /// Returns the folder the replaced local saves were copied to, if any were.
 #[tauri::command]
-async fn download_cloud_saves(app: tauri::AppHandle, id: String, names: Vec<String>) -> Result<Option<String>, String> {
+async fn download_cloud_saves(app: tauri::AppHandle, id: String, account: String, names: Vec<String>, replace: Vec<(String, String)>) -> Result<Option<String>, String> {
     validate_id(&id)?;
     tauri::async_runtime::spawn_blocking(move || {
         let title_id = config::with_config(&app, false, |cfg| Ok(find_title(cfg, &id)?.title_id.clone()))?;
         let _idle = session::idle()?;
-        cloud_saves::download(&title_id, &names)
+        cloud_saves::download(&title_id, &account, &names, &replace)
     })
     .await
     .map_err(|_| "Cloud save download failed.")?

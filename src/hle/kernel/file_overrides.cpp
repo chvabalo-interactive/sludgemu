@@ -23,7 +23,9 @@ static const wchar_t* host_path(const wchar_t* path, wchar_t* buf) {
         return nullptr;
     if (!vfs_translate(path, buf, PATH_CAP)) {
         LOG_W("file", "path too long: %ls", path);
-        return path;
+        // Never fall back to a real host drive after failing a guest-path translation.
+        SetLastError(ERROR_FILENAME_EXCED_RANGE);
+        return L"";
     }
     return buf;
 }
@@ -41,8 +43,11 @@ static void log_access(const char* fn, const wchar_t* path, bool ok) {
 static bool in_package(const wchar_t* path) {
     wchar_t full[PATH_CAP];
     usize dir = wcslen(g_title.dir);
-    DWORD length = path ? GetFullPathNameW(path, PATH_CAP, full, nullptr) : 0;
-    return length > dir && length < PATH_CAP && _wcsnicmp(full, g_title.dir, dir) == 0 && full[dir] == L'\\';
+    while (dir && (g_title.dir[dir - 1] == L'\\' || g_title.dir[dir - 1] == L'/'))
+        dir--;
+    DWORD length = path && *path ? GetFullPathNameW(path, PATH_CAP, full, nullptr) : 0;
+    return dir && length >= dir && length < PATH_CAP && _wcsnicmp(full, g_title.dir, dir) == 0 &&
+           (full[dir] == L'\\' || full[dir] == 0);
 }
 
 // Whether `path` would be changed or made in the package, which is mounted read-only on the console: the
@@ -357,6 +362,65 @@ static BOOL WINAPI hk_MoveFileExW(LPCWSTR from, LPCWSTR to, DWORD flags) {
     return !refuse_package_write(p_from) && !refuse_package_write(p_to) && MoveFileExW(p_from, p_to, flags);
 }
 
+// Save files are commonly published by renaming/replacing a temporary file. Both names must
+// use the same guest-path mapping and package write protection as opens.
+static int __cdecl hk_wrename(const wchar_t* from, const wchar_t* to) {
+    typedef int(__cdecl * Fn)(const wchar_t*, const wchar_t*);
+    wchar_t from_buf[PATH_CAP], to_buf[PATH_CAP];
+    const wchar_t* p_from = host_path(from, from_buf);
+    const wchar_t* p_to = host_path(to, to_buf);
+    if (refuse_package_write(p_from) || refuse_package_write(p_to)) {
+        *((int*(__cdecl*)())ucrt_fn("_errno"))() = EROFS;
+        return -1;
+    }
+    return ((Fn)ucrt_fn("_wrename"))(p_from, p_to);
+}
+
+static int __cdecl hk_rename(const char* from, const char* to) {
+    wchar_t wide_from[PATH_CAP], wide_to[PATH_CAP];
+    widen_path(wide_from, from);
+    widen_path(wide_to, to);
+    return hk_wrename(wide_from, wide_to);
+}
+
+static BOOL WINAPI hk_MoveFileW(LPCWSTR from, LPCWSTR to) {
+    return hk_MoveFileExW(from, to, MOVEFILE_COPY_ALLOWED);
+}
+
+static BOOL WINAPI hk_MoveFileA(LPCSTR from, LPCSTR to) {
+    wchar_t wide_from[PATH_CAP], wide_to[PATH_CAP];
+    widen_path(wide_from, from);
+    widen_path(wide_to, to);
+    return hk_MoveFileW(wide_from, wide_to);
+}
+
+static BOOL WINAPI hk_MoveFileExA(LPCSTR from, LPCSTR to, DWORD flags) {
+    wchar_t wide_from[PATH_CAP], wide_to[PATH_CAP];
+    widen_path(wide_from, from);
+    widen_path(wide_to, to);
+    return hk_MoveFileExW(wide_from, to ? wide_to : nullptr, flags);
+}
+
+static BOOL WINAPI hk_ReplaceFileW(LPCWSTR replaced, LPCWSTR replacement, LPCWSTR backup, DWORD flags,
+                                    LPVOID exclude, LPVOID reserved) {
+    wchar_t old_buf[PATH_CAP], new_buf[PATH_CAP], backup_buf[PATH_CAP];
+    const wchar_t* old_path = host_path(replaced, old_buf);
+    const wchar_t* new_path = host_path(replacement, new_buf);
+    const wchar_t* backup_path = host_path(backup, backup_buf);
+    if (refuse_package_write(old_path) || refuse_package_write(new_path) || refuse_package_write(backup_path))
+        return FALSE;
+    return ReplaceFileW(old_path, new_path, backup_path, flags, exclude, reserved);
+}
+
+static BOOL WINAPI hk_ReplaceFileA(LPCSTR replaced, LPCSTR replacement, LPCSTR backup, DWORD flags,
+                                    LPVOID exclude, LPVOID reserved) {
+    wchar_t old_wide[PATH_CAP], new_wide[PATH_CAP], backup_wide[PATH_CAP];
+    widen_path(old_wide, replaced);
+    widen_path(new_wide, replacement);
+    widen_path(backup_wide, backup);
+    return hk_ReplaceFileW(old_wide, new_wide, backup ? backup_wide : nullptr, flags, exclude, reserved);
+}
+
 static BOOL WINAPI hk_CreateDirectoryA(LPCSTR path, LPSECURITY_ATTRIBUTES sa) {
     wchar_t wide[PATH_CAP];
     widen_path(wide, path);
@@ -542,6 +606,8 @@ const HleExport g_file_overrides[] = {
     HLE_EXPORT_AS(hk_fopen, "fopen"),
     HLE_EXPORT_AS(hk_fopen_s, "fopen_s"),
     HLE_EXPORT_AS(hk_remove, "remove"),
+    HLE_EXPORT_AS(hk_rename, "rename"),
+    HLE_EXPORT_AS(hk_wrename, "_wrename"),
     HLE_EXPORT_AS(hk_Fiopen_wide, FIOPEN_WIDE),
     HLE_EXPORT_AS(hk_Fiopen_narrow, FIOPEN_NARROW),
     HLE_EXPORT_AS(hk_wstat64, "_wstat64"),
@@ -553,6 +619,11 @@ const HleExport g_file_overrides[] = {
     HLE_EXPORT_AS(hk_DeleteFileW, "DeleteFileW"),
     HLE_EXPORT_AS(hk_SetFileAttributesW, "SetFileAttributesW"),
     HLE_EXPORT_AS(hk_MoveFileExW, "MoveFileExW"),
+    HLE_EXPORT_AS(hk_MoveFileExA, "MoveFileExA"),
+    HLE_EXPORT_AS(hk_MoveFileW, "MoveFileW"),
+    HLE_EXPORT_AS(hk_MoveFileA, "MoveFileA"),
+    HLE_EXPORT_AS(hk_ReplaceFileW, "ReplaceFileW"),
+    HLE_EXPORT_AS(hk_ReplaceFileA, "ReplaceFileA"),
     HLE_EXPORT_AS(hk_CreateFileA, "CreateFileA"),
     HLE_EXPORT_AS(hk_GetFileAttributesExA, "GetFileAttributesExA"),
     HLE_EXPORT_AS(hk_FindFirstFileA, "FindFirstFileA"),

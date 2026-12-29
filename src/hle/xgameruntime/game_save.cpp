@@ -20,9 +20,31 @@
 
 static SRWLOCK g_saves_lock = SRWLOCK_INIT;
 
+// Shared with launcher cloud import, including a CLI launch or another launcher process.
+// A handle with no sharing is released automatically if its process exits.
 struct SavesLock {
-    SavesLock() { AcquireSRWLockExclusive(&g_saves_lock); }
-    ~SavesLock() { ReleaseSRWLockExclusive(&g_saves_lock); }
+    HANDLE file = INVALID_HANDLE_VALUE;
+    SavesLock() {
+        AcquireSRWLockExclusive(&g_saves_lock);
+        wchar_t root[MAX_PATH], path[MAX_PATH + 16];
+        if (!title_data_dir(L"saves", root, MAX_PATH))
+            return;
+        swprintf_s(path, L"%s.import.lock", root);
+        const u64 until = GetTickCount64() + 15000;
+        do {
+            file = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
+                               FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (file != INVALID_HANDLE_VALUE || GetLastError() != ERROR_SHARING_VIOLATION)
+                break;
+            Sleep(20);
+        } while (GetTickCount64() < until);
+    }
+    ~SavesLock() {
+        if (file != INVALID_HANDLE_VALUE)
+            CloseHandle(file);
+        ReleaseSRWLockExclusive(&g_saves_lock);
+    }
+    explicit operator bool() const { return file != INVALID_HANDLE_VALUE; }
 };
 
 static char* copy_string(const char* s) {
@@ -101,7 +123,7 @@ static HRESULT open_provider(const SaveOwner& owner, const char* config, SavePro
     if (!p)
         return E_OUTOFMEMORY;
     SavesLock lock;
-    if (!save_open_provider(prefixed, owner.folder, config, p->root, SAVE_PATH_MAX)) {
+    if (!lock || !save_open_provider(prefixed, owner.folder, config, p->root, SAVE_PATH_MAX)) {
         free(p);
         return E_SAVE_NO_ACCESS;
     }
@@ -109,20 +131,27 @@ static HRESULT open_provider(const SaveOwner& owner, const char* config, SavePro
     return S_OK;
 }
 
-static s64 remaining_quota(const SaveProvider* p) {
+static HRESULT remaining_quota(const SaveProvider* p, s64* quota) {
     SavesLock lock;
-    return (s64)save_remaining(p->root);
+    if (!lock)
+        return E_SAVE_NO_ACCESS;
+    *quota = (s64)save_remaining(p->root);
+    return S_OK;
 }
 
 static HRESULT delete_container(const SaveProvider* p, const char* name) {
     if (!save_valid_container_name(name))
         return E_SAVE_INVALID_CONTAINER_NAME;
     SavesLock lock;
+    if (!lock)
+        return E_SAVE_NO_ACCESS;
     return save_delete(p->root, name);
 }
 
 static HRESULT submit_update(const SaveUpdate* u) {
     SavesLock lock;
+    if (!lock)
+        return E_SAVE_NO_ACCESS;
     return save_submit(u->dir, u->name, u->display, u->changes.data, u->changes.count);
 }
 
@@ -133,6 +162,8 @@ static HRESULT read_blobs(const SaveContainerHandle* c, bool all, const char* co
     out->clear();
     *count = 0;
     SavesLock lock;
+    if (!lock)
+        return E_SAVE_NO_ACCESS;
     SaveContainer saved;
     HRESULT hr = save_container_read(c->dir, c->name, &saved);
     if (hr != S_OK)
@@ -178,11 +209,13 @@ static HRESULT read_blobs(const SaveContainerHandle* c, bool all, const char* co
 
 // Calls `callback` for each container under `p` whose name starts with `prefix` (or equals `exact`)
 // until it returns false.
-static void report_containers(const SaveProvider* p, const char* prefix, const char* exact, void* context,
+static HRESULT report_containers(const SaveProvider* p, const char* prefix, const char* exact, void* context,
                               ContainerInfoCallback* callback) {
     Array<SaveContainer> list = {};
     {
         SavesLock lock;
+        if (!lock)
+            return E_SAVE_NO_ACCESS;
         save_list(p->root, &list);
     }
     usize prefix_len = prefix ? strlen(prefix) : 0;
@@ -202,18 +235,21 @@ static void report_containers(const SaveProvider* p, const char* prefix, const c
             break;
     }
     save_list_free(&list);
+    return S_OK;
 }
 
-static void report_blobs(const SaveContainerHandle* c, const char* prefix, void* context,
+static HRESULT report_blobs(const SaveContainerHandle* c, const char* prefix, void* context,
                          BlobInfoCallback* callback) {
     SaveContainer saved;
     HRESULT hr;
     {
         SavesLock lock;
+        if (!lock)
+            return E_SAVE_NO_ACCESS;
         hr = save_container_read(c->dir, c->name, &saved);
     }
     if (hr != S_OK)
-        return;
+        return FAILED(hr) ? hr : S_OK;
     usize prefix_len = prefix ? strlen(prefix) : 0;
     for (u32 i = 0; i < saved.blobs.count; i++) {
         if (prefix && strncmp(saved.blobs[i].name, prefix, prefix_len) != 0)
@@ -223,6 +259,7 @@ static void report_blobs(const SaveContainerHandle* c, const char* prefix, void*
             break;
     }
     save_container_free(&saved);
+    return S_OK;
 }
 
 // --- asynchronous calls --------------------------------------------------------------------------------
@@ -269,7 +306,7 @@ static HRESULT run_op(SaveOp* op, usize* result_size) {
         *result_size = sizeof(SaveProvider*);
         break;
     case OP_QUOTA:
-        op->quota = remaining_quota(op->provider);
+        hr = remaining_quota(op->provider, &op->quota);
         *result_size = sizeof(s64);
         break;
     case OP_DELETE:
@@ -392,8 +429,7 @@ static void WINAPI XGameSaveCloseProvider(RuntimeSelf, SaveProvider* provider) {
 static HRESULT WINAPI XGameSaveGetRemainingQuota(RuntimeSelf, SaveProvider* provider, s64* quota) {
     if (!provider || !quota)
         return E_INVALIDARG;
-    *quota = remaining_quota(provider);
-    return S_OK;
+    return remaining_quota(provider, quota);
 }
 
 static HRESULT WINAPI XGameSaveGetRemainingQuotaAsync(RuntimeSelf, SaveProvider* provider,
@@ -438,16 +474,14 @@ static HRESULT WINAPI XGameSaveGetContainerInfo(RuntimeSelf, SaveProvider* provi
         return E_INVALIDARG;
     if (!save_valid_container_name(name))
         return E_SAVE_INVALID_CONTAINER_NAME;
-    report_containers(provider, nullptr, name, context, callback);
-    return S_OK;
+    return report_containers(provider, nullptr, name, context, callback);
 }
 
 static HRESULT WINAPI XGameSaveEnumerateContainerInfo(RuntimeSelf, SaveProvider* provider, void* context,
                                                       ContainerInfoCallback* callback) {
     if (!provider || !callback)
         return E_INVALIDARG;
-    report_containers(provider, nullptr, nullptr, context, callback);
-    return S_OK;
+    return report_containers(provider, nullptr, nullptr, context, callback);
 }
 
 static HRESULT WINAPI XGameSaveEnumerateContainerInfoByName(RuntimeSelf, SaveProvider* provider,
@@ -455,8 +489,7 @@ static HRESULT WINAPI XGameSaveEnumerateContainerInfoByName(RuntimeSelf, SavePro
                                                             ContainerInfoCallback* callback) {
     if (!provider || !callback)
         return E_INVALIDARG;
-    report_containers(provider, prefix, nullptr, context, callback);
-    return S_OK;
+    return report_containers(provider, prefix, nullptr, context, callback);
 }
 
 // The container exists once an update to it is submitted.
@@ -489,8 +522,7 @@ static HRESULT WINAPI XGameSaveEnumerateBlobInfo(RuntimeSelf, SaveContainerHandl
                                                  BlobInfoCallback* callback) {
     if (!container || !callback)
         return E_INVALIDARG;
-    report_blobs(container, nullptr, context, callback);
-    return S_OK;
+    return report_blobs(container, nullptr, context, callback);
 }
 
 static HRESULT WINAPI XGameSaveEnumerateBlobInfoByName(RuntimeSelf, SaveContainerHandle* container,
@@ -498,8 +530,7 @@ static HRESULT WINAPI XGameSaveEnumerateBlobInfoByName(RuntimeSelf, SaveContaine
                                                        BlobInfoCallback* callback) {
     if (!container || !callback)
         return E_INVALIDARG;
-    report_blobs(container, prefix, context, callback);
-    return S_OK;
+    return report_blobs(container, prefix, context, callback);
 }
 
 static HRESULT WINAPI XGameSaveReadBlobData(RuntimeSelf, SaveContainerHandle* container, const char** names,

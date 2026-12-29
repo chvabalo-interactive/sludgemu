@@ -22,6 +22,7 @@ struct AccountProvider {
     // The offline player or the launcher's Xbox profile: both have an XUID and a gamertag, and neither has
     // credentials for the title, so live.h serves them. A Microsoft account alone has no Xbox identity.
     bool local_live() const { return kind == AccountKind::Offline || kind == AccountKind::XboxProfile; }
+    bool local_live_signed_in() const { return local_live() && state == 0; }
 };
 extern AccountProvider g_account;
 bool xuser_read_profile(HANDLE pipe);

@@ -202,6 +202,10 @@ Json answer(const std::string& method, std::string_view service, std::string_vie
 } // namespace
 
 u32 live_request(const LiveRequest& request, LiveResponse& response) {
+    if (!g_account.local_live_signed_in()) {
+        response.body = "{}";
+        return 401;
+    }
     const auto& [method, url, body, if_match, if_none_match, range] = request;
     if (url.starts_with("https://achievements."))
         return achievement_request(method.c_str(), url.c_str(), (const u8*)body.data(), body.size(),
@@ -224,6 +228,8 @@ u32 live_request(const LiveRequest& request, LiveResponse& response) {
 // [1, sequence, resource] subscribes and [2, sequence, subscription] ends it. Nothing here ever
 // changes, so no events follow.
 std::string live_activity_message(const std::string& message) {
+    if (!g_account.local_live_signed_in())
+        return {};
     Json request = Json::parse(message, nullptr, false);
     if (!request.is_array() || request.size() < 3 || !request[0].is_number_unsigned() ||
         !request[1].is_number_unsigned())

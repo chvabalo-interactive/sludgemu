@@ -107,6 +107,154 @@ static void test_cancel_started_work() {
     xtask_queue<FnQueueClose>(17)(nullptr, queue);
 }
 
+// A detached provider may finish while another thread is in Cancel. Its context
+// must remain alive through that callback, even after the guest sees completion.
+static void test_cancel_cleanup_race() {
+    struct State {
+        XAsyncBlock* provider_block;
+        HANDLE entered, release;
+        volatile LONG cleanups;
+    } state = {nullptr, CreateEventW(nullptr, TRUE, FALSE, nullptr),
+               CreateEventW(nullptr, TRUE, FALSE, nullptr), 0};
+    auto provider = [](XAsyncOp op, const XAsyncProviderData* data) -> HRESULT {
+        auto* s = (State*)data->context;
+        if (op == XASYNC_OP_BEGIN)
+            s->provider_block = data->async; // external work, like the dialog thread
+        else if (op == XASYNC_OP_CANCEL) {
+            SetEvent(s->entered);
+            WaitForSingleObject(s->release, INFINITE);
+        } else if (op == XASYNC_OP_CLEANUP)
+            InterlockedIncrement(&s->cleanups);
+        return S_OK;
+    };
+    XAsyncBlock block = {};
+    CHECK(XAsyncBegin(nullptr, &block, &state, nullptr, "cancel cleanup race", provider) == S_OK);
+    auto cancel = [](void* context) -> DWORD {
+        XAsyncCancel(nullptr, (XAsyncBlock*)context);
+        return 0;
+    };
+    HANDLE thread = CreateThread(nullptr, 0, cancel, &block, 0, nullptr);
+    CHECK(thread && WaitForSingleObject(state.entered, 5000) == WAIT_OBJECT_0);
+    XAsyncComplete(nullptr, state.provider_block, S_OK, 0);
+    CHECK(XAsyncGetStatus(nullptr, &block, false) == S_OK && state.cleanups == 0);
+    SetEvent(state.release);
+    if (thread) {
+        WaitForSingleObject(thread, INFINITE);
+        CloseHandle(thread);
+    }
+    CHECK(state.cleanups == 1);
+    CloseHandle(state.entered);
+    CloseHandle(state.release);
+}
+
+static void test_duplicate_pending_work() {
+    struct State {
+        int calls;
+        HRESULT duplicate;
+    } state = {};
+    auto provider = [](XAsyncOp op, const XAsyncProviderData* data) -> HRESULT {
+        auto* s = (State*)data->context;
+        if (op == XASYNC_OP_BEGIN) {
+            HRESULT hr = XAsyncSchedule(nullptr, data->async, 0);
+            s->duplicate = XAsyncSchedule(nullptr, data->async, 0);
+            return hr;
+        }
+        if (op == XASYNC_OP_DO_WORK && ++s->calls == 1) {
+            CHECK(XAsyncSchedule(nullptr, data->async, 0) == S_OK);
+            return E_PENDING; // rescheduling from DoWork is allowed
+        }
+        return S_OK;
+    };
+    TaskQueue* queue = nullptr;
+    CHECK(xtask_queue<FnQueueCreate>(12)(nullptr, TASK_DISPATCH_MANUAL, TASK_DISPATCH_MANUAL, &queue) ==
+          S_OK);
+    XAsyncBlock block = {};
+    block.queue = queue;
+    CHECK(XAsyncBegin(nullptr, &block, &state, nullptr, "duplicate work", provider) == S_OK);
+    CHECK(state.duplicate == E_UNEXPECTED);
+    run_port(queue, TASK_PORT_WORK);
+    CHECK(XAsyncGetStatus(nullptr, &block, false) == E_PENDING && state.calls == 1);
+    run_port(queue, TASK_PORT_WORK);
+    CHECK(XAsyncGetStatus(nullptr, &block, false) == S_OK && state.calls == 2);
+    CHECK(!xtask_queue<FnQueueDispatch>(16)(nullptr, queue, TASK_PORT_WORK, 0));
+    xtask_queue<FnQueueClose>(17)(nullptr, queue);
+}
+
+// A provider can fail Begin after queuing work. The queued reference must be
+// released without resurrecting the detached block or invoking guest code.
+static void test_failed_begin_with_work() {
+    struct State {
+        XAsyncBlock* provider_block;
+        bool start_worker;
+        HANDLE entered, release, worker;
+        volatile LONG calls, cleanups;
+    };
+    auto provider = [](XAsyncOp op, const XAsyncProviderData* data) -> HRESULT {
+        auto* s = (State*)data->context;
+        if (op == XASYNC_OP_BEGIN) {
+            s->provider_block = data->async;
+            CHECK(XAsyncSchedule(nullptr, data->async, 0) == S_OK);
+            if (s->start_worker) {
+                s->worker = CreateThread(
+                    nullptr, 0,
+                    [](void* context) -> DWORD {
+                        auto* state = (State*)context;
+                        auto dispatch = xtask_queue<FnQueueDispatch>(16);
+                        dispatch(nullptr, state->provider_block->queue, TASK_PORT_WORK, 0);
+                        return 0;
+                    },
+                    s, 0, nullptr);
+                CHECK(s->worker && WaitForSingleObject(s->entered, 5000) == WAIT_OBJECT_0);
+            }
+            return E_FAIL;
+        }
+        if (op == XASYNC_OP_DO_WORK) {
+            InterlockedIncrement(&s->calls);
+            SetEvent(s->entered);
+            if (s->start_worker)
+                WaitForSingleObject(s->release, INFINITE);
+        } else if (op == XASYNC_OP_CLEANUP) {
+            InterlockedIncrement(&s->cleanups);
+        }
+        return S_OK;
+    };
+    TaskQueue* queue = nullptr;
+    CHECK(xtask_queue<FnQueueCreate>(12)(nullptr, TASK_DISPATCH_MANUAL, TASK_DISPATCH_MANUAL, &queue) ==
+          S_OK);
+    for (int i = 0; i != 2; ++i) {
+        bool started = i != 0;
+        State state = {nullptr,
+                       started,
+                       CreateEventW(nullptr, TRUE, FALSE, nullptr),
+                       CreateEventW(nullptr, TRUE, FALSE, nullptr),
+                       nullptr,
+                       0,
+                       0};
+        XAsyncBlock block = {};
+        block.queue = queue;
+        HRESULT hr = XAsyncBegin(nullptr, &block, &state, nullptr, "failed begin", provider);
+        CHECK(hr == (started ? S_OK : E_FAIL));
+        CHECK(XAsyncGetStatus(nullptr, &block, false) == E_FAIL);
+        // With the manual work port still queued (or a worker blocked inside
+        // DoWork), the provider block remains owned.
+        if (!started || hr == S_OK)
+            CHECK(XAsyncGetStatus(nullptr, state.provider_block, false) == E_FAIL);
+        CHECK(state.cleanups == 0);
+        SetEvent(state.release);
+        if (state.worker) {
+            WaitForSingleObject(state.worker, INFINITE);
+            CloseHandle(state.worker);
+        } else {
+            run_port(queue, TASK_PORT_WORK);
+        }
+        CHECK(state.calls == (started ? 1 : 0) && state.cleanups == (started ? 1 : 0));
+        CHECK(!xtask_queue<FnQueueDispatch>(16)(nullptr, queue, TASK_PORT_WORK, 0));
+        CloseHandle(state.entered);
+        CloseHandle(state.release);
+    }
+    xtask_queue<FnQueueClose>(17)(nullptr, queue);
+}
+
 static void test_default_queue_provider() {
     static HANDLE done;
     done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -272,6 +420,56 @@ static void test_token(u16 async_slot, u16 size_slot, u16 result_slot, TaskQueue
     run_port(queue, TASK_PORT_COMPLETION);
     CHECK(g_completions == 2);
     close(nullptr, user);
+}
+
+// The local token is not a credential, but both guest ABIs must receive a correctly typed,
+// terminated result even when the caller's byte storage is not naturally aligned.
+template <typename Char>
+static void test_live_token(u16 async_slot, u16 size_slot, u16 result_slot, TaskQueue* queue,
+                            const Char* method, const Char* url) {
+    auto start = xuser<FnTokenAsync<Char>>(async_slot);
+    auto size_of = xuser<FnAsyncResultSize>(size_slot);
+    auto get = xuser<FnTokenResult<Char>>(result_slot);
+    void* user = nullptr;
+    CHECK(xuser<FnFindUserById>(12)(nullptr, LOCAL_USER_XUID, &user) == S_OK);
+    if (!user)
+        return;
+    XAsyncBlock block = {};
+    block.queue = queue;
+    CHECK(start(nullptr, user, 0, method, url, 0, nullptr, 0, nullptr, &block) == S_OK);
+    run_port(queue, TASK_PORT_WORK);
+    usize size = 0, used = 0;
+    CHECK(size_of(nullptr, &block, &size) == S_OK);
+    struct Result { usize token, signature; const Char* value; const Char* empty; };
+    static constexpr char expected[] = "XBL3.0 x=0;local";
+    alignas(Result) u8 bytes[128] = {};
+    CHECK(size >= sizeof(Result) + sizeof(expected) * sizeof(Char) && size < sizeof(bytes));
+    if (size >= sizeof(Result) && size < sizeof(bytes)) {
+        void* result = nullptr;
+        CHECK(get(nullptr, &block, size - 1, bytes + 1, &result, &used) ==
+              HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER));
+        CHECK(!result);
+        CHECK(get(nullptr, &block, size, bytes + 1, &result, &used) == S_OK && used <= size);
+        CHECK(result && ((uptr)result % alignof(Result)) == 0);
+        if (result) {
+            const auto* token = (const Result*)result;
+            CHECK(token->token == sizeof(expected) * sizeof(Char) && token->signature == 0);
+            CHECK(token->value == (const Char*)(token + 1) &&
+                  token->empty == token->value + sizeof(expected) - 1);
+            if (token->value == (const Char*)(token + 1) &&
+                token->empty == token->value + sizeof(expected) - 1)
+                for (usize i = 0; i < sizeof(expected); ++i)
+                    CHECK(token->value[i] == (Char)expected[i]);
+        }
+    }
+
+    // Sign-out between admission and queued token issuance must not return success.
+    CHECK(start(nullptr, user, 0, method, url, 0, nullptr, 0, nullptr, &block) == S_OK);
+    InterlockedExchange(&g_account.state, 2);
+    run_port(queue, TASK_PORT_WORK);
+    CHECK(XAsyncGetStatus(nullptr, &block, false) == (HRESULT)0x89245101L);
+    InterlockedExchange(&g_account.state, 0);
+    xuser<FnCloseHandle>(4)(nullptr, user);
 }
 
 using Change = void CALLBACK(void*, u64, u32);
@@ -723,11 +921,16 @@ void test_user() {
     test_local_players(queue);
     test_default_queue_provider();
     test_cancel_started_work();
+    test_cancel_cleanup_race();
+    test_duplicate_pending_work();
+    test_failed_begin_with_work();
     test_find_user();
     test_add_by_id(queue);
     test_privileges(queue);
     test_token<char>(23, 24, 25, queue, "GET", "https://example.invalid/");
     test_token<wchar_t>(26, 27, 28, queue, L"GET", L"https://example.invalid/");
+    test_live_token<char>(23, 24, 25, queue, "GET", "https://profile.xboxlive.com/users/me");
+    test_live_token<wchar_t>(26, 27, 28, queue, L"GET", L"https://profile.xboxlive.com/users/me");
 
     close_queue(nullptr, queue);
 }

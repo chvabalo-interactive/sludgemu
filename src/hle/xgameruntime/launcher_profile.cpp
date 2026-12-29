@@ -1,4 +1,5 @@
 #include "hle/xgameruntime/user.h"
+#include "hle/xgameruntime/live.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -89,6 +90,7 @@ static bool decode_profile(const u8* bytes, u32 length, AccountProvider* out, wc
 static void CALLBACK signed_out(void*, BOOLEAN) {
     // The local session has one user. Old handles may still be queried, never rebound.
     InterlockedExchange(&g_account.state, 1);
+    live_sign_out();
     xuser_notify_change(1, 1); // SigningOut
     InterlockedExchange(&g_account.state, 2);
     xuser_notify_change(1, 2); // SignedOut also unpairs the virtual controller

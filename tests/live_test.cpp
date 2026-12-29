@@ -89,6 +89,7 @@ static void test_title_storage(HINTERNET session) {
     // Two blocks: nothing is there before the last, and a block out of place is refused.
     Blob part = storage(session, L"PUT", blob + "?finalBlock=false", std::string("ab\0\n", 4));
     CHECK(part.status == 200 && Json::parse(part.body)["continuationToken"] == "4");
+    CHECK(storage(session, L"PUT", blob + "?continuationToken=9&finalBlock=false", "bad").status == 400);
     CHECK(storage(session, L"GET", blob).status == 404);
     Blob put =
         storage(session, L"PUT",
@@ -118,6 +119,14 @@ static void test_title_storage(HINTERNET session) {
     CHECK(Json::parse(storage(session, L"GET", scope + "/data/dir").body)["blobs"].size() == 1);
     CHECK(Json::parse(storage(session, L"GET", scope).body)["quotaInfo"]["usedBytes"] == 8);
 
+    // The title directory remains the same after a profile change; existing blobs must not leak.
+    u64 previous = g_account.local_xuid;
+    g_account.local_xuid = 5;
+    CHECK(storage(session, L"GET", scope).status == 403);
+    CHECK(storage(session, L"GET", scope + "/data").status == 403);
+    CHECK(storage(session, L"GET", blob).status == 403);
+    g_account.local_xuid = previous;
+    CHECK(storage(session, L"GET", blob).status == 200);
     CHECK(storage(session, L"PUT", "/global/scids/a/data/x,binary", "x").status == 403);
     CHECK(storage(session, L"PUT", "/universalplatform/users/xuid(5)/scids/a/data/x,binary", "x").status ==
           403);
@@ -156,12 +165,150 @@ static void test_activity(HINTERNET session) {
     WinHttpCloseHandle(connection);
 }
 
+// Resolve the same hooks that guest imports use, rather than only testing the listener.
+template <typename Fn> static Fn hook(const char* name) {
+    auto fn = (Fn)hle_find_host_override(name);
+    CHECK(fn != nullptr);
+    return fn;
+}
+
+static void test_route_policy() {
+    auto open_session = hook<decltype(&WinHttpOpen)>("WinHttpOpen");
+    auto connect = hook<decltype(&WinHttpConnect)>("WinHttpConnect");
+    auto request = hook<decltype(&WinHttpOpenRequest)>("WinHttpOpenRequest");
+    auto set = hook<decltype(&WinHttpSetOption)>("WinHttpSetOption");
+    auto send = hook<decltype(&WinHttpSendRequest)>("WinHttpSendRequest");
+    auto close = hook<decltype(&WinHttpCloseHandle)>("WinHttpCloseHandle");
+
+    // An explicit session proxy and later per-request proxy settings must not receive the
+    // loopback key or body. The configured proxy below is deliberately local and unusable.
+    HINTERNET session = open_session(L"test", WINHTTP_ACCESS_TYPE_NAMED_PROXY, L"127.0.0.1:1", nullptr, 0);
+    CHECK(session != nullptr);
+    if (!session)
+        return;
+    HINTERNET c = connect(session, L"PROFILE.XBOXLIVE.COM.", INTERNET_DEFAULT_HTTPS_PORT, 0);
+    HINTERNET r = request(c, L"GET", L"/users/me/profile/settings", nullptr, nullptr, nullptr, WINHTTP_FLAG_SECURE);
+    CHECK(c && r && live_is_local_request(r));
+    if (r) {
+        WINHTTP_PROXY_INFO proxy = {WINHTTP_ACCESS_TYPE_NAMED_PROXY, (LPWSTR)L"127.0.0.1:1", nullptr};
+        DWORD redirect = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+        CHECK(set(r, WINHTTP_OPTION_PROXY, &proxy, sizeof(proxy)));
+        CHECK(set(r, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof(redirect)));
+        DWORD n = sizeof(redirect);
+        CHECK(WinHttpQueryOption(r, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, &n) &&
+              redirect == WINHTTP_OPTION_REDIRECT_POLICY_NEVER);
+        DWORD status = 0;
+        n = sizeof(status);
+        CHECK(send(r, nullptr, 0, nullptr, 0, 0, 0) && WinHttpReceiveResponse(r, nullptr) &&
+              WinHttpQueryHeaders(r, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr,
+                                  &status, &n, nullptr) && status == 200);
+        close(r);
+    }
+    if (c)
+        close(c);
+
+    // An unsupported service address is refused; never pass it to the real host.
+    HINTERNET refused = connect(session, L"xboxlive.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
+    CHECK(!refused && GetLastError() == ERROR_WINHTTP_CANNOT_CONNECT);
+    if (refused)
+        close(refused);
+
+    c = connect(session, L"profile.xboxlive.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
+    r = request(c, L"GET", L"/users/me/profile/settings", nullptr, nullptr, nullptr, WINHTTP_FLAG_SECURE);
+    CHECK(c && r);
+    HINTERNET activity_connection =
+        connect(session, L"rta.xboxlive.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
+    HINTERNET activity = request(activity_connection, L"GET", L"/connect", nullptr, nullptr, nullptr,
+                                 WINHTTP_FLAG_SECURE);
+    HINTERNET socket = nullptr;
+    CHECK(activity && set(activity, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, nullptr, 0));
+    if (activity && send(activity, nullptr, 0, nullptr, 0, 0, 0) && WinHttpReceiveResponse(activity, nullptr))
+        socket = WinHttpWebSocketCompleteUpgrade(activity, 0);
+    CHECK(socket != nullptr);
+
+    // Sign-out revokes already-created requests and interrupts an idle activity WebSocket, even
+    // if the guest retains the old handles.
+    InterlockedExchange(&g_account.state, 2);
+    live_sign_out();
+    CHECK(!live_url("https://profile.xboxlive.com/users/me"));
+    CHECK(!live_is_local_request(r));
+    if (r) {
+        CHECK(!send(r, nullptr, 0, nullptr, 0, 0, 0) && GetLastError() == ERROR_ACCESS_DENIED);
+        close(r);
+    }
+    refused = request(c, L"GET", L"/", nullptr, nullptr, nullptr, WINHTTP_FLAG_SECURE);
+    CHECK(!refused && GetLastError() == ERROR_ACCESS_DENIED);
+    if (refused)
+        close(refused);
+    refused = connect(session, L"title.playfabapi.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
+    CHECK(!refused && GetLastError() == ERROR_WINHTTP_CANNOT_CONNECT);
+    if (refused)
+        close(refused);
+    LiveResponse answer;
+    CHECK(live_request({"GET", "https://profile.xboxlive.com/users/me/profile/settings"}, answer) == 401);
+    CHECK(live_activity_message(R"([1,7,"https://rta.xboxlive.com/resource"])").empty());
+    if (socket) {
+        char data[32];
+        DWORD read = 0;
+        WINHTTP_WEB_SOCKET_BUFFER_TYPE type = {};
+        DWORD err = WinHttpWebSocketReceive(socket, data, sizeof(data), &read, &type);
+        CHECK(err != NO_ERROR || type == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE);
+        close(socket);
+    }
+    if (activity)
+        close(activity);
+    if (activity_connection)
+        close(activity_connection);
+    if (c)
+        close(c);
+    close(session);
+    InterlockedExchange(&g_account.state, 0);
+}
+
 // The console's HTTP library opens its sessions with secure defaults.
 static void test_secure_session() {
-    auto open_session = (decltype(&WinHttpOpen))g_live_overrides[2].fn;
+    auto open_session = hook<decltype(&WinHttpOpen)>("WinHttpOpen");
+    auto connect = hook<decltype(&WinHttpConnect)>("WinHttpConnect");
+    auto open_request = hook<decltype(&WinHttpOpenRequest)>("WinHttpOpenRequest");
+    auto set = hook<decltype(&WinHttpSetOption)>("WinHttpSetOption");
+    auto send = hook<decltype(&WinHttpSendRequest)>("WinHttpSendRequest");
+    auto close = hook<decltype(&WinHttpCloseHandle)>("WinHttpCloseHandle");
     HINTERNET session =
         open_session(L"test", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, WINHTTP_FLAG_SECURE_DEFAULTS);
+    CHECK(session != nullptr);
+    if (!session)
+        return;
+    // The local HTTP exception does not weaken other requests on the same session.
+    DWORD insecure = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1;
+    CHECK(!set(session, WINHTTP_OPTION_SECURE_PROTOCOLS, &insecure, sizeof(insecure)) &&
+          GetLastError() == ERROR_ACCESS_DENIED);
+    DWORD fallback = TRUE;
+    CHECK(!set(session, WINHTTP_OPTION_TLS_PROTOCOL_INSECURE_FALLBACK, &fallback, sizeof(fallback)) &&
+          GetLastError() == ERROR_ACCESS_DENIED);
+    HINTERNET external = connect(session, L"example.invalid", INTERNET_DEFAULT_HTTPS_PORT, 0);
+    HINTERNET denied = open_request(external, L"GET", L"/", nullptr, nullptr, nullptr, 0);
+    CHECK(external && !denied && GetLastError() == ERROR_ACCESS_DENIED);
+    if (denied)
+        close(denied);
+    HINTERNET https = open_request(external, L"GET", L"/", nullptr, nullptr, nullptr, WINHTTP_FLAG_SECURE);
+    CHECK(https && !live_is_local_request(https));
+    if (https) {
+        DWORD redirect = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+        CHECK(!set(https, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof(redirect)) &&
+              GetLastError() == ERROR_ACCESS_DENIED);
+        close(https); // deliberately no network request
+    }
+    if (external)
+        close(external);
+
     HINTERNET connection, request = open(session, L"profile.xboxlive.com", L"GET", L"/", &connection);
+    CHECK(connection && request && live_is_local_request(request));
+    if (!request) {
+        if (connection)
+            close(connection);
+        close(session);
+        return;
+    }
     static HANDLE done;
     static DWORD outcome;
     done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -173,22 +320,25 @@ static void test_secure_session() {
                              WINHTTP_CALLBACK_FLAG_SENDREQUEST_COMPLETE |
                                  WINHTTP_CALLBACK_FLAG_REQUEST_ERROR | WINHTTP_CALLBACK_FLAG_HANDLES,
                              0);
-    CHECK(WinHttpSendRequest(request, nullptr, 0, nullptr, 0, 0, 0));
+    CHECK(send(request, nullptr, 0, nullptr, 0, 0, 0));
     CHECK(WaitForSingleObject(done, 5000) == WAIT_OBJECT_0 &&
           outcome == WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE);
-    WinHttpCloseHandle(request);
+    close(request);
     CHECK(WaitForSingleObject(done, 5000) == WAIT_OBJECT_0); // the last callback, before done goes away
-    WinHttpCloseHandle(connection);
-    WinHttpCloseHandle(session);
+    close(connection);
+    close(session);
     CloseHandle(done);
 }
 
 void test_live() {
     test_secure_session();
+    test_route_policy();
     CHECK(live_url("https://profile.xboxlive.com/users/me") && live_url(L"wss://rta.xboxlive.com/connect"));
     // Nothing outside the service's own hosts, and nothing unencrypted.
     CHECK(!live_url("https://example.invalid/profile.xboxlive.com") && !live_url("https://xboxlive.com/"));
     CHECK(!live_url("https://profile.xboxlive.com.example.invalid/") && !live_url("http://a.xboxlive.com/"));
+    CHECK(!live_url("https://profile.xboxlive.com:443@example.invalid/"));
+    CHECK(live_url("HTTPS://PROFILE.XBOXLIVE.COM./users/me"));
 
     HINTERNET session = WinHttpOpen(L"test", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0);
     CHECK(session != nullptr);

@@ -137,15 +137,18 @@ Use different preferred ports on one PC; a game with hard-coded ports may need
 separate hosts. Allow the game traffic on your trusted network. Local guests
 have distinct session-local IDs, not Xbox accounts or independent cloud saves.
 
-Without native sign-in, a title's requests to `*.xboxlive.com` and `*.playfabapi.com` are
-answered by a service inside sludgemu and never leave the PC. It serves the original local
-player, or the launcher's connected Xbox profile under its own gamertag and XUID. It covers
+Without native sign-in, title WinHTTP requests to `*.xboxlive.com` and `*.playfabapi.com`
+are routed directly to a loopback service, without a proxy or redirects. If the service cannot
+start, or the local Xbox identity has signed out or is unavailable, the connection is refused
+rather than forwarded to the real host. The service uses the original local player, or the
+launcher's connected Xbox profile under its own gamertag and XUID. It covers
 the profile, presence, privileges, privacy, achievements, text checks, the real-time
 activity connection and the PlayFab login, for a player with no friends. Searches for
 multiplayer sessions find none, and title storage is kept in `title_storage` in the title's
 data folder. Joining sessions, invites, leaderboards and saved statistics aren't there:
-titles get an error for them, and the log names each one (`live`). Requests to a publisher's own
-servers are not touched and get no Xbox token.
+titles get an error for them, and the log reports the service host and status (`live`, not
+private request paths, queries or payloads). Requests to a publisher's own servers retain their
+network destination and secure-defaults restrictions and get no Xbox token.
 
 Offline here means no Xbox service session, not a network firewall. Games see
 the device's actual network connectivity even without Xbox sign-in. This lets

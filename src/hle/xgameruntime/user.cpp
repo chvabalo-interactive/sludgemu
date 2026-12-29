@@ -257,31 +257,44 @@ HRESULT xuser_save_owner(const void* user, SaveOwner* owner) {
 }
 
 bool local_user_handle(const void* user) {
-    return g_account.local_live() && !g_account.state && user == profile_user;
+    return g_account.local_live_signed_in() && user == profile_user;
 }
 
 // What requests to the local service carry. It isn't checked and is no credential, but titles take an
 // empty token for a failed sign-in.
 static const char k_live_token[] = "XBL3.0 x=0;local";
 
-struct TokenResult {
-    usize token_size, signature_size; // terminators included
-    const char* token;
-    const char* signature;
+template <typename Char> struct TokenResult {
+    usize token_size, signature_size; // byte counts; terminators included
+    const Char* token;
+    const Char* signature;
 };
 
+template <typename Char>
+static TokenResult<Char>* token_result_at(void* buffer) {
+    return (TokenResult<Char>*)ALIGN_UP((uptr)buffer, alignof(TokenResult<Char>));
+}
+
+template <typename Char>
 static HRESULT CALLBACK live_token_provider(XAsyncOp op, const XAsyncProviderData* data) {
     switch (op) {
     case XASYNC_OP_BEGIN:
         return XAsyncSchedule(nullptr, data->async, 0);
     case XASYNC_OP_DO_WORK:
-        XAsyncComplete(nullptr, data->async, S_OK, sizeof(TokenResult) + sizeof(k_live_token));
+        if (!g_account.local_live_signed_in())
+            return E_GAMEUSER_SIGNED_OUT;
+        // The guest supplies byte storage, which need not be aligned. Reserve padding and give
+        // the result caller the same aligned pointer that this provider writes.
+        XAsyncComplete(nullptr, data->async, S_OK,
+                       alignof(TokenResult<Char>) - 1 + sizeof(TokenResult<Char>) +
+                           sizeof(k_live_token) * sizeof(Char));
         break;
     case XASYNC_OP_GET_RESULT: {
-        auto* result = (TokenResult*)data->buffer;
-        char* token = (char*)(result + 1);
-        memcpy(token, k_live_token, sizeof(k_live_token));
-        *result = {sizeof(k_live_token), 0, token, token + sizeof(k_live_token) - 1};
+        auto* result = token_result_at<Char>(data->buffer);
+        Char* token = (Char*)(result + 1);
+        for (usize i = 0; i < sizeof(k_live_token); ++i)
+            token[i] = (Char)k_live_token[i];
+        *result = {sizeof(k_live_token) * sizeof(Char), 0, token, token + sizeof(k_live_token) - 1};
         break;
     }
     default:
@@ -594,7 +607,7 @@ static HRESULT WINAPI XUserGetTokenAndSignatureAsync(RuntimeSelf, UserHandle use
     }
     auto provider = token_provider;
     if (local_user_handle(user) && live_url(url))
-        provider = live_token_provider;
+        provider = live_token_provider<Char>;
     return XAsyncBegin(nullptr, async, nullptr, (void*)&XUserGetTokenAndSignatureAsync<Char>,
                        "XUserGetTokenAndSignatureAsync", provider);
 }
@@ -607,8 +620,20 @@ static HRESULT WINAPI XUserGetTokenAndSignatureResult(RuntimeSelf, XAsyncBlock* 
         return async_account_result(async, identity, size, buffer, used, result);
     if (!result || (size && !buffer))
         return E_INVALIDARG;
+    *result = nullptr;
+    usize required = 0;
+    if (SUCCEEDED(XAsyncGetResultSize(nullptr, async, &required)) && !required) {
+        if (used)
+            *used = 0;
+        return E_INVALIDARG; // the result, if any, was already retrieved
+    }
     HRESULT hr = XAsyncGetResult(nullptr, async, identity, size, buffer, used);
-    *result = SUCCEEDED(hr) ? buffer : nullptr;
+    if (SUCCEEDED(hr)) {
+        *result = token_result_at<Char>(buffer);
+        if (used)
+            *used = (u8*)*result - (u8*)buffer + sizeof(TokenResult<Char>) +
+                    sizeof(k_live_token) * sizeof(Char);
+    }
     return hr;
 }
 

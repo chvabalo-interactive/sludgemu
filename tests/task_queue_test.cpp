@@ -75,10 +75,57 @@ static void test_shared_port_monitor() {
     CHECK(xtask_queue<FnQueueDispatch>(16)(nullptr, composite, TASK_PORT_WORK, 0));
     xtask_queue<FnQueueClose>(17)(nullptr, composite);
 }
+// A monitor may be removed while a notification is between callbacks. A snapshot
+// must not invoke a removed callback using a context the guest can now free.
+static void test_monitor_snapshot_unregister() {
+    struct State {
+        TaskQueue* queue;
+        HANDLE entered, release;
+        volatile LONG calls;
+    } state = {nullptr, CreateEventW(nullptr, TRUE, FALSE, nullptr),
+               CreateEventW(nullptr, TRUE, FALSE, nullptr), 0};
+    CHECK(xtask_queue<FnQueueCreate>(12)(nullptr, TASK_DISPATCH_MANUAL, TASK_DISPATCH_MANUAL, &state.queue) ==
+          S_OK);
+    u64 first = 0, second = 0;
+    CHECK(xtask_queue<Monitor>(23)(
+              nullptr, state.queue, &state,
+              [](void* context, TaskQueue*, TaskPortId) {
+                  auto* s = (State*)context;
+                  SetEvent(s->entered);
+                  WaitForSingleObject(s->release, INFINITE);
+              },
+              &first) == S_OK);
+    CHECK(xtask_queue<Monitor>(23)(
+              nullptr, state.queue, &state,
+              [](void* context, TaskQueue*, TaskPortId) { InterlockedIncrement(&((State*)context)->calls); },
+              &second) == S_OK);
+    auto submit = [](void* context) -> DWORD {
+        auto* s = (State*)context;
+        using Submit = HRESULT(WINAPI*)(RuntimeSelf, TaskQueue*, u32, void*, TaskCallback*);
+        xtask_queue<Submit>(18)(nullptr, s->queue, TASK_PORT_WORK, nullptr, [](void*, bool) {});
+        return 0;
+    };
+    HANDLE thread = CreateThread(nullptr, 0, submit, &state, 0, nullptr);
+    CHECK(thread && WaitForSingleObject(state.entered, 5000) == WAIT_OBJECT_0);
+    xtask_queue<Unregister>(24)(nullptr, state.queue, second);
+    SetEvent(state.release);
+    if (thread) {
+        WaitForSingleObject(thread, INFINITE);
+        CloseHandle(thread);
+    }
+    CHECK(state.calls == 0);
+    xtask_queue<Unregister>(24)(nullptr, state.queue, first);
+    CHECK(xtask_queue<FnQueueDispatch>(16)(nullptr, state.queue, TASK_PORT_WORK, 0));
+    xtask_queue<FnQueueClose>(17)(nullptr, state.queue);
+    CloseHandle(state.entered);
+    CloseHandle(state.release);
+}
+
 } // namespace
 
 void test_task_queue() {
     test_shared_port_monitor();
+    test_monitor_snapshot_unregister();
     TaskQueue* q = nullptr;
     CHECK(xtask_queue<FnQueueCreate>(12)(nullptr, TASK_DISPATCH_MANUAL, TASK_DISPATCH_MANUAL, &q) == S_OK);
     if (!q)

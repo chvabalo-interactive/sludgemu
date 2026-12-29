@@ -79,13 +79,17 @@ static int launcher_achievements(const wchar_t* id) {
     if (!*id || wcslen(id) > 8 || id[wcsspn(id, L"0123456789abcdefABCDEF")])
         return 1;
     u32 title_id = (u32)wcstoul(id, nullptr, 16);
-    str_to_narrow(g_title.title_id, sizeof(g_title.title_id), id);
+    snprintf(g_title.title_id, sizeof(g_title.title_id), "%08X", title_id);
     wchar_t dir[MAX_PATH];
     if (!title_id || !title_data_dir(L"achievements", dir, ARRAY_COUNT(dir)))
         return 1;
     bool requested = GetEnvironmentVariableW(L"SLUDGE_XBL_AUTHORIZATION", nullptr, 0) > 1;
-    xbl_sync(dir, title_id);
-    if (!achievements_init(dir, title_id))
+    wchar_t xuid[21] = {};
+    DWORD count = GetEnvironmentVariableW(L"SLUDGE_XBL_XUID", xuid, ARRAY_COUNT(xuid));
+    u64 selected = count && count < ARRAY_COUNT(xuid) && xuid[wcsspn(xuid, L"0123456789")] == 0
+        ? _wcstoui64(xuid, nullptr, 10) : 0;
+    xbl_sync(dir, title_id); // Also clears the environment variables.
+    if (!achievements_init(dir, title_id, selected))
         return 1;
     auto response = achievements_launcher_json(requested);
     DWORD written = 0;

@@ -30,6 +30,7 @@ std::atomic<u64> revision;
 std::wstring path;
 std::string scid;
 u32 title;
+u64 owner;
 const char* catalog_source;
 
 bool load(const std::wstring& file, Json& data) {
@@ -137,9 +138,16 @@ Json serialize(const Achievement& a, const std::string& service) {
 }
 } // namespace
 
-bool achievements_init(const wchar_t* dir, u32 title_id) {
+bool achievements_init(const wchar_t* dir, u32 title_id, u64 selected_xuid) {
     title = 0;
-    path = std::wstring(dir) + L"progress.json";
+    owner = selected_xuid ? selected_xuid : g_account.native_session() ? g_account.native.xuid : g_account.local_xuid;
+    wchar_t file[96] = L"progress.json"; // existing progress belongs to the legacy offline player only
+    if (g_account.kind == AccountKind::Microsoft && !owner) {
+        swprintf_s(file, L"progress.%s.json", g_account.microsoft_folder);
+    } else if (owner && owner != LOCAL_USER_XUID) {
+        swprintf_s(file, L"progress.%016llX.json", owner);
+    }
+    path = std::wstring(dir) + file;
     Json defs = Json::object(), state = Json::object();
     if (!title_id || !load(std::wstring(dir) + L"definitions.json", defs) || !load(path, state))
         return false;
@@ -311,7 +319,8 @@ u32 achievement_request(const char* method, const char* url, const u8* body, usi
     const std::string user = std::to_string(g_account.local_xuid);
     const std::string base = "https://achievements.xboxlive.com/users/xuid(" + user + ")/achievements";
     std::string_view route(url);
-    if (!title || !route.starts_with(base))
+    if (!title || owner != g_account.local_xuid || g_account.state || !g_account.local_live() ||
+        !route.starts_with(base))
         return 404;
     route.remove_prefix(base.size());
     if (!strcmp(method, "POST")) {

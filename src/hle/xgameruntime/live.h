@@ -15,6 +15,8 @@ bool live_url(const char* url);
 bool live_url(const wchar_t* url);
 // A WinHTTP request handle that goes to the local service.
 bool live_is_local_request(void* request);
+// The pinned local profile signed out: end existing HTTP and activity connections.
+void live_sign_out();
 
 struct LiveRequest {
     std::string method;

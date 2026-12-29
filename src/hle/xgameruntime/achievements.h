@@ -21,7 +21,8 @@ struct Achievement {
 };
 
 // Initialize before starting the title. dir is its private data directory with a trailing backslash.
-bool achievements_init(const wchar_t* dir, u32 title_id);
+// selected_xuid is for the launcher's metadata-only child; normal title startup uses its pinned account.
+bool achievements_init(const wchar_t* dir, u32 title_id, u64 selected_xuid = 0);
 u32 achievements_title_id();
 // For the launcher's metadata-only child, before starting any title threads.
 std::string achievements_launcher_json(bool lookup_requested);

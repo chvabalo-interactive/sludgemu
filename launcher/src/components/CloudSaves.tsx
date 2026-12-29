@@ -11,8 +11,7 @@ export function CloudSavesDialog({ title, onClose }: { title: TitleEntry; onClos
   const [cloud, setCloud] = useState<CloudSaves | null>(null);
   const [chosen, setChosen] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const [done, setDone] = useState("");
+  const [notice, setNotice] = useState("");
   const [reload, setReload] = useState(0);
 
   useEffect(() => {
@@ -23,23 +22,25 @@ export function CloudSavesDialog({ title, onClose }: { title: TitleEntry; onClos
         if (!active) return;
         setCloud(result);
         // Replacing a local save is for the player to choose.
-        setChosen(result.saves.filter((save) => save.local === null).map((save) => save.name));
+        setChosen(result.saves.filter((save) => !save.local_revision).map((save) => save.name));
       })
-      .catch((e) => active && setError(String(e)));
+      .catch((e) => active && setNotice(String(e)));
     return () => {
       active = false;
     };
   }, [title.id, reload]);
 
   const download = () => {
+    if (!cloud?.account) return;
+    const replace: [string, string][] = cloud.saves.flatMap((s) => s.local_revision && chosen.includes(s.name) ? [[s.name, s.local_revision]] : []);
     setBusy(true);
-    setError("");
-    downloadCloudSaves(title.id, chosen)
+    setNotice("");
+    downloadCloudSaves(title.id, cloud.account, chosen, replace)
       .then((backup) => {
-        setDone(`Downloaded ${chosen.length}.${backup ? ` Your old saves are in ${backup}` : ""}`);
+        setNotice(backup ? `Saved. Backup: ${backup}` : "Saved.");
         setReload((count) => count + 1);
       })
-      .catch((e) => setError(String(e)))
+      .catch((e) => setNotice(String(e)))
       .finally(() => setBusy(false));
   };
 
@@ -48,7 +49,7 @@ export function CloudSavesDialog({ title, onClose }: { title: TitleEntry; onClos
       <DialogContent className="flex max-h-[calc(100dvh-48px)] max-w-[560px] flex-col">
         <DialogTitle>Download Xbox saves</DialogTitle>
         <DialogDescription>
-          Copies {title.displayName}'s cloud saves to your local Xbox profile. Nothing is uploaded.
+          Download selected saves. No upload.
         </DialogDescription>
         <div className="min-h-0 overflow-y-auto">
           {cloud?.saves.map((save) => (
@@ -64,19 +65,18 @@ export function CloudSavesDialog({ title, onClose }: { title: TitleEntry; onClos
               <span className="min-w-0 flex-1">
                 <span className="block truncate text-sm text-foreground">{save.label || save.name}</span>
                 {save.time && when.format(new Date(save.time))} · {Math.ceil(save.size / 1024)} KB
-                {save.local !== null && ` · replaces your local save from ${when.format(new Date(save.local))}`}
+                {save.local_revision && ` · replaces ${save.local !== null ? when.format(new Date(save.local)) : "local save"}`}
               </span>
             </label>
           ))}
         </div>
         <p role="status" className="break-words text-xs text-muted-foreground">
-          {error ||
-            done ||
+          {notice ||
             (!cloud
               ? "Loading…"
-              : !cloud.connected
-                ? "Connect your Xbox profile in Accounts first."
-                : !cloud.saves.length && "This game has no Xbox cloud saves.")}
+              : !cloud.account
+                ? "Connect Xbox first."
+                : !cloud.saves.length && "No Xbox cloud saves.")}
         </p>
         <div className="flex items-center justify-end gap-2">
           <Button disabled={busy || !cloud || !chosen.length} onClick={download}>

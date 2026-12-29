@@ -9,7 +9,7 @@
 #include "hle/xgameruntime/user.h"
 
 int g_failures;
-AccountProvider g_account = {AccountKind::Microsoft, {}, 77}; // a signed-in player, not the offline one
+AccountProvider g_account = {AccountKind::XboxProfile, {}, 77}; // a signed-in player, not the offline one
 using Json = nlohmann::json;
 
 int main() {
@@ -18,7 +18,7 @@ int main() {
         !DeleteFileW(folder) || !CreateDirectoryW(folder, nullptr))
         return 1;
     std::wstring dir = std::wstring(folder) + L"\\";
-    auto state = dir + L"progress.json";
+    auto state = dir + L"progress.000000000000004D.json";
     auto catalog = dir + L"definitions.json";
     const std::string user = std::to_string(g_account.local_xuid);
     const std::string base = "https://achievements.xboxlive.com/users/xuid(" + user + ")/achievements";
@@ -65,6 +65,14 @@ int main() {
     CHECK(achievements_init(dir.c_str(), 42));
     CHECK(post(unlock) == 200);
     CHECK(!achievements_pending());
+    // A second profile sees the same catalog but not the first profile's progress, even after restart.
+    g_account.local_xuid = 78;
+    CHECK(achievements_init(dir.c_str(), 42));
+    achievements_snapshot(list, revision);
+    CHECK(list.size() == 2 && !list[0].progress && !list[1].progress);
+    CHECK(achievement_request("GET", (base + "?titleId=42").c_str(), nullptr, 0, response) == 404);
+    g_account.local_xuid = 77;
+    CHECK(achievements_init(dir.c_str(), 42));
     achievements_snapshot(list, revision);
     CHECK(list.size() == 2 && list[0].unlocked == toast.unlocked && list[1].secret && !list[1].progress);
     CHECK(list.size() == 2 && list[0].rare && !list[1].rare);
