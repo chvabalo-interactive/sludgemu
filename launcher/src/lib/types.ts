@@ -145,6 +145,9 @@ export interface TitleEntry {
   version: string;
   exeName: string;
   addedAt: number;
+  favorite?: boolean;
+  /** Unix seconds of the last native title-entry event, not time played. */
+  lastPlayedAt?: number | null;
 }
 
 export interface LauncherState {

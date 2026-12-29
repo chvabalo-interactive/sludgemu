@@ -24,7 +24,9 @@ import {
   nativeXboxAvailable,
   openLogFolder,
   removeTitle,
+  relinkTitleFromPicker,
   resetProfile,
+  setTitleFavorite,
   saveDefaults,
   saveProfile,
 } from "@/lib/api";
@@ -32,6 +34,7 @@ import type { RuntimeSession } from "@/lib/api";
 import { playMode, saveIdentity } from "@/lib/account";
 import { libraryRoute, navigationIntent } from "@/lib/navigation";
 import type { PageRoute } from "@/lib/navigation";
+import { libraryTitles, replaceLibraryEntry, type LibraryFilter } from "@/lib/library";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -72,6 +75,9 @@ export function App() {
   const [addedTitle, setAddedTitle] = useState<string | null>(null);
   const [showAdd, setShowAdd] = useState(false);
   const [search, setSearch] = useState("");
+  const [libraryFilter, setLibraryFilter] = useState<LibraryFilter>("all");
+  const [libraryWriting, setLibraryWriting] = useState(false);
+  const libraryWritePending = useRef(false);
   const [adding, setAdding] = useState(false);
   const [pendingLaunch, setPendingLaunch] = useState<TitleEntry | null>(null);
   const [launchFailure, setLaunchFailure] = useState<{ titleName: string; detail: string } | null>(null);
@@ -154,26 +160,19 @@ export function App() {
   const sessionTitle = session ? state?.titles.find((t) => t.id === session.titleId) : null;
   const sessionTerminal = session !== null && isTerminalSession(session.phase);
   const launchActive = pendingLaunch !== null || (session !== null && !sessionTerminal);
-  const launchDisabled = launchActive || checkingSession || sessionTerminal || sessionStatusError !== null;
+  const launchDisabled = launchActive || libraryWriting || checkingSession || sessionTerminal || sessionStatusError !== null;
 
-  const titles = useMemo(() => {
-    const all = state?.titles ?? [];
-    const q = search.trim().toLowerCase();
-    if (!q) return all;
-    return all.filter(
-      (t) =>
-        t.displayName.toLowerCase().includes(q) ||
-        t.pathLabel.toLowerCase().includes(q) ||
-        t.titleId.toLowerCase().includes(q)
-    );
-  }, [state, search]);
+  const titles = useMemo(
+    () => libraryTitles(state?.titles ?? [], search, libraryFilter),
+    [state, search, libraryFilter],
+  );
 
   const editorTitle = state?.titles.find((t) => t.id === editorId) ?? null;
   const modalTitle = state?.titles.find((t) => t.id === gameModal?.id) ?? null;
   const resumeTitle = state?.titles.find((t) => t.id === resumeSaves?.id) ?? null;
   const playingAs = saveIdentity(account.offline, account.profile, account.busy);
   const featuredTitle =
-    !search.trim() && state && state.titles.length === 1 ? state.titles[0] : null;
+    !search.trim() && state && state.titles.length === 1 && titles.length === 1 ? titles[0] : null;
 
   const requestNav = (next: PageRoute) => {
     const intent = navigationIntent(route, next, formDirty);
@@ -236,6 +235,7 @@ export function App() {
             : [...current.titles, entry],
         } : current);
         setSearch("");
+        setLibraryFilter("all");
         setAddedTitle(entry.displayName);
       }
     } catch (e) {
@@ -244,6 +244,28 @@ export function App() {
       setAdding(false);
     }
   };
+
+  const writeLibraryEntry = async (operation: () => Promise<TitleEntry | null>) => {
+    if (libraryWritePending.current) return;
+    libraryWritePending.current = true;
+    setLibraryWriting(true);
+    try {
+      const updated = await operation();
+      if (updated) setState(current => current ? {
+        ...current, titles: replaceLibraryEntry(current.titles, updated),
+      } : current);
+    } catch (e) {
+      setErrorDialog(errorText(e));
+    } finally {
+      libraryWritePending.current = false;
+      setLibraryWriting(false);
+    }
+  };
+
+  const toggleFavorite = (title: TitleEntry) =>
+    void writeLibraryEntry(() => setTitleFavorite(title.id, !title.favorite));
+  const relinkTitle = (title: TitleEntry) =>
+    void writeLibraryEntry(() => relinkTitleFromPicker(title.id));
 
   const rememberProfile = (id: string, draft: GameProfile) => {
     setState((current) => {
@@ -394,7 +416,19 @@ export function App() {
       <span className="rounded-full bg-secondary px-2 py-0.5 text-xs text-muted-foreground">
         {state?.titles.length ?? 0}
       </span>
-      <div className="relative ml-auto w-60 max-w-[50%]">
+      {hasTitles ? (
+        <select
+          aria-label="Filter library"
+          value={libraryFilter}
+          onChange={e => setLibraryFilter(e.target.value as LibraryFilter)}
+          className="ml-auto h-9 min-w-0 max-w-[38%] rounded-lg border border-border bg-background px-2 text-xs text-foreground"
+        >
+          <option value="all">All games</option>
+          <option value="recent">Recently played</option>
+          <option value="favorites">Favorites</option>
+        </select>
+      ) : null}
+      <div className={cn("relative w-60 min-w-0 max-w-[50%]", !hasTitles && "ml-auto")}>
         <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
         <Input className="pl-8" placeholder="Search titles" aria-label="Search titles" value={search}
           onChange={(e) => setSearch(e.target.value)} />
@@ -509,6 +543,8 @@ export function App() {
                       onProgress={(t) => openGameView(t, "progress")}
                       onSaves={(t) => openGameView(t, "saves")}
                       saveIdentity={playingAs}
+                      favoriteBusy={libraryWriting}
+                      onFavorite={toggleFavorite}
                     />
                   </>
                 ) : (
@@ -529,14 +565,25 @@ export function App() {
                       </div>
                     ) : titles.length === 0 ? (
                       <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-1.5 px-6 text-center">
-                        <p className="text-sm font-medium text-foreground">No games match your search.</p>
-                        <p className="text-xs text-muted-foreground">Try a different search.</p>
+                        <p className="text-sm font-medium text-foreground">{
+                          !search.trim() && libraryFilter === "recent" ? "No recently played games yet." :
+                          !search.trim() && libraryFilter === "favorites" ? "No favorites yet." :
+                          "No games match your search."
+                        }</p>
+                        <p className="text-xs text-muted-foreground">{
+                          !search.trim() && libraryFilter === "recent" ? "Games appear here when the runtime reaches the title." :
+                          !search.trim() && libraryFilter === "favorites" ? "Add a game to Favorites using its star button." :
+                          "Try a different search or filter."
+                        }</p>
+                        {libraryFilter !== "all" ? <Button variant="secondary" size="sm" onClick={() => setLibraryFilter("all")}>View all games</Button> : null}
                       </div>
                     ) : (
                       <VirtualGrid
                         items={titles}
                         selectedId={gameModal?.id ?? null}
                         launchDisabled={launchDisabled}
+                        favoriteBusy={libraryWriting}
+                        onFavorite={toggleFavorite}
                         className="min-h-0 flex-1"
                         onSelect={(id) => setGameModal({ id, view: "details", fromDetails: false })}
                         onPlay={(id) => {
@@ -590,10 +637,12 @@ export function App() {
           onProgress={(title) => openGameView(title, "progress", true)}
           onSaves={(title) => openGameView(title, "saves", true)}
           saveIdentity={playingAs}
+          favoriteBusy={libraryWriting}
+          onFavorite={toggleFavorite}
         />
       ) : null}
       {gameModal?.view === "manage" ? (
-        <ManageDialog title={modalTitle} onClose={closeGameView} onRemove={(title) => {
+        <ManageDialog title={modalTitle} onClose={closeGameView} relinkBusy={libraryWriting || launchActive} onRelink={relinkTitle} onRemove={(title) => {
           setRemoveReturn(gameModal);
           setGameModal(null);
           setRemoveTarget(title);

@@ -32,18 +32,15 @@ fn add_title_with_path(
     input: &std::path::Path,
 ) -> Result<Option<config::TitleEntry>, String> {
     let resolved = title::resolve_for_add(input)?;
-    let stored_for_entry = if resolved.kind == "package" {
-        resolved.dir.clone()
-    } else {
-        resolved.exe_path.clone()
-    };
+    let stored_for_entry = title::stored_path(&resolved);
+    let executable_sha256 = title::identity_fingerprint(&resolved)?;
     let stored_label = stored_for_entry.display().to_string();
     let entry = config::with_config(app, true, |cfg| {
         if let Some(existing) = cfg.titles.iter().find(|t| t.path_label == stored_label) {
             return Ok(Some(existing.clone()));
         }
         let existing_ids: BTreeSet<String> = cfg.titles.iter().map(|t| t.id.clone()).collect();
-        let id = generate_id(&stored_for_entry, &existing_ids);
+        let id = generate_id(stored_for_entry, &existing_ids);
         let entry = config::TitleEntry {
             id: id.clone(),
             path_label: stored_label.clone(),
@@ -56,6 +53,9 @@ fn add_title_with_path(
             version: resolved.meta.version.clone(),
             exe_name: resolved.exe_name.clone(),
             added_at: config::now_unix(),
+            favorite: false,
+            last_played_at: None,
+            executable_sha256,
         };
         // No profile entry: the title follows the global defaults until the
         // user saves a per-game override (existing entries are preserved).
@@ -91,6 +91,53 @@ async fn add_title_from_picker(
     })
     .await
     .map_err(|e| format!("Title picker failed: {}", e))?
+}
+
+#[tauri::command]
+async fn set_title_favorite(app: tauri::AppHandle, id: String, favorite: bool) -> Result<config::TitleEntry, String> {
+    validate_id(&id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        config::with_library_config(&app, |cfg| {
+            let entry = cfg.titles.iter_mut().find(|t| t.id == id)
+                .ok_or_else(|| "Unknown title id.".to_string())?;
+            entry.favorite = favorite;
+            Ok(entry.clone())
+        })
+    })
+    .await
+    .map_err(|e| format!("Favorite update failed: {e}"))?
+}
+
+#[tauri::command]
+async fn relink_title_from_picker(app: tauri::AppHandle, id: String) -> Result<Option<config::TitleEntry>, String> {
+    validate_id(&id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let old = config::with_config(&app, false, |cfg| Ok(find_title(cfg, &id)?.clone()))?;
+        let picked = if old.kind == "exe" {
+            rfd::FileDialog::new().set_title("Locate game executable")
+                .add_filter("Executable", &["exe"]).pick_file()
+        } else {
+            rfd::FileDialog::new().set_title("Locate game package folder").pick_folder()
+        };
+        let Some(path) = picked else { return Ok(None); };
+        let resolved = title::resolve_for_add(&path)?;
+        let canonical_exe = paths::canonical_stripped(&resolved.exe_path)?;
+        let stored_path = title::stored_path(&resolved).display().to_string();
+        let _idle = session::idle()?;
+        config::with_library_config(&app, |cfg| {
+            let current = find_title(cfg, &id)?;
+            if cfg.titles.iter().any(|other| other.id != id &&
+                (other.path_label.eq_ignore_ascii_case(&stored_path) ||
+                 paths::canonical_stripped(&title::exe_path_for(other)).is_ok_and(|exe| exe == canonical_exe))) {
+                return Err("That installation is already in your library.".into());
+            }
+            let updated = title::relink_entry(current, &resolved)?;
+            *cfg.titles.iter_mut().find(|t| t.id == id).unwrap() = updated.clone();
+            Ok(Some(updated))
+        })
+    })
+    .await
+    .map_err(|e| format!("Relink failed: {e}"))?
 }
 
 #[tauri::command]
@@ -327,6 +374,8 @@ pub fn run() {
             account::cancel_account,
             get_state,
             add_title_from_picker,
+            set_title_favorite,
+            relink_title_from_picker,
             remove_title,
             save_profile,
             reset_profile,

@@ -91,6 +91,14 @@ export function addTitleFromPicker(kind: "exe" | "folder"): Promise<TitleEntry |
   return call("add_title_from_picker", { kind }) as Promise<TitleEntry | null>;
 }
 
+export function setTitleFavorite(id: string, favorite: boolean): Promise<TitleEntry> {
+  return call("set_title_favorite", { id, favorite }) as Promise<TitleEntry>;
+}
+
+export function relinkTitleFromPicker(id: string): Promise<TitleEntry | null> {
+  return call("relink_title_from_picker", { id }) as Promise<TitleEntry | null>;
+}
+
 export function removeTitle(id: string): Promise<void> {
   return call("remove_title", { id }) as Promise<void>;
 }

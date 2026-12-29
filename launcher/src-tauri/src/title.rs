@@ -379,6 +379,93 @@ pub fn resolve_for_add(input: &Path) -> Result<ResolvedTitle, String> {
     }
 }
 
+fn valid_title_id(value: &str) -> Option<u32> {
+    u32::from_str_radix(value.trim(), 16).ok().filter(|id| *id != 0)
+}
+
+fn executable_sha256(path: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)
+        .map_err(|e| format!("Cannot verify executable identity: {e}"))?;
+    let mut digest = Sha256::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buffer).map_err(|e| format!("Cannot read executable identity: {e}"))?;
+        if n == 0 { break; }
+        digest.update(&buffer[..n]);
+    }
+    Ok(digest.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+pub fn identity_fingerprint(title: &ResolvedTitle) -> Result<Option<String>, String> {
+    if valid_title_id(&title.meta.title_id).is_some() || !title.meta.store_id.trim().is_empty() {
+        Ok(None)
+    } else {
+        executable_sha256(&title.exe_path).map(Some)
+    }
+}
+
+/// A relink is a move of the same title, never replacement by an unrelated
+/// executable. A version change is fine when stable package IDs agree. Raw
+/// executable-only entries instead require the exact byte identity.
+pub fn relink_entry(entry: &TitleEntry, resolved: &ResolvedTitle) -> Result<TitleEntry, String> {
+    if entry.kind != resolved.kind {
+        return Err("Choose the same kind of installation as the original entry.".into());
+    }
+    let old_id = valid_title_id(&entry.title_id);
+    let new_id = valid_title_id(&resolved.meta.title_id);
+    let old_store = entry.store_id.trim();
+    let new_store = resolved.meta.store_id.trim();
+    let same_title = old_id.is_some() && old_id == new_id;
+    let same_store = !old_store.is_empty() && old_store.eq_ignore_ascii_case(new_store);
+    let conflicting_title = old_id.is_some() && new_id.is_some() && old_id != new_id;
+    let conflicting_store = !old_store.is_empty() && !new_store.is_empty() && !same_store;
+    let mismatch = "The selected installation is not the same game. Choose its new location instead.";
+    if conflicting_title || conflicting_store {
+        return Err(mismatch.into());
+    }
+    let fingerprint = if same_title || same_store {
+        // An explicitly selected executable in a package may share that
+        // package's metadata with other binaries; keep the original exe name.
+        if entry.kind == "exe" && !entry.exe_name.eq_ignore_ascii_case(&resolved.exe_name) {
+            return Err(mismatch.into());
+        }
+        None
+    } else if old_id.is_none() && old_store.is_empty() {
+        let old_hash = match &entry.executable_sha256 {
+            Some(hash) => hash.clone(),
+            None => executable_sha256(&exe_path_for(entry)).map_err(|_| {
+                "This older library entry has no verifiable title identity and its original executable is unavailable. Reconnect it first, or add the new installation separately.".to_string()
+            })?,
+        };
+        let new_hash = executable_sha256(&resolved.exe_path)?;
+        if new_hash != old_hash {
+            return Err(mismatch.into());
+        }
+        Some(new_hash)
+    } else {
+        return Err(mismatch.into());
+    };
+
+    let mut updated = entry.clone();
+    updated.path_label = stored_path(resolved).display().to_string();
+    updated.exe_name = resolved.exe_name.clone();
+    // Keep an established identity if a different package version omits it.
+    if new_id.is_some() { updated.title_id = resolved.meta.title_id.clone(); }
+    if !new_store.is_empty() { updated.store_id = resolved.meta.store_id.clone(); }
+    updated.display_name = resolved.meta.display_name.clone();
+    updated.publisher = resolved.meta.publisher.clone();
+    updated.description = resolved.meta.description.clone();
+    updated.version = resolved.meta.version.clone();
+    updated.executable_sha256 = fingerprint;
+    Ok(updated)
+}
+
+pub fn stored_path(resolved: &ResolvedTitle) -> &Path {
+    if resolved.kind == "package" { &resolved.dir } else { &resolved.exe_path }
+}
+
 /// The package directory for a stored entry, re-canonicalized at use time
 /// so artwork confinement always measures against the real location.
 pub fn package_dir(entry: &TitleEntry) -> Result<PathBuf, String> {
@@ -430,6 +517,60 @@ mod tests {
         std::fs::write(dir.join("MicrosoftGame.Config"), config_xml).unwrap();
         std::fs::write(dir.join(exe_name), b"MZ").unwrap();
         dir
+    }
+
+    fn library_entry(title: &ResolvedTitle) -> TitleEntry {
+        TitleEntry {
+            id: "0123456789abcdef0123456789abcdef".into(),
+            path_label: stored_path(title).display().to_string(),
+            kind: title.kind.clone(),
+            display_name: title.meta.display_name.clone(),
+            title_id: title.meta.title_id.clone(),
+            store_id: title.meta.store_id.clone(),
+            publisher: title.meta.publisher.clone(),
+            description: title.meta.description.clone(),
+            version: title.meta.version.clone(),
+            exe_name: title.exe_name.clone(),
+            added_at: 20,
+            favorite: true,
+            last_played_at: Some(40),
+            executable_sha256: identity_fingerprint(title).unwrap(),
+        }
+    }
+
+    #[test]
+    fn relink_keeps_library_identity_and_refuses_other_games() {
+        let xml = r#"<Game><Identity Version="1.0"/><Executable Name="game.exe"/><TitleId>ABCD1234</TitleId><StoreId>STORE</StoreId></Game>"#;
+        let old_dir = fixture(xml, "game.exe");
+        let new_dir = fixture(&xml.replace("1.0", "2.0"), "game.exe");
+        let bad_dir = fixture(&xml.replace("ABCD1234", "ABCD1235"), "game.exe");
+        let old = library_entry(&resolve_for_add(&old_dir).unwrap());
+        std::fs::remove_dir_all(&old_dir).unwrap(); // moved installation
+        let new = relink_entry(&old, &resolve_for_add(&new_dir).unwrap()).unwrap();
+        assert_eq!(new.id, old.id);
+        assert_eq!(new.added_at, old.added_at);
+        assert_eq!(new.last_played_at, old.last_played_at);
+        assert!(new.favorite);
+        assert_eq!(new.version, "2.0");
+        assert_ne!(new.path_label, old.path_label);
+        assert!(relink_entry(&old, &resolve_for_add(&bad_dir).unwrap()).is_err());
+        let _ = std::fs::remove_dir_all(&new_dir);
+        let _ = std::fs::remove_dir_all(&bad_dir);
+    }
+
+    #[test]
+    fn metadata_less_relink_uses_exact_binary_identity() {
+        let old_dir = fixture("<Game/>", "game.exe");
+        let new_dir = fixture("<Game/>", "game.exe");
+        let old = library_entry(&resolve_for_add(&old_dir.join("game.exe")).unwrap());
+        assert!(old.executable_sha256.is_some());
+        std::fs::remove_dir_all(&old_dir).unwrap();
+        let new_path = new_dir.join("game.exe");
+        let resolved = resolve_for_add(&new_path).unwrap();
+        assert!(relink_entry(&old, &resolved).is_ok());
+        std::fs::write(&new_path, b"MZdifferent").unwrap();
+        assert!(relink_entry(&old, &resolved).is_err());
+        let _ = std::fs::remove_dir_all(&new_dir);
     }
 
     #[test]

@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import { Play } from "lucide-react";
+import { Play, Star } from "lucide-react";
 import type { TitleEntry } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { lastPlayedLabel } from "@/lib/library";
 import { ArtworkImage } from "@/components/ArtworkImage";
 
 const GAP = 16;
@@ -13,12 +14,16 @@ interface VirtualGridProps {
   items: TitleEntry[];
   selectedId: string | null;
   launchDisabled: boolean;
+  favoriteBusy: boolean;
+  onFavorite: (title: TitleEntry) => void;
   className?: string;
   onSelect: (id: string) => void;
   onPlay: (id: string) => void;
 }
 
 function tileSubtitle(title: TitleEntry): string {
+  const played = lastPlayedLabel(title);
+  if (played) return played;
   if (title.publisher) return title.publisher;
   if (title.version) return "Version " + title.version;
   return "";
@@ -31,7 +36,7 @@ function tileSubtitle(title: TitleEntry): string {
  * or keyboard focus via CSS transitions only, so scrolling and
  * searching never replay entrance animations.
  */
-export function VirtualGrid({ items, selectedId, launchDisabled, className, onSelect, onPlay }: VirtualGridProps) {
+export function VirtualGrid({ items, selectedId, launchDisabled, favoriteBusy, onFavorite, className, onSelect, onPlay }: VirtualGridProps) {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewport, setViewport] = useState({ width: 0, height: 0 });
@@ -94,6 +99,16 @@ export function VirtualGrid({ items, selectedId, launchDisabled, className, onSe
                 <div className="truncate text-[13px] font-medium text-foreground">{title.displayName}</div>
                 <div className="truncate text-[11px] text-muted-foreground">{tileSubtitle(title)}</div>
               </div>
+            </button>
+            <button type="button" disabled={favoriteBusy}
+              aria-pressed={!!title.favorite}
+              aria-label={(title.favorite ? "Remove from favorites: " : "Add to favorites: ") + title.displayName}
+              title={title.favorite ? "Remove from favorites" : "Add to favorites"}
+              onClick={() => onFavorite(title)}
+              className={cn("absolute left-2.5 top-2.5 flex size-8 items-center justify-center rounded-full bg-background/80 text-foreground shadow-sm transition-opacity focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [&_svg]:size-4",
+                title.favorite ? "opacity-100" : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100")}
+            >
+              <Star className={title.favorite ? "fill-primary text-primary" : ""} />
             </button>
             {!launchDisabled ? (
               <button

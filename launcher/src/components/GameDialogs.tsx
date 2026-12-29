@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import {
   File,
   FolderOpen,
+  Link2,
   Trash2,
 } from "lucide-react";
 import type { TitleEntry } from "@/lib/types";
@@ -51,10 +52,14 @@ export function GameDialog({ title, onClose, ...actions }: GameDialogProps) {
 export function ManageDialog({
   title,
   onClose,
+  relinkBusy,
+  onRelink,
   onRemove,
 }: {
   title: TitleEntry | null;
   onClose: () => void;
+  relinkBusy: boolean;
+  onRelink: (title: TitleEntry) => void;
   onRemove: (title: TitleEntry) => void;
 }) {
   const titleId = title?.id;
@@ -67,14 +72,14 @@ export function ManageDialog({
     checkTitle(titleId)
       .then(({ exists, exeExists }) => {
         if (active && (!exists || !exeExists)) {
-          setFileError("Game files are missing. Reconnect the drive or add the game again from its current location.");
+          setFileError("Game files are missing. Reconnect the drive, or locate the same installation to keep your game settings.");
         }
       })
       .catch((e) => {
         if (active) setFileError(`Could not check the game files: ${errorText(e)}`);
       });
     return () => { active = false; };
-  }, [titleId]);
+  }, [titleId, title?.pathLabel]);
 
   return (
     <Dialog open={title !== null} onOpenChange={(open) => !open && onClose()}>
@@ -83,6 +88,7 @@ export function ManageDialog({
         <DialogDescription>{title ? title.displayName : ""}</DialogDescription>
         {title ? (
           <div className="grid gap-1">
+            <p className="break-all px-3 py-1 text-[11px] text-muted-foreground" title={title.pathLabel}>{title.pathLabel}</p>
             {fileError ? <p role="alert" className="break-words px-3 py-1 text-xs text-destructive">{fileError}</p> : null}
             <Button
               variant="ghost"
@@ -91,6 +97,10 @@ export function ManageDialog({
             >
               <FolderOpen />
               Show game files
+            </Button>
+            <Button variant="ghost" className="justify-start" disabled={relinkBusy} onClick={() => onRelink(title)}>
+              <Link2 />
+              Locate installation…
             </Button>
             <div className="my-2 border-t border-border" />
             <Button

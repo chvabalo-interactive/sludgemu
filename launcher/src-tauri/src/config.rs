@@ -239,6 +239,13 @@ pub struct TitleEntry {
     pub version: String,
     pub exe_name: String,
     pub added_at: u64,
+    #[serde(default)]
+    pub favorite: bool,
+    #[serde(default)]
+    pub last_played_at: Option<u64>,
+    /// Exact executable identity when the package has no title/store ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -450,6 +457,47 @@ pub fn with_config<R>(
         .lock()
         .map_err(|_| "Launcher config lock is poisoned.".to_string())?;
     with_config_paths(&path, &settings, persist, f)
+}
+
+/// Library metadata updates must not touch the runtime's live settings.ini.
+pub fn with_library_config<R>(
+    app: &tauri::AppHandle,
+    f: impl FnOnce(&mut ConfigFile) -> Result<R, String>,
+) -> Result<R, String> {
+    let path = config_path(app)?;
+    let _guard = CONFIG_LOCK
+        .lock()
+        .map_err(|_| "Launcher config lock is poisoned.".to_string())?;
+    let settings = std::env::var_os("LOCALAPPDATA")
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| PathBuf::from(dir).join("sludgemu").join("settings.ini"))
+        .ok_or_else(|| "Cannot locate native settings: LOCALAPPDATA is not set.".to_string())?;
+    with_library_paths(&path, &settings, f)
+}
+
+fn with_library_paths<R>(
+    path: &Path,
+    settings_path: &Path,
+    f: impl FnOnce(&mut ConfigFile) -> Result<R, String>,
+) -> Result<R, String> {
+    let mut cfg = load_config(path)?;
+    if cfg.version < CONFIG_VERSION {
+        // Preserve the existing one-time profile and native settings migration.
+        return with_config_paths(path, settings_path, true, f);
+    }
+    let result = f(&mut cfg)?;
+    save_config(path, &cfg)?;
+    Ok(result)
+}
+
+pub fn record_title_entry(app: &tauri::AppHandle, id: &str) -> Result<(), String> {
+    with_library_config(app, |cfg| {
+        find_title(cfg, id)?;
+        if let Some(title) = cfg.titles.iter_mut().find(|t| t.id == id) {
+            title.last_played_at = Some(now_unix());
+        }
+        Ok(())
+    })
 }
 
 fn with_config_paths<R>(
@@ -666,6 +714,57 @@ mod tests {
             std::fs::read_to_string(&settings).unwrap(),
             "dlss=1\ngpu_debug=0\nvsync=0\nhud_x=500\n",
         );
+    }
+
+    #[test]
+    fn library_metadata_preserves_legacy_profiles_and_native_settings() {
+        let folder = std::env::temp_dir().join(format!(
+            "sludgemu-library-test-{}-{}",
+            std::process::id(), ID_COUNTER.fetch_add(1, Ordering::Relaxed),
+        ));
+        std::fs::create_dir(&folder).unwrap();
+        struct RemoveFolder(PathBuf);
+        impl Drop for RemoveFolder {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+        let _cleanup = RemoveFolder(folder.clone());
+        let config = folder.join("launcher.json");
+        let settings = folder.join("settings.ini");
+        std::fs::write(&config, r#"{"version":2,"defaults":{},"titles":[{
+            "id":"0123456789abcdef0123456789abcdef","pathLabel":"old/game.exe",
+            "kind":"exe","displayName":"Test game","titleId":"ABCD1234",
+            "storeId":"","publisher":"","description":"","version":"","exeName":"game.exe","addedAt":42
+        }],"profiles":{"0123456789abcdef0123456789abcdef":{"vsync":false,"model":"series-x"}}}"#).unwrap();
+        std::fs::write(&settings, "dlss=1\nvsync=1\nhud_x=500\n").unwrap();
+        let original_settings = std::fs::read(&settings).unwrap();
+        with_library_paths(&config, &settings, |cfg| {
+            assert!(!cfg.titles[0].favorite);
+            assert_eq!(cfg.titles[0].last_played_at, None);
+            cfg.titles[0].favorite = true;
+            cfg.titles[0].last_played_at = Some(1700000000);
+            Ok(())
+        }).unwrap();
+        assert_eq!(std::fs::read(&settings).unwrap(), original_settings);
+        let saved = load_config(&config).unwrap();
+        assert_eq!(saved.version, CONFIG_VERSION);
+        assert!(saved.titles[0].favorite);
+        assert_eq!(saved.titles[0].last_played_at, Some(1700000000));
+        assert_eq!(saved.titles[0].added_at, 42);
+        assert_eq!(saved.profiles[&saved.titles[0].id].effective(&saved.defaults).unwrap().vsync, Some(false));
+        // Current library writes leave even externally changed settings untouched.
+        std::fs::write(&settings, "dlss=1\nvsync=0\nhud_x=42\n").unwrap();
+        with_library_paths(&config, &settings, |cfg| {
+            cfg.titles[0].favorite = false;
+            cfg.titles[0].path_label = "moved/game.exe".into();
+            Ok(())
+        }).unwrap();
+        assert_eq!(std::fs::read_to_string(&settings).unwrap(), "dlss=1\nvsync=0\nhud_x=42\n");
+        let saved = load_config(&config).unwrap();
+        assert_eq!(saved.titles[0].id, "0123456789abcdef0123456789abcdef");
+        assert_eq!(saved.titles[0].path_label, "moved/game.exe");
+        assert!(!saved.titles[0].favorite);
+        assert_eq!(saved.titles[0].last_played_at, Some(1700000000));
+        assert!(saved.profiles.contains_key(&saved.titles[0].id));
     }
 
     #[test]

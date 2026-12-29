@@ -12,6 +12,8 @@ pub struct Session {
     phase: &'static str,
     detail: String,
     exit_code: Option<u32>,
+    #[serde(skip_serializing)]
+    entry_recorded: bool,
 }
 
 #[derive(Default)]
@@ -39,6 +41,17 @@ static DESKTOP: Mutex<Desktop> = Mutex::new(Desktop {
 });
 
 impl Session {
+    /// Only the first native title-entry event marks the game as played.
+    /// Process spawn, warm-up, cancellation, and startup failure are not play.
+    fn advance(&mut self, phase: &'static str) -> Option<&str> {
+        self.phase = phase;
+        if phase == "running" && !self.entry_recorded {
+            self.entry_recorded = true;
+            return Some(&self.title_id);
+        }
+        None
+    }
+
     fn finished(&self) -> bool {
         matches!(self.phase, "exited" | "failed" | "crashed")
     }
@@ -110,6 +123,7 @@ pub fn launch(
         phase: "starting",
         detail: String::new(),
         exit_code: None,
+        entry_recorded: false,
     });
     tauri::async_runtime::spawn_blocking(move || monitor(app, child));
     Ok(pid)
@@ -155,8 +169,14 @@ fn monitor(app: AppHandle, mut child: Child) {
         match event(&mut input) {
             Ok(Some(("failed", message))) => break Some(message),
             Ok(Some((phase, _))) => {
-                DESKTOP.lock().unwrap().session.as_mut().unwrap().phase = phase;
-                if phase == "running" {
+                let entered = DESKTOP.lock().unwrap().session.as_mut().unwrap()
+                    .advance(phase).map(str::to_owned);
+                if let Some(id) = entered {
+                    // One small config write at title entry, before destroying
+                    // the WebView; a history failure must not stop gameplay.
+                    if let Err(e) = crate::config::record_title_entry(&app, &id) {
+                        eprintln!("Cannot record recent game: {e}");
+                    }
                     if let Some(window) = app.get_webview_window("main") {
                         DESKTOP.lock().unwrap().releasing = true;
                         if window.destroy().is_err() {
@@ -229,7 +249,24 @@ mod tests {
             phase: "running",
             detail: String::new(),
             exit_code: None,
+            entry_recorded: false,
         }
+    }
+
+    #[test]
+    fn only_first_native_running_event_counts_as_recently_played() {
+        let mut s = running();
+        for phase in ["starting", "resolving", "initializing", "loading", "warming", "graphics"] {
+            assert_eq!(s.advance(phase), None);
+        }
+        s.finish(Ok(1), Some("Could not load title".into()));
+        assert!(!s.entry_recorded);
+        let mut s = running();
+        assert_eq!(s.advance("warming"), None);
+        assert_eq!(s.advance("running"), Some("title"));
+        assert_eq!(s.advance("running"), None);
+        s.finish(Ok(0xc0000005), None);
+        assert!(s.entry_recorded); // reached title, then crashed
     }
 
     #[test]
