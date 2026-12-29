@@ -29,8 +29,8 @@
 }
 .settings-layout .settings-category:focus-visible { outline-offset: -2px; }
 
-/* A restrained surface hierarchy: static tonal variation, consistent borders,
-   and movement only when the user changes a settings category. */
+/* A restrained surface hierarchy: open sections inside a single settings
+   canvas, with movement only when the user changes a settings category. */
 .settings-layout > header {
   background-image: linear-gradient(105deg, #152e31b8, #28474958);
   border-bottom-color: #54787880;
@@ -40,16 +40,62 @@
   border-top-color: #54787880;
 }
 .settings-group {
-  background-image: linear-gradient(150deg, #385c5b36 0%, #10262a4d 100%);
-  border-color: #527b7a89;
-  box-shadow: 0 1px 2px #08191c40;
+  /* No enclosing card or clipping: the tab is the surface, and the section
+     heading and row separators define structure. Focus rings have room. */
+  overflow: visible;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+  padding-bottom: 3px;
+}
+.settings-group + .settings-group {
+  padding-top: 5px;
 }
 .settings-group > div:first-child {
-  background-image: linear-gradient(100deg, #456b672e, #162e2e25);
-  border-bottom-color: #4b767660;
+  padding: 3px 0 7px;
+  background: none;
+  border: 0;
 }
 .settings-group > div:first-child h2 {
-  letter-spacing: -.012em;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 15px;
+  line-height: 22px;
+  letter-spacing: -.015em;
+  font-weight: 600;
+}
+.settings-group > div:first-child h2::after {
+  /* A single ruled heading replaces the frame. The warm leading segment
+     echoes the active tab without making every section a coral badge. */
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: linear-gradient(90deg, #d2a183aa 0 24px, #6b97937a 24px, #6b97932b 72%, transparent);
+}
+.settings-group > div:first-child p {
+  margin-top: 2px;
+}
+.settings-group .settings-row {
+  padding-inline: 8px 0;
+  border-radius: 0;
+}
+.settings-group .settings-row:focus-within {
+  background-color: #1a373b42;
+}
+.settings-group .settings-rows > .settings-row + .settings-row {
+  border-top: 1px solid #719a9729;
+}
+.settings-group .settings-rows > .space-y-4 {
+  /* Developer settings retain their two-column grid but no longer nest a
+     second tinted tile around each field. Inputs remain their own surfaces. */
+  padding: 4px 0 8px;
+}
+.settings-group .settings-rows > .space-y-4 > .grid > div,
+.settings-group .settings-rows > .space-y-4 > div:not(.grid) {
+  background: none;
+  border-radius: 0;
 }
 .settings-form :is([role="combobox"], input:not([type="checkbox"])) {
   background-color: #11272a9e;
