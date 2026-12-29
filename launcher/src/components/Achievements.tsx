@@ -136,6 +136,26 @@ function AchievementProgress({ item }: { item: AchievementItem }) {
   );
 }
 
+/** Original launcher-drawn G-in-circle symbol, not an extracted Xbox asset or font. */
+function GamerscoreGlyph({ size = 16 }: { size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="currentColor"
+      aria-hidden="true"
+      focusable="false"
+      className="gamerscore-glyph shrink-0"
+    >
+      <path
+        fillRule="evenodd"
+        d="M12 1.5a10.5 10.5 0 1 0 0 21 10.5 10.5 0 0 0 0-21Zm4.5 6.75-1.6 1.35c-.75-.95-1.76-1.5-2.98-1.5-2.26 0-3.87 1.63-3.87 3.9 0 2.28 1.61 3.9 3.87 3.9 1.9 0 3.22-1.06 3.57-2.74h-3.44V11.2h5.65v.97c0 3.61-2.32 5.83-5.78 5.83-3.46 0-6.07-2.54-6.07-6s2.61-6 6.07-6c1.87 0 3.46.84 4.58 2.25Z"
+      />
+    </svg>
+  );
+}
+
 function AchievementCard({ item }: { item: AchievementItem }) {
   const unlocked = item.unlocked > 0;
   return (
@@ -144,8 +164,10 @@ function AchievementCard({ item }: { item: AchievementItem }) {
       <div className="min-w-0 flex-1 space-y-1.5">
         <div className="flex min-w-0 items-start justify-between gap-3">
           <p className="min-w-0 break-words text-sm font-semibold leading-5 text-foreground">{item.name}</p>
-          <span className="achievement-score shrink-0 text-xs font-medium tabular-nums">
-            {item.score} <span className="text-[10px] text-muted-foreground">G</span>
+          <span className="achievement-score shrink-0 text-[13px] font-medium tabular-nums">
+            <GamerscoreGlyph />
+            <span aria-hidden="true">{item.score}</span>
+            <span className="sr-only">{item.score} Gamerscore</span>
           </span>
         </div>
         {item.description ? (
@@ -174,10 +196,11 @@ function AchievementOverview({ unlockedCount, count, completion, earnedScore, to
           <span className="text-xs text-muted-foreground">Unlocked</span>
           <span className="achievement-complete rounded-full px-2 py-0.5 text-xs font-semibold text-primary">{completion}%</span>
         </div>
-        <div className="flex items-baseline gap-2">
-          <span className="text-xs text-muted-foreground">Gamerscore</span>
-          <span className="text-xl font-semibold leading-none text-foreground">{earnedScore}<span className="text-sm font-normal text-muted-foreground"> / {totalScore}</span></span>
-          <span className="achievement-g text-xs font-semibold text-primary">G</span>
+        <div className="flex items-center gap-2">
+          <span className="text-xs text-muted-foreground" aria-hidden="true">Gamerscore</span>
+          <GamerscoreGlyph size={20} />
+          <span aria-hidden="true" className="text-xl font-semibold leading-none text-foreground">{earnedScore}<span className="text-sm font-normal text-muted-foreground"> / {totalScore}</span></span>
+          <span className="sr-only">{earnedScore} of {totalScore} Gamerscore</span>
         </div>
       </div>
       <div

@@ -42,17 +42,12 @@
   background: linear-gradient(105deg, #3e625e28, #152e3020);
   border-bottom: 1px solid #64898440;
 }
-.achievement-complete,
-.achievement-g {
+.achievement-complete {
   background: #fda47f13;
   border: 1px solid #fda47f38;
 }
-.achievement-g {
-  display: inline-grid;
-  place-items: center;
-  width: 21px;
-  height: 21px;
-  border-radius: 50%;
+.gamerscore-glyph {
+  color: #f3f5f4;
 }
 .achievement-progress-track {
   background: #65848242;
@@ -113,14 +108,11 @@
   min-height: 0;
 }
 .achievement-score {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  line-height: 20px;
   color: var(--color-foreground);
-  border: 1px solid #60898450;
-  border-radius: 6px;
-  padding: 2px 7px;
-  background: #173337;
-}
-.achievement-row-earned .achievement-score {
-  border-color: #fda47f40;
 }
 @media (max-width: 1100px) {
   .achievement-art { width: 128px; }
