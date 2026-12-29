@@ -292,7 +292,9 @@ void draw_achievement_toast(ImDrawList* dl, ImFont* regular, ImFont* heading, Im
     dl->AddCircleFilled(badge_center, radius, color(disk, m.opacity));
     const float icon_radius = radius * .5f;
     if (m.logo > 0.f)
-        project_logo(dl, badge_center, icon_radius, m.logo * m.opacity);
+        // The mascot has transparent padding and more visual mass below its antenna.
+        project_logo(dl, ImVec2(badge_center.x, badge_center.y - radius * .05f),
+                     icon_radius * 1.28f, m.logo * m.opacity);
     if (m.emblem > 0.f) {
         const float alpha = m.emblem * m.opacity;
         const float size = icon_radius * (.78f + .22f * m.emblem);
