@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/utime.h>
 
 #include "common/log.h"
 #include "common/str.h"
@@ -178,6 +179,18 @@ static BOOL WINAPI hk_GetDiskFreeSpaceExW(LPCWSTR path, PULARGE_INTEGER availabl
     return ok;
 }
 
+static BOOL WINAPI hk_GetDiskFreeSpaceW(LPCWSTR path, LPDWORD sectors, LPDWORD bytes, LPDWORD free_clusters,
+                                        LPDWORD clusters) {
+    wchar_t buf[PATH_CAP];
+    const wchar_t* p = host_path(path, buf);
+    // Unlike GetDiskFreeSpaceExW it takes no folder, only the root of the volume.
+    wchar_t root[PATH_CAP];
+    BOOL ok = GetDiskFreeSpaceW(p && GetVolumePathNameW(p, root, PATH_CAP) ? root : p, sectors, bytes,
+                                free_clusters, clusters);
+    log_access("GetDiskFreeSpaceW", p, ok != FALSE);
+    return ok;
+}
+
 // The title's C runtime is the host's ucrtbase.dll, while sludgemu links its own: files are opened
 // through the title's, so the FILE handed back is one its other stdio functions know.
 static void* ucrt_fn(const char* name) {
@@ -211,6 +224,13 @@ static FILE* __cdecl hk_wfopen(const wchar_t* path, const wchar_t* mode) {
     return f;
 }
 
+static FILE* __cdecl hk_fopen(const char* path, const char* mode) {
+    wchar_t wide[PATH_CAP], wide_mode[32];
+    widen_path(wide, path);
+    str_to_wide(wide_mode, ARRAY_COUNT(wide_mode), mode);
+    return hk_wfopen(wide, wide_mode);
+}
+
 static errno_t __cdecl hk_wfopen_s(FILE** file, const wchar_t* path, const wchar_t* mode) {
     typedef errno_t(__cdecl * Fn)(FILE**, const wchar_t*, const wchar_t*);
     wchar_t buf[PATH_CAP];
@@ -222,6 +242,13 @@ static errno_t __cdecl hk_wfopen_s(FILE** file, const wchar_t* path, const wchar
     errno_t e = ((Fn)ucrt_fn("_wfopen_s"))(file, p, mode);
     log_access("_wfopen_s", p, e == 0);
     return e;
+}
+
+static errno_t __cdecl hk_fopen_s(FILE** file, const char* path, const char* mode) {
+    wchar_t wide[PATH_CAP], wide_mode[32];
+    widen_path(wide, path);
+    str_to_wide(wide_mode, ARRAY_COUNT(wide_mode), mode);
+    return hk_wfopen_s(file, wide, wide_mode);
 }
 
 // What C++ file streams open their files with: std::_Fiopen of the title's C++ runtime.
@@ -254,6 +281,35 @@ static int __cdecl hk_wstat64(const wchar_t* path, struct _stat64* st) {
     return ((Fn)ucrt_fn("_wstat64"))(host_path(path, buf), st);
 }
 
+static int __cdecl hk_stat64i32(const char* path, struct _stat64i32* st) {
+    typedef int(__cdecl * Fn)(const wchar_t*, struct _stat64i32*);
+    wchar_t wide[PATH_CAP], buf[PATH_CAP];
+    widen_path(wide, path);
+    return ((Fn)ucrt_fn("_wstat64i32"))(host_path(wide, buf), st);
+}
+
+static int __cdecl hk_wchmod(const wchar_t* path, int mode) {
+    typedef int(__cdecl * Fn)(const wchar_t*, int);
+    wchar_t buf[PATH_CAP];
+    const wchar_t* p = host_path(path, buf);
+    if (refuse_package_write(p)) {
+        *((int*(__cdecl*)())ucrt_fn("_errno"))() = EROFS;
+        return -1;
+    }
+    return ((Fn)ucrt_fn("_wchmod"))(p, mode);
+}
+
+static int __cdecl hk_wutime64(const wchar_t* path, struct __utimbuf64* times) {
+    typedef int(__cdecl * Fn)(const wchar_t*, struct __utimbuf64*);
+    wchar_t buf[PATH_CAP];
+    const wchar_t* p = host_path(path, buf);
+    if (refuse_package_write(p)) {
+        *((int*(__cdecl*)())ucrt_fn("_errno"))() = EROFS;
+        return -1;
+    }
+    return ((Fn)ucrt_fn("_wutime64"))(p, times);
+}
+
 static BOOL WINAPI hk_CreateDirectoryW(LPCWSTR path, LPSECURITY_ATTRIBUTES sa) {
     wchar_t buf[PATH_CAP];
     const wchar_t* p = host_path(path, buf);
@@ -272,6 +328,19 @@ static BOOL WINAPI hk_DeleteFileW(LPCWSTR path) {
     wchar_t buf[PATH_CAP];
     const wchar_t* p = host_path(path, buf);
     return !refuse_package_write(p) && DeleteFileW(p);
+}
+
+static int __cdecl hk_remove(const char* path) {
+    typedef int(__cdecl * Fn)(const wchar_t*);
+    wchar_t wide[PATH_CAP];
+    wchar_t buf[PATH_CAP];
+    widen_path(wide, path);
+    const wchar_t* p = host_path(wide, buf);
+    if (refuse_package_write(p)) {
+        *((int*(__cdecl*)())ucrt_fn("_errno"))() = EROFS;
+        return -1;
+    }
+    return ((Fn)ucrt_fn("_wremove"))(p);
 }
 
 static BOOL WINAPI hk_SetFileAttributesW(LPCWSTR path, DWORD attributes) {
@@ -466,12 +535,19 @@ const HleExport g_file_overrides[] = {
     HLE_EXPORT_AS(hk_FindFirstFileW, "FindFirstFileW"),
     HLE_EXPORT_AS(hk_FindFirstFileExW, "FindFirstFileExW"),
     HLE_EXPORT_AS(hk_GetDiskFreeSpaceExW, "GetDiskFreeSpaceExW"),
+    HLE_EXPORT_AS(hk_GetDiskFreeSpaceW, "GetDiskFreeSpaceW"),
     HLE_EXPORT_AS(hk_wfsopen, "_wfsopen"),
     HLE_EXPORT_AS(hk_wfopen, "_wfopen"),
     HLE_EXPORT_AS(hk_wfopen_s, "_wfopen_s"),
+    HLE_EXPORT_AS(hk_fopen, "fopen"),
+    HLE_EXPORT_AS(hk_fopen_s, "fopen_s"),
+    HLE_EXPORT_AS(hk_remove, "remove"),
     HLE_EXPORT_AS(hk_Fiopen_wide, FIOPEN_WIDE),
     HLE_EXPORT_AS(hk_Fiopen_narrow, FIOPEN_NARROW),
     HLE_EXPORT_AS(hk_wstat64, "_wstat64"),
+    HLE_EXPORT_AS(hk_stat64i32, "_stat64i32"),
+    HLE_EXPORT_AS(hk_wchmod, "_wchmod"),
+    HLE_EXPORT_AS(hk_wutime64, "_wutime64"),
     HLE_EXPORT_AS(hk_CreateDirectoryW, "CreateDirectoryW"),
     HLE_EXPORT_AS(hk_RemoveDirectoryW, "RemoveDirectoryW"),
     HLE_EXPORT_AS(hk_DeleteFileW, "DeleteFileW"),

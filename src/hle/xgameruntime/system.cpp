@@ -78,18 +78,6 @@ static bool pls_dir(wchar_t* out, usize cap) {
     return title_data_dir(L"storage", out, cap);
 }
 
-static bool pls_path(char* out, usize cap, usize* used) {
-    wchar_t dir[MAX_PATH];
-    if (!pls_dir(dir, MAX_PATH))
-        return false;
-    int n = WideCharToMultiByte(CP_UTF8, 0, dir, -1, out, (int)cap, nullptr, nullptr);
-    if (n <= 0)
-        return false;
-    if (used)
-        *used = (usize)n;
-    return true;
-}
-
 static u64 directory_size(const wchar_t* dir) {
     wchar_t pattern[MAX_PATH];
     _snwprintf(pattern, MAX_PATH, L"%s*", dir);
@@ -115,24 +103,26 @@ static u64 directory_size(const wchar_t* dir) {
     return total;
 }
 
+// A drive's root, as on the console: titles take the drive out of the path and build theirs from it.
+static const char k_pls_path[] = "P:\\";
+
 static HRESULT WINAPI XPersistentLocalStorageGetPathSize(RuntimeSelf, usize* size) {
-    char path[MAX_PATH * 3];
-    if (!size || !pls_path(path, sizeof(path), size))
+    if (!size)
         return E_FAIL;
+    *size = sizeof(k_pls_path);
     return S_OK;
 }
 
 static HRESULT WINAPI XPersistentLocalStorageGetPath(RuntimeSelf, usize size, char* path, usize* used) {
-    char buf[MAX_PATH * 3];
-    usize n = 0;
-    if (!path || !pls_path(buf, sizeof(buf), &n))
+    wchar_t dir[MAX_PATH];
+    if (!path || !pls_dir(dir, MAX_PATH))
         return E_FAIL;
-    if (size < n)
+    if (size < sizeof(k_pls_path))
         return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
-    memcpy(path, buf, n);
+    memcpy(path, k_pls_path, sizeof(k_pls_path));
     if (used)
-        *used = n;
-    LOG_I("xgr", "persistent local storage: %s", buf);
+        *used = sizeof(k_pls_path);
+    LOG_I("xgr", "persistent local storage: %s is %ls", k_pls_path, dir);
     return S_OK;
 }
 
@@ -336,6 +326,7 @@ extern const RuntimeApi g_runtime_api_XGameEvent =
 static const GUID k_XPersistentLocalStorage_provider = {
     0xf4faf4d4, 0x2d04, 0x4fce, {0xb3, 0xe0, 0x47, 0x4a, 0x71, 0x3a, 0x3e, 0x84}};
 static const GUID k_XPersistentLocalStorage_iids[] = {
+    {0xd29411df, 0x0794, 0x4553, {0x8b, 0x27, 0x95, 0xfc, 0x02, 0xd0, 0xf7, 0x5d}}, // older thunk libraries
     {0x41a4e10c, 0x5a7e, 0x41d9, {0x8c, 0x37, 0x37, 0xbd, 0xe6, 0x2a, 0x07, 0xd6}},
 };
 static const RuntimeMethod k_XPersistentLocalStorage_methods[] = {

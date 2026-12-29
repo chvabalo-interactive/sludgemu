@@ -16,6 +16,7 @@ struct DataDrive {
 };
 static DataDrive g_temp = {L"temp", INIT_ONCE_STATIC_INIT, {}};
 static DataDrive g_scratch = {L"scratch", INIT_ONCE_STATIC_INIT, {}};
+static DataDrive g_storage = {L"storage", INIT_ONCE_STATIC_INIT, {}};
 
 static BOOL CALLBACK init_data_drive(INIT_ONCE*, void* param, void**) {
     DataDrive* drive = (DataDrive*)param;
@@ -48,6 +49,8 @@ static const wchar_t* drive_root(const wchar_t* path) {
         return g_title.dir;
     case L't':
         return data_drive_root(&g_temp);
+    case L'p':
+        return data_drive_root(&g_storage);
     case L'd': {
         if (!g_title.xbox_one)
             return nullptr;
