@@ -1009,6 +1009,19 @@ static void CALLBACK host_device_changed(u64, void* token, void* device, u64 tim
     schedule_device_events();
 }
 
+// The real runtime calls an asynchronous enumeration back on another thread, over half a second after it is
+// created: titles finish setting up in that time, and can miss a gamepad reported sooner. The virtual one
+// still comes before the host's, as titles keep the first.
+static const u64 VIRTUAL_GAMEPAD_FOUND_MS = 100;
+
+static void CALLBACK find_virtual_gamepad(PTP_CALLBACK_INSTANCE, void* token) {
+    u64 elapsed = GetTickCount64() - g_start_tick_ms;
+    if (elapsed < VIRTUAL_GAMEPAD_FOUND_MS)
+        Sleep((DWORD)(VIRTUAL_GAMEPAD_FOUND_MS - elapsed));
+    host_device_changed(0, token, &g_virtual_gamepad, now_us(),
+                        GI_STATUS_CONNECTED | GI_STATUS_INPUT_ENABLED, GI_STATUS_NO_STATUS);
+}
+
 // No call of the callback starts after this.
 static void remove_device_callback(u64 token) {
     AcquireSRWLockExclusive(&g_device_lock);
@@ -1062,40 +1075,42 @@ static HRESULT WINAPI gi_RegisterDeviceCallback(WrapperGameInput*, void* device,
     u64 tok = register_token(false, 0);
     if (out_token)
         *out_token = tok;
+    AcquireSRWLockExclusive(&g_device_lock);
+    DeviceCallback* c = find_device_callback_locked(0);
+    if (c)
+        *c = {tok, cb, context, true};
+    ReleaseSRWLockExclusive(&g_device_lock);
     if (visible_kinds(&input_kind) && g_host_gi && device != &g_virtual_gamepad) {
-        AcquireSRWLockExclusive(&g_device_lock);
-        DeviceCallback* c = find_device_callback_locked(0);
-        if (c)
-            *c = {tok, cb, context, true};
-        ReleaseSRWLockExclusive(&g_device_lock);
         u64 host_tok = 0;
         if (c && SUCCEEDED(g_host_gi->vtbl->RegisterDeviceCallback(g_host_gi, device, input_kind,
                                                                    status_filter, enum_kind, (void*)tok,
                                                                    host_device_changed, &host_tok)))
             set_host_token(tok, host_tok);
-        // A blocking enumeration's callbacks have run when the registration returns.
-        AcquireSRWLockExclusive(&g_device_lock);
-        DeviceEvent event;
-        DeviceCallback callback;
-        while (enum_kind == GI_BLOCKING_ENUMERATION && take_device_event_locked(tok, &event, &callback)) {
-            ReleaseSRWLockExclusive(&g_device_lock);
-            call_device_callback(event, callback);
-            AcquireSRWLockExclusive(&g_device_lock);
-        }
-        c = find_device_callback_locked(tok);
-        if (c)
-            c->registering = false;
-        ReleaseSRWLockExclusive(&g_device_lock);
-        schedule_device_events();
     }
-
     if ((device == nullptr || device == &g_virtual_gamepad) && (input_kind & GI_KIND_VIRTUAL_PAD) &&
         (status_filter & GI_STATUS_CONNECTED) && enum_kind != 0) {
         LOG_I("input", "GameInput: reporting virtual Xbox gamepad to device callback (kind=0x%x, enum=%u)",
               input_kind, enum_kind);
-        cb(tok, context, &g_virtual_gamepad, now_us(), GI_STATUS_CONNECTED | GI_STATUS_INPUT_ENABLED,
-           GI_STATUS_NO_STATUS);
+        if (enum_kind == GI_BLOCKING_ENUMERATION)
+            find_virtual_gamepad(nullptr, (void*)tok);
+        else if (!TrySubmitThreadpoolCallback(find_virtual_gamepad, (void*)tok, nullptr))
+            LOG_E("input", "cannot report the virtual gamepad (%lu)", GetLastError());
     }
+
+    AcquireSRWLockExclusive(&g_device_lock);
+    // A blocking enumeration's callbacks have run when the registration returns.
+    DeviceEvent event;
+    DeviceCallback callback;
+    while (enum_kind == GI_BLOCKING_ENUMERATION && take_device_event_locked(tok, &event, &callback)) {
+        ReleaseSRWLockExclusive(&g_device_lock);
+        call_device_callback(event, callback);
+        AcquireSRWLockExclusive(&g_device_lock);
+    }
+    c = find_device_callback_locked(tok);
+    if (c)
+        c->registering = false;
+    ReleaseSRWLockExclusive(&g_device_lock);
+    schedule_device_events();
     return S_OK;
 }
 
@@ -1167,10 +1182,9 @@ static bool WINAPI gi_UnregisterCallback(WrapperGameInput*, u64 token, u64 timeo
         }
     }
     ReleaseSRWLockExclusive(&g_gi_lock);
-    if (has_host && g_host_gi)
-        return g_host_gi->vtbl->UnregisterCallback(g_host_gi, host_tok, timeout_us) &&
-               wait_device_callback(token, timeout_us);
-    return true;
+    if (has_host && g_host_gi && !g_host_gi->vtbl->UnregisterCallback(g_host_gi, host_tok, timeout_us))
+        return false;
+    return wait_device_callback(token, timeout_us);
 }
 
 static HRESULT WINAPI gi_CreateDispatcher(WrapperGameInput*, void** out) {
