@@ -8,8 +8,8 @@ struct ImVec2;
 struct ImFontAtlas;
 struct Achievement;
 
-// Reserve optional private-preview asset rectangles before the first font bake,
-// then fill once before the ordinary atlas upload. Absent payload is a no-op.
+// Reserve the project logo and optional private-preview rectangles before the
+// first font bake, then fill once before the ordinary atlas upload.
 void achievement_toast_assets_init(ImFontAtlas* atlas);
 void achievement_toast_assets_ready(ImFontAtlas* atlas);
 

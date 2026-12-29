@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 
+#include "generated/achievement_logo.h" // Project-owned sludgemu64.png, embedded at build time.
 #include "gpu/achievement_toast_motion.h"
 #include "gpu/achievement_toast_asset.h"
 #include "hle/xgameruntime/achievements.h"
@@ -38,7 +39,41 @@ Color blend(Color a, Color b, float t) {
     return {channel(a.r, b.r), channel(a.g, b.g), channel(a.b, b.b)};
 }
 
-enum class ToastArt { Gamerscore, Xbox, TrophyFull, TrophyCup, RareSheet, Count };
+// Slot 1 is reserved for old local payloads: the opening/closing logo is
+// always SludgeMu's own art, never a user-supplied Xbox logo.
+enum class ToastArt { Gamerscore, ReservedLogo, TrophyFull, TrophyCup, RareSheet, Count };
+
+ImFontAtlasRectId project_logo_rect = ImFontAtlasRectId_Invalid;
+bool project_logo_ready = false;
+
+constexpr u8 project_logo_coverage(u8 r, u8 g, u8 b, u8 alpha) {
+    // Preserve the mascot's black outlines as negative space; convert its
+    // gray face (RGB ~103) and orange hair to white. This is not a silhouette.
+    const u32 ink = std::max({(u32)r, (u32)g, (u32)b});
+    const u32 mask = std::min(255u, (ink * 255u + 51u) / 103u);
+    return (u8)((alpha * mask + 127u) / 255u);
+}
+static_assert(project_logo_coverage(0, 0, 0, 255) == 0);
+static_assert(project_logo_coverage(103, 102, 103, 255) == 255);
+static_assert(project_logo_coverage(255, 100, 61, 128) == 128);
+static_assert(project_logo_coverage(255, 255, 255, 0) == 0);
+
+void project_logo(ImDrawList* dl, ImVec2 center, float radius, float alpha) {
+    ImFontAtlas* atlas = ImGui::GetIO().Fonts;
+    ImFontAtlasRect rect;
+    if (!project_logo_ready || !atlas->GetCustomRect(project_logo_rect, &rect))
+        return;
+    // The white mask includes the original transparent padding. Preserve
+    // its aspect ratio and use precisely the existing badge icon extent.
+    const float max_dimension = (float)std::max(ACHIEVEMENT_LOGO_WIDTH, ACHIEVEMENT_LOGO_HEIGHT);
+    const float w = radius * ACHIEVEMENT_LOGO_WIDTH / max_dimension;
+    const float h = radius * ACHIEVEMENT_LOGO_HEIGHT / max_dimension;
+    const float du = (rect.uv1.x - rect.uv0.x) / rect.w;
+    const float dv = (rect.uv1.y - rect.uv0.y) / rect.h;
+    dl->AddImage(atlas->TexRef, ImVec2(center.x - w, center.y - h),
+                 ImVec2(center.x + w, center.y + h), ImVec2(rect.uv0.x + du, rect.uv0.y + dv),
+                 ImVec2(rect.uv1.x - du, rect.uv1.y - dv), color(white, alpha));
+}
 
 #ifdef SLUDGE_PRIVATE_TOAST_ART
 using achievement_banner::PackedImage;
@@ -107,18 +142,6 @@ bool supplied_icon(ImDrawList* dl, ToastArt art, ImVec2 center, float radius, fl
 
 // Original native vector fallbacks remain complete for builds without the
 // optional private-preview artwork or if the atlas cannot reserve it.
-void orb(ImDrawList* dl, ImVec2 center, float radius, Color background, float alpha) {
-    auto p = [&](float x, float y) { return ImVec2(center.x + x * radius, center.y + y * radius); };
-    const ImU32 ink = color(white, alpha), cut = color(background, alpha);
-    dl->AddCircleFilled(center, radius, ink);
-    // Two arcing paths describe the X cut into the white sphere. Their ends
-    // leave the disk rather than drawing a solid X inside a white outline.
-    dl->AddBezierCubic(p(-.80f, -.71f), p(-.15f, -.53f), p(.58f, .29f), p(.70f, .80f),
-                       cut, radius * .28f);
-    dl->AddBezierCubic(p(.80f, -.71f), p(.15f, -.53f), p(-.58f, .29f), p(-.70f, .80f),
-                       cut, radius * .28f);
-}
-
 void trophy(ImDrawList* dl, ImVec2 center, float radius, float alpha) {
     auto p = [&](float x, float y) { return ImVec2(center.x + x * radius, center.y + y * radius); };
     const ImU32 ink = color(white, alpha);
@@ -202,32 +225,49 @@ void gamerscore(ImDrawList* dl, ImFont* font, ImVec2 center, float unit, float a
 } // namespace
 
 void achievement_toast_assets_init(ImFontAtlas* atlas) {
+    project_logo_ready = false;
+    // Transparent one-pixel gutter isolates the icon from neighboring glyphs.
+    project_logo_rect = atlas->AddCustomRect(ACHIEVEMENT_LOGO_WIDTH + 2, ACHIEVEMENT_LOGO_HEIGHT + 2);
 #ifdef SLUDGE_PRIVATE_TOAST_ART
     for (size_t i = 0; i < asset_rects.size(); ++i) {
         asset_rects[i] = {};
         const auto& image = supplied[i];
-        if (!image.data.empty())
+        if (i != (size_t)ToastArt::ReservedLogo && !image.data.empty())
             asset_rects[i].id = atlas->AddCustomRect(image.width, image.height);
     }
-#else
-    (void)atlas;
 #endif
 }
 
 void achievement_toast_assets_ready(ImFontAtlas* atlas) {
-#ifdef SLUDGE_PRIVATE_TOAST_ART
     ImTextureData* tex = atlas->TexData;
+    ImFontAtlasRect logo;
+    project_logo_ready = tex && tex->Pixels && tex->Format == ImTextureFormat_RGBA32 &&
+        project_logo_rect != ImFontAtlasRectId_Invalid && atlas->GetCustomRect(project_logo_rect, &logo) &&
+        logo.w == ACHIEVEMENT_LOGO_WIDTH + 2 && logo.h == ACHIEVEMENT_LOGO_HEIGHT + 2;
+    if (project_logo_ready) {
+        for (u32 y = 0; y < (u32)logo.h; ++y) {
+            u8* row = (u8*)tex->GetPixelsAt(logo.x, logo.y + y);
+            for (u32 x = 0; x < (u32)logo.w; ++x) {
+                u8* pixel = row + x * 4;
+                pixel[0] = pixel[1] = pixel[2] = 255;
+                pixel[3] = 0;
+                if (x != 0 && y != 0 && x <= ACHIEVEMENT_LOGO_WIDTH && y <= ACHIEVEMENT_LOGO_HEIGHT) {
+                    const u8* src = k_achievement_logo_rgba + ((y - 1) * ACHIEVEMENT_LOGO_WIDTH + x - 1) * 4;
+                    pixel[3] = project_logo_coverage(src[0], src[1], src[2], src[3]);
+                }
+            }
+        }
+    }
+#ifdef SLUDGE_PRIVATE_TOAST_ART
     for (size_t i = 0; i < asset_rects.size(); ++i) {
         auto& slot = asset_rects[i];
         const auto& image = supplied[i];
         ImFontAtlasRect rect;
-        slot.ready = tex && tex->Pixels && tex->Format == ImTextureFormat_RGBA32 &&
+        slot.ready = i != (size_t)ToastArt::ReservedLogo && tex && tex->Pixels && tex->Format == ImTextureFormat_RGBA32 &&
             slot.id != ImFontAtlasRectId_Invalid && atlas->GetCustomRect(slot.id, &rect) &&
             rect.w == image.width && rect.h == image.height &&
             achievement_banner::unpack_image(image, (u8*)tex->GetPixelsAt(rect.x, rect.y), tex->GetPitch());
     }
-#else
-    (void)atlas;
 #endif
 }
 
@@ -251,8 +291,8 @@ void draw_achievement_toast(ImDrawList* dl, ImFont* regular, ImFont* heading, Im
     dl->AddRectFilled(lo, hi, color(shell, m.opacity), radius);
     dl->AddCircleFilled(badge_center, radius, color(disk, m.opacity));
     const float icon_radius = radius * .5f;
-    if (m.logo > 0.f && !supplied_icon(dl, ToastArt::Xbox, badge_center, icon_radius, m.logo * m.opacity))
-        orb(dl, badge_center, icon_radius, disk, m.logo * m.opacity);
+    if (m.logo > 0.f)
+        project_logo(dl, badge_center, icon_radius, m.logo * m.opacity);
     if (m.emblem > 0.f) {
         const float alpha = m.emblem * m.opacity;
         const float size = icon_radius * (.78f + .22f * m.emblem);

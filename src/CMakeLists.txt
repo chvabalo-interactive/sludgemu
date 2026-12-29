@@ -362,7 +362,19 @@ add_custom_command(OUTPUT "${overlay_icon}"
     DEPENDS "${overlay_png}" "${PROJECT_SOURCE_DIR}/cmake/png_to_rgba_header.ps1"
     COMMENT "Embedding sludgemu32.png as overlay icon pixels"
     VERBATIM)
-add_custom_target(sludge_runtime_headers DEPENDS ${runtime_headers} "${translator_hash}" "${overlay_icon}")
+# Use the project-owned higher-resolution mascot for the toast's initial badge.
+# Build-time decoding and the existing atlas keep the renderer dependency-free.
+set(achievement_logo_png ${PROJECT_SOURCE_DIR}/assets/icons/sludgemu64.png)
+set(achievement_logo "${runtime_generated}/generated/achievement_logo.h")
+add_custom_command(OUTPUT "${achievement_logo}"
+    COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass
+        -File "${PROJECT_SOURCE_DIR}/cmake/png_to_rgba_header.ps1"
+        -Png "${achievement_logo_png}" -Out "${achievement_logo}" -Name achievement_logo
+    DEPENDS "${achievement_logo_png}" "${PROJECT_SOURCE_DIR}/cmake/png_to_rgba_header.ps1"
+    COMMENT "Embedding the SludgeMu achievement logo"
+    VERBATIM)
+add_custom_target(sludge_runtime_headers DEPENDS ${runtime_headers} "${translator_hash}" "${overlay_icon}"
+    "${achievement_logo}")
 
 include(${PROJECT_SOURCE_DIR}/cmake/runtime-objects.cmake)
 
