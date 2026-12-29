@@ -87,11 +87,13 @@ separate request. Graph consent does not grant Xbox service access.
 - Desktop Settings and the overlay share display, upscaling and startup preferences
   with the CLI. Automatic upscaling follows the native preference, initially DLSS
   Quality where supported and FidelityFX otherwise. Explicit per-game choices
-  apply to that launch only. A game **without**
-  a saved per-game profile follows the global settings live (its settings
-  page says so); saving an override creates a customized profile, and
-  **Use global settings** removes that override and returns the game to
-  the globals. Existing saved profiles are preserved untouched. Unsaved
+  apply to that launch only. Each new game profile stores only explicitly changed
+  fields. Untouched fields follow global settings live, and individual resets return
+  those fields to the globals. **Use global settings** removes all game overrides.
+  Older full profiles retain their previously saved values (including defaults they
+  captured); reset fields individually or reset the profile to start inheriting.
+  Configuration v3 keeps a pre-migration `launcher.v1.0.bak` / `launcher.v2.0.bak`
+  copy (or the next available suffix). Unsaved
   edits are never silently discarded: leaving a dirty page asks first,
   and Play auto-saves. Settings includes an optional **Install DLSS** action;
   read the [upscaling instructions](../docs/USAGE.md) before installing.

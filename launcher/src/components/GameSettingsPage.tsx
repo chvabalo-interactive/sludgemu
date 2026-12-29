@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import { ArrowLeft, Check, ChevronDown, Play } from "lucide-react";
-import { gameProfileFromDefaults, type Profile, type TitleEntry } from "@/lib/types";
+import { effectiveGameProfile, inheritGameField, patchGameProfile, sameGameProfile, type GameProfile, type Profile, type TitleEntry } from "@/lib/types";
 import { validateProfile } from "@/lib/args";
 import { Button } from "@/components/ui/button";
 import { ProfileEditor } from "@/components/ProfileEditor";
@@ -12,17 +12,13 @@ export interface ConfirmState {
   onConfirm: () => void;
 }
 
-function sameProfile(a: Profile, b: Profile): boolean {
-  return JSON.stringify(a) === JSON.stringify(b);
-}
-
 interface GameSettingsPageProps {
   title: TitleEntry;
-  savedProfile: Profile | undefined;
+  savedProfile: GameProfile | undefined;
   defaults: Profile;
   launchDisabled: boolean;
-  onLaunch: (draft: Profile) => void;
-  onSave: (id: string, draft: Profile) => void;
+  onLaunch: (draft: GameProfile) => void;
+  onSave: (id: string, draft: GameProfile) => void;
   onResetToGlobal: (id: string) => void;
   onBack: () => void;
   onDirtyChange: (dirty: boolean) => void;
@@ -41,13 +37,14 @@ export function GameSettingsPage({
   onDirtyChange,
   onConfirmRequest,
 }: GameSettingsPageProps) {
-  const customized = savedProfile !== undefined;
-  const inherited = useMemo(() => gameProfileFromDefaults(defaults), [defaults]);
-  const effective = savedProfile ?? inherited;
-  const [draft, setDraft] = useState<Profile>(() => ({ ...effective }));
+  const customized = !!savedProfile && Object.keys(savedProfile).length > 0;
+  const [draft, setDraft] = useState<GameProfile>(() => ({ ...savedProfile }));
   const [devOpen, setDevOpen] = useState(false);
-  const dirty = !sameProfile(draft, effective);
-  const validationError = validateProfile(draft);
+  const effective = effectiveGameProfile(defaults, draft);
+  const dirty = !sameGameProfile(draft, savedProfile ?? {});
+  const validationError = validateProfile(effective);
+  const edit = (patch: GameProfile) => setDraft((current) => patchGameProfile(current, patch));
+  const inherit = (key: keyof Profile) => setDraft((current) => inheritGameField(current, key));
 
   useEffect(() => {
     onDirtyChange(dirty);
@@ -55,8 +52,8 @@ export function GameSettingsPage({
   }, [dirty, onDirtyChange]);
 
   useEffect(() => {
-    if (!savedProfile) setDraft({ ...inherited });
-  }, [savedProfile, inherited]);
+    setDraft({ ...savedProfile });
+  }, [savedProfile]);
 
   const askResetToGlobal = () => {
     const doReset = () => onResetToGlobal(title.id);
@@ -84,7 +81,7 @@ export function GameSettingsPage({
             <h2 className="truncate text-xl font-semibold text-foreground">{title.displayName}</h2>
             <p className="mt-0.5 text-[11px] text-muted-foreground">
               {customized
-                ? "This game has its own settings."
+                ? "This game uses its overrides and inherits the rest."
                 : "This game uses the global settings."}
             </p>
           </div>
@@ -119,7 +116,7 @@ export function GameSettingsPage({
         ) : null}
 
         <div className="mt-3 rounded-md border border-border bg-card/40">
-          <ProfileEditor value={draft} onChange={setDraft} variant="user" />
+          <ProfileEditor value={effective} onChange={edit} onPatch={edit} defaults={defaults} overrides={draft} onInherit={inherit} variant="user" />
           <div className="border-t border-border px-4 py-2.5">
             <button
               type="button"
@@ -132,7 +129,7 @@ export function GameSettingsPage({
             </button>
             {devOpen ? (
               <div className="-mx-4 mt-1 border-t border-border">
-                <ProfileEditor value={draft} onChange={setDraft} variant="developer" />
+                <ProfileEditor value={effective} onChange={edit} onPatch={edit} defaults={defaults} overrides={draft} onInherit={inherit} variant="developer" />
               </div>
             ) : null}
           </div>

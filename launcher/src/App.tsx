@@ -11,8 +11,8 @@ import {
   Trash2,
 } from "lucide-react";
 import logoUrl from "../../assets/icons/sludgemu128.png";
-import { gameProfileFromDefaults } from "@/lib/types";
-import type { Hotkeys, LauncherState, Profile, TitleEntry } from "@/lib/types";
+import { sameGameProfile } from "@/lib/types";
+import type { GameProfile, Hotkeys, LauncherState, Profile, TitleEntry } from "@/lib/types";
 import {
   addTitleFromPicker,
   dismissSession,
@@ -53,10 +53,6 @@ type Tab = "library" | "settings" | "accounts";
 
 function errorText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
-}
-
-function sameProfile(a: Profile, b: Profile): boolean {
-  return JSON.stringify(a) === JSON.stringify(b);
 }
 
 export function App() {
@@ -209,7 +205,7 @@ export function App() {
     }
   };
 
-  const handleSaveProfile = async (id: string, draft: Profile) => {
+  const handleSaveProfile = async (id: string, draft: GameProfile) => {
     try {
       await saveProfile(id, draft);
       setState((current) =>
@@ -243,7 +239,7 @@ export function App() {
     }
   };
 
-  const handleLaunch = async (entry: TitleEntry, draft?: Profile, xboxSignIn = false) => {
+  const handleLaunch = async (entry: TitleEntry, draft?: GameProfile, xboxSignIn = false) => {
     if (!state || launchDisabled) return;
     if (dlss.state.phase === "installing") {
       setErrorDialog("Wait for DLSS setup to finish in Settings before launching a game.");
@@ -253,7 +249,7 @@ export function App() {
     setLaunchFailure(null);
     setPendingLaunch(entry);
     try {
-      if (draft && !sameProfile(draft, state.profiles[entry.id] ?? gameProfileFromDefaults(state.defaults))) {
+      if (draft && !sameGameProfile(draft, state.profiles[entry.id] ?? {})) {
         await saveProfile(entry.id, draft);
         setState((current) =>
           current ? { ...current, profiles: { ...current.profiles, [entry.id]: draft } } : current

@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -8,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[path = "native_settings.rs"]
 mod native_settings;
 
-const CONFIG_VERSION: u32 = 2;
+const CONFIG_VERSION: u32 = 3;
 const OUTPUT_HEIGHTS: &[u32] = &[0, 720, 900, 1080, 1440, 2160];
 const UPSCALE_MODES: &[u32] = &[0, 1, 2, 3, 4];
 
@@ -114,6 +115,42 @@ impl Default for Profile {
     }
 }
 
+/// Only explicitly selected settings are stored for a game. The six native preferences
+/// remain unset when inherited, so the runtime can use its saved preferences and overlay.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct GameProfile(pub BTreeMap<String, serde_json::Value>);
+
+impl GameProfile {
+    fn legacy(profile: Profile) -> Self {
+        // v1/v2 deserialized into a full Profile, filling missing fields from its own
+        // defaults. Preserve that exact behavior rather than inferring what the user meant.
+        Self(serde_json::from_value(serde_json::to_value(profile).expect("Profile serializes"))
+            .expect("Profile is an object"))
+    }
+
+    pub fn effective(&self, defaults: &Profile) -> Result<Profile, String> {
+        let mut inherited = defaults.clone();
+        inherited.upscaler = "auto".into();
+        inherited.fullscreen = None;
+        inherited.vsync = None;
+        inherited.output_height = None;
+        inherited.dlss_mode = None;
+        inherited.fsr_mode = None;
+        let mut fields = serde_json::to_value(inherited).map_err(|e| e.to_string())?;
+        let object = fields.as_object_mut().expect("Profile is an object");
+        for (name, value) in &self.0 {
+            if !object.contains_key(name) {
+                return Err(format!("Unknown game setting: {name}"));
+            }
+            object.insert(name.clone(), value.clone());
+        }
+        let profile: Profile = serde_json::from_value(fields).map_err(|e| format!("Invalid game settings: {e}"))?;
+        validate_profile(&profile)?;
+        Ok(profile)
+    }
+}
+
 fn one_of(value: &str, allowed: &[&str], what: &str) -> Result<(), String> {
     if allowed.contains(&value) {
         Ok(())
@@ -209,7 +246,7 @@ pub struct TitleEntry {
 pub struct LauncherState {
     pub titles: Vec<TitleEntry>,
     pub defaults: Profile,
-    pub profiles: BTreeMap<String, Profile>,
+    pub profiles: BTreeMap<String, GameProfile>,
     pub hotkeys: Hotkeys,
     pub offline_saves: bool,
 }
@@ -221,7 +258,7 @@ pub struct ConfigFile {
     #[serde(serialize_with = "serialize_launcher_defaults")]
     pub defaults: Profile,
     pub titles: Vec<TitleEntry>,
-    pub profiles: BTreeMap<String, Profile>,
+    pub profiles: BTreeMap<String, GameProfile>,
     #[serde(default)]
     pub hotkeys: Hotkeys,
     /// Play with the original offline player even when a launcher profile is signed in.
@@ -327,15 +364,47 @@ fn load_config(path: &Path) -> Result<ConfigFile, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ConfigFile::default()),
         Err(e) => return Err(format!("Cannot read launcher config {}: {}", path.display(), e)),
     };
-    let cfg: ConfigFile = serde_json::from_str(&text)
+    let mut cfg: ConfigFile = serde_json::from_str(&text)
         .map_err(|e| format!("Launcher config {} is corrupt: {}", path.display(), e))?;
-    if !matches!(cfg.version, 1 | CONFIG_VERSION) {
+    if !matches!(cfg.version, 1 | 2 | CONFIG_VERSION) {
         return Err(format!(
             "Unsupported launcher config version {}.",
             cfg.version
         ));
     }
+    if cfg.version < CONFIG_VERSION {
+        let legacy = std::mem::take(&mut cfg.profiles);
+        for (id, fields) in legacy {
+            let profile: Profile = serde_json::from_value(serde_json::to_value(fields).map_err(|e| e.to_string())?)
+                .map_err(|e| format!("Legacy game profile {id} is corrupt: {e}"))?;
+            cfg.profiles.insert(id, GameProfile::legacy(profile));
+        }
+    }
     Ok(cfg)
+}
+
+fn backup_config(path: &Path, version: u32) -> Result<(), String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("Cannot read pre-migration launcher config: {e}"))?;
+    for serial in 0..1024 {
+        let backup = path.with_extension(format!("v{version}.{serial}.bak"));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&backup) {
+            Ok(mut file) => {
+                if let Err(e) = file.write_all(&bytes).and_then(|_| file.sync_all()) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&backup);
+                    return Err(format!("Cannot back up launcher config: {e}"));
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if std::fs::read(&backup).is_ok_and(|saved| saved == bytes) {
+                    return Ok(()); // A previous migration attempt kept the same original.
+                }
+            }
+            Err(e) => return Err(format!("Cannot back up launcher config: {e}")),
+        }
+    }
+    Err("Too many launcher config backups. Keep the existing config and move old backups manually.".into())
 }
 
 fn save_config(path: &Path, cfg: &ConfigFile) -> Result<(), String> {
@@ -391,18 +460,24 @@ fn with_config_paths<R>(
 ) -> Result<R, String> {
     let mut cfg = load_config(path)?;
     let mut settings = native_settings::SettingsIni::load(settings_path)?;
-    let migrate = cfg.version == 1;
-    if migrate {
-        settings.migrate(&cfg.defaults);
-        cfg.version = CONFIG_VERSION;
+    let migrate_native = cfg.version == 1;
+    let migrate_config = cfg.version < CONFIG_VERSION;
+    if migrate_config {
+        backup_config(path, cfg.version)?;
     }
+    if migrate_native {
+        settings.migrate(&cfg.defaults);
+    }
+    cfg.version = CONFIG_VERSION;
     settings.apply(&mut cfg.defaults);
     let result = f(&mut cfg)?;
     if persist {
         settings.update(&cfg.defaults);
     }
-    if persist || migrate {
+    if persist || migrate_native {
         settings.save(settings_path)?;
+    }
+    if persist || migrate_config {
         save_config(path, &cfg)?;
     }
     Ok(result)
@@ -509,6 +584,36 @@ mod tests {
     }
 
     #[test]
+    fn sparse_override_preserves_false_zero_and_follows_new_globals() {
+        let game: GameProfile = serde_json::from_str(r#"{"vsync":false,"outputHeight":0}"#).unwrap();
+        let mut global = Profile { kbm: true, model: "series-x".into(), upscaler: "dlss".into(), gpu_debug: true, ..Profile::default() };
+        let p = game.effective(&global).unwrap();
+        assert_eq!(p.vsync, Some(false));
+        assert_eq!(p.output_height, Some(0));
+        assert!(p.kbm && p.gpu_debug);
+        assert_eq!(p.upscaler, "auto");
+        global.model = "series-s".into();
+        global.kbm = false;
+        global.gpu_debug = false;
+        let p = game.effective(&global).unwrap();
+        assert_eq!(p.model, "series-s");
+        assert!(!p.kbm && !p.gpu_debug);
+        assert_eq!(p.vsync, Some(false));
+        assert_eq!(serde_json::to_value(&game).unwrap(), serde_json::json!({"vsync":false,"outputHeight":0}));
+        for bad in [r#"{"bogus":true}"#, r#"{"localPlayers":0}"#, r#"{"kbm":null}"#] {
+            assert!(serde_json::from_str::<GameProfile>(bad).unwrap().effective(&global).is_err());
+        }
+    }
+
+    #[test]
+    fn legacy_profiles_remain_full_and_keep_old_launch_values() {
+        let old: Profile = serde_json::from_str(r#"{"vsync":false,"model":"series-x"}"#).unwrap();
+        let game = GameProfile::legacy(old.clone());
+        let global = Profile { kbm: true, model: "series-s".into(), gpu_debug: true, fullscreen: Some(true), ..Profile::default() };
+        assert_eq!(game.effective(&global).unwrap(), old);
+    }
+
+    #[test]
     fn reload_picks_up_native_edits_after_one_time_migration() {
         let folder = std::env::temp_dir().join(format!(
             "sludgemu-settings-test-{}-{}",
@@ -529,7 +634,9 @@ mod tests {
             &config,
             r#"{"version":1,"defaults":{"upscaler":"fsr","gpuDebug":true,"console":true,"localPlayers":4,"lanPort":1024,"kbm":true},"titles":[],"profiles":{"game":{"vsync":false,"gpuDebug":false}},"hotkeys":{"overlay":"F2","settings":"F3"}}"#,
         ).unwrap();
+        let before = std::fs::read(&config).unwrap();
         let initial = with_config_paths(&config, &settings, false, |cfg| Ok(cfg.defaults.clone())).unwrap();
+        assert_eq!(std::fs::read(config.with_extension("v1.0.bak")).unwrap(), before);
         assert_eq!(initial.upscaler, "fsr");
         assert!(initial.gpu_debug);
         std::fs::write(&settings, "dlss=1\ngpu_debug=0\nvsync=1\nhud_x=500\n").unwrap();
@@ -544,7 +651,7 @@ mod tests {
             assert_eq!(cfg.defaults.lan_port, 1024);
             assert!(cfg.defaults.kbm);
             assert!(!cfg.offline_saves);
-            assert_eq!(cfg.profiles["game"].vsync, Some(false));
+            assert_eq!(cfg.profiles["game"].effective(&cfg.defaults).unwrap().vsync, Some(false));
             assert_eq!(cfg.hotkeys.overlay, "F2");
             Ok(())
         }).unwrap();

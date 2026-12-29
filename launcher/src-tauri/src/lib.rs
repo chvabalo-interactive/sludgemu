@@ -109,13 +109,17 @@ async fn remove_title(app: tauri::AppHandle, id: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn save_profile(app: tauri::AppHandle, id: String, profile: Profile) -> Result<(), String> {
+async fn save_profile(app: tauri::AppHandle, id: String, profile: config::GameProfile) -> Result<(), String> {
     validate_id(&id)?;
-    validate_profile(&profile)?;
     tauri::async_runtime::spawn_blocking(move || {
         config::with_config(&app, true, |cfg| {
             find_title(cfg, &id)?;
-            cfg.profiles.insert(id, profile);
+            profile.effective(&cfg.defaults)?;
+            if profile.0.is_empty() {
+                cfg.profiles.remove(&id);
+            } else {
+                cfg.profiles.insert(id, profile);
+            }
             Ok(())
         })
     })
@@ -197,18 +201,7 @@ async fn launch_title(app: tauri::AppHandle, id: String, mode: launch::AccountMo
     let pid = tauri::async_runtime::spawn_blocking(move || {
         let (entry, profile, hotkeys) = config::with_config(&app, false, |cfg| {
             let entry = find_title(cfg, &id)?.clone();
-            let profile = cfg.profiles.get(&id).cloned().unwrap_or_else(|| {
-                let mut defaults = cfg.defaults.clone();
-                // A saved provider preference remains switchable in the overlay.
-                // Only an explicit game override disables the other provider.
-                defaults.upscaler = "auto".into();
-                defaults.fullscreen = None;
-                defaults.vsync = None;
-                defaults.output_height = None;
-                defaults.dlss_mode = None;
-                defaults.fsr_mode = None;
-                defaults
-            });
+            let profile = cfg.profiles.get(&id).cloned().unwrap_or_default().effective(&cfg.defaults)?;
             Ok((entry, profile, cfg.hotkeys.clone()))
         })?;
         session::launch(app, id, || launch::start(&entry, &profile, &hotkeys, mode))

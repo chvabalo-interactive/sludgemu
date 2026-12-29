@@ -73,7 +73,11 @@ export const DEFAULT_PROFILE: Profile = {
   titleArgs: "",
 };
 
-/** A new game profile follows shared preferences until explicitly overridden. */
+/** Stored game settings contain only fields that the user explicitly overrides. */
+export type GameProfile = Partial<Profile>;
+
+/** A game without overrides follows freshly read defaults, while these native preferences
+ * stay unset so the runtime can use its saved preference and allow in-game adjustments. */
 export function gameProfileFromDefaults(defaults: Profile): Profile {
   return {
     ...defaults,
@@ -84,6 +88,30 @@ export function gameProfileFromDefaults(defaults: Profile): Profile {
     dlssMode: null,
     fsrMode: null,
   };
+}
+
+export function effectiveGameProfile(defaults: Profile, overrides: GameProfile): Profile {
+  return { ...gameProfileFromDefaults(defaults), ...overrides };
+}
+
+export function sameGameProfile(a: GameProfile, b: GameProfile): boolean {
+  const keys = Object.keys(a) as (keyof Profile)[];
+  return keys.length === Object.keys(b).length && keys.every((key) => a[key] === b[key]);
+}
+
+export function inheritGameField(overrides: GameProfile, key: keyof Profile): GameProfile {
+  const next = { ...overrides };
+  delete next[key];
+  return next;
+}
+
+export function patchGameProfile(overrides: GameProfile, patch: GameProfile): GameProfile {
+  const next = { ...overrides, ...patch };
+  // These editor choices already mean follow the global native preference.
+  for (const key of ["fullscreen", "vsync", "outputHeight", "dlssMode", "fsrMode"] as const)
+    if (patch[key] === null) delete next[key];
+  if (patch.upscaler === "auto") delete next.upscaler;
+  return next;
 }
 
 /**
@@ -122,7 +150,7 @@ export interface TitleEntry {
 export interface LauncherState {
   titles: TitleEntry[];
   defaults: Profile;
-  profiles: { [id: string]: Profile };
+  profiles: { [id: string]: GameProfile };
   hotkeys: Hotkeys;
   offlineSaves: boolean;
 }

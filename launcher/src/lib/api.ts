@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { Hotkeys, LauncherState, Profile, TitleEntry } from "./types";
+import type { GameProfile, Hotkeys, LauncherState, Profile, TitleEntry } from "./types";
 
 /**
  * IPC boundary to the Rust commands. Commands that operate on imported titles
@@ -95,7 +95,7 @@ export function removeTitle(id: string): Promise<void> {
   return call("remove_title", { id }) as Promise<void>;
 }
 
-export function saveProfile(id: string, profile: Profile): Promise<void> {
+export function saveProfile(id: string, profile: GameProfile): Promise<void> {
   return call("save_profile", { id, profile }) as Promise<void>;
 }
 

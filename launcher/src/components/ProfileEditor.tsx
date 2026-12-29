@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { OUTPUT_HEIGHTS, UPSCALE_MODES, type Profile } from "@/lib/types";
+import { OUTPUT_HEIGHTS, UPSCALE_MODES, type GameProfile, type Profile } from "@/lib/types";
 import { LIMITS } from "@/lib/args";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
@@ -32,14 +32,15 @@ interface ToggleRowProps {
   hint: string;
   checked: boolean;
   onCheckedChange: (checked: boolean) => void;
+  source?: ReactNode;
 }
 
-function ToggleRow({ label, hint, checked, onCheckedChange }: ToggleRowProps) {
+function ToggleRow({ label, hint, checked, onCheckedChange, source }: ToggleRowProps) {
   return (
     <div className="flex items-center justify-between gap-3 py-1">
       <div className="min-w-0">
         <div className="truncate text-[13px] text-foreground">{label}</div>
-        <div className="truncate text-[11px] text-muted-foreground">{hint}</div>
+        <div className="text-[11px] text-muted-foreground">{hint} {source}</div>
       </div>
       <Switch checked={checked} onCheckedChange={onCheckedChange} aria-label={label} />
     </div>
@@ -49,12 +50,13 @@ function ToggleRow({ label, hint, checked, onCheckedChange }: ToggleRowProps) {
 interface FieldProps {
   label: string;
   children: ReactNode;
+  source?: ReactNode;
 }
 
-function Field({ label, children }: FieldProps) {
+function Field({ label, children, source }: FieldProps) {
   return (
     <div className="min-w-0 py-1">
-      <span className="mb-1 block text-[13px] text-foreground">{label}</span>
+      <span className="mb-1 block text-[13px] text-foreground">{label} {source}</span>
       {children}
     </div>
   );
@@ -64,14 +66,16 @@ interface UserRowProps {
   label: string;
   description: string;
   children: ReactNode;
+  source?: ReactNode;
 }
 
-export function UserRow({ label, description, children }: UserRowProps) {
+export function UserRow({ label, description, children, source }: UserRowProps) {
   return (
     <div className="flex items-center justify-between gap-4 border-b border-border px-4 py-3 last:border-b-0">
       <div className="min-w-0 max-w-md">
         <div className="text-[13px] font-medium text-foreground">{label}</div>
         <div className="mt-0.5 text-[11px] leading-relaxed text-muted-foreground">{description}</div>
+        {source}
       </div>
       <div className="w-[208px] shrink-0">{children}</div>
     </div>
@@ -122,6 +126,10 @@ interface EditorProps {
   onChange: (next: Profile) => void;
   variant?: EditorVariant;
   global?: boolean;
+  onPatch?: (patch: GameProfile) => void;
+  overrides?: GameProfile;
+  defaults?: Profile;
+  onInherit?: (key: keyof Profile) => void;
 }
 
 /**
@@ -131,9 +139,22 @@ interface EditorProps {
  * flag/environment spellings, shown only inside explicit disclosures.
  * Both variants edit the same Profile; the parent owns saving.
  */
-export function ProfileEditor({ value, onChange, variant = "full", global = false }: EditorProps) {
+export function ProfileEditor({ value, onChange, variant = "full", global = false, onPatch, overrides, defaults, onInherit }: EditorProps) {
   const inheritLabel = global ? "Built-in default" : "Use global setting";
-  const set = (patch: Partial<Profile>) => onChange({ ...value, ...patch });
+  const globalChoice = <T,>(v: T | null | undefined, options: readonly (readonly [T, string])[]) => {
+    const name = options.find(([option]) => option === v)?.[1];
+    return !global && name ? `Global · ${name}` : inheritLabel;
+  };
+  const source = (key: keyof Profile) => overrides && onInherit && (
+    <span className="text-[11px] font-normal text-muted-foreground">
+      {Object.hasOwn(overrides, key) ? (
+        <button type="button" className="underline underline-offset-2" onClick={() => onInherit(key)}>
+          Game · Reset
+        </button>
+      ) : "Global"}
+    </span>
+  );
+  const set = (patch: GameProfile) => onPatch ? onPatch(patch) : onChange({ ...value, ...patch });
   const num = (raw: string) => {
     const n = Number.parseInt(raw, 10);
     return Number.isNaN(n) ? 0 : n;
@@ -146,7 +167,7 @@ export function ProfileEditor({ value, onChange, variant = "full", global = fals
       {showUser ? (
         <div>
           <UserRow
-            label="Console model"
+            label="Console model" source={source("model")}
             description="Which console profile games use. Auto picks the best match for your PC."
           >
             <Select value={value.model} onValueChange={(v) => set({ model: v as Profile["model"] })}>
@@ -161,7 +182,7 @@ export function ProfileEditor({ value, onChange, variant = "full", global = fals
             </Select>
           </UserRow>
           <UserRow
-            label="Keyboard and mouse"
+            label="Keyboard and mouse" source={source("kbm")}
             description="For games that support them on the console. When off, the keyboard plays the controller. Alt+Tab releases the mouse."
           >
             <div className="flex justify-end">
@@ -173,7 +194,7 @@ export function ProfileEditor({ value, onChange, variant = "full", global = fals
             </div>
           </UserRow>
           <UserRow
-            label="Local players"
+            label="Local players" source={source("localPlayers")}
             description="One player shares keyboard and controller. For local guests, player 1 uses the keyboard. Connect GameInput pads in player order. Native Xbox sign-in manages its own users."
           >
             <Select value={String(value.localPlayers)} onValueChange={(v) => set({ localPlayers: Number(v) })}>
@@ -185,7 +206,7 @@ export function ProfileEditor({ value, onChange, variant = "full", global = fals
             </Select>
           </UserRow>
           <UserRow
-            label="Preferred LAN port"
+            label="Preferred LAN port" source={source("lanPort")}
             description="Host or join in the game's LAN menu. Leave blank for automatic UDP selection. Use distinct ports for instances on one PC if the game uses this preference."
           >
             <Input type="number" min={1024} max={65535} step={1} placeholder="Automatic"
@@ -203,7 +224,7 @@ export function ProfileEditor({ value, onChange, variant = "full", global = fals
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="auto">{global ? "Keep saved preference" : "Use global setting"}</SelectItem>
+                <SelectItem value="auto">{global ? "Keep saved preference" : globalChoice(defaults?.upscaler, [["dlss", "DLSS"], ["fsr", "FSR"]])}</SelectItem>
                 <SelectItem value="dlss">DLSS</SelectItem>
                 <SelectItem value="fsr">FidelityFX (FSR)</SelectItem>
               </SelectContent>
@@ -212,7 +233,7 @@ export function ProfileEditor({ value, onChange, variant = "full", global = fals
           <PreferenceRow
             label="Window mode"
             description="Borderless fullscreen fills the current monitor."
-            inheritLabel={inheritLabel}
+            inheritLabel={globalChoice(defaults?.fullscreen, FULLSCREEN_CHOICES)}
             value={value.fullscreen}
             options={FULLSCREEN_CHOICES}
             onChange={(fullscreen) => set({ fullscreen })}
@@ -220,7 +241,7 @@ export function ProfileEditor({ value, onChange, variant = "full", global = fals
           <PreferenceRow
             label="VSync"
             description="Syncs presentation to your display. Turning it off can allow tearing."
-            inheritLabel={inheritLabel}
+            inheritLabel={globalChoice(defaults?.vsync, VSYNC_CHOICES)}
             value={value.vsync}
             options={VSYNC_CHOICES}
             onChange={(vsync) => set({ vsync })}
@@ -228,7 +249,7 @@ export function ProfileEditor({ value, onChange, variant = "full", global = fals
           <PreferenceRow
             label="Output resolution"
             description="Caps the final presentation size without changing the game's internal resolution."
-            inheritLabel={inheritLabel}
+            inheritLabel={globalChoice(defaults?.outputHeight, OUTPUT_CHOICES)}
             value={value.outputHeight}
             options={OUTPUT_CHOICES}
             onChange={(outputHeight) => set({ outputHeight })}
@@ -236,7 +257,7 @@ export function ProfileEditor({ value, onChange, variant = "full", global = fals
           <PreferenceRow
             label="DLSS mode"
             description="Prefers this quality mode when the game's render size is compatible."
-            inheritLabel={inheritLabel}
+            inheritLabel={globalChoice(defaults?.dlssMode, MODE_CHOICES)}
             value={value.dlssMode}
             options={MODE_CHOICES}
             onChange={(dlssMode) => set({ dlssMode })}
@@ -244,13 +265,13 @@ export function ProfileEditor({ value, onChange, variant = "full", global = fals
           <PreferenceRow
             label="FSR mode"
             description="Uses this quality mode when the game lets FSR choose its render size."
-            inheritLabel={inheritLabel}
+            inheritLabel={globalChoice(defaults?.fsrMode, MODE_CHOICES)}
             value={value.fsrMode}
             options={MODE_CHOICES}
             onChange={(fsrMode) => set({ fsrMode })}
           />
           <UserRow
-            label="Prepare shaders before launching"
+            label="Prepare shaders before launching" source={source("noWarmPipelines")}
             description="Compiles recorded pipelines ahead of time, so the first frames run smoothly."
           >
             <div className="flex justify-end">
@@ -262,7 +283,7 @@ export function ProfileEditor({ value, onChange, variant = "full", global = fals
             </div>
           </UserRow>
           <UserRow
-            label="Shader cache"
+            label="Shader cache" source={source("shaderCache")}
             description="Reuses compiled shaders between sessions. Off can cause hitches the first time effects appear."
           >
             <Select value={value.shaderCache} onValueChange={(v) => set({ shaderCache: v as Profile["shaderCache"] })}>
@@ -270,14 +291,14 @@ export function ProfileEditor({ value, onChange, variant = "full", global = fals
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="inherit">Use default</SelectItem>
+                <SelectItem value="inherit">Runtime default</SelectItem>
                 <SelectItem value="on">On</SelectItem>
                 <SelectItem value="off">Off</SelectItem>
               </SelectContent>
             </Select>
           </UserRow>
           <UserRow
-            label="In-game overlay"
+            label="In-game overlay" source={source("overlay")}
             description="Show the sludgemu overlay when a game starts."
           >
             <Select value={value.overlay} onValueChange={(v) => set({ overlay: v as Profile["overlay"] })}>
@@ -285,7 +306,7 @@ export function ProfileEditor({ value, onChange, variant = "full", global = fals
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="inherit">Use default</SelectItem>
+                <SelectItem value="inherit">Runtime default</SelectItem>
                 <SelectItem value="on">Show at startup</SelectItem>
                 <SelectItem value="off">Hide at startup</SelectItem>
               </SelectContent>
@@ -298,7 +319,7 @@ export function ProfileEditor({ value, onChange, variant = "full", global = fals
         <>
           <Section title="Logging & launch">
             <div className="grid grid-cols-2 gap-x-4">
-              <Field label="Log level">
+              <Field label="Log level" source={source("logLevel")}>
                 <Select value={value.logLevel} onValueChange={(v) => set({ logLevel: v as Profile["logLevel"] })}>
                   <SelectTrigger aria-label="Log level">
                     <SelectValue />
@@ -312,7 +333,7 @@ export function ProfileEditor({ value, onChange, variant = "full", global = fals
                   </SelectContent>
                 </Select>
               </Field>
-              <Field label="Shader backend">
+              <Field label="Shader backend" source={source("shaderBackend")}>
                 <Select value={value.shaderBackend} onValueChange={(v) => set({ shaderBackend: v as Profile["shaderBackend"] })}>
                   <SelectTrigger aria-label="Shader backend">
                     <SelectValue />
@@ -325,19 +346,19 @@ export function ProfileEditor({ value, onChange, variant = "full", global = fals
                 </Select>
               </Field>
               <ToggleRow
-                label="Log console window"
+                label="Log console window" source={source("console")}
                 hint="--console"
                 checked={value.console}
                 onCheckedChange={(checked) => set({ console: checked })}
               />
               <ToggleRow
-                label="Frame statistics log"
+                label="Frame statistics log" source={source("frameStats")}
                 hint="--frame-stats"
                 checked={value.frameStats}
                 onCheckedChange={(checked) => set({ frameStats: checked })}
               />
               <ToggleRow
-                label="Skip pipeline warm-up"
+                label="Skip pipeline warm-up" source={source("noWarmPipelines")}
                 hint="--no-warm-pipelines"
                 checked={value.noWarmPipelines}
                 onCheckedChange={(checked) => set({ noWarmPipelines: checked })}
@@ -347,6 +368,7 @@ export function ProfileEditor({ value, onChange, variant = "full", global = fals
               <label className="mb-1 block text-[13px] text-foreground" htmlFor="title-args">
                 Title arguments
               </label>
+              {source("titleArgs")}
               <Input
                 id="title-args"
                 className="font-mono text-xs"
@@ -361,31 +383,31 @@ export function ProfileEditor({ value, onChange, variant = "full", global = fals
           <Section title="Graphics diagnostics">
             <div className="grid grid-cols-2 gap-x-4">
               <ToggleRow
-                label="D3D12 debug layer"
+                label="D3D12 debug layer" source={source("gpuDebug")}
                 hint="--gpu-debug"
                 checked={value.gpuDebug}
                 onCheckedChange={(checked) => set({ gpuDebug: checked })}
               />
               <ToggleRow
-                label="Device removal reports"
+                label="Device removal reports" source={source("gpuDred")}
                 hint="--gpu-dred"
                 checked={value.gpuDred}
                 onCheckedChange={(checked) => set({ gpuDred: checked })}
               />
               <ToggleRow
-                label="Serialize GPU submissions"
+                label="Serialize GPU submissions" source={source("gpuSerialize")}
                 hint="--gpu-serialize"
                 checked={value.gpuSerialize}
                 onCheckedChange={(checked) => set({ gpuSerialize: checked })}
               />
               <ToggleRow
-                label="WARP software rasterizer"
+                label="WARP software rasterizer" source={source("gpuWarp")}
                 hint="--gpu-warp"
                 checked={value.gpuWarp}
                 onCheckedChange={(checked) => set({ gpuWarp: checked })}
               />
               <ToggleRow
-                label="Validate DXIL output"
+                label="Validate DXIL output" source={source("dxilValidate")}
                 hint="SLUDGE_DXIL_VALIDATE=1"
                 checked={value.dxilValidate}
                 onCheckedChange={(checked) => set({ dxilValidate: checked })}
@@ -396,12 +418,12 @@ export function ProfileEditor({ value, onChange, variant = "full", global = fals
           <Section title="Diagnostics">
             <div className="grid grid-cols-2 gap-x-4">
               <ToggleRow
-                label="Dump a frame on F9"
+                label="Dump a frame on F9" source={source("frameDump")}
                 hint="--frame-dump"
                 checked={value.frameDump}
                 onCheckedChange={(checked) => set({ frameDump: checked })}
               />
-              <Field label="Frame dump at (seconds)">
+              <Field label="Frame dump at (seconds)" source={source("frameDumpAt")}>
                 <Input
                   className="w-full text-right"
                   type="number"
@@ -413,18 +435,18 @@ export function ProfileEditor({ value, onChange, variant = "full", global = fals
                 />
               </Field>
               <ToggleRow
-                label="Break on unimplemented import"
+                label="Break on unimplemented import" source={source("breakOnStub")}
                 hint="--break-on-stub"
                 checked={value.breakOnStub}
                 onCheckedChange={(checked) => set({ breakOnStub: checked })}
               />
               <ToggleRow
-                label="CPU profile output"
+                label="CPU profile output" source={source("profile")}
                 hint="--profile"
                 checked={value.profile}
                 onCheckedChange={(checked) => set({ profile: checked })}
               />
-              <Field label="Dump threads every (seconds)">
+              <Field label="Dump threads every (seconds)" source={source("dumpThreadsAfter")}>
                 <Input
                   className="w-full text-right"
                   type="number"
@@ -441,6 +463,7 @@ export function ProfileEditor({ value, onChange, variant = "full", global = fals
                 <label className="mb-1 block text-[13px] text-foreground" htmlFor="watch-write">
                   Watch write (0 disables)
                 </label>
+                {source("watchWrite")}
                 <Input
                   id="watch-write"
                   className="font-mono text-xs"
@@ -454,6 +477,7 @@ export function ProfileEditor({ value, onChange, variant = "full", global = fals
                 <label className="mb-1 block text-[13px] text-foreground" htmlFor="trace-exec">
                   Trace execution (0 disables)
                 </label>
+                {source("traceExec")}
                 <Input
                   id="trace-exec"
                   className="font-mono text-xs"
