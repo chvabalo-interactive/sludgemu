@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useId, type ReactNode } from "react";
 import { OUTPUT_HEIGHTS, UPSCALE_MODES, type GameProfile, type Profile } from "@/lib/types";
 import { LIMITS, validateProfile } from "@/lib/args";
 import { SettingsGroup } from "@/components/SettingsLayout";
@@ -27,20 +27,21 @@ function Section({ title, children }: SectionProps) {
 
 interface ToggleRowProps {
   label: string;
-  hint: string;
+  description: string;
   checked: boolean;
   onCheckedChange: (checked: boolean) => void;
   source?: ReactNode;
 }
 
-function ToggleRow({ label, hint, checked, onCheckedChange, source }: ToggleRowProps) {
+function ToggleRow({ label, description, checked, onCheckedChange, source }: ToggleRowProps) {
+  const descriptionId = useId();
   return (
     <div className="flex min-h-[56px] items-center justify-between gap-3 rounded-lg bg-background/25 px-3 py-2">
       <div className="min-w-0">
         <div className="flex flex-wrap items-baseline gap-x-2 break-words text-[13px] font-medium text-foreground">{label}{source}</div>
-        <div className="break-words text-[11px] leading-relaxed text-muted-foreground font-mono">{hint}</div>
+        <p id={descriptionId} className="break-words text-xs leading-[1.4] text-muted-foreground">{description}</p>
       </div>
-      <Switch checked={checked} onCheckedChange={onCheckedChange} aria-label={label} />
+      <Switch checked={checked} onCheckedChange={onCheckedChange} aria-label={label} aria-describedby={descriptionId} />
     </div>
   );
 }
@@ -138,8 +139,8 @@ interface EditorProps {
 /**
  * User variant: only everyday choices, described in plain language with
  * positive wording (no flags, environment names, or internals).
- * Developer variant: logging, graphics diagnostics, probes, and exact
- * flag/environment spellings, shown only inside explicit disclosures.
+ * Developer variant: logging, graphics diagnostics and probes with concise
+ * explanations and performance warnings, shown only in Advanced.
  * Both variants edit the same Profile; the parent owns saving.
  */
 export function ProfileEditor({ value, onChange, variant = "full", global = false, section, upscalerSetup, onPatch, overrides, defaults, onInherit }: EditorProps) {
@@ -370,13 +371,13 @@ export function ProfileEditor({ value, onChange, variant = "full", global = fals
               </Field>
               <ToggleRow
                 label="Log console window" source={source("console")}
-                hint="--console"
+                description="Open a console window for runtime logs."
                 checked={value.console}
                 onCheckedChange={(checked) => set({ console: checked })}
               />
               <ToggleRow
                 label="Frame statistics log" source={source("frameStats")}
-                hint="--frame-stats"
+                description="Log FPS and the longest frame interval each second."
                 checked={value.frameStats}
                 onCheckedChange={(checked) => set({ frameStats: checked })}
               />
@@ -389,8 +390,8 @@ export function ProfileEditor({ value, onChange, variant = "full", global = fals
               <Input
                 id="title-args"
                   aria-invalid={Boolean(fieldError(/^Title arguments/))}
-                className="font-mono text-xs"
-                placeholder="Passed after --"
+                className="font-mono text-xs placeholder:font-sans"
+                placeholder="Optional arguments for the game"
                 maxLength={LIMITS.titleArgs}
                 value={value.titleArgs}
                 onChange={(e) => set({ titleArgs: e.target.value })}
@@ -403,31 +404,31 @@ export function ProfileEditor({ value, onChange, variant = "full", global = fals
             <div className="grid grid-cols-2 gap-3">
               <ToggleRow
                 label="D3D12 debug layer" source={source("gpuDebug")}
-                hint="--gpu-debug"
+                description="Check D3D12 calls and collect reports. Adds overhead."
                 checked={value.gpuDebug}
                 onCheckedChange={(checked) => set({ gpuDebug: checked })}
               />
               <ToggleRow
                 label="Device removal reports" source={source("gpuDred")}
-                hint="--gpu-dred"
+                description="Collect GPU crash details without the debug layer."
                 checked={value.gpuDred}
                 onCheckedChange={(checked) => set({ gpuDred: checked })}
               />
               <ToggleRow
                 label="Serialize GPU submissions" source={source("gpuSerialize")}
-                hint="--gpu-serialize"
+                description="Wait after each GPU submission. Much slower."
                 checked={value.gpuSerialize}
                 onCheckedChange={(checked) => set({ gpuSerialize: checked })}
               />
               <ToggleRow
                 label="WARP software rasterizer" source={source("gpuWarp")}
-                hint="--gpu-warp"
+                description="Render on the CPU instead of the GPU. Very slow."
                 checked={value.gpuWarp}
                 onCheckedChange={(checked) => set({ gpuWarp: checked })}
               />
               <ToggleRow
                 label="Validate DXIL output" source={source("dxilValidate")}
-                hint="SLUDGE_DXIL_VALIDATE=1"
+                description="Check translated shaders for invalid DXIL."
                 checked={value.dxilValidate}
                 onCheckedChange={(checked) => set({ dxilValidate: checked })}
               />
@@ -438,7 +439,7 @@ export function ProfileEditor({ value, onChange, variant = "full", global = fals
             <div className="grid grid-cols-2 gap-3">
               <ToggleRow
                 label="Dump a frame on F9" source={source("frameDump")}
-                hint="--frame-dump"
+                description="Capture rendering passes from the next frame."
                 checked={value.frameDump}
                 onCheckedChange={(checked) => set({ frameDump: checked })}
               />
@@ -455,13 +456,13 @@ export function ProfileEditor({ value, onChange, variant = "full", global = fals
               </Field>
               <ToggleRow
                 label="Break on unimplemented import" source={source("breakOnStub")}
-                hint="--break-on-stub"
+                description="Break into the debugger on an unimplemented import."
                 checked={value.breakOnStub}
                 onCheckedChange={(checked) => set({ breakOnStub: checked })}
               />
               <ToggleRow
                 label="CPU profile output" source={source("profile")}
-                hint="--profile"
+                description="Write a CPU profiling report."
                 checked={value.profile}
                 onCheckedChange={(checked) => set({ profile: checked })}
               />
