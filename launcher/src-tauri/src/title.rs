@@ -419,7 +419,10 @@ pub fn relink_entry(entry: &TitleEntry, resolved: &ResolvedTitle) -> Result<Titl
     let new_store = resolved.meta.store_id.trim();
     let same_title = old_id.is_some() && old_id == new_id;
     let same_store = !old_store.is_empty() && old_store.eq_ignore_ascii_case(new_store);
-    let conflicting_title = old_id.is_some() && new_id.is_some() && old_id != new_id;
+    // Native save namespaces use title IDs, including the absence of one.
+    // Even matching StoreId or executable bytes must not switch that namespace.
+    let conflicting_title = old_id != new_id || (old_id.is_none() &&
+        !entry.title_id.trim().eq_ignore_ascii_case(resolved.meta.title_id.trim()));
     let conflicting_store = !old_store.is_empty() && !new_store.is_empty() && !same_store;
     let mismatch = "The selected installation is not the same game. Choose its new location instead.";
     if conflicting_title || conflicting_store {
@@ -451,7 +454,7 @@ pub fn relink_entry(entry: &TitleEntry, resolved: &ResolvedTitle) -> Result<Titl
     let mut updated = entry.clone();
     updated.path_label = stored_path(resolved).display().to_string();
     updated.exe_name = resolved.exe_name.clone();
-    // Keep an established identity if a different package version omits it.
+    // A validated title ID stays the same; preserve the store ID if a new package omits it.
     if new_id.is_some() { updated.title_id = resolved.meta.title_id.clone(); }
     if !new_store.is_empty() { updated.store_id = resolved.meta.store_id.clone(); }
     updated.display_name = resolved.meta.display_name.clone();
@@ -544,6 +547,7 @@ mod tests {
         let old_dir = fixture(xml, "game.exe");
         let new_dir = fixture(&xml.replace("1.0", "2.0"), "game.exe");
         let bad_dir = fixture(&xml.replace("ABCD1234", "ABCD1235"), "game.exe");
+        let missing_id = fixture(&xml.replace("<TitleId>ABCD1234</TitleId>", ""), "game.exe");
         let old = library_entry(&resolve_for_add(&old_dir).unwrap());
         std::fs::remove_dir_all(&old_dir).unwrap(); // moved installation
         let new = relink_entry(&old, &resolve_for_add(&new_dir).unwrap()).unwrap();
@@ -554,6 +558,10 @@ mod tests {
         assert_eq!(new.version, "2.0");
         assert_ne!(new.path_label, old.path_label);
         assert!(relink_entry(&old, &resolve_for_add(&bad_dir).unwrap()).is_err());
+        assert!(relink_entry(&old, &resolve_for_add(&missing_id).unwrap()).is_err());
+        let no_id = library_entry(&resolve_for_add(&missing_id).unwrap());
+        assert!(relink_entry(&no_id, &resolve_for_add(&new_dir).unwrap()).is_err());
+        let _ = std::fs::remove_dir_all(&missing_id);
         let _ = std::fs::remove_dir_all(&new_dir);
         let _ = std::fs::remove_dir_all(&bad_dir);
     }
