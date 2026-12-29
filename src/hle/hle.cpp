@@ -44,6 +44,7 @@ static const OverrideTable k_override_tables[] = {
     {g_copy_overrides, &g_copy_override_count},
     {g_audio_overrides, &g_audio_override_count},
     {g_media_overrides, &g_media_override_count},
+    {g_live_overrides, &g_live_override_count},
     {g_host_runtime_overrides, &g_host_runtime_override_count},
 };
 

@@ -16,7 +16,7 @@
 
 #define QUEUE_MAGIC  0x51545851u // "QXTQ"
 #define PORT_MAGIC   0x50545851u // "QXTP"
-#define MAX_MONITORS 8
+#define MAX_MONITORS 32
 
 typedef void CALLBACK TaskMonitorCallback(void* context, TaskQueue* queue, TaskPortId port);
 
@@ -28,8 +28,15 @@ struct TaskEntry {
     void* context;
     TaskQueue* owner; // queue the callback was submitted through; holds a reference to it
     TaskPort* port;
-    TaskPortId port_id;
     u64 due; // GetTickCount64() time, for delayed entries
+};
+
+struct TaskMonitor {
+    u64 token;
+    void* context;
+    TaskMonitorCallback* callback;
+    TaskQueue* queue; // the queue it was registered on, and which of its ports this is
+    TaskPortId port_id;
 };
 
 struct TaskPort {
@@ -41,12 +48,11 @@ struct TaskPort {
     TaskEntry* tail;
     volatile long ready_seq; // bumped on every enqueue; XTaskQueueDispatch waits on it
     bool draining;           // serialized mode: a thread-pool callback is draining the port
-};
-
-struct TaskMonitor {
-    u64 token;
-    void* context;
-    TaskMonitorCallback* callback;
+    // Kept by port: a monitor hears of every callback on its queue's ports, also those submitted
+    // through composite queues that share them.
+    SRWLOCK monitor_lock;
+    TaskMonitor monitors[MAX_MONITORS];
+    u32 monitor_count;
 };
 
 struct TaskWaiter {
@@ -69,9 +75,6 @@ struct TaskQueue {
     volatile long active; // callbacks submitted and not yet finished
     volatile long terminated;
     TaskPort* ports[2];
-    SRWLOCK monitor_lock;
-    TaskMonitor monitors[MAX_MONITORS];
-    u32 monitor_count;
     SRWLOCK waiter_lock;
     TaskWaiter* waiters;
 };
@@ -125,11 +128,38 @@ static void queue_add_ref(TaskQueue* q) {
     InterlockedIncrement(&q->refs);
 }
 
+// Takes a reference unless the last one is already gone and the queue is being torn down.
+static bool queue_try_add_ref(TaskQueue* q) {
+    LONG refs;
+    do {
+        refs = q->refs;
+        if (!refs)
+            return false;
+    } while (InterlockedCompareExchange(&q->refs, refs + 1, refs) != refs);
+    return true;
+}
+
 static void remove_waiters(TaskQueue* q, u64 token);
+
+// Removes q's monitor with this token, or all of its monitors for token 0.
+static void remove_monitors(TaskQueue* q, u64 token) {
+    for (TaskPort* p : q->ports) {
+        AcquireSRWLockExclusive(&p->monitor_lock);
+        for (u32 i = 0; i < p->monitor_count;) {
+            const TaskMonitor& m = p->monitors[i];
+            if (m.queue == q && (!token || m.token == token))
+                p->monitors[i] = p->monitors[--p->monitor_count];
+            else
+                ++i;
+        }
+        ReleaseSRWLockExclusive(&p->monitor_lock);
+    }
+}
 
 static void queue_release(TaskQueue* q) {
     if (InterlockedDecrement(&q->refs) == 0) {
         remove_waiters(q, 0);
+        remove_monitors(q, 0);
         port_release(q->ports[TASK_PORT_WORK]);
         port_release(q->ports[TASK_PORT_COMPLETION]);
         q->magic = 0;
@@ -178,40 +208,39 @@ static void submit_to_pool(TaskPort* p, PTP_SIMPLE_CALLBACK fn) {
         FATAL("TrySubmitThreadpoolCallback failed (%lu)", GetLastError());
 }
 
-static void notify_monitors(TaskQueue* q, TaskPortId port) {
+static void notify_monitors(TaskPort* p) {
     TaskMonitor monitors[MAX_MONITORS];
-    AcquireSRWLockShared(&q->monitor_lock);
-    u32 count = q->monitor_count;
-    memcpy(monitors, q->monitors, count * sizeof(TaskMonitor));
-    ReleaseSRWLockShared(&q->monitor_lock);
-    for (u32 i = 0; i < count; i++)
-        monitors[i].callback(monitors[i].context, q, port);
+    u32 count = 0;
+    AcquireSRWLockShared(&p->monitor_lock);
+    for (u32 i = 0; i < p->monitor_count; i++) {
+        if (queue_try_add_ref(p->monitors[i].queue))
+            monitors[count++] = p->monitors[i];
+    }
+    ReleaseSRWLockShared(&p->monitor_lock);
+    for (u32 i = 0; i < count; i++) {
+        monitors[i].callback(monitors[i].context, monitors[i].queue, monitors[i].port_id);
+        queue_release(monitors[i].queue);
+    }
 }
 
 // Makes an entry runnable on its port according to the port's dispatch mode.
 static void schedule_entry(TaskEntry* e) {
     TaskPort* p = e->port;
+    port_add_ref(p); // for the monitors: running the entry can drop its queue's last reference
     if (p->mode == TASK_DISPATCH_IMMEDIATE) {
-        TaskQueue* q = e->owner;
-        TaskPortId port_id = e->port_id;
-        queue_add_ref(q); // keep q alive for the monitors; run_entry drops the entry's reference
         run_entry(e, false);
-        notify_monitors(q, port_id);
-        queue_release(q);
+        notify_monitors(p);
+        port_release(p);
         return;
     }
-
-    TaskQueue* q = e->owner;
-    TaskPortId port_id = e->port_id;
-    queue_add_ref(q);
 
     bool start_drain = false;
     AcquireSRWLockExclusive(&p->lock);
     // A native wait may have fired just before termination drained this port.
-    if (q->terminated) {
+    if (e->owner->terminated) {
         ReleaseSRWLockExclusive(&p->lock);
         run_entry(e, true);
-        queue_release(q);
+        port_release(p);
         return;
     }
     e->next = nullptr;
@@ -233,8 +262,8 @@ static void schedule_entry(TaskEntry* e) {
     else if (start_drain)
         submit_to_pool(p, pool_drain);
 
-    notify_monitors(q, port_id);
-    queue_release(q);
+    notify_monitors(p);
+    port_release(p);
 }
 
 // --- delayed callbacks ---------------------------------------------------------------------------
@@ -296,7 +325,6 @@ static TaskQueue* queue_create(TaskPort* work, TaskPort* completion) {
     q->refs = 1;
     q->ports[TASK_PORT_WORK] = work;
     q->ports[TASK_PORT_COMPLETION] = completion;
-    InitializeSRWLock(&q->monitor_lock);
     return q;
 }
 
@@ -352,7 +380,6 @@ HRESULT task_queue_submit(TaskQueue* q, TaskPortId port, u32 delay_ms, void* con
     e->context = context;
     e->owner = q;
     e->port = q->ports[port];
-    e->port_id = port;
     queue_add_ref(q);
     InterlockedIncrement(&q->active);
 
@@ -397,12 +424,8 @@ static void CALLBACK waiter_signaled(PTP_CALLBACK_INSTANCE instance, void* conte
     TaskQueue* q = w->queue;
     // The last queue close drains the native waits before freeing q. Don't resurrect a queue
     // whose last reference is already gone, or hold a permanent queue -> waiter -> queue cycle.
-    LONG refs;
-    do {
-        refs = q->refs;
-        if (!refs)
-            return;
-    } while (InterlockedCompareExchange(&q->refs, refs + 1, refs) != refs);
+    if (!queue_try_add_ref(q))
+        return;
     InterlockedIncrement(&w->refs);
     // Immediate dispatch, monitors and the final queue release can all unregister this wait.
     DisassociateCurrentThreadFromCallback(instance);
@@ -651,32 +674,27 @@ static HRESULT WINAPI XTaskQueueRegisterMonitor(RuntimeSelf, TaskQueue* q, void*
                                                 TaskMonitorCallback* callback, u64* token) {
     if (!valid_queue(q) || !callback || !token)
         return E_INVALIDARG;
-    AcquireSRWLockExclusive(&q->monitor_lock);
-    if (q->monitor_count == MAX_MONITORS) {
-        ReleaseSRWLockExclusive(&q->monitor_lock);
-        LOG_E("xgr", "XTaskQueueRegisterMonitor: more than %u monitors on one queue", MAX_MONITORS);
-        return E_OUTOFMEMORY;
+    u64 id = (u64)InterlockedIncrement64(&g_next_token);
+    for (u32 port = 0; port < ARRAYSIZE(q->ports); ++port) {
+        TaskPort* p = q->ports[port];
+        AcquireSRWLockExclusive(&p->monitor_lock);
+        bool room = p->monitor_count < MAX_MONITORS;
+        if (room)
+            p->monitors[p->monitor_count++] = {id, context, callback, q, (TaskPortId)port};
+        ReleaseSRWLockExclusive(&p->monitor_lock);
+        if (!room) {
+            remove_monitors(q, id);
+            LOG_E("xgr", "XTaskQueueRegisterMonitor: more than %u monitors on one port", MAX_MONITORS);
+            return E_OUTOFMEMORY;
+        }
     }
-    TaskMonitor& m = q->monitors[q->monitor_count++];
-    m.token = (u64)InterlockedIncrement64(&g_next_token);
-    m.context = context;
-    m.callback = callback;
-    *token = m.token;
-    ReleaseSRWLockExclusive(&q->monitor_lock);
+    *token = id;
     return S_OK;
 }
 
 static void WINAPI XTaskQueueUnregisterMonitor(RuntimeSelf, TaskQueue* q, u64 token) {
-    if (!valid_queue(q))
-        return;
-    AcquireSRWLockExclusive(&q->monitor_lock);
-    for (u32 i = 0; i < q->monitor_count; i++) {
-        if (q->monitors[i].token == token) {
-            q->monitors[i] = q->monitors[--q->monitor_count];
-            break;
-        }
-    }
-    ReleaseSRWLockExclusive(&q->monitor_lock);
+    if (valid_queue(q) && token)
+        remove_monitors(q, token);
 }
 
 // Returns a new handle to the process queue, which the caller closes.

@@ -19,7 +19,6 @@ extern const RuntimeApi g_runtime_api_XGameSave;
 extern const RuntimeApi g_runtime_api_XNetworking;
 
 #define E_GAMEUSER_USER_NOT_FOUND     ((HRESULT)0x89245104L)
-#define E_GAMEUSER_FAILED_TO_RESOLVE  ((HRESULT)0x89245107L)
 #define E_GAMEUSER_FAILED_TO_GET_TOKEN ((HRESULT)0x89245111L)
 
 #define UNKNOWN_XUID 0x0009000000000002ull
@@ -58,6 +57,69 @@ static void run_port(TaskQueue* queue, TaskPortId port) {
 static int g_completions;
 static void CALLBACK on_complete(XAsyncBlock*) {
     g_completions++;
+}
+
+// A provider can take a port from its block's queue even when the title named none, and what it
+// completes is the title's block.
+static HRESULT CALLBACK default_queue_provider(XAsyncOp op, const XAsyncProviderData* data) {
+    if (op == XASYNC_OP_BEGIN) {
+        void* port = nullptr;
+        using GetPort = HRESULT(WINAPI*)(RuntimeSelf, TaskQueue*, u32, void**);
+        HRESULT hr = xtask_queue<GetPort>(14)(nullptr, data->async->queue, TASK_PORT_WORK, &port);
+        return FAILED(hr) ? hr : XAsyncSchedule(nullptr, data->async, 0);
+    }
+    if (op == XASYNC_OP_DO_WORK)
+        XAsyncComplete(nullptr, data->async, S_OK, 0);
+    return S_OK;
+}
+
+// Cancelling leaves an operation whose work has started to its provider, which may still have a
+// request in flight that uses its context.
+static void test_cancel_started_work() {
+    struct Started {
+        XAsyncBlock* async;
+        int cancels, cleanups;
+    } started = {};
+    auto provider = [](XAsyncOp op, const XAsyncProviderData* data) -> HRESULT {
+        auto* s = (Started*)data->context;
+        if (op == XASYNC_OP_BEGIN)
+            return XAsyncSchedule(nullptr, data->async, 0);
+        if (op == XASYNC_OP_DO_WORK) {
+            s->async = data->async;
+            return E_PENDING;
+        }
+        s->cancels += op == XASYNC_OP_CANCEL;
+        s->cleanups += op == XASYNC_OP_CLEANUP;
+        return S_OK;
+    };
+    TaskQueue* queue = nullptr;
+    CHECK(xtask_queue<FnQueueCreate>(12)(nullptr, TASK_DISPATCH_MANUAL, TASK_DISPATCH_MANUAL, &queue) ==
+          S_OK);
+    XAsyncBlock block = {};
+    block.queue = queue;
+    CHECK(XAsyncBegin(nullptr, &block, &started, nullptr, "started work", provider) == S_OK);
+    run_port(queue, TASK_PORT_WORK);
+    XAsyncCancel(nullptr, &block);
+    CHECK(started.cancels == 1 && started.cleanups == 0);
+    CHECK(XAsyncGetStatus(nullptr, &block, false) == E_PENDING);
+    XAsyncComplete(nullptr, started.async, E_ABORT, 0);
+    CHECK(started.cleanups == 1 && XAsyncGetStatus(nullptr, &block, false) == E_ABORT);
+    xtask_queue<FnQueueClose>(17)(nullptr, queue);
+}
+
+static void test_default_queue_provider() {
+    static HANDLE done;
+    done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    static XAsyncBlock block;
+    block = {};
+    block.callback = [](XAsyncBlock* completed) {
+        CHECK(completed == &block);
+        SetEvent(done);
+    };
+    CHECK(XAsyncBegin(nullptr, &block, nullptr, nullptr, "default queue", default_queue_provider) == S_OK);
+    CHECK(WaitForSingleObject(done, 5000) == WAIT_OBJECT_0);
+    CHECK(XAsyncGetStatus(nullptr, &block, false) == S_OK);
+    CloseHandle(done);
 }
 
 // The id the local user reports, and a handle to it that can be closed again.
@@ -111,8 +173,8 @@ static void test_add_by_id(TaskQueue* queue) {
     CHECK(result(nullptr, &block, nullptr) == E_INVALIDARG);
 }
 
-// Privileges belong to the network account: none can be granted, and the UI that would ask cannot
-// resolve one either.
+// The offline profile holds every privilege on the local Xbox Live service, so there is nothing for the
+// UI to resolve.
 static void test_privileges(TaskQueue* queue) {
     FnFindUserById find = xuser<FnFindUserById>(12);
     FnCheckPrivilege check = xuser<FnCheckPrivilege>(20);
@@ -124,11 +186,11 @@ static void test_privileges(TaskQueue* queue) {
     void* user = nullptr;
     CHECK(find(nullptr, LOCAL_USER_XUID, &user) == S_OK);
 
-    bool has = true;
-    u32 reason = 0;
-    CHECK(check(nullptr, user, 0, 254, &has, &reason) == HRESULT_FROM_WIN32(ERROR_NETWORK_UNREACHABLE));
-    CHECK(!has);
-    CHECK(reason == 0xffffffffu); // Unknown: no identity, so no decision either way
+    bool has = false;
+    u32 reason = 1;
+    CHECK(check(nullptr, user, 0, 254, &has, &reason) == S_OK);
+    CHECK(has);
+    CHECK(reason == 0);                                                    // None
     CHECK(check(nullptr, nullptr, 0, 254, &has, &reason) == E_INVALIDARG); // needs a user or AllUsers
 
     XAsyncBlock block = {};
@@ -136,8 +198,8 @@ static void test_privileges(TaskQueue* queue) {
     CHECK(resolve(nullptr, user, 0, 254, &block) == S_OK);
     CHECK(status(nullptr, &block, false) == E_PENDING);
     run_port(queue, TASK_PORT_WORK);
-    CHECK(status(nullptr, &block, false) == E_GAMEUSER_FAILED_TO_RESOLVE);
-    CHECK(resolve_result(nullptr, &block) == E_GAMEUSER_FAILED_TO_RESOLVE);
+    CHECK(status(nullptr, &block, false) == S_OK);
+    CHECK(resolve_result(nullptr, &block) == S_OK);
     close(nullptr, user);
 }
 
@@ -474,9 +536,10 @@ int test_account_fixture(bool wait_for_signout) {
             free(buffer);
         }
     }
-    bool has = true;
+    bool has, served = g_account.kind == AccountKind::XboxProfile;
     CHECK(xuser<FnCheckPrivilege>(20)(nullptr, user, 0, 254, &has, nullptr) ==
-          HRESULT_FROM_WIN32(ERROR_NETWORK_UNREACHABLE) && !has);
+              (served ? S_OK : HRESULT_FROM_WIN32(ERROR_NETWORK_UNREACHABLE)) &&
+          has == served);
     CHECK(xuser<FnTokenAsync<char>>(23)(nullptr, user, 0, "GET", "https://example.invalid/", 0,
                                          nullptr, 0, nullptr, &block) == S_OK);
     run_port(queue, TASK_PORT_WORK);
@@ -523,7 +586,7 @@ static void test_network_policy(TaskQueue* queue) {
     CHECK(get(nullptr, &hint) == S_OK);
     const LocalNetwork* provider;
     HRESULT status = local_network(&provider);
-    NetworkHint actual = offline_hint;
+    NetworkHint actual = host_connectivity();
     if (SUCCEEDED(status))
         CHECK(provider->connectivity(&actual) == S_OK);
     else
@@ -658,6 +721,8 @@ void test_user() {
     test_selection(queue);
     test_association(queue);
     test_local_players(queue);
+    test_default_queue_provider();
+    test_cancel_started_work();
     test_find_user();
     test_add_by_id(queue);
     test_privileges(queue);

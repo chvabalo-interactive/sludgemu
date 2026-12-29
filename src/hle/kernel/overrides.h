@@ -30,6 +30,10 @@ extern const u32 g_media_override_count;
 extern const HleExport g_audio_overrides[];
 extern const u32 g_audio_override_count;
 
+// WinHTTP, for titles' Xbox Live requests (xgameruntime/live_http.cpp).
+extern const HleExport g_live_overrides[];
+extern const u32 g_live_override_count;
+
 extern const HleExport g_cpu_overrides[];
 extern const u32 g_cpu_override_count;
 void cpu_overrides_init();

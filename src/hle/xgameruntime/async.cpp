@@ -36,8 +36,12 @@ struct AsyncState {
     volatile long refs;
     volatile long completing;
     volatile long cleaned_up;
+    volatile long work_waiting; // scheduled and not started; whoever clears it runs or aborts the work
     u16 scalar;
     XAsyncBlock* block;
+    // What the provider sees as its block: the title's, with the queue in use even when the title
+    // named none. Providers take ports from it to run nested operations.
+    XAsyncBlock provider_block;
     XAsyncProvider* provider;
     void* context;
     const void* identity;
@@ -72,7 +76,7 @@ static void state_release(AsyncState* s) {
 
 static void call_provider(AsyncState* s, XAsyncOp op, usize buffer_size, void* buffer, HRESULT* result) {
     XAsyncProviderData data;
-    data.async = s->block;
+    data.async = &s->provider_block;
     data.buffer_size = buffer_size;
     data.buffer = buffer;
     data.context = s->context;
@@ -88,6 +92,7 @@ static void cleanup(AsyncState* s) {
     call_provider(s, XASYNC_OP_CLEANUP, 0, nullptr, nullptr);
     AcquireSRWLockExclusive(&g_state_lock);
     internal_of(s->block)->state = nullptr;
+    internal_of(&s->provider_block)->state = nullptr;
     ReleaseSRWLockExclusive(&g_state_lock);
     state_release(s);
 }
@@ -110,6 +115,7 @@ static void complete(AsyncState* s, HRESULT result, usize required_size) {
     if (s->result_size == 0)
         cleanup(s);
 
+    InterlockedExchange(&internal_of(&s->provider_block)->status, result);
     // Publishing the status hands the block back to the title.
     InterlockedExchange(&in->status, result);
     WakeByAddressAll((void*)&in->status);
@@ -124,7 +130,7 @@ static void complete(AsyncState* s, HRESULT result, usize required_size) {
 
 static void CALLBACK do_work_callback(void* context, bool canceled) {
     AsyncState* s = (AsyncState*)context;
-    if (!s->completing) {
+    if (InterlockedExchange(&s->work_waiting, 0) && !s->completing) {
         if (canceled) {
             complete(s, E_ABORT, 0);
         } else {
@@ -181,6 +187,8 @@ HRESULT WINAPI XAsyncBegin(RuntimeSelf, XAsyncBlock* block, void* context, const
     in->state = s;
     in->status = E_PENDING;
     in->signature = ASYNC_SIGNATURE;
+    s->provider_block = *block;
+    s->provider_block.queue = queue;
     ReleaseSRWLockExclusive(&g_state_lock);
 
     HRESULT hr;
@@ -266,6 +274,7 @@ HRESULT WINAPI XAsyncSchedule(RuntimeSelf, XAsyncBlock* block, u32 delay_ms) {
     if (!s)
         return E_INVALIDARG;
     state_add_ref(s);
+    s->work_waiting = 1;
     HRESULT hr = task_queue_submit(s->queue, TASK_PORT_WORK, delay_ms, s, do_work_callback);
     if (FAILED(hr))
         state_release(s);
@@ -380,7 +389,10 @@ void WINAPI XAsyncCancel(RuntimeSelf, XAsyncBlock* block) {
     }
     if (!s->completing)
         call_provider(s, XASYNC_OP_CANCEL, 0, nullptr, nullptr);
-    complete(s, E_ABORT, 0); // no-op if the provider completed it already
+    // Once the work has started only the provider knows what is still in flight and may use its context,
+    // so it completes the operation itself.
+    if (InterlockedExchange(&s->work_waiting, 0))
+        complete(s, E_ABORT, 0); // no-op if the provider completed it already
     state_release(s);
 }
 

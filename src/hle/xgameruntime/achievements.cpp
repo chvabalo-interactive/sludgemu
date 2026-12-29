@@ -308,7 +308,7 @@ bool achievements_take_toast(Achievement& out) {
 
 u32 achievement_request(const char* method, const char* url, const u8* body, usize size, std::string& response) {
     response = "{}";
-    const std::string user = std::to_string(LOCAL_USER_XUID);
+    const std::string user = std::to_string(g_account.local_xuid);
     const std::string base = "https://achievements.xboxlive.com/users/xuid(" + user + ")/achievements";
     std::string_view route(url);
     if (!title || !route.starts_with(base))

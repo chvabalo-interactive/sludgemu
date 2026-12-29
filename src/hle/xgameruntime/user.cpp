@@ -11,8 +11,8 @@
 #include "common/log.h"
 #include "common/thread_slot.h"
 #include "hle/input/gameinput.h"
-#include "hle/xgameruntime/achievements.h"
 #include "hle/xgameruntime/async.h"
+#include "hle/xgameruntime/live.h"
 #include "hle/xgameruntime/task_queue.h"
 #include "hle/xgameruntime/user.h"
 
@@ -257,29 +257,31 @@ HRESULT xuser_save_owner(const void* user, SaveOwner* owner) {
 }
 
 bool local_user_handle(const void* user) {
-    return g_account.kind == AccountKind::Offline && user == profile_user;
+    return g_account.local_live() && !g_account.state && user == profile_user;
 }
 
-// XSAPI skips the Authorization and Signature headers when their lengths are zero.
-// This result is only available after the local response handler has been installed.
+// What requests to the local service carry. It isn't checked and is no credential, but titles take an
+// empty token for a failed sign-in.
+static const char k_live_token[] = "XBL3.0 x=0;local";
+
 struct TokenResult {
-    usize token_size, signature_size;
+    usize token_size, signature_size; // terminators included
     const char* token;
     const char* signature;
 };
 
-static HRESULT CALLBACK achievement_token_provider(XAsyncOp op, const XAsyncProviderData* data) {
+static HRESULT CALLBACK live_token_provider(XAsyncOp op, const XAsyncProviderData* data) {
     switch (op) {
     case XASYNC_OP_BEGIN:
         return XAsyncSchedule(nullptr, data->async, 0);
     case XASYNC_OP_DO_WORK:
-        XAsyncComplete(nullptr, data->async, S_OK, sizeof(TokenResult) + 1);
+        XAsyncComplete(nullptr, data->async, S_OK, sizeof(TokenResult) + sizeof(k_live_token));
         break;
     case XASYNC_OP_GET_RESULT: {
         auto* result = (TokenResult*)data->buffer;
-        char* empty = (char*)(result + 1);
-        *empty = 0;
-        *result = {0, 0, empty, empty};
+        char* token = (char*)(result + 1);
+        memcpy(token, k_live_token, sizeof(k_live_token));
+        *result = {sizeof(k_live_token), 0, token, token + sizeof(k_live_token) - 1};
         break;
     }
     default:
@@ -499,7 +501,12 @@ static HRESULT WINAPI XUserGetAgeGroup(RuntimeSelf, UserHandle user, u32* group)
     return S_OK;
 }
 
-// Only the network account can decide privileges. There is no cached decision for offline saves.
+// The local profile's privileges are the local Xbox Live service's to give (live.h). They open nothing
+// else: other services still want a token, which it can't get. Other accounts need the network's decision.
+static bool local_privileges(UserHandle user) {
+    return local_user_handle(user ? user : profile_user);
+}
+
 static bool valid_privilege_request(UserHandle user, u32 options, u32 privilege) {
     constexpr u32 all_users = 1;
     return (xuser_is_local(user) || (!user && options == all_users)) && options <= all_users &&
@@ -512,9 +519,11 @@ static HRESULT WINAPI XUserCheckPrivilege(RuntimeSelf, UserHandle user, u32 opti
         return E_INVALIDARG;
     if (g_account.native_session())
         return g_account.native.privilege(user, options, privilege, has, deny_reason);
-    *has = false;
+    *has = local_privileges(user);
     if (deny_reason)
-        *deny_reason = 0xffffffffu; // Unknown
+        *deny_reason = *has ? 0 : 0xffffffffu; // None, Unknown
+    if (*has)
+        return S_OK;
     LOG_W_ONCE("xgr", "XUserCheckPrivilege: privileges need Xbox sign-in; denied offline");
     return HRESULT_FROM_WIN32(ERROR_NETWORK_UNREACHABLE);
 }
@@ -533,7 +542,8 @@ static HRESULT WINAPI XUserResolvePrivilegeWithUiAsync(RuntimeSelf, UserHandle u
         request.user = user;
         return async_begin_account(async, (void*)&XUserResolvePrivilegeWithUiAsync, request);
     }
-    return XAsyncRun(nullptr, async, resolve_privilege);
+    XAsyncWork* resolved = [](XAsyncBlock*) -> HRESULT { return S_OK; };
+    return XAsyncRun(nullptr, async, local_privileges(user) ? resolved : resolve_privilege);
 }
 
 static HRESULT WINAPI resolve_ui_result(RuntimeSelf, XAsyncBlock* async) {
@@ -545,7 +555,7 @@ static bool WINAPI XUserIsStoreUser(RuntimeSelf, UserHandle user) {
            g_account.kind == AccountKind::Offline && user == profile_user;
 }
 
-// Local sign-in provides a save identity, not a network credential. Report this through the
+// Local sign-in provides no credential for services outside this process. Report this through the
 // operation's queue, not as a failure to start. No request strings or body survive the call.
 static HRESULT CALLBACK token_provider(XAsyncOp op, const XAsyncProviderData* data) {
     switch (op) {
@@ -583,10 +593,8 @@ static HRESULT WINAPI XUserGetTokenAndSignatureAsync(RuntimeSelf, UserHandle use
                                    {call, options, 0, method, url, header_count, headers, body_size, body, user});
     }
     auto provider = token_provider;
-    if constexpr (sizeof(Char) == 1) {
-        if (async && local_user_handle(user) && achievement_intercept(method, url))
-            provider = achievement_token_provider;
-    }
+    if (local_user_handle(user) && live_url(url))
+        provider = live_token_provider;
     return XAsyncBegin(nullptr, async, nullptr, (void*)&XUserGetTokenAndSignatureAsync<Char>,
                        "XUserGetTokenAndSignatureAsync", provider);
 }
@@ -1049,7 +1057,9 @@ static HRESULT watch_changes(TaskQueue* queue, void* context, NetworkChanged* ca
         hr = port ? api->watch((void*)id.value, port_changed, &native)
                   : api->watch_network((void*)id.value, network_changed, &native);
     } else if (!port && hr == E_NOTIMPL) {
-        network_changed((void*)id.value, &offline_hint);
+        // shortcut: reports the state once, not later changes; NotifyNetworkConnectivityHintChange has them.
+        NetworkHint hint = host_connectivity();
+        network_changed((void*)id.value, &hint);
         return S_OK;
     }
     if (FAILED(hr)) {

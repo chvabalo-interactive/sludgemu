@@ -5017,6 +5017,7 @@ void test_thread_parking();
 void test_task_queue();
 void test_hid_pad();
 void test_user();
+void test_live();
 void test_frame_pacing();
 void test_clzero();
 void test_tls_donor();
@@ -5171,6 +5172,7 @@ int main(int argc, char** argv) {
     RUN_TEST(test_task_queue);
     RUN_TEST(test_hid_pad);
     RUN_TEST(test_user);
+    RUN_TEST(test_live);
     RUN_TEST(test_frame_pacing);
     RUN_TEST(test_clzero);
     RUN_TEST(test_tls_donor);

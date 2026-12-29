@@ -103,14 +103,18 @@ static HRESULT CALLBACK text_entry_provider(XAsyncOp op, const XAsyncProviderDat
     case XASYNC_OP_GET_RESULT:
         memcpy(data->buffer, e->text.c_str(), e->text.size() + 1);
         return S_OK;
-    case XASYNC_OP_CANCEL:
+    case XASYNC_OP_CANCEL: {
         AcquireSRWLockExclusive(&g_lock);
-        if (g_entry == e) {
+        bool open = g_entry == e;
+        if (open) {
             g_entry = nullptr;
             g_open = false;
         }
         ReleaseSRWLockExclusive(&g_lock);
+        if (open)
+            XAsyncComplete(nullptr, data->async, E_ABORT, 0);
         return S_OK;
+    }
     case XASYNC_OP_CLEANUP:
         delete e;
         return S_OK;

@@ -262,6 +262,7 @@ set(SLUDGE_RUNTIME_SOURCES
     hle/xgameruntime/display_timeout.h
     hle/xgameruntime/launch.h
     hle/xgameruntime/achievements.h
+    hle/xgameruntime/live.h
     hle/xgameruntime/xbl_http.cpp
     hle/xgameruntime/game_save_store.h
     hle/xgameruntime/user.h

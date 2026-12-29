@@ -9,6 +9,7 @@
 #include "hle/xgameruntime/user.h"
 
 int g_failures;
+AccountProvider g_account = {AccountKind::Microsoft, {}, 77}; // a signed-in player, not the offline one
 using Json = nlohmann::json;
 
 int main() {
@@ -19,7 +20,7 @@ int main() {
     std::wstring dir = std::wstring(folder) + L"\\";
     auto state = dir + L"progress.json";
     auto catalog = dir + L"definitions.json";
-    const std::string user = std::to_string(LOCAL_USER_XUID);
+    const std::string user = std::to_string(g_account.local_xuid);
     const std::string base = "https://achievements.xboxlive.com/users/xuid(" + user + ")/achievements";
     std::string response;
     auto post = [&](const std::string& changes, u32 title = 42) {

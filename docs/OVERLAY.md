@@ -52,7 +52,7 @@ and 100 G or more Platinum. Missing or zero scores are Unranked. To override a m
 `"tier": "gold"` to an entry in `definitions.json` (bronze, silver, gold or platinum).
 Changing a medal doesn't change Gamerscore or progress.
 
-Supported games report achievement IDs and percentages through the GDK HTTP client. Progress
+Games report achievement IDs and percentages to the local Xbox Live service. Progress
 is local to this PC and title, not synced to Xbox. Server-evaluated events aren't supported.
 Without a catalog, direct updates appear by ID. Games that check a catalog before reporting
 progress need matching definitions.

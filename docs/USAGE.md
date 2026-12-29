@@ -133,10 +133,18 @@ Use different preferred ports on one PC; a game with hard-coded ports may need
 separate hosts. Allow the game traffic on your trusted network. Local guests
 have distinct session-local IDs, not Xbox accounts or independent cloud saves.
 
-Offline here means no Xbox service session, not a network firewall. With the
-Windows GDK provider, games see the device's actual network connectivity even
-without Xbox sign-in. This lets games that support unauthenticated LAN play
-check for connectivity. Games can still require their own online sessions.
+Without native sign-in, a title's requests to `*.xboxlive.com` and `*.playfabapi.com` are
+answered by a service inside sludgemu and never leave the PC. It serves the original local
+player, or the launcher's connected Xbox profile under its own gamertag and XUID. It covers
+the profile, presence, privileges, privacy, achievements, text checks, the real-time
+activity connection and the PlayFab login, for a player with no friends. Multiplayer
+sessions, invites, leaderboards, saved statistics and title storage aren't there: titles
+get an error for them, and the log names each one (`live`). Requests to a publisher's own
+servers are not touched and get no Xbox token.
+
+Offline here means no Xbox service session, not a network firewall. Games see
+the device's actual network connectivity even without Xbox sign-in. This lets
+games that support unauthenticated LAN play check for connectivity. Games can still require their own online sessions.
 
 With the optional Windows GDK provider installed, a guest can query its preferred
 local UDP port, subscribe to port changes, and use the runtime's TCP queue settings
