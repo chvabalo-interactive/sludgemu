@@ -91,7 +91,17 @@ public:
     double elapsed(double now) const { return std::max(0.0, now - started); }
     void begin(double now) {
         started = now;
+        limit = duration;
         playing = true;
+    }
+
+    // A verified, successfully started custom PCM cue may have a quiet tail
+    // longer than the visual animation. Hold the queue only for that cue,
+    // with a small async-player guard; do not extend the visible animation.
+    // Unknown or excessively long custom files retain the existing behavior.
+    void hold_for_audio(double seconds) {
+        if (playing && std::isfinite(seconds) && seconds > duration && seconds <= 30.0)
+            limit = std::max(limit, seconds + .10);
     }
 
     // True exactly when a queued notification became the active one. If a
@@ -99,7 +109,7 @@ public:
     // skipping or shortening queued notifications.
     template<typename Pop>
     bool advance(double now, bool pending, Pop&& pop) {
-        if (playing && elapsed(now) < duration)
+        if (playing && elapsed(now) < limit)
             return false;
         playing = false;
         if (!pending || !pop())
@@ -110,6 +120,7 @@ public:
 
 private:
     double started = 0.0;
+    double limit = duration;
     bool playing = false;
 };
 } // namespace achievement_banner

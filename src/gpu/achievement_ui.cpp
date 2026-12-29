@@ -1,6 +1,7 @@
 #include "gpu/achievement_ui.h"
 #include "gpu/achievement_toast.h"
 #include "gpu/achievement_toast_motion.h"
+#include "gpu/achievement_sound_win.h"
 
 #include <windows.h>
 #include <mmsystem.h>
@@ -28,9 +29,13 @@ void start_toast(double now) {
     if (n && n < MAX_PATH &&
         _snwprintf_s(file, MAX_PATH, _TRUNCATE, L"%s\\sludgemu\\%s", base,
                      toast.rare ? L"achievement-rare.wav" : L"achievement.wav") >= 0 &&
-        GetFileAttributesW(file) != INVALID_FILE_ATTRIBUTES &&
-        PlaySoundW(file, nullptr, SND_FILENAME | SND_ASYNC | SND_NODEFAULT | SND_NOSTOP))
-        return;
+        GetFileAttributesW(file) != INVALID_FILE_ATTRIBUTES) {
+        const double seconds = achievement_pcm_wave_duration(file);
+        if (PlaySoundW(file, nullptr, SND_FILENAME | SND_ASYNC | SND_NODEFAULT | SND_NOSTOP)) {
+            playback.hold_for_audio(seconds);
+            return;
+        }
+    }
 
     // Mono PCM, synthesized once on the presenter thread. WinMM borrows the buffer asynchronously.
     constexpr u32 rate = 22050, bytes = rate * sizeof(s16);

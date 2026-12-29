@@ -4,6 +4,7 @@
 #include "gpu/overlay_telemetry.h"
 #include "gpu/achievement_toast_motion.h"
 #include "gpu/achievement_toast_asset.h"
+#include "gpu/achievement_sound.h"
 #include "test.h"
 
 // The overlay telemetry is pure timestamp math (gpu/overlay_telemetry.cpp): these tests pin the
@@ -103,9 +104,59 @@ static void test_optional_toast_art() {
     }
 }
 
+static void test_achievement_sound() {
+    using namespace achievement_banner;
+    // Standard RIFF/PCM header only; declared samples are not in the prefix.
+    // 44.1 kHz stereo 16-bit, 478,390 frames (the long closing-cue case).
+    u8 wave[44] = {
+        'R','I','F','F', 0,0,0,0, 'W','A','V','E',
+        'f','m','t',' ', 16,0,0,0, 1,0,2,0,
+        0x44,0xac,0,0, 0x10,0xb1,2,0, 4,0,16,0,
+        'd','a','t','a', 0,0,0,0
+    };
+    constexpr u32 sample_bytes = 478390 * 4;
+    auto put = [&](u32 o, u32 x) {
+        for (u32 i = 0; i < 4; ++i)
+            wave[o + i] = (u8)(x >> (i * 8));
+    };
+    put(4, sample_bytes + 36);
+    put(40, sample_bytes);
+    const double seconds = pcm_wave_duration(wave, sample_bytes + sizeof(wave));
+    CHECK(near((float)seconds, 10.847846f, .000001f));
+    CHECK(pcm_wave_duration({wave, 40}, sample_bytes + sizeof(wave)) == 0);
+    CHECK(pcm_wave_duration(wave, sample_bytes + sizeof(wave) - 1) == 0);
+    wave[20] = 3; // float/unsupported format
+    CHECK(pcm_wave_duration(wave, sample_bytes + sizeof(wave)) == 0);
+    wave[20] = 1;
+    wave[32] = 3; // inconsistent block align
+    CHECK(pcm_wave_duration(wave, sample_bytes + sizeof(wave)) == 0);
+    wave[32] = 4;
+    put(40, sample_bytes + 1); // exceeds RIFF extent/misaligned
+    CHECK(pcm_wave_duration(wave, sample_bytes + sizeof(wave)) == 0);
+
+    // Successful custom cue can hold the next queue item through the quiet
+    // tail without extending any visible banner phase. The next normal toast
+    // returns to 10.5 seconds and an invalid duration cannot extend it.
+    Playback player;
+    int popped = 0;
+    auto pop = [&] { ++popped; return true; };
+    CHECK(player.advance(0., true, pop) && popped == 1);
+    player.hold_for_audio(seconds);
+    CHECK(motion(10.5).opacity == 0.f && player.active());
+    CHECK(!player.advance(10.5, true, pop) && popped == 1);
+    CHECK(!player.advance(10.9, true, pop) && popped == 1);
+    CHECK(player.advance(10.95, true, pop) && popped == 2);
+    player.hold_for_audio(NAN);
+    player.hold_for_audio(30.01);
+    player.hold_for_audio(1.);
+    CHECK(player.advance(21.46, true, pop) && popped == 3);
+    CHECK(!player.advance(31.97, false, pop) && !player.needs_draw(false));
+}
+
 void test_overlay() {
     test_achievement_banner();
     test_optional_toast_art();
+    test_achievement_sound();
     // Ring basics: intervals and counts at a steady 100 fps (10 ms).
     {
         OverlayFrames f;
