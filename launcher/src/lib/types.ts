@@ -3,7 +3,7 @@ export type Upscaler = "auto" | "fsr" | "dlss";
 export type LogLevel = "trace" | "debug" | "info" | "warn" | "error";
 export type TriState = "inherit" | "on" | "off";
 export type ShaderBackend = "inherit" | "dxil" | "hlsl";
-/** Native anchor order, not the presentation order in the 3×2 screen diagram. */
+/** Native anchor values; keep these in sync with the runtime. */
 export const ACHIEVEMENT_TOAST_POSITIONS = [0, 1, 2, 3, 4, 5] as const;
 export type AchievementToastPosition = typeof ACHIEVEMENT_TOAST_POSITIONS[number];
 

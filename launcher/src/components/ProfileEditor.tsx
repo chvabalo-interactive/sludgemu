@@ -1,8 +1,7 @@
 import { useId, type ReactNode } from "react";
-import { OUTPUT_HEIGHTS, UPSCALE_MODES, type GameProfile, type Profile } from "@/lib/types";
+import { OUTPUT_HEIGHTS, UPSCALE_MODES, type AchievementToastPosition, type GameProfile, type Profile } from "@/lib/types";
 import { LIMITS, validateProfile } from "@/lib/args";
 import { SettingsGroup } from "@/components/SettingsLayout";
-import { AchievementToastPositionPicker } from "@/components/AchievementToastPositionPicker";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import {
@@ -342,11 +341,23 @@ export function ProfileEditor({ value, onChange, variant = "full", global = fals
                 description="Choose where achievement banners appear on screen. Game default lets the title choose, normally bottom center."
                 error={fieldError(/achievement toast position/i)}
               >
-                <AchievementToastPositionPicker
-                  value={value.achievementToastPosition ?? null}
-                  invalid={Boolean(fieldError(/achievement toast position/i))}
-                  onChange={achievementToastPosition => onChange({ ...value, achievementToastPosition })}
-                />
+                <Select
+                  value={value.achievementToastPosition == null ? "default" : String(value.achievementToastPosition)}
+                  onValueChange={(v) => onChange({ ...value, achievementToastPosition: v === "default" ? null : Number(v) as AchievementToastPosition })}
+                >
+                  <SelectTrigger aria-label="Achievement toast position" aria-invalid={Boolean(fieldError(/achievement toast position/i))}>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="default">Game default</SelectItem>
+                    <SelectItem value="4">Top left</SelectItem>
+                    <SelectItem value="3">Top center</SelectItem>
+                    <SelectItem value="5">Top right</SelectItem>
+                    <SelectItem value="1">Bottom left</SelectItem>
+                    <SelectItem value="0">Bottom center</SelectItem>
+                    <SelectItem value="2">Bottom right</SelectItem>
+                  </SelectContent>
+                </Select>
               </UserRow>
             ) : null}
             </SettingsGroup>
