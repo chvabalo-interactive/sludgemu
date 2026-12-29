@@ -22,7 +22,8 @@ describe("playMode", () => {
 describe("profileNotice", () => {
   it("explains a failed restore of a signed-in profile", () => {
     const text = profileNotice(false, failed, failed.error);
-    expect(text).toContain("Player");
+    expect(text).toContain("Your account"); // not the real name of the Microsoft account
+    expect(text).not.toContain("Player");
     expect(text).toContain("network unreachable");
     expect(text).toContain("offline saves");
   });

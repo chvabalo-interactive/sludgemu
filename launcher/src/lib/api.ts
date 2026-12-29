@@ -44,6 +44,18 @@ export function getAchievements(id: string): Promise<AchievementList> {
   return call("get_achievements", { id }) as Promise<AchievementList>;
 }
 
+export interface FriendList {
+  /** False without a connected Xbox profile. */
+  connected: boolean;
+  columns: { name: string; percent: boolean }[];
+  /** One value per column; null where Xbox has none. */
+  players: { name: string; you: boolean; minutes: number | null; values: (number | null)[] }[];
+}
+
+export function getFriends(id: string): Promise<FriendList> {
+  return call("get_friends", { id }) as Promise<FriendList>;
+}
+
 export function getState(): Promise<LauncherState> {
   return call("get_state") as Promise<LauncherState>;
 }

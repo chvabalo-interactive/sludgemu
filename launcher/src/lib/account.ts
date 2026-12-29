@@ -17,5 +17,5 @@ export function playMode(offline: boolean, profile: AccountProfile | null): "pro
  */
 export function profileNotice(offline: boolean, profile: AccountProfile | null, error: string): string {
   if (offline || !profile?.name || profile.ready) return "";
-  return `${profile.name} is not verified${error ? ` (${error})` : ""}: Play uses offline saves until you refresh it in Accounts.`;
+  return `${profile.tag || "Your account"} is not verified${error ? ` (${error})` : ""}: Play uses offline saves until you refresh it in Accounts.`;
 }

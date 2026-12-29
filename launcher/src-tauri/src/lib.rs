@@ -1,5 +1,6 @@
 mod account;
 mod achievements;
+mod friends;
 mod artwork;
 mod config;
 mod diag;
@@ -227,6 +228,17 @@ async fn get_achievements(app: tauri::AppHandle, id: String) -> Result<serde_jso
 }
 
 #[tauri::command]
+async fn get_friends(app: tauri::AppHandle, id: String) -> Result<serde_json::Value, String> {
+    validate_id(&id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let title_id = config::with_config(&app, false, |cfg| Ok(find_title(cfg, &id)?.title_id.clone()))?;
+        friends::list(&title_id)
+    })
+    .await
+    .map_err(|_| "Friends lookup failed.")?
+}
+
+#[tauri::command]
 async fn get_artwork(
     app: tauri::AppHandle,
     id: String,
@@ -306,6 +318,7 @@ pub fn run() {
             open_dlss_terms,
             launch_title,
             get_achievements,
+            get_friends,
             session::get_session,
             session::dismiss_session,
             get_artwork,

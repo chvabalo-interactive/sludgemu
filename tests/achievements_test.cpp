@@ -127,7 +127,14 @@ int main() {
     CHECK(!xbl_page(page, incomplete, token) && incomplete.empty());
     page["achievements"] = nullptr;
     CHECK(!xbl_page(page, incomplete, token));
+    // A title without achievements has an empty catalog, but an empty page of a longer list is an error.
     Json imported;
+    page["achievements"] = Json::array();
+    CHECK(!xbl_page(page, incomplete, token));
+    page["pagingInfo"]["totalRecords"] = 0;
+    CHECK(!xbl_page(page, pages, token));
+    CHECK(xbl_page(page, incomplete, token) && xbl_catalog(42, incomplete, imported) &&
+          imported["achievements"].empty());
     const std::string url = "https://images-eds-ssl.xboxlive.com/image?asset=2";
     CHECK(!xbl_icon_url("https://images-eds-ssl.xboxlive.com.example.org/icon"));
     CHECK(!xbl_icon_url(url + "\r\nInjected: value"));

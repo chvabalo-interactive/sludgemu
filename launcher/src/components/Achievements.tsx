@@ -16,6 +16,7 @@ import { getAchievements } from "@/lib/api";
 import type { AchievementItem, AchievementList } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
+import { FriendsTable } from "@/components/Friends";
 import {
   Dialog,
   DialogClose,
@@ -188,12 +189,17 @@ export function AchievementsDialog({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [reload, setReload] = useState(0);
+  const [friends, setFriends] = useState(false);
+  // Counts requests, so 0 is a tab that was never opened: nothing is fetched for it.
+  const [friendsReload, setFriendsReload] = useState(0);
   const [status, setStatus] = useState<StatusFilter>("all");
   const [medal, setMedal] = useState<MedalFilter>("all");
 
   useEffect(() => {
     setStatus("all");
     setMedal("all");
+    setFriends(false);
+    setFriendsReload(0);
     setError(null);
     setList(null);
     setLoading(false);
@@ -233,7 +239,7 @@ export function AchievementsDialog({
     return medal === "all" || item.medal === medal;
   });
   const warning = list && catalogWarning(list.source);
-  const refresh = () => setReload((count) => count + 1);
+  const refresh = () => (friends ? setFriendsReload : setReload)((count) => count + 1);
 
   return (
     <Dialog open={title !== null} onOpenChange={(open) => !open && onClose()}>
@@ -250,12 +256,12 @@ export function AchievementsDialog({
             variant="ghost"
             size="sm"
             className="shrink-0"
-            disabled={loading || !titleId}
-            aria-label="Refresh achievements"
-            title="Refresh achievements"
+            disabled={(!friends && loading) || !titleId}
+            aria-label={friends ? "Refresh friends" : "Refresh achievements"}
+            title={friends ? "Refresh friends" : "Refresh achievements"}
             onClick={refresh}
           >
-            {loading ? <LoaderCircle className="animate-spin" /> : <RefreshCw />}
+            {!friends && loading ? <LoaderCircle className="animate-spin" /> : <RefreshCw />}
             Refresh
           </Button>
           <DialogClose asChild>
@@ -265,7 +271,26 @@ export function AchievementsDialog({
           </DialogClose>
         </div>
 
-        <div className="flex min-h-0 flex-1 flex-col justify-center">
+        <div className="flex shrink-0 gap-1 border-b border-white/10 px-5 py-2" role="group" aria-label="View">
+          <FilterPill active={!friends} onClick={() => setFriends(false)}>Achievements</FilterPill>
+          <FilterPill
+            active={friends}
+            onClick={() => {
+              setFriends(true);
+              setFriendsReload((count) => count || 1);
+            }}
+          >
+            Friends
+          </FilterPill>
+        </div>
+
+        {titleId && friendsReload > 0 ? (
+          <div hidden={!friends} className="flex min-h-0 flex-1 flex-col">
+            <FriendsTable titleId={titleId} reload={friendsReload} />
+          </div>
+        ) : null}
+
+        <div hidden={friends} className="flex min-h-0 flex-1 flex-col justify-center">
           {error ? (
             <div className="flex flex-col items-center gap-1.5 py-10 text-center">
               <AlertTriangle className="size-8 text-destructive" aria-hidden="true" />

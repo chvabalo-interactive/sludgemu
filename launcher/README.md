@@ -19,6 +19,10 @@ Select a game and click **Achievements** beside Play to see local unlocks
 and Gamerscore, even when the game isn't running. The launcher and overlay
 share the same [offline catalog and progress](../docs/OVERLAY.md#local-achievements).
 
+**Friends**, in the same window, lists the hours and headline stats your Xbox
+friends have in the game. Opening it asks Xbox Live for your friends list and
+their stats; nothing is sent about your play, and nothing is stored.
+
 ## Accounts
 
 Open **Accounts → Sign in with Microsoft** and finish in the system browser.

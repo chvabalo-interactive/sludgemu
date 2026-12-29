@@ -24,7 +24,7 @@ pub struct Profile {
     error: String,
     #[serde(skip_serializing)]
     snapshot: String,
-    // An Xbox Live user token, passed only to the runtime for achievement lookups.
+    // An Xbox Live user token, for achievement lookups by the runtime and friends lookups here.
     #[serde(skip_serializing)]
     authorization: String,
     #[serde(skip_deserializing)]
