@@ -1,5 +1,5 @@
-/* Achievements use the launcher's open hierarchy and a contained image list.
-   Art remains decorative; selecting a row reveals a larger view in the same modal. */
+/* Artwork-led gallery: one noninteractive card per achievement, with intact art
+   and the complete achievement information below it. */
 .achievements-dialog {
   background-image: linear-gradient(150deg, #274548c9, #122529 70%);
 }
@@ -73,51 +73,61 @@
   border-color: #fda47f4d;
   color: var(--color-primary);
 }
-.achievements-dialog .achievement-list {
+.achievements-dialog .achievement-gallery {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-content: start;
+  align-items: stretch;
+  gap: 14px;
   scrollbar-gutter: stable;
   padding-inline-end: 10px;
 }
-.achievement-row + .achievement-row {
-  border-top: 1px solid #688e8938;
-}
-.achievement-row-button {
-  position: relative;
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  border-radius: 9px;
-  padding: 10px 8px;
-  min-height: 0;
-  cursor: pointer;
-  transition: background-color 140ms var(--launcher-ease);
-}
-.achievement-row-button:hover {
-  background-color: #3357525c;
-}
-.achievement-row-button:focus-visible {
+.achievement-gallery:focus-visible {
   outline: 2px solid var(--color-ring);
   outline-offset: -2px;
-  background-color: #33575240;
 }
-.achievement-row-earned {
-  background-image: linear-gradient(90deg, #fda47f0a, transparent 70%);
+.achievement-gallery-card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid #60898450;
+  border-radius: 12px;
+  background: linear-gradient(155deg, #27494b5c, #1831368f);
 }
-.achievement-art {
+.achievement-gallery-earned {
+  border-color: #d6a18065;
+}
+.achievement-gallery-art {
   display: grid;
   place-items: center;
-  width: 144px;
+  width: 100%;
   aspect-ratio: 16 / 9;
   flex: none;
   overflow: hidden;
-  border: 1px solid #628e8873;
-  border-radius: 8px;
+  border-bottom: 1px solid #628e8850;
   background:
     radial-gradient(ellipse at 30% 10%, #446b6750, transparent 80%),
     #10292c;
 }
-.achievement-art img {
+.achievement-gallery-art img {
   min-width: 0;
   min-height: 0;
+}
+.achievement-gallery-body {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-width: 0;
+  gap: 6px;
+  padding: 11px 12px 12px;
+}
+.achievement-gallery-status {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: auto;
+  padding-top: 2px;
 }
 .achievement-score {
   color: var(--color-foreground);
@@ -126,38 +136,20 @@
   padding: 2px 7px;
   background: #173337;
 }
-.achievement-row-earned .achievement-score {
+.achievement-gallery-earned .achievement-score {
   border-color: #fda47f40;
 }
-.achievement-row-arrow {
-  opacity: .8;
+/* At the supported short window, preserve the entire artwork within a shallower
+   matte so both cards still fit without hiding their information. */
+@media (max-height: 680px) {
+  .achievement-gallery-art { max-height: 192px; }
+  .achievement-gallery-body { gap: 5px; padding-block: 9px; }
 }
-.achievement-row-button:hover .achievement-row-arrow,
-.achievement-row-button:focus-visible .achievement-row-arrow {
-  color: var(--color-primary);
-}
-.achievement-score-large {
-  font-size: 20px;
-  line-height: 28px;
-  padding: 4px 11px;
-}
-.achievement-detail .achievement-art-hero {
-  width: 100%;
-  aspect-ratio: 16 / 9;
-  max-height: clamp(160px, calc(100dvh - 350px), 420px);
-  margin-top: 16px;
-  border-color: #7d999675;
-  border-radius: 12px;
-  background:
-    radial-gradient(ellipse at 50% 30%, #42635f68, transparent 75%),
-    #102629;
-}
-@media (max-width: 1100px) {
-  .achievement-art:not(.achievement-art-hero) { width: 128px; }
-  .achievement-row-button { gap: 12px; padding-block: 9px; }
+@media (max-width: 760px) {
+  .achievements-dialog .achievement-gallery { grid-template-columns: minmax(0, 1fr); }
 }
 /* The dialog already animates in; do not animate every remounted filtered row. */
 .achievements-dialog .achievement-list > li { animation: none; }
 @media (prefers-reduced-motion: reduce) {
-  .achievement-tab, .achievement-filter, .achievement-row-button { transition: none; }
+  .achievement-tab, .achievement-filter { transition: none; }
 }
