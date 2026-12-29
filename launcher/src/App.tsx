@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   CircleUserRound,
   Check,
@@ -85,6 +85,8 @@ export function App() {
   const [removeTarget, setRemoveTarget] = useState<TitleEntry | null>(null);
   const [removeReturn, setRemoveReturn] = useState<GameModal | null>(null);
   const [formDirty, setFormDirty] = useState(false);
+  const [savingDefaults, setSavingDefaults] = useState(false);
+  const defaultsWritePending = useRef(false);
   const account = useAccount(state?.offlineSaves);
   const dlss = useDlssSetup(tab === "settings" && state !== null);
   const [hasNativeXbox, setHasNativeXbox] = useState(false);
@@ -219,12 +221,6 @@ export function App() {
     setResumeSaves(null);
   };
 
-  const refreshState = async () => {
-    const loaded = await getState();
-    setState(loaded);
-    return loaded;
-  };
-
   const handleAdd = async (kind: "exe" | "folder") => {
     setAdding(true);
     setShowAdd(false);
@@ -281,12 +277,24 @@ export function App() {
     }
   };
 
-  const handleSaveDefaults = async (draft: Profile, hotkeys: Hotkeys) => {
+  const handleSaveDefaults = async (draft: Profile, hotkeys: Hotkeys): Promise<{ defaults: Profile; hotkeys: Hotkeys } | null> => {
+    if (defaultsWritePending.current) return null;
+    defaultsWritePending.current = true;
+    setSavingDefaults(true);
     try {
       await saveDefaults(draft, hotkeys);
-      await refreshState();
+      // Native settings may normalize a saved preference. Read them back, but
+      // don't overwrite a concurrently added game or changed profile.
+      const loaded = await getState();
+      const saved = { defaults: loaded.defaults, hotkeys: loaded.hotkeys };
+      setState(current => current ? { ...current, ...saved } : loaded);
+      return saved;
     } catch (e) {
       setErrorDialog(errorText(e));
+      return null;
+    } finally {
+      defaultsWritePending.current = false;
+      setSavingDefaults(false);
     }
   };
 
@@ -345,8 +353,13 @@ export function App() {
     setGameModal(null);
     try {
       await removeTitle(target.id);
-      await refreshState();
-      if (editorId === target.id) setRoute(libraryRoute);
+      setState(current => {
+        if (!current) return current;
+        const profiles = { ...current.profiles };
+        delete profiles[target.id];
+        return { ...current, titles: current.titles.filter(t => t.id !== target.id), profiles };
+      });
+      setRoute(current => current.editorId === target.id ? libraryRoute : current);
     } catch (e) {
       setErrorDialog(errorText(e));
     }
@@ -554,6 +567,7 @@ export function App() {
                   defaults={state.defaults}
                   hotkeys={state.hotkeys}
                   onSave={handleSaveDefaults}
+                  saving={savingDefaults}
                   onDirtyChange={setFormDirty}
                   onError={setErrorDialog}
                   dlss={dlss}

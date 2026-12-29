@@ -83,9 +83,10 @@ export function SettingsGroup({
 
 /** Always outside the scroll container; actions never disappear off screen. */
 export function SettingsFooter({
-  dirty, error, onFix, onRevert, onSave, saveLabel = "Save settings", trailing, help,
+  dirty, error, onFix, onRevert, onSave, saveLabel = "Save settings", trailing, help, saving = false,
 }: {
   dirty: boolean;
+  saving?: boolean;
   error: string | null;
   onFix?: () => void;
   onRevert: () => void;
@@ -109,18 +110,18 @@ export function SettingsFooter({
               </div>
             ) : (
               <div role="status" className={dirty ? "text-foreground" : "text-muted-foreground"}>
-                {dirty ? "Unsaved changes" : "No unsaved changes"}
+                {saving ? "Saving changes…" : dirty ? "Unsaved changes" : "No unsaved changes"}
               </div>
             )}
             {help && !error ? <p className="text-muted-foreground">{help}</p> : null}
           </div>
         </div>
         <div className="flex shrink-0 items-center gap-2">
-          <Button size="default" className="h-10" variant="ghost" disabled={!dirty} onClick={onRevert}>
+          <Button size="default" className="h-10" variant="ghost" disabled={saving || !dirty} onClick={onRevert}>
             <RotateCcw /> Revert
           </Button>
-          <Button size="default" className="h-10 disabled:bg-secondary disabled:text-muted-foreground disabled:opacity-70" disabled={!dirty || error !== null} onClick={onSave}>
-            <Save /> {saveLabel}
+          <Button size="default" className="h-10 disabled:bg-secondary disabled:text-muted-foreground disabled:opacity-70" disabled={saving || !dirty || error !== null} onClick={onSave}>
+            <Save /> {saving ? "Saving…" : saveLabel}
           </Button>
           {trailing}
         </div>

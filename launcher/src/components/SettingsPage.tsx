@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Check, Download, FolderOpen, LoaderCircle, Trash2 } from "lucide-react";
 import type { Hotkeys, Profile } from "@/lib/types";
 import { validateHotkeys, validateProfile } from "@/lib/args";
@@ -14,6 +14,7 @@ import { Button } from "@/components/ui/button";
 import { ProfileEditor, UserRow } from "@/components/ProfileEditor";
 import { SettingsFooter, SettingsGroup, SettingsLayout, type SettingsArea } from "@/components/SettingsLayout";
 import { settingsAreaForError } from "@/lib/settings-model";
+import { reconcileDraft } from "@/lib/settings-draft";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { HotkeySettings } from "@/components/HotkeySettings";
 
@@ -161,7 +162,8 @@ function DlssSettings({
 interface SettingsPageProps {
   defaults: Profile;
   hotkeys: Hotkeys;
-  onSave: (draft: Profile, shortcuts: Hotkeys) => void;
+  onSave: (draft: Profile, shortcuts: Hotkeys) => Promise<{ defaults: Profile; hotkeys: Hotkeys } | null>;
+  saving: boolean;
   onDirtyChange: (dirty: boolean) => void;
   onError: (message: string) => void;
   dlss: DlssSetup;
@@ -172,6 +174,7 @@ export function SettingsPage({
   defaults,
   hotkeys,
   onSave,
+  saving,
   onDirtyChange,
   onError,
   dlss,
@@ -182,14 +185,37 @@ export function SettingsPage({
   const [clearing, setClearing] = useState(false);
   const [cacheMsg, setCacheMsg] = useState<string | null>(null);
   const [shortcuts, setShortcuts] = useState(hotkeys);
+  const acknowledged = useRef({ defaults, hotkeys });
+  const [pendingSnapshot, setPendingSnapshot] = useState<{ defaults: Profile; hotkeys: Hotkeys } | null>(null);
   const dirty = !sameProfile(draft, defaults) ||
     shortcuts.overlay !== hotkeys.overlay || shortcuts.settings !== hotkeys.settings;
   const validationError = validateHotkeys(shortcuts) ?? validateProfile(draft);
 
   useEffect(() => {
-    setDraft(defaults);
-    setShortcuts(hotkeys);
-  }, [defaults, hotkeys]);
+    // The local save continuation reconciles against its submitted snapshot,
+    // not the old persisted baseline. Unrelated refreshes may update pristine fields.
+    if (pendingSnapshot) return;
+    const previous = acknowledged.current;
+    acknowledged.current = { defaults, hotkeys };
+    setDraft(current => reconcileDraft(current, previous.defaults, defaults));
+    setShortcuts(current => reconcileDraft(current, previous.hotkeys, hotkeys));
+  }, [defaults, hotkeys, pendingSnapshot]);
+
+  const commitDraft = async () => {
+    if (saving || pendingSnapshot) return;
+    const submitted = { defaults: draft, hotkeys: shortcuts };
+    setPendingSnapshot(submitted);
+    try {
+      const saved = await onSave(submitted.defaults, submitted.hotkeys);
+      if (saved) {
+        acknowledged.current = saved;
+        setDraft(current => reconcileDraft(current, submitted.defaults, saved.defaults));
+        setShortcuts(current => reconcileDraft(current, submitted.hotkeys, saved.hotkeys));
+      }
+    } finally {
+      setPendingSnapshot(null);
+    }
+  };
 
   useEffect(() => {
     onDirtyChange(dirty);
@@ -223,10 +249,11 @@ export function SettingsPage({
       footer={
         <SettingsFooter
           dirty={dirty}
+          saving={saving || pendingSnapshot !== null}
           error={validationError}
           onFix={invalidArea ? review : undefined}
           onRevert={() => { setDraft(defaults); setShortcuts(hotkeys); }}
-          onSave={() => onSave(draft, shortcuts)}
+          onSave={() => void commitDraft()}
         />
       }
     >
