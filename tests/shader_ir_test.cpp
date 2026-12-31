@@ -1854,6 +1854,12 @@ static void test_cfg_cleanup() {
     ir_set_wave_lanes(m, 32);
     CHECK(ir_icmp(m, IR_ICMP_EQ, ir_binop(m, IR_ADD, lane, i32c(33)), i32c(0)) == ir_const_bool(m, false));
     CHECK(ir_icmp(m, IR_ICMP_ULT, lane, i32c(32)) == ir_const_bool(m, true));
+    IrVal row = ir_binop(m, IR_LSHR, lane, i32c(3));
+    CHECK(ir_binop(m, IR_LSHR, upper, i32c(3)) == ir_binop(m, IR_ADD, row, i32c(4)));
+    CHECK(ir_binop(m, IR_LSHR, ir_binop(m, IR_ADD, lane, i32c(33)), i32c(3)) !=
+          ir_binop(m, IR_ADD, row, i32c(4)));
+    CHECK(ir_binop(m, IR_LSHR, ir_binop(m, IR_ADD, lane, i32c(0xfffffff8u)), i32c(3)) !=
+          ir_binop(m, IR_ADD, row, i32c(0x1fffffffu)));
     CHECK(ir_icmp(m, IR_ICMP_UGT, ir_binop(m, IR_SHL, ir_binop(m, IR_ADD, lane, i32c(32)), i32c(1)), i32c(63)) ==
           ir_const_bool(m, true));
     CHECK(ir_icmp(m, IR_ICMP_SLT, ir_binop(m, IR_AND, x, i32c(15)), i32c(16)) == ir_const_bool(m, true));

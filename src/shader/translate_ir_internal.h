@@ -228,6 +228,7 @@ struct IrTranslator {
     bool element_forced;
     bool element_integer;
     bool element_float3; // in a typed buffer region's arm for SHADOW_ELEMENT_FLOAT3 views
+    IrVal element_header; // original aligned descriptor shared by a typed store run, or IR_NONE
     TagState element_tags;
     // Flat programs (see emit_flat): whether this is one, and its state where the block being emitted
     // starts: `flat_live`, control reached it in order; `flat_pc`, the reverse postorder place a jump over

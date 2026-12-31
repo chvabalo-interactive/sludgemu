@@ -179,6 +179,18 @@ static IrVal scalar_load_view(IrTranslator& x, u32 reg) {
     return ti_heap_handle(x, viewed_slot(x, reg), raw_shape(false), false, SHADER_READ_VIEW_OFFSET);
 }
 
+// One aligned shadow read for the kind and guest address (and count for indexed
+// accesses). Check the SSA addresses too: moves can shuffle fields within a slot.
+// Out-of-range aligned slots read the zero header of the null slot.
+static IrVal buffer_header(IrTranslator& x, u32 rsrc) {
+    const IrVal* words = x.bounds_words[(rsrc & 127) / 4];
+    if (words[0] != ti_sgpr(x, rsrc) || words[1] != ti_sgpr(x, rsrc + 1) ||
+        words[2] != ti_sgpr(x, rsrc + 2))
+        return IR_NONE;
+    IrVal at = x.mul(descriptor_slot(x, rsrc), x.k(SHADER_SHADOW_RECORD_BYTES));
+    return ti_shadow_raw_load(x, at, 15);
+}
+
 // The shadow's kind dword of the slot of the loaded descriptor in `reg`: the desktop view's kind and bias. A
 // uniform read, invariant (one per descriptor where its uses are dominated). Found from the slot's index,
 // which the descriptor's handle takes too (the same value, numbered once).
@@ -324,8 +336,8 @@ static IrVal eager_table_dword(IrTranslator& x, IrVal handle, IrVal offset) {
 // Notes a store or atomic of `bytes` bytes (1 to 16) at title GPU address (lo, hi), in the lanes of `exec` (EXEC
 // as the write saw it, taken before the write's own guard), where its
 // page is eager (SHADER_EAGER_OFFSET): ORs its dwords into the slot's bits and its 4 KiB into the slot's
-// summary. The two table reads run in every lane (the granule's entry, then the page's, through block 0 where
-// the granule has none, which reads 0); only lanes writing an eager page reach the atomics.
+// summary. Block zero is permanently empty. Skip its dependent page lookup;
+// lanes with a real block but no matching page join at the same exit.
 static void mark_eager(IrTranslator& x, IrVal lo, IrVal hi, IrVal bytes, IrVal exec) {
     u64 c = 0;
     if (ir_const_value(x.m, exec, &c) && !c)
@@ -335,6 +347,7 @@ static void mark_eager(IrTranslator& x, IrVal lo, IrVal hi, IrVal bytes, IrVal e
     IrVal granule = x.sel(x.icmp(IR_ICMP_ULT, hi, x.k(SHADER_DIRECTORY_GRANULES / 2)),
                           x.bor(x.shli(hi, 1), x.lshri(lo, 31)), x.k(SHADER_DIRECTORY_GRANULES));
     IrVal block = eager_table_dword(x, handle, x.add(x.k(SHADER_EAGER_GRANULES_OFFSET), x.shli(granule, 2)));
+    ti_begin_guard(x, x.ne(block, x.k(0)));
     IrVal entry_at = x.add(x.add(x.k(SHADER_EAGER_BLOCKS_OFFSET), x.mul(block, x.k(SHADER_DIRECTORY_BLOCK_BYTES))),
                            x.band(x.lshri(lo, 14), x.k(0x1FFFCu)));
     IrVal entry = eager_table_dword(x, handle, entry_at);
@@ -342,7 +355,10 @@ static void mark_eager(IrTranslator& x, IrVal lo, IrVal hi, IrVal bytes, IrVal e
     IrVal pred = ir_write_predicate(x.m);
     if (pred != IR_NONE)
         cond = x.land(cond, pred);
-    ti_begin_guard(x, cond);
+    IrBlock mark = ir_block(x.m);
+    ir_cbr(x.m, cond, mark, x.guard_join);
+    ir_seal(x.m, mark);
+    ir_set_block(x.m, mark);
     IrVal slot = x.sub(entry, x.k(1));
     IrVal in_page = x.band(lo, x.k(0xFFFFu));
     IrVal first = x.lshri(in_page, 2);
@@ -653,9 +669,14 @@ static void emit_element_run(IrTranslator& x, u32 reg, u32 first, u32 end) {
         return;
     }
     ti_flush_lazy_vgprs(x);
+    // The run cannot overwrite the descriptor. Share its original base and
+    // stride across all store formats, including their eager-page bookkeeping.
+    if (first_write_site != ~0u && descriptor_origin(t, reg, 4, HEAP_RESOURCES, 0) == ORIGIN_HEAP)
+        x.element_header = buffer_header(x, reg);
+    IrVal kind = x.element_header ? ir_extract(x.m, x.element_header, 0) : shadow_kind_dword(x, reg);
     if (first_write_site != ~0u)
-        note_read_only_store(x, reg, first_write_site, true);
-    IrVal element = shadow_element(x, reg);
+        note_read_only_store(x, reg, first_write_site, true, kind);
+    IrVal element = x.band(x.lshri(kind, SHADER_SHADOW_ELEMENT_SHIFT), x.k(SHADER_SHADOW_ELEMENT_MASK));
     if (x.flat && buffers && end == first + 1 && t.lanes == 1 && !is_store(t.program.insts[first].op)) {
         emit_branchless_load(x, first, element);
         return;
@@ -701,6 +722,7 @@ static void emit_element_run(IrTranslator& x, u32 reg, u32 first, u32 end) {
         ir_br(x.m, join);
     }
     x.element_write_miss_noted = prev_noted;
+    x.element_header = IR_NONE;
     x.element_float3 = false;
     x.element_forced = false;
     ir_seal(x.m, join);
@@ -2170,18 +2192,6 @@ IrVal ti_direct_read(IrTranslator& x) {
     return value;
 }
 
-// One aligned shadow read for the kind and guest address (and count for indexed
-// accesses). Check the SSA addresses too: moves can shuffle fields within a slot.
-// Out-of-range aligned slots read the zero header of the null slot.
-static IrVal buffer_header(IrTranslator& x, u32 rsrc) {
-    const IrVal* words = x.bounds_words[(rsrc & 127) / 4];
-    if (words[0] != ti_sgpr(x, rsrc) || words[1] != ti_sgpr(x, rsrc + 1) ||
-        words[2] != ti_sgpr(x, rsrc + 2))
-        return IR_NONE;
-    IrVal at = x.mul(descriptor_slot(x, rsrc), x.k(SHADER_SHADOW_RECORD_BYTES));
-    return ti_shadow_raw_load(x, at, 15);
-}
-
 // The byte offset of an indexed access through the heap buffer descriptor in `rsrc` (index * stride +
 // offset), checked against the console's bounds as emit_directory_buffer checks them: out of range, an
 // offset past every desktop view (SHADER_RAW_VIEW_OFFSET_LIMIT), so loads read 0 and stores and atomics
@@ -2391,7 +2401,9 @@ static bool emit_buffer(IrTranslator& x, const RdnaInst& in) {
                 return false;
             }
             // An element: the descriptor's stride (its size), 4 bytes where a program left it 0.
-            IrVal element = x.band(x.lshri(ti_sgpr_data(x, rsrc + 1), 16), x.k(0x3FFFu));
+            header = x.element_header;
+            IrVal d1 = header ? ir_extract(x.m, header, 2) : ti_sgpr_data(x, rsrc + 1);
+            IrVal element = x.band(x.lshri(d1, 16), x.k(0x3FFFu));
             written_bytes = x.umin(x.sel(x.eq(element, x.k(0)), x.k(4), element), x.k(16));
             written_at = x.mul(index, element);
         } else {

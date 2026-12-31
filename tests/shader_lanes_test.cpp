@@ -4082,7 +4082,7 @@ static ShaderInfo compute_info(u16 threads, u32 lds_bytes) {
 
 // Exercise marking by translated heap stores. Only the last store can dirty the second 4 KiB
 // part: a correct spill bitmap alone cannot make that part flush.
-static bool test_eager_store_gpu(GpuBench& b) {
+static bool test_eager_store_gpu(GpuBench& b, bool mapped) {
     constexpr u32 view_slot = SCALAR_SLOT + 3;
     constexpr u32 eager_slot = SHADER_EAGER_SLOTS - 2;
     constexpr u64 page = ((u64)SHADER_DIRECTORY_GRANULES << SHADER_DIRECTORY_GRANULE_SHIFT) -
@@ -4130,7 +4130,8 @@ static bool test_eager_store_gpu(GpuBench& b) {
         return false;
     }
     memset(p, 0, SHADER_MISS_BUFFER_BYTES);
-    p[SHADER_EAGER_GRANULES_OFFSET / 4 + (page >> SHADER_DIRECTORY_GRANULE_SHIFT)] = SHADER_EAGER_BLOCKS - 1;
+    if (mapped)
+        p[SHADER_EAGER_GRANULES_OFFSET / 4 + (page >> SHADER_DIRECTORY_GRANULE_SHIFT)] = SHADER_EAGER_BLOCKS - 1;
     p[SHADER_EAGER_SUMMARY_OFFSET / 4 - 1] = eager_slot + 1;
     seed->Unmap(0, nullptr);
     b.allocator->Reset();
@@ -4169,7 +4170,7 @@ static bool test_eager_store_gpu(GpuBench& b) {
     if (!bench_finish(b) || FAILED(b.readback->Map(0, &range, (void**)&p)))
         return false;
 
-    constexpr u32 expected_summary = (1u << 14) | (1u << 15);
+    const u32 expected_summary = mapped ? (1u << 14) | (1u << 15) : 0;
     if (p[0] || p[1] != expected_summary || p[2]) {
         printf("FAIL shader lanes: eager summaries {0x%x, 0x%x, 0x%x}, expected {0, 0x%x, 0}\n",
                p[0], p[1], p[2], expected_summary);
@@ -4177,6 +4178,8 @@ static bool test_eager_store_gpu(GpuBench& b) {
     }
     u32 bitmap[bits_bytes / 4] = {}; // previous slot's last word and next slot's first included
     for (u32 offset : offsets) {
+        if (!mapped)
+            break;
         for (u32 i = 0; i < 4; ++i) {
             u32 dword = (base + offset) / 4 + i;
             bitmap[1 + dword / 32] |= 1u << (dword % 32);
@@ -4645,7 +4648,8 @@ void test_shader_lanes() {
     }
 
     // The eager fixture seeds the miss buffer and a private heap view. Run it last.
-    CHECK(test_eager_store_gpu(b));
+    CHECK(test_eager_store_gpu(b, false));
+    CHECK(test_eager_store_gpu(b, true));
 
     const DxilTally& t = g_tally;
     printf("shader lanes: %u programs run on the GPU (waves of %u-%u lanes); DXIL path: %u run, %u match, "

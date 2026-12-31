@@ -1573,6 +1573,7 @@ static void test_write_miss_hoist_and_dedup(IrModule* ir, IrShaderDesc& desc, Tr
     CHECK(count(dump, "switch i32") == 1 && count(dump, "atomicCompareExchange") == 3 &&
           count(dump, "atomicBinOp") == 1 + 2 * 3 * 3 && count(dump, "waveIsFirstLane") == 0 &&
           out.uses_miss_record);
+    CHECK(count(dump, "i8 15, i32 4") == 1); // the same base and stride for every format arm
     check_dxil("write_miss_typed_run");
 
     // One typed store, unlike the two-store run, can share its immediately following

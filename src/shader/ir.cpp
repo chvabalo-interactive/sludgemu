@@ -1634,7 +1634,13 @@ static IrVal simplify_binop(IrModule* m, IrBinOp op, IrVal a, IrVal b, bool crea
                     c = const_bits(m, off);
                 }
             }
+            // Split waves use (lane + 32) >> s for the second tile row.
+            // Reuse lane >> s only when the offset is a whole number of
+            // rows and the lane addition cannot wrap.
             const Inst* sh = def_of(m, base);
+            if (c && !(c & ((1ull << y) - 1)) && m->lanes && c + m->lanes <= (1ull << 32) &&
+                sh && sh->opcode == IR_OP_DXOP && sh->aux == DXOP_WaveGetLaneIndex)
+                return build_binop(m, IR_ADD, build_binop(m, IR_LSHR, base, b), get_const(m, t, c >> y));
             if (sh && sh->opcode == IR_OP_BINOP && sh->sub == IR_SHL) {
                 IrVal i = m->operands.data[sh->args], shift = m->operands.data[sh->args + 1];
                 u64 lo, hi;
