@@ -152,6 +152,19 @@ static void test_folding() {
     CHECK(ir_binop(m, IR_SHL, i32c(0), x) == i32c(0));
     CHECK(ir_binop(m, IR_LSHR, i32c(0), x) == i32c(0));
     CHECK(ir_binop(m, IR_ASHR, i32c(0), x) == i32c(0));
+    // A materialized dynamic integer sum may be reused for a constant byte offset.
+    // Test both operand orientations, modular wrap, and leave the floating-point tree alone.
+    IrVal base_sum = ir_binop(m, IR_ADD, x, y);
+    const u32 offsets[] = {4u, 32u, 0x80000000u, 0xfffffffcu};
+    for (u32 off : offsets) {
+        IrVal x_off = ir_binop(m, IR_ADD, x, i32c(off));
+        IrVal shifted = ir_binop(m, IR_ADD, base_sum, i32c(off));
+        CHECK(ir_binop(m, IR_ADD, x_off, y) == shifted);
+        CHECK(ir_binop(m, IR_ADD, y, x_off) == shifted);
+    }
+    IrVal fx = ir_cast(m, IR_BITCAST, IR_F32, x), fy = ir_cast(m, IR_BITCAST, IR_F32, y);
+    IrVal fxy = ir_binop(m, IR_FADD, fx, fy), fx1 = ir_binop(m, IR_FADD, fx, one);
+    CHECK(ir_binop(m, IR_FADD, fx1, fy) != ir_binop(m, IR_FADD, fxy, one));
     // Bit counts of constants.
     CHECK(ir_dxop(m, DXOP_Countbits, IR_I32, &x, 1) != i32c(0));
     IrVal k0 = i32c(0), k6 = i32c(0x60), kall = i32c(0xFFFFFFFF);
@@ -1408,6 +1421,7 @@ static void ref_program(const Program& p, RefState& st) {
 
 // The IR interpreter, on the read interface. Stores go to `mem` (array 0) and `out` (array 1).
 struct InterpState {
+    u32 input_bits[2]; // raw float shader inputs for choice/bitcast tests
     u64* values;
     u32 mem[MEM_SIZE];
     u32 out[VAR_COUNT];
@@ -1544,6 +1558,11 @@ static u64 interp_inst(IrModule* m, InterpState& st, const IrInstView& in) {
     case IR_OP_DXOP:
         if (in.aux == DXOP_ThreadId)
             return st.values[0] >> (b * 16) & 0xFFFF; // inputs packed into the reserved slot
+        if (in.aux == DXOP_LoadInput && b < 2) return st.input_bits[b];
+        if (in.aux == DXOP_StoreOutput && b == 0) {
+            st.out[0] = (u32)interp_value(m, st, in.args[4]);
+            return 0;
+        }
         st.failed = true;
         return 0;
     case IR_OP_LOAD:
@@ -1751,6 +1770,43 @@ static void test_cfg_cleanup() {
           ir_const_bool(m, true));
     CHECK(ir_icmp(m, IR_ICMP_SLT, ir_binop(m, IR_AND, x, i32c(15)), i32c(16)) == ir_const_bool(m, true));
     CHECK(ir_icmp(m, IR_ICMP_ULT, lane, i32c(20)) != ir_const_bool(m, true)); // undecided
+    // Directory range proofs: only remove a page crossing if every possible lane stays in one interval.
+    IrVal lane_bytes = ir_binop(m, IR_SHL, lane, i32c(2));
+    IrVal page_local = ir_binop(m, IR_ADD, lane_bytes, i32c(0x80010400u));
+    CHECK(ir_binop(m, IR_LSHR, page_local, i32c(16)) == i32c(0x8001));
+    CHECK(ir_binop(m, IR_AND, page_local, i32c(0x80010000u)) == i32c(0x80010000u));
+    IrVal off = ir_binop(m, IR_AND, page_local, i32c(0xfffcu));
+    CHECK(ir_icmp(m, IR_ICMP_UGE, off, i32c(0x400)) == ir_const_bool(m, true));
+    CHECK(ir_icmp(m, IR_ICMP_ULE, off, i32c(0x47c)) == ir_const_bool(m, true));
+    IrVal edge = ir_binop(m, IR_ADD, lane_bytes, i32c(0x8001fff8u));
+    off = ir_binop(m, IR_AND, edge, i32c(0xfffcu));
+    u64 ignored;
+    CHECK(!ir_const_value(m, ir_icmp(m, IR_ICMP_UGE, off, i32c(0xfff4)), &ignored));
+    // Both endpoints of [0,31] masked by 0x12 are not enough to prove any interior bit constant.
+    IrVal mid = ir_binop(m, IR_AND, ir_binop(m, IR_ADD, lane, i32c(7)), i32c(0x12));
+    CHECK(!ir_const_value(m, ir_icmp(m, IR_ICMP_EQ, mid, i32c(0x12)), &ignored));
+    IrVal u32wrap = ir_binop(m, IR_ADD, lane_bytes, i32c(0xfffffff8u));
+    CHECK(!ir_const_value(m, ir_binop(m, IR_LSHR, u32wrap, i32c(16)), &ignored));
+    // Tile-byte arithmetic: retain the carry/wrap truncation unless the full shift-plus-offset fits.
+    IrVal perm = ir_binop(m, IR_OR, ir_binop(m, IR_SHL, ir_binop(m, IR_AND, lane, i32c(7)), i32c(2)),
+                          ir_binop(m, IR_LSHR, lane, i32c(3)));
+    CHECK(ir_icmp(m, IR_ICMP_ULT, perm, i32c(32)) == ir_const_bool(m, true));
+    IrVal base = ir_binop(m, IR_SHL, perm, i32c(2));
+    CHECK(ir_binop(m, IR_LSHR, ir_binop(m, IR_ADD, base, i32c(131)), i32c(2)) ==
+          ir_binop(m, IR_ADD, perm, i32c(32))); // unaligned offset: only its complete dwords contribute
+    CHECK(ir_binop(m, IR_LSHR, ir_binop(m, IR_ADD, base, i32c(0xffffffc0u)), i32c(2)) !=
+          ir_binop(m, IR_ADD, perm, i32c(0x3ffffff0u))); // wraps for half the lanes
+    // OR of the *endpoints* of two ranges is not a valid maximum: both <=8, but 7|8 is 15.
+    IrVal pair[] = {thread_id(m, 1), i32c(8)};
+    IrVal clipped1 = ir_dxop(m, DXOP_UMin, IR_I32, pair, 2);
+    pair[0] = thread_id(m, 2);
+    IrVal clipped2 = ir_dxop(m, DXOP_UMin, IR_I32, pair, 2);
+    const IrBinOp mix_ops[] = {IR_OR, IR_XOR};
+    for (IrBinOp op : mix_ops) {
+        IrVal mix = ir_binop(m, op, clipped1, clipped2);
+        CHECK(ir_icmp(m, IR_ICMP_ULE, mix, i32c(15)) == ir_const_bool(m, true));
+        CHECK(ir_icmp(m, IR_ICMP_ULE, mix, i32c(8)) != ir_const_bool(m, true));
+    }
     ir_set_wave_lanes(m, 0);
     // lshr (and x, -32), 5 is lshr x, 5.
     CHECK(ir_binop(m, IR_LSHR, ir_binop(m, IR_AND, x, i32c(0xFFFFFFE0)), i32c(5)) ==
@@ -2373,9 +2429,292 @@ static void test_speed() {
     measure_speed(0, 0xFA57C0DEull, "branchy");
 }
 
+static void test_private_lds() {
+    // All non-positive controls must retain the shared interlocked operation.
+    // 0: isolated; 1: other waves; 2: overlapping affine slot; 3: uniform alias;
+    // 4: unknown address; 5/6: true OOB / 32-bit wrap; 7: read before init;
+    // 8: cmpxchg observer; 9: duplicate barrier with an intervening uniform store.
+    IrModule* m = g_m;
+    for (u32 mode = 0; mode <= 10; mode++) {
+        begin(m);
+        ir_set_wave_lanes(m, 32);
+        if (mode != 1)
+            ir_set_single_wave_group(m, true); // reset must clear the prior certificate
+        IrArray a = ir_array(m, IR_ARRAY_GROUPSHARED, 128);
+        IrVal lane = ir_dxop(m, DXOP_WaveGetLaneIndex, IR_VOID, nullptr, 0);
+        IrVal i = ir_binop(m, IR_ADD, lane, i32c(mode == 5 ? 120 : mode == 6 ? ~3u : 32));
+        IrVal axis = i32c(1);
+        IrVal v = mode == 10 ? thread_id(m, 1) : ir_dxop(m, DXOP_GroupId, IR_VOID, &axis, 1);
+        IrVal first = mode == 7 ? ir_load(m, a, i) : i32c(0);
+        ir_store(m, a, i, v);
+        if (mode == 2)
+            ir_store(m, a, ir_binop(m, IR_ADD, lane, i32c(40)), i32c(5));
+        if (mode == 3)
+            ir_store(m, a, i32c(48), i32c(5));
+        if (mode == 4)
+            ir_store(m, a, v, i32c(5));
+        if (mode == 8)
+            ir_cmpxchg(m, a, i, i32c(2), i32c(7));
+        IrVal arg = i32c(9);
+        ir_dxop(m, DXOP_Barrier, IR_VOID, &arg, 1);
+        IrVal old = ir_atomic(m, IR_ATOMIC_SMIN, a, i, i32c(9));
+        if (mode == 9)
+            ir_store(m, a, i32c(126), i32c(11));
+        ir_dxop(m, DXOP_Barrier, IR_VOID, &arg, 1);
+        IrVal after = ir_load(m, a, i);
+        ir_store(m, a, i32c(127), ir_binop(m, IR_XOR, ir_binop(m, IR_XOR, first, old), after));
+        ir_ret(m);
+        ir_optimize(m);
+        CHECK(verifies(m));
+        CHECK(count_opcode(m, IR_OP_ATOMIC) == (mode == 0 || mode == 9 ? 0u : 1u));
+        u32 fences = 0;
+        for (u32 b = 0; b < ir_block_count(m); ++b) {
+            for (u32 idx = 0; idx < ir_inst_count(m, b); ++idx) {
+                IrInstView op = ir_inst(m, b, idx);
+                if (op.opcode == IR_OP_DXOP && op.aux == DXOP_Barrier)
+                    ++fences;
+            }
+        }
+        CHECK(fences == (mode == 0 ? 1u : 2u));
+    }
+    ir_set_wave_lanes(m, 0);
+}
+
+// Constant integer loop evaluation must preserve actual exits, simultaneous phis and
+// stores. A dynamic bound, dynamic live-in, unbounded cycle or traversal exceeding
+// the compile-time budget is never grounds to erase a loop or its runtime watchdog.
+static void test_exact_short_loop_folding() {
+    enum { EARLY, UNVISITED, STORES, DYNAMIC_BOUND, DYNAMIC_PHI, OVER_BUDGET, MULTI_ENTRY };
+    IrModule* m = g_m;
+    for (u32 kind = EARLY; kind <= MULTI_ENTRY; ++kind) {
+        begin(m);
+        IrArray mem = ir_array(m, IR_ARRAY_LOCAL, 8);
+        IrVal x = thread_id(m, 0), start = i32c(~1u);
+        IrVal stop = kind == DYNAMIC_BOUND ? x : i32c(kind == OVER_BUDGET ? 300u : 1u);
+        IrVar counter = ir_var(m, IR_I32), a = ir_var(m, IR_I32), b = ir_var(m, IR_I32);
+        ir_var_write(m, counter, start);
+        ir_var_write(m, a, kind == DYNAMIC_PHI ? x : i32c(3));
+        ir_var_write(m, b, i32c(7));
+        IrBlock head = ir_block(m), body = ir_block(m), step = ir_block(m), alt = ir_block(m),
+                done = ir_block(m);
+        // Entry through either the header or body is a genuine irreducible two-entry
+        // cycle; the counter and register values differ on the bypass.
+        if (kind == MULTI_ENTRY) {
+            IrBlock bypass = ir_block(m);
+            ir_cbr(m, ir_icmp(m, IR_ICMP_EQ, x, i32c(0)), head, bypass);
+            ir_seal(m, bypass);
+            ir_set_block(m, bypass);
+            ir_var_write(m, counter, i32c(0));
+            ir_var_write(m, a, i32c(17));
+            ir_br(m, body);
+        } else
+            ir_br(m, head);
+        ir_set_block(m, head);
+        ir_cbr(m, ir_icmp(m, IR_ICMP_EQ, ir_var_read(m, counter), stop), done, body);
+        ir_seal(m, body);
+        ir_set_block(m, body);
+        IrVal i = ir_var_read(m, counter), av = ir_var_read(m, a), bv = ir_var_read(m, b);
+        // EARLY takes the alternative exit on its third visit. UNVISITED has a
+        // statically reachable side-effect path which no actual iteration executes.
+        ir_cbr(m, ir_icmp(m, IR_ICMP_EQ, i, i32c(kind == EARLY ? 0u : 999u)), alt, step);
+        ir_seal(m, alt);
+        ir_set_block(m, alt);
+        ir_store(m, mem, i32c(1), ir_binop(m, IR_ADD, av, i32c(100)));
+        ir_ret(m);
+        ir_seal(m, step);
+        ir_set_block(m, step);
+        if (kind == STORES)
+            ir_store(m, mem, i, av);
+        ir_var_write(m, a, bv);
+        ir_var_write(m, b, av);
+        ir_var_write(m, counter, ir_binop(m, IR_ADD, i, i32c(1)));
+        ir_br(m, head);
+        ir_seal(m, head);
+        ir_seal(m, done);
+        ir_set_block(m, done);
+        ir_store(m, mem, i32c(2), ir_var_read(m, a));
+        ir_store(m, mem, i32c(3), ir_var_read(m, b));
+        ir_ret(m);
+        CHECK(verifies(m));
+        for (u32 phase = 0; phase < 2; ++phase) {
+            if (phase) {
+                ir_optimize(m);
+                CHECK(verifies(m));
+                CHECK((count_opcode(m, IR_OP_PHI) == 0) == (kind == EARLY || kind == UNVISITED));
+            }
+            const u32 inputs_to_try[] = {0, 1, 4, 11};
+            for (u32 input : inputs_to_try) {
+                u32 inputs[3] = {input, 0, 0}, aa = kind == DYNAMIC_PHI ? input : 3u, bb = 7;
+                u32 k = ~1u, limit = kind == DYNAMIC_BOUND ? input : (kind == OVER_BUDGET ? 300u : 1u);
+                if (kind == MULTI_ENTRY && input) {
+                    aa = 17;
+                    k = 0;
+                }
+                u32 expected[16][2]{}, n = 0;
+                bool early = false;
+                while (k != limit) {
+                    if (k == (kind == EARLY ? 0u : 999u)) {
+                        expected[n][0] = 1;
+                        expected[n++][1] = aa + 100;
+                        early = true;
+                        break;
+                    }
+                    if (kind == STORES) {
+                        expected[n][0] = k;
+                        expected[n++][1] = aa;
+                    }
+                    u32 tmp = aa;
+                    aa = bb;
+                    bb = tmp;
+                    ++k;
+                }
+                if (!early) {
+                    expected[n][0] = 2;
+                    expected[n++][1] = aa;
+                    expected[n][0] = 3;
+                    expected[n++][1] = bb;
+                }
+                interp_program(m, g_interp, inputs);
+                bool same = !g_interp.failed && g_interp.store_count == n;
+                for (u32 j = 0; same && j < n; ++j)
+                    same = g_interp.stores[j][0] == expected[j][0] && g_interp.stores[j][1] == expected[j][1];
+                CHECK(same);
+            }
+        }
+    }
+}
+
+// Only a total, register-only arm whose select uses exactly the voted predicate
+// can lose its bypass edge. Count the branch; never delete an observable store,
+// mismatched previous value, mismatched mask, or lane-sensitive operation.
+static void test_exact_wave_skip_folding() {
+    enum { PURE, EXCLUDED_HELPERS, STORE, WRONG_OLD, WRONG_MASK, WAVE_READ };
+    IrModule* m = g_m;
+    for (u32 kind = PURE; kind <= WAVE_READ; ++kind) {
+        begin(m);
+        if (kind != EXCLUDED_HELPERS)
+            ir_set_full_wave_votes(m, true);
+        IrArray mem = ir_array(m, IR_ARRAY_LOCAL, 8);
+        IrVal x = thread_id(m, 0), old = ir_binop(m, IR_ADD, x, i32c(7));
+        IrVal p = ir_icmp(m, IR_ICMP_ULT, x, i32c(11));
+        IrVal vote = ir_dxop(m, DXOP_WaveAnyTrue, IR_VOID, &p, 1);
+        IrVar reg = ir_var(m, IR_I32);
+        ir_var_write(m, reg, old);
+        IrBlock arm = ir_block(m), done = ir_block(m);
+        ir_cbr(m, vote, arm, done);
+        ir_seal(m, arm);
+        ir_set_block(m, arm);
+        IrVal computed = ir_binop(m, IR_XOR, x, i32c(17));
+        if (kind == STORE)
+            ir_store(m, mem, i32c(1), computed);
+        if (kind == WAVE_READ) {
+            IrVal args[] = {computed, i32c(1)};
+            computed = ir_dxop(m, DXOP_WaveReadLaneAt, IR_I32, args, 2);
+        }
+        IrVal pred = kind == WRONG_MASK ? ir_icmp(m, IR_ICMP_ULT, x, i32c(12)) : p;
+        ir_var_write(m, reg, ir_select(m, pred, computed, kind == WRONG_OLD ? x : old));
+        ir_br(m, done);
+        ir_seal(m, done);
+        ir_set_block(m, done);
+        ir_store(m, mem, i32c(0), ir_var_read(m, reg));
+        ir_ret(m);
+        CHECK(verifies(m));
+        ir_optimize(m);
+        CHECK(verifies(m));
+        CHECK(count_opcode(m, IR_OP_CBR) == (kind == PURE ? 0u : 1u));
+        CHECK(count_opcode(m, IR_OP_STORE) == (kind == STORE ? 2u : 1u));
+        if (kind == WAVE_READ)
+            CHECK(block_of(m, IR_OP_DXOP, DXOP_WaveReadLaneAt) != IR_NO_BLOCK);
+    }
+}
+
+// Guest registers carry raw 32-bit payloads, including signed zeros and unusual NaNs.
+// Keep a cyclic choice with a real integer observer; both types of exit must agree.
+static void test_float_choice_bits() {
+    const u32 patterns[] = {0,           0x80000000u, 1,           0x807fffffu, 0x00800000u, 0x7f800000u,
+                            0xff800000u, 0x7fc12345u, 0xffa12345u, 0x3f800000u, 0xdeadbeefu};
+    IrModule* m = g_m;
+    u32 checked = 0;
+    for (u32 mode = 0; mode < 3; ++mode) {
+        begin(m);
+        IrArray out = ir_array(m, IR_ARRAY_LOCAL, 4);
+        auto load_bits = [&](u32 index) {
+            IrVal args[] = {i32c(index), i32c(0), i32c(0), ir_undef(m, IR_I32)};
+            return ir_cast(m, IR_BITCAST, IR_I32, ir_dxop(m, DXOP_LoadInput, IR_F32, args, 4));
+        };
+        IrVal x = load_bits(0), y = load_bits(1);
+        IrVal mask = ir_icmp(m, IR_ICMP_NE, thread_id(m, 0), i32c(0));
+        IrVal trips = thread_id(m, 1);
+        if (mode == 1)
+            y = thread_id(m, 2); // integer source poisons the entire loop component
+        if (mode == 2) {         // entry casts used independently; a mixed exit gives zero net savings
+            ir_store(m, out, i32c(2), x);
+            ir_store(m, out, i32c(3), y);
+        }
+        IrVar bits = ir_var(m, IR_I32), iteration = ir_var(m, IR_I32);
+        ir_var_write(m, bits, x);
+        ir_var_write(m, iteration, i32c(0));
+        IrBlock header = ir_block(m), body = ir_block(m), exit = ir_block(m);
+        ir_br(m, header);
+        ir_set_block(m, header);
+        IrVal count = ir_var_read(m, iteration), prior = ir_var_read(m, bits);
+        ir_cbr(m, ir_icmp(m, IR_ICMP_ULT, count, trips), body, exit);
+        ir_set_block(m, body);
+        ir_seal(m, body);
+        // Keep the condition variant within the loop. A repeated mask still must not
+        // change the output payload, and the backedge carries either dword unmodified.
+        IrVal alternate = ir_icmp(m, IR_ICMP_NE, ir_binop(m, IR_AND, count, i32c(1)), i32c(0));
+        IrVal use_y = ir_binop(m, IR_XOR, alternate, mask);
+        ir_var_write(m, bits, ir_select(m, use_y, y, prior));
+        ir_var_write(m, iteration, ir_binop(m, IR_ADD, count, i32c(1)));
+        ir_br(m, header);
+        ir_seal(m, header);
+        ir_set_block(m, exit);
+        ir_seal(m, exit);
+        IrVal result = ir_var_read(m, bits);
+        ir_store(m, out, i32c(0), ir_binop(m, IR_XOR, result, i32c(0x55aa55aa)));
+        IrVal args[] = {i32c(0), i32c(0), i32c(0), ir_cast(m, IR_BITCAST, IR_F32, result)};
+        ir_dxop(m, DXOP_StoreOutput, IR_F32, args, 4);
+        ir_ret(m);
+        CHECK(verifies(m));
+        ir_optimize(m);
+        CHECK(verifies(m)); // also enforces mixed-use operand types and dominance
+        u32 float_phis = 0, float_selects = 0;
+        for (u32 b = 0; b < ir_block_count(m); ++b) {
+            for (u32 j = 0; j < ir_inst_count(m, b); ++j) {
+                IrInstView in = ir_inst(m, b, j);
+                float_phis += in.opcode == IR_OP_PHI && in.type == IR_F32;
+                float_selects += in.opcode == IR_OP_SELECT && in.type == IR_F32;
+            }
+        }
+        CHECK(float_phis == (mode == 0 ? 1u : 0u));
+        CHECK(float_selects == (mode == 0 ? 1u : 0u));
+        for (u32 a : patterns)
+            for (u32 b : patterns)
+                for (u32 n = 0; n < 4; ++n)
+                    for (u32 flag = 0; flag < 2; ++flag) {
+                        u32 inputs[] = {flag, n, 0xe103};
+                        g_interp.input_bits[0] = a;
+                        g_interp.input_bits[1] = b;
+                        interp_program(m, g_interp, inputs);
+                        u32 expected = a, rhs = mode == 1 ? inputs[2] : b;
+                        for (u32 i = 0; i < n; ++i)
+                            if ((i & 1u) != flag)
+                                expected = rhs;
+                        CHECK(!g_interp.failed && g_interp.out[0] == expected);
+                        CHECK(g_interp.mem[0] == (expected ^ 0x55aa55aau));
+                        if (mode == 2)
+                            CHECK(g_interp.mem[2] == a && g_interp.mem[3] == b);
+                        ++checked;
+                    }
+    }
+    printf("  shader IR: %u masked loop, mixed-type and float bit-pattern cases passed\n", checked);
+}
+
 void test_shader_ir() {
     g_m = ir_create();
     test_op_table();
+    test_private_lds();
     test_folding();
     test_ssa_diamond();
     test_ssa_loop();
@@ -2387,9 +2726,12 @@ void test_shader_ir() {
     test_deep_reads();
     test_verify_catches();
     test_dump();
+    test_float_choice_bits();
     test_random_programs();
     test_cfg_cleanup();
     test_loop_invariants();
+    test_exact_short_loop_folding();
+    test_exact_wave_skip_folding();
     test_pool_release();
     test_table_reuse();
     test_speed();

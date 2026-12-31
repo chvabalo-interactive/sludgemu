@@ -2416,7 +2416,7 @@ static void test_spills_apart() {
         CHECK(translate(a, cs));
         CHECK(hlsl_has("spill0_5 = s4;"));
         CHECK(hlsl_has("s5 = spill0_5;"));
-        CHECK(hlsl_has("s6 = WaveReadLaneAt(v2"));
+        CHECK(hlsl_has("s6 = read_uniform_lane(v2"));
         CHECK(!hlsl_has("spill0_31"));
         // Wave64: lane 31 of the second half.
         Asm b = {};
@@ -2447,7 +2447,7 @@ static void test_spills_apart() {
         cs.wave_size = 32;
         CHECK(translate(a, cs));
         CHECK(!hlsl_has("spill0_5"));
-        CHECK(hlsl_has("s5 = WaveReadLaneAt(v2"));
+        CHECK(hlsl_has("s5 = read_uniform_lane(v2"));
     }
 }
 

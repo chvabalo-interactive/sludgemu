@@ -1,6 +1,7 @@
 // Console shader translation to the IR: the program around the instructions (registers, prologue, blocks,
 // branches), operand reads and register writes, masks, guards and resources. See translate_ir_internal.h.
 
+#include <bit>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -210,6 +211,18 @@ IrVal ti_read_lane(IrTranslator& x, IrVal value, IrVal lane) {
     // miscompiles WaveReadLaneAt on raw WaveGetLaneIndex() at lane 0 to return each lane's own index).
     if (x.t.exact && value == x.lane && ir_const_value(x.m, lane, &c) && c == 0)
         return lane;
+    // Exact compute dispatch uses padded whole host waves. Source-lane identity and an
+    // unmodified flat thread ID are affine in the source lane within this host wave;
+    // thread_base is the same in every participating lane. Guest EXEC is data here.
+    // Do not assume mesh subwave layout or fold any overwritten VGPR.
+    if (x.t.exact && x.t.info->stage == SHADER_COMPUTE && x.guard_join == IR_NO_BLOCK &&
+        ir_current_block(x.m) == x.whole_entry &&
+        ir_const_value(x.m, lane, &c) && c < x.t.wave_lanes) {
+        if (value == x.lane)
+            return lane;
+        if (x.thread_base && (value == x.thread[0] || value == x.thread[1]))
+            return x.add(x.thread_base, x.k((u32)c + (value == x.thread[1] ? 32u : 0u)));
+    }
     IrVal cached = wave_cached(x, TI_WAVE_LANE, value, lane);
     if (cached)
         return cached;
@@ -266,11 +279,39 @@ IrVal ti_lane_half(IrTranslator& x, IrVal lo, IrVal hi) {
 
 IrVal ti_lane_mask(IrTranslator& x, IrVal bits) {
     u64 c;
-    if (ir_const_value(x.m, bits, &c) && ((u32)c == 0 || (u32)c == 0xFFFFFFFFu))
+    bool constant = ir_const_value(x.m, bits, &c);
+    if (constant && ((u32)c == 0 || (u32)c == 0xFFFFFFFFu))
         return bits; // all clear and all set read the same either way
     // In Wave32, lane < 32 so no mask is needed; in Native Wave64, shift by lane & 31 so a 32-bit
     // dword maps onto lanes 0..31 (lo) or 32..63 (hi) without DXIL shift-amount UB.
     IrVal shift = x.t.wave_lanes > 32 ? x.band(x.lane, x.k(31)) : x.lane;
+    if (constant) {
+        u32 v = (u32)c;
+        // A contiguous run of selected lane IDs is an unsigned half-open interval.
+        u32 lo = (u32)std::countr_zero(v), n = (u32)std::popcount(v);
+        u32 run = v >> lo;
+        if (!(run & (run + 1u))) {
+            if (n == 1)
+                return x.mask_of(x.eq(shift, x.k(lo)));
+            if (!lo)
+                return x.mask_of(x.icmp(IR_ICMP_ULT, shift, x.k(n)));
+            if (lo + n == 32)
+                return x.mask_of(x.icmp(IR_ICMP_UGE, shift, x.k(lo)));
+            return x.mask_of(x.icmp(IR_ICMP_ULT, x.sub(shift, x.k(lo)), x.k(n)));
+        }
+        // Stripes or their complement: membership is (lane & fixed_bits) == fixed_value.
+        // Every set lane matches by construction; cardinality proves that there are no other matches.
+        for (u32 inv = 0; inv < 2; ++inv, v = ~v) {
+            u32 first = (u32)std::countr_zero(v), vary = 0;
+            for (u32 rest = v & (v - 1); rest; rest &= rest - 1)
+                vary |= first ^ (u32)std::countr_zero(rest);
+            if ((u32)std::popcount(v) == (1u << std::popcount(vary))) {
+                u32 fixed = (~vary) & 31u;
+                IrVal test = x.band(shift, x.k(fixed));
+                return x.mask_of(x.icmp(inv ? IR_ICMP_NE : IR_ICMP_EQ, test, x.k(first & fixed)));
+            }
+        }
+    }
     return x.mask_of(x.ne(x.band(ir_binop(x.m, IR_LSHR, bits, shift), x.k(1)), x.k(0)));
 }
 
@@ -2739,7 +2780,8 @@ static void emit_prologue(IrTranslator& x) {
     x.upper_half = t.split ? x.nonzero(x.band(wave_index, x.k(1))) : IR_NONE;
     if (tg_size_sgpr != ~0u)
         write_var(x, x.sgpr_var[tg_size_sgpr], x.bor(x.shli(console_wave, 6u), x.k(console_waves & 0x3Fu)));
-    x.thread[0] = x.add(x.mul(wave_index, x.k(t.lanes * (u32)t.wave_lanes)), x.lane);
+    x.thread_base = x.mul(wave_index, x.k(t.lanes * (u32)t.wave_lanes));
+    x.thread[0] = x.add(x.thread_base, x.lane);
     x.thread[1] = x.add(x.thread[0], x.k(32));
     if (mesh)
         ti_mesh_registers(x, console_wave);
@@ -2749,7 +2791,12 @@ static void emit_prologue(IrTranslator& x) {
     bool partial = t.wave_threads % (t.lanes * (u32)t.wave_lanes) != 0;
     for (u32 h = 0; h < 2; h++) {
         IrVal exec = x.k(0xFFFFFFFFu);
-        if (partial)
+        // When each host lane models both halves, a final guest wave with
+        // 32..63 live lanes has *all* its low lanes. All earlier waves are full.
+        // Leave the upper mask and partial low tails (including native64) alone.
+        bool full_half = !mesh && t.lanes == 2 && h == 0 &&
+                         t.wave_threads % 64u >= 32u;
+        if (partial && !full_half)
             exec = x.mask_of(x.icmp(IR_ICMP_ULT, x.thread[t.lanes == 2 ? h : 0], x.k(t.wave_threads)));
         write_var(x, x.sgpr_var[SRC_EXEC_LO + h], exec);
     }
@@ -3113,6 +3160,11 @@ static bool build(IrTranslator& x) {
             x.edges_expected[blk.next[1]]++;
     }
 
+    // Only the first guest block, and only when its sole predecessor is the
+    // reconverged prologue. A later host-divergent path might not contain the
+    // lane selected by WaveReadLaneAt. Do not extrapolate into that path.
+    x.whole_entry = !flat && (!irred || irred->entry_node == 0) && x.edges_expected[0] == 1
+                        ? x.block_ir[0] : IR_NO_BLOCK;
     ir_set_block(m, prologue);
     ir_seal(m, prologue);
     if (!x.float_mode_const)
@@ -3249,8 +3301,11 @@ static bool translate_ir_once(const void* code, u32 size, const ShaderInfo& info
     x->stub_sink = ~0u;
     x->t.may_split = !options.whole_waves;
     bool ok = translate_prepare(x->t, code, size, info, target, out, keep_exec_guards);
-    if (ok)
+     if (ok) {
         ir_set_wave_lanes(ir, any_wave_size ? 0 : x->t.wave_lanes);
+        ir_set_full_wave_votes(ir, info.stage != SHADER_PIXEL || target.helper_lane_waves);
+        ir_set_single_wave_group(ir, info.stage == SHADER_COMPUTE && x->t.group_waves == 1);
+    }
     if (ok && !x->t.exact)
         ok = ti_graphics_prepare(*x);
     if (ok)

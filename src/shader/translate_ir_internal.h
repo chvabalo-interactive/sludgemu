@@ -305,6 +305,9 @@ struct IrTranslator {
     // Pixel shaders: the title address (low, high) and stride of what ti_direct_read reads.
     IrVar direct[3];
 
+    IrBlock whole_entry; // Single-entry guest block backed by complete physical compute waves.
+    IrVal thread_base; // Wave-uniform ordinal times simulated lanes; compute prologue only.
+
     // --- value helpers -------------------------------------------------------------------------------
     // Short names for the IR builder calls the emitters make all the time. Integer ops take i32 (or i64)
     // values; shifts mask their amount to the width as HLSL shifts do (a constant amount folds).
@@ -396,6 +399,10 @@ struct IrTranslator {
     IrVal umax(IrVal a, IrVal b) { return dx(DXOP_UMax, ir_type(m, a), a, b); }
     IrVal f32tof16(IrVal f) { return dx(DXOP_LegacyF32ToF16, IR_VOID, f); }       // i32, high half clear
     IrVal f16tof32(IrVal bits) { return dx(DXOP_LegacyF16ToF32, IR_VOID, bits); } // the low half's value
+    // Single-store typed-buffer region only. SSA holds the executed arm's exact original
+    // dirty mark operands; the mark is emitted at the immediately following switch join.
+    IrVar* single_store_eager_tail;
+
 };
 
 // --- driver (translate_ir.cpp) -----------------------------------------------------------------------

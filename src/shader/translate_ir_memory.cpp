@@ -200,10 +200,13 @@ static IrVal shadow_element(IrTranslator& x, u32 reg) {
 // shadow records with its kind (SHADER_SHADOW_BIAS_SHIFT; 0 for typed views), is added. Offsets clamp first
 // (SHADER_RAW_VIEW_OFFSET_LIMIT), so that negative ones stay out of bounds instead of reaching the bias
 // bytes.
-static IrVal view_offset(IrTranslator& x, u32 reg, IrVal offset, IrVal kind = IR_NONE) {
+static IrVal view_offset(IrTranslator& x, u32 reg, IrVal offset, IrVal kind = IR_NONE,
+                         bool bias_add_cannot_wrap = false) {
     if (kind == IR_NONE)
         kind = shadow_kind_dword(x, reg);
     IrVal bias = x.band(x.lshri(kind, SHADER_SHADOW_BIAS_SHIFT), x.k(SHADER_RAW_VIEW_BIAS_MASK));
+    if (bias_add_cannot_wrap)
+        return x.add(offset, bias);
     // Constant offsets (most scalar loads) clamp here: nothing folds the min of constants later.
     u64 k = 0;
     IrVal clamped = ir_const_value(x.m, offset, &k)
@@ -644,6 +647,18 @@ static void emit_element_run(IrTranslator& x, u32 reg, u32 first, u32 end) {
     // The arms annotate one handle, made where it dominates them (ir_optimize merges theirs into it).
     x.dx(DXOP_CreateHandleFromHeap, IR_VOID, descriptor_slot(x, reg), x.kbool(false), x.kbool(false));
     // Arms: float, integer, and for typed buffers 3-channel floats (SHADOW_ELEMENT_FLOAT3).
+    IrVar tail[4];
+    const bool share = t.info->stage == SHADER_COMPUTE && !x.flat && !x.view_forced && !x.single_store_eager_tail &&
+                       t.lanes == 1 && !t.split && end == first + 1 && buffers && first_write_site != ~0u &&
+                       is_store(t.program.insts[first].op) && !is_buffer_atomic(t.program.insts[first].op) &&
+                       ir_write_predicate(x.m) == IR_NONE;
+    if (share) {
+        for (u32 j = 0; j < 4; ++j) {
+            tail[j] = ir_var(x.m, j == 3 ? IR_I1 : IR_I32);
+            ir_var_write(x.m, tail[j], j == 3 ? x.kbool(false) : x.k(j == 2 ? 1 : 0));
+        }
+        x.single_store_eager_tail = tail;
+    }
     IrBlock arms[3] = {ir_block(x.m), ir_block(x.m), ir_block(x.m)}, join = ir_block(x.m);
     u32 arm_count = buffers ? 3 : 2;
     if (buffers) {
@@ -674,6 +689,15 @@ static void emit_element_run(IrTranslator& x, u32 reg, u32 first, u32 end) {
     x.element_forced = false;
     ir_seal(x.m, join);
     ir_set_block(x.m, join);
+    if (share) {
+        x.single_store_eager_tail = nullptr;
+        if (!t.failed) {
+            IrVal v[4];
+            for (u32 j = 0; j < 4; ++j)
+                v[j] = ir_var_read(x.m, tail[j]);
+            mark_eager(x, v[0], v[1], v[2], v[3]);
+        }
+    }
 }
 
 bool ti_emit_element_region(IrTranslator& x, u32 first, u32 block_end, u32* next) {
@@ -1303,6 +1327,8 @@ static void directory_read_dwords(IrTranslator& x, IrVal lo, IrVal hi, u32 dword
     IrVal low = x.band(lo, x.k(0xFFFFu));
     u32 last = 4 * (dwords - 1);
     IrVal straddle = last ? x.icmp(IR_ICMP_UGE, low, x.k(0x10000u - last)) : x.kbool(false);
+    u64 straddle_value;
+    const bool single_page = ir_const_value(m, straddle, &straddle_value) && !straddle_value;
     // Views 1..0xfffe are ordinary mappings. A single page guarantees contiguous dwords even when the
     // original address isn't aligned: the low two bits are discarded for every word.
     IrVal mapped = x.icmp(IR_ICMP_ULT, x.sub(view, x.k(1)), x.k(SHADER_DIRECTORY_DESCRIPTORS - 1));
@@ -1328,7 +1354,7 @@ static void directory_read_dwords(IrTranslator& x, IrVal lo, IrVal hi, u32 dword
     IrVal first = in_range ? x.land(record, in_range[0]) : record;
     directory_miss(x, x.land(first, x.eq(view, x.k(0))), lo, hi);
     IrVal e1 = e0;
-    if (dwords > 1) {
+    if (dwords > 1 && !single_page) {
         IrBlock split = ir_block(m), read = ir_block(m);
         IrVar entry = ir_var(m, IR_I32);
         ir_var_write(m, entry, e0);
@@ -1347,15 +1373,17 @@ static void directory_read_dwords(IrTranslator& x, IrVal lo, IrVal hi, u32 dword
         e1 = ir_var_read(m, entry);
     }
     for (u32 i = 0; i < dwords; i++) {
-        IrVal e = i == 0            ? e0
-                  : i == dwords - 1 ? e1
-                                    : x.sel(x.icmp(IR_ICMP_UGE, low, x.k(0x10000u - 4 * i)), e1, e0);
         IrVal word;
-        if (dwords == 1) {
-            // The only special single-word views are the null view and the descriptor shadow.
+        if (single_page) {
+            // A proven non-straddling access uses only e0. On this edge the ordinary
+            // mapping has already been excluded, so null/descriptor are exhaustive.
             IrVal missing = x.eq(view, x.k(0));
-            word = x.sel(missing, x.k(0), ti_shadow_dword(x, x.sel(missing, x.k(0), offset)));
+            IrVal at = x.add(offset, x.k(4 * i));
+            word = x.sel(missing, x.k(0), ti_shadow_dword(x, x.sel(missing, x.k(0), at)));
         } else {
+            IrVal e = i == 0            ? e0
+                      : i == dwords - 1 ? e1
+                                        : x.sel(x.icmp(IR_ICMP_UGE, low, x.k(0x10000u - 4 * i)), e1, e0);
             word = directory_read(x, base, e, x.add(lo, x.k(4 * i)));
         }
         ir_var_write(m, result[i], word);
@@ -2134,7 +2162,7 @@ IrVal ti_direct_read(IrTranslator& x) {
 // view bounds the rest. A stride of 0 (which the shadow gives raw views, with OOB_SELECT 0 and records in
 // bytes) checks the byte offset.
 static IrVal indexed_offset(IrTranslator& x, u32 rsrc, IrVal index, IrVal offset, bool oob_zero,
-                            bool load, IrVal* kind) {
+                            bool load, IrVal* kind, bool* safe_bias) {
     IrVal d1, records;
     const IrVal* words = x.bounds_words[(rsrc & 127) / 4];
     if (oob_zero && words[0] == ti_sgpr(x, rsrc) && words[1] == ti_sgpr(x, rsrc + 1) &&
@@ -2160,7 +2188,16 @@ static IrVal indexed_offset(IrTranslator& x, u32 rsrc, IrVal index, IrVal offset
         // Otherwise the low product plus a valid offset is below 2^30 (14-bit
         // stride and offset < stride), so b cannot wrap. Zero stride leaves
         // just offset. Writes still need the exact offset for eager tracking.
-        static_assert(SHADER_RAW_VIEW_OFFSET_LIMIT <= 0x80000000u);
+        static_assert(SHADER_RAW_VIEW_OFFSET_LIMIT == 0x80000000u && SHADER_RAW_VIEW_BIAS_MASK == 15u);
+        // If stride is nonzero and the read passes its OOB check, offset < stride.
+        // high < 0x8000, and the low product is at most 0xffff*0x3fff:
+        // b <= (0x7fff << 16) + 0xffff*0x3fff + 0x3ffe < 0xc0000000.
+        // If stride is zero, b == offset. If that is known <= 2^31, too,
+        // bias plus any of the <=4 read dwords cannot wrap in either case.
+        // Past 2^31, both clamped and unclamped positions miss the desktop view.
+        // Writes, atomics and other console OOB modes keep the old path.
+        u64 constant = 0;
+        *safe_bias = ir_const_value(x.m, offset, &constant) && constant <= SHADER_RAW_VIEW_OFFSET_LIMIT;
         fits = x.icmp(IR_ICMP_ULT, high, x.k(SHADER_RAW_VIEW_OFFSET_LIMIT >> 16));
     } else {
         IrVal low = x.mul(x.band(index, x.k(0xFFFFu)), stride);
@@ -2171,8 +2208,16 @@ static IrVal indexed_offset(IrTranslator& x, u32 rsrc, IrVal index, IrVal offset
     if (oob_zero) {
         // Heap descriptors written by shadow_buffer_descriptor() / NATIVE_CBV_FORMAT_BITS always have
         // OOB_SELECT == 0 (dword 3 == 0x0002403C): skip the dword-3 shadow load and 4-mode decode.
-        lhs = x.sel(stride_zero, b, index);
-        off_ok = x.lor(stride_zero, x.icmp(IR_ICMP_ULT, offset, stride));
+        if (load) {
+            // With zero stride index*stride contributes nothing. Unsigned subtraction
+            // maps zero stride to UINT_MAX, accepting every offset in this special mode.
+            // For all other strides, offset <= stride-1 is exactly offset < stride.
+            lhs = x.sel(stride_zero, offset, index);
+            off_ok = x.icmp(IR_ICMP_ULE, offset, x.sub(stride, x.k(1)));
+        } else {
+            lhs = x.sel(stride_zero, b, index);
+            off_ok = x.lor(stride_zero, x.icmp(IR_ICMP_ULT, offset, stride));
+        }
     } else {
         // Collapse all 4 OOB_SELECT modes + stride==0 into one `lhs < records_eff` compare so scalar mode
         // bits never build nested `select i1` chains that lower to VGPR 0/-1 masks and cross-pipe waits:
@@ -2330,16 +2375,17 @@ static bool emit_buffer(IrTranslator& x, const RdnaInst& in) {
             IrVal offset = x.add(x.add(voffset, x.k((u32)in.mem.offset)), soffset(x, in, 2));
             IrVal b = offset;
             IrVal kind = IR_NONE;
+            bool safe_bias = false;
             if (in.mem.idxen) {
                 if (buffer_bounds_readable(t, rsrc)) {
                     bool oob_zero = descriptor_origin(t, rsrc, 4, HEAP_RESOURCES, 0) == ORIGIN_HEAP;
-                    b = indexed_offset(x, rsrc, index, offset, oob_zero, !store && !atomic, &kind);
+                    b = indexed_offset(x, rsrc, index, offset, oob_zero, !store && !atomic, &kind, &safe_bias);
                 } else {
                     IrVal stride = x.band(x.lshri(ti_sgpr_data(x, rsrc + 1), 16), x.k(0x3FFFu));
                     b = x.add(x.mul(index, stride), offset);
                 }
             }
-            address = view_offset(x, rsrc, b, kind);
+            address = view_offset(x, rsrc, b, kind, safe_bias);
             written_at = b;
             u32 bytes = atomic ? 4 : dwords * 4;
             MtbufFmt f = {};
@@ -2364,7 +2410,16 @@ static bool emit_buffer(IrTranslator& x, const RdnaInst& in) {
             address_sum(x, ti_sgpr_data(x, rsrc),
                         x.band(ti_sgpr_data(x, rsrc + 1), x.k(address_high_bits(x))), 0, written_at, &lo,
                         &hi);
-            mark_eager(x, lo, hi, written_bytes, write_exec);
+            if (typed && store && x.single_store_eager_tail) {
+                IrVal active = write_exec, pred = ir_write_predicate(x.m);
+                if (pred != IR_NONE)
+                    active = x.land(active, pred);
+                IrVal v[4] = {lo, hi, written_bytes, active};
+                for (u32 j = 0; j < 4; ++j)
+                    ir_var_write(x.m, x.single_store_eager_tail[j], v[j]);
+            } else {
+                mark_eager(x, lo, hi, written_bytes, write_exec);
+            }
         }
         return !t.failed;
     }

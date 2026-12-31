@@ -533,7 +533,7 @@ static bool emit_scalar_op(IrTranslator& x, const RdnaInst& in) {
         return true;
     }
     case OP_S_WQM_B32:
-    case OP_S_WQM_B64:
+    case OP_S_WQM_B64: {
         if (native_wave64(t)) {
             if (in.op == OP_S_WQM_B32) {
                 translator_fail(t, "s_wqm_b32 in a wave64 program at 0x%x", in.offset);
@@ -549,15 +549,31 @@ static bool emit_scalar_op(IrTranslator& x, const RdnaInst& in) {
             return true;
         }
         // quad_any: a lane is on if any lane of its quad is (QuadReadAcross* of every quad member).
+        IrVal first_mask = IR_NONE, first_result = IR_NONE;
         for (u32 i = 0; i < d.count && i < 2; i++) {
-            IrVal q = x.bool32(x.ne(ti_mask_operand(x, in, 0, i), x.k(0)));
-            IrVal across =
-                x.bor(x.bor(x.dx(DXOP_QuadOp, IR_I32, q, x.k(0)), x.dx(DXOP_QuadOp, IR_I32, q, x.k(1))),
-                      x.dx(DXOP_QuadOp, IR_I32, q, x.k(2)));
-            ti_write_sgpr(x, d, i, x.mask_of(x.nonzero(x.bor(q, across))));
+            IrVal mask = ti_mask_operand(x, in, 0, i);
+            IrVal result;
+            if (i == 1 && mask == first_mask) {
+                // Both halves of this one guest instruction see the same value in
+                // the same active quad. Do not fold different operand halves or
+                // reuse a cross-lane result across separate guest instructions.
+                result = first_result;
+            } else {
+                IrVal q = x.bool32(x.ne(mask, x.k(0)));
+                IrVal across =
+                    x.bor(x.bor(x.dx(DXOP_QuadOp, IR_I32, q, x.k(0)), x.dx(DXOP_QuadOp, IR_I32, q, x.k(1))),
+                          x.dx(DXOP_QuadOp, IR_I32, q, x.k(2)));
+                result = x.mask_of(x.nonzero(x.bor(q, across)));
+            }
+            if (!i) {
+                first_mask = mask;
+                first_result = result;
+            }
+            ti_write_sgpr(x, d, i, result);
         }
         set_mask_scc(x, ti_sgpr(x, d.reg), d.count == 2 ? ti_sgpr(x, d.reg + 1) : IR_NONE);
         return true;
+    }
     case OP_S_AND_B32:
     case OP_S_OR_B32:
     case OP_S_XOR_B32:
@@ -1219,17 +1235,52 @@ static IrVal norm_f16(IrTranslator& x, IrVal h, bool is_signed) {
     IrVal mag = x.band(h, x.k(0x7FFFu));
     IrVal clamped = x.umin(mag, x.k(0x3C00u));
     IrVal e = x.lshri(clamped, 10u);
+    // If M = |h|*2^N is provably integral, the exact conversion is M-|h|.
+    // For 0<|h|<1 that is strictly between M-1 and M. Its only half-tie
+    // is at |h|=0.5, where M=2^(N-1) is even. At |h|=1 the answer is
+    // M-1 for all modes. Larger magnitudes already saturate via clamped.
+    const u32 n = is_signed ? 15u : 16u;
+    u64 integral = 0;
+    if (ir_const_value(x.m, x.icmp(IR_ICMP_UGE, clamped, x.k((25u - n) << 10)), &integral) && integral) {
+        IrVal significand = x.bor(x.band(clamped, x.k(0x3FFu)), x.k(0x400));
+        IrVal m = x.shl(significand, x.sub(e, x.k(25u - n)));
+        IrVal round = x.band(x.lshri(mode, 2u), x.k(3));
+        IrVal ceil_mag = x.eq(round, x.add(x.k(1), x.bool32(sign)));
+        IrVal minus_one = x.sel(x.eq(round, x.k(0)), x.icmp(IR_ICMP_UGT, mag, x.k(0x3800u)),
+                                x.lor(x.lnot(ceil_mag), x.icmp(IR_ICMP_UGE, mag, x.k(0x3C00u))));
+        IrVal result = x.sub(m, x.bool32(minus_one));
+        result = x.sel(sign, is_signed ? x.sub(x.k(0), result) : x.k(0), result);
+        return x.sel(x.icmp(IR_ICMP_UGT, mag, x.k(0x7C00u)), x.k(0), x.band(result, x.k(0xFFFFu)));
+    }
     IrVal sub = x.eq(e, x.k(0));
     IrVal frac = x.band(clamped, x.k(0x3FFu));
     IrVal sig = x.sel(sub, x.sel(x.nonzero(x.band(mode, x.k(0x40))), frac, x.k(0)), x.bor(frac, x.k(0x400)));
-    IrVal shift = x.sub(x.k(25), x.umax(e, x.k(1)));
-    IrVal p = x.mul(sig, x.k(is_signed ? 32767 : 65535));
-    IrVal q = x.lshr(p, shift), r = x.sub(p, x.shl(q, shift));
-    IrVal half = x.shl(x.k(1), x.sub(shift, x.k(1)));
-    IrVal nearest = x.icmp(IR_ICMP_UGT, x.add(r, x.band(q, x.k(1))), half);
     IrVal round = x.band(x.lshri(mode, 2u), x.k(3));
-    IrVal directed = x.land(x.nonzero(r), x.eq(round, x.add(x.k(1), x.bool32(sign))));
-    IrVal result = x.add(q, x.bool32(x.sel(x.eq(round, x.k(0)), nearest, directed)));
+    u64 rounding = 0;
+    IrVal result;
+    if (ir_const_value(x.m, round, &rounding) && (rounding == 0 || (!is_signed && rounding == 1))) {
+        // T = min(|h|,1)*2^24 exactly. Write M=T/d for d=2^(24-N).
+        // Nonintegral M has form S/2^k (k>=1, S<=2047 after reduction).
+        // Both whole and half points are on that grid. Any positive distance
+        // to them is >=1/2^k, larger than |h|=M/2^N. Subtracting |h|
+        // from nonintegral M never crosses a lower whole or half point.
+        // Exact half boundaries round down; integral M rounds down iff
+        // |h|>0.5 (at equality M is even). Directed ceil at |h|=1 saturates.
+        IrVal t = x.shl(sig, x.sub(x.umax(e, x.k(1)), x.k(1)));
+        const u32 b = 24u - n, d = (1u << b);
+        result = rounding == 0 ? x.sub(x.lshri(x.add(t, x.k(d / 2 - 1)), b),
+                                       x.bool32(x.icmp(IR_ICMP_UGT, mag, x.k(0x3800u))))
+                               : x.umin(x.lshri(x.add(t, x.k(d - 1)), b), x.k((1u << n) - 1));
+    } else {
+        IrVal shift = x.sub(x.k(25), x.umax(e, x.k(1)));
+        IrVal p = x.mul(sig, x.k(is_signed ? 32767 : 65535));
+        IrVal q = x.lshr(p, shift), r = x.sub(p, x.shl(q, shift));
+        IrVal half = x.shl(x.k(1), x.sub(shift, x.k(1)));
+        IrVal nearest = x.icmp(IR_ICMP_UGT, x.add(r, x.band(q, x.k(1))), half);
+        IrVal directed =
+            x.land(x.nonzero(r), x.eq(round, is_signed ? x.add(x.k(1), x.bool32(sign)) : x.k(1)));
+        result = x.add(q, x.bool32(x.sel(x.eq(round, x.k(0)), nearest, directed)));
+    }
     result = x.sel(sign, is_signed ? x.sub(x.k(0), result) : x.k(0), result);
     return x.sel(x.icmp(IR_ICMP_UGT, mag, x.k(0x7C00u)), x.k(0), x.band(result, x.k(0xFFFFu)));
 }
@@ -1363,6 +1414,42 @@ static IrVal mul_legacy(IrTranslator& x, IrVal a, IrVal b) {
     bool cb = ir_const_value(x.m, b, &kb);
     if ((ca && (ka & 0x7FFFFFFFu) == 0) || (cb && (kb & 0x7FFFFFFFu) == 0))
         return x.kf(0.0f);
+    // Two register selects controlled by the SAME SSA predicate are not independent.
+    // Prove zero-wins per arm; never duplicate arbitrary products or relax strict FP.
+    IrVal ac, bc, ay, by, an, bn;
+    if (ir_f32_select_bits(x.m, a, &ac, &ay, &an) && ir_f32_select_bits(x.m, b, &bc, &by, &bn) && ac == bc) {
+        auto z = [&](IrVal v) {
+            u64 k;
+            return ir_const_value(x.m, v, &k) && (u32(k) & 0x7fffffffu) == 0;
+        };
+        bool zy = z(ay) || z(by), zn = z(an) || z(bn);
+        if (zy && zn)
+            return x.kf(0.0f);
+        if (zy != zn) {
+            IrVal l = zy ? an : ay, r = zy ? bn : by;
+            // Only fold a constant product if it is exactly representable and
+            // normal under every denorm/round mode: one normal power of two,
+            // and the sum of exponents leaves the other significand in range.
+            // Avoid moving a host/software-rounded subnormal into the program.
+            u64 kl, kr;
+            bool cl = ir_const_value(x.m, l, &kl), cr = ir_const_value(x.m, r, &kr);
+            IrVal prod = IR_NONE;
+            if (cl && cr) {
+                u32 u = (u32)kl, v = (u32)kr, eu = (u >> 23) & 255, ev = (v >> 23) & 255;
+                u32 fu = u & 0x7fffff, fv = v & 0x7fffff;
+                s32 e = (s32)eu + (s32)ev - 127;
+                if (eu && eu < 255 && ev && ev < 255 && e > 0 && e < 255 && (!fu || !fv))
+                    prod = ir_const_f32(x.m, ((u ^ v) & 0x80000000u) | ((u32)e << 23) | (fu | fv));
+            } else if (l == r) {
+                IrVal val = ir_type(x.m, l) == IR_F32 ? l : x.as_f(l);
+                prod = x.fmul(val, val);
+            }
+            if (prod != IR_NONE) {
+                IrVal zero = x.kf(0.0f);
+                return zy ? x.sel(ac, zero, prod) : x.sel(ac, prod, zero);
+            }
+        }
+    }
     u32 pa = ir_f32_props(x.m, a), pb = ir_f32_props(x.m, b);
     constexpr u32 k_fin_nn = k_f32_fin | IR_F32_NONNEG;
     constexpr u32 k_fin_pos = k_fin_nn | IR_F32_NEVER_ZERO;
@@ -1388,8 +1475,8 @@ static IrVal mul_legacy(IrTranslator& x, IrVal a, IrVal b) {
         is_z = x.fcmp(IR_FCMP_OEQ, b, zero);
     else if ((pb & IR_F32_NEVER_ZERO) || ((pa & k_fin_nn) == k_fin_nn && (pb & IR_F32_NEVER_NEG_ZERO)))
         is_z = x.fcmp(IR_FCMP_OEQ, a, zero);
-    else // one compare: two compares joined by an OR combine lane masks on the host's scalar unit
-        is_z = x.fcmp(IR_FCMP_OEQ, x.fmin(x.fabs(a), x.fabs(b)), zero); // FMin of a NaN gives the other
+    else // Exact ordered zero tests can be value-numbered once per operand, even for different products.
+        is_z = x.bor(x.fcmp(IR_FCMP_OEQ, a, zero), x.fcmp(IR_FCMP_OEQ, b, zero));
     return x.sel(is_z, zero, x.fmul(a, b));
 }
 
@@ -1414,6 +1501,17 @@ static IrVal min_max(IrTranslator& x, bool max, IrVal a, IrVal b) {
     u32 pa = ir_f32_props(x.m, a), pb = ir_f32_props(x.m, b);
     if (a == b || ((pa | pb) & IR_F32_NEVER_ZERO) || ((pa & pb) & IR_F32_NEVER_NEG_ZERO))
         return r;
+    // If one operand is a literal zero, only the opposite signed zero can
+    // require a correction. For every other input preserve the original DXIL
+    // FMin/FMax result, including NaNs and denormals under the active FP mode.
+    for (u32 side = 0; side != 2; ++side) {
+        IrVal k = side ? b : a, v = side ? a : b;
+        u64 bits;
+        if (ir_const_value(x.m, k, &bits) && (u32(bits) & 0x7fffffffu) == 0) {
+            IrVal opposite = x.eq(x.as_u(v), x.k(u32(bits) ^ 0x80000000u));
+            return x.sel(opposite, ir_const_f32(x.m, max ? 0u : 0x80000000u), r);
+        }
+    }
     IrVal ia = x.as_u(a), ib = x.as_u(b);
     IrVal zeros = x.eq(x.band(x.bor(ia, ib), x.k(0x7FFFFFFFu)), x.k(0));
     // Of two zeros: +0 unless both are -0 (max), -0 unless neither is (min).
@@ -1568,9 +1666,53 @@ static IrVal frexp_exp(IrTranslator& x, IrVal v) {
     return x.sel(x.fcmp(IR_FCMP_UNE, v, x.kf(0.0f)), e, x.k(0));
 }
 
+// Fold a constant V_CMP_CLASS bitmap into unsigned ranges of the input bit pattern.
+// Adjacent classes coalesce; sign-symmetric masks only need the magnitude. Build ranges
+// on the compiler CPU, not the GPU. Integer classification preserves signaling NaNs,
+// signed zeros and subnormals independent of host floating-point modes.
+static IrVal cmp_class_const(IrTranslator& x, IrVal bits, u32 mask, bool half) {
+    // In monotonically increasing raw encoding order inside each sign.
+    constexpr u8 classes[12] = {6, 7, 8, 9, 0, 1, 5, 4, 3, 2, 0, 1};
+    const u32 sign = half ? 0x8000u : 0x80000000u;
+    const u32 inf = half ? 0x7C00u : 0x7F800000u;
+    const u32 normal = half ? 0x400u : 0x800000u;
+    const u32 quiet = inf + normal / 2;
+    const u32 ends[6] = {0, normal - 1, inf - 1, inf, quiet - 1, sign - 1};
+    bool symmetric = true;
+    for (u32 i = 0; i < 4; ++i)
+        if (((mask >> classes[i]) ^ (mask >> classes[i + 6])) & 1)
+            symmetric = false;
+    const u32 n = symmetric ? 6 : 12;
+    const u32 max = symmetric ? sign - 1 : (sign - 1) | sign;
+    if (symmetric || half)
+        bits = x.band(bits, x.k(max));
+
+    // Use a single unsigned subtract/range check even for an interior interval.
+    IrVal r = x.kbool(false);
+    for (u32 i = 0; i < n;) {
+        if (!(mask & (1u << classes[i]))) {
+            ++i;
+            continue;
+        }
+        const u32 first = i++;
+        while (i < n && (mask & (1u << classes[i])))
+            ++i;
+        const u32 lo = !first ? 0 : (ends[(first - 1) % 6] | (first > 6 ? sign : 0)) + 1u;
+        const u32 hi = ends[(i - 1) % 6] | (i > 6 ? sign : 0);
+        IrVal in = lo == hi    ? x.eq(bits, x.k(lo))
+                   : hi == max ? x.icmp(IR_ICMP_UGE, bits, x.k(lo))
+                               : x.icmp(IR_ICMP_ULE, x.sub(bits, x.k(lo)), x.k(hi - lo));
+        r = x.lor(r, in);
+    }
+    return r;
+}
+
 // cmp_class: which of the ten classes (signaling NaN, quiet NaN, -inf, -normal, -denormal, -0, +0, +denormal,
 // +normal, +inf) a float is in, tested against the class mask `c`. The 16-bit form takes the half's bits.
 static IrVal cmp_class(IrTranslator& x, IrVal bits, IrVal c, bool half) {
+    u64 mask;
+    if (ir_const_value(x.m, c, &mask))
+        return cmp_class_const(x, bits, (u32)mask & 0x3FFu, half);
     u32 sign_shift = half ? 15 : 31, mant_bits = half ? 10 : 23;
     u32 exp_all = half ? 0x1Fu : 0xFFu;
     if (half)
@@ -1621,9 +1763,49 @@ static bool perm_halves(IrTranslator& x, IrVal hi, IrVal lo, IrVal s, IrVal* out
 }
 
 static IrVal perm_b32(IrTranslator& x, IrVal hi, IrVal lo, IrVal s) {
+    u64 c;
+    if (ir_const_value(x.m, s, &c)) {
+        if (u32(c) == 0x03020100u)
+            return lo;
+        if (u32(c) == 0x07060504u)
+            return hi;
+    }
     IrVal packed;
     if (perm_halves(x, hi, lo, s, &packed))
         return packed;
+    // Constant byte selections sharing source and shift are a single mask, e.g.
+    // RGB from lo and alpha from hi need two masks, not four byte extracts.
+    if (ir_const_value(x.m, s, &c)) {
+        u32 masks[2][7]{}, ones = 0;
+        bool plain = true, merged = false;
+        for (u32 dst = 0; dst < 4; ++dst) {
+            u32 sel = (u32(c) >> (8 * dst)) & 255u;
+            if (sel < 8) {
+                u32& group = masks[sel >> 2][int(dst) - int(sel & 3) + 3];
+                merged |= group != 0;
+                group |= 255u << (8 * dst);
+            } else if (sel > 12)
+                ones |= 255u << (8 * dst);
+            else if (sel != 12)
+                plain = false; // sign expansion retains the existing lowering
+        }
+        if (plain && merged) {
+            IrVal r = x.k(ones);
+            for (unsigned src = 0; src < 2; ++src)
+                for (int delta = -3; delta <= 3; ++delta) {
+                    const u32 mask = masks[src][delta + 3];
+                    if (!mask)
+                        continue;
+                    IrVal v = src ? hi : lo;
+                    if (delta > 0) v = x.shli(v, unsigned(delta * 8));
+                    if (delta < 0) v = x.lshri(v, unsigned(-delta * 8));
+                    const u32 reachable = delta > 0 ? 0xFFFFFFFFu << (delta * 8) :
+                                          delta < 0 ? 0xFFFFFFFFu >> (-delta * 8) : 0xFFFFFFFFu;
+                    r = x.bor(r, mask == reachable ? v : x.band(v, x.k(mask)));
+                }
+            return r;
+        }
+    }
     IrVal r = perm_byte(x, hi, lo, s);
     for (u32 i = 1; i < 4; i++)
         r = x.bor(r, x.shli(perm_byte(x, hi, lo, x.lshri(s, 8 * i)), 8 * i));
@@ -2481,11 +2663,22 @@ static bool emit_vector(IrTranslator& x, const RdnaInst& in) {
         vwrite(x, in, x.shl(u(x, in, 1), u(x, in, 0)));
         return true;
     case OP_V_BFE_U32:
-        vwrite(x, in, bfe_u32(x, u(x, in, 0), u(x, in, 1), u(x, in, 2)));
+    case OP_V_BFE_I32: {
+        IrVal v = u(x, in, 0), o = u(x, in, 1), w = u(x, in, 2);
+        // Vector widths/offsets use the low five bits, exactly like DXIL BFE.
+        // Leave constant-width paths to existing folding and keep scalar semantics separate.
+        u64 constant_width, constant_source, constant_offset;
+        bool sign = in.op == OP_V_BFE_I32;
+        // Keep the arithmetic form when the shifted source can fold; an opaque BFE can
+        // otherwise keep entire data-dependent paths alive even if every field is zero.
+        bool constant_value = ir_const_value(x.m, v, &constant_source);
+        bool folded_shift = constant_value && ((u32)constant_source == 0 || ir_const_value(x.m, o, &constant_offset));
+        IrVal field = !folded_shift && !ir_const_value(x.m, w, &constant_width)
+                          ? x.dx(sign ? DXOP_Ibfe : DXOP_Ubfe, IR_I32, w, o, v)
+                          : (sign ? bfe_i32(x, v, o, w) : bfe_u32(x, v, o, w));
+        vwrite(x, in, field);
         return true;
-    case OP_V_BFE_I32:
-        vwrite(x, in, bfe_i32(x, u(x, in, 0), u(x, in, 1), u(x, in, 2)));
-        return true;
+    }
     case OP_V_BFI_B32: {
         IrVal a = u(x, in, 0);
         vwrite(x, in, x.bor(x.band(a, u(x, in, 1)), x.band(x.bnot(a), u(x, in, 2))));
@@ -2585,11 +2778,35 @@ static bool emit_vector(IrTranslator& x, const RdnaInst& in) {
         return true;
     }
     case OP_V_CVT_F16_U16:
-        vhalf(x, in, uitofp(x, x.band(u(x, in, 0), x.k(0xFFFFu))));
+    case OP_V_CVT_F16_I16: {
+        const bool sign = in.op == OP_V_CVT_F16_I16;
+        IrVal v = u(x, in, 0);
+        v = sign ? x.ashri(x.shli(v, 16u), 16u) : x.band(v, x.k(0xFFFFu));
+        IrVal f32val = sign ? sitofp(x, v) : uitofp(x, v);
+        u64 mode;
+        if (!in.clamp && !in.omod && ir_const_value(x.m, read_float_mode(x), &mode) && !(mode & 12u)) {
+            // Every nonzero i16/u16 is a normal binary16 magnitude or overflows.
+            // Values up to 2^11 fit exactly; RTZ and RNE coincide (no denorm or overflow).
+            u64 small;
+            IrVal exact = x.icmp(IR_ICMP_ULE, v, x.k(2048));
+            if (ir_const_value(x.m, exact, &small) && small) {
+                vwrite_half(x, in, x.f32tof16(f32val));
+                return true;
+            }
+            IrVal raw = x.as_u(f32val);
+            IrVal mag = sign ? x.band(raw, x.k(0x7FFFFFFFu)) : raw;
+            // Rebasing 0 maps to 0; all other source integers are >=1 in magnitude.
+            IrVal rebased = x.sub(x.umax(mag, x.k(0x38000000u)), x.k(0x38000000u));
+            IrVal odd = x.band(x.lshri(rebased, 13u), x.k(1));
+            IrVal rounded = x.lshri(x.add(x.add(rebased, x.k(0xFFFu)), odd), 13u);
+            // At 65520..65535 rounding produces the infinity encoding directly.
+            if (sign) rounded = x.bor(rounded, x.band(x.lshri(raw, 16u), x.k(0x8000u)));
+            vwrite_half(x, in, rounded);
+            return true;
+        }
+        vhalf(x, in, f32val);
         return true;
-    case OP_V_CVT_F16_I16:
-        vhalf(x, in, sitofp(x, x.ashri(x.shli(u(x, in, 0), 16u), 16u)));
-        return true;
+    }
     case OP_V_CVT_U16_F16:
         vhalf_u16(x, in, x.umin(ti_f32_to_u32(x, h(x, in, 0)), x.k(0xFFFFu)));
         return true;

@@ -1340,7 +1340,9 @@ static bool emit_vector(Translator& t, const RdnaInst& in) {
                            fmt(t, "read_uniform_lane((%s & 32u) != 0u ? %s : %s, %s & 31u)", n,
                                vgpr_half(t, r, 1), vgpr_half(t, r, 0), n));
             }
-        } else if (t.exact && (mesh_subwave(t) || !constant_lane(t, in.src[1], &lane))) {
+        } else if (t.exact && (t.wave32 || mesh_subwave(t) || !constant_lane(t, in.src[1], &lane))) {
+            // RDNA 4 can return the caller's lane for WaveReadLaneAt(WaveGetLaneIndex(), constant).
+            // A VGPR can still contain that raw index after inlining. Broadcast the selected lane instead.
             write_sgpr(t, in.dst[0], 0,
                        fmt(t, "read_uniform_lane(%s, %s & %uu)", u(t, in, 0), u(t, in, 1), t.wave_lanes - 1u));
         } else if (!t.exact && in.src[1].kind == OPND_SGPR && sgpr_lane_index(t.tags, in.src[1].reg)) {

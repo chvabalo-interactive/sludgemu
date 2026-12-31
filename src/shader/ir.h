@@ -175,7 +175,12 @@ void ir_set_fast_math(IrModule* m, bool fast);
 // The number of lanes every wave of the program has (a WaveSize the DXIL declares), 0 if unknown (the
 // default): compares of values derived from the lane index fold where the range decides them. A setting
 // of the module that ir_reset keeps.
-void ir_set_wave_lanes(IrModule* m, u32 lanes);
+ void ir_set_wave_lanes(IrModule* m, u32 lanes);
+
+// Per-program guarantees, cleared by ir_reset. Pixel shaders need helper participation
+// before a false wave vote implies a false predicate in every executing lane.
+void ir_set_full_wave_votes(IrModule* m, bool full);
+void ir_set_single_wave_group(IrModule* m, bool single);
 
 // --- constants and types ----------------------------------------------------------------------------------
 
@@ -207,6 +212,10 @@ enum IrF32Prop : u32 {
     IR_F32_NONNEG = 1u << 4,         // sign bit 0 whenever non-NaN (implies IR_F32_NEVER_NEG_ZERO)
 };
 u32 ir_f32_props(const IrModule* m, IrVal v);
+// Examine a float select, including an i32 register select bitcast to f32.
+// Arms retain their original scalar type; no IR is emitted on a failed match.
+bool ir_f32_select_bits(const IrModule* m, IrVal v, IrVal* condition, IrVal* yes, IrVal* no);
+
 
 // --- blocks and control flow ----------------------------------------------------------------------------
 //

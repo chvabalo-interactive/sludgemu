@@ -672,7 +672,10 @@ static void test_gfx7(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out, T
     memcpy(packed.code, k_gfx7_byte_order, sizeof(k_gfx7_byte_order));
     packed.use = {0, 4, 0, 0};
     CHECK(translate_with(ir, packed.code, sizeof(packed), info, false, &desc, &out, &dump));
-    CHECK(count(dump, "0xFF00FF") == 12); // two for each dword of both halves of the wave
+    // v0 is a logical lane ID (0..63), so each half's first store needs no
+    // byte masks. The two unrestricted loaded dwords and their two stores
+    // retain both 00ff00ff masks; all four original stores must survive.
+    CHECK(count(dump, "0xFF00FF") == 8 && count(dump, "rawBufferStore") == 4);
 }
 
 static void test_offset_in_quads(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out, Text& dump) {
@@ -937,7 +940,10 @@ static void test_memory(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out,
 
     CHECK(translate_with(ir, k_spill_reuse_image, sizeof(k_spill_reuse_image), wave32, false, &desc, &out,
                          &dump));
-    CHECK(count(dump, "sampleLevel") == 1 && count(dump, "waveReadLaneAt") == 1);
+    // Reading the initial lane ID from lane 31 gives 31, not a lane-varying
+    // value. Its add into the sampled dword and the final store still execute.
+    CHECK(count(dump, "sampleLevel") == 1 && count(dump, "waveReadLaneAt") == 0 &&
+          count(dump, ", 31\n") == 1 && count(dump, "rawBufferStore") == 1);
     CHECK(shader_translate(k_spill_reuse_image, sizeof(k_spill_reuse_image), wave32, {32, 32}, &hlsl));
 
     CHECK(translate_with(ir, k_lds16_global, sizeof(k_lds16_global), wave32, false, &desc, &out, &dump));
@@ -1167,8 +1173,11 @@ static void test_loop_caps(IrModule* ir, IrShaderDesc* desc, TranslatedShader* o
     CHECK(count(*dump, ", 0x10000\n") == 1 && count(*dump, "ret void") == 2 && out->uses_miss_record);
     // The fixed loop runs its 10 times as the program says: no counter, no note, no miss record.
     CHECK(translate(ir, k_loop_fixed, sizeof(k_loop_fixed), false, desc, out, dump));
-    CHECK(count(*dump, "icmp ult i32") == 1 && count(*dump, "waveIsFirstLane") == 0 &&
-          count(*dump, "atomic") == 0);
+    // The guest computes v4 = 10*3 before its store. Constant evaluation
+    // removes the backedge, but both halves still store exactly 30.
+    CHECK(count(*dump, "icmp ult i32") == 0 && count(*dump, "br ") == 0 &&
+          count(*dump, "waveIsFirstLane") == 0 && count(*dump, "atomic") == 0 &&
+          count(*dump, "rawBufferStore") == 2 && count(*dump, "i32 undef, i32 30, i32 undef") == 2);
     CHECK(!out->uses_miss_record && !declares(*desc, DXIL_CLASS_UAV, SHADER_DIRECTORY_SPACE));
     // Unrolled, it is as fixed: the steps between two tests add up.
     CHECK(translate(ir, k_loop_fixed_unrolled, sizeof(k_loop_fixed_unrolled), false, desc, out, dump));
@@ -1561,8 +1570,20 @@ static void test_write_miss_hoist_and_dedup(IrModule* ir, IrShaderDesc& desc, Tr
     };
     CHECK(translate_with(ir, k_typed_store_run, sizeof(k_typed_store_run), w32, false, &desc, &out, &dump));
     CHECK(count(dump, "switch i32") == 1 && count(dump, "atomicCompareExchange") == 3 &&
-          count(dump, "atomicBinOp") == 1 + 2 * 3 * 3 && count(dump, "waveIsFirstLane") == 0 && out.uses_miss_record);
+          count(dump, "atomicBinOp") == 1 + 2 * 3 * 3 && count(dump, "waveIsFirstLane") == 0 &&
+          out.uses_miss_record);
     check_dxil("write_miss_typed_run");
+
+    // One typed store, unlike the two-store run, can share its immediately following
+    // bookkeeping tail: all three arms still perform their store but only the executed
+    // arm's address/width/EXEC reaches the original three dirty ORs at the join.
+    u32 single_typed[ARRAY_COUNT(k_typed_store_run) - 2];
+    memcpy(single_typed, k_typed_store_run, sizeof(single_typed) - sizeof(u32));
+    single_typed[ARRAY_COUNT(single_typed) - 1] = END;
+    CHECK(translate_with(ir, single_typed, sizeof(single_typed), w32, false, &desc, &out, &dump));
+    CHECK(count(dump, "switch i32") == 1 && count(dump, "atomicCompareExchange") == 3 &&
+          count(dump, "atomicBinOp") == 1 + 3 && out.uses_miss_record);
+    check_dxil("single_typed_shared_eager_tail");
 
     // 3. Wave64 2-half (two lanes per thread) with a typed store through s[16:19] and raw store through
     // s[20:23]: whole-wave hoist + full-EXEC dedup emit 2 checks (6 CAS + 2 ADD instead of 24 + 8).
@@ -1865,6 +1886,55 @@ static void test_flat_choice(IrModule* ir, IrShaderDesc* desc, TranslatedShader*
     chosen.release();
 }
 
+// Strict legacy multiply: inspect def-use edges, not just opcode counts. Only an
+// ordered comparison of each actual multiply input against +0 (not unordered)
+// may choose the literal positive-zero result; otherwise return that multiply.
+static bool has_exact_zero_wins_mul(const IrModule* m) {
+    auto def = [&](IrVal v, IrInstView* out) {
+        if (v == IR_NONE)
+            return false;
+        for (u32 b = 0; b < ir_block_count(m); ++b) {
+            for (u32 i = 0; i < ir_inst_count(m, b); ++i) {
+                IrInstView x = ir_inst(m, b, i);
+                if (x.value == v) {
+                    *out = x;
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+    auto positive_zero = [&](IrVal x) {
+        u64 bits = ~u64(0);
+        return ir_type(m, x) == IR_F32 && ir_const_value(m, x, &bits) && bits == 0;
+    };
+    for (u32 b = 0; b < ir_block_count(m); ++b) {
+        for (u32 i = 0; i < ir_inst_count(m, b); ++i) {
+            IrInstView s = ir_inst(m, b, i), pred{}, mul{}, c[2]{};
+            if (s.opcode != IR_OP_SELECT || s.type != IR_F32 || s.arg_count != 3 ||
+                !positive_zero(s.args[1]) || !def(s.args[0], &pred) || !def(s.args[2], &mul) ||
+                pred.opcode != IR_OP_BINOP || pred.sub != IR_OR || pred.type != IR_I1 ||
+                mul.opcode != IR_OP_BINOP || mul.sub != IR_FMUL || pred.arg_count != 2 || mul.arg_count != 2)
+                continue;
+            IrVal inputs[2] = {};
+            for (u32 n = 0; n < 2; ++n) {
+                if (!def(pred.args[n], &c[n]) || c[n].opcode != IR_OP_FCMP || c[n].sub != IR_FCMP_OEQ ||
+                    c[n].arg_count != 2)
+                    break;
+                if (positive_zero(c[n].args[1]))
+                    inputs[n] = c[n].args[0];
+                else if (positive_zero(c[n].args[0]))
+                    inputs[n] = c[n].args[1];
+            }
+            if (inputs[0] != IR_NONE && inputs[1] != IR_NONE &&
+                ((inputs[0] == mul.args[0] && inputs[1] == mul.args[1]) ||
+                 (inputs[0] == mul.args[1] && inputs[1] == mul.args[0])))
+                return true;
+        }
+    }
+    return false;
+}
+
 void test_shader_translate_ir() {
     test_exact_unorm();
     rdna_init();
@@ -2015,7 +2085,7 @@ void test_shader_translate_ir() {
     CHECK(translate_with(ir, k_med3_clamp, sizeof(k_med3_clamp), w32, true, &desc, &out, &dump));
     CHECK(count(dump, "select") == 0 && count(dump, "icmp") == 0);
 
-    // 6. v_mul_legacy_f32 v4, v0, v1 (two unknown VGPRs): one zero compare of min(|v0|, |v1|), no or i1.
+    // 6. Two unknown VGPRs: either signed zero forces +0, even against NaN.
     ShaderInfo w32_2 = w32;
     w32_2.threads[0] = 16;
     w32_2.threads[1] = 2;
@@ -2026,8 +2096,8 @@ void test_shader_translate_ir() {
         END,
     };
     CHECK(translate_with(ir, k_mul_legacy_two, sizeof(k_mul_legacy_two), w32_2, true, &desc, &out, &dump));
-    CHECK(count(dump, "fmul") == 1 && count(dump, "fcmp") == 1 && count(dump, "select") == 1 &&
-          count(dump, "or i1") == 0);
+    CHECK(count(dump, "fmul") == 1 && count(dump, "fcmp oeq") == 2 && count(dump, "select") == 1 &&
+          count(dump, "or i1") == 1 && has_exact_zero_wins_mul(ir));
 
     // 7. uitofp(v0) * 0.5 retains NEVER_INF | NONNEG, so multiplying by uitofp(v1) collapses to plain fmul.
     static const u32 k_mul_legacy_scaled_u32[] = {
