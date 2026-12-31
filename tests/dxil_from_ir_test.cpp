@@ -243,7 +243,17 @@ static bool build_flow(DxilBytes out[2]) {
     IrVal cb_handle = binding_handle(cb);
     IrVal tid = thread_id_x();
     IrVal gi = flat_thread_id();
-    IrVal first = op(DXOP_WaveReadLaneFirst, IR_I32, &tid, 1);
+    // Exercise the guest first-lane idiom through lowering and GPU execution.
+    // The CPU oracle still expects the first thread ID of each wave.
+    ir_set_wave_lanes(m, 32);
+    ir_set_full_wave_votes(m, true);
+    IrVal active = ir_const_bool(m, true);
+    IrVal ballot = ir_extract(m, op(DXOP_WaveActiveBallot, IR_VOID, &active, 1), 0);
+    IrVal bit = op(DXOP_FirstbitLo, IR_I32, &ballot, 1);
+    IrVal elected = ir_select(m, ir_icmp(m, IR_ICMP_EQ, bit, c32(~0u)), c32(0), bit);
+    IrVal index = op(DXOP_WaveGetLaneIndex, IR_VOID, nullptr, 0);
+    IrVal args[] = {ir_select(m, ir_icmp(m, IR_ICMP_EQ, index, elected), tid, c32(0)), c32(1)};
+    IrVal first = op(DXOP_WaveActiveBit, IR_I32, args, 2);
     IrVal is_odd = ir_icmp(m, IR_ICMP_NE, binop(IR_AND, tid, c32(1)), c32(0));
     IrVal odd_lanes = ir_extract(m, op(DXOP_WaveActiveBallot, IR_VOID, &is_odd, 1), 0);
     IrVal row_args[2] = {cb_handle, c32(0)};
@@ -329,6 +339,7 @@ static bool build_flow(DxilBytes out[2]) {
     DxilShaderDesc d = compute_desc(DXIL_FLAG_RAW_STRUCTURED_BUFFERS, resources, 2);
     d.wave_size = 32;
     bool ok = lower("flow", d, out);
+    ir_set_wave_lanes(m, 0);
     if (ok)
         CHECK(dxil_lowering_stats(g_lowering).implied_flags == (DXIL_FLAG_WAVE_OPS | DXIL_FLAG_INT64));
     return ok;

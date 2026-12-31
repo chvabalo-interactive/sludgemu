@@ -2730,6 +2730,50 @@ static void test_exact_short_loop_folding() {
     }
 }
 
+static void test_first_lane_broadcast() {
+    enum { SIMPLE, MASKED, WIDE, HELPERS, FENCE, BRANCH, OTHER_OP, NONZERO };
+    IrModule* m = g_m;
+    for (u32 mode = SIMPLE; mode <= NONZERO; ++mode) {
+        begin(m);
+        ir_set_wave_lanes(m, mode == WIDE ? 64 : 32);
+        ir_set_full_wave_votes(m, mode != HELPERS);
+        IrArray out = ir_array(m, IR_ARRAY_LOCAL, 1);
+        IrVal x = thread_id(m, 0);
+        IrVal lane = ir_dxop(m, DXOP_WaveGetLaneIndex, IR_VOID, nullptr, 0);
+        IrVal active = ir_icmp(m, IR_ICMP_NE, x, i32c(0));
+        IrVal p = mode == MASKED ? active : ir_const_bool(m, true);
+        IrVal lo = ir_extract(m, ir_dxop(m, DXOP_WaveActiveBallot, IR_VOID, &p, 1), 0);
+        IrVal bit = ir_dxop(m, DXOP_FirstbitLo, IR_I32, &lo, 1);
+        IrVal elected = ir_select(m, ir_icmp(m, IR_ICMP_EQ, bit, i32c(~0u)), i32c(0), bit);
+        IrVal selected = ir_select(m, ir_icmp(m, IR_ICMP_EQ, lane, elected), x, i32c(mode == NONZERO));
+        if (mode == FENCE) {
+            IrVal flags = i32c(9);
+            ir_dxop(m, DXOP_Barrier, IR_VOID, &flags, 1);
+        }
+        IrBlock join = IR_NO_BLOCK;
+        if (mode == BRANCH) {
+            IrBlock arm = ir_block(m);
+            join = ir_block(m);
+            ir_cbr(m, active, arm, join);
+            ir_set_block(m, arm);
+            ir_seal(m, arm);
+        }
+        IrVal args[] = {selected, i32c(mode == OTHER_OP ? 2 : 1)};
+        ir_store(m, out, i32c(0), ir_dxop(m, DXOP_WaveActiveBit, IR_I32, args, 2));
+        if (mode == BRANCH) {
+            ir_br(m, join);
+            ir_set_block(m, join);
+            ir_seal(m, join);
+        }
+        ir_ret(m);
+        ir_optimize(m);
+        CHECK(verifies(m));
+        CHECK((block_of(m, IR_OP_DXOP, DXOP_WaveReadLaneFirst) != IR_NO_BLOCK) == (mode == SIMPLE));
+        CHECK((block_of(m, IR_OP_DXOP, DXOP_WaveActiveBit) != IR_NO_BLOCK) == (mode != SIMPLE));
+    }
+    ir_set_wave_lanes(m, 0);
+}
+
 // Only a total, register-only arm whose select uses exactly the voted predicate
 // can lose its bypass edge. Count the branch; never delete an observable store,
 // mismatched previous value, mismatched mask, or lane-sensitive operation.
@@ -2879,6 +2923,7 @@ void test_shader_ir() {
     test_loop_pressure();
     test_loop_invariants();
     test_exact_short_loop_folding();
+    test_first_lane_broadcast();
     test_exact_wave_skip_folding();
     test_pool_release();
     test_table_reuse();

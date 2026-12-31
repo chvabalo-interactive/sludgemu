@@ -3795,6 +3795,48 @@ static bool share_sibling_value(IrModule* m, u32 index, IrBlock b, IrBlock& move
     return true;
 }
 
+// After phis resolve, an EXEC ballot may turn out to cover every participating
+// lane. In wave32 its low word is then nonempty, and OR-ing just the value
+// elected by firstbitlow is a broadcast from the first active lane. Keep the
+// broadcast at the reduction site, with no change of participation since the vote.
+static IrVal first_lane_source(const IrModule* m, const Inst& in, u32 epoch) {
+    if (m->lanes != 32 || !m->full_wave_votes || in.overload != IR_I32)
+        return IR_NONE;
+    auto arg = [&](const Inst& i, u32 n) { return resolve(m, m->operands[i.args + n]); };
+    auto eq = [&](IrVal v, u32 k) { return is_const(m, v) && const_bits(m, v) == k; };
+    auto dx = [](const Inst* i, u32 op) { return i && i->opcode == IR_OP_DXOP && i->aux == op; };
+
+    // WaveActiveBitOr(lane == elected ? value : 0).
+    const Inst* sel = def_of(m, arg(in, 1));
+    if (!eq(arg(in, 2), 1) || !sel || sel->opcode != IR_OP_SELECT || !eq(arg(*sel, 2), 0))
+        return IR_NONE;
+    const Inst* test = def_of(m, arg(*sel, 0));
+    if (!test || test->opcode != IR_OP_ICMP || test->sub != IR_ICMP_EQ ||
+        !dx(def_of(m, arg(*test, 0)), DXOP_WaveGetLaneIndex))
+        return IR_NONE;
+
+    // elected = bit == -1 ? 0 : bit, bit = firstbitlow(ballot(true).x).
+    const Inst* elected = def_of(m, arg(*test, 1));
+    if (!elected || elected->opcode != IR_OP_SELECT || !eq(arg(*elected, 1), 0))
+        return IR_NONE;
+    const Inst* empty = def_of(m, arg(*elected, 0));
+    IrVal bit = arg(*elected, 2);
+    if (!empty || empty->opcode != IR_OP_ICMP || empty->sub != IR_ICMP_EQ ||
+        arg(*empty, 0) != bit || !eq(arg(*empty, 1), ~0u))
+        return IR_NONE;
+    const Inst* first = def_of(m, bit);
+    if (!dx(first, DXOP_FirstbitLo))
+        return IR_NONE;
+    const Inst* lo = def_of(m, arg(*first, 1));
+    if (!lo || lo->opcode != IR_OP_EXTRACT || lo->aux != 0)
+        return IR_NONE;
+    const Inst* ballot = def_of(m, arg(*lo, 0));
+    if (!dx(ballot, DXOP_WaveActiveBallot) || ballot->block != in.block || ballot->epoch != epoch ||
+        !eq(arg(*ballot, 1), 1))
+        return IR_NONE;
+    return arg(*sel, 1);
+}
+
 // Value numbering along the dominator tree: an instruction equal to one in a dominating position is
 // replaced by it. Instructions whose operands were replaced since they were built are folded again
 // first (the builder already folded the others with the same operands). With `roots` (a flag per block),
@@ -3834,7 +3876,16 @@ static void number_values(IrModule* m, const u8* roots = nullptr) {
                 }
                 NumberKind kind = number_kind(*in);
                 if (kind == NUMBER_NEVER) {
-                    if (has_side_effects(*in))
+                    if (in->opcode == IR_OP_DXOP && in->aux == DXOP_WaveActiveBallot)
+                        in->epoch = epoch;
+                    else if (in->opcode == IR_OP_DXOP && in->aux == DXOP_WaveActiveBit) {
+                        if (IrVal source = first_lane_source(m, *in, epoch)) {
+                            in->aux = DXOP_WaveReadLaneFirst;
+                            args[0] = ir_const_i32(m, in->aux);
+                            args[1] = source;
+                            in->arg_count = 2;
+                        }
+                    } else if (has_side_effects(*in))
                         epoch = ++m->epoch;
                     continue;
                 }
