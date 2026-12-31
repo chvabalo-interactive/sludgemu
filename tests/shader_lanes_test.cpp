@@ -4088,7 +4088,7 @@ static bool test_eager_store_gpu(GpuBench& b) {
     constexpr u64 page = ((u64)SHADER_DIRECTORY_GRANULES << SHADER_DIRECTORY_GRANULE_SHIFT) -
                          (1u << SHADER_DIRECTORY_PAGE_SHIFT);
     constexpr u32 base = 0xef00;
-    static constexpr u32 offsets[] = {0x20, 0x7c, 0xfc};
+    static constexpr u32 offsets[] = {0x20, 0x40, 0x7c, 0xfc};
     static const u32 code[] = {
         0xbe830380,                                 // s_mov_b32 s3, 0
         0xf4080301, 0xfa000000u | (view_slot * 32u), // s_load_dwordx4 s[12:15], s[2:3], slot
@@ -4097,8 +4097,9 @@ static bool test_eager_store_gpu(GpuBench& b) {
         0xbf8cc07f,                                 // s_waitcnt lgkmcnt(0)
         0xbefe0381,                                 // s_mov_b32 exec_lo, 1
         0xe0781000u | offsets[0], 0x80030402,       // buffer_store_dwordx4 v[4:7], v2, s[12:15], 0 offen
-        0xe0781000u | offsets[1], 0x80030402,       // spills to the next bitmap word in the same part
-        0xe0781000u | offsets[2], 0x80030402,       // spills into the next part
+        0xe0782000u | offsets[1], 0x80030402,       // idxen: reuse the bounds header for the eager address
+        0xe0781000u | offsets[2], 0x80030402,       // spills to the next bitmap word in the same part
+        0xe0781000u | offsets[3], 0x80030402,       // spills into the next part
         0xbf810000,                                 // s_endpgm
     };
 

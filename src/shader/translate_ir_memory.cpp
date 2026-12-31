@@ -232,7 +232,8 @@ static IrVal write_miss_active(IrTranslator& x, bool whole_wave_call) {
 // program in its miss record entry (SHADER_WRITE_MISS_OFFSET). Repeat checks of the same (descriptor,
 // active) pair in one program block are skipped, and typed buffer runs hoist the check out of
 // emit_element_run's 3-way switch.
-static void note_read_only_store(IrTranslator& x, u32 reg, u32 site, bool whole_wave_call) {
+static void note_read_only_store(IrTranslator& x, u32 reg, u32 site, bool whole_wave_call,
+                                 IrVal kind = IR_NONE) {
     IrVal active = write_miss_active(x, whole_wave_call);
     u64 c = 0;
     if (ir_const_value(x.m, active, &c) && !c)
@@ -263,7 +264,9 @@ static void note_read_only_store(IrTranslator& x, u32 reg, u32 site, bool whole_
             x.write_miss_cache_exec[x.write_miss_cache_count++] = key_exec;
         }
     }
-    IrVal read_only = x.ne(x.band(shadow_kind_dword(x, reg), x.k(SHADER_SHADOW_READ_ONLY)), x.k(0));
+    if (kind == IR_NONE)
+        kind = shadow_kind_dword(x, reg);
+    IrVal read_only = x.ne(x.band(kind, x.k(SHADER_SHADOW_READ_ONLY)), x.k(0));
     // One predicate serves both tests below: `active` is EXEC (both halves for a whole-wave
     // hoist, this half's otherwise, see write_miss_active), held as a per-lane broadcast mask
     // (0 or all ones, as ti_exec_cond tests), so a lane runs this store through a read-only
@@ -1954,9 +1957,8 @@ static void emit_typed_heap_access(IrTranslator& x, const RdnaInst& in, bool rea
 
 // Match the descriptor's actual host format (the raw/typed validation mismatch). A typed R32 view
 // takes element, not byte, coordinates.
-static bool emit_heap_buffer_atomic(IrTranslator& x, const RdnaInst& in, u32 rsrc, IrVal address) {
+static bool emit_heap_buffer_atomic(IrTranslator& x, const RdnaInst& in, u32 rsrc, IrVal address, IrVal kind) {
     IrModule* m = x.m;
-    IrVal kind = shadow_kind_dword(x, rsrc);
     IrVal key = x.band(kind, x.k(SHADER_SHADOW_BUFFER_R32 |
                                 (SHADER_SHADOW_ELEMENT_MASK << SHADER_SHADOW_ELEMENT_SHIFT)));
     IrVal slot = descriptor_slot(x, rsrc);
@@ -2011,7 +2013,7 @@ static bool emit_heap_buffer_atomic(IrTranslator& x, const RdnaInst& in, u32 rsr
 // One access through the desktop view of a heap buffer descriptor in `rsrc` (emit_heap_buffer_access):
 // formatted through a typed view (`comps` components at index `element_index`), or raw at byte `address`.
 static bool emit_heap_buffer_access(IrTranslator& x, const RdnaInst& in, bool read_write, u32 rsrc,
-                                    IrVal element_index, IrVal address, u32 dwords, u32 comps) {
+                                    IrVal element_index, IrVal address, u32 dwords, u32 comps, IrVal kind) {
     bool store = is_store(in.op);
     bool d16 = is_d16_format(in.op);
     if (comps) {
@@ -2048,7 +2050,7 @@ static bool emit_heap_buffer_access(IrTranslator& x, const RdnaInst& in, bool re
         return true;
     }
     if (is_buffer_atomic(in.op))
-        return emit_heap_buffer_atomic(x, in, rsrc, address);
+        return emit_heap_buffer_atomic(x, in, rsrc, address, kind);
     IrVal handle = heap_view(x, rsrc, raw_shape(read_write));
     if (in.enc == ENC_MTBUF)
         return emit_mtbuf_access(x, in, handle, address, store, true);
@@ -2175,17 +2177,16 @@ IrVal ti_direct_read(IrTranslator& x) {
 // view bounds the rest. A stride of 0 (which the shadow gives raw views, with OOB_SELECT 0 and records in
 // bytes) checks the byte offset.
 static IrVal indexed_offset(IrTranslator& x, u32 rsrc, IrVal index, IrVal offset, bool oob_zero,
-                            bool load, IrVal* kind, bool* safe_bias) {
+                            bool load, IrVal* header, bool* safe_bias) {
     IrVal d1, records;
     const IrVal* words = x.bounds_words[(rsrc & 127) / 4];
     if (oob_zero && words[0] == ti_sgpr(x, rsrc) && words[1] == ti_sgpr(x, rsrc + 1) &&
         words[2] == ti_sgpr(x, rsrc + 2)) {
         // The handle and the packed metadata share one bounded slot calculation.
         IrVal at = x.mul(descriptor_slot(x, rsrc), x.k(SHADER_SHADOW_RECORD_BYTES));
-        IrVal header = ti_shadow_raw_load(x, at, 15);
-        *kind = ir_extract(x.m, header, 0);
-        d1 = ir_extract(x.m, header, 2);
-        records = ir_extract(x.m, header, 3);
+        *header = ti_shadow_raw_load(x, at, 15);
+        d1 = ir_extract(x.m, *header, 2);
+        records = ir_extract(x.m, *header, 3);
     } else {
         d1 = ti_sgpr_data(x, rsrc + 1);
         records = ti_sgpr_data(x, rsrc + 2);
@@ -2362,6 +2363,7 @@ static bool emit_buffer(IrTranslator& x, const RdnaInst& in) {
         u32 comps = 0;
         IrVal address = IR_NONE;
         IrVal written_at = IR_NONE, written_bytes = IR_NONE; // a write's console offset and size (mark_eager)
+        IrVal header = IR_NONE, kind = IR_NONE;
         if (typed) {
             const RdnaOperand& so = in.src[2];
             bool no_soffset = (so.kind == OPND_SPECIAL && so.reg == SRC_NULL) ||
@@ -2387,17 +2389,17 @@ static bool emit_buffer(IrTranslator& x, const RdnaInst& in) {
             // (the shadow's copy of the slot's while it is unchanged), and the console's bounds.
             IrVal offset = x.add(x.add(voffset, x.k((u32)in.mem.offset)), soffset(x, in, 2));
             IrVal b = offset;
-            IrVal kind = IR_NONE;
             bool safe_bias = false;
             if (in.mem.idxen) {
                 if (buffer_bounds_readable(t, rsrc)) {
                     bool oob_zero = descriptor_origin(t, rsrc, 4, HEAP_RESOURCES, 0) == ORIGIN_HEAP;
-                    b = indexed_offset(x, rsrc, index, offset, oob_zero, !store && !atomic, &kind, &safe_bias);
+                    b = indexed_offset(x, rsrc, index, offset, oob_zero, !store && !atomic, &header, &safe_bias);
                 } else {
                     IrVal stride = x.band(x.lshri(ti_sgpr_data(x, rsrc + 1), 16), x.k(0x3FFFu));
                     b = x.add(x.mul(index, stride), offset);
                 }
             }
+            kind = header ? ir_extract(x.m, header, 0) : shadow_kind_dword(x, rsrc);
             address = view_offset(x, rsrc, b, kind, safe_bias);
             written_at = b;
             u32 bytes = atomic ? 4 : dwords * 4;
@@ -2411,18 +2413,21 @@ static bool emit_buffer(IrTranslator& x, const RdnaInst& in) {
             written_bytes = x.k(bytes);
         }
         if ((store || atomic) && !(typed && x.element_write_miss_noted))
-            note_read_only_store(x, rsrc, in.offset, false);
+            note_read_only_store(x, rsrc, in.offset, false, kind);
         IrVal write_exec = (store || atomic) ? ti_exec_cond(x) : IR_NONE;
         for (ViewPass v = view_begin(x, access, rsrc); view_next(x, v);)
-            if (!emit_heap_buffer_access(x, in, v.read_write, rsrc, index, address, dwords, comps))
+            if (!emit_heap_buffer_access(x, in, v.read_write, rsrc, index, address, dwords, comps, kind))
                 return false;
         if ((store || atomic) && !t.failed) {
             // The title address the write reached: the view's base (the console descriptor's, as the
             // shadow holds it while the slot is unchanged) plus the write's offset in the view.
             IrVal lo, hi;
-            address_sum(x, ti_sgpr_data(x, rsrc),
-                        x.band(ti_sgpr_data(x, rsrc + 1), x.k(address_high_bits(x))), 0, written_at, &lo,
-                        &hi);
+            // indexed_offset returns a header only for the original aligned
+            // descriptor with matching SSA addresses. Its null slot is all
+            // zero, just like the separately clamped scalar shadow reads.
+            IrVal base_lo = header ? ir_extract(x.m, header, 1) : ti_sgpr_data(x, rsrc);
+            IrVal base_hi = header ? ir_extract(x.m, header, 2) : ti_sgpr_data(x, rsrc + 1);
+            address_sum(x, base_lo, x.band(base_hi, x.k(address_high_bits(x))), 0, written_at, &lo, &hi);
             if (typed && store && x.single_store_eager_tail) {
                 IrVal active = write_exec, pred = ir_write_predicate(x.m);
                 if (pred != IR_NONE)
