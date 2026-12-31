@@ -2189,6 +2189,7 @@ struct LinearMipCopy {
     u32 row_pitch;
     u64 src_offset;         // placement offset in `buffer` (or the load's source)
     u32 dst_y;              // destination Y in texels (non-zero for split run copies)
+    u32 dst_x;              // destination X in texels for a row split across runs
     ID3D12Resource* buffer; // per-copy source buffer; null: the load's
 };
 
@@ -2503,8 +2504,8 @@ static bool plan_copy_from_title_memory(SyncEntry& e, u64 size, u32 cur_map_epoc
     // Split direct copies: the run lookup serves copies straight from each run's permanent buffer, so
     // no copy spans a backing boundary. With window_only the lookup also accepts a span held only in
     // already-open windows, where a full direct translation fails on scattered frames; the runs it
-    // returns are still classified by their own type below. Layouts whose rows cross a run, or whose
-    // copies don't fit the batch, fall through to the whole-span path below.
+    // returns are still classified by their own type below. Only split within rows to avoid
+    // materializing tiles for window pages, not to replace a single staged window-only copy.
     auto try_runs = [&](bool window_only) -> bool {
         u32 run_count = 0;
         bool run_flush = false;
@@ -2533,17 +2534,20 @@ static bool plan_copy_from_title_memory(SyncEntry& e, u64 size, u32 cur_map_epoc
                 win_bytes_total += rr.bytes;
             expect += rr.bytes;
         }
+        FormatInfo fmt = format_info(r->desc.Format);
+        bool splittable = fmt.kind == FORMAT_KIND_COLOR || fmt.kind == FORMAT_KIND_BLOCK_COMPRESSED;
+        u32 split_bytes = pt_bytes && win_bytes_total && splittable ? fmt.bytes_per_element : 0;
         u32 total = 0;
         bool any_pt = false;
         ID3D12Resource* first_buf = nullptr;
         for (u32 k = 0; runs_ok && k < num_mips; k++) {
             const LinearMipSpec& ms = lp->mips[k];
             u32 room = copies_cap - total;
-            u32 mcap = room < run_count ? room : run_count; // one mip has at most run_count bands
+            u32 mcap = room < ARRAY_COUNT(s_run_copies) ? room : ARRAY_COUNT(s_run_copies);
             u32 n = 0;
             if (!mcap || !tx_linear_plan_rows(s_tx_runs, run_count, ms.src_offset, ms.src_pitch,
                                               ms.row_bytes, ms.block_rows, unrestricted, s_run_copies,
-                                              mcap, &n)) {
+                                              mcap, &n, split_bytes)) {
                 runs_ok = false;
                 break;
             }
@@ -2553,8 +2557,9 @@ static bool plan_copy_from_title_memory(SyncEntry& e, u64 size, u32 cur_map_epoc
                 if (!first_buf)
                     first_buf = rr.address.buffer;
                 mips_buf[*mips_count + total + c] = {
-                    ms.subresource, ms.width, rc.rows * lp->block_height, ms.src_pitch, rc.place,
-                    rc.y0 * lp->block_height, rr.address.buffer};
+                    ms.subresource, rc.width_bytes / fmt.bytes_per_element * lp->block_width,
+                    rc.rows * lp->block_height, ms.src_pitch, rc.place, rc.y0 * lp->block_height,
+                    rc.x_bytes / fmt.bytes_per_element * lp->block_width, rr.address.buffer};
                 if (rr.page_table)
                     any_pt = true;
             }
@@ -2815,7 +2820,7 @@ static void emit_direct_linear_copies(ID3D12GraphicsCommandList8* list, const Di
                                                    D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
                 src.PlacedFootprint.Offset = mc.src_offset;
                 src.PlacedFootprint.Footprint = {ld.format, mc.width, mc.height, 1, mc.row_pitch};
-                list->CopyTextureRegion(&dst, 0, mc.dst_y, 0, &src, nullptr);
+                list->CopyTextureRegion(&dst, mc.dst_x, mc.dst_y, 0, &src, nullptr);
             }
         }
 
@@ -2845,7 +2850,7 @@ static void emit_direct_linear_copies(ID3D12GraphicsCommandList8* list, const Di
                                                    D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
                 src.PlacedFootprint.Offset = mc.src_offset;
                 src.PlacedFootprint.Footprint = {ld.format, mc.width, mc.height, 1, mc.row_pitch};
-                list->CopyTextureRegion(&dst, 0, mc.dst_y, 0, &src, nullptr);
+                list->CopyTextureRegion(&dst, mc.dst_x, mc.dst_y, 0, &src, nullptr);
             }
             texture_barrier(list, ld.texture, false, dedicated_queue);
         }

@@ -67,6 +67,7 @@
 #include "gpu/tile_pool.h"
 #include "hle/d3d12/d3d12_objects.h"
 #include "hle/d3d12/submit_group.h"
+#include "hle/d3d12/texture_sync.h"
 #include "loader/stubs.h"
 #include "test.h"
 
@@ -656,6 +657,108 @@ static void run_ring_parts_case(ID3D12CommandQueue* queue, u32 slot) {
     gpu_wait_idle();
 }
 
+struct TextureClaims {
+    HANDLE start;
+    D3D12_RESOURCE_DESC desc;
+    ID3D12Resource* claimed[256];
+    u32 count;
+};
+
+static DWORD WINAPI claim_textures(void* arg) {
+    auto& batch = *(TextureClaims*)arg;
+    WaitForSingleObject(batch.start, INFINITE);
+    while (batch.count < ARRAY_COUNT(batch.claimed)) {
+        ID3D12Resource* texture = console_reserved_texture_acquire(batch.desc);
+        if (!texture)
+            break; // a contended drain can miss
+        batch.claimed[batch.count++] = texture;
+    }
+    return 0;
+}
+
+// Two drain batches still in flight, with one already idle shape repeatedly needed by a
+// different producer. The idle texture must be reusable without waiting for the backlog.
+static void run_reserved_reuse(ID3D12Device13* device, ID3D12CommandQueue* queue, u32 slot) {
+    D3D12_RESOURCE_DESC d = {};
+    d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    d.Width = d.Height = 256;
+    d.DepthOrArraySize = d.MipLevels = d.SampleDesc.Count = 1;
+    d.Layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
+    d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    auto create = [&]() {
+        ID3D12Resource* texture = nullptr;
+        CHECK(SUCCEEDED(device->CreateReservedResource2(&d, D3D12_BARRIER_LAYOUT_COMMON, nullptr, nullptr,
+                                                        0, nullptr, IID_PPV_ARGS(&texture))));
+        return texture;
+    };
+    GpuRetirePoint idle = {}, pending = {};
+    gpu_retire_point(&idle);
+    CHECK(gpu_retire_point_reached(idle));
+    u64 held = gpu_queue_reserve(slot);
+    gpu_retire_point(&pending);
+    CHECK(!gpu_retire_point_reached(pending));
+    ID3D12Resource* original[256];
+    for (auto& item : original) {
+        item = create();
+        console_reserved_texture_retire(item, pending);
+    }
+    trim_probe(GiB(1), GiB(1));
+    CHECK(!console_reserved_texture_acquire(d));
+    d.Width = 512;
+    ID3D12Resource* texture = create();
+    for (u32 i = 0; i < 64 && texture; i++) {
+        ID3D12Resource* previous = texture;
+        console_reserved_texture_retire(texture, idle);
+        texture = console_reserved_texture_acquire(d);
+        CHECK(texture == previous);
+    }
+    if (texture)
+        texture->Release();
+    gpu_queue_execute_reserved(queue, slot, held, 0, nullptr);
+    gpu_queue_wait(slot, held);
+    d.Width = 256;
+    // Race requesters against the same completed batch. Keep every result alive until
+    // ownership has been checked, including the serial drain after contended misses.
+    HANDLE start = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    CHECK(start != nullptr);
+    if (!start)
+        return;
+    TextureClaims batches[4] = {};
+    HANDLE workers[3] = {};
+    for (auto& batch : batches) {
+        batch.start = start;
+        batch.desc = d;
+    }
+    for (u32 i = 0; i < ARRAY_COUNT(workers); i++) {
+        workers[i] = CreateThread(nullptr, 0, claim_textures, &batches[i], 0, nullptr);
+        CHECK(workers[i] != nullptr);
+    }
+    SetEvent(start);
+    for (HANDLE worker : workers) {
+        if (worker) {
+            CHECK(WaitForSingleObject(worker, INFINITE) == WAIT_OBJECT_0);
+            CloseHandle(worker);
+        }
+    }
+    claim_textures(&batches[3]);
+    CloseHandle(start);
+    for (auto& batch : batches) {
+        for (u32 i = 0; i < batch.count; i++) {
+            u32 j = 0;
+            while (j < ARRAY_COUNT(original) && original[j] != batch.claimed[i])
+                j++;
+            CHECK(j < ARRAY_COUNT(original));
+            if (j < ARRAY_COUNT(original)) {
+                original[j] = nullptr;
+                batch.claimed[i]->Release();
+            }
+        }
+    }
+    for (auto item : original)
+        CHECK(!item);
+    CHECK(!console_reserved_texture_acquire(d));
+}
+
 // Completed slots are reclaimed by the normal reclaim paths (gpu_tiles_reclaim, and the periodic
 // gpu_tiles_update_compaction check): a 4 KiB slot freed while a reserved number is outstanding keeps
 // its tile pending and the pool at 192 MiB (a pinned heap for the slot, a second pinned heap and a
@@ -1040,6 +1143,7 @@ static int run_tile_reclaim(ID3D12Device13* device) {
 
     run_ring_floor_case(queue, slot);
     run_ring_parts_case(queue, slot);
+    run_reserved_reuse(device, queue, slot);
     gpu_queue_unregister(slot);
     queue->Release();
     printf("on_taken: tile-reclaim %s (%d failures)\n", g_failures ? "FAILED" : "passed", g_failures);
@@ -1902,6 +2006,88 @@ static void run_mixed_untile_gpu(ID3D12Device* device, ID3D12CommandQueue* queue
     }
 }
 
+// A 7680-byte row straddles both edges of the GPU-written page. Exercise the real
+// upload planner and compare every texel, including the marker in the second fragment.
+static void run_mixed_linear(ID3D12Device* device, ID3D12CommandQueue* queue, u32 slot,
+                             ID3D12CommandAllocator* allocator, ID3D12GraphicsCommandList* list,
+                             u8* base, const u8* expected) {
+    if (!console_layout_generation())
+        CHECK(console_layout_init(CONSOLE_SERIES_X));
+    texture_sync_init();
+    constexpr u32 width = 1920, height = 1080, pitch = width * 4;
+    ConsoleResource r = {};
+    r.gpu_address = (u64)base;
+    r.console_bytes = MIXED_BYTES;
+    r.desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    r.desc.Width = width;
+    r.desc.Height = height;
+    r.desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    r.desc.DepthOrArraySize = r.desc.MipLevels = r.desc.SampleDesc.Count = 1;
+    r.desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    D3D12_RESOURCE_DESC desc = {};
+    desc.Dimension = r.desc.Dimension;
+    desc.Width = width;
+    desc.Height = height;
+    desc.Format = r.desc.Format;
+    desc.DepthOrArraySize = desc.MipLevels = desc.SampleDesc.Count = 1;
+    D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_DEFAULT};
+    CHECK(SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                    D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                    IID_PPV_ARGS(&r.texture))));
+    ID3D12GraphicsCommandList8* upload = nullptr;
+    CHECK(SUCCEEDED(list->QueryInterface(IID_PPV_ARGS(&upload))));
+    ID3D12Resource* readback = make_readback(device, pitch * height, 0xCC);
+    if (!r.texture || !upload || !readback) {
+        CHECK(false);
+        if (r.texture)
+            r.texture->Release();
+        if (upload)
+            upload->Release();
+        if (readback)
+            readback->Release();
+        return;
+    }
+    GpuRing scratch = {}, staging = {};
+    scratch.slot = staging.slot = slot;
+    staging.upload = true;
+    TextureUploadSources sources = {};
+    PageTableUsage before = {}, after = {};
+    gpu_page_tables_usage(&before);
+    CHECK(SUCCEEDED(allocator->Reset()));
+    CHECK(SUCCEEDED(upload->Reset(allocator, nullptr)));
+    texture_sync_add(&r);
+    u64 number = 0;
+    bool recorded = texture_sync_record(slot, &number, upload, nullptr, 0, &sources, &scratch, &staging);
+    CHECK(recorded && number);
+    if (number) {
+        gpu_page_tables_submit(queue);
+        ID3D12CommandList* commands[] = {upload};
+        gpu_queue_execute_reserved(queue, slot, number, recorded ? 1 : 0, commands, GpuListAccess::Texture);
+        gpu_queue_wait(slot, number);
+    }
+    gpu_page_tables_usage(&after);
+    CHECK(after.tiles == before.tiles && after.downloads == before.downloads);
+    CHECK(!scratch.buffer && !staging.buffer);
+    CHECK(SUCCEEDED(allocator->Reset()));
+    CHECK(SUCCEEDED(list->Reset(allocator, nullptr)));
+    D3D12_TEXTURE_COPY_LOCATION src = {r.texture, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+    D3D12_TEXTURE_COPY_LOCATION dst = {readback, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+    dst.PlacedFootprint.Footprint = {desc.Format, width, height, 1, pitch};
+    list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    CHECK(SUCCEEDED(list->Close()));
+    ID3D12CommandList* commands[] = {list};
+    gpu_queue_wait(slot, gpu_queue_execute(queue, slot, 1, commands, GpuListAccess::Texture));
+    CHECK(readback_equals(readback, expected, pitch * height));
+    texture_sync_remove(&r);
+    for (u32 i = 0; i < sources.count; i++)
+        sources.resources[i]->Release();
+    gpu_ring_release(&scratch);
+    gpu_ring_release(&staging);
+    readback->Release();
+    upload->Release();
+    r.texture->Release();
+}
+
 static void run_mixed_read_runs(ID3D12Device* device, ID3D12CommandQueue* queue, u32 slot,
                                 ID3D12CommandAllocator* allocator, ID3D12GraphicsCommandList* list) {
     MemAddressLimits limits = {};
@@ -2014,6 +2200,7 @@ static void run_mixed_read_runs(ID3D12Device* device, ID3D12CommandQueue* queue,
     CHECK(memcmp(read_back, expected, MIXED_BYTES) == 0);
     readback->Unmap(0, nullptr);
 
+    run_mixed_linear(device, queue, slot, allocator, list, base, expected);
     // --- an alias of the same frames: refused until prepared, then the same bytes through its runs ---
     u8* alias = (u8*)mem_reserve_placeholder(4 * PAGE_BYTES, limits, flags, PAGE_READWRITE, 0);
     CHECK(alias != nullptr);
@@ -2376,6 +2563,71 @@ static u64 gpu_fill(ID3D12Device* device, ID3D12CommandAllocator* allocator, ID3
     gpu_queue_wait(slot, number);
     upload->Release();
     return number;
+}
+
+// A bounded write's copyback uses only initialized reach. A new read view can join the reach before
+// the handoff, but its pending fill still comes from title memory, not from stale tile bytes.
+static void run_partial_zero_copyback(ID3D12Device* device, ID3D12CommandQueue* queue, u32 slot,
+                                      ID3D12CommandAllocator* allocator, ID3D12GraphicsCommandList* list,
+                                      u32 part, bool sparse) {
+    MemAddressLimits limits = {};
+    mem_gpu_window(&limits.lowest, &limits.highest);
+    u8* page = (u8*)mem_reserve_placeholder(PAGE_BYTES, limits,
+                                            MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS | MEM_RANGE_GPU_LOCAL,
+                                            PAGE_READWRITE, 0);
+    CHECK(page != nullptr);
+    if (!page)
+        return;
+    u64 frame = 0;
+    bool allocated = mem_physical_alloc(1, &frame);
+    CHECK(allocated);
+    bool mapped = allocated && mem_map_physical(page, 1, &frame);
+    CHECK(mapped);
+    ID3D12Resource* readback = mapped ? make_readback(device, PAGE_BYTES, 0xCD) : nullptr;
+    CHECK(!mapped || readback);
+    if (readback) {
+        memset(page, 0, PAGE_BYTES);
+        u32 offset = part * PART;
+        *(u32*)(page + offset) = 0x11223344u;
+        *(u32*)(page + offset + PART - 4) = 0x55667788u;
+        *(u32*)(page + 6 * PART + 16) = 0xCAFEBABEu;
+        GpuAddress w = {};
+        bool pt = false;
+        CHECK(gpu_translate((u64)page + offset, PART, GPU_WRITE, &w, &pt, false, false, false, nullptr,
+                            false, true) && pt);
+        if (pt) {
+            u64 page_offset = w.offset - offset;
+            if (sparse) {
+                // Reach both ends, but not the poisoned part between them.
+                GpuAddress last = {};
+                CHECK(gpu_translate((u64)page + PAGE_BYTES - 4, 4, GPU_READ, &last, &pt, false, false,
+                                    false, nullptr, false, true) && pt);
+            }
+            gpu_fill(device, allocator, list, queue, slot, w, page_offset, offset, 0, PART);
+            // Reproduce residue from a previous use of the tile outside this unit's current reach.
+            gpu_fill(device, allocator, list, queue, slot, w, page_offset, 6 * PART, 0xA5A5A5A5u, PART);
+            GpuAddress r = {};
+            CHECK(gpu_translate((u64)page + 6 * PART, PART, GPU_READ, &r, &pt, false, false, false, nullptr,
+                                false, true) && pt);
+
+            PageTableUsage before = {}, after = {};
+            gpu_page_tables_usage(&before);
+            CHECK(*(volatile u32*)(page + offset + PART - 4) == 0);
+            CHECK(*(volatile u32*)(page + offset) == 0);
+            gpu_page_tables_usage(&after);
+            CHECK(after.snapshot_zero == before.snapshot_zero + 1);
+            CHECK(after.snapshot_backing == before.snapshot_backing);
+            CHECK(*(u32*)(page + 6 * PART + 16) == 0xCAFEBABEu);
+            CHECK(*(u32*)(page + 6 * PART) == 0);
+
+            read_tile(allocator, list, queue, slot, readback, w, page_offset);
+            CHECK(tile_part_is(readback, 6, page + 6 * PART)); // unchanged zero dwords go up too
+        }
+        readback->Release();
+    }
+    CHECK(mem_release(page));
+    if (allocated)
+        mem_physical_free(1, &frame);
 }
 
 // A tile is kept current, and watched, only for the 4 KiB parts bounded views reach: CPU writes elsewhere
@@ -3763,6 +4015,9 @@ int main(int argc, char** argv) {
     gpu_eager_init();
     run_partial_reach(device, queue, slot, allocator, list);
     run_partial_reach_taken(device, queue, slot, allocator, list);
+    run_partial_zero_copyback(device, queue, slot, allocator, list, 2, false);
+    run_partial_zero_copyback(device, queue, slot, allocator, list, 15, false);
+    run_partial_zero_copyback(device, queue, slot, allocator, list, 0, true);
     run_bounded_list_translations(device, queue, slot, allocator, list);
     run_fine_watches(device, queue, slot, allocator, list);
     run_fine_watches_taken_eager(device, queue, slot, allocator, list);
@@ -3815,6 +4070,7 @@ int main(int argc, char** argv) {
     GpuRetirePoint removed_point = {};
     gpu_handed_point(&removed_point);
     CHECK(gpu_retire_point_wait(removed_point, GetTickCount64() + WAIT_MS) == GpuWaitResult::Removed);
+    CHECK(!gpu_retire_point_reached(removed_point));
 
     free_recorder(&recorder_w);
     free_recorder(&recorder_b);

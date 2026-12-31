@@ -335,9 +335,23 @@ static void test_linear_run_split() {
     CHECK(copies[0].run == 0 && copies[0].y0 == 0 && copies[0].rows == 32 && copies[0].place == 0x10000);
     CHECK(copies[1].run == 1 && copies[1].y0 == 32 && copies[1].rows == 32 && copies[1].place == 0x90000);
 
-    // A row crossing a run boundary can't be copied from either run.
+    // Without a known element size, crossing a run boundary still requires fallback.
     TxLinearRowRun cross[2] = {{0, 0x1100, 0}, {0x1100, 0x1000, 0}};
     CHECK(!tx_linear_plan_rows(cross, 2, 0, 0x1000, 0x200, 2, true, copies, 8, &n));
+    CHECK(tx_linear_plan_rows(cross, 2, 0, 0x1000, 0x200, 2, true, copies, 8, &n, 16));
+    CHECK(n == 3 && copies[0].rows == 1 && copies[0].width_bytes == 0x200);
+    CHECK(copies[1].run == 0 && copies[1].place == 0x1000 && copies[1].y0 == 1 &&
+          copies[1].x_bytes == 0 && copies[1].width_bytes == 0x100);
+    CHECK(copies[2].run == 1 && copies[2].place == 0 && copies[2].y0 == 1 &&
+          copies[2].x_bytes == 0x100 && copies[2].width_bytes == 0x100);
+    CHECK(!tx_linear_plan_rows(cross, 2, 0, 0x1000, 0x200, 2, true, copies, 2, &n, 16) && !n);
+    // Three fragments, then a padded row. The second cut bisects a 16-byte block.
+    TxLinearRowRun multi[] = {{0, 512, 0}, {512, 520, 512}, {1032, 4096, 0}};
+    CHECK(!tx_linear_plan_rows(multi, 3, 0, 2048, 1536, 2, true, copies, 8, &n, 16) && !n);
+    CHECK(tx_linear_plan_rows(multi, 3, 0, 2048, 1536, 2, true, copies, 8, &n, 8));
+    CHECK(n == 4 && copies[2].x_bytes == 1032 && copies[2].width_bytes == 504);
+    CHECK(copies[3].y0 == 1 && copies[3].place == 1016 && !copies[3].x_bytes);
+    CHECK(!tx_linear_plan_rows(multi, 3, 0, 2048, 1536, 2, false, copies, 8, &n, 8) && !n);
 
     // A boundary in the padding between rows splits between them: row 1 ends at 0x1100, row 2
     // starts at 0x2000.
@@ -384,6 +398,49 @@ static void test_linear_run_split() {
     // Rows outside the runs, and no rows at all, are failures.
     CHECK(!tx_linear_plan_rows(runs, 2, 0x40000, 0x1000, 0x800, 1, true, copies, 8, &n));
     CHECK(!tx_linear_plan_rows(runs, 2, 0, 0x1000, 0x800, 0, true, copies, 8, &n));
+}
+
+// Walk a cut across padded rows byte by byte. Validate rectangles against the original
+// backing offsets, independently of how many whole rows the planner groups together.
+static void test_linear_cuts() {
+    constexpr u32 pitch = 768, width = 640, rows = 5, bytes = pitch * rows;
+    for (u32 block = 1; block <= 16; block *= 2) {
+        for (u32 cut = 1; cut < bytes; cut++) {
+            TxLinearRowRun runs[] = {{0, cut, 512}, {cut, bytes - cut, 8192}};
+            TxLinearCopy copies[4];
+            u32 n = 0;
+            bool ok = tx_linear_plan_rows(runs, 2, 0, pitch, width, rows, true, copies, 4, &n, block);
+            CHECK(ok == (cut % pitch >= width || cut % block == 0));
+            if (!ok) {
+                CHECK(!n);
+                continue;
+            }
+            u32 cursor = 0;
+            for (u32 i = 0; i < n; i++) {
+                const auto& c = copies[i];
+                CHECK(c.run < 2);
+                if (c.run >= 2)
+                    return;
+                const auto& run = runs[c.run];
+                CHECK(c.width_bytes && c.width_bytes % block == 0 && c.rows && c.rows <= rows);
+                CHECK(c.x_bytes + c.width_bytes <= width);
+                for (u32 j = 0; j < c.rows; j++) {
+                    CHECK(cursor == (c.y0 + j) * width + c.x_bytes);
+                    u64 at = run.off + c.place - run.place + j * pitch;
+                    CHECK(at == (c.y0 + j) * pitch + c.x_bytes);
+                    CHECK(at >= run.off && at + c.width_bytes <= run.off + run.len);
+                    cursor += c.width_bytes;
+                }
+            }
+            CHECK(cursor == width * rows);
+            if (tx_linear_plan_rows(runs, 2, 0, pitch, width, rows, false, copies, 4, &n, block)) {
+                for (u32 i = 0; i < n; i++)
+                    CHECK(copies[i].place % 512 == 0);
+            } else {
+                CHECK(!n);
+            }
+        }
+    }
 }
 
 static void test_mixed_runs() {
@@ -466,5 +523,6 @@ void test_texture_source_plan() {
     test_dirty_subresource_mask();
     test_copy_mapped_batched_fence();
     test_linear_run_split();
+    test_linear_cuts();
     test_mixed_runs();
 }

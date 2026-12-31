@@ -21,12 +21,14 @@
 // convoying behind an unreached one; entries whose point stays unreached past
 // RESERVED_POOL_MAX_DEFER_MS are ejected to gpu_retire instead (aged fallback: no starvation, and
 // death is always safe). Pending slots are a free-listed fixed array: snapshot/take by generation,
-// no memmoves, no allocation.
+// no memmoves, no allocation. A shape miss reserves part of its next drain for that shape so
+// a distant, already reusable entry can satisfy it without a new driver allocation. The rest
+// of the drain still serves aged entries and the rotating scan.
 //
 // Pure data structure: the caller owns the pool lock and passes lock/point callbacks so that no
 // GPU or COM call ever runs under the pool lock (drain snapshots under the lock, queries points
 // unlocked, applies decisions under the lock). Evicted ready entries are proven complete and go
-// to gpu_release_completed; ejected pending entries go to gpu_retire_batch with their own point.
+// to gpu_release_completed; ejected pending entries go through normal GPU retirement.
 
 #include <d3d12.h>
 #include <intrin.h>
@@ -48,8 +50,9 @@ static_assert(RESERVED_POOL_PER_KEY_CAP >= 2u && RESERVED_POOL_PER_KEY_CAP <= RE
               "reserved pool per-key cap must be in [2, READY_CAP]");
 static_assert((RESERVED_POOL_BUCKETS & (RESERVED_POOL_BUCKETS - 1u)) == 0u,
               "reserved pool bucket count must be a power of two");
-static_assert((RESERVED_POOL_PENDING_CAP & 63u) == 0u,
-              "reserved pool pending capacity must be a multiple of 64");
+static_assert((RESERVED_POOL_PENDING_CAP & 63u) == 0u &&
+                  (RESERVED_POOL_PENDING_CAP & (RESERVED_POOL_PENDING_CAP - 1u)) == 0u,
+              "reserved pool pending capacity must be a power of two and a multiple of 64");
 static_assert(RESERVED_POOL_READY_CAP < RESERVED_POOL_NONE && RESERVED_POOL_PENDING_CAP < RESERVED_POOL_NONE,
               "reserved pool capacities must fit below RESERVED_POOL_NONE");
 
@@ -160,14 +163,20 @@ struct ReservedTexturePool {
         GpuRetirePoint point;
         u64 retired_ms;
         u32 gen; // bumped on release: stale snapshots never match a reused slot
-        u16 free_next;
+        u16 bucket_prev;
+        u16 next; // next bucket member when occupied; next free slot otherwise
         bool occupied;
+    };
+    struct PendingBucket {
+        u16 head;
+        u16 tail;
     };
 
     ReadySlot ready[RESERVED_POOL_READY_CAP];
     KeySlot keys[RESERVED_POOL_READY_CAP];
     u16 buckets[RESERVED_POOL_BUCKETS];
     PendingSlot pending[RESERVED_POOL_PENDING_CAP];
+    PendingBucket pending_buckets[RESERVED_POOL_PENDING_CAP];
     u64 pending_occupied[RESERVED_POOL_PENDING_WORDS];
     u64 pending_min_retired_ms;
     u16 free_head;
@@ -216,7 +225,8 @@ inline void reserved_pool_ensure_init(ReservedTexturePool* p) {
         p->pending[i].resource = nullptr;
         p->pending[i].gen = 0;
         p->pending[i].occupied = false;
-        p->pending[i].free_next = (i + 1u < RESERVED_POOL_PENDING_CAP) ? (u16)(i + 1u) : RESERVED_POOL_NONE;
+        p->pending[i].next = (i + 1u < RESERVED_POOL_PENDING_CAP) ? (u16)(i + 1u) : RESERVED_POOL_NONE;
+        p->pending_buckets[i] = {RESERVED_POOL_NONE, RESERVED_POOL_NONE};
     }
     memset(p->pending_occupied, 0, sizeof(p->pending_occupied));
     p->pending_min_retired_ms = ~0ull;
@@ -392,12 +402,26 @@ inline bool reserved_retire_point_equal(const GpuRetirePoint& a, const GpuRetire
            memcmp(a.generation, b.generation, sizeof(a.generation)) == 0;
 }
 
+inline ReservedTexturePool::PendingBucket& reserved_pool_pending_bucket(ReservedTexturePool* p,
+                                                                        const ReservedTextureKey& key) {
+    return p->pending_buckets[reserved_texture_key_hash(key) & (RESERVED_POOL_PENDING_CAP - 1u)];
+}
+
 inline void reserved_pool_release_pending_slot(ReservedTexturePool* p, u16 idx) {
     ReservedTexturePool::PendingSlot& s = p->pending[idx];
+    auto& bucket = reserved_pool_pending_bucket(p, s.key);
+    if (s.bucket_prev == RESERVED_POOL_NONE)
+        bucket.head = s.next;
+    else
+        p->pending[s.bucket_prev].next = s.next;
+    if (s.next == RESERVED_POOL_NONE)
+        bucket.tail = s.bucket_prev;
+    else
+        p->pending[s.next].bucket_prev = s.bucket_prev;
     s.occupied = false;
     s.resource = nullptr;
     s.gen++;
-    s.free_next = p->pending_free_head;
+    s.next = p->pending_free_head;
     p->pending_free_head = idx;
     p->pending_occupied[idx >> 6] &= ~(1ull << (idx & 63u));
     p->pending_count--;
@@ -425,8 +449,16 @@ inline void reserved_pool_push_pending(ReservedTexturePool* p, void* resource, c
         p->evicted_pending++;
     }
     u16 idx = p->pending_free_head;
-    p->pending_free_head = p->pending[idx].free_next;
     ReservedTexturePool::PendingSlot& s = p->pending[idx];
+    p->pending_free_head = s.next;
+    auto& bucket = reserved_pool_pending_bucket(p, key);
+    s.bucket_prev = bucket.tail;
+    s.next = RESERVED_POOL_NONE;
+    if (bucket.tail == RESERVED_POOL_NONE)
+        bucket.head = idx;
+    else
+        p->pending[bucket.tail].next = idx;
+    bucket.tail = idx;
     s.resource = resource;
     s.key = key;
     s.point = point;
@@ -448,16 +480,31 @@ struct ReservedPendingCandidate {
     u64 retired_ms;
 };
 
-// Copies pending entries for unlocked point queries: aged entries first (so the fallback always
-// makes progress), then the rest from a rotating cursor so unreached low-index slots cannot
-// convoy behind newer LIFO-reused slots. Caller holds the pool lock.
+inline ReservedPendingCandidate reserved_pool_pending_candidate(const ReservedTexturePool* p, u16 idx) {
+    const auto& s = p->pending[idx];
+    return {idx, s.gen, s.resource, s.key, s.point, s.retired_ms};
+}
+
+// Reserve up to a quarter of the snapshot for exact matches (oldest handoffs first, usually
+// reached sooner). Then sample aged entries and fill from a rotating cursor. Caller holds the lock.
 inline u32 reserved_pool_snapshot_pending(ReservedTexturePool* p, u64 now_ms, ReservedPendingCandidate* out,
-                                          u32 cap) {
+                                          u32 cap, const ReservedTextureKey* wanted = nullptr) {
     reserved_pool_ensure_init(p);
     if (!p->pending_count || !cap)
         return 0;
     u32 n = 0;
     u64 seen[RESERVED_POOL_PENDING_WORDS] = {};
+    if (wanted && p->pending_count > cap) {
+        u32 probes = 0;
+        for (u16 i = reserved_pool_pending_bucket(p, *wanted).head;
+             i != RESERVED_POOL_NONE && n < cap / 4u && probes < cap;
+             i = p->pending[i].next, probes++) {
+            if (!reserved_texture_key_equal(p->pending[i].key, *wanted))
+                continue;
+            out[n++] = reserved_pool_pending_candidate(p, i);
+            seen[i >> 6] |= 1ull << (i & 63u);
+        }
+    }
 
     if (reserved_pending_aged(p->pending_min_retired_ms, now_ms)) {
         u64 min_seen = ~0ull;
@@ -472,25 +519,19 @@ inline u32 reserved_pool_snapshot_pending(ReservedTexturePool* p, u64 now_ms, Re
                 const ReservedTexturePool::PendingSlot& s = p->pending[i];
                 if (s.retired_ms < min_seen)
                     min_seen = s.retired_ms;
-                if (!reserved_pending_aged(s.retired_ms, now_ms))
+                if (!reserved_pending_aged(s.retired_ms, now_ms) || (seen[w] & (1ull << bit)))
                     continue;
                 if (n == cap) {
                     completed_scan = false;
                     break;
                 }
                 seen[w] |= 1ull << bit;
-                ReservedPendingCandidate& c = out[n++];
-                c.slot = i;
-                c.gen = s.gen;
-                c.resource = s.resource;
-                c.key = s.key;
-                c.point = s.point;
-                c.retired_ms = s.retired_ms;
+                out[n++] = reserved_pool_pending_candidate(p, i);
             }
             if (!completed_scan)
                 break;
         }
-        if (completed_scan && n == 0)
+        if (completed_scan && !reserved_pending_aged(min_seen, now_ms))
             p->pending_min_retired_ms = min_seen;
     }
 
@@ -514,14 +555,7 @@ inline u32 reserved_pool_snapshot_pending(ReservedTexturePool* p, u64 now_ms, Re
                 _BitScanForward64(&bit, bits);
                 bits &= bits - 1ull;
                 u16 i = (u16)((w << 6) + bit);
-                const ReservedTexturePool::PendingSlot& s = p->pending[i];
-                ReservedPendingCandidate& c = out[n++];
-                c.slot = i;
-                c.gen = s.gen;
-                c.resource = s.resource;
-                c.key = s.key;
-                c.point = s.point;
-                c.retired_ms = s.retired_ms;
+                out[n++] = reserved_pool_pending_candidate(p, i);
                 last_slot = i;
                 have_last = true;
             }
@@ -544,18 +578,25 @@ inline bool reserved_pool_take_pending(ReservedTexturePool* p, const ReservedPen
 typedef void (*ReservedPoolLockFn)(void* ctx, bool acquire);
 typedef bool (*ReservedPoolPointFn)(const GpuRetirePoint& point, void* ctx);
 
+struct ReservedPoolRequest {
+    const ReservedTextureKey& key;
+    void* resource;
+};
+
 // One drain round: snapshot under the lock, query retire points unlocked, then promote reached
 // entries to ready (LRU or per-key evictions to out_release, proven complete) and eject aged
 // unreached ones to out_retire. Output capacities must each be >= RESERVED_POOL_DRAIN_MAX; a
-// candidate whose output list is full is left pending for the next round. Returns entries acted on.
+// candidate whose output list is full is left pending for the next round. A reached candidate for
+// `request` can transfer directly to the requester without consuming a ready slot. Returns entries acted on.
 inline u32 reserved_pool_drain_pending(ReservedTexturePool* p, u64 now_ms, ReservedPoolLockFn lock_fn,
                                        ReservedPoolPointFn point_fn, void* ctx, void** out_release,
                                        u32* out_release_n, u32 release_cap, void** out_retire, u32* out_retire_n,
-                                       u32 retire_cap) {
+                                       u32 retire_cap, ReservedPoolRequest* request = nullptr) {
     ReservedPendingCandidate cands[RESERVED_POOL_DRAIN_MAX];
     bool reached[RESERVED_POOL_DRAIN_MAX];
     lock_fn(ctx, true);
-    u32 n = reserved_pool_snapshot_pending(p, now_ms, cands, RESERVED_POOL_DRAIN_MAX);
+    u32 n = reserved_pool_snapshot_pending(p, now_ms, cands, RESERVED_POOL_DRAIN_MAX,
+                                          request ? &request->key : nullptr);
     lock_fn(ctx, false);
     for (u32 i = 0; i < n; i++) {
         if (i > 0 && reserved_retire_point_equal(cands[i].point, cands[i - 1].point))
@@ -569,6 +610,15 @@ inline u32 reserved_pool_drain_pending(ReservedTexturePool* p, u64 now_ms, Reser
         bool aged = reserved_pending_aged(cands[i].retired_ms, now_ms);
         if (!reached[i] && !aged)
             continue;
+        if (reached[i] && request && !request->resource &&
+            reserved_texture_key_equal(cands[i].key, request->key)) {
+            if (reserved_pool_take_pending(p, cands[i])) {
+                request->resource = cands[i].resource;
+                p->hits++;
+                acted++;
+            }
+            continue;
+        }
         // Never strand a taken slot: decide with capacities checked before taking.
         if (reached[i] && *out_release_n >= release_cap &&
             (p->ready_count == RESERVED_POOL_READY_CAP ||

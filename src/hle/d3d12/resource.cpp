@@ -176,13 +176,14 @@ static bool reserved_point_reached(const GpuRetirePoint& point, void*) {
 
 // One drain round if no other thread is draining. Release-list entries are proven complete
 // (promoted past their retire point), so they release asynchronously with no ring wait;
-// retire-list entries are aged-out pending ones released against their own points.
+// retire-list entries aged out before completion and still need normal GPU retirement.
 static void drain_reserved_pending(u64 now_ms, void** to_release, u32* rel_n, u32 rel_cap, void** to_retire,
-                                   u32* ret_n, u32 ret_cap) {
+                                   u32* ret_n, u32 ret_cap, ReservedPoolRequest* request = nullptr) {
     if (!TryAcquireSRWLockExclusive(&g_reserved_pool.drain_lock))
         return;
     reserved_pool_drain_pending(&g_reserved_pool.pool, now_ms, reserved_pool_lock_op, reserved_point_reached,
-                                &g_reserved_pool.lock, to_release, rel_n, rel_cap, to_retire, ret_n, ret_cap);
+                                &g_reserved_pool.lock, to_release, rel_n, rel_cap, to_retire, ret_n, ret_cap,
+                                request);
     ReleaseSRWLockExclusive(&g_reserved_pool.drain_lock);
 }
 
@@ -194,21 +195,24 @@ static void flush_reserved_drain_out(void** to_release, u32 rel_n, void** to_ret
 }
 
 static ID3D12Resource* acquire_reserved_texture_key(const ReservedTextureKey& key) {
-    u64 now_ms = GetTickCount64();
-    void* to_release[RESERVED_POOL_DRAIN_MAX];
-    u32 rel_n = 0;
-    void* to_retire[RESERVED_POOL_DRAIN_MAX];
-    u32 ret_n = 0;
-
     AcquireSRWLockExclusive(&g_reserved_pool.lock);
     bool have_pending = g_reserved_pool.pool.pending_count != 0;
     ID3D12Resource* tex = (ID3D12Resource*)reserved_pool_pop_ready(&g_reserved_pool.pool, key, !have_pending);
     ReleaseSRWLockExclusive(&g_reserved_pool.lock);
-    if (!tex && have_pending) {
-        drain_reserved_pending(now_ms, to_release, &rel_n, ARRAY_COUNT(to_release), to_retire, &ret_n,
-                               ARRAY_COUNT(to_retire));
+    if (tex || !have_pending)
+        return tex;
+
+    void* to_release[RESERVED_POOL_DRAIN_MAX];
+    u32 rel_n = 0;
+    void* to_retire[RESERVED_POOL_DRAIN_MAX];
+    u32 ret_n = 0;
+    ReservedPoolRequest request = {key, nullptr};
+    drain_reserved_pending(GetTickCount64(), to_release, &rel_n, ARRAY_COUNT(to_release), to_retire, &ret_n,
+                           ARRAY_COUNT(to_retire), &request);
+    tex = (ID3D12Resource*)request.resource;
+    if (!tex) {
         AcquireSRWLockExclusive(&g_reserved_pool.lock);
-        tex = (ID3D12Resource*)reserved_pool_pop_ready(&g_reserved_pool.pool, key, true);
+        tex = (ID3D12Resource*)reserved_pool_pop_ready(&g_reserved_pool.pool, key);
         ReleaseSRWLockExclusive(&g_reserved_pool.lock);
     }
     flush_reserved_drain_out(to_release, rel_n, to_retire, ret_n);
@@ -258,7 +262,7 @@ void console_reserved_texture_retire(ID3D12Resource* texture, const GpuRetirePoi
 
     flush_reserved_drain_out(to_release, rel_n, to_retire, ret_n);
     if (overflow)
-        gpu_retire((IUnknown*)overflow); // the oldest pending entry, released against its own point
+        gpu_retire((IUnknown*)overflow); // the oldest pending entry, not proven complete
 }
 
 // Textures following the title's mappings get reserved desktop textures (see texture_sync): their

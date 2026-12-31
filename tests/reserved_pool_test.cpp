@@ -95,11 +95,11 @@ static GpuRetirePoint make_point(u64 v) {
 }
 
 static u32 drain_pool(ReservedTexturePool* pool, MockPoolCtx* ctx, u64 now_ms, void** rel, u32* rel_n,
-                      void** ret, u32* ret_n) {
+                      void** ret, u32* ret_n, ReservedPoolRequest* request = nullptr) {
     *rel_n = 0;
     *ret_n = 0;
     return reserved_pool_drain_pending(pool, now_ms, mock_lock, mock_point_reached, ctx, rel, rel_n,
-                                       RESERVED_POOL_DRAIN_MAX, ret, ret_n, RESERVED_POOL_DRAIN_MAX);
+                                       RESERVED_POOL_DRAIN_MAX, ret, ret_n, RESERVED_POOL_DRAIN_MAX, request);
 }
 
 static void test_pending_drain_and_defer() {
@@ -435,6 +435,99 @@ static void test_pending_cursor_no_convoy() {
     free(pool);
 }
 
+static void test_pending_acquire_behind_unrelated_batch() {
+    ReservedTexturePool* pool = (ReservedTexturePool*)calloc(1, sizeof(ReservedTexturePool));
+    CHECK(pool != nullptr);
+    if (!pool)
+        return;
+
+    ReservedTextureKey wanted = {}, other = {};
+    CHECK(reserved_texture_key_from_desc(
+        make_desc0(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 512, 512, 1, 8, DXGI_FORMAT_BC1_UNORM), &wanted));
+    CHECK(reserved_texture_key_from_desc(
+        make_desc0(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 512, 512, 1, 8, DXGI_FORMAT_BC7_UNORM), &other));
+
+    void* overflow = nullptr;
+    void* aged = (void*)(uintptr_t)0x4000;
+    void* blocked = (void*)(uintptr_t)0x4001;
+    void* reusable = (void*)(uintptr_t)0x4002;
+    constexpr u64 now = 100 + RESERVED_POOL_MAX_DEFER_MS;
+    reserved_pool_push_pending(pool, aged, other, make_point(99), 100, &overflow);
+    for (u32 i = 1; i < RESERVED_POOL_DRAIN_MAX; i++)
+        reserved_pool_push_pending(pool, (void*)(uintptr_t)(0x5000 + i), other, make_point(99), now, &overflow);
+    reserved_pool_push_pending(pool, blocked, wanted, make_point(20), now, &overflow);
+    reserved_pool_push_pending(pool, reusable, wanted, make_point(10), now, &overflow);
+    CHECK(overflow == nullptr);
+
+    MockPoolCtx ctx = {10, false, 0};
+    void* rel[RESERVED_POOL_DRAIN_MAX];
+    void* ret[RESERVED_POOL_DRAIN_MAX];
+    u32 rel_n, ret_n;
+    ReservedPoolRequest request = {wanted, nullptr};
+    // Both matching entries are behind a full batch. Claim only the reached one, while
+    // unrelated aged work still gets retired and no ready slot is occupied by the direct hit.
+    CHECK(drain_pool(pool, &ctx, now, rel, &rel_n, ret, &ret_n, &request) == 2);
+    CHECK(request.resource == reusable);
+    CHECK(ret_n == 1 && ret[0] == aged);
+    CHECK(rel_n == 0);
+    CHECK(reserved_pool_pop_ready(pool, wanted, false) == nullptr);
+
+    request.resource = nullptr;
+    CHECK(drain_pool(pool, &ctx, now, rel, &rel_n, ret, &ret_n, &request) == 0);
+    CHECK(request.resource == nullptr);
+
+    ctx.completed = 20;
+    CHECK(drain_pool(pool, &ctx, now, rel, &rel_n, ret, &ret_n, &request) == 1);
+    CHECK(request.resource == blocked);
+    CHECK(ctx.point_while_locked == 0);
+    free(pool);
+}
+
+// Simulate overflow in the unlocked fence query. A later owner can occupy the
+// same slot with the same shape, but the earlier fence cannot release it.
+static void test_pending_acquire_racing_overflow() {
+    auto* pool = (ReservedTexturePool*)calloc(1, sizeof(ReservedTexturePool));
+    CHECK(pool != nullptr);
+    if (!pool)
+        return;
+    ReservedTextureKey wanted = {}, other = {};
+    CHECK(reserved_texture_key_from_desc(
+        make_desc0(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 128, 128, 1, 1, DXGI_FORMAT_R8_UNORM), &wanted));
+    other = wanted;
+    other.width *= 2;
+    void* first = (void*)(uintptr_t)0x4000;
+    void* replacement = (void*)(uintptr_t)0x4001;
+    void* overflow = nullptr;
+    reserved_pool_push_pending(pool, first, wanted, make_point(1), 1, &overflow);
+    for (u32 i = 1; i < RESERVED_POOL_PENDING_CAP; i++)
+        reserved_pool_push_pending(pool, (void*)(uintptr_t)(0x5000 + i), other, make_point(3), 2, &overflow);
+    struct Race {
+        MockPoolCtx ctx;
+        ReservedTexturePool* pool;
+        ReservedTextureKey key;
+        void* replacement;
+        void* evicted;
+    } race = {{1, false, 0}, pool, wanted, replacement, nullptr};
+    auto query = [](const GpuRetirePoint& point, void* raw) {
+        auto& r = *(Race*)raw;
+        CHECK(!r.ctx.locked);
+        if (!r.evicted)
+            reserved_pool_push_pending(r.pool, r.replacement, r.key, make_point(2), 3, &r.evicted);
+        return point.after[0] <= r.ctx.completed;
+    };
+    void* rel[RESERVED_POOL_DRAIN_MAX];
+    void* ret[RESERVED_POOL_DRAIN_MAX];
+    u32 rel_n = 0, ret_n = 0;
+    ReservedPoolRequest request = {wanted, nullptr};
+    CHECK(reserved_pool_drain_pending(pool, 3, mock_lock, query, &race, rel, &rel_n, ARRAY_COUNT(rel),
+                                      ret, &ret_n, ARRAY_COUNT(ret), &request) == 0);
+    CHECK(race.evicted == first && !request.resource && !rel_n && !ret_n);
+    race.ctx.completed = 2;
+    CHECK(drain_pool(pool, &race.ctx, 4, rel, &rel_n, ret, &ret_n, &request) == 1);
+    CHECK(request.resource == replacement && !rel_n && !ret_n);
+    free(pool);
+}
+
 void test_reserved_pool() {
     test_reserved_keys();
     test_pending_drain_and_defer();
@@ -442,4 +535,6 @@ void test_reserved_pool() {
     test_lifo_lru_and_overflow();
     test_per_key_cap_and_lru_tail_reinsert();
     test_pending_cursor_no_convoy();
+    test_pending_acquire_behind_unrelated_batch();
+    test_pending_acquire_racing_overflow();
 }

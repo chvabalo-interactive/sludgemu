@@ -105,13 +105,20 @@ A tiled page the CPU can reach (through any address showing its frame) has two c
 - **Small values the CPU polls** (fence values, counters written at the end of work) are written to
   title memory through a window as well as to the page tables.
 
-Texture uploads (`hle/d3d12/texture_sync`) read whichever copy is current.
+Texture uploads (`hle/d3d12/texture_sync`) read whichever copy is current. A linear texture
+can cross from a window into a GPU-written tile even in the middle of a row. Where the copy
+alignment permits, the GPU copies the two parts directly, without allocating tiles for the
+window pages. A texel or compressed block is never split.
 
 ## Textures
 
 Desktop textures lay texels out their own way, so they are resources of their own. Textures the GPU
 only reads are reserved textures whose tiles hold the desktop layout and are mapped where the title
 mapped memory; their contents come from title memory.
+
+Unmapped reserved textures can be reused once every queue has finished with them. A request
+checks matching shapes first even when many unrelated textures are waiting on the GPU. Only
+the empty resource is reused, never the previous owner's contents.
 
 Sparse texture-tile heaps are compacted live (`texture_sync`, `gpu/tile_pool`): a heap of 64 MiB
 holding only a few live tiles is marked draining, and paced batches copy its tiles into a temporary

@@ -1,6 +1,7 @@
 #include "gpu/page_tables.h"
 #include "gpu/pix_events.h"
 
+#include <bit>
 #include <intrin.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -145,8 +146,8 @@ static void set_watch_splits(Unit* u, u16 splits) {
 // The invariant: nothing writes a tile outside its unit's reach, and nothing reads a tile outside it into
 // title memory or into a decision. Takes, copies back, returns and eager merges and flushes all stay
 // within it (taken_4k lies within write_4k); the tile's bytes outside it are left over and never looked
-// at, and neither are a snapshot's there (a snapshot is a copy of the whole tile): sub-pages that join
-// the reach go up whole, never as changed dwords against the snapshot.
+// at, and neither are a snapshot's there: sub-pages that join the reach go up whole, never as changed
+// dwords against the snapshot. The reach only resets when the tile and its snapshot are discarded.
 
 // Eager units (gpu/eager_units.h): a unit becomes one at its first copy back that waited for GPU work, as
 // submissions that may write title pages wait behind it (see GpuPtWriter), or after repeated ones that
@@ -162,8 +163,8 @@ static void set_watch_splits(Unit* u, u16 splits) {
 // Only units copied back have one, they go with the unit's tile, and their count is bounded: past it, a
 // unit's uploads are whole pages as before.
 //
-// A tile copied back as zeros needs no buffer of its own: every such unit shares s_zero_tile, and gets a
-// private buffer only when dwords go up into it (a title writing part of a cleared page: glyph caches,
+// A zero copyback needs no buffer of its own: such units share s_zero_tile, and get a private buffer
+// when nonzero contents go up into the tile (a title writing part of a cleared page: glyph caches,
 // video frames). A tile that goes back to zeros gives its buffer up again. So what is held is the
 // snapshots whose pages have contents, not those that were copied back.
 #define SNAPSHOT_MAX   2048 // 128 MiB
@@ -628,8 +629,8 @@ static void release_freed_tiles() {
     g_pt.freed_tiles.count = 0;
 }
 
-// A private buffer for the unit's snapshot, made if it holds none: zero-filled when it held the shared
-// zero page and what goes up is still zeros there, fully overwritten otherwise. Page tables lock held.
+// A private buffer for the unit's snapshot. Zero-fill a new buffer unless the caller overwrites all
+// of it. Page tables lock held.
 static u32* unit_snapshot_private(Unit* u, bool zero_fill) {
     if (u->snapshot && u->snapshot != s_zero_tile)
         return (u32*)u->snapshot;
@@ -646,45 +647,63 @@ static u32* unit_snapshot_private(Unit* u, bool zero_fill) {
             FATAL("out of memory for a page table snapshot");
         return nullptr;
     }
-    if (u->snapshot == s_zero_tile) {
+    if (u->snapshot == s_zero_tile)
         g_pt.snap_zero--;
-        if (zero_fill)
-            memset(s, 0, GPU_TILE_SIZE);
-    }
+    if (zero_fill)
+        memset(s, 0, GPU_TILE_SIZE);
     u->snapshot = s;
     return s;
 }
 
-// The unit's snapshot after a copy back: a slot like any other, holding the shared zero page when the
-// tile is zeros or a private buffer holding the tile. nullptr past SNAPSHOT_MAX: uploads are whole
-// pages. Page tables lock held.
-static const u32* snapshot_copied_back(Unit* u) {
+static void copy_subpages(u8* dst, const u8* src, u16 mask) {
+    if (mask == 0xFFFFu) {
+        memcpy(dst, src, GPU_TILE_SIZE);
+        return;
+    }
+    for (u32 at = 0, first, count; pt_mask_next_run(mask, &at, &first, &count);)
+        memcpy(dst + first * 4096u, src + first * 4096u, count * 4096u);
+}
+
+static bool readback_is_zero(u16 mask) {
+    if (mask == 0xFFFFu)
+        return !memcmp(g_pt.readback_mapped, s_zero_tile, GPU_TILE_SIZE);
+    for (u32 at = 0, first, count; pt_mask_next_run(mask, &at, &first, &count);)
+        if (memcmp(g_pt.readback_mapped + first * 4096u, s_zero_tile, count * 4096u))
+            return false;
+    return true;
+}
+
+// Update the baseline only where the copyback established it. Outside the reach (or in pending
+// fills) pooled tile bytes are irrelevant, and cannot force a snapshot allocation. Past the budget,
+// units keep uploading without a snapshot. Page tables lock held.
+static void snapshot_copied_back(Unit* u, u16 mask) {
     if (!u->snapshot) {
         if (g_pt.snapshots >= SNAPSHOT_MAX) {
             LOG_W_ONCE("gpu", "%u page table units hold snapshots; further ones upload whole pages",
                        SNAPSHOT_MAX);
-            return nullptr;
+            return;
         }
         g_pt.snapshots++;
     }
-    if (!memcmp(g_pt.readback_mapped, s_zero_tile, GPU_TILE_SIZE)) {
+    if (readback_is_zero(mask)) {
         if (u->snapshot != s_zero_tile) {
             free((u32*)u->snapshot); // a page cleared: the shared page stands for it from now on
             g_pt.snap_zero++;
         }
         u->snapshot = s_zero_tile;
-        return s_zero_tile;
+        return;
     }
-    u32* s = unit_snapshot_private(u, false);
+    // Scattered upload staging copies the whole buffer, even though its write bits exclude unused
+    // sub-pages. Keep those bytes initialized if this is a new, partial snapshot.
+    u32* s = unit_snapshot_private(u, mask != 0xFFFFu);
     if (!s) {
         // No memory for a brand-new snapshot (an already-held one fails closed above): the unit keeps
         // none and its uploads are whole pages, as before.
         g_pt.snapshots--;
         LOG_W_ONCE("gpu", "no memory for a page table snapshot; uploads of the page are whole pages");
-        return nullptr;
+        return;
     }
-    memcpy(s, g_pt.readback_mapped, GPU_TILE_SIZE);
-    return s;
+    copy_subpages((u8*)s, g_pt.readback_mapped, mask);
 }
 
 // Drops the unit's snapshot: its next upload is a whole page. A shared zero one has no buffer to give
@@ -4613,6 +4632,14 @@ static void on_taken(const void* addr) {
     }
     u32 tile = u->tile;
     u->flags &= ~UNIT_HOST_CURRENT;
+    const u16 taken_mask = u->taken_4k ? u->taken_4k : u->reach_4k; // never past the reach
+    const u16 writable = u->write_4k ? u->write_4k : 0xFFFFu;
+    // An eager slot starts from this readback. Its lazy snapshot also outlives eager merges, so keep its
+    // existing full-tile baseline if this handoff may promote. The copyback count can only reset below.
+    const bool may_promote = (taken_mask & writable) == writable &&
+                             ((writers_done && fault_wait_us) || u->copybacks >= EAGER_COPYBACKS - 1);
+    const u16 snapshot_mask =
+        may_promote ? 0xFFFFu : (u16)((u->reach_4k & ~u->fill_4k) | taken_mask);
     // A frame freed (and maybe handed out again) during the wait holds another owner's memory now: the
     // tile's contents are not merged into it.
     u8* host = frame_replaced ? nullptr : host_page(u, key, true);
@@ -4622,10 +4649,14 @@ static void on_taken(const void* addr) {
     HRESULT hr = E_FAIL;
     bool recorded = host && pool && begin_list(g_pt.download);
     if (recorded) {
-        memcpy(s_download_before, host, GPU_TILE_SIZE);
+        copy_subpages((u8*)s_download_before, host, taken_mask);
+        // Keep one GPU copy even for sparse reach: only its enclosing span crosses to the readback
+        // heap. The CPU never examines holes within that span or stale bytes from earlier downloads.
+        u32 first = std::countr_zero((u32)snapshot_mask) * 4096u;
+        u32 copy_bytes = std::bit_width((u32)snapshot_mask) * 4096u - first;
         {
             SLUDGE_PIX_GPU(g_pt.download.list, "Coherence/Read back tile");
-            g_pt.download.list->CopyBufferRegion(g_pt.readback, 0, pool, src, GPU_TILE_SIZE);
+            g_pt.download.list->CopyBufferRegion(g_pt.readback, first, pool, src + first, copy_bytes);
         }
         hr = g_pt.download.list->Close();
         if (SUCCEEDED(hr)) {
@@ -4668,19 +4699,17 @@ static void on_taken(const void* addr) {
                            (unsigned)mirror, (unsigned)u->write_4k);
             }
         }
-        u16 taken_mask = u->taken_4k ? u->taken_4k : u->reach_4k; // never past the reach (see Reach)
-        u16 live_write_mask = u->write_4k ? u->write_4k : 0xFFFFu;
-        if (u->taken_4k & ~live_write_mask) {
+        if (u->taken_4k & ~writable) {
             g_pt.counters.mask_mismatches++;
             LOG_W_ONCE("gpu", "taken page 0x%llx: taken mask 0x%x is not within write mask 0x%x", va,
-                       (unsigned)u->taken_4k, (unsigned)live_write_mask);
+                       (unsigned)u->taken_4k, (unsigned)writable);
         }
         give_mask = u->taken_4k ? u->taken_4k : 0xFFFFu; // every page taken goes back
         u8* cur_host = downloaded ? host_page(u, key, false) : nullptr;
         if (cur_host) {
             merge_copied_back((volatile LONG*)cur_host, s_download_before, (const u32*)g_pt.readback_mapped,
                               taken_mask);
-            snapshot_copied_back(u); // a tile of zeros needs no buffer of its own (see Snapshots)
+            snapshot_copied_back(u, snapshot_mask);
         } else {
             drop_snapshot(u);
         }
@@ -4705,7 +4734,6 @@ static void on_taken(const void* addr) {
             u->copybacks = 0;
         }
         // Work still running may write the tile after the copy: the slot syncs the page once it is done.
-        u16 writable = u->write_4k ? u->write_4k : 0xFFFFu;
         if (u->copybacks < EAGER_COPYBACKS)
             u->copybacks++;
         if ((waited || u->copybacks >= EAGER_COPYBACKS) && cur_host &&

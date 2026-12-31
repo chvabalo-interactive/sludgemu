@@ -79,47 +79,56 @@ struct TxLinearRowRun {
     u64 place;
 };
 
-// One CopyTextureRegion source band of a linear mip: rows [y0, y0 + rows) read from run `run`, at
-// `place` in that run's buffer.
+// A rectangle of block rows. Horizontal coordinates are bytes in the original row.
 struct TxLinearCopy {
     u32 run;
     u32 y0;
     u32 rows;
     u64 place;
+    u32 x_bytes;
+    u32 width_bytes;
 };
 
-// Splits one mip's rows across runs so every copy reads whole rows from one run. A band is the
-// longest run of consecutive rows that ends before its run does, computed by division, so only the
-// band's first row is placement-aligned; later rows follow the pitch. Fails when a row crosses a
-// run boundary (no copy may span backing), when a placement or the pitch is misaligned (512/256
-// bytes, unless the device lifts copy alignment), or when the bands don't fit in `cap`; nothing is
-// committed then, so the caller can fall back to the whole-span translation.
+// Emit the longest whole-row band in each run. At a cut through a row, emit one-row
+// fragments only if the caller permits it (nonzero element_bytes) and no texel or BC
+// block straddles the cut. Each footprint independently obeys placement alignment.
+// A failed plan publishes no copies: retry with the ordinary whole-span translation.
 inline bool tx_linear_plan_rows(const TxLinearRowRun* runs, u32 run_count, u64 src_offset, u64 src_pitch,
                                 u32 row_bytes, u32 rows, bool unrestricted, TxLinearCopy* out, u32 cap,
-                                u32* count) {
+                                u32* count, u32 element_bytes = 0) {
     if (count)
         *count = 0;
-    if (!runs || !run_count || !src_pitch || !row_bytes || !rows || !out || !count)
+    if (!runs || !run_count || src_pitch < row_bytes || !row_bytes || !rows || !out || !count)
         return false;
     if (!unrestricted && (src_pitch % 256) != 0)
         return false; // placed footprints need 256-byte row pitches
-    u32 n = 0, j = 0;
+    u32 n = 0, j = 0, x = 0;
     for (u32 r = 0; r < rows;) {
-        u64 start = src_offset + (u64)r * src_pitch;
+        u64 start = src_offset + (u64)r * src_pitch + x;
         while (j < run_count && runs[j].off + runs[j].len <= start)
             j++;
-        if (j == run_count || runs[j].off > start || start + row_bytes > runs[j].off + runs[j].len)
-            return false; // a row crosses a backing boundary (or starts outside the span)
-        u64 run_end = runs[j].off + runs[j].len;
-        u64 band = 1 + (run_end - start - row_bytes) / src_pitch;
-        u32 band_rows = band < (u64)(rows - r) ? (u32)band : rows - r;
+        if (j == run_count || runs[j].off > start || n == cap)
+            return false;
+        u64 available = runs[j].len - (start - runs[j].off);
         u64 place = runs[j].place + (start - runs[j].off);
         if (!unrestricted && (place % 512) != 0)
-            return false; // only the band's first row needs placement alignment
-        if (n == cap)
             return false;
-        out[n++] = {j, r, band_rows, place};
-        r += band_rows;
+        if (!x && available >= row_bytes) {
+            u64 band = 1 + (available - row_bytes) / src_pitch;
+            u32 take = band < rows - r ? (u32)band : rows - r;
+            out[n++] = {j, r, take, place, 0, row_bytes};
+            r += take;
+        } else {
+            u32 take = available < row_bytes - x ? (u32)available : row_bytes - x;
+            if (!element_bytes || take % element_bytes)
+                return false;
+            out[n++] = {j, r, 1, place, x, take};
+            x += take;
+            if (x == row_bytes) {
+                x = 0;
+                r++;
+            }
+        }
     }
     *count = n;
     return n != 0;

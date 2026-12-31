@@ -1871,8 +1871,11 @@ bool gpu_retire_point_reached(const GpuRetirePoint& point) {
     bool reached = true;
     for (u32 q = 0; q < GPU_MAX_QUEUES && reached; q++) {
         const GpuQueueSlot& slot = g_queues[q];
-        reached = !slot.queue || slot.generation != point.generation[q] ||
-                  point.after[q] <= slot.fence->GetCompletedValue();
+        if (!slot.queue || slot.generation != point.generation[q] || !point.after[q])
+            continue;
+        // As in gpu_retire_point_wait, removal is not proof that the work completed.
+        u64 completed = slot.fence->GetCompletedValue();
+        reached = completed != UINT64_MAX && point.after[q] <= completed;
     }
     ReleaseSRWLockShared(&g_submit_lock);
     return reached;
