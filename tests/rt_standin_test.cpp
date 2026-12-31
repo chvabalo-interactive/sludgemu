@@ -630,6 +630,9 @@ static void test_rt_vertex_batch(Gpu& g, ID3D12GraphicsCommandList7* list, const
             list->SetComputeRootShaderResourceView(2, r.transform == none ? src : up_va + r.transform);
             list->SetComputeRootUnorderedAccessView(3, dst_va + r.output);
             list->Dispatch((r.count + 63) / 64, 1, 1);
+            rt_buffer_barrier(list, dst, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                              D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                              D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
         }
         const u32 batch[5] = {};
         list->SetComputeRoot32BitConstants(0, 5, batch, 0);

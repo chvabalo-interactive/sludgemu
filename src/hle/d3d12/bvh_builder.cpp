@@ -746,17 +746,27 @@ static bool prepare_build(BvhBuilder* self, ConsoleCommandList* list,
         free(out->geometries);
         return false;
     }
-    // Bottom-level structures the title neither updates nor compacts itself are compacted for it.
-    out->move =
-        !top && !(d.Inputs.Flags & (D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE |
+    bool update = (d.Inputs.Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE) != 0;
+    // An update must retain the source's compaction flag, even on its last update.
+    out->move = !top && !update &&
+                !(d.Inputs.Flags & (D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE |
                                     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION));
     if (out->move)
         d.Inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION;
-    if (rehydrate || changed || out->move)
+    // DXR reports zero update scratch without ALLOW_UPDATE. A final update may drop that flag,
+    // but still needs the scratch of the original updateable build. Keep the actual update flags.
+    const bool final_update =
+        update && !(d.Inputs.Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE);
+    if (final_update) {
+        auto original = d.Inputs;
+        original.Flags &= ~D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
+        original.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
+        self->device->GetRaytracingAccelerationStructurePrebuildInfo(&original, &info);
+    } else if (rehydrate || changed || out->move) {
         self->device->GetRaytracingAccelerationStructurePrebuildInfo(&d.Inputs, &info);
+    }
     // An update reads the structure it updates: the desktop one of its source (the destination itself where
     // there is none), as large as the build needs. Otherwise it is built afresh.
-    bool update = (d.Inputs.Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE) != 0;
     u64 source_address = b.SourceAccelerationStructureData ? b.SourceAccelerationStructureData
                                                            : b.DestAccelerationStructureData;
     u64 source = 0, capacity = 0, source_bytes = 0;
@@ -816,10 +826,11 @@ static bool prepare_build(BvhBuilder* self, ConsoleCommandList* list,
             source_lease = found_lease;
         }
     }
-    if (!update)
-        d.Inputs.Flags =
-            (D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS)(d.Inputs.Flags &
-                                                                  ~D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE);
+    if (!update) {
+        d.Inputs.Flags &= ~D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
+        if (final_update) // rebuild with the same flags used for the desktop size query
+            d.Inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
+    }
     d.DestAccelerationStructureData = location;
     d.SourceAccelerationStructureData = update ? source : 0;
     u64 scratch_bytes = update ? info.UpdateScratchDataSizeInBytes : info.ScratchDataSizeInBytes;

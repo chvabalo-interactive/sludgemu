@@ -116,7 +116,9 @@ add_test(NAME user_settings COMMAND sludgemu_user_settings_test)
 if(NOT SLUDGE_RUNTIME_TESTS)
     return()
 endif()
-add_executable(sludgemu_on_taken_test on_taken_test.cpp)
+sludge_shader(rt_test_headers shaders/rt_build_test.hlsl cs_main cs_6_5 rt_build_test_cs)
+add_executable(sludgemu_on_taken_test on_taken_test.cpp ${rt_test_headers})
+target_include_directories(sludgemu_on_taken_test PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>")
 target_link_libraries(sludgemu_on_taken_test PRIVATE sludge_runtime sludge_runtime_on_taken_test
     sludge_pipeline_store sludge_runtime_unit sludge_graphics_common sludge_achievement_common
     sludge_x86_length sludge_runtime_link)
