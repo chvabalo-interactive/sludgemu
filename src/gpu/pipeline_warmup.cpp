@@ -18,6 +18,7 @@
 #include "gpu/shader_schedule.h"
 #include "gpu/static_samplers.h"
 #include "gpu/warm_pool.h"
+#include "gpu/warm_programs.h"
 
 #define WARM_BATCH_LIGHT      256u         // fast small-PSO batch per multi-threaded helper
 #define WARM_BATCH_HEAVY      32u          // heavy isolated-PSO batch per helper before recycling
@@ -43,13 +44,6 @@
 #define WARM_MEMORY_PER_THREAD_GRAPHICS MiB(256)
 #define WARM_MIN_THREADS_GRAPHICS       4u
 
-// Many recipes reference the same vertex or pixel program. Cache only the result of a validated
-// read, not the DXIL. A collision costs another read; misses are never retained across translation.
-struct WarmShader {
-    u64 key, digest;
-    u32 code_size, dxil_size;
-};
-
 // What became of one phase's pipelines.
 struct WarmCounts {
     u32 count; // handed to the helpers
@@ -66,9 +60,6 @@ struct Warmup {
     bool graphics;         // the phase running
     BookPipeline* entries; // dispatched compute pipelines (list order)
     BookRecipe* recipes;   // graphics pipelines for the active sub-pass (list order)
-    WarmShader* shaders;
-    SRWLOCK shader_lock;
-    u32 shader_slots;
     WarmCounts counts[2];  // compute, graphics
     // Compute pipelines earlier runs dispatched whose compile went past the helpers' commit cap: the title
     // makes them anyway, in its own process mid-frame, so they are tried again after the others, one at a
@@ -378,13 +369,6 @@ static bool warm_reads(Warmup* w, u32 count, void (*read)(void*, u32), void* con
     return !w->closed && !w->out_of_time;
 }
 
-// A program the warm-up asked for: built from the code store, or nullptr when it couldn't be.
-struct WarmProgram {
-    u64 key;
-    ShaderProgram* program;
-    u32 code_size;
-};
-
 // The program `key` from the code store, created as a title creates it (shader_program_get) and hurried:
 // built on every worker (nothing else runs before the title), DXIL written into this generation's shader
 // cache, where the helpers load it. The title's own request for it later finds it built. nullptr if the
@@ -470,26 +454,18 @@ static void move_item(Warmup* w, u32 to, u32 from) {
         w->entries[to] = w->entries[from];
 }
 
-// A dependency is either already cached or an index into the batch of unique programs to translate.
-static constexpr u32 CACHED_PROGRAM = ~0u;
-
 // Makes sure the programs of the running phase's `count` pipelines are in this generation's shader cache,
 // translating from the code store what isn't (a new translator build starts with an empty cache, while
 // the pipeline book carries over). Pipelines whose programs can't be had are dropped (counted as
 // skipped). Returns the pipelines left, compacted in order: none when the window was closed meanwhile
 // (`*quit` set), or when the time for the warm-up ran out (graphics programs: the rest wait for the next
 // run).
-static u32 provide_programs(Warmup* w, u32 count, bool* quit) {
+static u32 provide_programs(Warmup* w, u32 count, bool* quit, WarmPrograms& batch) {
     *quit = false;
-    Array<WarmProgram> asked = {};
-    // Per pipeline and program.
-    u32* built = (u32*)calloc((usize)count * 2 + 2, sizeof(u32));
-    if (!built) {
-        return count; // the helpers skip what the cache lacks, as before
-    }
+    batch.init(count);
+    auto& asked = batch.items;
     bool stopped = false;
     for (u32 i = 0; i < count && !stopped; i++) {
-        // Thousands of small reads after a translator change: the window keeps answering meanwhile.
         if ((i & 63) == 63 && !on_tick(w)) {
             stopped = true;
             break;
@@ -497,25 +473,18 @@ static u32 provide_programs(Warmup* w, u32 count, bool* quit) {
         u64 keys[2];
         u32 sizes[2];
         u32 n = item_programs(w, i, keys, sizes);
-        for (u32 k = 0; k < n; k++) {
-            u32 at = i * 2 + k;
-            if (shader_cache_has(keys[k], sizes[k])) {
-                built[at] = CACHED_PROGRAM;
-                continue;
-            }
-            u32 j = 0;
-            while (j < asked.count && (asked[j].key != keys[k] || asked[j].code_size != sizes[k]))
-                j++;
-            if (j == asked.count)
-                asked.push({keys[k], nullptr, sizes[k]});
-            built[at] = j;
-        }
+        for (u32 k = 0; k < n; k++)
+            batch.add(keys[k], sizes[k]);
     }
+    if (w->graphics)
+        batch.layouts.resize_zeroed(asked.count);
     if (!stopped && asked.count)
         stopped = !warm_reads(w, asked.count, [](void* data, u32 i) {
-            WarmProgram& item = ((WarmProgram*)data)[i];
-            item.program = program_from_store(item.key, item.code_size);
-        }, asked.data);
+            auto& programs = *(WarmPrograms*)data;
+            WarmProgram& item = programs.items[i];
+            if (!programs.read(i))
+                item.program = program_from_store(item.key, item.code_size);
+        }, &batch);
     u32 translating = 0;
     for (u32 i = 0; i < asked.count; i++)
         translating += asked[i].program != nullptr;
@@ -562,6 +531,14 @@ static u32 provide_programs(Warmup* w, u32 count, bool* quit) {
             shader_program_wait(next, shader_wait_now_us() + 100 * 1000);
         }
         w->translating = false;
+        // Helpers need the persisted result, not merely a successful in-memory translation.
+        if (!stopped)
+            stopped = !warm_reads(w, asked.count, [](void* data, u32 i) {
+                auto& programs = *(WarmPrograms*)data;
+                ShaderProgram* p = programs.items[i].program;
+                if (p && p->state == PROGRAM_READY)
+                    programs.read(i);
+            }, &batch);
     }
     *quit = w->closed;
     u32 kept = 0, missing = 0, failed = 0, late = 0;
@@ -571,14 +548,13 @@ static u32 provide_programs(Warmup* w, u32 count, bool* quit) {
         u32 n = item_programs(w, i, keys, sizes);
         bool ready = true, any_failed = false, any_late = false;
         for (u32 k = 0; k < n; k++) {
-            u32 at = i * 2 + k;
-            if (built[at] == CACHED_PROGRAM)
+            const WarmProgram& item = *batch.find(keys[k], sizes[k]);
+            if (item.dxil_size)
                 continue;
-            const ShaderProgram* p = asked[built[at]].program;
-            bool ok = p && p->state == PROGRAM_READY;
-            ready &= ok;
-            any_failed |= !ok && p && p->state == PROGRAM_FAILED;
-            any_late |= !ok && p && p->state != PROGRAM_FAILED;
+            ready = false;
+            const ShaderProgram* p = item.program;
+            any_failed |= p && p->state == PROGRAM_FAILED;
+            any_late |= p && !program_final(p);
         }
         if (ready)
             move_item(w, kept++, i);
@@ -605,8 +581,7 @@ static u32 provide_programs(Warmup* w, u32 count, bool* quit) {
     const char* kind = w->graphics ? "graphics" : "compute";
     if (missing)
         LOG_W("gpu",
-              "pipeline warm-up: %u %s pipelines skipped: their programs are neither in this generation's "
-              "shader cache nor in the code store (the title translates them when it creates them)",
+              "pipeline warm-up: %u %s pipelines skipped: their programs are unavailable on disk",
               missing, kind);
     if (failed)
         LOG_W("gpu", "pipeline warm-up: %u %s pipelines skipped: their programs failed to translate", failed,
@@ -619,24 +594,18 @@ static u32 provide_programs(Warmup* w, u32 count, bool* quit) {
         LOG_I("gpu",
               "pipeline warm-up: out of time while %s %s programs; their pipelines wait for the next run",
               translating ? "translating" : "looking up", kind);
-    asked.release();
-    free(built);
     return stopped ? 0 : kept;
 }
 
 // The rectangle list geometry shader a recipe's pipeline needs (a vertex pipeline drawn as rectangle
 // lists), from its vertex program in this generation's shader cache: compiled here, where the shader
 // workers run, for the helpers. `*needed` false for the others. nullptr if it can't be had.
-static const D3D12_SHADER_BYTECODE* recipe_geometry(const BookRecipe& r, bool* needed) {
+static const D3D12_SHADER_BYTECODE* recipe_geometry(const WarmPrograms& batch, const BookRecipe& r, bool* needed) {
     *needed = r.outputs.rect_list && !(r.flags & RECIPE_MESH);
     if (!*needed)
         return nullptr;
-    ShaderBinary vs;
-    if (!shader_cache_load(r.programs[0], r.code_sizes[0], &vs))
-        return nullptr;
-    u32 mask = vs.vs_param_mask;
-    shader_binary_free(&vs);
-    return shader_rect_list_gs(mask);
+    const WarmProgram& vs = *batch.find(r.programs[0], r.code_sizes[0]);
+    return shader_rect_list_gs(batch.layout(vs).vs_param_mask);
 }
 
 // Writes the helpers' list of the phase's first `count` pipelines (w->entries or w->recipes, `geometry` per
@@ -692,88 +661,32 @@ static bool write_phase_list(Warmup* w, const D3D12_SHADER_BYTECODE* const* geom
 // Checks whether the shared pipeline store already holds a kept blob for compute pipeline `p` whose
 // PipelineDigest matches this generation's DXIL and root signature. Also returns the program's DXIL byte
 // size in `*out_dxil_bytes` when present in the shader cache.
-static bool pipeline_store_matches_compute(const BookPipeline& p, const PipelineBook* book,
-                                           u64* out_dxil_bytes) {
-    *out_dxil_bytes = 0;
+static bool pipeline_store_matches_compute(const WarmPrograms& batch, const BookPipeline& p,
+                                           const PipelineBook* book, u64* out_dxil_bytes) {
+    const WarmProgram& cs = *batch.find(p.program, p.code_size);
+    *out_dxil_bytes = cs.dxil_size;
     const BookSignature* s = book_find_signature(book, p.signature);
     if (!s)
         return false;
     u64 kept[PIPELINE_DIGEST_PARTS];
     bool stored = pipeline_store_read_digest(book_entry_id(p), kept);
-    ShaderBinary bin = {};
-    if (!shader_cache_load(p.program, p.code_size, &bin))
-        return false;
-    *out_dxil_bytes = bin.dxil_size;
     PipelineDigest digest = {};
-    digest.parts[0] = pipeline_digest_hash(bin.dxil, bin.dxil_size);
+    digest.parts[0] = cs.digest;
     digest.parts[PIPELINE_DIGEST_SIGNATURE] = pipeline_digest_hash(book->blobs.data + s->offset, s->size);
-    shader_binary_free(&bin);
     return (stored && !memcmp(kept, digest.parts, sizeof(kept))) || pipeline_store_has_digest(digest);
 }
 
-static bool graphics_shader(Warmup* w, u64 key, u32 code_size, WarmShader* out) {
-    WarmShader* slot = w->shaders ? &w->shaders[key % w->shader_slots] : nullptr;
-    if (slot) {
-        AcquireSRWLockShared(&w->shader_lock);
-        bool hit = slot->key == key && slot->code_size == code_size && slot->dxil_size;
-        if (hit)
-            *out = *slot;
-        ReleaseSRWLockShared(&w->shader_lock);
-        if (hit)
-            return true;
-    }
-    ShaderBinary bin = {};
-    if (!shader_cache_load(key, code_size, &bin))
-        return false;
-    *out = {key, pipeline_digest_bytes(bin.dxil, bin.dxil_size, 1), code_size, (u32)bin.dxil_size};
-    shader_binary_free(&bin);
-    if (slot) {
-        AcquireSRWLockExclusive(&w->shader_lock);
-        *slot = *out;
-        ReleaseSRWLockExclusive(&w->shader_lock);
-    }
-    return true;
-}
-
-// Same for graphics/mesh recipe `r`. `rect_gs` is optional (checked when provided).
-static bool pipeline_store_matches_recipe(Warmup* w, const BookRecipe& r, const D3D12_SHADER_BYTECODE* rect_gs,
-                                          const PipelineBook* book, u64* out_dxil_bytes) {
-    *out_dxil_bytes = 0;
+static bool pipeline_store_matches_recipe(const WarmPrograms& batch, const BookRecipe& r,
+                                          const D3D12_SHADER_BYTECODE* rect_gs, const PipelineBook* book,
+                                          u64* out_dxil_bytes) {
     const BookSignature* s = book_find_signature(book, r.signature);
-    if (!s)
+    PipelineDigest digest;
+    if (!s || !batch.recipe_digest(r, rect_gs, pipeline_digest_hash(book->blobs.data + s->offset, s->size),
+                                    &digest, out_dxil_bytes))
         return false;
     u64 kept[PIPELINE_DIGEST_PARTS];
-    bool stored = pipeline_store_read_digest(book_recipe_id(r), kept);
-    WarmShader first, pixel = {};
-    if (!graphics_shader(w, r.programs[0], r.code_sizes[0], &first) ||
-        (r.programs[1] && !graphics_shader(w, r.programs[1], r.code_sizes[1], &pixel)))
-        return false;
-    *out_dxil_bytes = (u64)first.dxil_size + pixel.dxil_size;
-    u64 signature = pipeline_digest_hash(book->blobs.data + s->offset, s->size);
-    if (stored && kept[0] == first.digest && kept[1] == pixel.digest &&
-        kept[PIPELINE_DIGEST_SIGNATURE] == signature &&
-        (!rect_gs || kept[2] == pipeline_digest_bytes(rect_gs->pShaderBytecode, rect_gs->BytecodeLength, 1)))
-        return true;
-
-    // The runtime can use another key's blob. Across identities we must also compare the
-    // normalized fixed state, formats and input layout, not just the shader hashes.
-    ShaderBinary vertex = {};
-    bool mesh = (r.flags & RECIPE_MESH) != 0;
-    if (!mesh && !shader_cache_load(r.programs[0], r.code_sizes[0], &vertex))
-        return false;
-    GraphicsPipelineDesc desc;
-    bool valid = graphics_pipeline_describe(r.fixed, r.outputs, mesh, nullptr, vertex, nullptr, rect_gs, &desc);
-    // Only the input layout needs vertex metadata. Use the already validated shader digests.
-    desc.vertex.VS = {};
-    shader_binary_free(&vertex);
-    if (!valid)
-        return false;
-    PipelineDigest digest;
-    graphics_pipeline_digest(desc, &digest);
-    digest.parts[0] = first.digest;
-    digest.parts[1] = pixel.digest;
-    digest.parts[PIPELINE_DIGEST_SIGNATURE] = signature;
-    return pipeline_store_has_digest(digest);
+    return (pipeline_store_read_digest(book_recipe_id(r), kept) && !memcmp(kept, digest.parts, sizeof(kept))) ||
+           pipeline_store_has_digest(digest);
 }
 
 // Makes the `count` pipelines of w->list_path in up to `processes` helpers (`helper_threads` workers each),
@@ -830,9 +743,12 @@ static int compare_heavy_desc(const void* a, const void* b) {
 // what is in the file it gets: the title's, starting alone, gets the first.
 static bool run_phase(Warmup* w, const wchar_t* exe_path, u32 count, u32 recorded) {
     bool quit = false;
-    count = provide_programs(w, count, &quit);
-    if (quit)
+    WarmPrograms batch = {};
+    count = provide_programs(w, count, &quit, batch);
+    if (quit) {
+        batch.release();
         return false;
+    }
     // Rectangle list pipelines' geometry shaders, compiled before the book is held (a compile takes a
     // while): those that can't be had are dropped, the rest compacted in order (on_done finds a recipe
     // by its index in the list).
@@ -844,7 +760,7 @@ static bool run_phase(Warmup* w, const wchar_t* exe_path, u32 count, u32 recorde
         u32 kept = 0;
         for (u32 i = 0; i < count; i++) {
             bool needed;
-            const D3D12_SHADER_BYTECODE* gs = recipe_geometry(w->recipes[i], &needed);
+            const D3D12_SHADER_BYTECODE* gs = recipe_geometry(batch, w->recipes[i], &needed);
             if (needed && !gs) {
                 LOG_W_ONCE("gpu", "pipeline warm-up: a pipeline drawn as rectangle lists has no geometry "
                                   "shader; such pipelines are skipped");
@@ -858,6 +774,7 @@ static bool run_phase(Warmup* w, const wchar_t* exe_path, u32 count, u32 recorde
     }
 
     if (!count) {
+        batch.release();
         free(geometry);
         return !w->closed;
     }
@@ -867,6 +784,7 @@ static bool run_phase(Warmup* w, const wchar_t* exe_path, u32 count, u32 recorde
     HeavySortItem* heavy_items = (HeavySortItem*)malloc((usize)count * sizeof(HeavySortItem));
     u32 light_count = 0, heavy_count = 0, reused = 0;
     if (!light_idx || !heavy_items) {
+        batch.release();
         free(light_idx);
         free(heavy_items);
         free(geometry);
@@ -878,7 +796,8 @@ static bool run_phase(Warmup* w, const wchar_t* exe_path, u32 count, u32 recorde
         const PipelineBook* book;
         const D3D12_SHADER_BYTECODE** geometry;
         HeavySortItem* results;
-    } filter = {w, pipeline_book_hold(), geometry, heavy_items};
+        const WarmPrograms& programs;
+    } filter = {w, pipeline_book_hold(), geometry, heavy_items, batch};
     // The formats and blending the device has go into the descriptions compared.
     if (w->graphics)
         graphics_pipeline_init(gpu_device());
@@ -887,8 +806,8 @@ static bool run_phase(Warmup* w, const wchar_t* exe_path, u32 count, u32 recorde
         Warmup* warm = f.warm;
         u64 bytes = 0;
         bool match = warm->graphics
-            ? pipeline_store_matches_recipe(warm, warm->recipes[i], f.geometry[i], f.book, &bytes)
-            : pipeline_store_matches_compute(warm->entries[i], f.book, &bytes);
+            ? pipeline_store_matches_recipe(f.programs, warm->recipes[i], f.geometry[i], f.book, &bytes)
+            : pipeline_store_matches_compute(f.programs, warm->entries[i], f.book, &bytes);
         // Asked to make everything, kept graphics pipelines are made again too: milliseconds each while the
         // driver's cache has their shaders, and nothing else tells whether it still does.
         if (match && warm->everything && warm->graphics)
@@ -897,6 +816,7 @@ static bool run_phase(Warmup* w, const wchar_t* exe_path, u32 count, u32 recorde
         f.results[i] = {match ? ~0u : i, ms, bytes};
     }, &filter);
     pipeline_book_release();
+    batch.release();
     if (w->graphics)
         graphics_pipeline_init(nullptr);
     if (!complete) {
@@ -1285,9 +1205,6 @@ void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path, b
     for (u32 i = 0; i < recorded; i++)
         recorded_dispatched += (book->pipelines[i].flags & BOOK_DISPATCHED) != 0;
     u32 recorded_undrawn = book->undrawn.count;
-    w.shader_slots = recorded_recipes + recorded_undrawn;
-    if (w.shader_slots)
-        w.shaders = (WarmShader*)calloc(w.shader_slots, sizeof(WarmShader));
     u32* order = (u32*)malloc(
         ((usize)(recorded_dispatched > recorded_recipes ? recorded_dispatched : recorded_recipes) + 1) *
         sizeof(u32));
@@ -1345,7 +1262,6 @@ void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path, b
                   recorded_dispatched, recorded, recorded_recipes);
         free(entries);
         free(w.recipes);
-        free(w.shaders);
         shader_programs_shrink_dxil();
         return; // the warm log stays open: the title's process notes the pipelines it makes
     }
@@ -1387,7 +1303,6 @@ void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path, b
         open = run_phase(&w, exe_path, ordered_undrawn, recorded_undrawn);
         add_counts(&g, w.counts[1]);
     }
-    free(w.shaders);
     free(entries);
     free(drawn);
     free(undrawn);

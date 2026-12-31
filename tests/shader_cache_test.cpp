@@ -6,6 +6,7 @@
 #include <windows.h>
 
 #include "gpu/shader_cache.h"
+#include "gpu/warm_programs.h"
 #include "test.h"
 
 static void make_binary(ShaderBinary* b, u32 seed) {
@@ -152,15 +153,58 @@ void test_shader_cache() {
     CHECK(load_matches(0xA, 64, b));
     CHECK(shader_cache_store(0xA, 64, a));
 
+    // Shared stages, colliding buckets and a stale code size must not exchange metadata.
+    WarmPrograms batch = {};
+    batch.init(1);
+    batch.add(0xA, 64);
+    batch.add(0xB, 96);
+    batch.add(0xA, 65);
+    batch.add(0xA, 64);
+    CHECK(batch.items.count == 3);
+    batch.layouts.resize_zeroed(batch.items.count);
+    CHECK(batch.read(0) && batch.read(1) && !batch.read(2));
+    CHECK(!batch.find(0xA, 65)->dxil_size);
+    CHECK(batch.layout(*batch.find(0xA, 64)).vs_param_mask == a.vs_param_mask);
+    BookRecipe recipe = {};
+    recipe.programs[0] = 0xA;
+    recipe.code_sizes[0] = 64;
+    recipe.fixed.element_count = 4;
+    recipe.fixed.elements[2].offset = 16;
+    recipe.outputs.sample_count = 1;
+    D3D12_SHADER_BYTECODE gs = {b.dxil, b.dxil_size};
+    for (u32 kind = 0; kind < 3; kind++) {
+        recipe.flags = kind == 2 ? RECIPE_MESH : 0;
+        recipe.outputs.rect_list = kind == 1;
+        recipe.programs[1] = kind ? 0xB : 0;
+        recipe.code_sizes[1] = kind ? 96 : 0;
+        const auto* geometry = kind == 1 ? &gs : nullptr;
+        GraphicsPipelineDesc desc;
+        CHECK(graphics_pipeline_describe(recipe.fixed, recipe.outputs, kind == 2, nullptr, a,
+                                         kind ? &b : nullptr, geometry, &desc));
+        PipelineDigest expected, actual;
+        graphics_pipeline_digest(desc, &expected);
+        expected.parts[PIPELINE_DIGEST_SIGNATURE] = 123;
+        u64 bytes = 0;
+        CHECK(batch.recipe_digest(recipe, geometry, 123, &actual, &bytes));
+        CHECK(bytes == a.dxil_size + (kind ? b.dxil_size : 0));
+        CHECK(!memcmp(expected.parts, actual.parts, sizeof(actual.parts)));
+    }
+    batch.release();
+
     // Damage in programs.pack: flipped DXIL byte, truncated tail record, and append recovery.
     wchar_t gen1_folder[MAX_PATH];
     wcscpy(gen1_folder, shader_cache_folder());
     shader_cache_close();
-    // Flip last DXIL byte of the last appended record (0xA, written on line 152).
+    // Flip the last DXIL byte of the last appended record (0xA).
     CHECK(damage_pack(gen1_folder, 0, -1));
     CHECK(shader_cache_open(root, gen1));
     CHECK(!load_matches(0xA, 64, a));
     CHECK(load_matches(0xB, 96, b)); // earlier record still valid
+    batch.init(2);
+    batch.add(0xA, 64);
+    batch.add(0xB, 96);
+    CHECK(shader_cache_has(0xA, 64) && !batch.read(0));
+    CHECK(batch.read(1) && batch.find(0xB, 96)->digest == pipeline_digest_hash(b.dxil, b.dxil_size));
     {
         // Loads read the record at its offset and own a copy of its DXIL (no whole-pack mapping).
         ShaderBinary got;
@@ -169,6 +213,8 @@ void test_shader_cache() {
     }
     // Storing again appends and restores 0xA immediately.
     CHECK(shader_cache_store(0xA, 64, a));
+    CHECK(batch.read(0) && batch.find(0xA, 64)->digest == pipeline_digest_hash(a.dxil, a.dxil_size));
+    batch.release();
     CHECK(load_matches(0xA, 64, a));
     shader_cache_close();
     // Truncated tail record is cut cleanly on reopen, leaving earlier records intact.

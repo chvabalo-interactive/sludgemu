@@ -196,6 +196,11 @@ static bool queue(const ShaderJob& job, bool requested, bool front = false) {
         return false;
     AcquireSRWLockExclusive(&g_job_lock);
     bool queued = push_job(job, requested, front);
+    if (!queued && requested && job.program) {
+        // Preserve the background fallback if the requested lane is saturated.
+        job.program->urgent_queued = false;
+        queued = push_job(job, false);
+    }
     ReleaseSRWLockExclusive(&g_job_lock);
     if (!queued) {
         LOG_E("gpu", "GPU job queue full; job dropped");
@@ -1893,6 +1898,9 @@ static ShaderProgram* get_program(const void* code, u32 code_size, const ShaderI
             p->stage = info.stage;
             p->key = key;
             p->code_tag = shader_code_tag(code, code_size);
+            // Warm-up immediately requests every stored program. Reserve that lane before
+            // publication so hurry() doesn't also enqueue it while the first job is pending.
+            p->urgent = p->urgent_queued = !by_title;
             g_programs[slot] = p;
             g_program_count++;
         } else {
@@ -1905,7 +1913,7 @@ static ShaderProgram* get_program(const void* code, u32 code_size, const ShaderI
     }
     ReleaseSRWLockExclusive(&g_program_lock);
     // A program no queue holds would never be built, and a draw waiting for it would wait forever.
-    if (p && !queue({p, nullptr, nullptr}, false)) {
+    if (p && !queue({p, nullptr, nullptr}, !by_title)) {
         InterlockedExchange((volatile LONG*)&p->state, PROGRAM_FAILED);
         WakeByAddressAll((void*)&p->state);
         release_code(p);

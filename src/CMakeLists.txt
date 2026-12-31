@@ -233,6 +233,7 @@ set(SLUDGE_RUNTIME_SOURCES
     gpu/pipeline_warmup.h
     gpu/pipeline_warmup.cpp
     gpu/warm_pool.h
+    gpu/warm_programs.h
     gpu/formats.h
     gpu/image_formats.h
     gpu/console_layout.h
