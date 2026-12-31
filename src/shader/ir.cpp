@@ -382,7 +382,10 @@ static NumberKind number_kind(const Inst& in) {
     case IR_OP_LOAD:
         return (in.flags & INST_INVARIANT) ? NUMBER_PURE : NUMBER_MEMORY;
     case IR_OP_DXOP: {
-        if (in.flags & INST_INVARIANT)
+        // Stores and barriers change texels, not the dimensions of a bound view.
+        // Reuse a dominating query with the same handle and mip, but don't mark it
+        // speculatable: a descriptor may only be valid inside its guard.
+        if ((in.flags & INST_INVARIANT) || in.aux == DXOP_GetDimensions)
             return NUMBER_PURE;
         const DxilOpInfo* op = dxil_op_info(in.aux);
         IrOpAttr attr = op ? dxil_op_ir_attr(op) : IR_OP_SIDE_EFFECTS;
@@ -1593,6 +1596,14 @@ static IrVal simplify_binop(IrModule* m, IrBinOp op, IrVal a, IrVal b, bool crea
             IrVal inner_b = m->operands.data[in->args + 1];
             if (is_const(m, inner_b) && fold_int_binop(op, t, const_bits(m, inner_b), y, &r))
                 return build_binop(m, op, m->operands.data[in->args], get_const(m, t, r));
+        }
+        // The two halves of a wave often form tile coordinates from lane and
+        // lane + 32. Adding a multiple of 2^k preserves the low k bits even
+        // on wrap. No such guarantee for a mask spanning the carry.
+        if (create && t == IR_I32 && op == IR_AND && in && in->opcode == IR_OP_BINOP && in->sub == IR_ADD) {
+            IrVal off = m->operands[in->args + 1];
+            if (is_const(m, off) && y < (const_bits(m, off) & -const_bits(m, off)))
+                return build_binop(m, IR_AND, m->operands[in->args], b);
         }
         // Align the shared byte base once, not every dword access. An aligned
         // displacement cannot carry from the masked-off low bits, even on wrap.

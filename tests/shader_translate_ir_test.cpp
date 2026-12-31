@@ -836,10 +836,10 @@ static void test_memory(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out,
     CHECK(count(dump, "fptoui") == 0 && count(dump, "fptosi") == 0);
     // Loads from integer views give the texels' bits; only the float views' convert (to bits, to halves).
     // Nothing writes through the slot, so the run of loads switches across the 4 (view kind x element type)
-    // arms in one flat switch, each loading the texel both loads read once.
+    // arms with one join, each loading the texel both loads read once.
     CHECK(translate_with(ir, k_image_load_types, sizeof(k_image_load_types), wave32, false, &desc, &out,
                          &dump));
-    CHECK(count(dump, "switch i32") == 1 && count(dump, "br i1") == 0);
+    CHECK(count(dump, "br i1") == 3);
     CHECK(count(dump, "textureLoad.i32") == 2 && count(dump, "textureLoad.f32") == 2);
     // 16-bit texture loads pack float channels via hardware legacyF32ToF16 (matching the HLSL front end).
     CHECK(count(dump, "legacyF32ToF16") == 4 && count(dump, "0xC8000FFF") == 0);
@@ -1554,6 +1554,7 @@ static void test_write_miss_hoist_and_dedup(IrModule* ir, IrShaderDesc& desc, Tr
     CHECK(translate_with(ir, k_multi_raw_stores, sizeof(k_multi_raw_stores), w32, false, &desc, &out, &dump));
     CHECK(count(dump, "atomicCompareExchange") == 6 && count(dump, "atomicBinOp") == 2 + 3 * 3 &&
           count(dump, "waveIsFirstLane") == 0 && out.uses_miss_record);
+    CHECK(count(dump, "i8 15, i32 4") == 2); // one kind/base header per write destination
     check_dxil("write_miss_multi_raw");
 
     // 2. Typed heap buffer store run inside emit_element_run's 3-way switch hoists write-miss noting out

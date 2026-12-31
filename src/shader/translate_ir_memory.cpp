@@ -963,17 +963,21 @@ bool ti_emit_view_region(IrTranslator& x, u32 first, u32 block_end, u32* next) {
 
     IrVal is_uav = region_kind_is_uav(x, reg, t.program.block_of[first]);
     if (elements) {
-        // Combine view kind (UAV vs SRV) and element type (float vs integer) into one flat 4-way switch:
-        // 5 blocks and 1 phi join instead of nested diamonds (9 blocks and 3 phi joins).
+        // Branch directly on the two uniform predicates instead of materializing
+        // a switch key from them. Keep one join for all four typed accesses.
         IrVal element = shadow_element(x, reg);
         IrVal is_float = x.eq(element, x.k(SHADOW_ELEMENT_FLOAT));
         IrVal slot = descriptor_slot(x, reg);
         x.dx(DXOP_CreateHandleFromHeap, IR_VOID, slot, x.kbool(false), x.kbool(false));
-        IrVal key = x.bor(x.sel(is_uav, x.k(2), x.k(0)), x.sel(is_float, x.k(0), x.k(1)));
+        IrBlock views[2] = {ir_block(x.m), ir_block(x.m)};
         IrBlock arms[4] = {ir_block(x.m), ir_block(x.m), ir_block(x.m), ir_block(x.m)};
         IrBlock join = ir_block(x.m);
-        u32 cases[3] = {0, 1, 2};
-        ir_switch(x.m, key, arms[3], cases, arms, 3);
+        ir_cbr(x.m, is_uav, views[1], views[0]);
+        for (u32 v = 0; v < 2; v++) {
+            ir_seal(x.m, views[v]);
+            ir_set_block(x.m, views[v]);
+            ir_cbr(x.m, is_float, arms[2 * v], arms[2 * v + 1]);
+        }
         for (u32 a = 0; a < 4; a++)
             ir_seal(x.m, arms[a]);
         x.view_forced = true;
@@ -2166,6 +2170,18 @@ IrVal ti_direct_read(IrTranslator& x) {
     return value;
 }
 
+// One aligned shadow read for the kind and guest address (and count for indexed
+// accesses). Check the SSA addresses too: moves can shuffle fields within a slot.
+// Out-of-range aligned slots read the zero header of the null slot.
+static IrVal buffer_header(IrTranslator& x, u32 rsrc) {
+    const IrVal* words = x.bounds_words[(rsrc & 127) / 4];
+    if (words[0] != ti_sgpr(x, rsrc) || words[1] != ti_sgpr(x, rsrc + 1) ||
+        words[2] != ti_sgpr(x, rsrc + 2))
+        return IR_NONE;
+    IrVal at = x.mul(descriptor_slot(x, rsrc), x.k(SHADER_SHADOW_RECORD_BYTES));
+    return ti_shadow_raw_load(x, at, 15);
+}
+
 // The byte offset of an indexed access through the heap buffer descriptor in `rsrc` (index * stride +
 // offset), checked against the console's bounds as emit_directory_buffer checks them: out of range, an
 // offset past every desktop view (SHADER_RAW_VIEW_OFFSET_LIMIT), so loads read 0 and stores and atomics
@@ -2179,12 +2195,9 @@ IrVal ti_direct_read(IrTranslator& x) {
 static IrVal indexed_offset(IrTranslator& x, u32 rsrc, IrVal index, IrVal offset, bool oob_zero,
                             bool load, IrVal* header, IrVal* kind, bool* safe_bias) {
     IrVal d1, records;
-    const IrVal* words = x.bounds_words[(rsrc & 127) / 4];
-    if (oob_zero && words[0] == ti_sgpr(x, rsrc) && words[1] == ti_sgpr(x, rsrc + 1) &&
-        words[2] == ti_sgpr(x, rsrc + 2)) {
-        // The handle and the packed metadata share one bounded slot calculation.
-        IrVal at = x.mul(descriptor_slot(x, rsrc), x.k(SHADER_SHADOW_RECORD_BYTES));
-        *header = ti_shadow_raw_load(x, at, 15);
+    if (oob_zero)
+        *header = buffer_header(x, rsrc);
+    if (*header != IR_NONE) {
         *kind = ir_extract(x.m, *header, 0);
         d1 = ir_extract(x.m, *header, 2);
         records = ir_extract(x.m, *header, 3);
@@ -2396,6 +2409,11 @@ static bool emit_buffer(IrTranslator& x, const RdnaInst& in) {
                     IrVal stride = x.band(x.lshri(ti_sgpr_data(x, rsrc + 1), 16), x.k(0x3FFFu));
                     b = x.add(x.mul(index, stride), offset);
                 }
+            } else if ((store || atomic) && descriptor_origin(t, rsrc, 4, HEAP_RESOURCES, 0) == ORIGIN_HEAP) {
+                // Even without an index, eager write tracking needs both base words.
+                header = buffer_header(x, rsrc);
+                if (header != IR_NONE)
+                    kind = ir_extract(x.m, header, 0);
             }
             if (kind == IR_NONE)
                 kind = shadow_kind_dword(x, rsrc);
@@ -2421,9 +2439,6 @@ static bool emit_buffer(IrTranslator& x, const RdnaInst& in) {
             // The title address the write reached: the view's base (the console descriptor's, as the
             // shadow holds it while the slot is unchanged) plus the write's offset in the view.
             IrVal lo, hi;
-            // indexed_offset returns a header only for the original aligned
-            // descriptor with matching SSA addresses. Its null slot is all
-            // zero, just like the separately clamped scalar shadow reads.
             IrVal base_lo = header ? ir_extract(x.m, header, 1) : ti_sgpr_data(x, rsrc);
             IrVal base_hi = header ? ir_extract(x.m, header, 2) : ti_sgpr_data(x, rsrc + 1);
             address_sum(x, base_lo, x.band(base_hi, x.k(address_high_bits(x))), 0, written_at, &lo, &hi);

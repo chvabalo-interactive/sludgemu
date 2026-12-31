@@ -157,7 +157,11 @@ static void test_folding() {
     for (u32 off : {4u, 32u, 0xfffffffcu}) {
         IrVal sum = ir_binop(m, IR_ADD, x, i32c(off));
         CHECK(ir_binop(m, IR_AND, sum, i32c(~3u)) == ir_binop(m, IR_ADD, aligned, i32c(off)));
+        CHECK(ir_binop(m, IR_AND, sum, i32c(3)) == ir_binop(m, IR_AND, x, i32c(3)));
     }
+    IrVal upper_lane = ir_binop(m, IR_ADD, x, i32c(32));
+    CHECK(ir_binop(m, IR_AND, upper_lane, i32c(7)) == ir_binop(m, IR_AND, x, i32c(7)));
+    CHECK(ir_binop(m, IR_AND, upper_lane, i32c(64)) != ir_binop(m, IR_AND, x, i32c(64)));
     IrVal low = ir_binop(m, IR_AND, x, i32c(0xffff));
     IrVal high = ir_binop(m, IR_SHL, y, i32c(16));
     auto unpack = [&](IrVal v) { return ir_dxop(m, DXOP_LegacyF16ToF32, IR_VOID, &v, 1); };
@@ -567,6 +571,8 @@ static void test_long_dxops() {
         args[i] = f;
     for (u32 i = 6; i < 9; i++)
         args[i] = i32c(0); // offsets
+    IrVal query[2] = {tex, i32c(0)};
+    IrVal dims = ir_dxop(m, DXOP_GetDimensions, IR_VOID, query, 2);
     IrVal grad = ir_dxop(m, DXOP_SampleGrad, IR_F32, args, 16);
     IrVal cmp = ir_dxop(m, DXOP_SampleCmpGrad, IR_F32, args, 17);
     IrVal predicate = ir_icmp(m, IR_ICMP_EQ, thread_id(m, 0), i32c(3));
@@ -581,6 +587,9 @@ static void test_long_dxops() {
     ir_dxop(m, DXOP_Barrier, IR_VOID, &sync, 1);
     IrVal after_fence = ir_dxop(m, DXOP_SampleGrad, IR_F32, args, 16);
     CHECK(after_fence != after_store);
+    CHECK(ir_dxop(m, DXOP_GetDimensions, IR_VOID, query, 2) == dims);
+    query[1] = i32c(1);
+    CHECK(ir_dxop(m, DXOP_GetDimensions, IR_VOID, query, 2) != dims);
     IrVal x = ir_extract(m, after_store, 1), y = ir_extract(m, after_fence, 1);
     ir_store(m, out, i32c(2), ir_cast(m, IR_BITCAST, IR_I32, ir_select(m, vote, x, y)));
     ir_ret(m);
