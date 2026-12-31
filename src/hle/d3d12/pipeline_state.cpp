@@ -1510,7 +1510,8 @@ static bool store_loads_fast() {
 
 // Compiling a compute program this large can commit gigabytes inside the driver's compiler.
 #define LARGE_COMPUTE_DXIL_MIN          (128u * 1024u)
-#define ISOLATED_COMPUTE_DXIL_MIN       (640u * 1024u)
+// Below the smallest program seen to run away with memory (622 KiB, over 50 GiB with its branches).
+#define ISOLATED_COMPUTE_DXIL_MIN       (512u * 1024u)
 #define ISOLATED_COMPUTE_HARD_MAX       (1024u * 1024u)
 #define ISOLATED_COMPUTE_COMMIT_LIMIT   GiB(3)
 #define ISOLATED_COMPUTE_SILENCE_MS     (150u * 1000u)
