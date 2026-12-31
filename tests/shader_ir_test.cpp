@@ -153,6 +153,17 @@ static void test_folding() {
     CHECK(ir_binop(m, IR_SHL, i32c(0), x) == i32c(0));
     CHECK(ir_binop(m, IR_LSHR, i32c(0), x) == i32c(0));
     CHECK(ir_binop(m, IR_ASHR, i32c(0), x) == i32c(0));
+    IrVal aligned = ir_binop(m, IR_AND, x, i32c(~3u));
+    for (u32 off : {4u, 32u, 0xfffffffcu}) {
+        IrVal sum = ir_binop(m, IR_ADD, x, i32c(off));
+        CHECK(ir_binop(m, IR_AND, sum, i32c(~3u)) == ir_binop(m, IR_ADD, aligned, i32c(off)));
+    }
+    IrVal low = ir_binop(m, IR_AND, x, i32c(0xffff));
+    IrVal high = ir_binop(m, IR_SHL, y, i32c(16));
+    auto unpack = [&](IrVal v) { return ir_dxop(m, DXOP_LegacyF16ToF32, IR_VOID, &v, 1); };
+    CHECK(unpack(ir_binop(m, IR_OR, low, high)) == unpack(x));
+    CHECK(unpack(ir_binop(m, IR_ADD, high, low)) == unpack(x));
+    CHECK(unpack(ir_binop(m, IR_OR, low, ir_binop(m, IR_SHL, y, i32c(15)))) != unpack(x));
     // A materialized dynamic integer sum may be reused for a constant byte offset.
     // Test both operand orientations, modular wrap, and leave the floating-point tree alone.
     IrVal base_sum = ir_binop(m, IR_ADD, x, y);
@@ -441,7 +452,7 @@ static void test_numbering_and_dce() {
     ir_seal(m, else_b);
     ir_set_block(m, then_b);
     IrVal b = ir_binop(m, IR_MUL, x, i32c(5));  // dominated by a: merged by ir_optimize
-    IrVal s1 = ir_binop(m, IR_ADD, x, i32c(9)); // computed on both sides: neither dominates
+    IrVal s1 = ir_binop(m, IR_ADD, x, i32c(9)); // common to both immediate arms: share before the fork
     ir_store(m, out, i32c(1), ir_binop(m, IR_XOR, b, s1));
     ir_binop(m, IR_SHL, x, i32c(3)); // unused: removed
     ir_load(m, out, i32c(2));        // unused readonly: removed
@@ -468,15 +479,14 @@ static void test_numbering_and_dce() {
                 "  %9 = call i32 @dx.op.threadId.i32(i32 93, i32 0)\n"
                 "  %10 = mul i32 %9, 5\n"
                 "  %11 = icmp ugt i32 %9, 3\n"
+                "  %12 = add i32 %9, 9\n"
                 "  br i1 %11, block1, block2\n"
                 "block1:  ; preds = block0\n"
-                "  %12 = add i32 %9, 9\n"
                 "  %13 = xor i32 %10, %12\n"
                 "  store i32 %13, @lds0[1]\n"
                 "  br block3\n"
                 "block2:  ; preds = block0\n"
-                "  %14 = add i32 %9, 9\n"
-                "  store i32 %14, @lds0[2]\n"
+                "  store i32 %12, @lds0[2]\n"
                 "  br block3\n"
                 "block3:  ; preds = block1, block2\n"
                 "  store i32 %10, @lds0[3]\n"
@@ -559,14 +569,20 @@ static void test_long_dxops() {
         args[i] = i32c(0); // offsets
     IrVal grad = ir_dxop(m, DXOP_SampleGrad, IR_F32, args, 16);
     IrVal cmp = ir_dxop(m, DXOP_SampleCmpGrad, IR_F32, args, 17);
+    IrVal vote = ir_const_bool(m, true);
+    ir_dxop(m, DXOP_WaveAnyTrue, IR_VOID, &vote, 1);
+    CHECK(ir_dxop(m, DXOP_SampleGrad, IR_F32, args, 16) == grad);
     IrArray out = ir_array(m, IR_ARRAY_LOCAL, 2);
     ir_store(m, out, i32c(0), ir_cast(m, IR_BITCAST, IR_I32, ir_extract(m, grad, 0)));
     ir_store(m, out, i32c(1), ir_cast(m, IR_BITCAST, IR_I32, ir_extract(m, cmp, 0)));
+    CHECK(ir_dxop(m, DXOP_SampleGrad, IR_F32, args, 16) != grad); // a store still closes the epoch
     ir_ret(m);
     CHECK(verifies(m));
     ir_optimize(m);
     CHECK(verifies(m) && count_opcode(m, IR_OP_DXOP) == 5);
 }
+
+static void check_back_edge_values(IrModule* m);
 
 // A loop entered from several places that also continues from two places: the header's phis take one
 // operand per edge, in the order the edges were made.
@@ -618,26 +634,26 @@ static void test_ssa_multiple_back_edges() {
                 "block1:  ; preds = block0\n"
                 "  br block2\n"
                 "block2:  ; preds = block0, block1, block4, block5\n"
-                "  %9 = phi i32 [ 0, block0 ], [ 3, block1 ], [ %15, block4 ], [ %16, block5 ]\n"
-                "  %10 = phi i32 [ %7, block0 ], [ %7, block1 ], [ %14, block4 ], [ %10, block5 ]\n"
+                "  %9 = phi i32 [ 0, block0 ], [ 3, block1 ], [ %14, block4 ], [ %14, block5 ]\n"
+                "  %10 = phi i32 [ %7, block0 ], [ %7, block1 ], [ %15, block4 ], [ %10, block5 ]\n"
                 "  %11 = icmp ult i32 %9, 10\n"
                 "  br i1 %11, block3, block6\n"
                 "block3:  ; preds = block2\n"
                 "  %12 = and i32 %9, 1\n"
                 "  %13 = icmp eq i32 %12, 0\n"
+                "  %14 = add i32 %9, 1\n"
                 "  br i1 %13, block4, block5\n"
                 "block4:  ; preds = block3\n"
-                "  %14 = add i32 %9, %10\n"
-                "  %15 = add i32 %9, 1\n"
+                "  %15 = add i32 %9, %10\n"
                 "  br block2\n"
                 "block5:  ; preds = block3\n"
-                "  %16 = add i32 %9, 1\n"
                 "  br block2\n"
                 "block6:  ; preds = block2\n"
                 "  store i32 %10, @local0[0]\n"
                 "  store i32 %9, @local0[1]\n"
                 "  ret void\n",
                 "multiple back edges");
+    check_back_edge_values(m);
 }
 
 // Reads that walk back through thousands of blocks (a value defined at the top of a long program, read at
@@ -1655,6 +1671,16 @@ static void interp_program(IrModule* m, InterpState& st, const u32 inputs[3]) {
 
 static RefState g_ref;
 static InterpState g_interp;
+
+static void check_back_edge_values(IrModule* m) {
+    // Both arms increment the counter; only even iterations add to the sum.
+    for (u32 x : {0u, 7u, 65535u}) { // interpreter thread IDs occupy 16 bits
+        u32 inputs[3] = {x};
+        interp_program(m, g_interp, inputs);
+        CHECK(!g_interp.failed && g_interp.store_count == 2);
+        CHECK(g_interp.mem[0] == x + (x == 7 ? 18u : 20u) && g_interp.mem[1] == 10);
+    }
+}
 
 // The switch is emitted before its selector's incomplete phi is resolved. Two cases
 // share the default target, so folding must drop exactly one predecessor per lost edge.

@@ -344,21 +344,34 @@ static void mark_eager(IrTranslator& x, IrVal lo, IrVal hi, IrVal bytes, IrVal e
     IrVal in_page = x.band(lo, x.k(0xFFFFu));
     IrVal first = x.lshri(in_page, 2);
     IrVal last = x.umin(x.lshri(x.add(in_page, x.sub(bytes, x.k(1))), 2), x.k(0x3FFFu));
-    IrVal count = x.add(x.sub(last, first), x.k(1)); // 1 to 5 dwords
-    IrVal ones = x.sub(x.shl(x.k(1), count), x.k(1));
-    IrVal bit = x.band(first, x.k(31));
+    // At most five dwords: the bit index wraps iff the write spans two words.
+    // 2 << 31 wraps to zero, giving all ones after the subtraction.
+    IrVal bit = x.band(first, x.k(31)), end_bit = x.band(last, x.k(31));
+    IrVal crosses = x.icmp(IR_ICMP_ULT, end_bit, bit);
+    IrVal prefix = x.sub(x.shl(x.k(2), end_bit), x.k(1));
+    IrVal suffix = x.shl(x.k(~0u), bit);
+    IrVal low_bits = x.band(suffix, x.sel(crosses, x.k(~0u), prefix));
     IrVal word_at = x.add(x.add(x.k(SHADER_EAGER_BITS_OFFSET), x.mul(slot, x.k(SHADER_EAGER_SLOT_BITS_BYTES))),
                           x.shli(x.lshri(first, 5), 2));
-    IrVal low[6] = {handle, x.k(DX_ATOMIC_OR), word_at, undef, undef, x.shl(ones, bit)};
+    IrVal low[6] = {handle, x.k(DX_ATOMIC_OR), word_at, undef, undef, low_bits};
     ir_dxop(x.m, DXOP_AtomicBinOp, IR_I32, low, 6);
-    // Past the word: the rest of the dwords in the next one (none but for stores crossing a word's end).
-    IrVal spill = x.sel(x.icmp(IR_ICMP_UGT, x.add(bit, count), x.k(32)), x.lshr(ones, x.sub(x.k(32), bit)), x.k(0));
-    IrVal next_at = x.sel(x.icmp(IR_ICMP_ULT, x.lshri(first, 5), x.k(SHADER_EAGER_SLOT_BITS_BYTES / 4 - 1)),
-                          x.add(word_at, x.k(4)), word_at);
-    IrVal high[6] = {handle, x.k(DX_ATOMIC_OR), next_at, undef, undef, spill};
+    // Do not issue a contended atomic OR of zero. Since last is clamped to
+    // the page, a spill proves that the next word exists in this slot.
+    IrBlock spill = ir_block(x.m), done = ir_block(x.m);
+    ir_cbr(x.m, crosses, spill, done);
+    ir_seal(x.m, spill);
+    ir_set_block(x.m, spill);
+    IrVal high[6] = {handle, x.k(DX_ATOMIC_OR), x.add(word_at, x.k(4)), undef, undef, prefix};
     ir_dxop(x.m, DXOP_AtomicBinOp, IR_I32, high, 6);
+    ir_br(x.m, done);
+    ir_seal(x.m, done);
+    ir_set_block(x.m, done);
+    // cs_flush visits only the 4 KiB parts named here. A spill at a part
+    // boundary must publish both parts, not just the one containing the start.
+    IrVal first_part = x.shl(x.k(1), x.lshri(in_page, 12));
+    IrVal last_part = x.shl(x.k(1), x.lshri(last, 10));
     IrVal summary[6] = {handle, x.k(DX_ATOMIC_OR), x.add(x.k(SHADER_EAGER_SUMMARY_OFFSET), x.shli(slot, 2)),
-                        undef, undef, x.shl(x.k(1), x.lshri(in_page, 12))};
+                        undef, undef, x.bor(first_part, last_part)};
     ir_dxop(x.m, DXOP_AtomicBinOp, IR_I32, summary, 6);
     ti_end_guard(x);
 }

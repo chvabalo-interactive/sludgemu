@@ -405,7 +405,9 @@ static bool has_side_effects(const Inst& in) {
     case IR_OP_RET:
         return true;
     case IR_OP_DXOP:
-        return number_kind(in) == NUMBER_NEVER;
+        // A wave query cannot be numbered or moved, but it does not write memory,
+        // change the active lanes or fence a repeated load/sample in this block.
+        return number_kind(in) == NUMBER_NEVER && !dxil_is_wave_op(in.aux);
     default:
         return false;
     }
@@ -1605,6 +1607,14 @@ static IrVal simplify_binop(IrModule* m, IrBinOp op, IrVal a, IrVal b, bool crea
             IrVal inner_b = m->operands.data[in->args + 1];
             if (is_const(m, inner_b) && fold_int_binop(op, t, const_bits(m, inner_b), y, &r))
                 return build_binop(m, op, m->operands.data[in->args], get_const(m, t, r));
+        }
+        // Align the shared byte base once, not every dword access. An aligned
+        // displacement cannot carry from the masked-off low bits, even on wrap.
+        if (create && t == IR_I32 && op == IR_AND && (y | (y - 1)) == ones &&
+            in && in->opcode == IR_OP_BINOP && in->sub == IR_ADD) {
+            IrVal off = m->operands[in->args + 1], base = m->operands[in->args];
+            if (is_const(m, off) && !(const_bits(m, off) & ~y))
+                return build_binop(m, IR_ADD, build_binop(m, IR_AND, base, b), off);
         }
         if (op == IR_LSHR && in && in->opcode == IR_OP_BINOP && in->sub == IR_AND && y < type_bits(t)) {
             // lshr (and x, c), k where c keeps every bit the shift keeps: lshr x, k (aligned addresses
@@ -3074,6 +3084,27 @@ static IrVal build_dxop(IrModule* m, u32 opcode, IrType overload, const IrVal* a
         }
         all[i + 1] = v;
     }
+    // f16tof32 consumes only bits 0..15. Look through packed VGPR writes without
+    // changing the stored register or converting through a different FP format.
+    if (opcode == DXOP_LegacyF16ToF32) {
+        for (u32 n = 0; n < 4; ++n) {
+            const Inst* pack = def_of(m, all[1]);
+            if (!pack || pack->opcode != IR_OP_BINOP)
+                break;
+            IrVal lo = m->operands[pack->args], hi = m->operands[pack->args + 1];
+            if (pack->sub == IR_AND && is_const(m, hi) && (const_bits(m, hi) & 0xffff) == 0xffff)
+                all[1] = lo;
+            else if (pack->sub == IR_OR || pack->sub == IR_XOR || pack->sub == IR_ADD) {
+                if ((known_bits(m, hi, 3).zero & 0xffff) == 0xffff)
+                    all[1] = lo;
+                else if ((known_bits(m, lo, 3).zero & 0xffff) == 0xffff)
+                    all[1] = hi;
+                else
+                    break;
+            } else
+                break;
+        }
+    }
     IrVal folded = simplify_dxop(m, opcode, overload, all + 1, count);
     if (folded)
         return folded;
@@ -3741,6 +3772,29 @@ static void remove_unreachable(IrModule* m, const u8* reachable) {
     }
 }
 
+static bool can_speculate(const Inst& in);
+
+// Both immediate arms compute this exact value (often texture coordinates or
+// descriptor offsets). Identical SSA inputs must already dominate the fork.
+// Keep memory, handles, convergent operations and derivatives in their arms.
+static bool share_sibling_value(IrModule* m, u32 index, IrBlock b, IrBlock& moved_from) {
+    Inst& other = m->insts[index];
+    const Block& a = m->blocks[other.block];
+    const Block& z = m->blocks[b];
+    if (a.pred_count != 1 || z.pred_count != 1 || other.opcode == IR_OP_DXOP || !can_speculate(other))
+        return false;
+    IrBlock fork = m->operands[a.preds];
+    if (fork != m->operands[z.preds] || terminator_of(m, fork).opcode != IR_OP_CBR)
+        return false;
+    moved_from = other.block;
+    other.block = fork;
+    auto& body = m->blocks[fork].body;
+    u32 term = body.last();
+    body.last() = index;
+    body.push(term);
+    return true;
+}
+
 // Value numbering along the dominator tree: an instruction equal to one in a dominating position is
 // replaced by it. Instructions whose operands were replaced since they were built are folded again
 // first (the builder already folded the others with the same operands). With `roots` (a flag per block),
@@ -3762,6 +3816,7 @@ static void number_values(IrModule* m, const u8* roots = nullptr) {
             if (!subtree_end)
                 continue;
         }
+        IrBlock moved_from = IR_NO_BLOCK;
         u32 epoch = ++m->epoch;
         for (u32 pass = 0; pass < 2; pass++) {
             Array<u32>* list = pass ? &m->blocks[b].body : &m->blocks[b].phis;
@@ -3854,7 +3909,8 @@ static void number_values(IrModule* m, const u8* roots = nullptr) {
                         }
                         if (!inst_same_content(m, o2, *in))
                             continue;
-                        if (dominates(d, o2.block, in->block)) {
+                        if (dominates(d, o2.block, in->block) ||
+                            (kind == NUMBER_PURE && share_sibling_value(m, other, b, moved_from))) {
                             found = o2.value;
                             break;
                         }
@@ -3878,6 +3934,15 @@ static void number_values(IrModule* m, const u8* roots = nullptr) {
                 table_reserve(m, m->numbered, inst_hash);
                 table_insert_raw(m->numbered, h, index);
             }
+        }
+        // A binary fork has only one sibling. Compact its already visited list once.
+        if (moved_from != IR_NO_BLOCK) {
+            auto& body = m->blocks[moved_from].body;
+            u32 kept = 0;
+            for (u32 i = 0; i < body.count; ++i)
+                if (m->insts[body[i]].block == moved_from)
+                    body[kept++] = body[i];
+            body.count = kept;
         }
     }
 }
@@ -4724,10 +4789,6 @@ static void sweep_and_compact(IrModule* m) {
         Block& blk = m->blocks[b];
         for (u32 i = 0; i < blk.body.count; i++) {
             Inst& in = m->insts[blk.body[i]];
-            // Convergent calls must not be merged, moved or speculated. Unlike barriers,
-            // wave queries have no observable effect when their entire result is unused.
-            if (in.opcode == IR_OP_DXOP && dxil_is_wave_op(in.aux))
-                continue;
             if (!(in.flags & INST_DEAD) && has_side_effects(in)) {
                 in.flags |= INST_LIVE;
                 work.push(blk.body[i]);
