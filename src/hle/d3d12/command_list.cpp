@@ -2053,28 +2053,42 @@ static void WINAPI list_ia_set_vertex_buffers(ConsoleCommandList* self, UINT sta
 static void WINAPI list_rs_set_viewports(ConsoleCommandList* self, UINT count,
                                          const D3D12_VIEWPORT* viewports) {
     ListState& s = self->state;
-    s.viewport_count = count < ARRAY_COUNT(s.viewports) ? count : ARRAY_COUNT(s.viewports);
-    memcpy(s.viewports, viewports, s.viewport_count * sizeof(D3D12_VIEWPORT));
+    count = count < ARRAY_COUNT(s.viewports) ? count : ARRAY_COUNT(s.viewports);
+    if (count && count == s.viewport_count && !memcmp(s.viewports, viewports, count * sizeof(*viewports)))
+        return;
+    s.viewport_count = count;
+    if (count)
+        memcpy(s.viewports, viewports, count * sizeof(*viewports));
     self->desktop->RSSetViewports(s.viewport_count, s.viewports);
 }
 
 static void WINAPI list_rs_set_scissor_rects(ConsoleCommandList* self, UINT count, const D3D12_RECT* rects) {
     ListState& s = self->state;
-    s.scissor_count = count < ARRAY_COUNT(s.scissors) ? count : ARRAY_COUNT(s.scissors);
-    memcpy(s.scissors, rects, s.scissor_count * sizeof(D3D12_RECT));
+    count = count < ARRAY_COUNT(s.scissors) ? count : ARRAY_COUNT(s.scissors);
+    if (count && count == s.scissor_count && !memcmp(s.scissors, rects, count * sizeof(*rects)))
+        return;
+    s.scissor_count = count;
+    if (count)
+        memcpy(s.scissors, rects, count * sizeof(*rects));
     self->desktop->RSSetScissorRects(s.scissor_count, s.scissors);
 }
 
 static void WINAPI list_om_set_blend_factor(ConsoleCommandList* self, const FLOAT factor[4]) {
     ListState& s = self->state;
     static const f32 k_default[4] = {1.0f, 1.0f, 1.0f, 1.0f}; // what a null factor means
-    memcpy(s.blend_factor, factor ? factor : k_default, sizeof(s.blend_factor));
+    if (!factor)
+        factor = k_default;
+    if (s.has_blend_factor && !memcmp(s.blend_factor, factor, sizeof(s.blend_factor)))
+        return;
+    memcpy(s.blend_factor, factor, sizeof(s.blend_factor));
     s.has_blend_factor = true;
     self->desktop->OMSetBlendFactor(s.blend_factor);
 }
 
 static void WINAPI list_om_set_front_and_back_stencil_ref(ConsoleCommandList* self, UINT front, UINT back) {
     ListState& s = self->state;
+    if (s.has_stencil_ref && s.stencil_front == front && s.stencil_back == back)
+        return;
     s.stencil_front = front;
     s.stencil_back = back;
     s.has_stencil_ref = true;
@@ -2087,6 +2101,9 @@ static void WINAPI list_om_set_stencil_ref(ConsoleCommandList* self, UINT ref) {
 
 static void WINAPI list_om_set_depth_bounds(ConsoleCommandList* self, FLOAT min, FLOAT max) {
     ListState& s = self->state;
+    if (s.has_depth_bounds && !memcmp(&s.depth_min, &min, sizeof(min)) &&
+        !memcmp(&s.depth_max, &max, sizeof(max)))
+        return;
     s.depth_min = min;
     s.depth_max = max;
     s.has_depth_bounds = true;

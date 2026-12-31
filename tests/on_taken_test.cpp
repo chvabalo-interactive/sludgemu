@@ -66,6 +66,7 @@
 #include "gpu/texture_untile.h"
 #include "gpu/tile_pool.h"
 #include "hle/d3d12/barriers.h"
+#include "hle/d3d12/command_list.h"
 #include "hle/d3d12/d3d12_objects.h"
 #include "hle/d3d12/submit_group.h"
 #include "hle/d3d12/texture_sync.h"
@@ -3728,6 +3729,91 @@ static void test_replay_prefix(ID3D12Device13* device) {
     gate->Release();
 }
 
+// A repeated state packet must not turn a state-only segment into work. Changes in a
+// trailing element, a single face, or the bit pattern of a float must still reach D3D12.
+static void test_dynamic_state(ID3D12Device13* device) {
+    ConsoleDevice console = {};
+    console.desktop = device;
+    ConsoleCommandAllocator* allocator = nullptr;
+    ConsoleCommandList* list = nullptr;
+    ConsoleCommandListDesc desc = {};
+    if (FAILED(console_create_command_allocator(&console, desc.type, __uuidof(ID3D12CommandAllocator),
+                                                (void**)&allocator)) ||
+        FAILED(console_create_command_list(&console, &desc, allocator, nullptr,
+                                           __uuidof(ID3D12GraphicsCommandList), (void**)&list)))
+        FATAL("cannot create dynamic state test recording");
+    auto table = list->header.function_table;
+    auto clear = (void(WINAPI*)(ConsoleCommandList*, void*))table[11];
+    auto view = (void(WINAPI*)(ConsoleCommandList*, UINT, const D3D12_VIEWPORT*))table[21];
+    auto clip = (void(WINAPI*)(ConsoleCommandList*, UINT, const D3D12_RECT*))table[22];
+    auto blend = (void(WINAPI*)(ConsoleCommandList*, const FLOAT*))table[23];
+    auto stencil = (void(WINAPI*)(ConsoleCommandList*, UINT))table[24];
+    auto faces = (void(WINAPI*)(ConsoleCommandList*, UINT, UINT))table[147];
+    auto bounds = (void(WINAPI*)(ConsoleCommandList*, FLOAT, FLOAT))table[109];
+    D3D12_FEATURE_DATA_D3D12_OPTIONS2 o2 = {};
+    bool depth = SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS2, &o2, sizeof(o2))) &&
+                 o2.DepthBoundsTestSupported;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS14 o14 = {};
+    bool independent =
+        SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS14, &o14, sizeof(o14))) &&
+        o14.IndependentFrontAndBackStencilRefMaskSupported;
+    ID3D12Fence* fence = nullptr;
+    if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))))
+        FATAL("cannot split dynamic state test recording");
+    auto split = [&]() {
+        if (!list_split(list, LIST_SYNC_WAIT, fence, 0, 0))
+            FATAL("cannot split dynamic state test recording");
+    };
+    D3D12_VIEWPORT vp[2] = {{0, 0, 16, 16, 0, 1}, {16, 0, 16, 16, 0, 1}};
+    D3D12_RECT rects[2] = {{0, 0, 16, 16}, {16, 0, 32, 16}};
+    FLOAT white[4] = {1, 1, 1, 1};
+    view(list, 2, vp);
+    clip(list, 2, rects);
+    blend(list, nullptr);
+    stencil(list, 7);
+    if (depth)
+        bounds(list, 0, 1);
+    split();
+    view(list, 2, vp);
+    clip(list, 2, rects);
+    blend(list, white);
+    faces(list, 7, 7);
+    if (depth)
+        bounds(list, 0, 1);
+    split();
+    CHECK(list->work->segments[1].empty);
+    vp[1].Width = 8;
+    view(list, 2, vp);
+    CHECK(list->desktop.used && list->state.viewports[1].Width == 8);
+    split();
+    clip(list, 1, rects);
+    CHECK(list->desktop.used && list->state.scissor_count == 1);
+    split();
+    faces(list, independent ? 7 : 8, 8);
+    CHECK(list->desktop.used && list->state.stencil_back == 8);
+    if (depth) {
+        split();
+        bounds(list, 0, 0.5f);
+        CHECK(list->desktop.used && list->state.depth_max == 0.5f);
+    }
+    white[3] = 0.0f;
+    blend(list, white);
+    split();
+    white[3] = -0.0f;
+    blend(list, white);
+    CHECK(list->desktop.used && !memcmp(white, list->state.blend_factor, sizeof(white)));
+    clear(list, nullptr);
+    split();
+    faces(list, independent ? 7 : 8, 8);
+    CHECK(list->desktop.used);
+    CHECK(SUCCEEDED(list_close(list)));
+    for (u32 i = 0; i < list->work->segment_count; ++i)
+        CHECK(list->work->segments[i].closed);
+    fence->Release();
+    console_release(list);
+    console_release(allocator);
+}
+
 // Two concurrent BLASes, then another batch on the same list. Geometries share positions but
 // have different index bounds. The short view must not acquire the long view's last vertex.
 static void test_rt_builds(ID3D12Device13* device, ID3D12CommandQueue* queue, u32 slot,
@@ -3748,8 +3834,6 @@ static void test_rt_builds(ID3D12Device13* device, ID3D12CommandQueue* queue, u3
         FATAL("missing XboxBvhBuilder exports");
 
     rt_structures_init();
-    console_command_allocator_init();
-    console_command_list_init();
     ConsoleDevice console = {};
     console.desktop = device;
     u64 builder[3] = {};
@@ -4450,6 +4534,9 @@ int main(int argc, char** argv) {
     CHECK(on_taken_test_pt_lists(nullptr) <= max_lists);
 
     test_replay_prefix(device);
+    console_command_allocator_init();
+    console_command_list_init();
+    test_dynamic_state(device);
     test_rt_builds(device, queue, slot, queue_b, slot_b);
 
     // --- removal ------------------------------------------------------------------------------------

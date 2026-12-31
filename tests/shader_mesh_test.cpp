@@ -518,6 +518,18 @@ static void check_refusals() {
               s.elements[1].start_col == 0 && !strcmp(s.elements[2].name, "P") &&
               s.elements[2].semantic_index == 5 && s.elements[2].cols == 1 && s.elements[2].start_row == 2 &&
               s.elements[2].start_col == 0);
+        CHECK(ir_out.vs_param_mask == 0x1FF);
+
+        // Only the flat copy consumes P0. Its width, not the dead original's, controls the reads.
+        ShaderInfo flat = grid_info();
+        link_params(&flat, 0, true);
+        flat.flat_remap[0] = 6;
+        flat.mesh_param_link[5] = 4;
+        CHECK(shader_translate_ir(k_grid_program, sizeof(k_grid_program), flat, k_target, ir, &desc, &ir_out));
+        CHECK(ir_out.vs_param_mask == 0x21 && s.count == 2 && s.elements[1].semantic_index == 5 &&
+              s.elements[1].cols == 3 && s.elements[1].used_mask == 7);
+        flat.mesh_param_link[5] = 0;
+        CHECK(!shader_translate_ir(k_grid_program, sizeof(k_grid_program), flat, k_target, ir, &desc, &ir_out));
     }
     ir_destroy(ir);
 }
@@ -574,11 +586,18 @@ void test_shader_mesh() {
         u32 groups;
         u32 base; // user data slot 0
     };
+    // Keep the grid's nonzero indices but set the null primitive flag from a runtime constant.
+    u32 culled[ARRAY_COUNT(k_grid_program) + 1];
+    constexpr u32 prim = ARRAY_COUNT(k_grid_program) - 3;
+    memcpy(culled, k_grid_program, prim * sizeof(u32));
+    culled[prim] = 0x381c1c10; // v_or_b32 v14, s16, v14
+    memcpy(culled + prim + 1, k_grid_program + prim, 3 * sizeof(u32));
     const ShaderTarget device_target = {b.g.wave_min, b.g.wave_max, false, b.g.native16};
     const ShaderTarget k_any = {16, 64, false,
                                 b.g.native16}; // a run-time lane count check (it passes on this device)
     const Case cases[] = {
         {"program G", k_grid_program, sizeof(k_grid_program), grid_info(), device_target, 2, 0},
+        {"program G, null primitives", culled, sizeof(culled), grid_info(), device_target, 2, 0},
         {"program G, group 1 by the base", k_grid_program, sizeof(k_grid_program), grid_info(), device_target,
          1, 1},
         {"program G, lane count checked", k_grid_program, sizeof(k_grid_program), grid_info(), k_any, 2, 0},
@@ -607,15 +626,15 @@ void test_shader_mesh() {
         }
         u32 user[USER_DWORDS] = {};
         user[0] = c.base;
-        user[8] = GRID_USER_VALUE; // s16
+        user[8] = c.code == culled ? 0x80000000u : GRID_USER_VALUE; // s16
         if (!draw_both_ways(b, c.name, ms_hlsl, ms_dxil, ps_dxc, ps_ir, c.groups, user))
             g_failures++;
         bool lines = c.code == k_lines_program;
         s32 covered = lines ? check_lines(g_pixels[0], c.base) : check_grid(g_pixels[0], c.base, c.groups);
         // The grid covers about half of each group's half; lines a pixel-wide zigzag.
         s32 least = lines ? TARGET_SIZE : (s32)(TARGET_SIZE * TARGET_SIZE / 8 * c.groups);
-        if (covered < least) {
-            printf("FAIL shader mesh: %s: %d pixels covered, expected at least %d\n", c.name, covered, least);
+        if (c.code == culled ? covered != 0 : covered < least) {
+            printf("FAIL shader mesh: %s: unexpected coverage of %d pixels\n", c.name, covered);
             g_failures++;
         }
         drawn++;

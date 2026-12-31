@@ -103,6 +103,10 @@ void ti_mesh_outputs(IrTranslator& x) {
     bool linked = mesh_params_linked(info);
     for (u32 i = 0; i < 32; i++) {
         u32 cols = linked ? info.mesh_param_link[i] - 1u : params & (1u << i) ? 4 : 0;
+        if (cols > 4) {
+            translator_fail(x.t, "invalid mesh parameter width for P%u", i);
+            return;
+        }
         if (!cols)
             continue;
         e = add_output(x, &x.mesh_out_param[i], "P", i, DXIL_SEM_ARBITRARY, DXIL_INTERP_LINEAR, cols);
@@ -261,53 +265,21 @@ static void export_param(IrTranslator& x, u32 n, const IrVal c[4], IrVal vertex)
         store_output(x, id, i, c[i], vertex);
 }
 
-// A vertex export (emit_vertex_export) into vertex `vertex`.
-static bool export_vertex(IrTranslator& x, u32 target, const IrVal c[4], IrVal vertex) {
-    Translator& t = x.t;
-    if (target == EXP_POS0) {
-        t.position_exported = 1;
-        for (u32 i = 0; i < 4; i++)
-            store_output(x, x.mesh_out_position, i, c[i], vertex);
-        return true;
-    }
-    if (target > EXP_POS0 && target < EXP_POS0 + 5)
-        return export_distances(x, target - EXP_POS0, c, vertex);
-    if (target < EXP_PARAM0) {
-        translator_fail(t, "vertex export to target %u", target);
-        return false;
-    }
-    u32 n = target - EXP_PARAM0;
-    if (n >= 32) {
-        translator_fail(t, "vertex export to param%u", n);
-        return false;
-    }
-    t.out->vs_param_mask |= 1u << n;
-    export_param(x, n, c, vertex);
-    // flat_remap: the same values in parameter d too.
-    if (t.info->flat_remap[n]) {
-        u32 d = t.info->flat_remap[n] - 1;
-        if (d < 32) {
-            t.out->vs_param_mask |= 1u << d;
-            export_param(x, d, c, vertex);
-        }
-    }
-    return true;
-}
-
 // Primitive export data as desktop vertex indices (mesh_triangle / mesh_line): three 9-bit indices 10
 // bits apart, clamped to the vertex outputs; bit 31 set: no primitive (all 0).
 static void primitive_indices(IrTranslator& x, IrVal data, IrVal out[3]) {
     const ShaderInfo& info = *x.t.info;
     u32 last = info.mesh_max_vertices ? info.mesh_max_vertices - 1u : 0u;
     bool lines = info.mesh_topology == MESH_TOPOLOGY_LINES;
-    IrVal none = x.ne(x.lshri(data, 31), x.k(0));
+    // Null the packed primitive once: extracting and clamping any field of zero yields zero.
+    data = x.sel(x.ne(x.lshri(data, 31), x.k(0)), x.k(0), data);
     for (u32 i = 0; i < 3; i++) {
         if (lines && i == 2) {
             out[i] = x.k(0); // lines name two vertices (DXC passes 0 for the third)
             continue;
         }
         IrVal index = x.band(i ? x.lshri(data, i * 10) : data, x.k(0x1FF));
-        out[i] = x.sel(none, x.k(0), x.umin(index, x.k(last)));
+        out[i] = x.umin(index, x.k(last));
     }
 }
 
@@ -336,9 +308,32 @@ bool ti_mesh_export(IrTranslator& x, const RdnaInst& in) {
         translator_fail(t, "mesh export to target %u", e.target);
         return false;
     }
+    // The original and flat copy may have different consumers. Keep the guest export mask
+    // even when neither needs a store, but don't build a guard or read dead components.
+    u32 cols = 4;
+    u32 param = e.target - EXP_PARAM0;
+    u32 flat = 32;
+    if (e.target >= EXP_PARAM0) {
+        if (param >= 32) {
+            translator_fail(t, "vertex export to param%u", param);
+            return false;
+        }
+        t.out->vs_param_mask |= 1u << param;
+        flat = info.flat_remap[param] - 1u;
+        if (flat < 32)
+            t.out->vs_param_mask |= 1u << flat;
+        if (mesh_params_linked(info)) {
+            u32 width = info.mesh_param_link[param];
+            if (flat < 32 && info.mesh_param_link[flat] > width)
+                width = info.mesh_param_link[flat];
+            cols = width - 1u;
+            if (!cols)
+                return true;
+        }
+    }
     // The components (emit_export): disabled ones are 0; compressed exports hold two halves per register.
     IrVal c[4];
-    for (u32 i = 0; i < 4; i++) {
+    for (u32 i = 0; i < cols; i++) {
         if (!(e.enable & (1u << i))) {
             c[i] = x.kf(0.0f);
             continue;
@@ -347,7 +342,21 @@ bool ti_mesh_export(IrTranslator& x, const RdnaInst& in) {
         c[i] = e.compressed ? x.f16tof32(x.lshri(reg, (i & 1) * 16)) : x.as_f(reg);
     }
     ti_begin_guard(x, x.land(ti_exec_cond(x), x.icmp(IR_ICMP_ULT, thread, x.k(info.mesh_max_vertices))));
-    bool ok = export_vertex(x, e.target, c, thread);
+    bool ok = true;
+    if (e.target == EXP_POS0) {
+        t.position_exported = 1;
+        for (u32 i = 0; i < 4; i++)
+            store_output(x, x.mesh_out_position, i, c[i], thread);
+    } else if (e.target < EXP_POS0 + 5) {
+        ok = export_distances(x, e.target - EXP_POS0, c, thread);
+    } else if (e.target >= EXP_PARAM0) {
+        export_param(x, param, c, thread);
+        if (flat < 32)
+            export_param(x, flat, c, thread);
+    } else {
+        translator_fail(t, "vertex export to target %u", e.target);
+        ok = false;
+    }
     ti_end_guard(x);
     return ok;
 }
