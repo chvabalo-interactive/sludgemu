@@ -121,9 +121,226 @@ static void test_monitor_snapshot_unregister() {
     CloseHandle(state.release);
 }
 
+static void test_dispatch_wait() {
+    TaskQueue* q = nullptr;
+    CHECK(xtask_queue<FnQueueCreate>(12)(nullptr, TASK_DISPATCH_MANUAL, TASK_DISPATCH_MANUAL, &q) == S_OK);
+    auto dispatch = xtask_queue<FnQueueDispatch>(16);
+    CHECK(!dispatch(nullptr, q, TASK_PORT_WORK, 10));
+    WaitState state = {q};
+    CHECK(task_queue_submit(q, TASK_PORT_WORK, 20, &state, on_signal) == S_OK);
+    CHECK(dispatch(nullptr, q, TASK_PORT_WORK, 5000));
+    CHECK(state.calls == 1 && !state.canceled);
+    CHECK(!dispatch(nullptr, q, TASK_PORT_WORK, 0));
+    task_queue_release(q);
+}
+
+static void test_pool_dispatch(TaskDispatchMode mode) {
+    TaskQueue* q = nullptr;
+    CHECK(xtask_queue<FnQueueCreate>(12)(nullptr, mode, TASK_DISPATCH_MANUAL, &q) == S_OK);
+    struct State {
+        HANDLE entered, release, done;
+        volatile LONG first_finished, calls, errors;
+    } state = {CreateEventW(nullptr, TRUE, FALSE, nullptr), CreateEventW(nullptr, TRUE, FALSE, nullptr),
+               CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+    // Hold the first callback while submitting more work to the same port.
+    CHECK(task_queue_submit(q, TASK_PORT_WORK, 0, &state, [](void* context, bool canceled) {
+        auto* s = (State*)context;
+        SetEvent(s->entered);
+        if (canceled || WaitForSingleObject(s->release, 10000) != WAIT_OBJECT_0)
+            InterlockedIncrement(&s->errors);
+        InterlockedExchange(&s->first_finished, 1);
+    }) == S_OK);
+    CHECK(WaitForSingleObject(state.entered, 5000) == WAIT_OBJECT_0);
+    struct Item {
+        State* state;
+        LONG ordinal;
+    } items[64];
+    const bool serial = mode == TASK_DISPATCH_SERIALIZED_THREAD_POOL;
+    for (LONG i = 0; i < 64; ++i) {
+        items[i] = {&state, serial ? i + 1 : 0};
+        CHECK(task_queue_submit(q, TASK_PORT_WORK, 0, &items[i], [](void* context, bool canceled) {
+            auto* item = (Item*)context;
+            State* s = item->state;
+            LONG n = InterlockedIncrement(&s->calls);
+            if (canceled || (item->ordinal && (!s->first_finished || n != item->ordinal)))
+                InterlockedIncrement(&s->errors);
+            if (n == 64)
+                SetEvent(s->done);
+        }) == S_OK);
+    }
+    // Concurrent work must make progress even while the first callback is blocked.
+    if (serial)
+        SetEvent(state.release);
+    CHECK(WaitForSingleObject(state.done, 5000) == WAIT_OBJECT_0);
+    SetEvent(state.release);
+    CHECK(xtask_queue<Terminate>(22)(nullptr, q, true, nullptr, nullptr) == S_OK);
+    CHECK(state.calls == 64 && state.first_finished && !state.errors);
+    task_queue_release(q);
+    CloseHandle(state.entered);
+    CloseHandle(state.release);
+    CloseHandle(state.done);
+}
+
+// Only one dispatch per worker per round. A fast worker cannot hide a missed
+// notification or a stranded waiter by consuming the rest of the burst.
+static void test_dispatch_contention() {
+    constexpr DWORD count = 8, rounds = 64;
+    TaskQueue* q = nullptr;
+    CHECK(xtask_queue<FnQueueCreate>(12)(nullptr, TASK_DISPATCH_MANUAL, TASK_DISPATCH_MANUAL, &q) == S_OK);
+    struct Worker {
+        TaskQueue* queue;
+        HANDLE start, done;
+        DWORD dispatched;
+    } workers[count] = {};
+    HANDLE threads[count], done[count];
+    auto run = [](void* context) -> DWORD {
+        auto* w = (Worker*)context;
+        auto dispatch = xtask_queue<FnQueueDispatch>(16);
+        for (DWORD i = 0; i < rounds; ++i) {
+            if (WaitForSingleObject(w->start, 5000) != WAIT_OBJECT_0)
+                return 1;
+            if (dispatch(nullptr, w->queue, TASK_PORT_WORK, 2000))
+                ++w->dispatched;
+            SetEvent(w->done);
+        }
+        return 0;
+    };
+    for (DWORD i = 0; i < count; ++i) {
+        done[i] = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        workers[i] = {q, CreateEventW(nullptr, FALSE, FALSE, nullptr), done[i]};
+        threads[i] = CreateThread(nullptr, 0, run, &workers[i], 0, nullptr);
+        CHECK(threads[i] && workers[i].start && done[i]);
+    }
+    LONG calls = 0;
+    for (DWORD round = 0; round < rounds; ++round) {
+        for (auto& w : workers)
+            SetEvent(w.start);
+        for (DWORD i = 0; i < count; ++i)
+            CHECK(task_queue_submit(q, TASK_PORT_WORK, 0, &calls, [](void* ctx, bool canceled) {
+                if (!canceled)
+                    InterlockedIncrement((LONG*)ctx);
+            }) == S_OK);
+        if (WaitForMultipleObjects(count, done, TRUE, 5000) != WAIT_OBJECT_0) {
+            CHECK(false);
+            break;
+        }
+        CHECK(calls == (LONG)((round + 1) * count));
+    }
+    for (DWORD i = 0; i < count; ++i) {
+        WaitForSingleObject(threads[i], INFINITE);
+        CHECK(workers[i].dispatched == rounds);
+        CloseHandle(threads[i]);
+        CloseHandle(workers[i].start);
+        CloseHandle(done[i]);
+    }
+    CHECK(xtask_queue<Terminate>(22)(nullptr, q, true, nullptr, nullptr) == S_OK);
+    task_queue_release(q);
+}
+
+static void test_terminate_during_submit() {
+    struct State {
+        TaskQueue* queue;
+        HANDLE start, started;
+        volatile LONG accepted, canceled, errors;
+    };
+    auto submit = [](void* context) -> DWORD {
+        auto* s = (State*)context;
+        WaitForSingleObject(s->start, INFINITE);
+        for (int i = 0; i < 64; ++i) {
+            HRESULT hr = task_queue_submit(s->queue, TASK_PORT_WORK, 3000, s, [](void* ctx, bool canceled) {
+                auto* state = (State*)ctx;
+                if (canceled)
+                    InterlockedIncrement(&state->canceled);
+                else
+                    InterlockedIncrement(&state->errors);
+            });
+            if (hr == E_ABORT)
+                break;
+            if (hr != S_OK)
+                InterlockedIncrement(&s->errors);
+            InterlockedIncrement(&s->accepted);
+            if (!i)
+                SetEvent(s->started);
+        }
+        return 0;
+    };
+    for (int round = 0; round < 16; ++round) {
+        State state = {};
+        state.start = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        state.started = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        CHECK(xtask_queue<FnQueueCreate>(12)(nullptr, TASK_DISPATCH_MANUAL, TASK_DISPATCH_MANUAL,
+                                            &state.queue) == S_OK);
+        HANDLE threads[4];
+        for (HANDLE& thread : threads) {
+            thread = CreateThread(nullptr, 0, submit, &state, 0, nullptr);
+            CHECK(thread);
+        }
+        SetEvent(state.start);
+        CHECK(WaitForSingleObject(state.started, 5000) == WAIT_OBJECT_0);
+        // Terminate must cancel admitted timers, not wait for the 3 s due time.
+        const u64 start = GetTickCount64();
+        CHECK(xtask_queue<Terminate>(22)(nullptr, state.queue, true, nullptr, nullptr) == S_OK);
+        const bool drained = GetTickCount64() - start < 2000;
+        CHECK(drained);
+        LONG at_termination = state.canceled;
+        for (HANDLE thread : threads) {
+            WaitForSingleObject(thread, INFINITE);
+            CloseHandle(thread);
+        }
+        CHECK(at_termination == state.accepted && state.canceled == state.accepted && !state.errors);
+        CHECK(task_queue_submit(state.queue, TASK_PORT_WORK, 0, &state, [](void*, bool) {
+            CHECK(false);
+        }) == E_ABORT);
+        task_queue_release(state.queue);
+        CloseHandle(state.start);
+        CloseHandle(state.started);
+        if (!drained)
+            break;
+    }
+}
+
+// Drop the final guest handle with one callback running, one pending and a
+// termination request in flight. The drain and termination own their lifetimes.
+static void test_close_during_termination() {
+    TaskQueue* q = nullptr;
+    CHECK(xtask_queue<FnQueueCreate>(12)(nullptr, TASK_DISPATCH_SERIALIZED_THREAD_POOL,
+                                        TASK_DISPATCH_MANUAL, &q) == S_OK);
+    struct State {
+        HANDLE entered, release, done;
+        bool finished;
+    } state = {CreateEventW(nullptr, TRUE, FALSE, nullptr), CreateEventW(nullptr, TRUE, FALSE, nullptr),
+               CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+    CHECK(task_queue_submit(q, TASK_PORT_WORK, 0, &state, [](void* ctx, bool canceled) {
+        auto* s = (State*)ctx;
+        SetEvent(s->entered);
+        s->finished = !canceled && WaitForSingleObject(s->release, 5000) == WAIT_OBJECT_0;
+    }) == S_OK);
+    CHECK(WaitForSingleObject(state.entered, 5000) == WAIT_OBJECT_0);
+    WaitState pending = {q};
+    CHECK(task_queue_submit(q, TASK_PORT_WORK, 0, &pending, on_signal) == S_OK);
+    CHECK(xtask_queue<Terminate>(22)(nullptr, q, false, state.done, [](void* event) {
+        SetEvent(event);
+    }) == S_OK);
+    task_queue_release(q);
+    CHECK(pending.calls == 1 && pending.canceled);
+    CHECK(WaitForSingleObject(state.done, 0) == WAIT_TIMEOUT);
+    SetEvent(state.release);
+    CHECK(WaitForSingleObject(state.done, 5000) == WAIT_OBJECT_0);
+    CHECK(state.finished);
+    CloseHandle(state.entered);
+    CloseHandle(state.release);
+    CloseHandle(state.done);
+}
+
 } // namespace
 
 void test_task_queue() {
+    test_dispatch_contention();
+    test_terminate_during_submit();
+    test_close_during_termination();
+    test_dispatch_wait();
+    test_pool_dispatch(TASK_DISPATCH_THREAD_POOL);
+    test_pool_dispatch(TASK_DISPATCH_SERIALIZED_THREAD_POOL);
     test_shared_port_monitor();
     test_monitor_snapshot_unregister();
     TaskQueue* q = nullptr;

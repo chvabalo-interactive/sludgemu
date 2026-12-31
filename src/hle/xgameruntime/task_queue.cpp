@@ -7,6 +7,7 @@
 
 #include "hle/xgameruntime/task_queue.h"
 
+#include <atomic>
 #include <stdlib.h>
 
 #include "common/log.h"
@@ -68,7 +69,7 @@ struct TaskPort {
     // Kept by port: a monitor hears of every callback on its queue's ports, also those submitted
     // through composite queues that share them.
     MonitorSlot monitors[MAX_MONITORS];
-    u32 monitor_count;
+    std::atomic<u32> monitor_count;
 };
 
 struct TaskWaiter {
@@ -107,7 +108,7 @@ static volatile s64 g_next_token = 1;
 // --- ports ---------------------------------------------------------------------------------------
 
 static TaskPort* port_create(TaskDispatchMode mode) {
-    TaskPort* p = (TaskPort*)calloc(1, sizeof(TaskPort));
+    TaskPort* p = new TaskPort{};
     p->magic = PORT_MAGIC;
     p->mode = mode;
     p->refs = 1;
@@ -122,7 +123,7 @@ static void port_add_ref(TaskPort* p) {
 static void port_release(TaskPort* p) {
     if (InterlockedDecrement(&p->refs) == 0) {
         p->magic = 0;
-        free(p);
+        delete p;
     }
 }
 
@@ -210,12 +211,16 @@ static void queue_release(TaskQueue* q) {
     }
 }
 
+static void finish_active(TaskQueue* q) {
+    if (InterlockedDecrement(&q->active) == 0)
+        WakeByAddressAll((void*)&q->active);
+}
+
 static void run_entry(TaskEntry* e, bool canceled) {
     TaskQueue* q = e->owner;
     e->callback(e->context, canceled);
     free(e);
-    if (InterlockedDecrement(&q->active) == 0)
-        WakeByAddressAll((void*)&q->active);
+    finish_active(q);
     queue_release(q);
 }
 
@@ -252,6 +257,9 @@ static void submit_to_pool(TaskPort* p, PTP_SIMPLE_CALLBACK fn) {
 }
 
 static void notify_monitors(TaskPort* p) {
+    // Only the empty snapshot is lock-free. Slot contents and lifetime still require the lock.
+    if (!p->monitor_count.load())
+        return;
     MonitorSlot monitors[MAX_MONITORS];
     u32 count = 0;
     AcquireSRWLockExclusive(&g_monitor_lock);
@@ -371,6 +379,12 @@ static void CALLBACK delayed_timer_fired(PTP_CALLBACK_INSTANCE, void*, PTP_TIMER
 
 static void add_delayed(TaskEntry* e) {
     AcquireSRWLockExclusive(&g_delayed_lock);
+    // Termination may already have swept the timer list since admission.
+    if (e->owner->terminated) {
+        ReleaseSRWLockExclusive(&g_delayed_lock);
+        run_entry(e, true);
+        return;
+    }
     TaskEntry** link = &g_delayed;
     while (*link && (*link)->due <= e->due)
         link = &(*link)->next;
@@ -438,6 +452,13 @@ HRESULT task_queue_submit(TaskQueue* q, TaskPortId port, u32 delay_ms, void* con
         return E_INVALIDARG;
     if (q->terminated)
         return E_ABORT;
+    // Recheck after reserving: the idle wait must include every accepted
+    // submission, even one that hasn't reached the port or timer list yet.
+    InterlockedIncrement(&q->active);
+    if (q->terminated) {
+        finish_active(q);
+        return E_ABORT;
+    }
 
     TaskEntry* e = (TaskEntry*)calloc(1, sizeof(TaskEntry));
     e->callback = callback;
@@ -445,7 +466,6 @@ HRESULT task_queue_submit(TaskQueue* q, TaskPortId port, u32 delay_ms, void* con
     e->owner = q;
     e->port = q->ports[port];
     queue_add_ref(q);
-    InterlockedIncrement(&q->active);
 
     if (delay_ms) {
         e->due = GetTickCount64() + delay_ms;
