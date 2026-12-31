@@ -194,7 +194,6 @@ struct IrModule {
     Array<u32> remap;
     Array<u32> loops; // hoist_loop_invariants: the loop forest
     Array<u8> marks;
-    Array<Value> values_scratch;
     Array<Block> blocks_scratch; // shallow copies while sweep_and_compact permutes the blocks
     Array<ReadFrame> read_frames; // read_var's explicit stack
     Array<IrBlock> read_chain;
@@ -760,7 +759,6 @@ static u64 release_module_pools(IrModule* m) {
     release(m->remap);
     release(m->loops);
     release(m->marks);
-    release(m->values_scratch);
     release(m->blocks_scratch);
     release(m->read_frames);
     release(m->read_chain);
@@ -902,16 +900,13 @@ static void add_edge(IrModule* m, IrBlock from, IrBlock to) {
 // -------------------------------------------------------------------------------------------
 
 // One multiply per word and a final mix: called for every instruction built and numbered.
-static u32 inst_hash(const IrModule* m, u32 index) {
+static u32 inst_hash(const IrModule* m, const Inst& in, const u32* args, NumberKind kind) {
     const u64 k = 0x9E3779B97F4A7C15ull;
-    const Inst& in = m->insts.data[index];
     u64 h = ((u64)in.opcode | (u64)in.type << 8 | (u64)in.sub << 16 | (u64)in.overload << 24 |
              (u64)in.aux << 32) *
             k;
-    const u32* args = m->operands.data + in.args;
     for (u32 i = 0; i < in.arg_count; i++)
         h = (h ^ args[i]) * k;
-    NumberKind kind = number_kind(in);
     if (kind == NUMBER_MEMORY)
         h = (h ^ ((u64)in.epoch << 32)) * k;
     // Per block while building; ir_optimize compares pure values across dominating blocks.
@@ -920,11 +915,16 @@ static u32 inst_hash(const IrModule* m, u32 index) {
     return (u32)mix64(h);
 }
 
-static bool inst_same_content(const IrModule* m, const Inst& a, const Inst& b) {
+static u32 inst_hash(const IrModule* m, u32 index) {
+    const Inst& in = m->insts[index];
+    return inst_hash(m, in, m->operands.data + in.args, number_kind(in));
+}
+
+static bool inst_same_content(const IrModule* m, const Inst& a, const Inst& b, const u32* args) {
     if (a.opcode != b.opcode || a.type != b.type || a.sub != b.sub || a.overload != b.overload ||
         a.aux != b.aux || a.arg_count != b.arg_count)
         return false;
-    if (memcmp(m->operands.data + a.args, m->operands.data + b.args, a.arg_count * sizeof(u32)))
+    if (a.arg_count && memcmp(m->operands.data + a.args, args, a.arg_count * sizeof(u32)))
         return false;
     NumberKind kind = number_kind(a);
     if (kind == NUMBER_MEMORY && a.epoch != b.epoch)
@@ -934,28 +934,19 @@ static bool inst_same_content(const IrModule* m, const Inst& a, const Inst& b) {
     return true;
 }
 
-// Starts an instruction in the current block; it is only placed by place_inst (or dropped by
-// drop_inst, which works only while it is the newest instruction).
-static u32 new_inst(IrModule* m, IrOpcode op, IrType type, u8 sub, u32 aux, const IrVal* args, u32 count) {
+// Starts an instruction in the pools; the caller places it in a block.
+static u32 append_inst(IrModule* m, Inst& in, const IrVal* args) {
     u32 index = m->insts.count;
-    Inst* in = m->insts.grow(1);
-    memset(in, 0, sizeof *in);
-    in->opcode = op;
-    in->type = type;
-    in->sub = sub;
-    in->aux = aux;
-    in->block = m->current;
-    in->args = m->operands.count;
-    in->arg_count = count;
-    u32* dst = m->operands.grow(count);
-    for (u32 i = 0; i < count; i++)
-        dst[i] = args[i];
+    in.args = m->operands.count;
+    m->insts.push(in);
+    if (in.arg_count)
+        memcpy(m->operands.grow(in.arg_count), args, in.arg_count * sizeof(IrVal));
     return index;
 }
 
-static void drop_inst(IrModule* m, u32 index) {
-    m->operands.count = m->insts[index].args;
-    m->insts.count = index;
+static u32 new_inst(IrModule* m, IrOpcode op, IrType type, u8 sub, u32 aux, const IrVal* args, u32 count) {
+    Inst in = {.opcode = op, .type = type, .sub = sub, .block = m->current, .aux = aux, .arg_count = count};
+    return append_inst(m, in, args);
 }
 
 static IrVal place_inst(IrModule* m, u32 index) {
@@ -984,19 +975,18 @@ static IrVal emit_numbered(IrModule* m, IrOpcode op, IrType type, u8 sub, u32 au
                            const IrVal* args, u32 count, u8 flags = 0, bool lookup_only = false) {
     if (!can_emit(m))
         return type == IR_VOID ? IR_NONE : ir_undef(m, type);
-    u32 index = new_inst(m, op, type, sub, aux, args, count);
-    Inst& in = m->insts[index];
-    in.overload = overload;
-    in.flags = flags;
+    // Probe with the caller's operands; equal values and lookup-only misses don't need pool space.
+    Inst in = {.opcode = op, .type = type, .sub = sub, .overload = overload, .flags = flags,
+               .block = m->current, .aux = aux, .arg_count = count};
     Block& b = m->blocks[m->current];
     NumberKind kind = number_kind(in);
     if (kind == NUMBER_NEVER) {
         if (has_side_effects(in))
             b.epoch = ++m->epoch;
-        return place_inst(m, index);
+        return place_inst(m, append_inst(m, in, args));
     }
     in.epoch = b.epoch;
-    u32 h = inst_hash(m, index);
+    u32 h = inst_hash(m, in, args, kind);
     if (m->numbered.used) {
         u32 mask = m->numbered.slots.count - 1;
         for (u32 i = h & mask;; i = (i + 1) & mask) {
@@ -1004,17 +994,13 @@ static IrVal emit_numbered(IrModule* m, IrOpcode op, IrType type, u8 sub, u32 au
             if (!other)
                 break;
             const Inst& o = m->insts.data[other];
-            if (!(o.flags & INST_DEAD) && inst_same_content(m, o, m->insts.data[index])) {
-                IrVal found = o.value;
-                drop_inst(m, index);
-                return found;
-            }
+            if (!(o.flags & INST_DEAD) && inst_same_content(m, o, in, args))
+                return o.value;
         }
     }
-    if (lookup_only) {
-        drop_inst(m, index);
+    if (lookup_only)
         return IR_NONE;
-    }
+    u32 index = append_inst(m, in, args);
     IrVal v = place_inst(m, index);
     table_reserve(m, m->numbered, inst_hash);
     table_insert_raw(m->numbered, h, index);
@@ -3942,7 +3928,8 @@ static void number_values(IrModule* m, const u8* roots = nullptr) {
                     }
                 }
                 in->epoch = epoch;
-                u32 h = inst_hash(m, index);
+                args = m->operands.data + in->args;
+                u32 h = inst_hash(m, *in, args, kind);
                 IrVal found = IR_NONE;
                 // Keep probing past recyclable slots: a dominating definition may follow.
                 u32 reusable = ~0u;
@@ -3958,7 +3945,7 @@ static void number_values(IrModule* m, const u8* roots = nullptr) {
                                 reusable = s;
                             continue;
                         }
-                        if (!inst_same_content(m, o2, *in))
+                        if (!inst_same_content(m, o2, *in, args))
                             continue;
                         if (dominates(d, o2.block, in->block) ||
                             (kind == NUMBER_PURE && share_sibling_value(m, other, b, moved_from))) {
@@ -4044,7 +4031,7 @@ static void share_root_handles(IrModule* m) {
                 }
                 u32 k = 0;
                 for (; k < ng; ++k)
-                    if (inst_same_content(m, m->insts[groups[k].rep], in))
+                    if (inst_same_content(m, m->insts[groups[k].rep], in, m->operands.data + in.args))
                         break;
                 if (k == ng) {
                     if (ng < 64)
@@ -4942,17 +4929,18 @@ static void sweep_and_compact(IrModule* m) {
         }
     }
 
-    // Constants and undefs that something uses, in creation order.
-    Array<Value>& next = m->values_scratch;
-    next.clear();
-    next.push(m->values[0]);
+    // Compact the referenced constants and undefs in place, in creation order. The mark already
+    // distinguishes them from instructions. After this only their old IDs (in map) are needed.
+    u32 next_value = 1;
     map[IR_NONE] = IR_NONE;
     for (u32 v = 1; v < m->values.count; v++) {
-        if (map[v] && m->values[v].kind != IR_VALUE_INST) {
-            map[v] = next.count;
-            next.push(m->values[v]);
+        if (map[v]) {
+            if (next_value != v)
+                m->values[next_value] = m->values[v];
+            map[v] = next_value++;
         }
     }
+    m->values.count = next_value;
 
     // Blocks go in reverse post order from the entry: each block after its dominators and a loop's body
     // after its header, the layout DXC writes and drivers expect (blocks in creation order, with branch
@@ -5030,9 +5018,11 @@ static void sweep_and_compact(IrModule* m) {
                 in.flags &= (u8)~INST_LIVE;
                 in.block = b;
                 if (in.value) {
-                    map[in.value] = next.count;
-                    next.push(m->values[in.value]);
-                    in.value = map[in.value];
+                    // The live instruction holds all we need to recreate its value in layout order,
+                    // including when a block moved before one whose old value slots it overwrites.
+                    IrVal v = new_value(m, IR_VALUE_INST, in.type, 0, list[i]);
+                    map[in.value] = v;
+                    in.value = v;
                 }
                 list[n++] = list[i];
             }
@@ -5060,9 +5050,6 @@ static void sweep_and_compact(IrModule* m) {
     }
     for (u32 t = 0; t < IR_TYPE_COUNT; t++)
         m->undefs[t] = m->undefs[t] ? map[m->undefs[t]] : IR_NONE;
-    Array<Value> tmp = m->values;
-    m->values = next;
-    m->values_scratch = tmp;
     // The constant table refers to the old ids: rebuilt if a constant is asked for again. The instruction
     // table and the variable definitions are dead (the module is final); ir_reset clears them.
     m->consts_stale = true;
