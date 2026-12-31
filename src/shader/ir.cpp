@@ -4729,6 +4729,60 @@ static bool cheap_loop_offset(const IrModule* m, const Inst& in) {
     return (known_bits(m, m->operands[in.args], 2).zero & 0xffff0000u) == 0xffff0000u;
 }
 
+// Estimate the work we'd repeat by keeping float results local. Charge the
+// whole invariant chain: leaving even a bitcast in the loop can pin many
+// expensive users there. This is a relative cost, not a target cycle count.
+static u32 repeated_float_cost(const Inst& in) {
+    if (in.type != IR_F32 || (in.opcode == IR_OP_CAST && in.sub == IR_BITCAST))
+        return 0;
+    if (in.opcode == IR_OP_DXOP && in.aux != DXOP_FAbs && in.aux != DXOP_FMin &&
+        in.aux != DXOP_FMax && in.aux != DXOP_FMad)
+        return 4;
+    return 1;
+}
+
+// Header phis approximate pressure across the backedge. Allow one unit of
+// repeated arithmetic per two carried values above the pressure threshold.
+// Estimate before moving anything so the decision doesn't depend on which
+// invariant happens to come first. Only the innermost loop pays for a value.
+static constexpr u32 loop_pressure_threshold = 32;
+
+static void estimate_loop_costs(IrModule* m, const Array<u32>& loops, Array<u32>& costs) {
+    const Dominators& d = m->dom;
+    Array<u32>& invariant = m->remap;
+    invariant.clear();
+    invariant.resize_zeroed(m->values.count);
+    costs.clear();
+    costs.resize_zeroed(m->blocks.count);
+    for (u32 o = 1; o < d.order.count; o++) {
+        IrBlock b = d.order[o];
+        u32 h = loops[b];
+        if (h == ~0u || m->blocks[h].phis.count < loop_pressure_threshold)
+            continue;
+        const auto& body = m->blocks[b].body;
+        for (u32 i = 0; i < body.count; i++) {
+            const Inst& in = m->insts[body[i]];
+            if ((in.flags & INST_DEAD) || !in.value || in.arg_count > 8 || !can_hoist(in))
+                continue;
+            // Non-phi definitions precede uses in RPO. Only accept operands
+            // outside this loop or already found invariant in the same loop.
+            bool fixed = true;
+            for (u32 a = 0; a < in.arg_count; a++) {
+                IrVal v = resolve(m, m->operands[in.args + a]);
+                const Inst* def = def_of(m, v);
+                if (def && dominates(d, h, def->block) && invariant[v] != h) {
+                    fixed = false;
+                    break;
+                }
+            }
+            if (fixed) {
+                invariant[in.value] = h;
+                costs[h] += repeated_float_cost(in);
+            }
+        }
+    }
+}
+
 // Needs current dominators. Returns whether anything moved (equal values may now dominate each other).
 //
 // One walk builds the loop forest: headers in reverse post order (outer loops first), each marking its body,
@@ -4748,7 +4802,7 @@ static bool hoist_loop_invariants(IrModule* m) {
     for (u32 i = 0; i < 2 * n; i++)
         loops[i] = none;
     Array<u32>& stack = m->work;
-    bool any = false;
+    bool any = false, wide = false;
     for (u32 o = 1; o < d.order.count; o++) { // the entry has no dominator to move into
         IrBlock h = d.order[o];
         const Block& hb = m->blocks[h];
@@ -4762,6 +4816,7 @@ static bool hoist_loop_invariants(IrModule* m) {
         if (!header)
             continue;
         any = true;
+        wide |= hb.phis.count >= loop_pressure_threshold;
         loops[n + h] = loops[h];
         loops[h] = h;
         stack.clear();
@@ -4785,6 +4840,9 @@ static bool hoist_loop_invariants(IrModule* m) {
     }
     if (!any)
         return false;
+    Array<u32>& costs = m->work; // loop discovery no longer needs the stack
+    if (wide)
+        estimate_loop_costs(m, loops, costs);
     // The blocks instructions move into, for numbering again (number_values' roots).
     Array<u8>& receivers = m->marks;
     receivers.clear();
@@ -4795,11 +4853,9 @@ static bool hoist_loop_invariants(IrModule* m) {
         u32 innermost = loops[b];
         if (innermost == none)
             continue;
-        // Header phis approximate the state already competing for registers
-        // across the backedge. In wide loops, keep float results near their
-        // consumers rather than extending their lifetimes across every path.
-        // Count before DCE: this is a profitability hint, not a liveness proof.
-        const bool high_pressure = m->blocks[innermost].phis.count >= 32;
+        u32 pressure = m->blocks[innermost].phis.count;
+        bool high_pressure = pressure >= loop_pressure_threshold;
+        bool keep_float = high_pressure && costs[innermost] <= (pressure - loop_pressure_threshold) / 2;
         Array<u32>& body = m->blocks[b].body;
         u32 kept = 0;
         for (u32 i = 0; i < body.count; i++) {
@@ -4809,7 +4865,7 @@ static bool hoist_loop_invariants(IrModule* m) {
             u32 defs[8];    // the blocks defining its operands (instructions only; more operands: no move)
             u32 def_count = 0;
             if (!(in.flags & INST_DEAD) && in.arg_count <= 8 && can_hoist(in) &&
-                !(high_pressure && (in.type == IR_F32 || cheap_loop_offset(m, in)))) {
+                !(keep_float && in.type == IR_F32) && !(high_pressure && cheap_loop_offset(m, in))) {
                 u32* args = m->operands.data + in.args;
                 for (u32 a = 0; a < in.arg_count; a++) {
                     args[a] = resolve(m, args[a]);

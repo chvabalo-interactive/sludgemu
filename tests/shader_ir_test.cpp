@@ -2178,12 +2178,17 @@ static void loop_end(IrModule* m, const TestLoop& l) {
 // keeping in a register in the small loop, but not across the wide backedge.
 static void test_loop_pressure() {
     IrModule* m = g_m;
-    for (u32 width : {2u, 40u}) {
+    struct Case {
+        u32 width, adds;
+        bool keep_float;
+    };
+    for (Case c : {Case{2, 0, false}, Case{40, 0, true}, Case{40, 10, false}, Case{80, 10, true}}) {
+        u32 width = c.width;
         begin(m);
-        IrArray out = ir_array(m, IR_ARRAY_LOCAL, 43);
+        IrArray out = ir_array(m, IR_ARRAY_LOCAL, 83);
         IrVal x = thread_id(m, 0), y = thread_id(m, 1);
         IrVal base = ir_binop(m, IR_AND, x, i32c(0xffff));
-        IrVar accum[40];
+        IrVar accum[80];
         for (u32 i = 0; i < width; ++i) {
             accum[i] = ir_var(m, IR_I32);
             ir_var_write(m, accum[i], i32c(i));
@@ -2191,10 +2196,14 @@ static void test_loop_pressure() {
         TestLoop loop = loop_begin(m, 10);
         IrVal product = ir_binop(m, IR_FMUL, ir_cast(m, IR_BITCAST, IR_F32, x),
                                  ir_cast(m, IR_BITCAST, IR_F32, y));
+        // A chain of invariant arithmetic costs more to repeat than a single
+        // multiply. At intermediate pressure it should leave the loop intact.
+        for (u32 i = 0; i < c.adds; ++i)
+            product = ir_binop(m, IR_FADD, product, ir_cast(m, IR_BITCAST, IR_F32, y));
         IrVal bits = ir_cast(m, IR_BITCAST, IR_I32, product);
-        ir_store(m, out, i32c(40), ir_binop(m, IR_ADD, base, i32c(4095)));
-        ir_store(m, out, i32c(41), ir_binop(m, IR_ADD, base, i32c(4096)));
-        ir_store(m, out, i32c(42), ir_binop(m, IR_ADD, x, i32c(4094)));
+        ir_store(m, out, i32c(80), ir_binop(m, IR_ADD, base, i32c(4095)));
+        ir_store(m, out, i32c(81), ir_binop(m, IR_ADD, base, i32c(4096)));
+        ir_store(m, out, i32c(82), ir_binop(m, IR_ADD, x, i32c(4094)));
         for (u32 i = 0; i < width; ++i)
             ir_var_write(m, accum[i], ir_binop(m, IR_XOR, bits, ir_var_read(m, accum[i])));
         loop_end(m, loop);
@@ -2206,7 +2215,11 @@ static void test_loop_pressure() {
         u8 in_loop[4096] = {};
         mark_loops(m, IR_NO_BLOCK, in_loop, nullptr);
         IrBlock mul = block_of(m, IR_OP_BINOP, IR_FMUL);
-        CHECK(mul != IR_NO_BLOCK && bool(in_loop[mul]) == (width == 40));
+        CHECK(mul != IR_NO_BLOCK && bool(in_loop[mul]) == c.keep_float);
+        if (c.adds) {
+            IrBlock add = block_of(m, IR_OP_BINOP, IR_FADD);
+            CHECK(add != IR_NO_BLOCK && bool(in_loop[add]) == c.keep_float);
+        }
         u32 offsets = 0;
         for (IrBlock b = 0; b < ir_block_count(m); ++b)
             for (u32 j = 0; j < ir_inst_count(m, b); ++j) {
@@ -2214,7 +2227,7 @@ static void test_loop_pressure() {
                 u64 k;
                 if (in.opcode == IR_OP_BINOP && in.sub == IR_ADD && ir_const_value(m, in.args[1], &k) &&
                     k >= 4094 && k <= 4096) {
-                    CHECK(bool(in_loop[b]) == (width == 40 && k == 4095));
+                    CHECK(bool(in_loop[b]) == (width >= 40 && k == 4095));
                     ++offsets;
                 }
             }
