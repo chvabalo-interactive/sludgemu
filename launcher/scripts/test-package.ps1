@@ -21,11 +21,35 @@ try {
         'Microsoft-runtime-terms.txt', 'LICENSE')) {
         if (!(Test-Path -LiteralPath "$bin/$file" -PathType Leaf)) { throw "Missing ZIP entry: $file" }
     }
+    # The desktop metadata protocol requires a binary SMI1 owner selector on a
+    # piped stdin. Test the same request as the launcher, including its acknowledgement.
+    [byte[]]$selector = [Text.Encoding]::ASCII.GetBytes('SMI1') + [byte]16 + [Text.Encoding]::ASCII.GetBytes('0009000000000001')
     foreach ($hostExe in @('sludgemu-cli.exe', 'sludgemu-runtime.exe')) {
-        $response = & "$bin/$hostExe" --launcher-achievements 12345678 | ConvertFrom-Json
-        if ($LASTEXITCODE -ne 0 -or $response.source -ne 'offline' -or $null -eq $response.items) {
-            throw "$hostExe failed the offline achievement query."
-        }
+        $start = [Diagnostics.ProcessStartInfo]::new("$bin/$hostExe", '--launcher-achievements 12345678')
+        $start.UseShellExecute = $false
+        $start.RedirectStandardInput = $true
+        $start.StandardInputEncoding = [Text.UTF8Encoding]::new($false)
+        $start.RedirectStandardOutput = $true
+        $start.RedirectStandardError = $true
+        $process = [Diagnostics.Process]::Start($start)
+        try {
+            $stdout = $process.StandardOutput.ReadToEndAsync()
+            $stderr = $process.StandardError.ReadToEndAsync()
+            $process.StandardInput.BaseStream.Write($selector, 0, $selector.Length)
+            $process.StandardInput.Close() # EOF is part of the selector validation.
+            if (!$process.WaitForExit(30000)) {
+                $process.Kill()
+                $process.WaitForExit()
+                throw "$hostExe timed out during the offline achievement query."
+            }
+            if ($process.ExitCode -ne 0) {
+                throw "$hostExe failed the offline achievement query (exit $($process.ExitCode)): $($stderr.GetAwaiter().GetResult())"
+            }
+            $response = $stdout.GetAwaiter().GetResult() | ConvertFrom-Json
+            if ($response.source -ne 'offline' -or $null -eq $response.items -or $response.identityProtocol -ne 1) {
+                throw "$hostExe returned an invalid offline achievement response."
+            }
+        } finally { $process.Dispose() }
     }
     # Invalid arguments exit before session access. A missing .NET host cannot produce this exit code.
     $broker = [Diagnostics.Process]::Start("$bin/account/sludgemu.account.exe", '--invalid')
