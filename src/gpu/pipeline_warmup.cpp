@@ -462,8 +462,8 @@ static void move_item(Warmup* w, u32 to, u32 from) {
 // run).
 static u32 provide_programs(Warmup* w, u32 count, bool* quit, WarmPrograms& batch) {
     *quit = false;
-    batch.init(count);
-    auto& asked = batch.items;
+    if (!batch.init(count, w->graphics))
+        return 0;
     bool stopped = false;
     for (u32 i = 0; i < count && !stopped; i++) {
         if ((i & 63) == 63 && !on_tick(w)) {
@@ -476,18 +476,18 @@ static u32 provide_programs(Warmup* w, u32 count, bool* quit, WarmPrograms& batc
         for (u32 k = 0; k < n; k++)
             batch.add(keys[k], sizes[k]);
     }
-    if (w->graphics)
-        batch.layouts.resize_zeroed(asked.count);
-    if (!stopped && asked.count)
-        stopped = !warm_reads(w, asked.count, [](void* data, u32 i) {
+    if (!stopped && w->graphics && !batch.allocate_layouts())
+        return 0;
+    if (!stopped && batch.count)
+        stopped = !warm_reads(w, batch.count, [](void* data, u32 i) {
             auto& programs = *(WarmPrograms*)data;
             WarmProgram& item = programs.items[i];
             if (!programs.read(i))
                 item.program = program_from_store(item.key, item.code_size);
         }, &batch);
     u32 translating = 0;
-    for (u32 i = 0; i < asked.count; i++)
-        translating += asked[i].program != nullptr;
+    for (u32 i = 0; i < batch.count; i++)
+        translating += batch.items[i].program != nullptr;
     LARGE_INTEGER start;
     QueryPerformanceCounter(&start);
     if (translating && !stopped) {
@@ -502,8 +502,8 @@ static u32 provide_programs(Warmup* w, u32 count, bool* quit, WarmPrograms& batc
         for (;;) {
             u32 done = 0;
             ShaderProgram* next = nullptr;
-            for (u32 i = 0; i < asked.count; i++) {
-                ShaderProgram* p = asked[i].program;
+            for (u32 i = 0; i < batch.count; i++) {
+                ShaderProgram* p = batch.items[i].program;
                 if (p && program_final(p))
                     done++;
                 else if (p && !next)
@@ -524,6 +524,10 @@ static u32 provide_programs(Warmup* w, u32 count, bool* quit, WarmPrograms& batc
                 LOG_W("gpu",
                       "pipeline warm-up: no program translated for %u s; %u programs left to the title",
                       WARM_SILENCE_MS / 1000, translating - done);
+                // The pool may have no runnable workers. Don't queue more reads, filtering
+                // or live replay and then block startup joining them, even with --warm-all.
+                w->out_of_time = true;
+                stopped = true;
                 break;
             }
             // Blocked on one, as a title thread would be: a compile put aside for want of commit is then
@@ -533,7 +537,7 @@ static u32 provide_programs(Warmup* w, u32 count, bool* quit, WarmPrograms& batc
         w->translating = false;
         // Helpers need the persisted result, not merely a successful in-memory translation.
         if (!stopped)
-            stopped = !warm_reads(w, asked.count, [](void* data, u32 i) {
+            stopped = !warm_reads(w, batch.count, [](void* data, u32 i) {
                 auto& programs = *(WarmPrograms*)data;
                 ShaderProgram* p = programs.items[i].program;
                 if (p && p->state == PROGRAM_READY)
@@ -570,8 +574,8 @@ static u32 provide_programs(Warmup* w, u32 count, bool* quit, WarmPrograms& batc
         QueryPerformanceCounter(&end);
         QueryPerformanceFrequency(&frequency);
         u32 programs_ready = 0, programs_failed = 0;
-        for (u32 i = 0; i < asked.count; i++) {
-            const ShaderProgram* p = asked[i].program;
+        for (u32 i = 0; i < batch.count; i++) {
+            const ShaderProgram* p = batch.items[i].program;
             programs_ready += p && p->state == PROGRAM_READY;
             programs_failed += p && p->state == PROGRAM_FAILED;
         }

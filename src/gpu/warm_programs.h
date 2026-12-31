@@ -2,7 +2,7 @@
 // result per distinct (program key, code size). The index is immutable while readers run.
 #pragma once
 
-#include "common/array.h"
+#include <stdlib.h>
 #include "gpu/pipeline_book.h"
 
 struct ShaderProgram;
@@ -23,13 +23,28 @@ struct WarmLayout {
 };
 
 struct WarmPrograms {
-    Array<WarmProgram> items;
-    Array<u32> buckets;
-    Array<WarmLayout> layouts;
+    WarmProgram* items;
+    u32* buckets;
+    WarmLayout* layouts;
+    u32 count, bucket_count;
 
-    void init(u32 pipelines) { buckets.resize_zeroed(pipelines); }
+    // At most two stages per recipe. Warm-up is optional: on allocation failure leave
+    // this phase to demand compilation rather than failing the process.
+    bool init(u32 pipelines, bool graphics) {
+        if (!pipelines || (graphics && pipelines > ~0u / 2))
+            return false;
+        bucket_count = pipelines;
+        buckets = (u32*)calloc(pipelines, sizeof(u32));
+        items = (WarmProgram*)malloc((usize)pipelines * (graphics ? 2 : 1) * sizeof(WarmProgram));
+        return buckets && items;
+    }
 
-    u32 bucket(u64 key) const { return (u32)(key ^ (key >> 32)) % buckets.count; }
+    bool allocate_layouts() {
+        layouts = (WarmLayout*)malloc((usize)count * sizeof(WarmLayout));
+        return layouts != nullptr;
+    }
+
+    u32 bucket(u64 key) const { return (u32)(key ^ (key >> 32)) % bucket_count; }
 
     const WarmProgram* find(u64 key, u32 code_size) const {
         for (u32 i = buckets[bucket(key)]; i; i = items[i - 1].next) {
@@ -44,8 +59,8 @@ struct WarmPrograms {
         if (find(key, code_size))
             return;
         u32& head = buckets[bucket(key)];
-        items.push({key, code_size, head});
-        head = items.count;
+        items[count++] = {key, code_size, head};
+        head = count;
     }
 
     // Keep only what the filter needs. No borrowed DXIL survives a read, and a damaged
@@ -56,7 +71,7 @@ struct WarmPrograms {
         if (!shader_cache_load(item.key, item.code_size, &bin))
             return false;
         item.dxil_size = (u32)bin.dxil_size;
-        if (layouts.count) {
+        if (layouts) {
             item.digest = pipeline_digest_bytes(bin.dxil, bin.dxil_size, 1);
             WarmLayout& layout = layouts[i];
             layout.vs_param_mask = bin.vs_param_mask;
@@ -70,7 +85,7 @@ struct WarmPrograms {
     }
 
     const WarmLayout& layout(const WarmProgram& item) const {
-        return layouts[(u32)(&item - items.data)];
+        return layouts[&item - items];
     }
 
     // Describe the normalized state exactly as at draw time, without retaining shader bytes.
@@ -95,8 +110,9 @@ struct WarmPrograms {
     }
 
     void release() {
-        layouts.release();
-        buckets.release();
-        items.release();
+        free(layouts);
+        free(buckets);
+        free(items);
+        *this = {};
     }
 };

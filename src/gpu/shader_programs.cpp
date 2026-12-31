@@ -923,7 +923,7 @@ void shader_program_binary_unlock(ShaderProgram* p) {
 }
 
 // The program is built (or failed): waiters are woken and the jobs waiting for it queued.
-static void finish_program(ShaderProgram* p, bool ready, const ShaderBinary& b) {
+static void finish_program(ShaderProgram* p, bool ready, const ShaderBinary& b, bool stored) {
     // Once per program and run, built or from the cache: what it draws or computes lacks every hit.
     if (ready && b.empty_acceleration_structure)
         LOG_W("gpu",
@@ -932,7 +932,9 @@ static void finish_program(ShaderProgram* p, bool ready, const ShaderBinary& b) 
               (unsigned long long)p->key, stage_name(p->stage));
     p->binary = b;
     p->dxil_interned = ready && intern_dxil(p->binary);
-    p->stored = ready && shader_cache_has(p->key, p->code_size);
+    // An indexed record can be corrupt. Only a verified load or successful write
+    // permits the shrink sweep to discard the resident binary.
+    p->stored = stored;
     release_code(p);
     shader_compile_progress();
     InterlockedExchange((volatile LONG*)&p->state, ready ? PROGRAM_READY : PROGRAM_FAILED);
@@ -955,12 +957,13 @@ static void finish_program(ShaderProgram* p, bool ready, const ShaderBinary& b) 
 // A program built (into `b`) or failed: counted, kept in the disk cache, finished.
 static void finish_built(ShaderProgram* p, bool ready, const ShaderBinary& b, bool transient_oom = false) {
     InterlockedIncrement(ready ? &g_stats.built : &g_stats.failed);
-    if (ready && g_cache_open && !shader_cache_store(p->key, p->code_size, b))
+    bool stored = ready && g_cache_open && shader_cache_store(p->key, p->code_size, b);
+    if (ready && g_cache_open && !stored)
         LOG_W_ONCE("gpu", "shader cache: cannot write to %ls; programs are translated again next run",
                    shader_cache_folder());
     else if (!ready && !transient_oom && g_cache_open && !g_dump_dir[0])
         shader_cache_mark_failed(p->key, p->code_size);
-    finish_program(p, ready, b);
+    finish_program(p, ready, b, stored);
 }
 
 // Compiles the translation, whose memory is reserved as `cost`, and finishes the program.
@@ -1177,12 +1180,12 @@ static void build_program(Worker& w, ShaderProgram* p, bool urgent) {
     if (!g_dump_dir[0] && shader_cache_load(p->key, p->code_size, &b)) {
         prof_record(PROF_SHADER_CACHE_HIT, prof_qpc_to_us(prof_now_qpc() - cache_t0), p->key, "shader", "cache_hit");
         InterlockedIncrement(&g_stats.cached);
-        finish_program(p, true, b);
+        finish_program(p, true, b, true);
         return;
     }
     if (!g_dump_dir[0] && g_cache_open && shader_cache_is_failed(p->key, p->code_size)) {
         InterlockedIncrement(&g_stats.failed);
-        finish_program(p, false, b);
+        finish_program(p, false, b, false);
         return;
     }
     TranslatedShader t = {};
@@ -1200,7 +1203,7 @@ static void build_program(Worker& w, ShaderProgram* p, bool urgent) {
         if (g_cache_open && !g_dump_dir[0])
             shader_cache_mark_failed(p->key, p->code_size);
         InterlockedIncrement(&g_stats.failed);
-        finish_program(p, false, b);
+        finish_program(p, false, b, false);
         return;
     }
     u64 cost = shader_compile_cost(t.hlsl.length);

@@ -634,8 +634,9 @@ static bool pack_append_bytes(u64 key, u32 code_size, u32 payload_size, const u8
             written == (DWORD)total_bytes) {
             u64 off = g_cache.pack_write_pos;
             g_cache.pack_write_pos += total_bytes;
-            pack_index_put_locked(key, code_size, off, payload_size);
-            ok = true;
+            // A written record that couldn't be indexed isn't reloadable this run.
+            // Let the caller try the individual-file fallback before dropping ownership.
+            ok = pack_index_put_locked(key, code_size, off, payload_size);
         }
     }
     ReleaseSRWLockExclusive(&g_cache.pack_lock);
@@ -691,29 +692,6 @@ bool shader_cache_store(u64 key, u32 code_size, const ShaderBinary& b) {
     }
     free(file);
     return ok;
-}
-
-bool shader_cache_has(u64 key, u32 code_size) {
-    if (!g_cache.open)
-        return false;
-    AcquireSRWLockShared(&g_cache.pack_lock);
-    bool in_pack = pack_index_get_locked(key, code_size, nullptr, nullptr);
-    ReleaseSRWLockShared(&g_cache.pack_lock);
-    if (in_pack)
-        return true;
-    wchar_t path[MAX_PATH];
-    program_path(path, key, L".prog");
-    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-                           FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (f == INVALID_HANDLE_VALUE)
-        return false;
-    ProgramHeader h;
-    DWORD read = 0;
-    bool has = ReadFile(f, &h, sizeof(h), &read, nullptr) && read == sizeof(h) && h.magic == PROGRAM_MAGIC &&
-               h.format == PROGRAM_FORMAT && h.generation == g_cache.generation && h.key == key &&
-               h.code_size == code_size;
-    CloseHandle(f);
-    return has;
 }
 
 bool shader_cache_load(u64 key, u32 code_size, ShaderBinary* out) {
