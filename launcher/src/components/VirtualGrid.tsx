@@ -5,10 +5,10 @@ import { cn } from "@/lib/utils";
 import { lastPlayedLabel } from "@/lib/library";
 import { ArtworkImage } from "@/components/ArtworkImage";
 
-const GAP = 16;
-const PAD = 16;
+const GAP = 20;
+const PAD = 24;
 const MIN_TILE_WIDTH = 264;
-const TEXT_BLOCK = 38;
+const TEXT_BLOCK = 56;
 
 interface VirtualGridProps {
   items: TitleEntry[];
@@ -32,9 +32,8 @@ function tileSubtitle(title: TitleEntry): string {
 /**
  * Responsive landscape-tile grid, virtualized by row: only visible rows
  * (plus overscan) mount. The tile button and its Play action are
- * siblings (never nested interactive elements): Play appears on hover
- * or keyboard focus via CSS transitions only, so scrolling and
- * searching never replay entrance animations.
+ * siblings (never nested interactive elements). Play is visible even
+ * without hover. Scrolling and searching never replay entrance animations.
  */
 export function VirtualGrid({ items, selectedId, launchDisabled, favoriteBusy, onFavorite, className, onSelect, onPlay }: VirtualGridProps) {
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -81,23 +80,24 @@ export function VirtualGrid({ items, selectedId, launchDisabled, favoriteBusy, o
         }}
       >
         {rowItems.map((title) => (
-          <div key={title.id} className="group relative shrink-0" style={{ width: tileWidth }}>
+          <div key={title.id} className="game-tile group relative shrink-0" style={{ width: tileWidth }}>
             <button
               type="button"
+              title={title.displayName}
               onClick={() => onSelect(title.id)}
-              className="block w-full text-left focus-visible:outline-none"
+              className="game-tile-details block w-full text-left focus-visible:outline-none"
             >
               <div
                 className={cn(
-                  "launcher-thumbnail relative aspect-video w-full overflow-hidden rounded-lg border border-border bg-secondary transition-colors group-hover:border-primary/60 group-focus-within:border-primary [&_img]:transition-transform [&_img]:duration-180 group-hover:[&_img]:scale-[1.03]",
-                  selectedId === title.id && "border-primary ring-1 ring-primary"
+                  "game-tile-art relative aspect-video w-full overflow-hidden bg-secondary",
+                  selectedId === title.id && "game-tile-selected"
                 )}
               >
                 <ArtworkImage id={title.id} name={title.displayName} className="h-full w-full" />
               </div>
-              <div className="mt-1.5 min-w-0">
-                <div className="truncate text-[13px] font-medium text-foreground">{title.displayName}</div>
-                <div className="truncate text-[11px] text-muted-foreground">{tileSubtitle(title)}</div>
+              <div className={cn("game-tile-caption", !launchDisabled && "game-tile-caption-with-play")}>
+                <div className="truncate text-sm font-semibold text-foreground">{title.displayName}</div>
+                <div className="truncate text-xs text-muted-foreground">{tileSubtitle(title)}</div>
               </div>
             </button>
             <button type="button" disabled={favoriteBusy}
@@ -105,8 +105,7 @@ export function VirtualGrid({ items, selectedId, launchDisabled, favoriteBusy, o
               aria-label={(title.favorite ? "Remove from favorites: " : "Add to favorites: ") + title.displayName}
               title={title.favorite ? "Remove from favorites" : "Add to favorites"}
               onClick={() => onFavorite(title)}
-              className={cn("absolute left-2.5 top-2.5 flex size-8 items-center justify-center rounded-full bg-background/80 text-foreground shadow-sm transition-opacity focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [&_svg]:size-4",
-                title.favorite ? "opacity-100" : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100")}
+              className="game-tile-favorite"
             >
               <Star className={title.favorite ? "fill-primary text-primary" : ""} />
             </button>
@@ -116,10 +115,9 @@ export function VirtualGrid({ items, selectedId, launchDisabled, favoriteBusy, o
                 aria-label={"Play " + title.displayName}
                 title={"Play " + title.displayName}
                 onClick={() => onPlay(title.id)}
-                className="launcher-tile-play absolute right-2.5 flex size-10 items-center justify-center rounded-full bg-primary text-primary-foreground opacity-0 shadow-lg group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 [&_svg]:size-4"
-                style={{ bottom: TEXT_BLOCK + 10 }}
+                className="game-tile-play"
               >
-                <Play />
+                <Play fill="currentColor" aria-hidden="true" />
               </button>
             ) : null}
           </div>

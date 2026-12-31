@@ -9,26 +9,26 @@ interface HotkeySettingsProps {
   onChange: (hotkeys: Hotkeys) => void;
 }
 
-const shortcuts = [
-  ["overlay", "Performance overlay", "Show or hide the performance HUD without opening settings."],
-  ["settings", "In-game settings", "Open or close settings without changing the HUD."],
-] as const;
+const shortcuts = [["overlay", "Performance overlay"], ["settings", "In-game settings"]] as const;
 
 export function HotkeySettings({ hotkeys, onChange }: HotkeySettingsProps) {
+  const error = validateHotkeys(hotkeys);
   return (
-    <SettingsGroup title="Shortcuts" description="Global hotkeys for the overlay and in-game settings.">
-      {shortcuts.map(([id, label, description]) => (
-        <UserRow key={id} label={label} description={description} error={validateHotkeys(hotkeys)}>
+    <SettingsGroup title="Keyboard shortcuts">
+      {shortcuts.map(([id, label]) => {
+        const conflict = hotkeys.overlay === hotkeys.settings;
+        const invalid = conflict || !HOTKEY_KEYS.includes(hotkeys[id]);
+        // A collision concerns both controls; explain it only once in the form.
+        const message = invalid && (!conflict || id === "settings") ? error : null;
+        return <UserRow key={id} label={label} error={message}>{(control) => (
           <Select value={hotkeys[id]} onValueChange={(key) => onChange({ ...hotkeys, [id]: key })}>
-            <SelectTrigger aria-label={`${label} shortcut`} aria-invalid={Boolean(validateHotkeys(hotkeys))}>
-              <SelectValue />
-            </SelectTrigger>
+            <SelectTrigger {...control} aria-invalid={invalid || undefined} aria-label={`${label} shortcut`}><SelectValue /></SelectTrigger>
             <SelectContent>
               {HOTKEY_KEYS.map((key) => <SelectItem key={key} value={key}>{key}</SelectItem>)}
             </SelectContent>
           </Select>
-        </UserRow>
-      ))}
+        )}</UserRow>;
+      })}
     </SettingsGroup>
   );
 }

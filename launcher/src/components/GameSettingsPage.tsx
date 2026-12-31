@@ -45,6 +45,7 @@ export function GameSettingsPage({
   const [saving, setSaving] = useState(false);
   const pendingWrite = useRef(false);
   const effective = effectiveGameProfile(defaults, draft);
+  const overrideCount = Object.keys(draft).length;
   const dirty = !sameGameProfile(draft, savedProfile ?? {});
   const validationError = validateProfile(effective);
   const edit = (patch: GameProfile) => setDraft((current) => patchGameProfile(current, patch));
@@ -94,12 +95,12 @@ export function GameSettingsPage({
   return (
     <SettingsLayout
       title={title.displayName}
-      description={customized ? "Game overrides take priority; all other fields follow global settings." : "This game currently uses global settings. Changing a field overrides only that setting."}
-      scope="Per game"
+      description={overrideCount === 0 ? "This game follows your global settings. Edit a value to override it."
+        : `${overrideCount} ${overrideCount === 1 ? "override" : "overrides"} for this game. All other settings follow your global defaults.`}
       area={area}
       onAreaChange={setArea}
       before={
-        <div className="mb-2 flex items-center justify-between gap-2">
+        <div className="settings-backbar">
           <Button variant="ghost" size="sm" className="-ml-2" onClick={onBack}><ArrowLeft /> Library</Button>
           {customized ? (
             <Button variant="ghost" size="sm" disabled={saving} onClick={askResetToGlobal}>Use global settings</Button>
@@ -121,12 +122,7 @@ export function GameSettingsPage({
       }
     >
       {area === "advanced" ? (
-        <>
-          <div className="rounded-lg border border-border bg-background/30 px-4 py-3 text-xs leading-relaxed text-muted-foreground">
-            These settings are for troubleshooting and development. Graphics diagnostics can reduce performance or affect game compatibility.
-          </div>
-          <ProfileEditor value={effective} onChange={edit} onPatch={edit} defaults={defaults} overrides={draft} onInherit={inherit} variant="developer" />
-        </>
+        <ProfileEditor value={effective} onChange={edit} onPatch={edit} defaults={defaults} overrides={draft} onInherit={inherit} variant="developer" />
       ) : (
         <ProfileEditor value={effective} onChange={edit} onPatch={edit} defaults={defaults} overrides={draft} onInherit={inherit} variant="user" section={area === "system" ? "system" : "display"} />
       )}

@@ -5,6 +5,7 @@
 #include <string.h>
 #include <wchar.h>
 #include <windows.h>
+#include <dwmapi.h>
 #include <psapi.h>
 
 #include "common/log.h"
@@ -78,7 +79,12 @@ struct Warmup {
     bool closed;
     u32 cut_from_ms;    // start of the shared budget after dispatched compute
     bool out_of_time;   // WARM_TITLE_WAIT_MS passed since: the helpers are ended, the title starts
-    u32 title_finished; // the progress the window shows (on_tick)
+    // Owned by the progress window, on the warm-up thread only.
+    HWND heading, stage, amount;
+    HFONT heading_font, detail_font;
+    bool high_contrast;
+    const wchar_t* shown_stage;
+    u32 shown_done, shown_total;
     volatile LONG* live_finished;
     const wchar_t* display_name;
     wchar_t list_path[MAX_PATH]; // the helpers' list of the pass running
@@ -98,44 +104,167 @@ static WarmCounts& phase(Warmup* w) {
     return w->counts[w->graphics ? 1 : 0];
 }
 
-static void progress_text(Warmup* w, wchar_t* out, usize size, bool with_name) {
+// Counts describe the current stage, not a percent of the whole launch.
+static void update_progress(Warmup* w) {
     u32 done = w->translating ? w->programs_done : phase(w).finished;
-    u32 count = w->translating ? w->programs : phase(w).count;
-    if (with_name)
-        _snwprintf(out, size, L"%s - %s shaders %u/%u", w->display_name,
-                   w->translating ? L"translating" : L"preparing", done, count);
+    u32 total = w->translating ? w->programs : phase(w).count;
+    const wchar_t* stage;
+    if (w->translating)
+        stage = w->graphics ? L"Graphics shader translation" : L"Compute shader translation";
+    else if (!total)
+        stage = L"Checking cache";
+    else if (w->live_finished)
+        stage = L"Loading cached pipelines";
     else
-        _snwprintf(out, size, L"%s shaders: %u of %u", w->translating ? L"Translating" : L"Preparing", done,
-                   count);
-    out[size - 1] = 0;
+        stage = w->graphics ? L"Creating graphics pipelines" : L"Creating compute pipelines";
+    bool changed_stage = stage != w->shown_stage;
+    if (!changed_stage && done == w->shown_done && total == w->shown_total)
+        return;
+    if (changed_stage)
+        SetWindowTextW(w->stage, stage);
+    wchar_t text[40] = {};
+    if (total)
+        _snwprintf(text, ARRAY_COUNT(text), L"%u of %u", done, total);
+    SetWindowTextW(w->amount, text);
+    w->shown_stage = stage;
+    w->shown_done = done;
+    w->shown_total = total;
+    InvalidateRect(w->window, nullptr, FALSE);
+}
+
+static COLORREF window_color(const Warmup* w, int system_color, COLORREF theme_color) {
+    return w->high_contrast ? GetSysColor(system_color) : theme_color;
+}
+
+static void refresh_theme(HWND hwnd, Warmup* w) {
+    HIGHCONTRASTW hc = {sizeof(hc)};
+    w->high_contrast = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(hc), &hc, 0) &&
+                       (hc.dwFlags & HCF_HIGHCONTRASTON);
+    // Keep the OS caption and buttons. Older builds simply ignore unsupported attributes.
+    HMODULE dwm = LoadLibraryExW(L"dwmapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (dwm) {
+        auto set = (decltype(&DwmSetWindowAttribute))GetProcAddress(dwm, "DwmSetWindowAttribute");
+        if (set) {
+            BOOL dark = !w->high_contrast;
+            COLORREF caption = w->high_contrast ? 0xFFFFFFFFu : RGB(21, 37, 40);
+            // Documented DWM attribute IDs; older SDK headers may not name these yet.
+            constexpr DWORD kDwmImmersiveDarkMode = 20, kDwmCaptionColor = 35;
+            set(hwnd, kDwmImmersiveDarkMode, &dark, sizeof(dark));
+            set(hwnd, kDwmCaptionColor, &caption, sizeof(caption));
+        }
+        FreeLibrary(dwm);
+    }
+    RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+}
+
+static void layout_progress(HWND hwnd, Warmup* w, UINT dpi) {
+    auto px = [dpi](int dip) { return MulDiv(dip, (int)dpi, 96); };
+    RECT r;
+    GetClientRect(hwnd, &r);
+    const int width = r.right - 2 * px(24);
+    const int value_width = width / 2;
+    const UINT flags = SWP_NOZORDER | SWP_NOACTIVATE;
+    SetWindowPos(w->heading, nullptr, px(24), px(18), width, px(32), flags);
+    SetWindowPos(w->stage, nullptr, px(24), px(65), width - value_width, px(22), flags);
+    SetWindowPos(w->amount, nullptr, r.right - px(24) - value_width, px(65), value_width, px(22), flags);
+    auto font = [&](int size, int weight) {
+        return CreateFontW(-px(size), 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                           OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
+                           DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    };
+    HFONT heading_font = font(23, FW_SEMIBOLD), detail_font = font(14, FW_NORMAL);
+    auto apply = [](HWND label, HFONT f) {
+        SendMessageW(label, WM_SETFONT, (WPARAM)(f ? (HGDIOBJ)f : GetStockObject(DEFAULT_GUI_FONT)), TRUE);
+    };
+    apply(w->heading, heading_font);
+    apply(w->stage, detail_font);
+    apply(w->amount, detail_font);
+    if (w->heading_font)
+        DeleteObject(w->heading_font);
+    if (w->detail_font)
+        DeleteObject(w->detail_font);
+    w->heading_font = heading_font;
+    w->detail_font = detail_font;
+}
+
+// Quick starts never show a window. Don't load DWM or create any controls or fonts for them.
+static void show_progress(Warmup* w) {
+    auto label = [w](const wchar_t* text, DWORD align) {
+        return CreateWindowExW(0, L"STATIC", text, WS_CHILD | WS_VISIBLE | SS_NOPREFIX | align, 0, 0, 0, 0,
+                               w->window, nullptr, GetModuleHandleW(nullptr), nullptr);
+    };
+    // Standard text controls expose the current phase and count to screen readers.
+    w->heading = label(L"Preparing shaders", SS_LEFT);
+    w->stage = label(L"", SS_LEFT);
+    w->amount = label(L"", SS_RIGHT);
+    layout_progress(w->window, w, GetDpiForWindow(w->window));
+    refresh_theme(w->window, w);
+    update_progress(w);
+    ShowWindow(w->window, SW_SHOWNORMAL);
+    w->shown = true;
 }
 
 static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    Warmup* w = g_warmup;
+    if (!w)
+        return DefWindowProcW(hwnd, msg, wp, lp);
     switch (msg) {
+    case WM_DPICHANGED: {
+        const RECT* r = (const RECT*)lp;
+        SetWindowPos(hwnd, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top,
+                     SWP_NOACTIVATE | SWP_NOZORDER);
+        if (w->heading)
+            layout_progress(hwnd, w, HIWORD(wp));
+        return 0;
+    }
+    case WM_SETTINGCHANGE:
+    case WM_SYSCOLORCHANGE:
+        if (w->heading)
+            refresh_theme(hwnd, w);
+        break;
+    case WM_CTLCOLORSTATIC: {
+        HDC dc = (HDC)wp;
+        COLORREF bg = window_color(w, COLOR_WINDOW, RGB(21, 37, 40));
+        SetBkColor(dc, bg);
+        SetTextColor(dc, window_color(w, COLOR_WINDOWTEXT, (HWND)lp == w->stage ? RGB(158, 180, 179)
+                                                                                : RGB(233, 239, 238)));
+        SetDCBrushColor(dc, bg);
+        return (LRESULT)GetStockObject(DC_BRUSH);
+    }
     case WM_CLOSE:
         // Quitting: noted here, acted on once the helpers are stopped.
-        if (g_warmup)
-            g_warmup->closed = true;
+        w->closed = true;
         return 0;
     case WM_PAINT: {
         PAINTSTRUCT ps;
         HDC dc = BeginPaint(hwnd, &ps);
         RECT r;
         GetClientRect(hwnd, &r);
-        FillRect(dc, &r, (HBRUSH)(COLOR_WINDOW + 1));
-        if (g_warmup) {
-            wchar_t text[128];
-            progress_text(g_warmup, text, ARRAY_COUNT(text), false);
-            SetBkMode(dc, TRANSPARENT);
-            SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
-            DrawTextW(dc, text, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        HBRUSH brush = (HBRUSH)GetStockObject(DC_BRUSH);
+        SetDCBrushColor(dc, window_color(w, COLOR_WINDOW, RGB(21, 37, 40)));
+        FillRect(dc, &r, brush);
+        UINT dpi = GetDpiForWindow(hwnd);
+        auto px = [dpi](int dip) { return MulDiv(dip, (int)dpi, 96); };
+        RECT bar = {px(24), px(94), r.right - px(24), px(99)};
+        SetDCBrushColor(dc, window_color(w, COLOR_GRAYTEXT, RGB(45, 79, 86)));
+        FillRect(dc, &bar, brush);
+        if (w->shown_total && w->shown_done && bar.right > bar.left) {
+            u32 bounded = w->shown_done < w->shown_total ? w->shown_done : w->shown_total;
+            bar.right = bar.left + (LONG)((u64)(bar.right - bar.left) * bounded / w->shown_total);
+            SetDCBrushColor(dc, window_color(w, COLOR_HIGHLIGHT, RGB(253, 164, 127)));
+            FillRect(dc, &bar, brush);
         }
         EndPaint(hwnd, &ps);
         return 0;
     }
-    default:
-        return DefWindowProcW(hwnd, msg, wp, lp);
+    case WM_NCDESTROY:
+        if (w->heading_font)
+            DeleteObject(w->heading_font);
+        if (w->detail_font)
+            DeleteObject(w->detail_font);
+        break;
     }
+    return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
 // Created hidden: shown only once the warm-up takes long enough to be noticed.
@@ -148,15 +277,16 @@ static HWND create_window() {
     wc.lpszClassName = L"sludgemu_pipeline_warmup";
     RegisterClassW(&wc); // fails harmlessly if registered already
     UINT dpi = GetDpiForSystem();
-    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT r = {0, 0, MulDiv(560, (int)dpi, 96), MulDiv(96, (int)dpi, 96)};
-    AdjustWindowRectEx(&r, style, FALSE, 0);
+    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+    RECT r = {0, 0, MulDiv(480, (int)dpi, 96), MulDiv(124, (int)dpi, 96)};
+    AdjustWindowRectExForDpi(&r, style, FALSE, 0, dpi);
     int width = r.right - r.left, height = r.bottom - r.top;
     RECT work;
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
-    return CreateWindowExW(0, wc.lpszClassName, L"", style, work.left + (work.right - work.left - width) / 2,
-                           work.top + (work.bottom - work.top - height) / 2, width, height, nullptr, nullptr,
-                           wc.hInstance, nullptr);
+    int x = work.left + (work.right - work.left - width) / 2;
+    int y = work.top + (work.bottom - work.top - height) / 2;
+    return CreateWindowExW(0, wc.lpszClassName, g_warmup->display_name, style, x, y, width, height, nullptr,
+                           nullptr, wc.hInstance, nullptr);
 }
 
 // --- the pool's calls --------------------------------------------------------------------------------
@@ -285,21 +415,10 @@ static bool on_tick(void* context) {
     if (w->live_finished)
         phase(w).finished = (u32)*w->live_finished;
     if (w->window) {
-        if (!w->shown && elapsed_ms(w) >= WARM_SHOW_AFTER_MS) {
-            ShowWindow(w->window, SW_SHOWNORMAL);
-            w->shown = true;
-            w->title_finished = ~0u;
-        }
-        // What the window shows changes with the count and with the phase.
-        u32 progress = (w->graphics ? 0x80000000u : 0) | (w->translating ? 0x40000000u : 0) |
-                       (w->translating ? w->programs_done : phase(w).finished);
-        if (w->shown && w->title_finished != progress) {
-            wchar_t title[256];
-            progress_text(w, title, ARRAY_COUNT(title), true);
-            SetWindowTextW(w->window, title);
-            InvalidateRect(w->window, nullptr, FALSE);
-            w->title_finished = progress;
-        }
+        if (!w->shown && elapsed_ms(w) >= WARM_SHOW_AFTER_MS)
+            show_progress(w);
+        else if (w->shown)
+            update_progress(w);
     }
     // Translating compute programs and making dispatched compute pipelines aren't cut short: the title's
     // dispatches wait for them (and large ones can exceed title GPU watchdogs). The others are cut off

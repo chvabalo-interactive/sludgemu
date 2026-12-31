@@ -54,6 +54,27 @@ function initials(name: string): string {
   return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
 }
 
+// A local, deterministic jacket for missing package art. No external
+// images, decoding, timers, or per-frame animation are involved.
+function FallbackJacket({ id, name }: { id: string; name: string }) {
+  let tone = 0;
+  for (let i = 0; i < id.length; i++) tone = (tone * 31 + id.charCodeAt(i)) | 0;
+  return (
+    <div aria-hidden="true" className="game-jacket" data-tone={tone & 3}>
+      <svg className="game-jacket-print" viewBox="0 0 640 360" preserveAspectRatio="xMidYMid slice" focusable="false">
+        <g fill="none" stroke="currentColor">
+          <circle cx="488" cy="127" r="118" strokeWidth="43" opacity=".34" />
+          <circle cx="488" cy="127" r="152" strokeWidth="1.5" opacity=".62" />
+          <circle cx="488" cy="127" r="168" strokeWidth="1.5" opacity=".44" />
+          <path d="M66 364 328 -5 M84 364 346 -5 M102 364 364 -5 M120 364 382 -5" opacity=".34" />
+        </g>
+        <path d="M193 360 449 0h44L237 360Z" fill="currentColor" opacity=".12" />
+      </svg>
+      <span className="game-jacket-monogram">{initials(name)}</span>
+    </div>
+  );
+}
+
 interface ArtworkImageProps {
   id: string;
   name: string;
@@ -98,11 +119,16 @@ export function ArtworkImage({ id, name, className }: ArtworkImageProps) {
   return (
     <div ref={rootRef} className={cn("launcher-artwork relative shrink-0 overflow-hidden bg-secondary", className)}>
       {data ? (
-        <img src={data} alt="" className="absolute inset-0 h-full w-full object-cover" draggable={false} />
+        <img key={id} src={data} alt="" className="game-package-art absolute inset-0 h-full w-full object-cover" draggable={false}
+          onLoad={({ currentTarget: img }) => {
+            // Some packages only contain a square icon. Keep it intact instead
+            // of cropping its top and bottom as if it were a widescreen splash.
+            img.dataset.compact = String(img.naturalWidth < img.naturalHeight * 1.25);
+          }}
+          onError={() => { cacheSet(id, null); setData(null); }}
+        />
       ) : (
-        <div className="flex h-full w-full items-center justify-center">
-          <span className="text-sm font-medium text-muted-foreground">{initials(name)}</span>
-        </div>
+        <FallbackJacket id={id} name={name} />
       )}
     </div>
   );

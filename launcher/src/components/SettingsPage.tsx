@@ -15,6 +15,8 @@ import { ProfileEditor, UserRow } from "@/components/ProfileEditor";
 import { SettingsFooter, SettingsGroup, SettingsLayout, type SettingsArea } from "@/components/SettingsLayout";
 import { settingsAreaForError } from "@/lib/settings-model";
 import { reconcileDraft } from "@/lib/settings-draft";
+import type { NavigationLayout } from "@/lib/navigation";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { HotkeySettings } from "@/components/HotkeySettings";
 
@@ -168,6 +170,8 @@ interface SettingsPageProps {
   onError: (message: string) => void;
   dlss: DlssSetup;
   launching: boolean;
+  navigationLayout: NavigationLayout;
+  onNavigationLayoutChange: (layout: NavigationLayout) => void;
 }
 
 export function SettingsPage({
@@ -179,6 +183,8 @@ export function SettingsPage({
   onError,
   dlss,
   launching,
+  navigationLayout,
+  onNavigationLayoutChange,
 }: SettingsPageProps) {
   const [draft, setDraft] = useState(defaults);
   const [area, setArea] = useState<SettingsArea>("display");
@@ -241,8 +247,7 @@ export function SettingsPage({
   return (
     <SettingsLayout
       title="Settings"
-      description="Shared preferences for all games. Per-game overrides take priority."
-      scope="All games"
+      description="Defaults for your library. Individual games can override them."
       area={area}
       onAreaChange={setArea}
       maintenance
@@ -262,30 +267,38 @@ export function SettingsPage({
           upscalerSetup={<DlssSettings setup={dlss} launching={launching} onError={onError} />} />
       ) : area === "system" ? (
         <>
+          <SettingsGroup title="Appearance" description="Launcher only.">
+            <UserRow label="Navigation layout" description="Changes immediately, without saving game settings.">{(control) => (
+              <Select value={navigationLayout} onValueChange={(value) => {
+                if (value === "sidebar" || value === "top") onNavigationLayoutChange(value);
+              }}>
+                <SelectTrigger {...control} aria-label="Navigation layout"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="sidebar">Sidebar (left)</SelectItem>
+                  <SelectItem value="top">Top bar</SelectItem>
+                </SelectContent>
+              </Select>
+            )}</UserRow>
+          </SettingsGroup>
           <ProfileEditor value={draft} onChange={setDraft} variant="user" global section="system" />
           <HotkeySettings hotkeys={shortcuts} onChange={setShortcuts} />
         </>
       ) : area === "advanced" ? (
-        <>
-          <div className="rounded-lg border border-border bg-background/30 px-4 py-3 text-xs leading-relaxed text-muted-foreground">
-            These settings are for troubleshooting and development. Graphics diagnostics can reduce performance or affect game compatibility.
-          </div>
-          <ProfileEditor value={draft} onChange={setDraft} variant="developer" />
-        </>
+        <ProfileEditor value={draft} onChange={setDraft} variant="developer" />
       ) : (
-        <SettingsGroup title="Files & support" description="Manage launcher data and open diagnostics.">
-          <UserRow label="Log files" description="Open the folder containing runtime and diagnostic logs.">
+        <SettingsGroup title="Files & storage">
+          <UserRow label="Log files" description="Runtime and diagnostic logs.">
             <Button variant="secondary" className="h-10 w-full" onClick={() => openLogFolder().catch((e) => onError(errorText(e)))}><FolderOpen /> Open logs folder</Button>
           </UserRow>
-          <UserRow label="Launcher data" description="Open the folder containing the launcher's local settings and data.">
+          <UserRow label="Launcher data" description="Local preferences and launcher files.">
             <Button variant="secondary" className="h-10 w-full" onClick={() => openAppDataFolder().catch((e) => onError(errorText(e)))}><FolderOpen /> Open app data</Button>
           </UserRow>
-          <UserRow label="Artwork cache" description="Remove downloaded game artwork. Game files and saves are not removed.">
+          <UserRow label="Artwork cache" description="Remove downloaded artwork. Game files and saves are untouched.">
             <Button variant="secondary" className="h-10 w-full" disabled={clearing} onClick={handleClearCache}>
               {clearing ? <LoaderCircle className="animate-spin" /> : <Trash2 />} Clear artwork cache
             </Button>
           </UserRow>
-          {cacheMsg ? <p role="status" className="px-5 pb-3 text-xs text-muted-foreground">{cacheMsg}</p> : null}
+          {cacheMsg ? <p role="status" className="settings-operation-note">{cacheMsg}</p> : null}
         </SettingsGroup>
       )}
     </SettingsLayout>

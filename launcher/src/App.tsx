@@ -2,6 +2,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   CircleUserRound,
   Check,
+  ChevronDown,
+  FileWarning,
   FolderOpen,
   Library,
   LoaderCircle,
@@ -11,7 +13,6 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import logoUrl from "../../assets/icons/sludgemu128.png";
 import { sameGameProfile } from "@/lib/types";
 import type { GameProfile, Hotkeys, LauncherState, Profile, TitleEntry } from "@/lib/types";
 import {
@@ -33,10 +34,9 @@ import {
 } from "@/lib/api";
 import type { RuntimeSession } from "@/lib/api";
 import { playMode, saveIdentity } from "@/lib/account";
-import { libraryRoute, navigationIntent } from "@/lib/navigation";
+import { libraryRoute, loadNavigationLayout, navigationIntent, storeNavigationLayout, type NavigationLayout } from "@/lib/navigation";
 import type { PageRoute } from "@/lib/navigation";
 import { libraryTitles, replaceLibraryEntry, type LibraryFilter } from "@/lib/library";
-import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -44,6 +44,7 @@ import {
   DialogClose,
   DialogContent,
   DialogDescription,
+  DialogFocusTargets,
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Titlebar } from "@/components/Titlebar";
@@ -60,7 +61,7 @@ import { SessionPanel } from "@/components/SessionPanel";
 
 type Tab = PageRoute["tab"];
 type GameView = "details" | "progress" | "saves" | "manage";
-interface GameModal { id: string; view: GameView; fromDetails: boolean; savesView?: "cloud" }
+interface GameModal { id: string; view: GameView; fromDetails: boolean; savesView?: "cloud"; restoreAction?: GameView }
 
 function errorText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
@@ -70,8 +71,14 @@ export function App() {
   const [state, setState] = useState<LauncherState | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [route, setRoute] = useState<PageRoute>(libraryRoute);
+  const [navigationLayout, setNavigationLayout] = useState(loadNavigationLayout);
+  const changeNavigationLayout = (layout: NavigationLayout) => {
+    setNavigationLayout(layout);
+    storeNavigationLayout(layout);
+  };
   const { tab, editorId } = route;
   const [gameModal, setGameModal] = useState<GameModal | null>(null);
+  const gameDialogOrigin = useRef<HTMLElement | null>(null);
   const [resumeSaves, setResumeSaves] = useState<GameModal | null>(null);
   const [addedTitle, setAddedTitle] = useState<string | null>(null);
   const [showAdd, setShowAdd] = useState(false);
@@ -178,6 +185,10 @@ export function App() {
   const forceOffline = playMode(account.offline, account.profile) === "offline";
   const identityPending = !account.offline && account.busy !== null;
   const identityKey = forceOffline ? "offline" : account.profile?.xuid || account.profile?.name || "profile";
+  // Friends and cloud saves follow the connected Xbox account, not the
+  // independent choice of which local identity to use when playing.
+  const xboxPending = account.busy !== null;
+  const xboxXuid = account.profile?.ready ? account.profile.xuid || null : null;
   const featuredTitle =
     !search.trim() && state && state.titles.length === 1 && titles.length === 1 ? titles[0] : null;
 
@@ -206,12 +217,16 @@ export function App() {
 
   const openAdd = () => setShowAdd(true);
 
-  const openGameView = (title: TitleEntry, view: GameView, fromDetails = false) => {
-    setGameModal({ id: title.id, view, fromDetails });
+  const openGameView = (id: string, view: GameView, fromDetails = false) => {
+    if (!fromDetails) {
+      const active = document.activeElement;
+      gameDialogOrigin.current = active instanceof HTMLElement && active !== document.body ? active : null;
+    }
+    setGameModal({ id, view, fromDetails });
   };
   const closeGameView = () => {
     setGameModal(current => current?.fromDetails
-      ? { id: current.id, view: "details", fromDetails: false }
+      ? { id: current.id, view: "details", fromDetails: false, restoreAction: current.view }
       : null);
   };
   const connectForSaves = () => {
@@ -414,81 +429,64 @@ export function App() {
       title={label}
       aria-current={tab === id ? "page" : undefined}
       onClick={() => requestNav({ tab: id, editorId: null })}
-      className={cn(
-        "launcher-nav-item relative flex h-9 w-full items-center gap-3 rounded-lg px-3 text-[13px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring max-[800px]:justify-center max-[800px]:px-0",
-        tab === id
-          ? "bg-secondary font-medium text-foreground"
-          : "text-muted-foreground hover:bg-accent/60 hover:text-foreground"
-      )}
+      className="launcher-nav-item"
     >
-      {tab === id ? (
-        <span className="launcher-nav-marker absolute bottom-1.5 left-0 top-1.5 w-[3px] rounded-full bg-primary" />
-      ) : null}
-      <Icon className={cn("size-4 shrink-0", tab === id && "text-primary")} />
-      <span className="max-[800px]:hidden">{label}</span>
+      <Icon aria-hidden="true" size={16} />
+      <span>{label}</span>
     </button>
   );
 
-  const hasTitles = (state?.titles.length ?? 0) > 0;
-  const libraryToolbar = (
-    <header className="launcher-toolbar flex h-14 shrink-0 items-center gap-3 border-b border-border px-6">
-      <h1 className="text-lg font-semibold tracking-tight text-foreground">Library</h1>
-      <span className="rounded-full bg-secondary px-2 py-0.5 text-xs text-muted-foreground">
-        {state?.titles.length ?? 0}
-      </span>
-      {hasTitles ? (
-        <select
-          aria-label="Filter library"
-          value={libraryFilter}
-          onChange={e => setLibraryFilter(e.target.value as LibraryFilter)}
-          className="ml-auto h-9 min-w-0 max-w-[38%] rounded-lg border border-border bg-background px-2 text-xs text-foreground"
-        >
-          <option value="all">All games</option>
-          <option value="recent">Recently played</option>
-          <option value="favorites">Favorites</option>
-        </select>
-      ) : null}
-      <div className={cn("relative w-60 min-w-0 max-w-[50%]", !hasTitles && "ml-auto")}>
-        <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
-        <Input className="pl-8" placeholder="Search titles" aria-label="Search titles" value={search}
-          onChange={(e) => setSearch(e.target.value)} />
+  const gameCount = state?.titles.length ?? 0;
+  const hasTitles = gameCount > 0;
+  const libraryToolbar = hasTitles ? (
+    <header className="launcher-library-toolbar">
+      <div className="launcher-collection-title">
+        <h1>Games</h1>
+        <span aria-label={`${gameCount} ${gameCount === 1 ? "game" : "games"} in library`}>{gameCount}</span>
+      </div>
+      <div className="launcher-library-tools">
+        <div className="launcher-filter">
+          <select
+            aria-label="Filter library"
+            value={libraryFilter}
+            onChange={e => setLibraryFilter(e.target.value as LibraryFilter)}
+          >
+            <option value="all">All games</option>
+            <option value="recent">Recently played</option>
+            <option value="favorites">Favorites</option>
+          </select>
+          <ChevronDown aria-hidden="true" size={14} />
+        </div>
+        <div className="launcher-search">
+          <Search aria-hidden="true" size={15} />
+          <Input type="search" placeholder="Search games" aria-label="Search titles" value={search}
+            onChange={e => setSearch(e.target.value)} />
+        </div>
+        <Button type="button" className="launcher-add-game" variant="secondary" disabled={adding}
+          aria-label="Add game" title="Add game" onClick={openAdd}>
+          {adding ? <LoaderCircle aria-hidden="true" className="animate-spin" /> : <Plus aria-hidden="true" />}
+          <span>Add game</span>
+        </Button>
       </div>
     </header>
+  ) : null;
+
+  const navigation = (
+    <nav aria-label="Launcher" className="launcher-navigation">
+      {navButton("library", "Library", Library)}
+      {navButton("accounts", "Accounts", CircleUserRound)}
+      {navButton("settings", "Settings", SettingsIcon)}
+    </nav>
   );
 
   return (
-    <div className="launcher-shell flex h-screen flex-col overflow-hidden bg-background text-foreground">
-      <Titlebar />
-      <div className="flex min-h-0 flex-1">
-        <aside className="launcher-rail flex w-[176px] shrink-0 select-none flex-col gap-1 border-r border-border bg-[#0f1c1e]/35 p-3 min-[1180px]:w-[200px] max-[800px]:w-14 max-[800px]:p-2">
-          <div className="flex items-center gap-2.5 px-1 pb-5 pt-1 max-[800px]:justify-center max-[800px]:px-0">
-            <img src={logoUrl} alt="" className="size-9 shrink-0 rounded-[10px]" draggable={false} />
-            <span className="text-[15px] font-semibold tracking-tight text-foreground max-[800px]:hidden">
-              sludgemu
-            </span>
-          </div>
-          <nav aria-label="Launcher" className="flex flex-col gap-1">
-            {navButton("library", "Library", Library)}
-            {navButton("accounts", "Accounts", CircleUserRound)}
-            {navButton("settings", "Settings", SettingsIcon)}
-          </nav>
-          <div className="flex-1" />
-          {hasTitles ? (
-            <Button
-              variant="secondary"
-              className="w-full justify-start max-[800px]:justify-center max-[800px]:px-0"
-              disabled={adding}
-              aria-label="Add game"
-              title="Add game"
-              onClick={openAdd}
-            >
-              {adding ? <LoaderCircle className="animate-spin" /> : <Plus />}
-              <span className="max-[800px]:hidden">Add game</span>
-            </Button>
-          ) : null}
-        </aside>
-
-        <main className="flex min-w-0 flex-1 flex-col">
+    <div className="launcher-shell flex h-screen flex-col overflow-hidden bg-background text-foreground" data-navigation-layout={navigationLayout}>
+      <Titlebar navigation={navigationLayout === "top" ? navigation : null} />
+      <div className="flex min-h-0 min-w-0 flex-1">
+        {navigationLayout === "sidebar" ? (
+          <aside className="launcher-sidebar">{navigation}</aside>
+        ) : null}
+        <main className="flex min-h-0 min-w-0 flex-1 flex-col">
           {addedTitle ? (
             <div className="flex shrink-0 items-center gap-2 border-b border-border bg-card/40 px-6 py-2 text-xs" role="status">
               <Check className="size-4 shrink-0 text-primary" aria-hidden="true" />
@@ -501,7 +499,7 @@ export function App() {
             <SessionPanel
               phase={session?.phase ?? (pendingLaunch ? "starting" : launchFailure ? "failed" : "unavailable")}
               titleName={sessionTitle?.displayName ?? pendingLaunch?.displayName ?? launchFailure?.titleName}
-              detail={session?.detail ?? (pendingLaunch ? "Preparing the game session…" : launchFailure?.detail ?? "")}
+              detail={session?.detail ?? launchFailure?.detail ?? ""}
               exitCode={session?.exitCode}
               statusError={sessionStatusError}
               dismissing={dismissingSession}
@@ -515,16 +513,14 @@ export function App() {
             />
           ) : null}
           {loadError ? (
-            <div className="flex flex-1 items-center justify-center p-6">
-              <div className="max-w-md text-center">
-                <p className="text-sm font-medium text-destructive">Could not load the launcher data.</p>
-                <p className="mt-1 break-words text-xs text-muted-foreground">{loadError}</p>
-                <Button className="mt-3" variant="secondary" size="sm"
-                  onClick={() => openLogFolder().catch((e) => setErrorDialog(errorText(e)))}>
-                  <FolderOpen />
-                  Open logs folder
-                </Button>
-              </div>
+            <div className="launcher-state-panel" role="alert">
+              <FileWarning className="launcher-state-icon" aria-hidden="true" />
+              <h1>Couldn’t open the launcher data</h1>
+              <p>{loadError}</p>
+              <Button variant="secondary" size="sm" onClick={() => openLogFolder().catch(e => setErrorDialog(errorText(e)))}>
+                <FolderOpen aria-hidden="true" />
+                Open logs folder
+              </Button>
             </div>
           ) : !state ? (
             <div className="flex flex-1 items-center justify-center gap-2 text-sm text-muted-foreground">
@@ -559,9 +555,9 @@ export function App() {
                       launchDisabled={launchDisabled}
                       onPlay={(title) => void handleLaunch(title)}
                       onGear={openEditor}
-                      onManage={(t) => openGameView(t, "manage")}
-                      onProgress={(t) => openGameView(t, "progress")}
-                      onSaves={(t) => openGameView(t, "saves")}
+                      onManage={(t) => openGameView(t.id, "manage")}
+                      onProgress={(t) => openGameView(t.id, "progress")}
+                      onSaves={(t) => openGameView(t.id, "saves")}
                       saveIdentity={playingAs}
                       favoriteBusy={libraryWriting}
                       onFavorite={toggleFavorite}
@@ -571,31 +567,31 @@ export function App() {
                   <>
                     {libraryToolbar}
                     {state.titles.length === 0 ? (
-                      <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 px-6 text-center">
-                        <FolderOpen className="size-10 text-muted-foreground" />
-                        <p className="text-sm font-medium text-foreground">No games yet</p>
-                        <p className="max-w-sm text-xs leading-relaxed text-muted-foreground">
-                          Add a game executable or a package folder.
-                          Nothing in the game folder is modified.
-                        </p>
-                        <Button className="mt-2" disabled={adding} onClick={openAdd}>
-                          <Plus />
+                      <div className="launcher-state-panel">
+                        <Library className="launcher-state-icon" aria-hidden="true" />
+                        <h1>Add your first game</h1>
+                        <p>Choose an executable or a package folder. Your game files stay where they are.</p>
+                        <Button disabled={adding} onClick={openAdd}>
+                          <Plus aria-hidden="true" />
                           Add game
                         </Button>
                       </div>
                     ) : titles.length === 0 ? (
-                      <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-1.5 px-6 text-center">
-                        <p className="text-sm font-medium text-foreground">{
-                          !search.trim() && libraryFilter === "recent" ? "No recently played games yet." :
-                          !search.trim() && libraryFilter === "favorites" ? "No favorites yet." :
-                          "No games match your search."
-                        }</p>
-                        <p className="text-xs text-muted-foreground">{
-                          !search.trim() && libraryFilter === "recent" ? "Games appear here when the runtime reaches the title." :
-                          !search.trim() && libraryFilter === "favorites" ? "Add a game to Favorites using its star button." :
+                      <div className="launcher-state-panel" role="status">
+                        <Search className="launcher-state-icon" aria-hidden="true" />
+                        <h2>{
+                          !search.trim() && libraryFilter === "recent" ? "No recently played games" :
+                          !search.trim() && libraryFilter === "favorites" ? "No favorites yet" : "No matching games"
+                        }</h2>
+                        <p>{
+                          !search.trim() && libraryFilter === "recent" ? "Play a game from your library to see it here." :
+                          !search.trim() && libraryFilter === "favorites" ? "Use the star on a game to add it to Favorites." :
                           "Try a different search or filter."
                         }</p>
-                        {libraryFilter !== "all" ? <Button variant="secondary" size="sm" onClick={() => setLibraryFilter("all")}>View all games</Button> : null}
+                        <Button variant="secondary" size="sm" onClick={() => {
+                          setSearch("");
+                          setLibraryFilter("all");
+                        }}>Show all games</Button>
                       </div>
                     ) : (
                       <VirtualGrid
@@ -605,7 +601,7 @@ export function App() {
                         favoriteBusy={libraryWriting}
                         onFavorite={toggleFavorite}
                         className="min-h-0 flex-1"
-                        onSelect={(id) => setGameModal({ id, view: "details", fromDetails: false })}
+                        onSelect={(id) => openGameView(id, "details")}
                         onPlay={(id) => {
                           const t = state.titles.find((x) => x.id === id);
                           if (t) void handleLaunch(t);
@@ -642,6 +638,8 @@ export function App() {
                   onError={setErrorDialog}
                   dlss={dlss}
                   launching={launchActive || checkingSession || sessionStatusError !== null}
+                  navigationLayout={navigationLayout}
+                  onNavigationLayoutChange={changeNavigationLayout}
                 />
               )}
             </div>
@@ -649,6 +647,10 @@ export function App() {
         </main>
       </div>
 
+      <DialogFocusTargets.Provider value={{
+        origin: gameDialogOrigin,
+        initialSelector: gameModal?.restoreAction ? `[data-game-action="${gameModal.restoreAction}"]` : undefined,
+      }}>
       {gameModal?.view === "details" ? (
         <GameDialog
           title={modalTitle}
@@ -656,9 +658,9 @@ export function App() {
           onClose={closeGameView}
           onPlay={(title) => void handleLaunch(title)}
           onGear={openEditor}
-          onManage={(title) => openGameView(title, "manage", true)}
-          onProgress={(title) => openGameView(title, "progress", true)}
-          onSaves={(title) => openGameView(title, "saves", true)}
+          onManage={(title) => openGameView(title.id, "manage", true)}
+          onProgress={(title) => openGameView(title.id, "progress", true)}
+          onSaves={(title) => openGameView(title.id, "saves", true)}
           saveIdentity={playingAs}
           favoriteBusy={libraryWriting}
           onFavorite={toggleFavorite}
@@ -671,11 +673,13 @@ export function App() {
           setRemoveTarget(title);
         }} />
       ) : null}
-      {gameModal?.view === "progress" ? <AchievementsDialog key={JSON.stringify([modalTitle?.id, forceOffline, identityKey, identityPending])} title={modalTitle} onClose={closeGameView} forceOffline={forceOffline} identityPending={identityPending} identityKey={identityKey} /> : null}
+      {gameModal?.view === "progress" ? <AchievementsDialog key={JSON.stringify([modalTitle?.id, forceOffline, identityKey, identityPending])} title={modalTitle} onClose={closeGameView}
+        {...{ forceOffline, identityPending, identityKey, xboxPending, xboxXuid }} /> : null}
       {gameModal?.view === "saves" && modalTitle ? (
         <CloudSavesDialog title={modalTitle} onClose={closeGameView} onConnect={connectForSaves}
-          {...{ forceOffline, identityPending, identityKey, initialView: gameModal.savesView, profileLabel: playingAs.replace(/^Saves: /, "") }} />
+          {...{ forceOffline, identityPending, identityKey, xboxPending, xboxXuid, initialView: gameModal.savesView, profileLabel: playingAs.replace(/^Saves: /, "") }} />
       ) : null}
+      </DialogFocusTargets.Provider>
       <AddGameDialog open={showAdd} busy={adding} onClose={() => setShowAdd(false)} onPick={(kind) => void handleAdd(kind)} />
 
       <Dialog open={errorDialog !== null} onOpenChange={(open) => !open && setErrorDialog(null)}>

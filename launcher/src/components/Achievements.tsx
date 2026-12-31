@@ -195,12 +195,11 @@ function AchievementOverview({ unlockedCount, count, completion, earnedScore, to
   warning: string | null;
 }) {
   return (
-    <section aria-label="Achievement progress" className="achievement-overview shrink-0 px-5 pt-4 pb-3 tabular-nums">
+    <section aria-label="Achievement progress" className="achievement-overview shrink-0 px-5 py-4 tabular-nums">
       <div className="flex flex-wrap items-center justify-between gap-x-5 gap-y-2">
         <div className="flex items-baseline gap-2">
           <span className="text-xl font-semibold leading-none text-foreground">{unlockedCount}<span className="text-sm font-normal text-muted-foreground"> / {count}</span></span>
           <span className="text-xs text-muted-foreground">Unlocked</span>
-          <span className="achievement-complete rounded-full px-2 py-0.5 text-xs font-semibold text-primary">{completion}%</span>
         </div>
         <div className="flex items-center gap-2">
           <span className="text-xs text-muted-foreground" aria-hidden="true">Gamerscore</span>
@@ -209,15 +208,18 @@ function AchievementOverview({ unlockedCount, count, completion, earnedScore, to
           <span className="sr-only">{earnedScore} of {totalScore} Gamerscore</span>
         </div>
       </div>
-      <div
-        role="progressbar"
-        aria-label="Achievements unlocked"
-        aria-valuemin={0}
-        aria-valuemax={100}
-        aria-valuenow={completion}
-        className="achievement-progress-track mt-3 h-1.5 overflow-hidden rounded-full"
-      >
-        <div className="h-full rounded-full bg-primary" style={{ width: `${completion}%` }} />
+      <div className="mt-2 flex items-center gap-3">
+        <div
+          role="progressbar"
+          aria-label="Achievements unlocked"
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={completion}
+          className="achievement-progress-track h-1.5 min-w-0 flex-1 overflow-hidden rounded-full"
+        >
+          <div className="h-full rounded-full bg-primary" style={{ width: `${completion}%` }} />
+        </div>
+        <span className="text-[11px] font-medium text-secondary-foreground" aria-hidden="true">{completion}%</span>
       </div>
       {warning ? <p className="mt-2 text-xs leading-relaxed text-muted-foreground">{warning}</p> : null}
     </section>
@@ -235,12 +237,16 @@ export function AchievementsDialog({
   forceOffline,
   identityPending,
   identityKey,
+  xboxPending,
+  xboxXuid,
 }: {
   title: TitleEntry | null;
   onClose: () => void;
   forceOffline: boolean;
   identityPending: boolean;
   identityKey: string;
+  xboxPending: boolean;
+  xboxXuid: string | null;
 }) {
   const titleId = title?.id ?? null;
   const [list, setList] = useState<AchievementList | null>(null);
@@ -303,26 +309,26 @@ export function AchievementsDialog({
 
   return (
     <Dialog open={title !== null} onOpenChange={(open) => !open && onClose()}>
-      <DialogContent showClose={false} className="achievements-dialog flex h-[min(760px,calc(100dvh-48px))] max-w-[880px] flex-col gap-0 overflow-hidden p-0">
+      <DialogContent showClose={false} className="achievements-dialog flex h-[min(760px,calc(100dvh-40px))] w-[calc(100%_-_24px)] max-w-[880px] flex-col gap-0 overflow-hidden p-0">
         <div className="achievement-header flex shrink-0 items-center gap-3 border-b border-border px-5 py-3.5">
           <span className="achievement-trophy-icon grid size-10 shrink-0 place-items-center rounded-lg"><Trophy className="size-5 text-primary" aria-hidden="true" /></span>
           <div className="min-w-0 flex-1">
-            <DialogTitle className="truncate text-xl font-semibold tracking-tight">{friends ? "Friends’ progress" : "Achievements"}</DialogTitle>
-            <DialogDescription className="truncate text-xs text-muted-foreground">
-              {title?.displayName ?? ""}{!friends && list?.progressOwner ? ` · Local progress: ${list.progressOwner}` : ""}
+            <DialogTitle className="truncate text-xl font-semibold tracking-tight" title={title?.displayName}>{title?.displayName || "Game progress"}</DialogTitle>
+            <DialogDescription className={cn("truncate text-xs text-muted-foreground", (friends || !list?.progressOwner) && "sr-only")}>
+              {!friends && list?.progressOwner ? `Local progress: ${list.progressOwner}` : friends ? "Friends’ Xbox stats for this game." : "Achievements for this game."}
             </DialogDescription>
           </div>
           <Button
             variant="ghost"
             size="sm"
             className="shrink-0"
-            disabled={(!friends && loading) || !titleId}
+            disabled={(friends ? xboxPending || !xboxXuid : loading) || !titleId}
             aria-label={friends ? "Refresh friends" : "Refresh achievements"}
             title={friends ? "Refresh friends" : "Refresh achievements"}
             onClick={refresh}
           >
             {!friends && loading ? <LoaderCircle className="animate-spin" /> : <RefreshCw />}
-            Refresh
+            <span className="hidden sm:inline">Refresh</span>
           </Button>
           <DialogClose asChild>
             <Button variant="ghost" size="icon" className="size-8 text-muted-foreground" aria-label="Close">
@@ -350,29 +356,31 @@ export function AchievementsDialog({
 
         {titleId && friendsReload > 0 ? (
           <div hidden={!friends} className="flex min-h-0 flex-1 flex-col">
-            <FriendsTable titleId={titleId} reload={friendsReload} />
+            {xboxPending || !xboxXuid ? (
+              <div role="status" className="progress-state">
+                <span className="progress-state-icon">{xboxPending ? <LoaderCircle aria-hidden="true" className="animate-spin" /> : <WifiOff aria-hidden="true" />}</span>
+                <p className="text-sm font-medium">{xboxPending ? "Checking Xbox profile…" : "Xbox profile not connected"}</p>
+                {!xboxPending && <p className="text-xs text-muted-foreground">Connect your Xbox profile in Accounts to see friend stats.</p>}
+              </div>
+            ) : <FriendsTable key={JSON.stringify([titleId, xboxXuid])} titleId={titleId} reload={friendsReload} />}
           </div>
         ) : null}
 
         <div hidden={friends} className="flex min-h-0 flex-1 flex-col justify-center">
           {error ? (
-            <div className="flex flex-col items-center gap-1.5 py-10 text-center">
-              <AlertTriangle className="size-8 text-destructive" aria-hidden="true" />
+            <div role="alert" className="progress-state">
+              <span className="progress-state-icon"><AlertTriangle aria-hidden="true" /></span>
               <p className="text-sm font-medium text-foreground">Could not load achievements</p>
               <p className="max-w-md break-words text-xs leading-relaxed text-muted-foreground">{error}</p>
             </div>
           ) : loading && !list ? (
-            <div className="flex items-center justify-center gap-2 py-10 text-sm text-muted-foreground">
+            <div role="status" className="flex items-center justify-center gap-2 px-4 py-10 text-sm text-muted-foreground">
               <LoaderCircle className="size-4 animate-spin" />
               {identityPending ? "Checking the local profile…" : "Loading achievements…"}
             </div>
           ) : list && items.length === 0 ? (
-            <div className="flex flex-col items-center gap-1.5 py-10 text-center">
-              {list.source === "offline" ? (
-                <WifiOff className="size-8 text-muted-foreground" aria-hidden="true" />
-              ) : (
-                <Trophy className="size-8 text-muted-foreground" aria-hidden="true" />
-              )}
+            <div role="status" className="progress-state">
+              <span className="progress-state-icon">{list.source === "offline" ? <WifiOff aria-hidden="true" /> : <Trophy aria-hidden="true" />}</span>
               <p className="text-sm font-medium text-foreground">
                 {list.source === "offline"
                   ? "No achievement catalog yet"
@@ -408,8 +416,8 @@ export function AchievementsDialog({
               </div>
 
               {filtered.length === 0 ? (
-                <div className="flex flex-1 flex-col items-center justify-center gap-1 text-center">
-                  <p className="text-sm font-medium text-foreground">No achievements match these filters.</p>
+                <div className="progress-state">
+                  <p role="status" className="text-sm font-medium text-foreground">No achievements match these filters.</p>
                   <Button
                     size="sm"
                     variant="ghost"

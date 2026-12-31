@@ -1,22 +1,31 @@
+import type { ReactNode } from "react";
 import { ArtworkImage } from "@/components/ArtworkImage";
-import { GameActions, type GameActionsProps } from "@/components/GameActions";
+import { GameActions, GamePlay, type GameActionsProps } from "@/components/GameActions";
+import type { TitleEntry } from "@/lib/types";
 
-/** One content edge for the title, artwork and actions, even at minimum height. */
+/** A shared jacket for the single-title view and the multi-title details dialog. */
+export function GameCover({ title, children }: { title: TitleEntry; children: ReactNode }) {
+  return (
+    <div className="game-cover">
+      <ArtworkImage id={title.id} name={title.displayName} className="game-cover-art" />
+      <div className="game-cover-copy">{children}</div>
+    </div>
+  );
+}
+
 export function FeaturedGame(props: GameActionsProps) {
   const { title } = props;
   return (
-    <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
-      <div className="mx-auto w-full max-w-[min(980px,max(360px,calc((100dvh-290px)*16/9)))] space-y-4">
-        <header>
-          <h2 className="break-words text-2xl font-semibold tracking-tight text-foreground">{title.displayName}</h2>
-          {title.publisher ? <p className="mt-0.5 text-sm text-muted-foreground">{title.publisher}</p> : null}
-        </header>
-        <div className="launcher-featured-art motion-safe:animate-[launcher-art-enter_180ms_ease-out] aspect-video w-full overflow-hidden rounded-xl border border-border bg-secondary">
-          <ArtworkImage id={title.id} name={title.displayName} className="h-full w-full" />
-        </div>
+    <div className="game-feature-scroller">
+      <article className="game-feature-body" aria-labelledby="featured-game-title">
+        <GameCover title={title}>
+          {title.publisher ? <p className="game-cover-publisher">{title.publisher}</p> : null}
+          <h2 id="featured-game-title" className="game-cover-heading">{title.displayName}</h2>
+          <GamePlay {...props} />
+        </GameCover>
         <GameActions {...props} />
-        {title.description ? <p className="text-sm leading-relaxed text-muted-foreground">{title.description}</p> : null}
-      </div>
+        {title.description ? <p className="game-synopsis">{title.description}</p> : null}
+      </article>
     </div>
   );
 }

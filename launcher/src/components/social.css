@@ -1,0 +1,90 @@
+/* Match the Settings page axis; the editable form reflows to its pane width. */
+.account-scroll { container-type: inline-size; }
+.account-page {
+  width: 100%; max-width: 1080px; margin-inline: auto;
+  padding: clamp(16px, 2.4vh, 26px) clamp(18px, 3.2vw, 40px) 40px;
+  display: grid; gap: clamp(22px, 3cqi, 32px);
+}
+.account-header { border-bottom: 1px solid var(--color-border); padding-bottom: 18px; }
+.account-header h1 { font-size: clamp(24px, 2.4vw, 30px); font-weight: 600; line-height: 1.16; letter-spacing: -.035em; }
+.account-current {
+  margin-top: 8px; display: flex; align-items: center; gap: 8px;
+  overflow-wrap: anywhere; color: var(--color-muted-foreground); font-size: 13px;
+}
+.account-current svg { flex: none; }
+.account-section-title { margin-bottom: 10px; font-size: 15px; font-weight: 600; letter-spacing: -.02em; }
+.account-connections {
+  border: 1px solid var(--color-border); border-radius: 12px; overflow: hidden;
+  background: color-mix(in srgb, var(--color-card) 75%, transparent);
+}
+.account-connection {
+  padding: 16px 18px; display: grid; grid-template-columns: 38px minmax(0, 1fr) auto;
+  align-items: center; gap: 4px 14px;
+}
+.account-connection + .account-connection, .account-request { border-top: 1px solid var(--color-border); }
+.account-connection h3, .account-local label { font-size: 14px; font-weight: 500; line-height: 1.4; }
+.account-connection h3 { overflow-wrap: anywhere; }
+.account-symbol, .account-picture {
+  width: 38px; height: 38px; flex: none; border-radius: 12px;
+}
+.account-symbol {
+  display: grid; place-items: center; color: var(--color-secondary-foreground);
+  background: var(--color-secondary);
+}
+.account-symbol svg { width: 20px; height: 20px; }
+.account-picture { object-fit: cover; }
+.account-actions, .account-name-fields, .account-request { display: flex; align-items: center; gap: 8px; }
+.account-actions { flex-wrap: wrap; justify-content: flex-end; }
+.account-request { padding: 12px 18px; font-size: 12px; line-height: 1.5; }
+.account-connection p, .account-detail, .account-note, .account-field-hint {
+  font-size: 12px; line-height: 1.55; color: var(--color-muted-foreground);
+}
+.account-connection p { margin-top: 2px; }
+.account-detail { margin-top: 4px; max-width: 75ch; }
+.account-note { margin-top: 8px; }
+.account-local { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 24px; }
+.account-save-choice { padding-left: 24px; border-left: 1px solid var(--color-border); }
+.account-name-fields { margin-top: 12px; }
+.account-field-hint { margin-top: 6px; font-size: 11px; font-variant-numeric: tabular-nums; }
+.account-reset { padding-inline: 0; height: 28px; }
+.account-native { padding-top: 20px; border-top: 1px solid var(--color-border); }
+.account-native .account-section-title { margin-bottom: 0; }
+@container (max-width: 690px) {
+  .account-local { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+  .account-save-choice { padding-left: 0; padding-top: 16px; border-left: 0; border-top: 1px solid var(--color-border); }
+}
+@container (max-width: 510px) {
+  .account-connection { padding: 14px; grid-template-columns: 32px minmax(0, 1fr); gap: 4px 10px; }
+  .account-symbol, .account-picture { height: 32px; width: 32px; border-radius: 9px; }
+  .account-actions { grid-column: 2; justify-content: flex-start; margin-top: 6px; }
+  .account-request { flex-wrap: wrap; }
+}
+
+.save-header { padding: 20px 50px 12px 20px; }
+.save-toolbar {
+  display: flex; flex: none; align-items: center; justify-content: space-between; gap: 8px;
+  padding-inline: 20px; border-bottom: 1px solid var(--color-border);
+}
+.save-tab {
+  display: inline-flex; align-items: center; gap: 7px; padding: 9px 3px; border-bottom: 2px solid transparent;
+  white-space: nowrap; font-size: 13px; font-weight: 500; color: var(--color-muted-foreground); cursor: pointer;
+}
+.save-tab[aria-pressed="true"] { border-color: var(--color-primary); color: var(--color-foreground); }
+.save-tab:hover:not(:disabled) { color: var(--color-foreground); }
+.save-tab:focus-visible { outline: 2px solid var(--color-ring); outline-offset: -2px; }
+.save-tab:disabled { cursor: default; opacity: .6; }
+.save-body { padding: 18px 20px; }
+.save-identity { display: flex; align-items: center; justify-content: space-between; gap: 15px; }
+.save-caption { font-size: 11px; font-weight: 500; color: var(--color-muted-foreground); }
+.save-provider-list, .save-cloud-list { margin-top: 16px; }
+.save-provider-list li, .save-cloud-list label { display: flex; align-items: center; gap: 10px; padding: 10px 0; }
+.save-provider-list li, .save-cloud-list li { border-top: 1px solid var(--color-border); }
+.save-cloud-list label { cursor: pointer; }
+.save-cloud-list input { accent-color: var(--color-primary); }
+.save-status, .save-notice { font-size: 13px; line-height: 1.55; color: var(--color-muted-foreground); overflow-wrap: anywhere; }
+.save-status { padding: 16px 0; }
+.save-status strong { display: block; font-size: 14px; font-weight: 500; color: var(--color-foreground); }
+/* Keep operation results visible beside the always-available actions, even with long save lists. */
+.save-notice { flex: none; padding: 10px 20px; border-top: 1px solid var(--color-border); max-height: min(112px, 20vh); overflow-y: auto; overscroll-behavior: contain; }
+.save-backup-note { display: flex; gap: 8px; padding-top: 16px; margin-top: 14px; border-top: 1px solid var(--color-border); color: var(--color-muted-foreground); font-size: 12px; line-height: 1.55; }
+.save-footer { display: flex; flex: none; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; padding: 12px 20px; border-top: 1px solid var(--color-border); }

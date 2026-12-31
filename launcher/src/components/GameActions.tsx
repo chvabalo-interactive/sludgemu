@@ -1,7 +1,8 @@
-import { CloudDownload, MoreHorizontal, Play, Settings as SettingsIcon, Star, Trophy } from "lucide-react";
+import { CircleUserRound, Clock3, CloudDownload, MoreHorizontal, Play, Settings as SettingsIcon, Star, Trophy } from "lucide-react";
 import type { TitleEntry } from "@/lib/types";
 import { Button } from "@/components/ui/button";
 import { lastPlayedLabel } from "@/lib/library";
+import "./library.css";
 
 export interface GameActionsProps {
   title: TitleEntry;
@@ -16,34 +17,40 @@ export interface GameActionsProps {
   onSaves: (title: TitleEntry) => void;
 }
 
-/** The one-game and many-game library surfaces expose the same actions. */
-export function GameActions({ title, launchDisabled, saveIdentity, favoriteBusy, onFavorite, onPlay, onGear, onManage, onProgress, onSaves }: GameActionsProps) {
+export function GamePlay({ title, launchDisabled, onPlay }: Pick<GameActionsProps, "title" | "launchDisabled" | "onPlay">) {
   return (
-    <div className="space-y-2">
-      <div className="flex flex-wrap items-center gap-2">
-        <Button size="lg" className="min-w-32 px-6" disabled={launchDisabled} onClick={() => onPlay(title)}>
-          <Play /> Play
-        </Button>
-        <Button size="lg" variant="secondary" className="px-3" onClick={() => onProgress(title)}>
-          <Trophy /> Achievements
-        </Button>
-        <Button size="lg" variant="secondary" className="px-3" onClick={() => onSaves(title)}>
-          <CloudDownload /> Saves
-        </Button>
-        <Button size="lg" variant="secondary" className="size-10 p-0" aria-label="Game settings" title="Game settings" onClick={() => onGear(title)}>
-          <SettingsIcon />
-        </Button>
-        <Button size="lg" variant="ghost" className="size-10 p-0" disabled={favoriteBusy}
-          aria-label={title.favorite ? "Remove from favorites" : "Add to favorites"} aria-pressed={!!title.favorite}
-          title={title.favorite ? "Remove from favorites" : "Add to favorites"} onClick={() => onFavorite(title)}>
-          <Star className={title.favorite ? "fill-primary text-primary" : ""} />
-        </Button>
-        <Button size="lg" variant="ghost" className="size-10 p-0" aria-label="Manage game" title="Manage game" onClick={() => onManage(title)}>
-          <MoreHorizontal />
-        </Button>
+    <Button size="lg" className="game-play" disabled={launchDisabled} onClick={() => onPlay(title)}>
+      <Play aria-hidden="true" fill="currentColor" /> Play
+    </Button>
+  );
+}
+
+/** An unboxed utility row shared by the library feature and game details. */
+export function GameActions({ title, saveIdentity, favoriteBusy, onFavorite, onGear, onManage, onProgress, onSaves }: GameActionsProps) {
+  const lastPlayed = lastPlayedLabel(title);
+  return (
+    <div className="game-utility">
+      <div className="game-utility-row" role="group" aria-label="Game actions">
+        <div className="game-utility-links">
+          <Button type="button" variant="ghost" data-game-action="progress" onClick={() => onProgress(title)}><Trophy aria-hidden="true" /> Achievements</Button>
+          <Button type="button" variant="ghost" data-game-action="saves" onClick={() => onSaves(title)}><CloudDownload aria-hidden="true" /> Saves</Button>
+          <Button type="button" variant="ghost" aria-label="Game settings" onClick={() => onGear(title)}><SettingsIcon aria-hidden="true" /> Settings</Button>
+        </div>
+        <div className="game-utility-tools">
+          <Button type="button" size="icon" variant="ghost" disabled={favoriteBusy}
+            aria-label={title.favorite ? "Remove from favorites" : "Add to favorites"} aria-pressed={!!title.favorite}
+            title={title.favorite ? "Remove from favorites" : "Add to favorites"} onClick={() => onFavorite(title)}>
+            <Star aria-hidden="true" className={title.favorite ? "fill-primary text-primary" : ""} />
+          </Button>
+          <Button type="button" size="icon" variant="ghost" data-game-action="manage" aria-label="Manage game" title="Manage game" onClick={() => onManage(title)}>
+            <MoreHorizontal aria-hidden="true" />
+          </Button>
+        </div>
       </div>
-      <p className="text-xs leading-relaxed text-muted-foreground" role="status">{saveIdentity}</p>
-      {lastPlayedLabel(title) ? <p className="text-xs text-muted-foreground">{lastPlayedLabel(title)}</p> : null}
+      <div className="game-meta">
+        <p role="status"><CircleUserRound aria-hidden="true" />{saveIdentity}</p>
+        {lastPlayed ? <p><Clock3 aria-hidden="true" />{lastPlayed}</p> : null}
+      </div>
     </div>
   );
 }

@@ -29,36 +29,37 @@ export function FriendsTable({ titleId, reload }: { titleId: string; reload: num
       : !list
         ? [LoaderCircle, "Loading friends…", ""]
         : list.connected
-          ? [Users, "No friends' stats", "None of your friends have played this game, or their privacy settings hide it."]
+          ? [Users, "No friend stats yet", "None of your friends have played this game, or their privacy settings hide it."]
           : [WifiOff, "Xbox profile not connected", "Connect your Xbox profile in Accounts, then refresh."];
     return (
-      <div role="status" className="flex flex-1 flex-col items-center justify-center gap-1.5 text-center">
-        <Icon className={cn("size-8 text-muted-foreground", !list && !error && "animate-spin")} aria-hidden="true" />
+      <div role={error ? "alert" : "status"} className="progress-state">
+        <span className="progress-state-icon"><Icon className={cn(!list && !error && "animate-spin")} aria-hidden="true" /></span>
         <p className="text-sm font-medium text-foreground">{heading}</p>
-        <p className="max-w-md break-words text-xs leading-relaxed text-muted-foreground">{text}</p>
+        {text ? <p className="max-w-sm break-words text-xs leading-relaxed text-muted-foreground">{text}</p> : null}
       </div>
     );
   }
 
   return (
-    <div className="min-h-0 flex-1 overflow-auto px-5 py-4">
-      <table className="w-full text-left text-xs tabular-nums">
+    <div className="min-h-0 flex-1 overflow-auto px-5 py-3" role="region" tabIndex={0} aria-label="Friends’ Xbox statistics">
+      <table className="friend-list w-full text-xs tabular-nums">
+        <caption className="sr-only">Friends’ Xbox statistics for this game</caption>
         <thead className="text-muted-foreground">
           <tr>
-            <th scope="col" className="py-2 pr-4 font-medium">Player</th>
-            <th scope="col" className="py-2 pr-4 font-medium">Hours played</th>
+            <th scope="col" className="font-medium">Player</th>
+            <th scope="col" className="font-medium">Hours played</th>
             {list.columns.map((column, i) => (
-              <th key={i} scope="col" className="py-2 pr-4 font-medium">{column.name}</th>
+              <th key={i} scope="col" className="font-medium">{column.name}</th>
             ))}
           </tr>
         </thead>
         <tbody>
           {list.players.map((player, row) => (
-            <tr key={row} className={cn("border-t border-white/10", player.you && "text-primary")}>
-              <th scope="row" className="py-2 pr-4 font-medium">{player.name}</th>
-              <td className="py-2 pr-4">{player.minutes === null ? "–" : count.format(player.minutes / 60)}</td>
+            <tr key={row}>
+              <th scope="row" className={cn("font-medium", player.you && "friend-self")}>{player.name}{player.you && <span className="ml-1.5 text-[11px] font-normal text-muted-foreground">(you)</span>}</th>
+              <td>{player.minutes === null ? "–" : count.format(player.minutes / 60)}</td>
               {player.values.map((value, i) => (
-                <td key={i} className="py-2 pr-4">
+                <td key={i}>
                   {value === null ? "–" : count.format(value) + (list.columns[i].percent ? "%" : "")}
                 </td>
               ))}
@@ -66,7 +67,7 @@ export function FriendsTable({ titleId, reload }: { titleId: string; reload: num
           ))}
         </tbody>
       </table>
-      <p className="mt-3 text-[11px] text-muted-foreground">From Xbox. Play in sludgemu isn't counted.</p>
+      <p className="mt-3 text-[11px] text-muted-foreground">Xbox stats don’t include time played in SludgeMu.</p>
     </div>
   );
 }

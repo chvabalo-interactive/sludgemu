@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import {
   File,
   FolderOpen,
+  ChevronRight,
   Link2,
   Trash2,
 } from "lucide-react";
@@ -14,8 +15,8 @@ import {
   DialogDescription,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { ArtworkImage } from "@/components/ArtworkImage";
-import { GameActions, type GameActionsProps } from "@/components/GameActions";
+import { GameCover } from "@/components/FeaturedGame";
+import { GameActions, GamePlay, type GameActionsProps } from "@/components/GameActions";
 
 function errorText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
@@ -29,18 +30,16 @@ interface GameDialogProps extends Omit<GameActionsProps, "title"> {
 export function GameDialog({ title, onClose, ...actions }: GameDialogProps) {
   return (
     <Dialog open={title !== null} onOpenChange={(open) => !open && onClose()}>
-      <DialogContent className="max-h-[calc(100dvh-48px)] max-w-[min(680px,max(480px,calc((100dvh-270px)*16/9)))] gap-0 overflow-y-auto p-0">
+      <DialogContent className="game-details max-h-[calc(100dvh-48px)] w-[calc(100%-32px)] max-w-[720px] gap-0 overflow-y-auto p-0">
         {title ? (
           <>
-            <div className="launcher-featured-art motion-safe:animate-[launcher-art-enter_180ms_ease-out] aspect-video w-full overflow-hidden rounded-t-xl bg-secondary">
-              <ArtworkImage id={title.id} name={title.displayName} className="h-full w-full" />
-            </div>
-            <div className="px-5 pb-5 pt-4">
-              <DialogTitle className="break-words text-xl font-semibold">{title.displayName}</DialogTitle>
-              <DialogDescription className="mt-1 text-sm text-muted-foreground">{title.publisher || "Game actions"}</DialogDescription>
-              <div className="mt-4">
-                <GameActions title={title} {...actions} />
-              </div>
+            <GameCover title={title}>
+              <DialogDescription className={title.publisher ? "game-cover-publisher" : "sr-only"}>{title.publisher || "Game actions"}</DialogDescription>
+              <DialogTitle className="game-cover-heading">{title.displayName}</DialogTitle>
+              <GamePlay title={title} {...actions} />
+            </GameCover>
+            <div className="game-details-utilities">
+              <GameActions title={title} {...actions} />
             </div>
           </>
         ) : null}
@@ -87,9 +86,12 @@ export function ManageDialog({
         <DialogTitle>Manage game</DialogTitle>
         <DialogDescription>{title ? title.displayName : ""}</DialogDescription>
         {title ? (
-          <div className="grid gap-1">
-            <p className="break-all px-3 py-1 text-[11px] text-muted-foreground" title={title.pathLabel}>{title.pathLabel}</p>
-            {fileError ? <p role="alert" className="break-words px-3 py-1 text-xs text-destructive">{fileError}</p> : null}
+          <div className="game-install-actions">
+            <div className="game-install-path">
+              <FolderOpen aria-hidden="true" />
+              <p title={title.pathLabel}>{title.pathLabel}</p>
+            </div>
+            {fileError ? <p role="alert" className="game-file-error">{fileError}</p> : null}
             <Button
               variant="ghost"
               className="justify-start"
@@ -134,35 +136,36 @@ export function AddGameDialog({
       <DialogContent>
         <DialogTitle>Add a game</DialogTitle>
         <DialogDescription>
-          Choose a game executable, or its package folder (Xbox Series or Xbox One).
-          Nothing in the game folder is modified.
+          Select an Xbox Series or Xbox One game. Your original files stay untouched.
         </DialogDescription>
-        <div className="grid gap-2">
+        <div className="game-picker">
           <Button
-            variant="outline"
-            className="h-auto justify-start px-3 py-3"
+            variant="ghost"
+            className="game-picker-option"
             disabled={busy}
             onClick={() => onPick("exe")}
           >
-            <File />
+            <File aria-hidden="true" />
             <span className="text-left">
-              <span className="block">Choose executable…</span>
+              <span className="block">Game executable</span>
               <span className="block text-[11px] font-normal text-muted-foreground">A single .exe file</span>
             </span>
+            <ChevronRight className="game-picker-arrow" aria-hidden="true" />
           </Button>
           <Button
-            variant="outline"
-            className="h-auto justify-start px-3 py-3"
+            variant="ghost"
+            className="game-picker-option"
             disabled={busy}
             onClick={() => onPick("folder")}
           >
-            <FolderOpen />
+            <FolderOpen aria-hidden="true" />
             <span className="text-left">
-              <span className="block">Choose package folder…</span>
+              <span className="block">Package folder</span>
               <span className="block text-[11px] font-normal text-muted-foreground">
                 A folder containing MicrosoftGame.Config or AppxManifest.xml
               </span>
             </span>
+            <ChevronRight className="game-picker-arrow" aria-hidden="true" />
           </Button>
         </div>
       </DialogContent>

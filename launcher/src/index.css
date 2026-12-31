@@ -25,29 +25,31 @@
 }
 
 @theme {
-  /* Terafox blurred: one translucent root tint over native acrylic. */
-  --color-background: #152528e3;
-  --color-foreground: #e9efee;
-  --color-card: #1d3337b3;
-  --color-card-foreground: #e6eaea;
-  --color-popover: #0f1c1ee6;
-  --color-popover-foreground: #e6eaea;
-  --color-primary: #fda47f;
-  --color-primary-foreground: #152528;
-  --color-secondary: #293e40b3;
-  --color-secondary-foreground: #cbd9d8;
-  --color-muted: #2d4f5680;
-  --color-muted-foreground: #9eb4b3;
-  --color-accent: #2d4f5680;
-  --color-accent-foreground: #e6eaea;
-  --color-destructive: #e85c51;
-  --color-destructive-foreground: #152528;
-  --color-border: #2d4f5699;
-  --color-input: #2d4f56cc;
-  --color-ring: #fda47f;
+  /* One quiet acrylic tint for the canvas; controls and text remain opaque. */
+  --color-background: #17262af5;
+  --color-foreground: #edf3f2;
+  --color-card: #203439;
+  --color-card-foreground: #e8efee;
+  --color-popover: #223438;
+  --color-popover-foreground: #e8efee;
+  --color-primary: #ffac89;
+  --color-primary-foreground: #202725;
+  --color-secondary: #31464a;
+  --color-secondary-foreground: #e3ecea;
+  --color-muted: #34494d;
+  --color-muted-foreground: #afc0c0;
+  --color-accent: #34494d;
+  --color-accent-foreground: #e8efee;
+  --color-destructive: #ff9288;
+  --color-destructive-foreground: #202725;
+  --color-border: #3a4e52;
+  --color-input: #62787b;
+  --color-ring: #ffac89;
   --font-sans: "Inter", ui-sans-serif, system-ui, "Segoe UI", sans-serif;
   --font-mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
 }
+
+html { color-scheme: dark; }
 
 html,
 body,
@@ -74,19 +76,19 @@ body {
 }
 
 *::-webkit-scrollbar-thumb {
-  background-color: #293e408c;
+  background-color: #627779;
   border-radius: 6px;
   border: 3px solid transparent;
   background-clip: padding-box;
 }
 
 *::-webkit-scrollbar-thumb:hover {
-  background-color: #425e5ee3;
+  background-color: #829698;
   background-clip: padding-box;
 }
 
 *::-webkit-scrollbar-thumb:active {
-  background-color: #ff83498c;
+  background-color: #98aeaf;
   background-clip: padding-box;
 }
 
@@ -115,153 +117,255 @@ body {
   to { opacity: 1; transform: translateY(0) scale(1); }
 }
 
-/* Refined launcher chrome. All gradients and shadows are static, with no
-   continuously promoted layer or backdrop-filter animation. */
+/* One row of window chrome. Only labelled drag regions participate in native
+   hit-testing; the middle remains an uninterrupted drag target at desktop sizes. */
 :root {
   --launcher-ease: cubic-bezier(.2, .75, .25, 1);
+  --launcher-gutter: 24px; /* Match the cover grid and detail page. */
 }
-.launcher-shell {
-  background-image:
-    radial-gradient(ellipse at 86% 0%, #46787728 0%, transparent 58%),
-    linear-gradient(155deg, #27444727 0%, #08191b4d 100%);
+.launcher-titlebar {
+  display: flex;
+  align-items: stretch;
+  flex: none;
+  height: 52px;
+  padding-left: var(--launcher-gutter);
+  background: #101d20;
+  border-bottom: 1px solid var(--color-border);
+  user-select: none;
 }
-.launcher-shell > header[data-tauri-drag-region],
-.launcher-rail {
-  background-image: linear-gradient(145deg, #1732358f, #07191c60);
+.launcher-brand, .launcher-navigation, .launcher-nav-item,
+.launcher-window-controls, .launcher-window-control {
+  display: flex;
+  align-items: center;
 }
-.launcher-rail {
-  border-right-color: #47696c74;
+.launcher-brand {
+  position: relative;
+  gap: 9px;
+  padding-right: 22px;
+  margin-right: 12px;
+  flex-shrink: 0;
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -.035em;
 }
-.launcher-toolbar {
-  background-image: linear-gradient(105deg, #203b3d60, #142a2a3d);
+.launcher-brand::after {
+  content: "";
+  position: absolute;
+  right: 0;
+  height: 20px;
+  width: 1px;
+  background: var(--color-border);
 }
+.launcher-brand img {
+  pointer-events: none;
+  width: 28px;
+  height: 28px;
+  object-fit: contain;
+}
+.launcher-navigation { gap: 4px; }
 .launcher-nav-item {
-  transition: background-color 140ms var(--launcher-ease), color 140ms var(--launcher-ease);
+  position: relative;
+  justify-content: center;
+  gap: 8px;
+  height: 36px;
+  padding-inline: 13px;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--color-muted-foreground);
+}
+.launcher-nav-item:not([aria-current]):hover,
+.launcher-window-control:hover {
+  background: var(--color-secondary);
+  color: var(--color-foreground);
 }
 .launcher-nav-item[aria-current="page"] {
-  background: linear-gradient(90deg, #935a462d, #456c683d);
-  box-shadow: inset 0 0 0 1px #8b65504d;
+  background: #2a393a;
+  color: var(--color-foreground);
 }
-.launcher-nav-item:not([aria-current]):hover {
-  background-color: #456b663f;
+.launcher-nav-item[aria-current="page"] svg { color: var(--color-primary); }
+/* Sidebar mode keeps the same single brand/window-control strip and places
+   only the three routes on the left. The content pane keeps its React identity
+   when a user changes layout, retaining draft values, scroll and dialog state. */
+.launcher-sidebar {
+  flex: 0 0 166px;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 14px 10px;
+  border-right: 1px solid var(--color-border);
+  background: #101d20;
 }
-.launcher-nav-marker {
-  transform-origin: center;
+.launcher-sidebar .launcher-navigation {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 5px;
 }
-.launcher-surface {
-  background-image: linear-gradient(150deg, #40626030, #10282b3d);
-  border-color: #52797580;
+.launcher-sidebar .launcher-nav-item {
+  justify-content: flex-start;
+  height: 39px;
+  padding-inline: 12px;
 }
-.launcher-artwork {
-  background-image:
-    radial-gradient(ellipse at 30% 15%, #49787950, transparent 70%),
-    linear-gradient(145deg, #1d383950, #0d20276b);
+.launcher-sidebar .launcher-nav-item[aria-current="page"]::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  inset-block: 9px;
+  width: 3px;
+  border-radius: 0 2px 2px 0;
+  background: var(--color-primary);
 }
-.launcher-featured-art,
-.launcher-thumbnail {
-  border-color: #587d7d87;
+[data-navigation-layout="sidebar"] .launcher-titlebar .launcher-brand {
+  /* No vertical divider or repeated brand in the rail. */
+  padding-right: 0;
+  margin-right: 0;
 }
-.launcher-button,
-.launcher-select {
+[data-navigation-layout="sidebar"] .launcher-titlebar .launcher-brand::after { display: none; }
+@media (min-width: 1240px) {
+  .launcher-sidebar { flex-basis: 182px; }
+}
+@media (max-width: 900px) {
+  .launcher-sidebar { flex-basis: 62px; padding-inline: 8px; }
+  .launcher-sidebar .launcher-nav-item { justify-content: center; padding-inline: 0; }
+  .launcher-sidebar .launcher-nav-item span { display: none; }
+}
+.launcher-drag-space { flex: 1; min-width: 10px; align-self: stretch; }
+.launcher-window-controls { align-self: stretch; align-items: stretch; }
+.launcher-window-control {
+  justify-content: center;
+  width: 42px;
+  color: var(--color-muted-foreground);
+}
+.launcher-window-close:hover { background: #a93635; color: white; }
+.launcher-window-control svg { pointer-events: none; }
+
+.launcher-library-toolbar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px 20px;
+  padding: 18px var(--launcher-gutter) 14px;
+}
+.launcher-collection-title, .launcher-library-tools { display: flex; align-items: center; }
+.launcher-collection-title { align-items: baseline; gap: 9px; }
+.launcher-collection-title h1,
+.launcher-state-panel :is(h1,h2) {
+  font-size: 24px;
+  font-weight: 600;
+  line-height: 1.25;
+  letter-spacing: -.04em;
+}
+.launcher-collection-title > span {
+  color: var(--color-muted-foreground);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.launcher-library-tools { gap: 8px; max-width: 100%; }
+.launcher-filter, .launcher-search { position: relative; }
+.launcher-filter select {
+  height: 36px;
+  padding: 0 27px 0 10px;
+  background: transparent;
+  border-radius: 6px;
+  color: var(--color-secondary-foreground);
+  appearance: none;
+  field-sizing: content;
+  font-size: 13px;
   cursor: pointer;
 }
-.launcher-button:disabled,
-.launcher-select:disabled {
-  cursor: default;
+.launcher-filter select:hover { background-color: var(--color-secondary); }
+.launcher-filter select option { color: var(--color-foreground); background: var(--color-popover); }
+.launcher-filter svg, .launcher-search svg {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  pointer-events: none;
+  color: var(--color-muted-foreground);
 }
-.launcher-button[data-variant="default"]:not(:disabled):not([aria-disabled="true"]) {
-  background-image: linear-gradient(180deg, #ffd6b64d, transparent 75%);
-  box-shadow: inset 0 1px 0 #ffe2cc54, 0 2px 3px #091a1c66;
+.launcher-filter svg { right: 8px; }
+.launcher-search { width: clamp(150px, 18vw, 248px); min-width: 0; }
+.launcher-search svg { left: 10px; }
+.launcher-search input { padding-left: 32px; }
+.launcher-library-tools .launcher-add-game { padding-inline: 12px; }
+.launcher-state-panel {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  flex-direction: column;
+  align-items: center;
+  justify-content: safe center;
+  gap: 9px;
+  padding: 24px;
+  overflow: auto;
+  text-align: center;
 }
-.launcher-button[data-variant="secondary"]:not(:disabled):not([aria-disabled="true"]) {
-  background-image: linear-gradient(180deg, #79a3a314, #13272b0a);
-  box-shadow: inset 0 0 0 1px #5d8a8642;
-}
-.launcher-select-menu {
-  border-color: #537b7e9c;
-  background-image: linear-gradient(160deg, #294a4d5e, transparent 75%);
-}
-.launcher-select[data-state="open"] {
-  border-color: var(--color-primary);
-}
-.launcher-tile-play {
-  translate: 0 4px;
-}
+.launcher-state-icon { width: 36px; height: 36px; margin-bottom: 5px; color: #b6c8c6; stroke-width: 1.5; }
+.launcher-state-panel p { max-width: 23rem; color: var(--color-muted-foreground); font-size: 14px; line-height: 1.55; overflow-wrap: anywhere; }
+.launcher-state-panel .launcher-button { margin-top: 9px; }
+
+.launcher-surface, .launcher-featured-art, .launcher-thumbnail,
+.launcher-select-menu { border-color: var(--color-border); }
+.launcher-artwork { background-color: #263c40; }
+.launcher-button, .launcher-select { cursor: pointer; }
+.launcher-button:disabled, .launcher-select:disabled { cursor: default; }
+.launcher-select[data-state="open"] { border-color: var(--color-primary); }
+.launcher-tile-play { translate: 0 3px; }
 .group:hover .launcher-tile-play,
 .group:focus-within .launcher-tile-play,
-.launcher-tile-play:focus-visible {
-  translate: 0 0;
-}
+.launcher-tile-play:focus-visible { translate: 0 0; }
 
-/* Animation only on a user action or the one-time surface mount.
-   No persistent will-change, infinite animation, or animated layout/shadow. */
+/* All motion is a one-shot or user-triggered color / transform; no permanent
+   compositor layers, filter effects, timers or animated shadows. */
 @media (prefers-reduced-motion: no-preference) {
-  @keyframes launcher-nav-mark {
-    from { opacity: .5; transform: scaleY(.5); }
-    to { opacity: 1; transform: scaleY(1); }
-  }
   @keyframes launcher-select-open {
-    from { opacity: .8; transform: translateY(-2px) scale(.985); }
+    from { opacity: .8; transform: translateY(-2px); }
     to { opacity: 1; transform: none; }
   }
-  .launcher-nav-marker {
-    animation: launcher-nav-mark 180ms var(--launcher-ease);
+  .launcher-button, .launcher-nav-item, .launcher-select {
+    transition: background-color 140ms var(--launcher-ease), color 140ms var(--launcher-ease), border-color 140ms var(--launcher-ease);
   }
-  .launcher-nav-item svg {
-    transition: transform 140ms var(--launcher-ease);
-  }
-  .launcher-nav-item:hover svg {
-    transform: translateY(-1px);
-  }
-  .launcher-button {
-    transition: background-color 140ms var(--launcher-ease),
-      color 140ms var(--launcher-ease);
-  }
-  .launcher-button > svg {
-    transition: transform 130ms var(--launcher-ease);
-  }
-  .launcher-button:is([data-variant="default"], [data-variant="secondary"], [data-variant="outline"]):not(:disabled):not([aria-disabled="true"]):hover > svg {
-    transform: translateY(-1px);
-  }
-  .launcher-button:not(:disabled):not([aria-disabled="true"]):active > svg {
-    transform: scale(.92);
-  }
-  .launcher-select {
-    transition: background-color 140ms var(--launcher-ease),
-      border-color 140ms var(--launcher-ease);
-  }
-  .launcher-select-chevron {
-    transition: transform 160ms var(--launcher-ease);
-  }
-  .launcher-select[data-state="open"] .launcher-select-chevron {
-    transform: rotate(180deg);
-  }
-  .launcher-select-menu[data-state="open"] {
-    animation: launcher-select-open 140ms var(--launcher-ease);
-  }
-  .launcher-tile-play {
-    transition: opacity 140ms var(--launcher-ease), translate 160ms var(--launcher-ease);
-  }
-  .launcher-tile-play > svg {
-    transition: transform 130ms var(--launcher-ease);
-  }
-  .launcher-tile-play:active > svg {
-    transform: scale(.92);
-  }
+  .launcher-select-chevron { transition: transform 140ms var(--launcher-ease); }
+  .launcher-select[data-state="open"] .launcher-select-chevron { transform: rotate(180deg); }
+  .launcher-select-menu[data-state="open"] { animation: launcher-select-open 140ms var(--launcher-ease); }
+  .launcher-tile-play { transition: opacity 140ms var(--launcher-ease), translate 140ms var(--launcher-ease); }
 }
 @media (prefers-reduced-motion: reduce) {
   .launcher-tile-play { translate: none; }
 }
-
-/* Static surface shadows must not obscure the keyboard focus indicator. Keep
-   hit targets stationary on hover/press; only the inner glyph responds. */
-.launcher-button:focus-visible,
-.launcher-nav-item:focus-visible {
+.launcher-button:focus-visible, .launcher-nav-item:focus-visible,
+.launcher-filter select:focus-visible, .launcher-window-control:focus-visible {
   outline: 2px solid var(--color-ring);
   outline-offset: -2px;
 }
-.group:hover .launcher-thumbnail,
-.group:focus-within .launcher-thumbnail,
-.launcher-thumbnail.ring-primary {
-  border-color: var(--color-primary);
+.group:hover .launcher-thumbnail, .group:focus-within .launcher-thumbnail,
+.launcher-thumbnail.ring-primary { border-color: var(--color-primary); }
+
+@media (max-width: 700px) {
+  .launcher-brand { padding-right: 12px; margin-right: 6px; }
+  .launcher-nav-item { padding-inline: 9px; }
+  .launcher-search { width: 150px; }
+}
+@media (max-width: 560px) {
+  :root { --launcher-gutter: 16px; }
+  .launcher-brand span { display: none; }
+  .launcher-titlebar { padding-left: 12px; }
+  .launcher-navigation { gap: 1px; }
+  .launcher-nav-item { gap: 5px; }
+  .launcher-window-control { width: 32px; }
+  .launcher-library-toolbar { padding-block: 14px 6px; }
+  .launcher-library-tools { flex: 1 1 100%; }
+  .launcher-search { flex: 1; }
+  .launcher-library-tools .launcher-add-game { width: 36px; padding: 0; }
+  .launcher-add-game span { display: none; }
+}
+@media (max-width: 440px) {
+  .launcher-nav-item { min-width: 38px; }
+  .launcher-nav-item span { display: none; }
+}
+@media (forced-colors: active) {
+  .launcher-nav-item[aria-current="page"] { outline: 1px solid Highlight; }
+  .launcher-nav-item:focus-visible { outline: 2px solid Highlight; }
 }

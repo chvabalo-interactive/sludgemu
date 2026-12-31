@@ -1,125 +1,57 @@
-/* The compact artwork list keeps all achievement information visible in place.
-   Rows are static; only the filters and view controls are interactive. */
+/* The catalog is for reading, not opening detail cards. */
 .achievements-dialog {
-  background-image: linear-gradient(150deg, #274548c9, #122529 70%);
+  background: var(--color-popover);
 }
-.achievement-header {
-  background-image: linear-gradient(105deg, #203b3dc4, #1d383950);
-}
-.achievement-trophy-icon {
-  background: linear-gradient(145deg, #b5785030, #3e4b473d);
-  border: 1px solid #d5a18044;
-}
-.achievement-tabs {
-  background: #12282b40;
-}
+.achievement-header { background: color-mix(in srgb, var(--color-card) 60%, transparent); }
+.achievement-trophy-icon { color: var(--color-primary); background: color-mix(in srgb, var(--color-primary) 10%, transparent); }
 .achievement-tab {
-  position: relative;
-  min-height: 38px;
-  padding-inline: 12px;
-  border-bottom: 2px solid transparent;
-  border-radius: 6px 6px 0 0;
-  color: var(--color-muted-foreground);
-  font-size: 13px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: color 140ms var(--launcher-ease), background-color 140ms var(--launcher-ease);
+  position: relative; min-height: 40px; padding-inline: 8px; border-bottom: 2px solid transparent;
+  color: var(--color-muted-foreground); font-size: 13px; font-weight: 500; cursor: pointer;
+  transition: color 140ms var(--launcher-ease);
 }
-.achievement-tab:hover {
-  background: #395c5840;
-  color: var(--color-foreground);
-}
-.achievement-tab[aria-pressed="true"] {
-  color: var(--color-primary);
-  border-bottom-color: var(--color-primary);
-  background: #a76b5120;
-}
-.achievement-tab:focus-visible {
-  outline: 2px solid var(--color-ring);
-  outline-offset: -2px;
-}
-.achievement-overview {
-  background: linear-gradient(105deg, #3e625e28, #152e3020);
-  border-bottom: 1px solid #64898440;
-}
-.achievement-complete {
-  background: #fda47f13;
-  border: 1px solid #fda47f38;
-}
-.gamerscore-glyph {
-  color: #f3f5f4;
-}
-.achievement-progress-track {
-  background: #65848242;
-}
+.achievement-tab:hover { color: var(--color-foreground); }
+.achievement-tab[aria-pressed="true"] { color: var(--color-foreground); border-bottom-color: var(--color-primary); }
+.achievement-tab:focus-visible { outline: 2px solid var(--color-ring); outline-offset: -2px; }
+.achievement-overview { border-bottom: 1px solid var(--color-border); }
+.gamerscore-glyph { color: var(--color-foreground); }
+.achievement-progress-track { background: var(--color-secondary); }
 .achievement-filter {
-  min-height: 32px;
-  border: 1px solid transparent;
-  color: var(--color-muted-foreground);
-  cursor: pointer;
+  min-height: 32px; border: 1px solid transparent; color: var(--color-muted-foreground); cursor: pointer;
   transition: background-color 140ms var(--launcher-ease), color 140ms var(--launcher-ease), border-color 140ms var(--launcher-ease);
 }
-.achievement-filter:hover {
-  background: #4468632e;
-  color: var(--color-foreground);
-}
+.achievement-filter:hover { background-color: var(--color-accent); color: var(--color-foreground); }
 .achievement-filter[aria-pressed="true"] {
-  background: #fda47f13;
-  border-color: #fda47f4d;
-  color: var(--color-primary);
+  background: var(--color-secondary); border-color: var(--color-border); color: var(--color-foreground);
 }
-.achievements-dialog .achievement-list {
-  scrollbar-gutter: stable;
-  padding-inline-end: 10px;
-}
-.achievements-dialog .achievement-list:focus-visible {
-  outline: 2px solid var(--color-ring);
-  outline-offset: -2px;
-}
-.achievement-row + .achievement-row {
-  border-top: 1px solid #688e8938;
-}
-.achievement-row-content {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  border-radius: 9px;
-  padding: 10px 8px;
-  min-height: 0;
-}
-.achievement-row-earned {
-  background-image: linear-gradient(90deg, #fda47f0a, transparent 70%);
-}
+.achievements-dialog .achievement-list { scrollbar-gutter: stable; }
+/* Filtering must not stagger all newly visible rows on top of the dialog entrance. */
+.achievements-dialog .achievement-list > li:nth-child(n) { animation: none; }
+.achievements-dialog .achievement-list:focus-visible { outline: 2px solid var(--color-ring); outline-offset: -2px; }
+.achievement-row + .achievement-row { border-top: 1px solid var(--color-border); }
+.achievement-row-content { display: flex; align-items: center; gap: 16px; padding: 12px 4px; min-height: 0; }
+.achievement-row-earned { background-image: linear-gradient(90deg, transparent, color-mix(in srgb, var(--color-primary) 3%, transparent) 28%, transparent); }
 .achievement-art {
-  display: grid;
-  place-items: center;
-  width: 144px;
-  aspect-ratio: 16 / 9;
-  flex: none;
-  overflow: hidden;
-  border: 1px solid #628e8873;
-  border-radius: 8px;
-  background:
-    radial-gradient(ellipse at 30% 10%, #446b6750, transparent 80%),
-    #10292c;
+  display: grid; place-items: center; width: clamp(92px, 13vw, 144px); aspect-ratio: 16/9; flex: none; overflow: hidden;
+  border: 1px solid var(--color-border); border-radius: 7px; background: var(--color-secondary);
 }
-.achievement-art img {
-  min-width: 0;
-  min-height: 0;
+.achievement-art img { min-width: 0; min-height: 0; }
+.achievement-score { display: inline-flex; align-items: center; gap: 5px; line-height: 20px; color: var(--color-foreground); }
+.progress-state {
+  display: flex; flex: 1; flex-direction: column; min-height: 0; align-items: center;
+  justify-content: center; gap: 6px; padding: 22px; overflow-y: auto; text-align: center;
 }
-.achievement-score {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  line-height: 20px;
-  color: var(--color-foreground);
+.progress-state-icon {
+  display: grid; place-items: center; width: 42px; height: 42px; flex: none; margin-bottom: 6px;
+  border-radius: 50%; background: var(--color-secondary); color: var(--color-secondary-foreground);
 }
-@media (max-width: 1100px) {
-  .achievement-art { width: 128px; }
-  .achievement-row-content { gap: 12px; padding-block: 9px; }
+.progress-state-icon svg { width: 20px; height: 20px; }
+.friend-list { border-collapse: separate; border-spacing: 0; }
+.friend-list th, .friend-list td { padding: 12px 10px; text-align: end; vertical-align: middle; }
+.friend-list th:first-child { text-align: start; padding-inline-start: 2px; }
+.friend-list tbody th, .friend-list tbody td { border-top: 1px solid var(--color-border); }
+.friend-list .friend-self { color: var(--color-primary); }
+@media (max-width: 580px) {
+  .achievement-row-content { gap: 10px; padding-inline: 0; }
+  .achievement-filters { padding-block: 4px; }
 }
-/* The dialog already animates in; do not animate every remounted filtered row. */
-.achievements-dialog .achievement-list > li { animation: none; }
-@media (prefers-reduced-motion: reduce) {
-  .achievement-tab, .achievement-filter { transition: none; }
-}
+@media (prefers-reduced-motion: reduce) { .achievement-tab, .achievement-filter { transition: none; } }

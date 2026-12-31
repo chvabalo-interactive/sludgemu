@@ -1,7 +1,7 @@
-import { useId, type ReactNode } from "react";
-import "./settings.css";
-import { CheckCircle2, CircleAlert, Gamepad2, HardDrive, Monitor, RotateCcw, Save, SlidersHorizontal } from "lucide-react";
+import { useId, type KeyboardEvent, type ReactNode } from "react";
+import { Check, CircleAlert, Gamepad2, HardDrive, Monitor, RotateCcw, SlidersHorizontal } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import "./settings.css";
 
 export type SettingsArea = "display" | "system" | "advanced" | "maintenance";
 
@@ -13,11 +13,10 @@ const AREAS = [
 ] as const;
 
 export function SettingsLayout({
-  title, description, scope, area, onAreaChange, maintenance = false, before, children, footer,
+  title, description, area, onAreaChange, maintenance = false, before, children, footer,
 }: {
   title: string;
   description: string;
-  scope: string;
   area: SettingsArea;
   onAreaChange: (area: SettingsArea) => void;
   maintenance?: boolean;
@@ -25,42 +24,49 @@ export function SettingsLayout({
   children: ReactNode;
   footer: ReactNode;
 }) {
-  const panelId = useId();
+  const uid = useId();
+  const categories = AREAS.filter(({ id }) => maintenance || id !== "maintenance");
+  function navigate(event: KeyboardEvent<HTMLButtonElement>, current: number) {
+    const n = categories.length;
+    const next = event.key === "ArrowRight" ? (current + 1) % n :
+      event.key === "ArrowLeft" ? (current + n - 1) % n :
+        event.key === "Home" ? 0 : event.key === "End" ? n - 1 : -1;
+    if (next < 0 || event.altKey || event.metaKey || event.ctrlKey) return;
+    event.preventDefault();
+    onAreaChange(categories[next].id);
+    event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="tab"]')[next]?.focus();
+  }
   return (
-    <div className="settings-layout flex min-h-0 flex-1 flex-col">
-      <header className="shrink-0 border-b border-border bg-background/25">
-        <div className="mx-auto w-full max-w-[880px] px-6 pt-4">
+    <div className="settings-layout">
+      <header className="settings-header">
+        <div className="settings-width">
           {before}
-          <div className="flex items-start justify-between gap-4">
-            <div className="min-w-0">
-              <h1 className="truncate text-2xl font-semibold tracking-tight text-foreground" title={title}>{title}</h1>
-              <p className="mt-1 text-[13px] leading-relaxed text-muted-foreground">{description}</p>
-            </div>
-            <span className="mt-1 shrink-0 rounded-full border border-border bg-secondary/60 px-3 py-1 text-xs font-medium text-secondary-foreground">{scope}</span>
-          </div>
-          <nav aria-label="Settings categories" className="mt-3 flex gap-1">
-            {AREAS.filter(({ id }) => maintenance || id !== "maintenance").map(({ id, icon: Icon, label }) => (
+          <h1 className="settings-title" title={title}>{title}</h1>
+          <p className="settings-summary">{description}</p>
+          <div role="tablist" aria-label="Settings categories" className="settings-categories">
+            {categories.map(({ id, icon: Icon, label }, index) => (
               <button
-                key={id}
-                type="button"
-                aria-pressed={area === id}
-                aria-controls={panelId}
+                key={id} type="button" role="tab"
+                id={`${uid}-tab-${id}`}
+                aria-selected={area === id}
+                aria-controls={`${uid}-panel-${id}`}
+                tabIndex={area === id ? 0 : -1}
                 onClick={() => onAreaChange(id)}
-                className={"settings-category flex min-h-10 items-center justify-center gap-2 whitespace-nowrap border-b-2 px-3 text-[13px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-ring " +
-                  (area === id ? "border-primary text-primary bg-primary/5 rounded-t-md" : "border-transparent text-muted-foreground hover:text-foreground hover:bg-accent/30")}
+                onKeyDown={(event) => navigate(event, index)}
+                className="settings-category"
               >
-                <Icon className="size-4 shrink-0" />
-                {label}
+                <Icon aria-hidden="true" size={16} strokeWidth={1.7} />{label}
               </button>
             ))}
-          </nav>
+          </div>
         </div>
       </header>
-      <div id={panelId} key={area} className="min-h-0 flex-1 overflow-y-auto">
-        <div className="settings-form mx-auto w-full max-w-[880px] space-y-3 px-6 py-4">
-          {children}
+      {categories.map(({ id }) => (
+        <div key={id} id={`${uid}-panel-${id}`} role="tabpanel"
+          aria-labelledby={`${uid}-tab-${id}`} hidden={area !== id} className="settings-panel">
+          {area === id ? <div className="settings-width settings-form">{children}</div> : null}
         </div>
-      </div>
+      ))}
       {footer}
     </div>
   );
@@ -71,10 +77,10 @@ export function SettingsGroup({
 }: { title: string; description?: string; children: ReactNode }) {
   const id = useId();
   return (
-    <section aria-labelledby={id} className="settings-group overflow-hidden rounded-xl border border-border bg-card/55">
-      <div className="border-b border-border bg-background/20 px-5 py-2.5">
-        <h2 id={id} className="text-sm font-semibold tracking-tight text-foreground">{title}</h2>
-        {description ? <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">{description}</p> : null}
+    <section aria-labelledby={id} className="settings-group">
+      <div className="settings-group-heading">
+        <h2 id={id}>{title}</h2>
+        {description ? <p>{description}</p> : null}
       </div>
       <div className="settings-rows">{children}</div>
     </section>
@@ -96,32 +102,32 @@ export function SettingsFooter({
   help?: string;
 }) {
   return (
-    <footer className="shrink-0 border-t border-border bg-background/45">
-      <div className="mx-auto flex min-h-[64px] w-full max-w-[880px] flex-wrap items-center justify-between gap-x-4 gap-y-2 px-6 py-3">
-        <div className="flex min-w-0 flex-1 items-start gap-2">
-          {error ? <CircleAlert className="mt-0.5 size-4 shrink-0 text-destructive" /> :
-            dirty ? <span className="mt-[7px] size-2 shrink-0 rounded-full bg-primary" /> :
-              <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-muted-foreground" />}
-          <div className="min-w-0 text-xs leading-relaxed">
+    <footer className="settings-footer">
+      <div className="settings-width settings-footer-inner">
+        <div className="settings-footer-feedback">
+          {error ? <CircleAlert aria-hidden="true" size={15} className="text-destructive" /> :
+            dirty ? <span className="settings-draft-dot" /> : <Check aria-hidden="true" size={15} />}
+          <div>
             {error ? (
               <div role="alert" className="text-destructive">
                 {error}
-                {onFix ? <button className="ml-1 underline underline-offset-2" onClick={onFix}>Review</button> : null}
+                {onFix ? <button type="button" className="ml-1 underline underline-offset-2" onClick={onFix}>Review</button> : null}
               </div>
             ) : (
-              <div role="status" className={dirty ? "text-foreground" : "text-muted-foreground"}>
+              <div role="status" className={dirty ? "text-foreground" : undefined}>
                 {saving ? "Saving changes…" : dirty ? "Unsaved changes" : "No unsaved changes"}
               </div>
             )}
-            {help && !error ? <p className="text-muted-foreground">{help}</p> : null}
+            {help && !error ? <p>{help}</p> : null}
           </div>
         </div>
-        <div className="flex shrink-0 items-center gap-2">
-          <Button size="default" className="h-10" variant="ghost" disabled={saving || !dirty} onClick={onRevert}>
-            <RotateCcw /> Revert
+        <div className="settings-footer-actions">
+          <Button size="default" variant="ghost" disabled={saving || !dirty} onClick={onRevert}>
+            <RotateCcw aria-hidden="true" /> Revert
           </Button>
-          <Button size="default" className="h-10 disabled:bg-secondary disabled:text-muted-foreground disabled:opacity-70" disabled={saving || !dirty || error !== null} onClick={onSave}>
-            <Save /> {saving ? "Saving…" : saveLabel}
+          <Button size="default" className="disabled:bg-secondary disabled:text-muted-foreground"
+            disabled={saving || !dirty || error !== null} onClick={onSave}>
+            {saving ? "Saving…" : saveLabel}
           </Button>
           {trailing}
         </div>

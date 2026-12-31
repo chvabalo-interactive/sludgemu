@@ -1,11 +1,11 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Copy, Minus, Square, X } from "lucide-react";
-import { Button } from "@/components/ui/button";
+import logoUrl from "../../../assets/icons/sludgemu128.png";
 
-/** Slim frameless titlebar: drag region plus window controls only.
- *  Brand lives in the rail (see App). */
-export function Titlebar() {
+/** Tauri hit-tests the actual event target. Only the brand and unused chrome
+ * are drag regions: route buttons and native window controls stay interactive. */
+export function Titlebar({ navigation }: { navigation: ReactNode }) {
   const [maximized, setMaximized] = useState(false);
 
   useEffect(() => {
@@ -42,43 +42,39 @@ export function Titlebar() {
   return (
     <header
       data-tauri-drag-region
-      className="flex h-10 shrink-0 select-none items-center border-b border-border/60 bg-[#0f1c1e]/35 px-2"
+      className="launcher-titlebar"
     >
-      <div className="flex-1" data-tauri-drag-region />
-      <div className="flex items-center gap-1">
-        <Button
-          variant="ghost"
-          size="icon"
-          className="h-7 w-9"
+      <div className="launcher-brand" data-tauri-drag-region>
+        <img src={logoUrl} alt="" draggable={false} />
+        <span data-tauri-drag-region>sludgemu</span>
+      </div>
+      {navigation}
+      <div className="launcher-drag-space" data-tauri-drag-region />
+      <div className="launcher-window-controls" role="group" aria-label="Window controls">
+        <button type="button" className="launcher-window-control"
           aria-label="Minimize"
           title="Minimize"
           onMouseDown={(e) => e.stopPropagation()}
           onClick={() => void win.minimize().catch(() => undefined)}
         >
-          <Minus className="size-4" />
-        </Button>
-        <Button
-          variant="ghost"
-          size="icon"
-          className="h-7 w-9"
+          <Minus aria-hidden="true" size={14} />
+        </button>
+        <button type="button" className="launcher-window-control"
           aria-label={maximized ? "Restore" : "Maximize"}
           title={maximized ? "Restore" : "Maximize"}
           onMouseDown={(e) => e.stopPropagation()}
           onClick={() => void win.toggleMaximize().catch(() => undefined)}
         >
-          {maximized ? <Copy className="size-3.5" /> : <Square className="size-3.5" />}
-        </Button>
-        <Button
-          variant="ghost"
-          size="icon"
-          className="h-7 w-9 hover:bg-destructive/20 hover:text-destructive"
+          {maximized ? <Copy aria-hidden="true" size={12} /> : <Square aria-hidden="true" size={12} />}
+        </button>
+        <button type="button" className="launcher-window-control launcher-window-close"
           aria-label="Close"
           title="Close"
           onMouseDown={(e) => e.stopPropagation()}
           onClick={() => void win.close().catch(() => undefined)}
         >
-          <X className="size-4" />
-        </Button>
+          <X aria-hidden="true" size={15} />
+        </button>
       </div>
     </header>
   );

@@ -18,9 +18,8 @@
 // After the last device reopen, remaining time goes to creating costly recorded pipelines on the
 // title device itself. Admission and live retention are memory bounded even for --warm-all-pipelines.
 //
-// Progress shows in a small window of ours ("<title> - translating shaders 12/80", then "<title> -
-// preparing shaders 123/890"), from a second into the warm-up on (quick ones show nothing); closing it
-// quits, as closing the title's window would.
+// After a second a small native window shows the title in its caption and the current warm-up stage
+// and count in its body. Quick starts show nothing; closing the window still quits the title.
 
 #pragma once
 
