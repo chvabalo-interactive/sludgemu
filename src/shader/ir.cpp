@@ -4721,7 +4721,12 @@ static bool cheap_loop_offset(const IrModule* m, const Inst& in) {
     if (in.opcode != IR_OP_BINOP || in.sub != IR_ADD || in.type != IR_I32)
         return false;
     IrVal offset = m->operands[in.args + 1];
-    return is_const(m, offset) && const_bits(m, offset) <= 0xfff;
+    if (!is_const(m, offset) || const_bits(m, offset) > 0xfff)
+        return false;
+    // Restrict rematerialization to small base indices and view biases.
+    // Full-width pointer arithmetic also feeds descriptor lookups: keeping
+    // those adds in the loop can pin an entire chain of invariant loads there.
+    return (known_bits(m, m->operands[in.args], 2).zero & 0xffff0000u) == 0xffff0000u;
 }
 
 // Needs current dominators. Returns whether anything moved (equal values may now dominate each other).

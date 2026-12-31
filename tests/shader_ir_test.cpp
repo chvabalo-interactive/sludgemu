@@ -2180,8 +2180,9 @@ static void test_loop_pressure() {
     IrModule* m = g_m;
     for (u32 width : {2u, 40u}) {
         begin(m);
-        IrArray out = ir_array(m, IR_ARRAY_LOCAL, 42);
+        IrArray out = ir_array(m, IR_ARRAY_LOCAL, 43);
         IrVal x = thread_id(m, 0), y = thread_id(m, 1);
+        IrVal base = ir_binop(m, IR_AND, x, i32c(0xffff));
         IrVar accum[40];
         for (u32 i = 0; i < width; ++i) {
             accum[i] = ir_var(m, IR_I32);
@@ -2191,8 +2192,9 @@ static void test_loop_pressure() {
         IrVal product = ir_binop(m, IR_FMUL, ir_cast(m, IR_BITCAST, IR_F32, x),
                                  ir_cast(m, IR_BITCAST, IR_F32, y));
         IrVal bits = ir_cast(m, IR_BITCAST, IR_I32, product);
-        ir_store(m, out, i32c(40), ir_binop(m, IR_ADD, x, i32c(4095)));
-        ir_store(m, out, i32c(41), ir_binop(m, IR_ADD, x, i32c(4096)));
+        ir_store(m, out, i32c(40), ir_binop(m, IR_ADD, base, i32c(4095)));
+        ir_store(m, out, i32c(41), ir_binop(m, IR_ADD, base, i32c(4096)));
+        ir_store(m, out, i32c(42), ir_binop(m, IR_ADD, x, i32c(4094)));
         for (u32 i = 0; i < width; ++i)
             ir_var_write(m, accum[i], ir_binop(m, IR_XOR, bits, ir_var_read(m, accum[i])));
         loop_end(m, loop);
@@ -2211,12 +2213,12 @@ static void test_loop_pressure() {
                 IrInstView in = ir_inst(m, b, j);
                 u64 k;
                 if (in.opcode == IR_OP_BINOP && in.sub == IR_ADD && ir_const_value(m, in.args[1], &k) &&
-                    (k == 4095 || k == 4096)) {
+                    k >= 4094 && k <= 4096) {
                     CHECK(bool(in_loop[b]) == (width == 40 && k == 4095));
                     ++offsets;
                 }
             }
-        CHECK(offsets == 2);
+        CHECK(offsets == 3);
     }
 }
 
