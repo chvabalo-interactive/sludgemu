@@ -4729,6 +4729,11 @@ static bool hoist_loop_invariants(IrModule* m) {
         u32 innermost = loops[b];
         if (innermost == none)
             continue;
+        // Header phis approximate the state already competing for registers
+        // across the backedge. In wide loops, keep float results near their
+        // consumers rather than extending their lifetimes across every path.
+        // Count before DCE: this is a profitability hint, not a liveness proof.
+        const bool high_pressure = m->blocks[innermost].phis.count >= 32;
         Array<u32>& body = m->blocks[b].body;
         u32 kept = 0;
         for (u32 i = 0; i < body.count; i++) {
@@ -4737,7 +4742,8 @@ static bool hoist_loop_invariants(IrModule* m) {
             IrBlock to = b; // where it goes: before the terminator of the block in front of a loop it leaves
             u32 defs[8];    // the blocks defining its operands (instructions only; more operands: no move)
             u32 def_count = 0;
-            if (!(in.flags & INST_DEAD) && in.arg_count <= 8 && can_hoist(in)) {
+            if (!(in.flags & INST_DEAD) && in.arg_count <= 8 && can_hoist(in) &&
+                !(high_pressure && in.type == IR_F32)) {
                 u32* args = m->operands.data + in.args;
                 for (u32 a = 0; a < in.arg_count; a++) {
                     args[a] = resolve(m, args[a]);

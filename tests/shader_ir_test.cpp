@@ -2174,6 +2174,38 @@ static void loop_end(IrModule* m, const TestLoop& l) {
     ir_set_block(m, l.exit);
 }
 
+// Carry independent accumulators through a loop. A float invariant is worth
+// keeping in a register in the small loop, but not across the wide backedge.
+static void test_loop_pressure() {
+    IrModule* m = g_m;
+    for (u32 width : {2u, 40u}) {
+        begin(m);
+        IrArray out = ir_array(m, IR_ARRAY_LOCAL, 40);
+        IrVal x = thread_id(m, 0), y = thread_id(m, 1);
+        IrVar accum[40];
+        for (u32 i = 0; i < width; ++i) {
+            accum[i] = ir_var(m, IR_I32);
+            ir_var_write(m, accum[i], i32c(i));
+        }
+        TestLoop loop = loop_begin(m, 10);
+        IrVal product = ir_binop(m, IR_FMUL, ir_cast(m, IR_BITCAST, IR_F32, x),
+                                 ir_cast(m, IR_BITCAST, IR_F32, y));
+        IrVal bits = ir_cast(m, IR_BITCAST, IR_I32, product);
+        for (u32 i = 0; i < width; ++i)
+            ir_var_write(m, accum[i], ir_binop(m, IR_XOR, bits, ir_var_read(m, accum[i])));
+        loop_end(m, loop);
+        for (u32 i = 0; i < width; ++i)
+            ir_store(m, out, i32c(i), ir_var_read(m, accum[i]));
+        ir_ret(m);
+        ir_optimize(m);
+        CHECK(verifies(m));
+        u8 in_loop[4096] = {};
+        mark_loops(m, IR_NO_BLOCK, in_loop, nullptr);
+        IrBlock mul = block_of(m, IR_OP_BINOP, IR_FMUL);
+        CHECK(mul != IR_NO_BLOCK && bool(in_loop[mul]) == (width == 40));
+    }
+}
+
 static void test_loop_invariants() {
     IrModule* m = g_m;
     static u8 in_loop[4096];
@@ -2830,6 +2862,7 @@ void test_shader_ir() {
     test_random_programs();
     test_late_switch();
     test_cfg_cleanup();
+    test_loop_pressure();
     test_loop_invariants();
     test_exact_short_loop_folding();
     test_exact_wave_skip_folding();
