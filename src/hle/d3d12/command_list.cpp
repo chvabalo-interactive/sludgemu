@@ -1499,6 +1499,7 @@ static void list_destroy(void* object) {
         }
     }
     free(self->bundle_pt_pins);
+    self->build_scratch.release();
     ListRecording* work = self->work;
     if (InterlockedCompareExchange(&work->refs, 1, 1) != 1) {
         list_recording_release(work); // queue calls still hold it
@@ -1704,6 +1705,7 @@ static HRESULT WINAPI list_reset_x(ConsoleCommandList* self, ConsoleCommandAlloc
         self->root_page_gen = 1;
     }
     list_end_indirect_batch(self); // its table was in the last recording's allocator memory
+    self->build_scratch.clear();
     self->allocator = allocator;
     HRESULT hr = begin_segment(self, 0);
     self->recording = SUCCEEDED(hr);

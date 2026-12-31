@@ -432,6 +432,15 @@ enum RtVertexKind : u32 {
     RT_VERTEX_SNORM4,
     RT_VERTEX_SNORM2,
 };
+// One row per 64 vertices. `bias` (to the quantized header if present) and `transform` are byte
+// offsets from `src`; UINT32_MAX means no transform. `output` is a byte offset from `dst`,
+// and `first` is the geometry's first vertex index in this group.
+struct RtVertexRow {
+    u32 count, stride, kind, bias, transform, output, first;
+};
+static_assert(sizeof(RtVertexRow) == 28);
+bool rt_vertices_batch(ID3D12GraphicsCommandList* list, u64 src, u64 dst, u64 table, u32 groups);
+
 // Records the copy of `count` vertex positions of `kind`, `stride` bytes apart from desktop address `src`
 // (title memory, 2-byte aligned), to `dst` (4-byte aligned unordered access memory) as packed float3,
 // baking the row-major 3x4 affine transform at desktop address `transform` (0 for none) so both the desktop

@@ -69,6 +69,7 @@
 #include "hle/d3d12/d3d12_objects.h"
 #include "hle/d3d12/submit_group.h"
 #include "hle/d3d12/texture_sync.h"
+#include "hle/hle.h"
 #include "loader/stubs.h"
 #include "test.h"
 
@@ -3726,6 +3727,134 @@ static void test_replay_prefix(ID3D12Device13* device) {
     gate->Release();
 }
 
+// Two concurrent BLASes, then another batch on the same list. Geometries share positions but
+// have different index bounds. The short view must not acquire the long view's last vertex.
+static void test_rt_builds(ID3D12Device13* device, ID3D12CommandQueue* queue, u32 slot) {
+    D3D12_FEATURE_DATA_D3D12_OPTIONS5 options = {};
+    if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &options, sizeof(options))) ||
+        options.RaytracingTier < D3D12_RAYTRACING_TIER_1_1)
+        return;
+
+    const HleModule* module = hle_find_module("xboxbvhbuilder.dll");
+    using Construct = void* (*)(void*, ConsoleDevice*, bool);
+    using Build = void (*)(void*, ConsoleCommandList*, u32, const void*);
+    auto construct = (Construct)hle_find_export(module, "??0XboxBvhBuilder@@QEAA@PEAUID3D12Device11@@_N@Z", 0);
+    auto build = (Build)hle_find_export(
+        module, "?BuildRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList6@@"
+                "IPEBUD3D12XBOX_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_BATCHED_DESC2@@@Z", 0);
+    if (!construct || !build)
+        FATAL("missing XboxBvhBuilder exports");
+
+    rt_structures_init();
+    console_command_allocator_init();
+    console_command_list_init();
+    ConsoleDevice console = {};
+    console.desktop = device;
+    u64 builder[3] = {};
+    construct(builder, &console, false);
+    ConsoleCommandAllocator* allocator = nullptr;
+    ConsoleCommandList* list = nullptr;
+    ConsoleCommandListDesc desc = {};
+    if (FAILED(console_create_command_allocator(&console, desc.type, __uuidof(ID3D12CommandAllocator),
+                                                (void**)&allocator)) ||
+        FAILED(console_create_command_list(&console, &desc, allocator, nullptr,
+                                           __uuidof(ID3D12GraphicsCommandList), (void**)&list)))
+        FATAL("cannot create RT test recording");
+
+    MemAddressLimits limits = {};
+    mem_gpu_window(&limits.lowest, &limits.highest);
+    u64 frames[3];
+    u8* base = (u8*)mem_reserve_placeholder(3 * PAGE_BYTES, limits,
+                                            MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS | MEM_RANGE_GPU_LOCAL,
+                                            PAGE_READWRITE, 0);
+    if (!base || !mem_physical_alloc(3, frames) || !mem_map_physical(base, 3, frames))
+        FATAL("cannot map RT test inputs");
+    const f32 vertices[][3] = {{1, 2, 3}, {4, 5, 6}, {0, 0, 0}};
+    const u32 indices[] = {0, 1, 66};
+    memset(base, 0, 2048);
+    memcpy(base, vertices, sizeof(vertices));
+    memcpy(base + 1024, vertices[1], 12);
+    memcpy(base + 1536, indices, sizeof(indices));
+
+    D3D12_RAYTRACING_GEOMETRY_DESC geometries[4] = {};
+    for (u32 i = 0; i < ARRAY_COUNT(geometries); i++) {
+        auto& t = geometries[i].Triangles;
+        t.VertexBuffer = {(u64)base + (i == 3 ? 1024 : 0), 12};
+        t.VertexCount = i == 1 ? 67 : 3;
+        t.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
+        t.IndexBuffer = (u64)base + 1536;
+        t.IndexFormat = DXGI_FORMAT_R32_UINT;
+        t.IndexCount = 3;
+    }
+    struct Batch {
+        D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build;
+        u64 options[4];
+    } batch[2] = {};
+    static_assert(sizeof(Batch) == 80);
+    for (u32 i = 0; i < 2; i++) {
+        batch[i].build.DestAccelerationStructureData = (u64)base + (i + 1) * PAGE_BYTES;
+        auto& in = batch[i].build.Inputs;
+        in.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
+        in.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
+        in.NumDescs = ARRAY_COUNT(geometries);
+        in.pGeometryDescs = geometries;
+    }
+    build(builder, list, 2, batch);
+    if (list->work->built_structure_count != 2 || list->build_scratch.count != 2)
+        FATAL("RT test batch did not build");
+    const auto a = list->build_scratch[0], b = list->build_scratch[1];
+    CHECK(a.address + a.bytes <= b.address || b.address + b.bytes <= a.address);
+    build(builder, list, 1, batch);
+    CHECK(list->build_scratch[0].address == a.address);
+    u64 location, capacity, bytes;
+    bool top;
+    RtNodes nodes;
+    constexpr u32 node_bytes = (2 + ARRAY_COUNT(geometries)) * 64; // header, table, triangles
+    auto* copy = make_default(device, node_bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    auto* readback = make_readback(device, node_bytes, 0xCD);
+    if (!copy || !readback ||
+        !rt_structure_find(batch[0].build.DestAccelerationStructureData, &location, &capacity, &bytes,
+                           &top, &nodes, nullptr) || nodes.bytes < node_bytes ||
+        !rt_nodes_copy_record(list->desktop, nodes.desktop, copy->GetGPUVirtualAddress(), node_bytes))
+        FATAL("cannot read RT test nodes");
+    D3D12_BUFFER_BARRIER barrier = {D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COPY,
+                                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                                    copy, 0, UINT64_MAX};
+    D3D12_BARRIER_GROUP group = {D3D12_BARRIER_TYPE_BUFFER, 1};
+    group.pBufferBarriers = &barrier;
+    list->desktop->Barrier(1, &group);
+    list->desktop->CopyBufferRegion(readback, 0, copy, 0, node_bytes);
+    CHECK(SUCCEEDED(list_close(list)));
+    ID3D12CommandList* commands[] = {list->desktop.list};
+    for (u32 replay = 0; replay < 2; replay++) {
+        const f32 last[] = {7, 8, 10 + (f32)replay};
+        memcpy(base + 66 * 12, last, sizeof(last));
+        gpu_page_tables_submit(queue);
+        gpu_queue_wait(slot, gpu_queue_execute(queue, slot, 1, commands));
+        u8* result = nullptr;
+        if (FAILED(readback->Map(0, nullptr, (void**)&result)))
+            FATAL("cannot map RT test result");
+        for (u32 i = 0; i < ARRAY_COUNT(geometries); i++) {
+            const u8* triangle = result + (2 + i) * 64;
+            const f32* first = vertices[i == 3 ? 1 : 0];
+            CHECK(!memcmp(triangle, first, 12));
+            CHECK(!memcmp(triangle + 12, i == 1 ? vertices[1] : first, 12));
+            CHECK(!memcmp(triangle + 24, i == 1 ? last : first, 12));
+        }
+        readback->Unmap(0, nullptr);
+    }
+    CHECK(SUCCEEDED(allocator_reset(allocator)));
+    CHECK(SUCCEEDED(list_reset(list, allocator, nullptr)));
+    CHECK(!list->build_scratch.count);
+    CHECK(SUCCEEDED(list_close(list)));
+    console_release(list);
+    console_release(allocator);
+    copy->Release();
+    readback->Release();
+    CHECK(mem_release(base));
+    mem_physical_free(3, frames);
+}
+
 int main(int argc, char** argv) {
     bool tile_reclaim = false;
     test_fail_page = argc == 2 && strcmp(argv[1], "--fail-page") == 0;
@@ -4171,6 +4300,7 @@ int main(int argc, char** argv) {
     CHECK(on_taken_test_pt_lists(nullptr) <= max_lists);
 
     test_replay_prefix(device);
+    test_rt_builds(device, queue, slot);
 
     // --- removal ------------------------------------------------------------------------------------
 

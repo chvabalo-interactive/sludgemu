@@ -504,6 +504,12 @@ struct ConsoleCommandList {
     // the allocator's upload memory. Ended wherever later work could change what indirect records hold
     // (list_end_indirect_batch).
     IndirectCheckBatch indirect_batch;
+    // Allocator-owned DXR scratch, by position within a build batch. Never shared by recordings.
+    struct BuildScratch {
+        u64 address;
+        u64 bytes;
+    };
+    Array<BuildScratch> build_scratch;
     // With frame dumps enabled (gpu/frame_dump.h): the names of the title's open debug events (of the four
     // outermost levels) and how deep they nest; snapshots are labelled with the innermost name kept.
     char dump_events[4][48];

@@ -545,6 +545,131 @@ static void test_rt_vertices_and_leaves(Gpu& g, ID3D12GraphicsCommandList7* list
     rt_release(up);
 }
 
+// Compare one mixed dispatch with standalone dispatches of the same geometries. Start with canaries to
+// detect writes by the unused lanes of partial groups, not just differences in converted positions.
+static void test_rt_vertex_batch(Gpu& g, ID3D12GraphicsCommandList7* list, const RtComputePass& pass) {
+    constexpr u32 none = UINT32_MAX;
+    constexpr u32 table_offset = 1536, canary_offset = 2048, output_bytes = 1536;
+    const RtVertexRow rows[] = {
+        {65, 14, RT_VERTEX_FLOAT3, 98, 0, 32, 0},
+        {65, 14, RT_VERTEX_FLOAT3, 98, 0, 32, 64},
+        {3, 10, RT_VERTEX_QUANTIZED, 1026, 0, 848, 0},
+        {3, 10, RT_VERTEX_QUANTIZED, 1122, none, 912, 0},
+        {7, 6, RT_VERTEX_HALF4, 1218, none, 976, 0},
+        {5, 6, RT_VERTEX_HALF2, 1282, none, 1088, 0},
+        {4, 8, RT_VERTEX_SNORM4, 1346, 0, 1168, 0},
+        {5, 6, RT_VERTEX_SNORM2, 1410, 48, 1248, 0},
+    };
+    ID3D12Resource* up = rt_buffer(g.device, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE,
+                                   D3D12_RESOURCE_STATE_GENERIC_READ, canary_offset + 2 * output_bytes);
+    ID3D12Resource* dst = rt_buffer(g.device, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                                    D3D12_RESOURCE_STATE_COMMON, 2 * output_bytes);
+    ID3D12Resource* rb = rt_buffer(g.device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE,
+                                   D3D12_RESOURCE_STATE_COPY_DEST, 2 * output_bytes);
+    CHECK(up && dst && rb);
+    u8* cpu = nullptr;
+    if (up && dst && rb) {
+        CHECK(SUCCEEDED(up->Map(0, nullptr, (void**)&cpu)));
+    }
+    if (cpu) {
+        memset(cpu, 0, canary_offset);
+        memset(cpu + canary_offset, 0xCD, 2 * output_bytes);
+        const f32 transforms[2][12] = {
+            {0, 2, 0, 9, -1, 0, 0, 4, 0, 0, -1, 8},
+            {1, 0, 0, 1e20f, 0, 1, 0, 0, 0, 0, 1, 0},
+        };
+        memcpy(cpu, transforms, sizeof(transforms));
+        for (const auto& r : rows) {
+            if (r.first)
+                continue;
+            u8* src = cpu + r.bias;
+            if (r.kind == RT_VERTEX_QUANTIZED) {
+                const f32 offset[] = {-2, 1, 3}, scale[] = {0.5f, 0.25f, 2};
+                const u32 order = r.transform == none ? 1 : 0;
+                memcpy(src, offset, sizeof(offset));
+                memcpy(src + 12, &order, sizeof(order));
+                memcpy(src + 16, scale, sizeof(scale));
+                src += 32;
+            }
+            for (u32 i = 0; i < r.count; i++, src += r.stride) {
+                if (r.kind == RT_VERTEX_FLOAT3) {
+                    const f32 v[] = {(f32)i, -2, 1};
+                    memcpy(src, v, sizeof(v));
+                    if (i == 1) {
+                        const u32 inf = 0x7F800000u;
+                        memcpy(src + 4, &inf, sizeof(inf));
+                    }
+                } else if (r.kind == RT_VERTEX_QUANTIZED) {
+                    const u32 q[] = {0x202, 0x40001}; // A=2, B=258, C=4
+                    memcpy(src, q, sizeof(q));
+                } else {
+                    const u16 half[] = {0x3C00, 0xC000, 0x3800}; // 1, -2, 0.5
+                    const u16 snorm[] = {32767, 0x8000, 32767};
+                    const u16* v = r.kind == RT_VERTEX_HALF4 || r.kind == RT_VERTEX_HALF2 ? half : snorm;
+                    memcpy(src, v, r.kind == RT_VERTEX_HALF2 || r.kind == RT_VERTEX_SNORM2 ? 4 : 6);
+                }
+            }
+        }
+        memcpy(cpu + table_offset, rows, sizeof(rows));
+        up->Unmap(0, nullptr);
+
+        const u64 up_va = up->GetGPUVirtualAddress(), dst_va = dst->GetGPUVirtualAddress();
+        g.allocator->Reset();
+        list->Reset(g.allocator, pass.pipeline);
+        list->CopyBufferRegion(dst, 0, up, canary_offset, 2 * output_bytes);
+        rt_buffer_barrier(list, dst, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_DEST,
+                          D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
+        list->SetComputeRootSignature(pass.signature);
+        for (const auto& r : rows) {
+            if (r.first)
+                continue;
+            const u64 src = up_va + (r.bias & ~3u);
+            const u32 params[] = {r.count, r.stride, r.kind, r.bias & 3u, r.transform != none ? 1u : 0u};
+            list->SetComputeRoot32BitConstants(0, 5, params, 0);
+            list->SetComputeRootShaderResourceView(1, src);
+            list->SetComputeRootShaderResourceView(2, r.transform == none ? src : up_va + r.transform);
+            list->SetComputeRootUnorderedAccessView(3, dst_va + r.output);
+            list->Dispatch((r.count + 63) / 64, 1, 1);
+        }
+        const u32 batch[5] = {};
+        list->SetComputeRoot32BitConstants(0, 5, batch, 0);
+        list->SetComputeRootShaderResourceView(1, up_va);
+        list->SetComputeRootShaderResourceView(2, up_va + table_offset);
+        list->SetComputeRootUnorderedAccessView(3, dst_va + output_bytes);
+        list->Dispatch(ARRAY_COUNT(rows), 1, 1);
+        rt_buffer_barrier(list, dst, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                          D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_SOURCE);
+        list->CopyBufferRegion(rb, 0, dst, 0, 2 * output_bytes);
+        bool ran = rt_submit_and_wait(g, list);
+        CHECK(ran);
+        const u8* out = nullptr;
+        if (ran) {
+            CHECK(SUCCEEDED(rb->Map(0, nullptr, (void**)&out)));
+        }
+        if (out) {
+            const u8* batched = out + output_bytes;
+            CHECK(!memcmp(out, batched, output_bytes));
+            for (const auto& r : rows) {
+                if (!r.first) {
+                    CHECK(*(const u32*)(batched + r.output) != 0xCDCDCDCDu);
+                    CHECK(*(const u32*)(batched + r.output + r.count * 12) == 0xCDCDCDCDu);
+                }
+            }
+            const f32 last[] = {5, -60, 7};
+            const f32 quantized[][3] = {{140, -7, 9}, {65.5f, 11, -1}};
+            CHECK(!memcmp(batched + rows[0].output + 64 * 12, last, sizeof(last)));
+            CHECK(!memcmp(batched + rows[2].output, quantized[0], sizeof(quantized[0])));
+            CHECK(!memcmp(batched + rows[3].output, quantized[1], sizeof(quantized[1])));
+            CHECK(*(const u32*)(batched + rows[0].output + 12) == 0x7FC00000u);
+            CHECK(*(const u32*)(batched + rows[7].output) == 0x7FC00000u);
+            rb->Unmap(0, nullptr);
+        }
+    }
+    rt_release(rb);
+    rt_release(dst);
+    rt_release(up);
+}
+
 void test_rt_standin() {
     Gpu g = {};
     const char* why = nullptr;
@@ -561,7 +686,8 @@ void test_rt_standin() {
         rt_make_pass(g.device, k_rt_indices_cs, sizeof(k_rt_indices_cs), indices)) {
         test_rt_instances_layout(g, list, ipass);
         test_rt_vertices_and_leaves(g, list, vpass, lpass, indices);
-        printf("rt standin: instance inverse layout and vertex Transform3x4 leaf baking match\n");
+        test_rt_vertex_batch(g, list, vpass);
+        printf("rt standin: instance inverse layout and standalone/batched vertex conversion match\n");
     } else {
         CHECK(false);
     }
