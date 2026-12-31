@@ -310,6 +310,34 @@ void test_pipeline_store() {
     D3D12_COMPUTE_PIPELINE_STATE_DESC db = da;
     db.CS = {b->GetBufferPointer(), b->GetBufferSize()};
     const u64 key_a = 0xA11A, key_b = 0xB22B;
+    // Precede the real index entry with a valid record for a missing key and a broken
+    // record for key_b (which will later hold a different description). Neither may
+    // hide the real alias after reopening the store.
+    wchar_t index_path[MAX_PATH];
+    _snwprintf(index_path, MAX_PATH, L"%spipelines\\%016llx\\digests.idx", shader_cache_root(),
+               (unsigned long long)driver);
+    struct IndexRecord {
+        u64 key;
+        u64 parts[PIPELINE_DIGEST_PARTS];
+        u64 check;
+    };
+    IndexRecord stale_record = {0xBAD};
+    stale_record.parts[0] = pipeline_digest_hash(da.CS.pShaderBytecode, da.CS.BytecodeLength);
+    stale_record.parts[PIPELINE_DIGEST_SIGNATURE] = pipeline_digest_signature(signature);
+    constexpr usize checked_size = sizeof(IndexRecord) - sizeof(u64);
+    stale_record.check = pipeline_digest_hash(&stale_record, checked_size);
+    IndexRecord damaged_record = stale_record;
+    damaged_record.key = key_b;
+    damaged_record.check = pipeline_digest_hash(&damaged_record, checked_size) ^ 1;
+    HANDLE index = CreateFileW(index_path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                               FILE_ATTRIBUTE_NORMAL, nullptr);
+    CHECK(index != INVALID_HANDLE_VALUE);
+    if (index != INVALID_HANDLE_VALUE) {
+        const IndexRecord records[] = {stale_record, damaged_record};
+        DWORD written = 0;
+        CHECK(WriteFile(index, records, sizeof(records), &written, nullptr) && written == sizeof(records));
+        CloseHandle(index);
+    }
     PipelineOrigin origin;
     CHECK(!pipeline_store_has(key_a));
     // Stop the real writer before blob extraction. A compiler must return,
@@ -420,6 +448,14 @@ void test_pipeline_store() {
     // A verified alias is usable even when the requested identity has no file.
     CHECK(pipeline_store_prefetch(0xdead, replay.digest, create_counted, &replay, 5000) == ReplayResult::Ready);
     CHECK(pipeline_store_live_candidate(0xdead));
+    // A second alias can use the live object even if the backing file is temporarily gone.
+    // Speculation must not consume the pending object or try to recreate it.
+    wchar_t saved_a[MAX_PATH];
+    _snwprintf(saved_a, MAX_PATH, L"%s.saved", path_a);
+    CHECK(MoveFileExW(path_a, saved_a, 0));
+    CHECK(!pipeline_store_has_digest(replay.digest));
+    CHECK(pipeline_store_prefetch(0xdeae, replay.digest, create_counted, &replay) == ReplayResult::Ready);
+    CHECK(MoveFileExW(saved_a, path_a, 0));
     CHECK(!pipeline_store_live_compute(db)); // same root, different shader
     pipeline_store_bound_live(1); // only one slot: an unrelated cheap build must not evict this one
     CHECK(!pipeline_live_has_room());
@@ -522,7 +558,33 @@ void test_pipeline_store() {
     u64 dropped_bytes = 0;
     pipeline_store_usage(&dropped_count, &dropped_bytes);
     CHECK(dropped_count == before_count && dropped_bytes == before_bytes);
+
+    // Direct hits still hand the driver the exact blob from a pre-digest file (its payload
+    // starts immediately after the header, not after the current header and digest prefix).
+    constexpr DWORD header_size = 40, prefix_size = header_size + sizeof(digest_a);
+    u32 no_parts = 0;
+    u64 legacy_checksum = pipeline_digest_hash(file + prefix_size, size - prefix_size);
+    memcpy(file + 28, &no_parts, sizeof(no_parts)); // StoreHeader.part_count
+    memcpy(file + 32, &legacy_checksum, sizeof(legacy_checksum)); // StoreHeader.checksum
+    f = CreateFileW(path_c, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    CHECK(f != INVALID_HANDLE_VALUE);
+    if (f != INVALID_HANDLE_VALUE) {
+        CHECK(WriteFile(f, file, header_size, &written, nullptr) && written == header_size);
+        DWORD legacy_blob_size = size - prefix_size;
+        CHECK(WriteFile(f, file + prefix_size, legacy_blob_size, &written, nullptr) &&
+              written == legacy_blob_size);
+        CloseHandle(f);
+    }
     free(file);
+    pipeline_store_close();
+    pipeline_store_open(driver);
+    CHECK(pipeline_store_has(key_c) && !pipeline_store_read_digest(key_c, digest_a));
+    cached = nullptr;
+    CHECK(SUCCEEDED(pipeline_store_make_compute(g.device, da, key_c, &cached, &origin, true)) &&
+          cached && origin == PIPELINE_FROM_STORE && pipeline_store_has(key_c));
+    if (cached)
+        cached->Release();
+    pipeline_store_drop(key_c);
 
     // Mesh pipeline round-trip through the pipeline store (when the GPU supports mesh shaders).
     D3D12_FEATURE_DATA_D3D12_OPTIONS7 o7 = {};

@@ -28,6 +28,12 @@ struct StoreHeader {
 
 static_assert(sizeof(StoreHeader) == 40, "pipeline store header layout");
 
+struct StorePrefix {
+    StoreHeader header;
+    u64 parts[PIPELINE_DIGEST_PARTS];
+};
+static_assert(sizeof(StorePrefix) == 40 + PIPELINE_DIGEST_PARTS * 8, "pipeline store prefix layout");
+
 static struct {
     bool open;
     u64 driver;
@@ -210,52 +216,75 @@ static u32 digest_slot_of(const u64* parts, u32 slots) {
     return (u32)(h >> 32) & (slots - 1);
 }
 
-static u32 digest_find_locked(const u64* parts) {
+// Return the matching entry, or report the first reusable slot to an inserting caller.
+static u32 digest_find_locked(const u64* parts, u32* insert_at = nullptr) {
     if (!g_store.digest_slots)
         return ~0u;
+    u32 reusable = ~0u;
     for (u32 s = digest_slot_of(parts, g_store.digest_slots);; s = (s + 1) & (g_store.digest_slots - 1)) {
         const DigestEntry& e = g_store.digests[s];
-        if (!e.key)
+        if (!e.key) {
+            if (insert_at)
+                *insert_at = reusable == ~0u ? s : reusable;
             return ~0u;
-        if (e.key != DIGEST_GONE && memcmp(e.parts, parts, sizeof(e.parts)) == 0)
+        }
+        if (e.key == DIGEST_GONE) {
+            if (reusable == ~0u)
+                reusable = s;
+        } else if (memcmp(e.parts, parts, sizeof(e.parts)) == 0) {
             return s;
+        }
     }
 }
 
 static void digest_insert(DigestEntry* table, u32 slots, const u64* parts, u64 key) {
     u32 s = digest_slot_of(parts, slots);
-    while (table[s].key && table[s].key != DIGEST_GONE)
+    while (table[s].key)
         s = (s + 1) & (slots - 1);
     memcpy(table[s].parts, parts, sizeof(table[s].parts));
     table[s].key = key;
 }
 
-static void digest_add_locked(const u64* parts, u64 key) {
-    if (digest_find_locked(parts) != ~0u)
-        return; // one key per description is enough
-    // Dropped slots count as used until a regrowth leaves them out (probes would never end otherwise).
-    if ((g_store.digest_used + 1) * 2 > g_store.digest_slots) {
-        u32 slots = g_store.digest_slots ? g_store.digest_slots : 1024;
-        while ((g_store.digest_count + 1) * 2 > slots / 2)
+// Whether this is a new description, even when allocation failed (still useful to append it to disk).
+static bool digest_add_locked(const u64* parts, u64 key) {
+    if (key == DIGEST_GONE)
+        return false;
+    u32 slot = ~0u;
+    if (digest_find_locked(parts, &slot) != ~0u)
+        return false; // one key per description is enough
+    // Reusing a dropped slot doesn't increase occupancy. Otherwise rebuild at half occupancy;
+    // if many slots were dropped, clean the table without doubling it.
+    if (slot == ~0u || (!g_store.digests[slot].key && g_store.digest_used == g_store.digest_slots / 2)) {
+        u32 slots = g_store.digest_slots;
+        if (!slots)
+            slots = 1024;
+        else if (g_store.digest_count + 1 > slots / 4 + slots / 8)
             slots *= 2;
         DigestEntry* table = (DigestEntry*)calloc(slots, sizeof(DigestEntry));
         if (!table)
-            return; // the index only saves compiles
+            return true;
         for (u32 i = 0; i < g_store.digest_slots; i++)
             if (g_store.digests[i].key && g_store.digests[i].key != DIGEST_GONE)
                 digest_insert(table, slots, g_store.digests[i].parts, g_store.digests[i].key);
         free(g_store.digests);
         g_store.digests = table;
         g_store.digest_slots = slots;
-        g_store.digest_used = g_store.digest_count;
+        g_store.digest_used = g_store.digest_count + 1;
+        digest_insert(table, slots, parts, key);
+    } else {
+        DigestEntry& entry = g_store.digests[slot];
+        g_store.digest_used += entry.key == 0;
+        memcpy(entry.parts, parts, sizeof(entry.parts));
+        entry.key = key;
     }
-    digest_insert(g_store.digests, g_store.digest_slots, parts, key);
     g_store.digest_count++;
-    g_store.digest_used++;
+    return true;
 }
 
 // Drops are rare (blobs the driver refused): a pass over the table finds the key.
 static void digest_remove_key_locked(u64 key) {
+    if (key == DIGEST_GONE)
+        return;
     for (u32 i = 0; i < g_store.digest_slots; i++) {
         if (g_store.digests[i].key == key) {
             g_store.digests[i].key = DIGEST_GONE;
@@ -273,10 +302,9 @@ static u64 digest_find(const u64* parts) {
     return key;
 }
 
-// The index lives in one file beside the blobs, a record appended per pipeline kept (by this process and
-// by warm-up helpers alike), so opening the store reads one small file instead of every blob's header
-// (thousands of files: tens of seconds on a cold disk). Records of dropped or replaced files are harmless:
-// a blob's own header is checked against the description before it is used.
+// The index lives in one file beside the blobs. This process and the warm-up helpers append newly
+// seen descriptions, so opening the store reads one file instead of every blob's header. Records of
+// dropped or replaced files are harmless: the blob's own header is checked before it is used.
 struct DigestRecord {
     u64 key;
     u64 parts[PIPELINE_DIGEST_PARTS];
@@ -294,6 +322,8 @@ static void index_path(wchar_t* out) {
 
 // Caller holds g_store.lock exclusively (opening the store).
 static void read_index_locked() {
+    if (!g_store.key_count)
+        return;
     wchar_t path[MAX_PATH];
     index_path(path);
     HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -305,28 +335,40 @@ static void read_index_locked() {
     while (ReadFile(f, records, sizeof(records), &got, nullptr) && got >= sizeof(DigestRecord)) {
         for (u32 i = 0; i < got / sizeof(DigestRecord); i++) {
             const DigestRecord& r = records[i];
-            if (r.key && r.key != DIGEST_GONE && r.check == digest_record_check(r) && keys_has(r.key))
+            // The append log can outlive many of its blobs. Don't checksum records we won't use.
+            if (r.key && r.key != DIGEST_GONE && keys_has(r.key) && r.check == digest_record_check(r))
                 digest_add_locked(r.parts, r.key);
         }
     }
     CloseHandle(f);
 }
 
+// Reuse the append handle across writes. Separate from the in-memory store lock so appending
+// doesn't stall readers or makers.
+static SRWLOCK g_index_append_lock = SRWLOCK_INIT;
+static HANDLE g_index_append = INVALID_HANDLE_VALUE;
+
 static void append_index(u64 key, const u64* parts) {
     DigestRecord r;
     r.key = key;
     memcpy(r.parts, parts, sizeof(r.parts));
     r.check = digest_record_check(r);
-    wchar_t path[MAX_PATH];
-    index_path(path);
-    // Appending: each write lands whole at the end, whichever process makes it.
-    HANDLE f = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (f == INVALID_HANDLE_VALUE)
-        return;
+    AcquireSRWLockExclusive(&g_index_append_lock);
+    if (g_index_append == INVALID_HANDLE_VALUE) {
+        wchar_t path[MAX_PATH];
+        index_path(path);
+        // Append-only: each record lands whole at the end, whichever process makes it.
+        g_index_append = CreateFileW(path, FILE_APPEND_DATA,
+                                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                     nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    }
     DWORD written = 0;
-    WriteFile(f, &r, sizeof(r), &written, nullptr);
-    CloseHandle(f);
+    if (g_index_append != INVALID_HANDLE_VALUE &&
+        (!WriteFile(g_index_append, &r, sizeof(r), &written, nullptr) || written != sizeof(r))) {
+        CloseHandle(g_index_append);
+        g_index_append = INVALID_HANDLE_VALUE;
+    }
+    ReleaseSRWLockExclusive(&g_index_append_lock);
 }
 
 void pipeline_store_open(u64 driver) {
@@ -409,6 +451,12 @@ static void live_pso_reset();
 static void drain_writer();
 void pipeline_store_close() {
     drain_writer(); // before freeing the index or changing the folder
+    AcquireSRWLockExclusive(&g_index_append_lock);
+    if (g_index_append != INVALID_HANDLE_VALUE) {
+        CloseHandle(g_index_append);
+        g_index_append = INVALID_HANDLE_VALUE;
+    }
+    ReleaseSRWLockExclusive(&g_index_append_lock);
     AcquireSRWLockExclusive(&g_store.lock);
     g_store.open = false;
     free(g_store.keys);
@@ -450,18 +498,17 @@ bool pipeline_store_read_digest(u64 key, u64 out_parts[PIPELINE_DIGEST_PARTS]) {
                            FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
     if (f == INVALID_HANDLE_VALUE)
         return false;
-    u8 buf[sizeof(StoreHeader) + PIPELINE_DIGEST_PARTS * sizeof(u64)];
+    StorePrefix prefix;
     DWORD read = 0;
-    bool ok = ReadFile(f, buf, sizeof(buf), &read, nullptr) && read == sizeof(buf);
+    bool ok = ReadFile(f, &prefix, sizeof(prefix), &read, nullptr) && read == sizeof(prefix);
     CloseHandle(f);
     if (!ok)
         return false;
-    StoreHeader h;
-    memcpy(&h, buf, sizeof(h));
+    const StoreHeader& h = prefix.header;
     if (h.magic != STORE_MAGIC || h.format != STORE_FORMAT || h.driver != driver || h.key != key ||
         !h.blob_size || h.part_count != PIPELINE_DIGEST_PARTS)
         return false;
-    memcpy(out_parts, buf + sizeof(h), PIPELINE_DIGEST_PARTS * sizeof(u64));
+    memcpy(out_parts, prefix.parts, sizeof(prefix.parts));
     return true;
 }
 
@@ -505,9 +552,9 @@ void pipeline_store_usage(u32* count, u64* bytes) {
     ReleaseSRWLockShared(&g_store.lock);
 }
 
-// The blob kept for `key` (malloc'ed; nullptr if none or damaged, which is then deleted), and the digest
-// it was made from (`parts`, PIPELINE_DIGEST_PARTS; *has_parts false for files without one).
-static u8* load(u64 key, u32* size, u64* parts, bool* has_parts) {
+// Read the file kept for `key` (malloc'ed; nullptr if none or damaged, which is then deleted).
+// `cached` borrows the blob from the file so even a large blob needs no copy or second allocation.
+static u8* load(u64 key, D3D12_CACHED_PIPELINE_STATE* cached, u64* parts, bool* has_parts) {
     wchar_t path[MAX_PATH];
     blob_path(path, key, L".pso");
     HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
@@ -543,8 +590,7 @@ static u8* load(u64 key, u32* size, u64* parts, bool* has_parts) {
     *has_parts = parts_size != 0;
     if (parts_size)
         memcpy(parts, file + sizeof(h), parts_size);
-    memmove(file, file + sizeof(h) + parts_size, blob);
-    *size = blob;
+    *cached = {file + sizeof(h) + parts_size, blob};
     return file;
 }
 
@@ -602,14 +648,15 @@ static void keep(u64 key, const PipelineDigest& digest, ID3D12PipelineState* pso
     if (FAILED(pso->GetCachedBlob(&blob)) || !blob)
         return;
     usize blob_size = blob->GetBufferSize();
-    if (!blob_size || blob_size + sizeof(StoreHeader) > STORE_MAX_FILE) {
+    if (!blob_size || blob_size > STORE_MAX_FILE - sizeof(StorePrefix)) {
         blob->Release();
         return;
     }
     u64 checksum = pipeline_digest_bytes(blob->GetBufferPointer(), blob_size,
                                          pipeline_digest_hash(digest.parts, sizeof(digest.parts)));
-    StoreHeader h = {STORE_MAGIC,    STORE_FORMAT,          g_store.driver, key,
-                     (u32)blob_size, PIPELINE_DIGEST_PARTS, checksum};
+    StorePrefix prefix = {{STORE_MAGIC, STORE_FORMAT, g_store.driver, key,
+                           (u32)blob_size, PIPELINE_DIGEST_PARTS, checksum}};
+    memcpy(prefix.parts, digest.parts, sizeof(prefix.parts));
     // Written whole under a name of this thread's, then renamed: readers (other processes too) see the
     // old file or the new one, never a part.
     wchar_t temp[MAX_PATH], path[MAX_PATH], suffix[40];
@@ -620,10 +667,7 @@ static void keep(u64 key, const PipelineDigest& digest, ID3D12PipelineState* pso
     HANDLE f = CreateFileW(temp, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f != INVALID_HANDLE_VALUE) {
         DWORD written = 0, more = 0;
-        DWORD parts = 0;
-        ok = WriteFile(f, &h, sizeof(h), &written, nullptr) && written == sizeof(h) &&
-             WriteFile(f, digest.parts, sizeof(digest.parts), &parts, nullptr) &&
-             parts == sizeof(digest.parts) &&
+        ok = WriteFile(f, &prefix, sizeof(prefix), &written, nullptr) && written == sizeof(prefix) &&
              WriteFile(f, blob->GetBufferPointer(), (DWORD)blob_size, &more, nullptr) && more == blob_size;
         CloseHandle(f);
         ok = ok && MoveFileExW(temp, path, MOVEFILE_REPLACE_EXISTING);
@@ -639,10 +683,9 @@ static void keep(u64 key, const PipelineDigest& digest, ID3D12PipelineState* pso
     }
     AcquireSRWLockExclusive(&g_store.lock);
     if (!keys_has(key))
-        g_store.bytes += sizeof(h) + sizeof(digest.parts) + blob_size;
+        g_store.bytes += sizeof(prefix) + blob_size;
     keys_add(key);
-    bool new_description = digest_find_locked(digest.parts) == ~0u;
-    digest_add_locked(digest.parts, key);
+    bool new_description = digest_add_locked(digest.parts, key);
     ReleaseSRWLockExclusive(&g_store.lock);
     if (new_description)
         append_index(key, digest.parts);
@@ -1131,21 +1174,20 @@ static HRESULT make_uncached(u64 key, const PipelineDigest& digest,
     };
     bool use = key && pipeline_store_has(key);
     if (use) {
-        u32 size = 0;
+        D3D12_CACHED_PIPELINE_STATE cached;
         u64 parts[PIPELINE_DIGEST_PARTS];
         bool has_parts = false;
-        u8* blob = load(key, &size, parts, &has_parts);
-        if (blob && has_parts && memcmp(parts, digest.parts, sizeof(parts)) != 0) {
+        u8* file = load(key, &cached, parts, &has_parts);
+        if (file && has_parts && memcmp(parts, digest.parts, sizeof(parts)) != 0) {
             // Not the driver's to refuse: kept anew below, for this description.
             report_other_description(key, parts, digest);
-            free(blob);
-            blob = nullptr;
+            free(file);
+            file = nullptr;
             *origin = PIPELINE_REFUSED;
         }
-        if (blob) {
-            D3D12_CACHED_PIPELINE_STATE cached = {blob, size};
+        if (file) {
             HRESULT hr = make(cached, PROF_PSO_DRIVER_BLOB);
-            free(blob);
+            free(file);
             if (SUCCEEDED(hr)) {
                 *origin = PIPELINE_FROM_STORE;
                 return hr;
@@ -1173,14 +1215,13 @@ static HRESULT make_uncached(u64 key, const PipelineDigest& digest,
     if (g_store.open) {
         u64 other = digest_find(digest.parts);
         if (other && other != key) {
-            u32 size2 = 0;
-            u64 parts2[PIPELINE_DIGEST_PARTS];
-            bool has2 = false;
-            u8* blob2 = load(other, &size2, parts2, &has2);
-            if (blob2 && has2 && memcmp(parts2, digest.parts, sizeof(parts2)) == 0) {
-                D3D12_CACHED_PIPELINE_STATE cached = {blob2, size2};
+            D3D12_CACHED_PIPELINE_STATE cached;
+            u64 parts[PIPELINE_DIGEST_PARTS];
+            bool has_parts = false;
+            u8* file = load(other, &cached, parts, &has_parts);
+            if (file && has_parts && memcmp(parts, digest.parts, sizeof(parts)) == 0) {
                 HRESULT hr2 = make(cached, PROF_PSO_DRIVER_ALIAS);
-                free(blob2);
+                free(file);
                 if (SUCCEEDED(hr2)) {
                     *origin = PIPELINE_FROM_STORE;
                     return hr2;
@@ -1194,8 +1235,8 @@ static HRESULT make_uncached(u64 key, const PipelineDigest& digest,
                 LOG_W_ONCE("gpu",
                            "pipeline store: kept pipeline %016llx refused for %016llx too; compiled again",
                            (unsigned long long)other, (unsigned long long)key);
-            } else if (blob2) {
-                free(blob2);
+            } else {
+                free(file);
             }
         }
     }
@@ -1235,22 +1276,31 @@ HRESULT pipeline_store_make(u64 key, const PipelineDigest& digest,
 ReplayResult pipeline_store_prefetch(u64 key, const PipelineDigest& digest,
                                      HRESULT (*create)(void*, const D3D12_CACHED_PIPELINE_STATE&, ID3D12PipelineState**),
                                      void* context, u32 driver_ms) {
+    // An already live object needs no disk proof. Do not consume a pending replay on this path.
+    AcquireSRWLockShared(&g_live_lock);
+    ID3D12PipelineState* live = live_pso_find_locked(digest.parts, true);
+    ReleaseSRWLockShared(&g_live_lock);
+    if (live) {
+        live->Release();
+        return ReplayResult::Ready;
+    }
     // Same exact-description alias lookup as demand. An index entry alone is not evidence:
-    // revalidate the file, checksum and every digest part before calling the driver.
-    u32 size = 0;
+    // revalidate the file, checksum and every digest part before calling the driver, without
+    // making demand wait for a speculative build until it has a usable blob.
+    D3D12_CACHED_PIPELINE_STATE cached;
     auto verified = [&](u64 candidate) -> u8* {
         u64 parts[PIPELINE_DIGEST_PARTS];
         bool has_parts = false;
-        u8* blob = load(candidate, &size, parts, &has_parts);
-        if (blob && has_parts && !memcmp(parts, digest.parts, sizeof(parts)))
-            return blob;
-        free(blob);
+        u8* file = load(candidate, &cached, parts, &has_parts);
+        if (file && has_parts && !memcmp(parts, digest.parts, sizeof(parts)))
+            return file;
+        free(file);
         return nullptr;
     };
-    u8* blob = pipeline_store_has(key) ? verified(key) : nullptr;
-    if (!blob) {
+    u8* file = pipeline_store_has(key) ? verified(key) : nullptr;
+    if (!file) {
         u64 other = digest_find(digest.parts);
-        if (!other || other == key || !(blob = verified(other)))
+        if (!other || other == key || !(file = verified(other)))
             return ReplayResult::Unavailable;
     }
     PipelineBuild build;
@@ -1259,7 +1309,7 @@ ReplayResult pipeline_store_prefetch(u64 key, const PipelineDigest& digest,
     HRESULT hr = pso || build.parts ? S_OK : S_FALSE;
     if (build.parts) {
         u64 start = prof_now_qpc();
-        hr = create(context, {blob, size}, &pso);
+        hr = create(context, cached, &pso);
         u64 us = prof_qpc_to_us(prof_now_qpc() - start);
         u32 ms = (u32)(us / 1000);
         bool published = pipeline_build_end(&build, key, hr == S_OK ? pso : nullptr, true,
@@ -1272,7 +1322,7 @@ ReplayResult pipeline_store_prefetch(u64 key, const PipelineDigest& digest,
         if (FAILED(hr) && hr != E_OUTOFMEMORY)
             LOG_W_ONCE("gpu", "pipeline prefetch refused (0x%08lx); demand will build normally", (unsigned long)hr);
     }
-    free(blob);
+    free(file);
     if (pso)
         pso->Release();
     if (hr == E_OUTOFMEMORY)
