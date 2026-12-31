@@ -615,7 +615,7 @@ static bool build(Paths& p, const char* what, const u32* code, u32 size, const S
         return false;
     }
     b->dxc = dxc_compile(p, what, b->hlsl_out.hlsl.data, b->hlsl_out.hlsl.length,
-                         info.stage == SHADER_VERTEX ? L"vs_6_6" : L"ps_6_6");
+                         info.stage == SHADER_VERTEX ? L"vs_6_6" : p.target.helper_lane_waves ? L"ps_6_7" : L"ps_6_6");
     if (!b->dxc)
         return false;
     if (!build_ours(p, what, code, size, info, b))
@@ -1015,6 +1015,20 @@ static void test_pair3(Paths& p, Built& vs1) {
         d.constant_count = 12;
         d.targets = 1;
         draw_pairs(p, "vs1 + ps4", vs1_info, vs1, ps4, d);
+        // Compare the two-step WQM reduction with the HLSL expansion including helper lanes.
+        D3D12_FEATURE_DATA_SHADER_MODEL sm = {D3D_SHADER_MODEL_6_7};
+        if (SUCCEEDED(p.gpu.device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm))) &&
+            sm.HighestShaderModel >= D3D_SHADER_MODEL_6_7) {
+            Built helpers{};
+            p.target.helper_lane_waves = true;
+            bool built = build(p, "ps4_helpers", k_ps4, sizeof(k_ps4), pixel_info(PS_IN_PERSP_CENTER, 64),
+                               &helpers);
+            CHECK(built);
+            if (built)
+                draw_pairs(p, "vs1 + ps4 helpers", vs1_info, vs1, helpers, d);
+            built_release(helpers);
+            p.target.helper_lane_waves = false;
+        }
     }
     ok = build(p, "ps8", k_ps8, sizeof(k_ps8), pixel_info(PS_IN_PERSP_CENTER | PS_IN_POS_X | PS_IN_POS_Y, 64),
                &ps8) &&

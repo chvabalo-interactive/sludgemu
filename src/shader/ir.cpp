@@ -1681,6 +1681,16 @@ static IrVal simplify_binop(IrModule* m, IrBinOp op, IrVal a, IrVal b, bool crea
         if (op == IR_SUB || op == IR_XOR)
             return get_const(m, t, 0);
     }
+    // Nested EXEC masks: x & (x & y) and x & (x | y), and their duals.
+    if (!ca && !cb && (op == IR_AND || op == IR_OR)) {
+        for (u32 side = 0; side < 2; side++) {
+            IrVal x = side ? a : b, y = side ? b : a;
+            const Inst* inner = def_of(m, y);
+            if (inner && inner->opcode == IR_OP_BINOP && (inner->sub == IR_AND || inner->sub == IR_OR) &&
+                (m->operands[inner->args] == x || m->operands[inner->args + 1] == x))
+                return inner->sub == op ? y : x;
+        }
+    }
     if (!ca && !cb && (op == IR_AND || op == IR_OR || op == IR_XOR)) {
         // EXEC reconvergence often joins two complementary masks. This identity holds for
         // arbitrary bit patterns, not only for one-bit booleans or all-ones lane masks.
@@ -3222,6 +3232,15 @@ void ir_cbr(IrModule* m, IrVal cond, IrBlock if_true, IrBlock if_false) {
     emit_terminator(m, IR_OP_CBR, &cond, 1, targets, 2, nullptr);
 }
 
+// Successor zero is the default. Match case bits at the selector's width.
+static u32 switch_edge(IrType type, u64 value, const u32* cases, u32 count) {
+    u64 mask = type_mask(type);
+    for (u32 i = 0; i < count; i++)
+        if ((cases[i] & mask) == value)
+            return i + 1;
+    return 0;
+}
+
 void ir_switch(IrModule* m, IrVal value, IrBlock fallback, const u32* cases, const IrBlock* targets,
                u32 count) {
     if (!check_value(m, value, "switch"))
@@ -3232,15 +3251,8 @@ void ir_switch(IrModule* m, IrVal value, IrBlock fallback, const u32* cases, con
         return;
     }
     if (is_const(m, value)) {
-        u64 v = const_bits(m, value);
-        IrBlock target = fallback;
-        for (u32 i = 0; i < count; i++) {
-            if ((cases[i] & type_mask(ir_type(m, value))) == v) {
-                target = targets[i];
-                break;
-            }
-        }
-        ir_br(m, target);
+        u32 edge = switch_edge(ir_type(m, value), const_bits(m, value), cases, count);
+        ir_br(m, edge ? targets[edge - 1] : fallback);
         return;
     }
     // The successor list starts with the fallback. `work` is free scratch while building (only the
@@ -4168,17 +4180,27 @@ static bool fold_constant_branches(IrModule* m) {
         if (blk.removed || !blk.body.count)
             continue;
         Inst& t = m->insts[blk.body.last()];
-        if (t.opcode != IR_OP_CBR)
+        if (t.opcode != IR_OP_CBR && t.opcode != IR_OP_SWITCH)
             continue;
         IrVal c = resolve(m, m->operands[t.args]);
-        IrBlock a = m->operands[t.blocks], f = m->operands[t.blocks + 1];
-        if (!is_const(m, c) && a != f)
+        u32 edge = 0;
+        if (is_const(m, c)) {
+            u64 value = const_bits(m, c);
+            edge = t.opcode == IR_OP_CBR ? (value ? 0u : 1u)
+                                        : switch_edge(ir_type(m, c), value, m->operands.data + t.cases,
+                                                      t.block_count - 1);
+        } else if (t.opcode != IR_OP_CBR || m->operands[t.blocks] != m->operands[t.blocks + 1])
             continue;
-        bool take_true = a == f || const_bits(m, c) != 0;
-        IrBlock kept = take_true ? a : f, dropped = take_true ? f : a;
-        u32 entry = find_pred(m, dropped, b);
-        if (entry != ~0u)
-            remove_pred_entry(m, dropped, entry);
+        IrBlock kept = m->operands[t.blocks + edge];
+        // add_edge records one predecessor per edge, even for repeated switch targets.
+        for (u32 i = 0; i < t.block_count; i++) {
+            if (i == edge)
+                continue;
+            IrBlock dropped = m->operands[t.blocks + i];
+            u32 entry = find_pred(m, dropped, b);
+            if (entry != ~0u)
+                remove_pred_entry(m, dropped, entry);
+        }
         t.opcode = IR_OP_BR;
         t.arg_count = 0;
         m->operands[t.blocks] = kept;
@@ -4440,6 +4462,14 @@ static bool fold_constant_loop(IrModule* m, IrBlock h, u32& budget) {
             if (!read(m->operands[term.args], cond))
                 return false;
             which = cond ? 0u : 1u;
+        } else if (term.opcode == IR_OP_SWITCH) {
+            IrVal selector = m->operands[term.args];
+            u64 value;
+            if (term.block_count > budget || term.block_count > 512 - steps || !read(selector, value))
+                return false;
+            budget -= term.block_count;
+            steps += term.block_count;
+            which = switch_edge(ir_type(m, selector), value, m->operands.data + term.cases, term.block_count - 1);
         } else if (term.opcode != IR_OP_BR)
             return false;
         prev = b;
@@ -4694,6 +4724,10 @@ static void sweep_and_compact(IrModule* m) {
         Block& blk = m->blocks[b];
         for (u32 i = 0; i < blk.body.count; i++) {
             Inst& in = m->insts[blk.body[i]];
+            // Convergent calls must not be merged, moved or speculated. Unlike barriers,
+            // wave queries have no observable effect when their entire result is unused.
+            if (in.opcode == IR_OP_DXOP && dxil_is_wave_op(in.aux))
+                continue;
             if (!(in.flags & INST_DEAD) && has_side_effects(in)) {
                 in.flags |= INST_LIVE;
                 work.push(blk.body[i]);

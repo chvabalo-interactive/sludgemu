@@ -2820,13 +2820,6 @@ static void emit_prologue(IrTranslator& x) {
 
 // --- the module's description ------------------------------------------------------------------------
 
-static bool is_wave_op(u32 opcode) {
-    return (opcode >= DXOP_WaveIsFirstLane && opcode <= DXOP_QuadOp) || opcode == DXOP_WaveAllBitCount ||
-           opcode == DXOP_WavePrefixBitCount || opcode == DXOP_WaveMatch ||
-           opcode == DXOP_WaveMultiPrefixOp || opcode == DXOP_WaveMultiPrefixBitCount ||
-           opcode == DXOP_QuadVote;
-}
-
 // What module_flags needs to know about a handle value (a byte per value).
 enum : u8 {
     HANDLE_FROM_HEAP = 1, // createHandleFromHeap, or annotated from one
@@ -2921,7 +2914,7 @@ static bool module_flags(const IrModule* m, bool raw_buffers, u64* out, bool* re
                 }
                 break;
             default:
-                if (is_wave_op(in.aux))
+                if (dxil_is_wave_op(in.aux))
                     flags |= DXIL_FLAG_WAVE_OPS;
                 break;
             }

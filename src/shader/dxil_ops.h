@@ -64,5 +64,12 @@ IrType dxil_op_param_type(const DxilOpInfo* op, u32 param, IrType overload);
 IrType dxil_signature_type(char c, IrType overload);
 
 IrOpAttr dxil_op_ir_attr(const DxilOpInfo* op);
+
+// DXC's OP::IsDxilOpWave. These operations observe lane participation but do not modify it.
+inline bool dxil_is_wave_op(u32 opcode) {
+    return (opcode >= DXOP_WaveIsFirstLane && opcode <= DXOP_QuadOp) || opcode == DXOP_WaveAllBitCount ||
+           opcode == DXOP_WavePrefixBitCount ||
+           (opcode >= DXOP_WaveMatch && opcode <= DXOP_WaveMultiPrefixBitCount) || opcode == DXOP_QuadVote;
+}
 // The overload's suffix in the function name ("f32", "i1", ...); empty for IR_VOID.
 const char* dxil_overload_suffix(IrType overload);

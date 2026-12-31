@@ -266,13 +266,6 @@ static u64 type_flags(IrType t) {
     }
 }
 
-// Wave and quad operations (DXC's OP::IsDxilOpWave): they make a module need wave intrinsics.
-static bool is_wave_op(u32 opcode) {
-    return (opcode >= DXOP_WaveIsFirstLane && opcode <= DXOP_QuadOp) || opcode == DXOP_WaveAllBitCount ||
-           opcode == DXOP_WavePrefixBitCount ||
-           (opcode >= DXOP_WaveMatch && opcode <= DXOP_WaveMultiPrefixBitCount) || opcode == DXOP_QuadVote;
-}
-
 // Ops that take implicit derivatives (DXC's OP::IsDxilOpGradient): mesh and amplification shaders that
 // use them need their own feature flag.
 static bool is_gradient_op(u32 opcode) {
@@ -352,7 +345,7 @@ static void collect_flags(DxilLowering* l, const IrModule* ir, const IrInstView&
             f |= DXIL_FLAG_DOUBLE_EXTENSIONS;
     }
     if (in.opcode == IR_OP_DXOP) {
-        if (is_wave_op(in.aux))
+        if (dxil_is_wave_op(in.aux))
             f |= DXIL_FLAG_WAVE_OPS;
         if (l->mesh_or_amplification && is_gradient_op(in.aux))
             f |= DXIL_FLAG_DERIVATIVES_IN_MESH;

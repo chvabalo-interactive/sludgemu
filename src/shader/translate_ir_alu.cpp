@@ -534,16 +534,19 @@ static bool emit_scalar_op(IrTranslator& x, const RdnaInst& in) {
     }
     case OP_S_WQM_B32:
     case OP_S_WQM_B64: {
+        // Reduce each row and then combine the two rows. Both shuffles execute in the
+        // original quad, with the same four input lanes as X | Y | diagonal | self.
+        auto quad_any = [&](IrVal mask) {
+            IrVal q = x.bool32(x.nonzero(mask));
+            IrVal row = x.bor(q, x.dx(DXOP_QuadOp, IR_I32, q, x.k(0)));
+            return x.mask_of(x.nonzero(x.bor(row, x.dx(DXOP_QuadOp, IR_I32, row, x.k(1)))));
+        };
         if (native_wave64(t)) {
             if (in.op == OP_S_WQM_B32) {
                 translator_fail(t, "s_wqm_b32 in a wave64 program at 0x%x", in.offset);
                 return false;
             }
-            IrVal q = x.bool32(x.ne(ti_mask_operand64(x, in, 0), x.k(0)));
-            IrVal across =
-                x.bor(x.bor(x.dx(DXOP_QuadOp, IR_I32, q, x.k(0)), x.dx(DXOP_QuadOp, IR_I32, q, x.k(1))),
-                      x.dx(DXOP_QuadOp, IR_I32, q, x.k(2)));
-            IrVal res = x.mask_of(x.nonzero(x.bor(q, across)));
+            IrVal res = quad_any(ti_mask_operand64(x, in, 0));
             ti_write_mask64(x, d, res);
             set_mask_scc(x, res, IR_NONE);
             return true;
@@ -558,13 +561,8 @@ static bool emit_scalar_op(IrTranslator& x, const RdnaInst& in) {
                 // the same active quad. Do not fold different operand halves or
                 // reuse a cross-lane result across separate guest instructions.
                 result = first_result;
-            } else {
-                IrVal q = x.bool32(x.ne(mask, x.k(0)));
-                IrVal across =
-                    x.bor(x.bor(x.dx(DXOP_QuadOp, IR_I32, q, x.k(0)), x.dx(DXOP_QuadOp, IR_I32, q, x.k(1))),
-                          x.dx(DXOP_QuadOp, IR_I32, q, x.k(2)));
-                result = x.mask_of(x.nonzero(x.bor(q, across)));
-            }
+            } else
+                result = quad_any(mask);
             if (!i) {
                 first_mask = mask;
                 first_result = result;

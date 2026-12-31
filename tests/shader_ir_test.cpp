@@ -1,6 +1,7 @@
 // Shader IR: folding, SSA construction, value numbering, dead code removal, the verifier, dumps, a
 // randomized check that optimized programs compute what their source does, and build/optimize speed.
 
+#include <initializer_list>
 #include <math.h>
 #include <string.h>
 #include <windows.h>
@@ -445,7 +446,7 @@ static void test_numbering_and_dce() {
     ir_binop(m, IR_SHL, x, i32c(3)); // unused: removed
     ir_load(m, out, i32c(2));        // unused readonly: removed
     IrVal ballot_arg = ir_icmp(m, IR_ICMP_EQ, x, i32c(1));
-    ir_dxop(m, DXOP_WaveActiveBallot, IR_VOID, &ballot_arg, 1); // unused, but wave ops stay
+    ir_dxop(m, DXOP_WaveActiveBallot, IR_VOID, &ballot_arg, 1); // unused, unlike the barrier below
     ir_br(m, join);
     ir_set_block(m, else_b);
     IrVal s2 = ir_binop(m, IR_ADD, x, i32c(9));
@@ -464,23 +465,21 @@ static void test_numbering_and_dce() {
     dump_equals(m,
                 "@lds0 = groupshared [8 x i32]\n"
                 "block0:\n"
-                "  %10 = call i32 @dx.op.threadId.i32(i32 93, i32 0)\n"
-                "  %11 = mul i32 %10, 5\n"
-                "  %12 = icmp ugt i32 %10, 3\n"
-                "  br i1 %12, block1, block2\n"
+                "  %9 = call i32 @dx.op.threadId.i32(i32 93, i32 0)\n"
+                "  %10 = mul i32 %9, 5\n"
+                "  %11 = icmp ugt i32 %9, 3\n"
+                "  br i1 %11, block1, block2\n"
                 "block1:  ; preds = block0\n"
-                "  %13 = add i32 %10, 9\n"
-                "  %14 = xor i32 %11, %13\n"
-                "  store i32 %14, @lds0[1]\n"
-                "  %15 = icmp eq i32 %10, 1\n"
-                "  %16 = call %dx.types.fouri32 @dx.op.waveActiveBallot(i32 116, i1 %15)\n"
+                "  %12 = add i32 %9, 9\n"
+                "  %13 = xor i32 %10, %12\n"
+                "  store i32 %13, @lds0[1]\n"
                 "  br block3\n"
                 "block2:  ; preds = block0\n"
-                "  %17 = add i32 %10, 9\n"
-                "  store i32 %17, @lds0[2]\n"
+                "  %14 = add i32 %9, 9\n"
+                "  store i32 %14, @lds0[2]\n"
                 "  br block3\n"
                 "block3:  ; preds = block1, block2\n"
-                "  store i32 %11, @lds0[3]\n"
+                "  store i32 %10, @lds0[3]\n"
                 "  call void @dx.op.barrier(i32 80, i32 9)\n"
                 "  ret void\n",
                 "numbering");
@@ -1657,6 +1656,47 @@ static void interp_program(IrModule* m, InterpState& st, const u32 inputs[3]) {
 static RefState g_ref;
 static InterpState g_interp;
 
+// The switch is emitted before its selector's incomplete phi is resolved. Two cases
+// share the default target, so folding must drop exactly one predecessor per lost edge.
+static void test_late_switch() {
+    IrModule* m = g_m;
+    for (u32 selector : {2u, 3u, 4u}) {
+        begin(m);
+        IrArray mem = ir_array(m, IR_ARRAY_LOCAL, 4);
+        IrVar key = ir_var(m, IR_I32);
+        ir_var_write(m, key, i32c(selector));
+        IrBlock dispatch = ir_block(m), other = ir_block(m), hit = ir_block(m);
+        IrVar result = ir_var(m, IR_I32);
+        ir_var_write(m, result, i32c(33));
+        ir_cbr(m, ir_icmp(m, IR_ICMP_EQ, thread_id(m, 0), i32c(0)), dispatch, other);
+        ir_set_block(m, dispatch);
+        ir_var_write(m, result, i32c(22));
+        u32 cases[] = {1, 2, 3};
+        IrBlock targets[] = {other, hit, other};
+        ir_switch(m, ir_var_read(m, key), other, cases, targets, 3);
+        ir_seal(m, dispatch);
+        for (IrBlock arm : {other, hit}) {
+            ir_seal(m, arm);
+            ir_set_block(m, arm);
+            ir_store(m, mem, i32c(0), arm == hit ? i32c(11) : ir_var_read(m, result));
+            ir_ret(m);
+        }
+        ir_optimize(m);
+        CHECK(verifies(m) && !count_opcode(m, IR_OP_SWITCH));
+        for (u32 b = 0; b < ir_block_count(m); ++b) {
+            IrInstView first = ir_inst(m, b, 0);
+            if (first.opcode == IR_OP_PHI)
+                CHECK(first.block_count == 2 && first.blocks[0] != first.blocks[1]);
+        }
+        for (u32 input : {0u, 1u}) {
+            u32 inputs[3] = {input};
+            interp_program(m, g_interp, inputs);
+            CHECK(!g_interp.failed && g_interp.store_count == 1 &&
+                  g_interp.stores[0][1] == (input ? 33u : selector == 2 ? 11u : 22u));
+        }
+    }
+}
+
 // Control flow cleanup in ir_optimize: guards on one condition in a row (lane-masked writes) become one
 // region, branches on conditions numbering folds become plain ones, and chains of blocks merge.
 static void test_cfg_cleanup() {
@@ -2493,7 +2533,7 @@ static void test_private_lds() {
 // stores. A dynamic bound, dynamic live-in, unbounded cycle or traversal exceeding
 // the compile-time budget is never grounds to erase a loop or its runtime watchdog.
 static void test_exact_short_loop_folding() {
-    enum { EARLY, UNVISITED, STORES, DYNAMIC_BOUND, DYNAMIC_PHI, OVER_BUDGET, MULTI_ENTRY };
+    enum { EARLY, UNVISITED, SWITCH_EXIT, STORES, DYNAMIC_BOUND, DYNAMIC_PHI, OVER_BUDGET, MULTI_ENTRY };
     IrModule* m = g_m;
     for (u32 kind = EARLY; kind <= MULTI_ENTRY; ++kind) {
         begin(m);
@@ -2519,7 +2559,11 @@ static void test_exact_short_loop_folding() {
         } else
             ir_br(m, head);
         ir_set_block(m, head);
-        ir_cbr(m, ir_icmp(m, IR_ICMP_EQ, ir_var_read(m, counter), stop), done, body);
+        if (kind == SWITCH_EXIT) {
+            u32 exit_case = 1;
+            ir_switch(m, ir_var_read(m, counter), body, &exit_case, &done, 1);
+        } else
+            ir_cbr(m, ir_icmp(m, IR_ICMP_EQ, ir_var_read(m, counter), stop), done, body);
         ir_seal(m, body);
         ir_set_block(m, body);
         IrVal i = ir_var_read(m, counter), av = ir_var_read(m, a), bv = ir_var_read(m, b);
@@ -2549,7 +2593,8 @@ static void test_exact_short_loop_folding() {
             if (phase) {
                 ir_optimize(m);
                 CHECK(verifies(m));
-                CHECK((count_opcode(m, IR_OP_PHI) == 0) == (kind == EARLY || kind == UNVISITED));
+                CHECK((count_opcode(m, IR_OP_PHI) == 0) ==
+                      (kind == EARLY || kind == UNVISITED || kind == SWITCH_EXIT));
             }
             const u32 inputs_to_try[] = {0, 1, 4, 11};
             for (u32 input : inputs_to_try) {
@@ -2768,6 +2813,7 @@ void test_shader_ir() {
     test_raw_load_bits();
     test_float_choice_bits();
     test_random_programs();
+    test_late_switch();
     test_cfg_cleanup();
     test_loop_invariants();
     test_exact_short_loop_folding();
