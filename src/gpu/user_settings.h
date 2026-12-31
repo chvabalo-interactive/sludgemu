@@ -9,6 +9,8 @@ inline constexpr unsigned output_heights[] = {0, 720, 900, 1080, 1440, 2160};
 struct UserSettings {
     float opacity = 0.92f, scale = 1.0f;
     bool graph = true, memory = true, streaming = true;
+    // Optional extra HUD rows. Legacy preferences keep the compact layout.
+    bool hud_frame_details = false, hud_memory_details = false, hud_storage_details = false;
     bool fullscreen = false, dlss = true, no_warm_pipelines = false;
     unsigned output_height = 0;
     bool vsync = true;

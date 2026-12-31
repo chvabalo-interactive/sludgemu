@@ -146,7 +146,8 @@ struct OverlayState {
     bool settings_dirty;      // an edit awaits its debounced save
     bool save_failed;         // last save attempt failed (shown in the panel footer)
     double saved_at;          // ImGui time of the last successful save (for the "Saved" cue)
-    int category;             // selected sidebar page
+    int category;             // visible settings section or Achievements
+    int settings_category;    // restore last subsection after leaving Achievements
     int last_category;        // page the content scroll position belongs to
 
     OverlayFrames frames;
@@ -520,10 +521,27 @@ static void help_tooltip(const char* text) {
     }
 }
 
+static void push_panel_font(ImFont* font, float design_pixels) {
+    ImGui::PushFont(font ? font : ImGui::GetFont(), OVERLAY_FONT_PIXELS * design_pixels / OVERLAY_FONT_BASE_PX);
+}
+
 static void section(const char* title) {
-    ImGui::Spacing();
-    ImGui::PushStyleColor(ImGuiCol_Text, rgba(palette.accent));
-    ImGui::SeparatorText(title);
+    ImGui::Dummy(ImVec2(0, ui(4)));
+    push_panel_font(g_overlay.font_semibold, 14.0f);
+    ImGui::TextColored(rgba(palette.sub), "%s", title);
+    ImGui::PopFont();
+    ImGui::Separator();
+}
+
+static void page_heading(const char* title) {
+    push_panel_font(g_overlay.font_semibold, 23.0f);
+    ImGui::TextUnformatted(title);
+    ImGui::PopFont();
+}
+
+static void note(const char* text) {
+    ImGui::PushStyleColor(ImGuiCol_Text, rgba(palette.muted));
+    ImGui::TextWrapped("%s", text);
     ImGui::PopStyleColor();
 }
 
@@ -561,19 +579,22 @@ static void status_line(const char* text, u32 color) {
 }
 
 static bool row_check(const char* label, const char* help, bool* value) {
-    const f32 width = ImGui::GetContentRegionAvail().x;
-    const f32 height = ImGui::GetFrameHeight();
+    const f32 width = ImGui::GetContentRegionAvail().x, height = ImGui::GetFrameHeight();
     ImVec2 p = ImGui::GetCursorScreenPos();
     bool changed = ImGui::InvisibleButton(label, ImVec2(width, height));
     if (changed)
         *value = !*value;
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const float x = p.x + width, y = p.y + height * 0.5f;
-    dl->AddText(ImVec2(p.x, y - ImGui::GetTextLineHeight() * 0.5f),
-                rgba32(ImGui::IsItemHovered() ? palette.accent : palette.fg), label);
-    dl->AddRectFilled(ImVec2(x - ui(36), y - ui(10)), ImVec2(x, y + ui(10)),
-                      rgba32(*value ? palette.accent : palette.hover), ui(10));
-    dl->AddCircleFilled(ImVec2(x - ui(*value ? 10 : 26), y), ui(7),
+    if (ImGui::IsItemHovered())
+        dl->AddRectFilled(ImVec2(p.x - ui(5), p.y), ImVec2(x + ui(5), p.y + height),
+                          rgba32(palette.hover, 0.45f), ui(6));
+    dl->AddText(ImVec2(p.x, y - ImGui::GetTextLineHeight() * 0.5f), rgba32(palette.fg), label);
+    const ImVec2 lo(x - ui(40), y - ui(11)), hi(x, y + ui(11));
+    dl->AddRectFilled(lo, hi, rgba32(*value ? palette.accent : palette.secondary), ui(11));
+    if (!*value)
+        dl->AddRect(lo, hi, rgba32(palette.input), ui(11));
+    dl->AddCircleFilled(ImVec2(x - ui(*value ? 11 : 29), y), ui(7.5f),
                         rgba32(*value ? palette.ink : palette.fg));
     help_tooltip(help);
     return changed;
@@ -587,7 +608,7 @@ static int row_choice(const char* label, const char* help, const char* const (&i
     help_tooltip(help);
     ImGui::SameLine();
     float avail = ImGui::GetContentRegionAvail().x;
-    float width = fminf(ui(240), avail);
+    float width = fminf(ui(196), avail);
     ImGui::SetCursorPosX(ImGui::GetCursorPosX() + avail - width);
     ImGui::PushID(label);
     ImGui::SetNextItemWidth(width);
@@ -616,10 +637,26 @@ static void row_slider(const char* label, const char* help, float* value, float 
     snprintf(percent, sizeof(percent), "%.0f%%", *value * 100.0);
     same_line_right(percent, palette.accent);
     ImGui::PushID(label);
+    // Preserve native slider input while using a slim visual track.
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0, ui(2)));
+    ImGui::PushStyleVar(ImGuiStyleVar_GrabMinSize, ui(14));
+    ImGui::PushStyleVar(ImGuiStyleVar_GrabRounding, ui(7));
+    ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(0, 0, 0, 0));
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    float width = ImGui::GetContentRegionAvail().x, y = p.y + ImGui::GetFrameHeight() * 0.5f;
+    float x0 = p.x + ui(9), x1 = p.x + width - ui(9);
+    float t = fmaxf(0.0f, fminf(1.0f, (*value - lo) / (hi - lo)));
+    auto* dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(ImVec2(x0, y - ui(2)), ImVec2(x1, y + ui(2)), rgba32(palette.secondary), ui(2));
+    dl->AddRectFilled(ImVec2(x0, y - ui(2)), ImVec2(x0 + (x1 - x0) * t, y + ui(2)), rgba32(palette.accent), ui(2));
     ImGui::SetNextItemWidth(-FLT_MIN);
     if (ImGui::SliderFloat("##value", value, lo, hi, "", ImGuiSliderFlags_NoInput))
         g_overlay.settings_dirty = true;
     help_tooltip(help);
+    ImGui::PopStyleColor(3);
+    ImGui::PopStyleVar(3);
     ImGui::PopID();
 }
 
@@ -673,6 +710,20 @@ static void build_hud() {
     f32 fps = overlay_frames_fps(&g->frames, g->frames.last_us, 1000000);
     f32 avg_ms = fps > 0.0f ? 1000.0f / fps : 0.0f;
 
+    // For the expanded HUD only, fit optional rows even on a short handheld display.
+    // The published compact HUD uses its exact original metrics, size and layout.
+    const f32 original_scale = g->ui_scale;
+    const unsigned groups = set.hud_frame_details + set.hud_memory_details + set.hud_storage_details;
+    const unsigned rows = 2 * set.hud_frame_details + 3 * set.hud_memory_details + 3 * set.hud_storage_details;
+    const f32 estimate = ui(190.0f + rows * 24.0f + groups * 12.0f);
+    const f32 room = ImGui::GetIO().DisplaySize.y - ui(24.0f);
+    const f32 fit = groups && estimate > 0.0f ? fminf(1.0f, fmaxf(0.1f, room / estimate)) : 1.0f;
+    if (fit < 1.0f) {
+        ImVec2 spacing = ImGui::GetStyle().ItemSpacing;
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(spacing.x * fit, spacing.y * fit));
+        ImGui::PushFont(ImGui::GetFont(), ImGui::GetStyle().FontSizeBase * fit);
+        g->ui_scale *= fit;
+    }
     ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
                              ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize |
                              ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav;
@@ -749,11 +800,25 @@ static void build_hud() {
             ImGui::Spacing();
             frame_graph("##hudgraph", ui(36.0f), false);
         }
+        if (set.hud_frame_details) {
+            ImGui::Separator();
+            if (g->p50_ms > 0.0f)
+                info_row("Median / P95", "%.2f / %.2f ms", (double)g->p50_ms, (double)g->p95_ms);
+            else
+                info_row("Median / P95", "--");
+            info_row("Native presents", "%llu", g->frames.total);
+        }
         if (set.memory) {
             info_row("Private memory", "%.0f MiB", (double)g->ram_private / MiB(1));
             if (g->video_ok)
                 info_row("VRAM", "%.0f / %.0f MiB", (double)g->video.local_usage / MiB(1),
                          (double)g->video.local_budget / MiB(1));
+        }
+        if (set.hud_memory_details) {
+            ImGui::Separator();
+            info_row("Working set", "%.0f MiB", (double)g->ram_working / MiB(1));
+            info_row("Peak working set", "%.0f MiB", (double)g->ram_peak / MiB(1));
+            info_row("System available", "%.0f MiB", (double)g->sys_avail / MiB(1));
         }
         if (set.streaming) {
             ImGui::TextDisabled("stream");
@@ -764,19 +829,31 @@ static void build_hud() {
             ImGui::SameLine(0.0f, ui(4.0f));
             ImGui::Text("%.1f MiB/s", (double)g->stream_mib_rate);
         }
+        if (set.hud_storage_details) {
+            ImGui::Separator();
+            info_row("Storage requests", "%llu", g->stream_cur.requests);
+            info_row("Zlib / BCPack", "%llu / %llu", g->stream_cur.zlib, g->stream_cur.bcpack);
+            info_row("Tiled pages", "%llu", g->stream_cur.pages);
+        }
     }
     ImGui::End();
     ImGui::PopStyleVar(3);
+    if (fit < 1.0f) {
+        ImGui::PopFont();
+        ImGui::PopStyleVar();
+        g->ui_scale = original_scale;
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
 // Settings panel: sidebar of categories, a scrollable page per category and a footer that
 // reports the save state.
 
-enum PanelCategory { Graphics, Display, Performance, Compatibility, Diagnostics, Achievements, CategoryCount };
-static const char* const k_categories[CategoryCount] = {
-    "Graphics", "Display", "Performance", "Compatibility", "Diagnostics", "Achievements",
+enum PanelCategory { Graphics, Display, Hud, Compatibility, Diagnostics, Achievements, CategoryCount };
+static const char* const k_categories[] = {
+    "Graphics", "Display", "HUD & UI", "Compatibility", "Diagnostics",
 };
+static_assert(ARRAY_COUNT(k_categories) == Achievements);
 
 // Showing the performance HUD starts telemetry from empty: no interval may span the hidden
 // period, and the first poll is immediate. Present thread only (the sole writer of these fields).
@@ -812,54 +889,41 @@ static void panel_close() {
     g->release_buttons = true;
 }
 
-static void nav_item(const char* label, int index, f32 width, f32 height) {
-    OverlayState* g = &g_overlay;
+static void select_page(int page) {
+    if (page < Achievements)
+        g_overlay.settings_category = page;
+    g_overlay.category = page;
+}
+
+static void nav_item(const char* label, int index, float width, float height) {
     ImGui::PushID(index);
     ImVec2 p = ImGui::GetCursorScreenPos();
-    ImGui::InvisibleButton("##nav", ImVec2(width, height));
-    bool hovered = ImGui::IsItemHovered();
-    bool selected = g->category == index;
+    if (ImGui::InvisibleButton(label, ImVec2(width, height)))
+        select_page(index);
+    bool hovered = ImGui::IsItemHovered(), selected = g_overlay.category == index;
     ImDrawList* dl = ImGui::GetWindowDrawList();
+    if (selected || hovered)
+        dl->AddRectFilled(p, ImVec2(p.x + width, p.y + height),
+                          rgba32(selected ? palette.selected : palette.secondary), ui(6));
     if (selected)
-        dl->AddRectFilled(p, ImVec2(p.x + width, p.y + height), rgba32(palette.selected), ui(6));
-    else if (hovered)
-        dl->AddRectFilled(p, ImVec2(p.x + width, p.y + height), rgba32(palette.secondary), ui(6.0f));
-    if (selected)
-        dl->AddRectFilled(ImVec2(p.x, p.y + ui(7.0f)), ImVec2(p.x + ui(2.0f), p.y + height - ui(7.0f)),
-                          rgba32(palette.accent), ui(1.0f));
-    f32 ty = p.y + (height - ImGui::GetTextLineHeight()) * 0.5f;
-    ImU32 ink = rgba32(selected ? palette.accent : hovered ? palette.fg : palette.muted);
-    auto point = [&](float x, float y) {
-        return ImVec2(p.x + ui(22 + x), p.y + height * 0.5f + ui(y));
-    };
-    float stroke = ui(1.5f);
-    if (index == Graphics) {
-        dl->AddRect(point(-8, -7), point(8, 7), ink, ui(2), stroke);
-        dl->AddCircleFilled(point(3, -3), ui(1.5f), ink);
-        const ImVec2 ridge[] = {point(-8, 4), point(-3, -1), point(1, 3), point(4, 0), point(8, 4)};
-        dl->AddPolyline(ridge, ARRAY_COUNT(ridge), ink, stroke);
-    } else if (index == Display) {
-        dl->AddRect(point(-8, -7), point(8, 4), ink, ui(2), stroke);
-        dl->AddLine(point(0, 4), point(0, 7), ink, stroke);
-        dl->AddLine(point(-5, 7), point(5, 7), ink, stroke);
-    } else if (index == Performance) {
-        const ImVec2 pulse[] = {point(-9, 0), point(-5, 0), point(-2, -7), point(2, 7), point(5, 0), point(9, 0)};
-        dl->AddPolyline(pulse, ARRAY_COUNT(pulse), ink, stroke);
-    } else if (index == Compatibility) {
-        for (int i = -1; i <= 1; ++i) {
-            dl->AddLine(point(-8, i * 6), point(8, i * 6), ink, stroke);
-            dl->AddCircleFilled(point(i ? -3 : 3, i * 6), ui(2.5f), ink);
-        }
-    } else if (index == Achievements) {
-        achievement_trophy(dl, point(0, 0), ui(9), ink);
-    } else {
-        dl->AddCircle(point(-2, -2), ui(6), ink, 0, stroke);
-        dl->AddLine(point(2, 2), point(8, 8), ink, stroke);
-    }
-    dl->AddText(ImVec2(p.x + ui(42), ty), ink, label);
-    if (ImGui::IsItemClicked())
-        g->category = index;
+        dl->AddRectFilled(ImVec2(p.x, p.y + ui(7)), ImVec2(p.x + ui(3), p.y + height - ui(7)),
+                          rgba32(palette.accent), ui(1.5f));
+    dl->AddText(ImVec2(p.x + ui(12), p.y + (height - ImGui::GetTextLineHeight()) * 0.5f),
+                rgba32(selected ? palette.accent : hovered ? palette.fg : palette.sub), label);
     ImGui::PopID();
+}
+
+static void top_tab(const char* label, int page, bool selected, float height) {
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    const float width = ImGui::CalcTextSize(label).x + ui(24);
+    if (ImGui::InvisibleButton(label, ImVec2(width, height)))
+        select_page(page);
+    auto* dl = ImGui::GetWindowDrawList();
+    dl->AddText(ImVec2(p.x + ui(12), p.y + (height - ImGui::GetTextLineHeight()) / 2),
+                rgba32(selected ? palette.accent : ImGui::IsItemHovered() ? palette.fg : palette.muted), label);
+    if (selected)
+        dl->AddRectFilled(ImVec2(p.x + ui(10), p.y + height - ui(3)),
+                          ImVec2(p.x + width - ui(10), p.y + height), rgba32(palette.accent), ui(1.5f));
 }
 
 static void build_page(int category) {
@@ -868,6 +932,7 @@ static void build_page(int category) {
     const GpuOptions& options = gpu_options();
     switch (category) {
     case Graphics: {
+        page_heading("Graphics");
         const bool ready = streamline_dlss_ready();
         bool dlss = ready && streamline_dlss_enabled();
         static const char* const providers[] = {"AMD FSR", "NVIDIA DLSS"};
@@ -896,12 +961,11 @@ static void build_page(int category) {
             UpscaleMode last = streamline_last_dlss_mode();
             if (last != UpscaleMode::Automatic)
                 info_row("Last DLSS evaluation", "%s", modes[(int)last]);
-            ImGui::TextWrapped("DLSS uses a compatible mode if the game fixes its render size. "
-                               "Unsupported frames use FSR.");
+            note("Unsupported DLSS frames fall back to FSR.");
         } else {
             status_line(ffx_quality_queried() ? "Game requested an FSR render ratio" : "No FSR size request yet",
                         palette.muted);
-            ImGui::TextWrapped("FSR mode applies next launch. Games that set their own render size ignore it.");
+            note("Applies next launch if the game requests an FSR render ratio.");
             if (!ready) {
                 const char* why = options.warp ? "DLSS can't run on WARP; launch without --gpu-warp"
                                                : streamline_dlss_unavailable_reason();
@@ -917,10 +981,11 @@ static void build_page(int category) {
             set.no_warm_pipelines = !warm;
             g.settings_dirty = true;
         }
-        ImGui::TextWrapped("Applies next launch. Preparing cached pipelines can reduce stutter but takes longer at startup.");
+        note("Applies next launch; preloading trades startup time for fewer first-use stalls.");
         break;
     }
     case Display: {
+        page_heading("Display");
         section("Presentation");
         static const char* const windows[] = {"Windowed", "Borderless fullscreen"};
         bool fullscreen = window_is_fullscreen();
@@ -954,58 +1019,43 @@ static void build_page(int category) {
         info_row("Active output", "%.0f × %.0f", io.DisplaySize.x * io.DisplayFramebufferScale.x,
                  io.DisplaySize.y * io.DisplayFramebufferScale.y);
         info_row("Monitor refresh", "%u Hz", g.refresh_rate);
-        section("Interface");
-        row_slider("Interface scale", "Scale the menu and HUD relative to Windows display scaling.",
-                   &set.scale, 0.8f, 1.6f);
-        row_slider("HUD opacity", "Change HUD transparency without dimming the menu.",
-                   &set.opacity, 0.35f, 1.0f);
         break;
     }
-    case Performance: {
-        section("Performance overlay");
+    case Hud: {
+        page_heading("HUD & interface");
+        section("Floating HUD");
         bool visible = g.active != 0;
         if (row_check("Show HUD", "Toggle for this session. Set startup visibility in the launcher.", &visible))
             visible ? hud_show() : hud_hide();
         g.settings_dirty |= row_check("Frame time graph", "Show intervals between native presents.", &set.graph);
-        g.settings_dirty |= row_check("Memory usage", "Show private bytes and video memory usage and budget.",
-                                      &set.memory);
+        g.settings_dirty |= row_check("Memory usage", "Show private bytes and video memory usage and budget.", &set.memory);
         g.settings_dirty |= row_check("Streaming", "Show DirectStorage requests and throughput.", &set.streaming);
+        section("Additional metrics");
+        g.settings_dirty |= row_check("Frame time details", "Add median, 95th percentile and total native presents.",
+                                      &set.hud_frame_details);
+        g.settings_dirty |= row_check("Memory details", "Add working set, peak working set and available system RAM.",
+                                      &set.hud_memory_details);
+        g.settings_dirty |= row_check("Storage details", "Add cumulative requests, Zlib, BCPack and tiled pages.",
+                                      &set.hud_storage_details);
+        section("Appearance");
+        row_slider("HUD opacity", "Change HUD transparency without dimming the menu.", &set.opacity, 0.35f, 1.0f);
+        row_slider("Interface scale", "Scale the menu and HUD relative to Windows display scaling.", &set.scale, 0.8f, 1.6f);
         if (set.hud_x || set.hud_y) {
             if (ImGui::Button("Reset HUD position")) {
                 set.hud_x = set.hud_y = 0.0f;
                 g.settings_dirty = true;
             }
         }
-        if (g.active) {
-            section("Frame time");
-            frame_graph("##timings", ui(100), true);
-            info_row("Median", "%.2f ms", (double)g.p50_ms);
-            info_row("95th percentile", "%.2f ms", (double)g.p95_ms);
-            info_row("Native presents", "%llu", g.frames.total);
-            if (set.memory) {
-                section("Memory");
-                info_row("Working set", "%.0f MiB", (double)g.ram_working / MiB(1));
-                info_row("Peak working set", "%.0f MiB", (double)g.ram_peak / MiB(1));
-                info_row("System available", "%.0f MiB", (double)g.sys_avail / MiB(1));
-            }
-            if (set.streaming) {
-                section("DirectStorage");
-                info_row("Requests", "%llu", g.stream_cur.requests);
-                info_row("Zlib blocks", "%llu", g.stream_cur.zlib);
-                info_row("BCPack blocks", "%llu", g.stream_cur.bcpack);
-                info_row("Tiled pages", "%llu", g.stream_cur.pages);
-            }
-        } else {
-            ImGui::TextWrapped("Frame sampling is paused while the HUD is hidden.");
-        }
+        note("Drag the HUD while this menu is open to move it.");
         break;
     }
     case Compatibility:
+        page_heading("Compatibility");
         section("GPU synchronization");
         g.settings_dirty |= row_check("Serialize GPU submissions",
                                       "Wait for each submission to finish before continuing. This can be very slow.",
                                       &set.gpu_serialize);
-        ImGui::TextWrapped("Use only to investigate timing issues. Changes apply at next launch.");
+        note("Use only to investigate timing issues. Applies next launch.");
         section("Current session");
         info_row("Renderer", "%s", options.warp ? "WARP" : "Hardware");
         info_row("Submission mode", "%s", options.serialize ? "Serialized" : "Normal");
@@ -1014,6 +1064,7 @@ static void build_page(int category) {
         achievement_page(g.font_semibold);
         break;
     case Diagnostics:
+        page_heading("Diagnostics");
         section("Next launch");
         g.settings_dirty |= row_check("D3D12 debug layer", "Validate graphics API calls. Also enables DRED.",
                                       &set.gpu_debug);
@@ -1021,7 +1072,7 @@ static void build_page(int category) {
                                       &set.gpu_dred);
         g.settings_dirty |= row_check("Log frame statistics", "Log present rates and frame intervals each second.",
                                       &set.frame_stats);
-        ImGui::TextWrapped("Debugging can slow rendering. Explicit launch flags take precedence.");
+        note("Debugging can slow rendering. Explicit launch flags take precedence.");
         section("Current session");
         info_row("Debug layer requested", "%s", options.debug_layer ? "On" : "Off");
         info_row("DRED requested", "%s", options.dred || options.debug_layer ? "On" : "Off");
@@ -1033,89 +1084,83 @@ static void build_page(int category) {
 static void build_panel(OverlayBackdrop& backdrop) {
     OverlayState* g = &g_overlay;
     ImGuiIO& io = ImGui::GetIO();
-    f32 pad = ui(14.0f);
-    f32 header_h = ui(60);
-    f32 footer_h = ui(34);
-    f32 margin = ui(24);
-    f32 w = ui(742);
-    f32 h = ui(526);
-    // Fit small windows and large scales: never larger than the back buffer less a margin.
-    if (w > io.DisplaySize.x - margin * 2.0f)
-        w = io.DisplaySize.x - margin * 2.0f;
-    if (h > io.DisplaySize.y - margin * 2.0f)
-        h = io.DisplaySize.y - margin * 2.0f;
-    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - w - margin, (io.DisplaySize.y - h) * 0.5f), ImGuiCond_Always);
-    ImGui::SetNextWindowBgAlpha(0.89f);
+    const f32 pad = ui(16.0f), header_h = ui(54), footer_h = ui(34), margin = ui(20);
+    const f32 desired_heights[] = {432, 356, 582, 350, 432, 582};
+    static_assert(ARRAY_COUNT(desired_heights) == CategoryCount);
+    const f32 max_h = fminf(ui(582), io.DisplaySize.y - 2 * margin);
+    const f32 w = fminf(ui(620), io.DisplaySize.x - 2 * margin);
+    const f32 h = fminf(ui(desired_heights[g->category]), max_h);
+    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - w - margin, (io.DisplaySize.y - max_h) * 0.5f),
+                            ImGuiCond_Always);
+    // Keep an overlapping HUD from showing through on narrow displays.
+    const bool compact = io.DisplaySize.x < w + ui(288 + 32);
+    ImGui::SetNextWindowBgAlpha(compact ? 1.0f : 0.93f);
     ImGui::SetNextWindowSize(ImVec2(w, h), ImGuiCond_Always);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, ui(10.0f));
+    push_panel_font(g->font_regular, 16.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, ui(12.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, ui(7));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(ui(10), ui(7)));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ui(10), ui(7)));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
     ImGui::Begin("##settings", nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize |
                      ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollbar |
                      ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoCollapse |
                      ImGuiWindowFlags_NoNav);
-    ImGui::PopStyleVar(); // Keep normal padding in dropdowns and tooltips.
+    ImGui::PopStyleVar();
     ImVec2 wp = ImGui::GetWindowPos();
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    ImVec2 scale = io.DisplayFramebufferScale;
-    ImVec2 size = ImGui::GetWindowSize();
+    ImVec2 scale = io.DisplayFramebufferScale, size = ImGui::GetWindowSize();
     backdrop = {ui(10) * scale.x, wp.x * scale.x, wp.y * scale.y,
                 (wp.x + size.x) * scale.x, (wp.y + size.y) * scale.y};
-    dl->AddRectFilled(wp, ImVec2(wp.x + w, wp.y + header_h), rgba32(palette.chrome, 0.78f), ui(10.0f),
+    dl->AddRectFilled(wp, ImVec2(wp.x + w, wp.y + header_h), rgba32(palette.chrome, 0.78f), ui(12),
                       ImDrawFlags_RoundCornersTop);
     dl->AddLine(ImVec2(wp.x, wp.y + header_h), ImVec2(wp.x + w, wp.y + header_h), rgba32(palette.border));
 
-    // Header: icon and wordmark.
     f32 tx = wp.x + pad;
     ImFontAtlasRect ir;
     if (g->icon_rect_id != ImFontAtlasRectId_Invalid && io.Fonts->GetCustomRect(g->icon_rect_id, &ir)) {
-        f32 ip = ui(30);
-        f32 ih = ip * (f32)OVERLAY_ICON_HEIGHT / (f32)OVERLAY_ICON_WIDTH;
+        const f32 ip = ui(28), ih = ip * (f32)OVERLAY_ICON_HEIGHT / (f32)OVERLAY_ICON_WIDTH;
         ImGui::SetCursorScreenPos(ImVec2(tx, wp.y + (header_h - ih) * 0.5f));
         ImGui::Image(io.Fonts->TexRef, ImVec2(ip, ih), ir.uv0, ir.uv1);
-        tx += ip + ui(9.0f);
+        tx += ip + ui(8);
     }
-    {
-        ImFont* semibold = g->font_semibold ? g->font_semibold : g->font_regular;
-        f32 base = ImGui::GetStyle().FontSizeBase * (20.0f / OVERLAY_FONT_BASE_PX);
-        if (semibold)
-            ImGui::PushFont(semibold, base);
-        f32 th = ImGui::GetFontSize();
-        ImGui::SetCursorScreenPos(ImVec2(tx, wp.y + (header_h - th) * 0.5f));
-        ImGui::TextUnformatted("sludgemu");
-        if (semibold)
-            ImGui::PopFont();
-        ImGui::SameLine(0.0f, ui(7.0f));
-        ImGui::SetCursorPosY((header_h - ImGui::GetFontSize()) * 0.5f);
-        ImGui::TextColored(rgba(palette.accent), " / ");
-        ImGui::SameLine(0, ui(6));
-        ImGui::SetCursorPosY((header_h - ImGui::GetFontSize()) * 0.5f);
-        ImGui::TextDisabled("settings");
-    }
+    ImGui::SetCursorScreenPos(ImVec2(tx, wp.y));
+    push_panel_font(g->font_semibold, 16.0f);
+    top_tab("Settings", g->settings_category, g->category < Achievements, header_h);
+    ImGui::SameLine(0, ui(2));
+    top_tab("Achievements", Achievements, g->category == Achievements, header_h);
+    ImGui::PopFont();
+    const f32 close_w = ui(30);
+    ImGui::SetCursorScreenPos(ImVec2(wp.x + w - pad - close_w, wp.y + (header_h - close_w) * 0.5f));
+    bool close = ImGui::InvisibleButton("Close overlay", ImVec2(close_w, close_w));
+    ImVec2 cp = ImGui::GetItemRectMin();
+    bool hovered = ImGui::IsItemHovered();
+    if (hovered)
+        dl->AddRectFilled(cp, ImGui::GetItemRectMax(), rgba32(palette.hover), ui(6));
+    const float xc = cp.x + close_w * 0.5f, yc = cp.y + close_w * 0.5f, r = ui(6);
+    const ImU32 ink = rgba32(hovered ? palette.fg : palette.muted);
+    dl->AddLine(ImVec2(xc - r, yc - r), ImVec2(xc + r, yc + r), ink, ui(1.6f));
+    dl->AddLine(ImVec2(xc + r, yc - r), ImVec2(xc - r, yc + r), ink, ui(1.6f));
+    char close_hint[64];
+    snprintf(close_hint, sizeof(close_hint), "Close overlay (%s)", window_settings_key_name());
+    help_tooltip(close_hint);
 
-    // Sidebar + content region.
-    f32 sw = ui(182);
-    f32 body_y = wp.y + header_h;
-    f32 body_h = h - header_h - footer_h;
-    if (body_h < ui(40.0f))
-        body_h = ui(40.0f);
-    dl->AddRectFilled(ImVec2(wp.x, body_y), ImVec2(wp.x + sw, body_y + body_h), rgba32(palette.chrome, 0.68f));
-    dl->AddLine(ImVec2(wp.x + sw, body_y), ImVec2(wp.x + sw, body_y + body_h), rgba32(palette.border));
-    {
+    const f32 body_y = wp.y + header_h, body_h = fmaxf(ui(40), h - header_h - footer_h);
+    const bool in_settings = g->category < Achievements;
+    const f32 sw = in_settings ? ui(140) : 0.0f;
+    if (in_settings) {
+        dl->AddRectFilled(ImVec2(wp.x, body_y), ImVec2(wp.x + sw, body_y + body_h), rgba32(palette.chrome, 0.58f));
+        dl->AddLine(ImVec2(wp.x + sw, body_y), ImVec2(wp.x + sw, body_y + body_h), rgba32(palette.border));
         ImGui::SetCursorScreenPos(ImVec2(wp.x + ui(8), body_y + ui(10)));
         ImGui::BeginChild("##categories", ImVec2(sw - ui(16), body_h - ui(16)));
-        for (int i = 0; i < CategoryCount; ++i)
-            nav_item(k_categories[i], i, ImGui::GetContentRegionAvail().x, ui(42));
+        for (int i = 0; i < (int)ARRAY_COUNT(k_categories); ++i)
+            nav_item(k_categories[i], i, ImGui::GetContentRegionAvail().x, ui(36));
         ImGui::EndChild();
     }
-    f32 pad_x = ui(22);
-    f32 cx = wp.x + sw + pad_x;
-    f32 cy = body_y + ui(12.0f);
-    f32 cw = w - sw - pad_x * 2.0f;
-    f32 ch = body_h - ui(16.0f);
-    ImGui::SetCursorScreenPos(ImVec2(cx, cy));
-    ImGui::BeginChild("##page", ImVec2(cw, ch));
+    ImGui::SetCursorScreenPos(ImVec2(wp.x + sw + pad, body_y + ui(12)));
+    ImGui::BeginChild("##page", ImVec2(w - sw - pad * 2, body_h - ui(18)));
     if (g->category != g->last_category) {
         ImGui::SetScrollY(0.0f);
         g->last_category = g->category;
@@ -1123,24 +1168,27 @@ static void build_panel(OverlayBackdrop& backdrop) {
     build_page(g->category);
     ImGui::EndChild();
 
-    // Save feedback stays visible even when the page scrolls.
-    f32 fy = wp.y + h - footer_h;
+    const f32 fy = wp.y + h - footer_h;
     dl->AddRectFilled(ImVec2(wp.x, fy), ImVec2(wp.x + w, fy + footer_h), rgba32(palette.chrome, 0.78f),
-                      ui(10), ImDrawFlags_RoundCornersBottom);
+                      ui(12), ImDrawFlags_RoundCornersBottom);
     dl->AddLine(ImVec2(wp.x, fy), ImVec2(wp.x + w, fy), rgba32(palette.border));
-    f32 ty = fy + (footer_h - ImGui::GetTextLineHeight()) * 0.5f;
-    ImGui::SetCursorScreenPos(ImVec2(wp.x + pad, ty));
+    ImGui::SetCursorScreenPos(ImVec2(wp.x + pad, fy + (footer_h - ImGui::GetTextLineHeight()) * 0.5f));
     if (g->save_failed)
-        ImGui::TextColored(rgba(k_error), "Could not save settings");
-    else if (io.DisplaySize.x > 0.0f && ImGui::GetTime() - g->saved_at < 2.0)
-        ImGui::TextColored(rgba(k_success), "Saved");
+        status_line("Could not save", k_error);
+    else if (g->settings_dirty)
+        status_line("Unsaved changes", palette.muted);
+    else if (ImGui::GetTime() - g->saved_at < 2.0)
+        status_line("Saved", k_success);
+    else if (in_settings)
+        status_line("Autosave", palette.muted);
     else
-        ImGui::TextDisabled("Settings save automatically");
+        ImGui::TextDisabled("Local achievements");
     ImGui::End();
-    ImGui::PopStyleVar(2);
-
-    // Commit slider and HUD edits on release, not every frame of the drag.
-    if (!g->hud_dragging && !ImGui::IsAnyItemActive())
+    ImGui::PopStyleVar(5);
+    ImGui::PopFont();
+    if (close)
+        panel_close();
+    else if (!g->hud_dragging && !ImGui::IsAnyItemActive())
         save_edits();
 }
 

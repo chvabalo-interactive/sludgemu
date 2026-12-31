@@ -12,6 +12,9 @@ struct Toggle {
 constexpr Toggle toggles[] = {
     {"graph", &UserSettings::graph}, {"memory", &UserSettings::memory},
     {"vsync", &UserSettings::vsync},
+    {"hud_frame_details", &UserSettings::hud_frame_details},
+    {"hud_memory_details", &UserSettings::hud_memory_details},
+    {"hud_storage_details", &UserSettings::hud_storage_details},
     {"streaming", &UserSettings::streaming}, {"fullscreen", &UserSettings::fullscreen},
     {"dlss", &UserSettings::dlss}, {"no_warm_pipelines", &UserSettings::no_warm_pipelines},
     {"gpu_debug", &UserSettings::gpu_debug}, {"gpu_dred", &UserSettings::gpu_dred},

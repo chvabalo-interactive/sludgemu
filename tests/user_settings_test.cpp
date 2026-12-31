@@ -130,6 +130,28 @@ int main() {
     CHECK(user_settings_save_edits(effective));
     CHECK(user_settings_load().achievement_toast_position == Position::GameDefault);
     CHECK(!temp.contains_position());
+    // Existing users retain the exact compact HUD. Only explicit extra metrics are saved.
+    temp.write("graph=1\nmemory=1\nstreaming=0\n");
+    UserSettings compact = user_settings_load();
+    CHECK(!compact.hud_frame_details && !compact.hud_memory_details && !compact.hud_storage_details);
+    CHECK(compact.graph && compact.memory && !compact.streaming);
+    user_settings_begin_session(compact);
+    compact.hud_frame_details = compact.hud_memory_details = compact.hud_storage_details = true;
+    CHECK(user_settings_save_edits(compact));
+    UserSettings expanded = user_settings_load();
+    CHECK(expanded.hud_frame_details && expanded.hud_memory_details && expanded.hud_storage_details);
+    CHECK(expanded.graph && expanded.memory && !expanded.streaming);
+    // The launcher or another saved preference edit can update fields during a session.
+    temp.write("hud_frame_details=1\nhud_memory_details=0\nhud_storage_details=1\n"
+               "hud_frame_details=2\nhud_memory_details=garbage\n");
+    compact.opacity = .76f;
+    CHECK(user_settings_save_edits(compact));
+    expanded = user_settings_load();
+    CHECK(expanded.hud_frame_details && !expanded.hud_memory_details && expanded.hud_storage_details);
+    compact.hud_frame_details = compact.hud_storage_details = false;
+    CHECK(user_settings_save_edits(compact));
+    expanded = user_settings_load();
+    CHECK(!expanded.hud_frame_details && !expanded.hud_memory_details && !expanded.hud_storage_details);
     CHECK(appearance_theme_load() == Theme::Molten); // Native INI saves do not overwrite appearance.
     if (!failures)
         std::puts("native settings: missing/malformed, all six anchors, session override, reset round-trip PASS");

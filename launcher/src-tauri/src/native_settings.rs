@@ -287,7 +287,7 @@ mod tests {
     #[test]
     fn edits_only_owned_fields_and_preserves_binary_comments_and_hud() {
         let mut ini = SettingsIni::parse(
-            b"# HUD \xff\r\nopacity=83\r\nhud_x=217\r\nvsync=1\r\nvsync=garbage\r\nvsync=0\r\nfullscreen=1\r\nscale=120".to_vec(),
+            b"# HUD \xff\r\nopacity=83\r\nhud_x=217\r\nhud_frame_details=1\r\nhud_memory_details=0\r\nhud_storage_details=1\r\nvsync=1\r\nvsync=garbage\r\nvsync=0\r\nfullscreen=1\r\nscale=120".to_vec(),
         );
         let mut p = Profile::default();
         ini.apply(&mut p);
@@ -298,7 +298,7 @@ mod tests {
         ini.update(&p);
         assert_eq!(
             ini.render().as_slice(),
-            b"# HUD \xff\r\nopacity=83\r\nhud_x=217\r\nvsync=1\r\nscale=120\r\noutput_height=0\r\n",
+            b"# HUD \xff\r\nopacity=83\r\nhud_x=217\r\nhud_frame_details=1\r\nhud_memory_details=0\r\nhud_storage_details=1\r\nvsync=1\r\nscale=120\r\noutput_height=0\r\n",
         );
     }
 
