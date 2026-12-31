@@ -4663,6 +4663,16 @@ static bool loop_holds(const Array<u32>& loops, u32 n, u32 outer, u32 inner) {
     return false;
 }
 
+// Many accesses use one base with different small displacements. Hoisting
+// each add keeps a family of pointers live across the loop instead of one
+// base. Leave 12-bit offsets available for folding into buffer instructions.
+static bool cheap_loop_offset(const IrModule* m, const Inst& in) {
+    if (in.opcode != IR_OP_BINOP || in.sub != IR_ADD || in.type != IR_I32)
+        return false;
+    IrVal offset = m->operands[in.args + 1];
+    return is_const(m, offset) && const_bits(m, offset) <= 0xfff;
+}
+
 // Needs current dominators. Returns whether anything moved (equal values may now dominate each other).
 //
 // One walk builds the loop forest: headers in reverse post order (outer loops first), each marking its body,
@@ -4743,7 +4753,7 @@ static bool hoist_loop_invariants(IrModule* m) {
             u32 defs[8];    // the blocks defining its operands (instructions only; more operands: no move)
             u32 def_count = 0;
             if (!(in.flags & INST_DEAD) && in.arg_count <= 8 && can_hoist(in) &&
-                !(high_pressure && in.type == IR_F32)) {
+                !(high_pressure && (in.type == IR_F32 || cheap_loop_offset(m, in)))) {
                 u32* args = m->operands.data + in.args;
                 for (u32 a = 0; a < in.arg_count; a++) {
                     args[a] = resolve(m, args[a]);
