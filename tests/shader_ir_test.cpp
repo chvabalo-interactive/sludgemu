@@ -258,6 +258,13 @@ static void test_folding() {
     CHECK(ir_icmp(m, IR_ICMP_NE, ir_binop(m, IR_XOR, mask_c, i32c(0xFFFFFFFF)), i32c(0)) ==
           ir_icmp(m, IR_ICMP_UGE, x, y));
     IrVal inner = ir_select(m, c, y, i32c(9));
+    CHECK(ir_select(m, ir_binop(m, IR_OR, c, d), inner, i32c(9)) == inner);
+    CHECK(ir_select(m, ir_binop(m, IR_OR, c, d), inner, i32c(8)) != inner);
+    IrVal invalid = ir_cast(m, IR_FPTOUI, IR_I32, ir_const_f32(m, 0xBF800000));
+    IrVal poison = ir_icmp(m, IR_ICMP_NE, invalid, i32c(0));
+    IrVal masked = ir_select(m, ir_binop(m, IR_AND, c, poison), y, i32c(9));
+    CHECK(ir_select(m, c, masked, i32c(9)) != masked);
+    CHECK(ir_select(m, d, inner, i32c(9)) != inner);
     CHECK(ir_select(m, c, x, inner) == ir_select(m, c, x, i32c(9)));
     CHECK(ir_select(m, c, inner, x) == ir_select(m, c, y, x));
     IrVal not_c = ir_binop(m, IR_XOR, c, ir_const_bool(m, true));
@@ -2848,6 +2855,40 @@ static void test_exact_wave_skip_folding() {
     }
 }
 
+static void test_selected_phi_edge() {
+    IrModule* m = g_m;
+    for (u32 mode = 0; mode < 3; ++mode) {
+        begin(m);
+        IrArray out = ir_array(m, IR_ARRAY_LOCAL, 2);
+        IrVal x = thread_id(m, 0), y = thread_id(m, 1);
+        IrVal c = ir_icmp(m, IR_ICMP_NE, x, i32c(0));
+        IrVal p = mode == 2 ? ir_icmp(m, IR_ICMP_NE, y, i32c(0)) : c;
+        IrVar reg = ir_var(m, IR_I32);
+        ir_var_write(m, reg, ir_select(m, p, i32c(7), i32c(9)));
+        IrBlock arm = ir_block(m), join = ir_block(m);
+        ir_cbr(m, c, mode == 1 ? arm : join, mode == 1 ? join : arm);
+        ir_seal(m, arm);
+        ir_set_block(m, arm);
+        ir_store(m, out, i32c(1), x);
+        ir_var_write(m, reg, i32c(3));
+        ir_br(m, join);
+        ir_seal(m, join);
+        ir_set_block(m, join);
+        ir_store(m, out, i32c(0), ir_var_read(m, reg));
+        ir_ret(m);
+        ir_optimize(m);
+        CHECK(verifies(m));
+        CHECK(count_opcode(m, IR_OP_SELECT) == (mode == 2 ? 1u : 0u));
+        for (u32 a = 0; a <= 1; ++a)
+            for (u32 b = 0; b <= 1; ++b) {
+                u32 inputs[] = {a, b, 0};
+                interp_program(m, g_interp, inputs);
+                bool direct = mode == 1 ? !a : a;
+                CHECK(!g_interp.failed && g_interp.mem[0] == (direct ? ((mode == 2 ? b : a) ? 7u : 9u) : 3u));
+            }
+    }
+}
+
 // Guest registers carry raw 32-bit payloads, including signed zeros and unusual NaNs.
 // Keep a cyclic choice with a real integer observer; both types of exit must agree.
 static void test_float_choice_bits() {
@@ -2946,6 +2987,7 @@ void test_shader_ir() {
     test_deep_reads();
     test_verify_catches();
     test_dump();
+    test_selected_phi_edge();
     test_float_choice_bits();
     test_random_programs();
     test_late_switch();

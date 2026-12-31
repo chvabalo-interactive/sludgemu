@@ -2453,6 +2453,17 @@ static IrVal simplify_select(IrModule* m, IrVal c, IrVal* t, IrVal* f, bool crea
         }
         break;
     }
+    // A masked write inside a wider EXEC region already preserves the old
+    // register outside that region: select(c, select(p, x, old), old).
+    // Prove this from c's operands only. Looking through p = c & q would
+    // expose poison from q on lanes where c was false.
+    const Inst* write = def_of(m, *t);
+    if (write && write->opcode == IR_OP_SELECT && m->operands[write->args + 2] == *f) {
+        IrVal p = m->operands[write->args];
+        bool value;
+        if (predicate_fact(m, c, false, p, &value, 4) && !value)
+            return *t;
+    }
     // The condition itself is true in the first arm and false in the second.
     if (*t == c)
         *t = ir_const_bool(m, true);
@@ -3893,6 +3904,20 @@ static void number_values(IrModule* m, const u8* roots = nullptr) {
                     continue;
                 }
                 if (kind == NUMBER_PHI) {
+                    // A phi observes its input only on that edge. Avoid keeping both
+                    // register versions live when the predecessor decides the select.
+                    for (u32 j = 0; j < in->arg_count; ++j) {
+                        const Inst* s = def_of(m, args[j]);
+                        if (!s || s->opcode != IR_OP_SELECT)
+                            continue;
+                        const Inst& term = terminator_of(m, m->operands[in->blocks + j]);
+                        if (term.opcode != IR_OP_CBR || m->operands[term.blocks] == m->operands[term.blocks + 1])
+                            continue;
+                        bool value;
+                        if (predicate_fact(m, resolve(m, m->operands[term.args]), m->operands[term.blocks] == b,
+                                           resolve(m, m->operands[s->args]), &value, 3))
+                            args[j] = resolve(m, m->operands[s->args + (value ? 1 : 2)]);
+                    }
                     IrVal self = in->value;
                     // try_remove_trivial_phi edits the list in place; step back if it removed this one.
                     if (try_remove_trivial_phi(m, index) != self) {

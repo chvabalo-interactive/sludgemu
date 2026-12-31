@@ -1360,6 +1360,21 @@ static void test_native_wave64(IrModule* ir, IrShaderDesc* desc, TranslatedShade
     check_case("w64_full_exec", k_full_exec, sizeof(k_full_exec), wave64_info(), 64);
     CHECK(count(*dump, "rawBufferStore") == 1 && strstr(dump->data, "select") == nullptr);
 
+    static const u32 lane_id[] = {
+        0xd7650004, 0x020100c1, // v_mbcnt_lo_u32_b32 v4, -1, 0
+        0xd7660004, 0x020208c1, // v_mbcnt_hi_u32_b32 v4, -1, v4
+        STORE_V4, END,
+    };
+    check_case("w64_lane_id", lane_id, sizeof(lane_id), wave64_info(), 64);
+    CHECK(count(*dump, "waveGetLaneIndex") == 1 && count(*dump, "select i1") == 0);
+    static const u32 biased_lane[] = {
+        0xd7650004, 0x020102c1, // v_mbcnt_lo_u32_b32 v4, -1, 1
+        0xd7660004, 0x020208c1, // v_mbcnt_hi_u32_b32 v4, -1, v4
+        STORE_V4, END,
+    };
+    check_case("w64_biased_lane", biased_lane, sizeof(biased_lane), wave64_info(), 64);
+    CHECK(count(*dump, "add i32") != 0);
+
     // 2. Partial threadgroup (80 threads = 2 waves of 64 -> numthreads=128).
     ShaderInfo partial = wave64_info();
     partial.threads[0] = 80;

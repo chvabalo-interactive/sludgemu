@@ -2252,8 +2252,16 @@ static bool emit_vector(IrTranslator& x, const RdnaInst& in) {
             IrVal low_half = x.icmp(IR_ICMP_ULT, x.lane, x.k(32));
             IrVal below = all ? lane32 : countbits(x, x.band(u(x, in, 0), x.sub(x.shl(x.k(1), lane32), x.k(1))));
             IrVal whole = all ? x.k(32) : countbits(x, u(x, in, 0));
+            // MBCNT_LO(-1, 0) counts min(lane, 32). Adding the full-mask
+            // high count gives the lane itself. Match the actual SSA input:
+            // a partial EXEC write or a different accumulator need not agree.
+            IrVal prior = u(x, in, 1);
+            if (all && !lo && prior == x.sel(low_half, lane32, x.k(32))) {
+                vwrite(x, in, x.lane);
+                return true;
+            }
             IrVal count = lo ? x.sel(low_half, below, whole) : x.sel(low_half, x.k(0), below);
-            vwrite(x, in, x.add(count, u(x, in, 1)));
+            vwrite(x, in, x.add(count, prior));
             return true;
         }
         if (t.split) { // only full masks (waves_split)
