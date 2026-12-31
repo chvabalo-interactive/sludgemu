@@ -856,16 +856,26 @@ void console_record_barrier_groups(ConsoleCommandList* self, u32 count, const D3
     bool snapped = false;
     bool direct = self->type == D3D12_COMMAND_LIST_TYPE_DIRECT;
     bool dump_armed = frame_dump_armed();
+    // Only global-only calls may compact across group and batch boundaries.
+    bool globals_only = true;
+    for (u32 gi = 0; gi < count; gi++) {
+        if (groups[gi].Type != D3D12_BARRIER_TYPE_GLOBAL) {
+            globals_only = false;
+            break;
+        }
+    }
+    GlobalBarrierRun run = {};
     for (u32 gi = 0; gi < count; gi++) {
         const D3D12_BARRIER_GROUP& g = groups[gi];
         switch (g.Type) {
         case D3D12_BARRIER_TYPE_GLOBAL:
+            if (!eb.gn)
+                run = {}; // an intervening resource group may have flushed the batch
             for (u32 i = 0; i < g.NumBarriers; i++) {
-                // Mixed calls flush globals before buffers and textures. Keep their
-                // batch boundaries intact so no global moves across a layout change.
-                if (count == 1 && i && console_duplicate_global(g.pGlobalBarriers[i - 1], g.pGlobalBarriers[i]))
+                auto action = run.push(g.pGlobalBarriers[i], globals_only, i == 0, BARRIER_BATCH_GLOBAL);
+                if (action == GlobalBarrierRun::SKIP)
                     continue;
-                if (eb.gn == BARRIER_BATCH_GLOBAL)
+                if (action == GlobalBarrierRun::FLUSH_AND_APPEND)
                     flush_enhanced_batch(self, &eb);
                 D3D12_GLOBAL_BARRIER b = g.pGlobalBarriers[i];
                 add_indirect_check_reads(&b.SyncAfter, &b.AccessAfter);

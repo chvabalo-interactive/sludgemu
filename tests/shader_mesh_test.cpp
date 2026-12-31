@@ -259,14 +259,18 @@ static IDxcBlob* build_hlsl(MeshBench& b, const char* what, const u32* code, u32
 
 // The DXIL path: the IR front end, ir_verify, the lowering, dxil.dll.
 static bool build_dxil(MeshBench& b, const char* what, const u32* code, u32 size, const ShaderInfo& info,
-                       const ShaderTarget& target, DxilBytes* out) {
+                       const ShaderTarget& target, DxilBytes* out, bool whole_waves = false) {
     static IrShaderDesc desc; // desc.desc points into it
     TranslatedShader t = {};
     char error[256] = {};
-    if (!shader_translate_ir(code, size, info, target, b.ir, &desc, &t)) {
+    IrTranslateOptions options = {};
+    options.whole_waves = whole_waves;
+    if (!shader_translate_ir(code, size, info, target, b.ir, &desc, &t, whole_waves ? &options : nullptr)) {
         printf("FAIL shader mesh: %s: IR front end: %s\n", what, t.error);
         return false;
     }
+    if (whole_waves)
+        CHECK(desc.desc.numthreads[0] == 64);
     if (!ir_verify(b.ir, error, sizeof(error))) {
         printf("FAIL shader mesh: %s: the IR does not verify: %s\n", what, error);
         return false;
@@ -585,6 +589,7 @@ void test_shader_mesh() {
         ShaderTarget target;
         u32 groups;
         u32 base; // user data slot 0
+        bool whole_waves = false;
     };
     // Keep the grid's nonzero indices but set the null primitive flag from a runtime constant.
     u32 culled[ARRAY_COUNT(k_grid_program) + 1];
@@ -595,8 +600,16 @@ void test_shader_mesh() {
     const ShaderTarget device_target = {b.g.wave_min, b.g.wave_max, false, b.g.native16};
     const ShaderTarget k_any = {16, 64, false,
                                 b.g.native16}; // a run-time lane count check (it passes on this device)
+    ShaderInfo short_grid = grid_info();
+    short_grid.mesh_max_primitives = 96; // last wave's first half fits, its second does not
+    ShaderInfo partial = short_grid;
+    partial.mesh_max_primitives = 94; // cut a live triangle, not just the degenerate last column
     const Case cases[] = {
         {"program G", k_grid_program, sizeof(k_grid_program), grid_info(), device_target, 2, 0},
+        {"program G, half-wave primitive array", k_grid_program, sizeof(k_grid_program), short_grid,
+         device_target, 2, 0, true},
+        {"program G, partial primitive array", k_grid_program, sizeof(k_grid_program), partial,
+         device_target, 2, 0, true},
         {"program G, null primitives", culled, sizeof(culled), grid_info(), device_target, 2, 0},
         {"program G, group 1 by the base", k_grid_program, sizeof(k_grid_program), grid_info(), device_target,
          1, 1},
@@ -610,7 +623,7 @@ void test_shader_mesh() {
         const Case& c = cases[i];
         IDxcBlob* ms_hlsl = build_hlsl(b, c.name, c.code, c.size, c.info, c.target);
         DxilBytes ms_dxil;
-        bool built = build_dxil(b, c.name, c.code, c.size, c.info, c.target, &ms_dxil);
+        bool built = build_dxil(b, c.name, c.code, c.size, c.info, c.target, &ms_dxil, c.whole_waves);
         if (!ms_hlsl || !built) {
             g_failures++;
             release_com(ms_hlsl);

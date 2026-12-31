@@ -167,13 +167,35 @@ void ti_mesh_start(IrTranslator& x) {
     ir_set_block(m, right);
 }
 
+// Classify a whole 32-lane subwave by its base unless the array ends inside it.
+// The atomic wave ordinal need not be densely packed on a partially occupied GPU
+// wave, so only the single-wave prologue (base zero) can omit the check altogether.
+static IrVal mesh_in_bounds(IrTranslator& x, u32 half, u32 limit) {
+    u32 offset = half * 32;
+    if (limit <= offset)
+        return x.kbool(false);
+    if (x.t.group_waves == 1 && limit >= offset + 32)
+        return x.kbool(true);
+    u32 stride = x.t.lanes * 32;
+    u32 tail = limit % stride;
+    if (tail > offset && tail < offset + 32)
+        return x.icmp(IR_ICMP_ULT, x.thread[half], x.k(limit));
+    // Both halves can share the same predicate when the limit is a multiple of 64.
+    u32 end = limit - tail + (tail > offset ? stride : 0);
+    return x.icmp(IR_ICMP_ULT, x.thread_base, x.k(end));
+}
+
+static IrVal mesh_export_enabled(IrTranslator& x, u32 limit) {
+    return x.land(ti_exec_cond(x), mesh_in_bounds(x, x.t.half, limit));
+}
+
 void ti_mesh_registers(IrTranslator& x, IrVal wave_index) {
     const Translator& t = x.t;
     const ShaderInfo& info = *t.info;
     // Every primitive slot has a thread of its index (primitives never outnumber threads), which makes it
     // degenerate until that thread exports it.
     for (u32 h = 0; h < t.lanes; h++) {
-        ti_begin_guard(x, x.icmp(IR_ICMP_ULT, x.thread[h], x.k(info.mesh_max_primitives)));
+        ti_begin_guard(x, mesh_in_bounds(x, h, info.mesh_max_primitives));
         emit_degenerate(x, x.thread[h]);
         ti_end_guard(x);
     }
@@ -298,8 +320,7 @@ bool ti_mesh_export(IrTranslator& x, const RdnaInst& in) {
         IrVal indices[4];
         indices[0] = thread;
         primitive_indices(x, ti_vgpr(x, in.src[0].reg), indices + 1);
-        ti_begin_guard(x,
-                       x.land(ti_exec_cond(x), x.icmp(IR_ICMP_ULT, thread, x.k(info.mesh_max_primitives))));
+        ti_begin_guard(x, mesh_export_enabled(x, info.mesh_max_primitives));
         ir_dxop(x.m, DXOP_EmitIndices, IR_VOID, indices, 4);
         ti_end_guard(x);
         return true;
@@ -341,7 +362,7 @@ bool ti_mesh_export(IrTranslator& x, const RdnaInst& in) {
         IrVal reg = ti_vgpr(x, in.src[e.compressed ? i / 2 : i].reg);
         c[i] = e.compressed ? x.f16tof32(x.lshri(reg, (i & 1) * 16)) : x.as_f(reg);
     }
-    ti_begin_guard(x, x.land(ti_exec_cond(x), x.icmp(IR_ICMP_ULT, thread, x.k(info.mesh_max_vertices))));
+    ti_begin_guard(x, mesh_export_enabled(x, info.mesh_max_vertices));
     bool ok = true;
     if (e.target == EXP_POS0) {
         t.position_exported = 1;

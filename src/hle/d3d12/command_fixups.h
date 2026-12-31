@@ -27,11 +27,34 @@ bool console_sync_needs_barrier(u32 sync_flags);
 bool console_flush_needs_barrier(u32 flush_flags);
 D3D12_BARRIER_SYNC console_partial_producers(u32 flags, bool flush, D3D12_COMMAND_LIST_TYPE type);
 
-// Adjacent identical global barriers in one group have no work or layout change
-// between them. Never fold a split endpoint or carry this across group boundaries.
+// Adjacent identical global barriers in one call have no work between them.
+// A resource group breaks the run; split endpoints must always survive.
 inline bool console_duplicate_global(const D3D12_GLOBAL_BARRIER& a, const D3D12_GLOBAL_BARRIER& b) {
     return !memcmp(&a, &b, sizeof(a)) && !((a.SyncBefore | a.SyncAfter) & D3D12_BARRIER_SYNC_SPLIT);
 }
+
+// Global-only streams can compact before batching. Mixed calls emit globals before
+// resources in each batch, so even elided globals must occupy their original slots.
+struct GlobalBarrierRun {
+    const D3D12_GLOBAL_BARRIER* previous;
+    u32 slots;
+
+    enum Action { SKIP, APPEND, FLUSH_AND_APPEND };
+
+    Action push(const D3D12_GLOBAL_BARRIER& current, bool globals_only, bool first, u32 capacity) {
+        bool full = slots == capacity;
+        if (!globals_only && (first || full))
+            previous = nullptr;
+        if (previous && console_duplicate_global(*previous, current)) {
+            if (!globals_only)
+                slots++;
+            return SKIP;
+        }
+        previous = &current;
+        slots = full ? 1 : slots + 1;
+        return full ? FLUSH_AND_APPEND : APPEND;
+    }
+};
 
 // Map a legacy or enhanced split onto a single desktop texture. False skips a begin
 // whose transition must instead happen whole at the end.

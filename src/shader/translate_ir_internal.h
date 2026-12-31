@@ -307,7 +307,7 @@ struct IrTranslator {
     IrVar direct[3];
 
     IrBlock whole_entry; // Single-entry guest block backed by complete physical compute waves.
-    IrVal thread_base; // Wave-uniform ordinal times simulated lanes; compute prologue only.
+    IrVal thread_base; // Logical wave ordinal times simulated lanes (compute and mesh).
 
     // --- value helpers -------------------------------------------------------------------------------
     // Short names for the IR builder calls the emitters make all the time. Integer ops take i32 (or i64)

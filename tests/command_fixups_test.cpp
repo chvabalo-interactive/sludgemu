@@ -23,6 +23,27 @@ static void test_syncs() {
     CHECK(!console_duplicate_global(begin, begin));
     CHECK(!console_duplicate_global(end, end));
 
+    // Sixteen globals, a texture transition, then a different dependency: the
+    // latter belongs after the batch containing the transition, never before it.
+    GlobalBarrierRun mixed = {};
+    for (u32 i = 0; i < 16; ++i) {
+        auto action = mixed.push(a, false, i == 0, 8);
+        CHECK(action == (i == 0 ? GlobalBarrierRun::APPEND
+                                : i == 8 ? GlobalBarrierRun::FLUSH_AND_APPEND : GlobalBarrierRun::SKIP));
+    }
+    const D3D12_GLOBAL_BARRIER other = {D3D12_BARRIER_SYNC_ALL, cs, uav, uav};
+    CHECK(mixed.push(other, false, true, 8) == GlobalBarrierRun::FLUSH_AND_APPEND);
+    CHECK(mixed.push(other, false, true, 8) == GlobalBarrierRun::APPEND);
+
+    GlobalBarrierRun stream = {};
+    CHECK(stream.push(a, true, true, 8) == GlobalBarrierRun::APPEND);
+    for (u32 i = 0; i < 32; ++i)
+        CHECK(stream.push(a, true, true, 8) == GlobalBarrierRun::SKIP);
+    CHECK(stream.push(begin, true, true, 8) == GlobalBarrierRun::APPEND);
+    CHECK(stream.push(begin, true, false, 8) == GlobalBarrierRun::APPEND);
+    CHECK(stream.push(end, true, false, 8) == GlobalBarrierRun::APPEND);
+    CHECK(stream.push(end, true, true, 8) == GlobalBarrierRun::APPEND);
+
     CHECK(!console_sync_needs_barrier(0));
     CHECK(!console_sync_needs_barrier(0x1));             // instruction cache invalidation
     CHECK(!console_sync_needs_barrier(0x3));             // ... over a margin

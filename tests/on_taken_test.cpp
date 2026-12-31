@@ -3436,6 +3436,27 @@ static void test_global_order(ID3D12Device* device, ID3D12CommandQueue* queue, u
     if (!upload || !scratch || !readback || !make_recorder(device, &rec) ||
         FAILED(rec.list->QueryInterface(IID_PPV_ARGS(&cl.desktop.list))))
         FATAL("cannot create barrier ordering test");
+    ConsoleResource texture = {};
+    D3D12_RESOURCE_DESC desc = {};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.Width = desc.Height = 16;
+    desc.DepthOrArraySize = desc.MipLevels = desc.SampleDesc.Count = 1;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_DEFAULT};
+    if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                IID_PPV_ARGS(&texture.texture))))
+        FATAL("cannot create barrier ordering texture");
+    texture.desc.Dimension = desc.Dimension;
+    texture.desc.Format = desc.Format;
+    D3D12_TEXTURE_BARRIER transition = {};
+    transition.SyncBefore = transition.SyncAfter = D3D12_BARRIER_SYNC_COPY;
+    transition.AccessBefore = D3D12_BARRIER_ACCESS_COMMON;
+    transition.AccessAfter = D3D12_BARRIER_ACCESS_COPY_DEST;
+    transition.LayoutBefore = D3D12_BARRIER_LAYOUT_COMMON;
+    transition.LayoutAfter = D3D12_BARRIER_LAYOUT_COPY_DEST;
+    transition.pResource = (ID3D12Resource*)&texture;
+    transition.Subresources.IndexOrFirstMipLevel = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
     CHECK(SUCCEEDED(rec.allocator->Reset()));
     CHECK(SUCCEEDED(rec.list->Reset(rec.allocator, nullptr)));
     const auto copy = D3D12_BARRIER_SYNC_COPY;
@@ -3448,7 +3469,34 @@ static void test_global_order(ID3D12Device* device, ID3D12CommandQueue* queue, u
     for (u32 i = 0; i < count; i++) {
         rec.list->CopyBufferRegion(scratch, 0, upload, i * 4, 4);
         group.NumBarriers = 1 + i % ARRAY_COUNT(barriers);
-        console_record_barrier_groups(&cl, 1, &group);
+        // Exercise both contiguous and fragmented streams, including an empty middle
+        // group and a mixed call whose globals cross several internal batch boundaries.
+        if (i % 3 == 0) {
+            console_record_barrier_groups(&cl, 1, &group);
+        } else {
+            D3D12_BARRIER_GROUP groups[] = {group, {}, group};
+            groups[0].NumBarriers /= 2;
+            groups[1].Type = D3D12_BARRIER_TYPE_GLOBAL;
+            groups[2].pGlobalBarriers += groups[0].NumBarriers;
+            groups[2].NumBarriers -= groups[0].NumBarriers;
+            if (i % 3 == 2) {
+                groups[1].Type = D3D12_BARRIER_TYPE_TEXTURE;
+                groups[1].NumBarriers = 1;
+                groups[1].pTextureBarriers = &transition;
+                barriers[groups[0].NumBarriers].SyncBefore = D3D12_BARRIER_SYNC_ALL;
+            }
+            console_record_barrier_groups(&cl, ARRAY_COUNT(groups), groups);
+            if (i % 3 == 2) {
+                barriers[groups[0].NumBarriers].SyncBefore = copy;
+                D3D12_TEXTURE_BARRIER back = transition;
+                back.AccessBefore = transition.AccessAfter;
+                back.AccessAfter = transition.AccessBefore;
+                back.LayoutBefore = transition.LayoutAfter;
+                back.LayoutAfter = transition.LayoutBefore;
+                groups[1].pTextureBarriers = &back;
+                console_record_barrier_groups(&cl, 1, &groups[1]);
+            }
+        }
         rec.list->CopyBufferRegion(readback, i * 4, scratch, 0, 4);
         const D3D12_GLOBAL_BARRIER reverse = {copy, copy, src, dst};
         D3D12_BARRIER_GROUP back = {D3D12_BARRIER_TYPE_GLOBAL, 1};
@@ -3462,6 +3510,7 @@ static void test_global_order(ID3D12Device* device, ID3D12CommandQueue* queue, u
     CHECK(readback_equals(readback, pattern, sizeof(pattern)));
     cl.desktop.list->Release();
     free_recorder(&rec);
+    texture.texture->Release();
     readback->Release();
     scratch->Release();
     upload->Release();
