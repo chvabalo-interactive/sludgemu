@@ -65,6 +65,7 @@
 #include "gpu/page_tables.h"
 #include "gpu/texture_untile.h"
 #include "gpu/tile_pool.h"
+#include "hle/d3d12/barriers.h"
 #include "hle/d3d12/d3d12_objects.h"
 #include "hle/d3d12/submit_group.h"
 #include "hle/d3d12/texture_sync.h"
@@ -3417,6 +3418,123 @@ static DWORD WINAPI parallel_submitter(void* context) {
     return 0;
 }
 
+// Copy through a repeatedly overwritten buffer. Runs of identical dependencies
+// straddle the desktop batch limit, with different dependencies on either side.
+static void test_global_order(ID3D12Device* device, ID3D12CommandQueue* queue, u32 slot) {
+    constexpr u32 count = 128;
+    u32 pattern[count];
+    for (u32 i = 0; i < count; i++)
+        pattern[i] = i * 0x9e3779b9u;
+    auto* upload = make_upload(device, sizeof(pattern), pattern);
+    auto* scratch = make_default(device, sizeof(u32));
+    auto* readback = make_readback(device, sizeof(pattern), 0xcc);
+    Recorder rec = {};
+    ConsoleCommandList cl = {};
+    if (!upload || !scratch || !readback || !make_recorder(device, &rec) ||
+        FAILED(rec.list->QueryInterface(IID_PPV_ARGS(&cl.desktop.list))))
+        FATAL("cannot create barrier ordering test");
+    CHECK(SUCCEEDED(rec.allocator->Reset()));
+    CHECK(SUCCEEDED(rec.list->Reset(rec.allocator, nullptr)));
+    const auto copy = D3D12_BARRIER_SYNC_COPY;
+    const auto src = D3D12_BARRIER_ACCESS_COPY_SOURCE, dst = D3D12_BARRIER_ACCESS_COPY_DEST;
+    D3D12_GLOBAL_BARRIER barriers[33];
+    for (auto& barrier : barriers)
+        barrier = {copy, copy, dst, src};
+    D3D12_BARRIER_GROUP group = {D3D12_BARRIER_TYPE_GLOBAL};
+    group.pGlobalBarriers = barriers;
+    for (u32 i = 0; i < count; i++) {
+        rec.list->CopyBufferRegion(scratch, 0, upload, i * 4, 4);
+        group.NumBarriers = 1 + i % ARRAY_COUNT(barriers);
+        console_record_barrier_groups(&cl, 1, &group);
+        rec.list->CopyBufferRegion(readback, i * 4, scratch, 0, 4);
+        const D3D12_GLOBAL_BARRIER reverse = {copy, copy, src, dst};
+        D3D12_BARRIER_GROUP back = {D3D12_BARRIER_TYPE_GLOBAL, 1};
+        back.pGlobalBarriers = &reverse;
+        console_record_barrier_groups(&cl, 1, &back);
+    }
+    CHECK(SUCCEEDED(rec.list->Close()));
+    ID3D12CommandList* lists[] = {rec.list};
+    gpu_queue_wait(slot, gpu_queue_execute(queue, slot, 1, lists));
+    CHECK(SUCCEEDED(device->GetDeviceRemovedReason()));
+    CHECK(readback_equals(readback, pattern, sizeof(pattern)));
+    cl.desktop.list->Release();
+    free_recorder(&rec);
+    readback->Release();
+    scratch->Release();
+    upload->Release();
+}
+
+struct RetireWorker {
+    ID3D12Resource* resource;
+    HANDLE start;
+};
+
+static DWORD WINAPI retire_worker(void* context) {
+    auto* worker = (RetireWorker*)context;
+    WaitForSingleObject(worker->start, INFINITE);
+    IUnknown* refs[67] = {};
+    for (u32 i = 1; i < ARRAY_COUNT(refs); i++)
+        refs[i] = worker->resource;
+    for (u32 i = 0; i < 33; i++) {
+        for (u32 j = 1; j < ARRAY_COUNT(refs); j++)
+            worker->resource->AddRef();
+        gpu_retire_batch(refs, ARRAY_COUNT(refs));
+    }
+    return 0;
+}
+
+extern u32 on_taken_test_retired_objects();
+
+// A new reservation on a different queue must close even a partially filled
+// retirement block. Grow the ring with that partial tail and drain across
+// collection boundaries, leaving only references held by the second queue.
+static void test_retirement_batches(ID3D12Device* device, ID3D12CommandQueue* queue, u32 slot) {
+    ID3D12CommandQueue* tiles = gpu_tile_queue();
+    u32 tile_slot = gpu_tile_queue_slot();
+    ID3D12Resource* resource = make_default(device, 4096);
+    CHECK(tiles && resource);
+    if (!tiles || !resource) {
+        if (resource)
+            resource->Release();
+        return;
+    }
+    gpu_wait_idle();
+    u64 first = gpu_queue_reserve(slot);
+    RetireWorker worker = {resource, CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+    HANDLE threads[4];
+    if (!worker.start)
+        FATAL("cannot create retirement gate");
+    for (auto& thread : threads) {
+        thread = CreateThread(nullptr, 0, retire_worker, &worker, 0, nullptr);
+        if (!thread)
+            FATAL("cannot create retirement worker");
+    }
+    SetEvent(worker.start);
+    for (u32 i = 0; i < 64; i++)
+        gpu_queue_execute(tiles, tile_slot, 0, nullptr);
+    for (auto thread : threads) {
+        CHECK(WaitForSingleObject(thread, INFINITE) == WAIT_OBJECT_0);
+        CloseHandle(thread);
+    }
+    CloseHandle(worker.start);
+    // Finish the other queue's submissions before checking the first drain.
+    gpu_queue_wait(tile_slot, gpu_queue_execute(tiles, tile_slot, 0, nullptr));
+    resource->AddRef();
+    gpu_retire(resource);
+    constexpr u32 first_count = ARRAY_COUNT(threads) * 33 * 66 + 1;
+    u64 second = gpu_queue_reserve(tile_slot);
+    gpu_retire(resource);
+    CHECK(on_taken_test_retired_objects() == first_count + 1);
+    gpu_queue_execute_reserved(queue, slot, first, 0, nullptr);
+    gpu_queue_wait(slot, first);
+    for (u32 i = 0; i < 64 && on_taken_test_retired_objects() > 1; i++)
+        gpu_queue_execute(queue, slot, 0, nullptr);
+    CHECK(on_taken_test_retired_objects() == 1);
+    gpu_queue_execute_reserved(tiles, tile_slot, second, 0, nullptr);
+    gpu_wait_idle();
+    CHECK(on_taken_test_retired_objects() == 0);
+}
+
 extern u32 on_taken_test_upload_holds();
 
 // A stalled title queue must not pin completed upload references. Gate the tile queue
@@ -4024,6 +4142,8 @@ int main(int argc, char** argv) {
     run_coverage_epochs(device, queue, slot, allocator, list);
     run_device_written_pages(device, queue, slot, allocator, list);
     run_parallel_submissions(device);
+    test_global_order(device, queue, slot);
+    test_retirement_batches(device, queue, slot);
     test_upload_retirement(device, queue, slot);
 
     // The page tables' tiles are the only domain this test allocates, and the class's live/pending
@@ -4063,7 +4183,20 @@ int main(int argc, char** argv) {
     // removed fence. The page tables' own queue stays registered and holds the work the proof needs.
     gpu_queue_unregister(slot_b);
     gpu_queue_unregister(slot);
+    gpu_wait_idle();
+    // A reservation that was never handed to the driver cannot have completed.
+    // Removal must not free either FIFO's references as if the fence had passed.
+    ID3D12Resource* pending = make_default(device, 4096);
+    if (!pending)
+        FATAL("cannot create removal test resource");
+    u64 reserved = gpu_queue_reserve(gpu_tile_queue_slot());
+    pending->AddRef();
+    gpu_retire_upload_sources(&pending, 1, reserved);
+    gpu_retire(pending);
     device->RemoveDevice();
+    gpu_wait_idle();
+    CHECK(on_taken_test_retired_objects() == 1);
+    CHECK(on_taken_test_upload_holds() == 1);
     // The removal report runs on the same device (device_only still has one): it logs the DRED query
     // results before the breadcrumb scan, so the output shows whether they answered or were empty.
     CHECK(gpu_device_lost(DXGI_ERROR_DEVICE_REMOVED));

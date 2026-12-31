@@ -601,6 +601,23 @@ void test_indirect_check() {
            0);
     expect(t, "dispatches with a count of 0", INDIRECT_CHECK_DISPATCH, clamped, 3, 12, 3, 0, 0, 0);
 
+    // Divergent invalid, empty and valid lanes across two groups and a partial
+    // third. Invalid tail records past the count must not affect diagnostics.
+    u32 mixed[144 * 3];
+    for (u32 i = 0; i < 144; i++) {
+        mixed[i * 3] = i % 3 == 0 ? big : i % 3 == 1 ? 1 : 0;
+        mixed[i * 3 + 1] = mixed[i * 3 + 2] = 1;
+    }
+    expect(t, "partial counted waves", INDIRECT_CHECK_DISPATCH, mixed, 144, 12, 144, 131, 44, 44);
+    // Cross both common wave sizes and the row boundary, including the case
+    // where the first active lane isn't lane zero.
+    const u32 counts[] = {1, 31, 32, 33, 63, 64, 65, 127, 128, 129, 144, 145};
+    for (u32 n : counts) {
+        u32 active = n > 144 ? 144 : n;
+        expect(t, "counted dispatch boundary", INDIRECT_CHECK_DISPATCH, mixed, 144, 16, 144, n,
+               (active + 1) / 3, (active + 2) / 3);
+    }
+
     // Indexed draws: index count, instances, first index, base vertex, first instance.
     const u32 draws[] = {
         100,        1,      0,          0, 0, // 100 vertices
@@ -656,6 +673,20 @@ void test_indirect_check() {
         expect(t, "mesh records of both sorts", INDIRECT_CHECK_DISPATCH_MESH, ignored, 1, 12, 1, ~0u, 3, 0);
         expect(t, "mesh records with Y and Z", INDIRECT_CHECK_DISPATCH_MESH, filled, 2, 12, 2, ~0u, 5, 0);
         CHECK(!gpu_indirect_check_mesh_as_is(1));
+
+        // Only a non-leading lane has ignored Y/Z. Losing its bit would let
+        // subsequent draws bypass the fixup. The report observes the prior pass.
+        t.mesh_program = 4;
+        u32 rows[96 * 3];
+        for (auto& value : rows)
+            value = 1;
+        rows[63 * 3 + 2] = 0;
+        expect(t, "mixed mesh wave", INDIRECT_CHECK_DISPATCH_MESH, rows, 96, 12, 96, 65, 65, 0);
+        t.mesh_program = 5;
+        expect(t, "ignored lane past count", INDIRECT_CHECK_DISPATCH_MESH, rows, 96, 12, 96, 63, 63, 0);
+        expect(t, "read mesh notes", INDIRECT_CHECK_DISPATCH_MESH, empty, 1, 12, 1, ~0u, 0, 0);
+        CHECK(!gpu_indirect_check_mesh_as_is(4));
+        CHECK(gpu_indirect_check_mesh_as_is(5));
     }
 
     // Every desktop device makes the batch pass's pipeline and command signature.

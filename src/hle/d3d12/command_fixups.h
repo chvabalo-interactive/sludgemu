@@ -2,6 +2,7 @@
 
 #include <windows.h>
 #include <d3d12.h>
+#include <string.h>
 
 #include "common/types.h"
 
@@ -25,6 +26,12 @@ bool console_sync_needs_barrier(u32 sync_flags);
 // selectors (which command processor engine runs the flush) do nothing on desktop.
 bool console_flush_needs_barrier(u32 flush_flags);
 D3D12_BARRIER_SYNC console_partial_producers(u32 flags, bool flush, D3D12_COMMAND_LIST_TYPE type);
+
+// Adjacent identical global barriers in one group have no work or layout change
+// between them. Never fold a split endpoint or carry this across group boundaries.
+inline bool console_duplicate_global(const D3D12_GLOBAL_BARRIER& a, const D3D12_GLOBAL_BARRIER& b) {
+    return !memcmp(&a, &b, sizeof(a)) && !((a.SyncBefore | a.SyncAfter) & D3D12_BARRIER_SYNC_SPLIT);
+}
 
 // Map a legacy or enhanced split onto a single desktop texture. False skips a begin
 // whose transition must instead happen whole at the end.

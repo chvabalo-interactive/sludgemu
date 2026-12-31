@@ -982,9 +982,12 @@ struct GpuQueueSlot {
     SRWLOCK exec_lock; // see the locks above; zero is SRWLOCK_INIT
 };
 
-struct RetiredObject {
-    IUnknown* object;
+// References retired together share one all-queue snapshot. Keep the FIFO in small
+// blocks so single-object retirements don't need a separate heap allocation either.
+struct RetiredBlock {
     GpuRetirePoint point;
+    IUnknown* objects[16];
+    u32 first, end;
 };
 
 static SRWLOCK g_submit_lock = SRWLOCK_INIT;
@@ -1005,10 +1008,19 @@ struct QueuedSignal {
 };
 static QueuedSignal g_queued_signals[QUEUED_SIGNALS];
 static u32 g_queued_signal_count;
-static RetiredObject* g_retired = nullptr;
+static RetiredBlock* g_retired = nullptr;
+static u32 g_retired_blocks = 0;
 static u32 g_retired_head = 0;
 static u32 g_retired_count = 0;
 static u32 g_retired_capacity = 0; // power of two
+// Only append to a partial tail until the next number is issued on ANY queue.
+// Leaving a slot drains it; a replacement can't have work without a new number.
+static bool g_retired_tail_open = false;
+
+static u64 next_submission_locked(GpuQueueSlot& q) {
+    g_retired_tail_open = false;
+    return ++q.submitted;
+}
 
 // Async background thread for releasing retired D3D12 COM objects whose GPU retire point is reached,
 // keeping COM destruction stalls (20-163 ms) off critical submission threads.
@@ -1163,23 +1175,23 @@ static void note_tile_submission_locked(u32 slot, u64 number) {
         g_tile_last = number;
 }
 
-// Ensures g_retired FIFO ring can hold `extra` more items. Caller holds g_submit_lock exclusively.
+// Ensures the FIFO ring can hold `extra` more blocks. Caller holds g_submit_lock exclusively.
 static bool retired_ensure_locked(u32 extra) {
-    if (g_retired_count + extra <= g_retired_capacity)
+    if (g_retired_blocks + extra <= g_retired_capacity)
         return true;
-    u32 new_cap = g_retired_capacity ? g_retired_capacity : 256;
-    while (new_cap < g_retired_count + extra)
+    u32 new_cap = g_retired_capacity ? g_retired_capacity : 64;
+    while (new_cap < g_retired_blocks + extra)
         new_cap *= 2;
-    RetiredObject* grown = (RetiredObject*)malloc((usize)new_cap * sizeof(RetiredObject));
+    RetiredBlock* grown = (RetiredBlock*)malloc((usize)new_cap * sizeof(RetiredBlock));
     if (!grown)
         return false;
-    if (g_retired_count) {
+    if (g_retired_blocks) {
         u32 first = g_retired_capacity - g_retired_head;
-        if (first > g_retired_count)
-            first = g_retired_count;
-        memcpy(grown, g_retired + g_retired_head, (usize)first * sizeof(RetiredObject));
-        if (g_retired_count > first)
-            memcpy(grown + first, g_retired, (usize)(g_retired_count - first) * sizeof(RetiredObject));
+        if (first > g_retired_blocks)
+            first = g_retired_blocks;
+        memcpy(grown, g_retired + g_retired_head, (usize)first * sizeof(RetiredBlock));
+        if (g_retired_blocks > first)
+            memcpy(grown + first, g_retired, (usize)(g_retired_blocks - first) * sizeof(RetiredBlock));
     }
     free(g_retired);
     g_retired = grown;
@@ -1247,6 +1259,8 @@ static u32 take_uploads_locked(IUnknown** out, u32 cap) {
     if (!g_upload_holds.count || !cap)
         return 0;
     u64 done = g_queues[g_tile_slot].fence->GetCompletedValue();
+    if (done == UINT64_MAX)
+        return 0; // removal isn't proof of upload completion
     u32 n = 0;
     auto& holds = g_upload_holds;
     while (n < cap && holds.first < holds.count && holds.data[holds.first].submission <= done)
@@ -1257,6 +1271,13 @@ static u32 take_uploads_locked(IUnknown** out, u32 cap) {
 }
 
 #ifdef SLUDGE_ON_TAKEN_TEST
+u32 on_taken_test_retired_objects() {
+    AcquireSRWLockShared(&g_submit_lock);
+    u32 count = g_retired_count;
+    ReleaseSRWLockShared(&g_submit_lock);
+    return count;
+}
+
 u32 on_taken_test_upload_holds() {
     AcquireSRWLockShared(&g_submit_lock);
     u32 count = g_upload_holds.count - g_upload_holds.first;
@@ -1276,7 +1297,7 @@ static u32 collect_take_locked(IUnknown** out, u32 cap) {
     u32 taken = uploads;
     u32 mask = g_retired_capacity - 1;
     while (g_retired_count && taken < cap) {
-        const RetiredObject& r = g_retired[g_retired_head];
+        RetiredBlock& r = g_retired[g_retired_head];
         bool done = true;
         for (u32 q = 0; q < GPU_MAX_QUEUES; q++) {
             u64 need = r.point.after[q];
@@ -1284,7 +1305,8 @@ static u32 collect_take_locked(IUnknown** out, u32 cap) {
                 continue;
             if (need > g_queues[q].completed) {
                 u64 comp = g_queues[q].fence->GetCompletedValue();
-                if (comp > g_queues[q].completed)
+                // Never promote device removal to a permanent all-submissions watermark.
+                if (comp != UINT64_MAX && comp > g_queues[q].completed)
                     g_queues[q].completed = comp;
                 if (need > g_queues[q].completed) {
                     done = false;
@@ -1294,9 +1316,17 @@ static u32 collect_take_locked(IUnknown** out, u32 cap) {
         }
         if (!done)
             break;
-        out[taken++] = r.object;
-        g_retired_head = (g_retired_head + 1) & mask;
-        g_retired_count--;
+        u32 n = r.end - r.first;
+        if (n > cap - taken)
+            n = cap - taken;
+        memcpy(out + taken, r.objects + r.first, n * sizeof(IUnknown*));
+        taken += n;
+        r.first += n;
+        g_retired_count -= n;
+        if (r.first == r.end) {
+            g_retired_head = (g_retired_head + 1) & mask;
+            g_retired_blocks--;
+        }
     }
     if (uploads == cap / 2)
         taken += take_uploads_locked(out + taken, cap - taken);
@@ -1394,7 +1424,7 @@ u64 gpu_queue_submitted(u32 slot) {
     GpuQueueSlot& q = g_queues[slot];
     AcquireSRWLockExclusive(&q.exec_lock);
     AcquireSRWLockExclusive(&g_submit_lock);
-    u64 number = ++q.submitted;
+    u64 number = next_submission_locked(q);
     q.handing = q.pt_writer = number; // externally submitted lists: unknown accesses
     q.queue->Signal(q.fence, number);
     q.executed = number;
@@ -1445,7 +1475,7 @@ static u64 execute_submission(ID3D12CommandQueue* queue, u32 slot, u64 number, u
     AcquireSRWLockExclusive(&g_submit_lock);
     TileDependency tiles = count ? tile_dependency_locked(q, access) : TileDependency{};
     if (!number)
-        number = ++q.submitted;
+        number = next_submission_locked(q);
     q.handing = number;
     if (count && access == GpuListAccess::Title)
         q.pt_writer = number;
@@ -1496,7 +1526,7 @@ u64 gpu_queue_reserve(u32 slot) {
     if (slot >= GPU_MAX_QUEUES)
         return 0;
     AcquireSRWLockExclusive(&g_submit_lock);
-    u64 number = ++g_queues[slot].submitted;
+    u64 number = next_submission_locked(g_queues[slot]);
     ReleaseSRWLockExclusive(&g_submit_lock);
     return number;
 }
@@ -1808,6 +1838,13 @@ void gpu_set_name(ID3D12Object* object, const char* format, ...) {
     object->SetName(wide);
 }
 
+static void retire_point_locked(GpuRetirePoint* out) {
+    for (u32 q = 0; q < GPU_MAX_QUEUES; q++) {
+        out->after[q] = g_queues[q].queue ? g_queues[q].submitted : 0;
+        out->generation[q] = g_queues[q].generation;
+    }
+}
+
 void gpu_retire_batch(IUnknown* const* objects, u32 count) {
     if (!objects || !count)
         return;
@@ -1817,7 +1854,13 @@ void gpu_retire_batch(IUnknown* const* objects, u32 count) {
     if (!non_null)
         return;
     AcquireSRWLockExclusive(&g_submit_lock);
-    if (!retired_ensure_locked(non_null)) {
+    constexpr u32 block_size = ARRAY_COUNT(RetiredBlock::objects);
+    u32 spare = 0;
+    if (g_retired_blocks && g_retired_tail_open) {
+        const auto& tail = g_retired[(g_retired_head + g_retired_blocks - 1) & (g_retired_capacity - 1)];
+        spare = block_size - tail.end;
+    }
+    if (non_null > spare && !retired_ensure_locked(1 + (non_null - spare - 1) / block_size)) {
         // Out of memory: wait for the GPU rather than release something it may be using.
         ReleaseSRWLockExclusive(&g_submit_lock);
         LOG_E("gpu", "retire list full; waiting for the GPU to go idle");
@@ -1827,20 +1870,24 @@ void gpu_retire_batch(IUnknown* const* objects, u32 count) {
                 objects[i]->Release();
         return;
     }
-    GpuRetirePoint point = {};
-    for (u32 q = 0; q < GPU_MAX_QUEUES; q++) {
-        point.after[q] = g_queues[q].queue ? g_queues[q].submitted : 0;
-        point.generation[q] = g_queues[q].generation;
-    }
+    // Growth may have moved the tail. Snapshot only once for all new blocks.
+    GpuRetirePoint point;
+    if (non_null > spare)
+        retire_point_locked(&point);
     u32 mask = g_retired_capacity - 1;
+    RetiredBlock* tail = spare ? &g_retired[(g_retired_head + g_retired_blocks - 1) & mask] : nullptr;
     for (u32 i = 0; i < count; i++) {
         if (!objects[i])
             continue;
-        RetiredObject& r = g_retired[(g_retired_head + g_retired_count) & mask];
-        r.object = objects[i];
-        r.point = point;
-        g_retired_count++;
+        if (!tail || tail->end == block_size) {
+            tail = &g_retired[(g_retired_head + g_retired_blocks++) & mask];
+            tail->point = point;
+            tail->first = tail->end = 0;
+        }
+        tail->objects[tail->end++] = objects[i];
     }
+    g_retired_tail_open = true;
+    g_retired_count += non_null;
     IUnknown* released[64];
     u32 rel_count = 0;
     if (g_retired_count >= 1024)
@@ -1858,10 +1905,7 @@ void gpu_retire(IUnknown* object) {
 
 void gpu_retire_point(GpuRetirePoint* out) {
     AcquireSRWLockShared(&g_submit_lock);
-    for (u32 q = 0; q < GPU_MAX_QUEUES; q++) {
-        out->after[q] = g_queues[q].queue ? g_queues[q].submitted : 0;
-        out->generation[q] = g_queues[q].generation;
-    }
+    retire_point_locked(out);
     ReleaseSRWLockShared(&g_submit_lock);
 }
 

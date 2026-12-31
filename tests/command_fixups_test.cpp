@@ -10,6 +10,19 @@
 #include "test.h"
 
 static void test_syncs() {
+    const auto cs = D3D12_BARRIER_SYNC_COMPUTE_SHADING;
+    const auto uav = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
+    const D3D12_GLOBAL_BARRIER a = {cs, cs, uav, uav};
+    CHECK(console_duplicate_global(a, a));
+    CHECK(!console_duplicate_global(a, {D3D12_BARRIER_SYNC_ALL, cs, uav, uav}));
+    CHECK(!console_duplicate_global(a, {cs, D3D12_BARRIER_SYNC_ALL, uav, uav}));
+    CHECK(!console_duplicate_global(a, {cs, cs, D3D12_BARRIER_ACCESS_COMMON, uav}));
+    CHECK(!console_duplicate_global(a, {cs, cs, uav, D3D12_BARRIER_ACCESS_COMMON}));
+    const D3D12_GLOBAL_BARRIER begin = {cs, D3D12_BARRIER_SYNC_SPLIT, uav, uav};
+    const D3D12_GLOBAL_BARRIER end = {D3D12_BARRIER_SYNC_SPLIT, cs, uav, uav};
+    CHECK(!console_duplicate_global(begin, begin));
+    CHECK(!console_duplicate_global(end, end));
+
     CHECK(!console_sync_needs_barrier(0));
     CHECK(!console_sync_needs_barrier(0x1));             // instruction cache invalidation
     CHECK(!console_sync_needs_barrier(0x3));             // ... over a margin
@@ -139,6 +152,9 @@ static void test_barrier_texture_state_sync() {
     const D3D12_BARRIER_SYNC split =
         (D3D12_BARRIER_SYNC)(D3D12_BARRIER_SYNC_SPLIT | D3D12_BARRIER_SYNC_COPY);
     CHECK(console_barrier_sync(split, D3D12_BARRIER_ACCESS_COPY_SOURCE) == split);
+    const D3D12_GLOBAL_BARRIER combined = {split, D3D12_BARRIER_SYNC_COPY,
+                                           D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_COPY_SOURCE};
+    CHECK(!console_duplicate_global(combined, combined));
 }
 
 static void test_clear_flags() {

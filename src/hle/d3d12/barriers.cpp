@@ -861,6 +861,10 @@ void console_record_barrier_groups(ConsoleCommandList* self, u32 count, const D3
         switch (g.Type) {
         case D3D12_BARRIER_TYPE_GLOBAL:
             for (u32 i = 0; i < g.NumBarriers; i++) {
+                // Mixed calls flush globals before buffers and textures. Keep their
+                // batch boundaries intact so no global moves across a layout change.
+                if (count == 1 && i && console_duplicate_global(g.pGlobalBarriers[i - 1], g.pGlobalBarriers[i]))
+                    continue;
                 if (eb.gn == BARRIER_BATCH_GLOBAL)
                     flush_enhanced_batch(self, &eb);
                 D3D12_GLOBAL_BARRIER b = g.pGlobalBarriers[i];

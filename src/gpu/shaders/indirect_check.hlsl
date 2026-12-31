@@ -63,6 +63,14 @@ uint clamp_instances(uint count, uint instances) {
     return count == 0 || instances <= MAX_DRAWN / count ? instances : MAX_DRAWN / count;
 }
 
+// Each group checks one row (one kind and mesh slot). Count only lanes
+// taking this branch, including partial waves at the end of a counted row.
+void note_zeroed(uint kind) {
+    uint n = WaveActiveCountBits(true);
+    if (WaveIsFirstLane())
+        zeroed.InterlockedAdd(kind * 4, n);
+}
+
 void check(Check p, uint i) {
     uint bytes = p.kind == KIND_DRAW_INDEXED ? 20 : p.kind == KIND_DRAW ? 16 : 12;
     uint count = p.max_count;
@@ -87,10 +95,10 @@ void check(Check p, uint i) {
         } else if (r.z > p.index_limit || r.x > p.index_limit - r.z) {
             r = uint4(0, 0, 0, 0);
             first_instance = 0;
-            zeroed.InterlockedAdd(KIND_DRAW_INDEXED * 4, 1);
+            note_zeroed(KIND_DRAW_INDEXED);
         } else if (clamp_instances(r.x, r.y) != r.y) {
             r.y = clamp_instances(r.x, r.y);
-            zeroed.InterlockedAdd(KIND_DRAW_INDEXED * 4, 1);
+            note_zeroed(KIND_DRAW_INDEXED);
         }
         dst.Store4(to, r);
         dst.Store(to + 16, first_instance);
@@ -104,10 +112,10 @@ void check(Check p, uint i) {
             r = uint4(0, 0, 0, 0);
         } else if (r.x >= MAX_VERTICES) {
             r = uint4(0, 0, 0, 0);
-            zeroed.InterlockedAdd(KIND_DRAW * 4, 1);
+            note_zeroed(KIND_DRAW);
         } else if (clamp_instances(r.x, r.y) != r.y) {
             r.y = clamp_instances(r.x, r.y);
-            zeroed.InterlockedAdd(KIND_DRAW * 4, 1);
+            note_zeroed(KIND_DRAW);
         }
         dst.Store4(to, r);
         return;
@@ -116,9 +124,19 @@ void check(Check p, uint i) {
     // Console mesh dispatches are one row of groups (see list_dispatch_mesh): the hardware takes X alone,
     // and producers leave Y and Z as they like (0 among them).
     if (p.kind == KIND_DISPATCH_MESH) {
-        if (g.x != 0)
-            zeroed.InterlockedOr((KINDS + p.index_limit) * 4, all(g.yz == 1) ? MESH_AS_IS : MESH_IGNORED);
-        g.yz = uint2(1, 1);
+        if (g.x != 0) {
+            uint note = all(g.yz == 1) ? MESH_AS_IS : MESH_IGNORED;
+            uint notes = WaveActiveBitOr(note);
+            if (WaveIsFirstLane())
+                zeroed.InterlockedOr((KINDS + p.index_limit) * 4, notes);
+        }
+        // A single row within the dimension limit is also within the total limit.
+        if (g.x > MAX_GROUPS_PER_DIMENSION) {
+            g.x = 0;
+            note_zeroed(KIND_DISPATCH_MESH);
+        }
+        dst.Store3(to, g.x ? uint3(g.x, 1, 1) : uint3(0, 0, 0));
+        return;
     }
     if (g.x == 0 || g.y == 0 || g.z == 0) {
         dst.Store3(to, uint3(0, 0, 0));
@@ -127,7 +145,7 @@ void check(Check p, uint i) {
     bool outside = max(g.x, max(g.y, g.z)) > MAX_GROUPS_PER_DIMENSION;
 #ifdef WIDE_DISPATCH_X
     // Y and Z within the limit keep y * z below 2^32.
-    if (p.kind == KIND_DISPATCH && g.x > MAX_GROUPS_PER_DIMENSION && max(g.y, g.z) <= MAX_GROUPS_PER_DIMENSION)
+    if (g.x > MAX_GROUPS_PER_DIMENSION && max(g.y, g.z) <= MAX_GROUPS_PER_DIMENSION)
         outside = g.x > MAX_WIDE_GROUPS || g.y * g.z > MAX_WIDE_GROUPS / g.x;
 #endif
     // A record within the per-dimension limit in every dimension can still name an absurd total
@@ -137,7 +155,7 @@ void check(Check p, uint i) {
         outside = true;
     if (outside) {
         g = uint3(0, 0, 0);
-        zeroed.InterlockedAdd(p.kind * 4, 1);
+        note_zeroed(KIND_DISPATCH);
     }
     dst.Store3(to, g);
 }
