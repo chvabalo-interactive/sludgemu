@@ -174,9 +174,9 @@ void achievement_toast(ImFont* heading) {
 
 namespace {
 constexpr ImU32 earned = IM_COL32(124, 219, 108, 255);
-constexpr ImU32 muted = IM_COL32(190, 195, 199, 255);
+// Tiers and the unlocked state retain their own colors; page chrome follows the ImGui style.
 constexpr const char* tiers[] = {"All tiers", "Unranked", "Bronze", "Silver", "Gold", "Platinum"};
-constexpr ImU32 metal[] = {muted, IM_COL32(242, 165, 109, 255), IM_COL32(211, 222, 237, 255),
+constexpr ImU32 metal[] = {IM_COL32(190, 195, 199, 255), IM_COL32(242, 165, 109, 255), IM_COL32(211, 222, 237, 255),
                            IM_COL32(255, 207, 87, 255), IM_COL32(118, 231, 244, 255)};
 enum Status { All, Locked, InProgress, Unlocked };
 constexpr const char* statuses[] = {"All statuses", "Locked", "In progress", "Unlocked"};
@@ -194,9 +194,9 @@ bool matches(const Achievement& a, int tier, int status) {
 
 void progress_line(ImVec2 p, float width, float height, float fraction) {
     auto* dl = ImGui::GetWindowDrawList();
-    dl->AddRectFilled(p, ImVec2(p.x + width, p.y + height), IM_COL32(91, 96, 99, 255), height / 2);
+    dl->AddRectFilled(p, ImVec2(p.x + width, p.y + height), ImGui::GetColorU32(ImGuiCol_Border), height / 2);
     if (fraction > 0)
-        dl->AddRectFilled(p, ImVec2(p.x + width * fraction, p.y + height), earned, height / 2);
+        dl->AddRectFilled(p, ImVec2(p.x + width * fraction, p.y + height), ImGui::GetColorU32(ImGuiCol_CheckMark), height / 2);
 }
 
 void achievement_card(const Achievement& a, ImFont* heading) {
@@ -225,8 +225,10 @@ void achievement_card(const Achievement& a, ImFont* heading) {
 
     auto* dl = ImGui::GetWindowDrawList();
     float right = p.x + width - pad, x = right - body, bottom = p.y + height;
+    const ImU32 muted = ImGui::GetColorU32(ImGuiCol_TextDisabled);
+    const ImU32 text = ImGui::GetColorU32(ImGuiCol_Text);
     ImU32 color = metal[(int)a.medal];
-    dl->AddRectFilled(p, ImVec2(p.x + width, bottom), IM_COL32(43, 46, 49, 245), h * .32f);
+    dl->AddRectFilled(p, ImVec2(p.x + width, bottom), ImGui::GetColorU32(ImGuiCol_FrameBg), h * .32f);
     ImVec2 icon(p.x + 2.1f * h, p.y + height / 2);
     ImFontAtlasRect art_rect;
     auto card_art = hidden ? art.end() : art.find(a.icon_path);
@@ -238,15 +240,15 @@ void achievement_card(const Achievement& a, ImFont* heading) {
                             IM_COL32_WHITE, h * .28f);
         dl->AddRect(lo, hi, color, h * .28f, 0, h * .07f);
     } else {
-        dl->AddCircleFilled(icon, h * 1.48f, IM_COL32(25, 27, 30, 255));
+        dl->AddCircleFilled(icon, h * 1.48f, ImGui::GetColorU32(ImGuiCol_WindowBg));
         dl->AddCircle(icon, h * 1.45f, color, 0, h * .09f);
         if (a.rare)
             diamond(dl, icon, h * .94f, 0, 1);
         else
             achievement_trophy(dl, icon, h * .83f, color);
     }
-    dl->AddText(heading, h, ImVec2(x, p.y + pad), IM_COL32_WHITE, name, nullptr, title_width);
-    dl->AddText(heading, h, ImVec2(right - sw, p.y + pad), IM_COL32_WHITE, score);
+    dl->AddText(heading, h, ImVec2(x, p.y + pad), text, name, nullptr, title_width);
+    dl->AddText(heading, h, ImVec2(right - sw, p.y + pad), text, score);
     if (*description)
         dl->AddText(regular, detail_size, ImVec2(x, p.y + pad + title_h + h * .3f), muted, description, nullptr, body);
 

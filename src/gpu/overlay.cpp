@@ -12,6 +12,7 @@
 #include "common/log.h"
 #include "common/str.h"
 #include "gpu/achievement_ui.h"
+#include "gpu/appearance_palette.h"
 #include "hle/xgameruntime/achievements.h"
 #include "hle/xgameruntime/text_entry.h"
 #include "gpu/gpu.h"
@@ -169,27 +170,17 @@ static void flag_set(volatile long* flag, long value) {
     InterlockedExchange(flag, value);
 }
 
-// RGB without alpha; shared by the style and the custom controls.
-enum : u32 {
-    k_col_bg = 0x152528,
-    k_col_header = 0x0f1c1e,
-    k_col_sidebar = 0x0f1c1e,
-    k_col_card = 0x233638,
-    k_col_card_hover = 0x425e5e,
-    k_col_edge = 0x2d4f56,
-    k_col_text = 0xeaeeee,
-    k_col_dim = 0x9ebdbb,
-    k_col_accent = 0xff8349,
-    k_col_selected = 0x503b2f,
-    k_col_amber = 0xfdb292,
-    k_col_graph = 0xa1cdd8,
-};
+// Chosen once, at first overlay activation on the present thread. Custom-painted
+// controls and the ImGui/ImPlot styles all consume the same immutable session colors.
+static AppearancePalette palette = appearance_palette(AppearanceTheme::Midnight);
+constexpr u32 k_warning = 0xffc781, k_error = 0xff9288, k_success = 0x85d99a;
+
 static ImVec4 rgba(u32 rgb, f32 a = 1.0f) {
     return ImVec4((f32)((rgb >> 16) & 0xff) / 255.0f, (f32)((rgb >> 8) & 0xff) / 255.0f,
                   (f32)(rgb & 0xff) / 255.0f, a);
 }
 static ImU32 rgba32(u32 rgb, f32 a = 1.0f) {
-    return ImGui::ColorConvertFloat4ToU32(rgba(rgb, a));
+    return IM_COL32((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255, (int)(a * 255.0f + 0.5f));
 }
 // Design-space (96 dpi, scale 1.0) pixels to current scaled pixels.
 static f32 ui(f32 v) {
@@ -250,32 +241,39 @@ static ImFont* load_font(const wchar_t* dir, const wchar_t* file, float pixels) 
 // dpi * the user's UI scale, so a scale change applies live without rebuilding anything.
 static void apply_style(ImGuiStyle& s) {
     ImGui::StyleColorsDark(&s);
-    s.Colors[ImGuiCol_WindowBg] = rgba(k_col_bg);
+    s.Colors[ImGuiCol_WindowBg] = rgba(palette.bg);
     s.Colors[ImGuiCol_ChildBg] = ImVec4(0, 0, 0, 0);
-    s.Colors[ImGuiCol_PopupBg] = rgba(k_col_header, 0.98f);
-    s.Colors[ImGuiCol_Border] = rgba(k_col_edge);
-    s.Colors[ImGuiCol_FrameBg] = rgba(k_col_card);
-    s.Colors[ImGuiCol_FrameBgHovered] = rgba(k_col_card_hover);
-    s.Colors[ImGuiCol_FrameBgActive] = rgba(k_col_card_hover);
-    s.Colors[ImGuiCol_Text] = rgba(k_col_text);
-    s.Colors[ImGuiCol_TextDisabled] = rgba(k_col_dim);
-    s.Colors[ImGuiCol_TextLink] = rgba(k_col_accent);
-    s.Colors[ImGuiCol_CheckMark] = rgba(k_col_accent);
-    s.Colors[ImGuiCol_SliderGrab] = rgba(k_col_accent);
-    s.Colors[ImGuiCol_SliderGrabActive] = rgba(k_col_accent);
-    s.Colors[ImGuiCol_Button] = rgba(k_col_card);
-    s.Colors[ImGuiCol_ButtonHovered] = rgba(k_col_card_hover);
-    s.Colors[ImGuiCol_ButtonActive] = rgba(k_col_selected);
-    s.Colors[ImGuiCol_Header] = rgba(k_col_accent, 0.14f);
-    s.Colors[ImGuiCol_HeaderHovered] = rgba(k_col_accent, 0.20f);
-    s.Colors[ImGuiCol_HeaderActive] = rgba(k_col_accent, 0.28f);
-    s.Colors[ImGuiCol_Separator] = rgba(k_col_edge);
+    s.Colors[ImGuiCol_PopupBg] = rgba(palette.popup, 0.98f);
+    s.Colors[ImGuiCol_Border] = rgba(palette.border);
+    s.Colors[ImGuiCol_FrameBg] = rgba(palette.panel);
+    s.Colors[ImGuiCol_FrameBgHovered] = rgba(palette.hover);
+    s.Colors[ImGuiCol_FrameBgActive] = rgba(palette.selected);
+    s.Colors[ImGuiCol_Text] = rgba(palette.fg);
+    s.Colors[ImGuiCol_TextDisabled] = rgba(palette.muted);
+    s.Colors[ImGuiCol_TextLink] = rgba(palette.accent);
+    s.Colors[ImGuiCol_CheckMark] = rgba(palette.accent);
+    s.Colors[ImGuiCol_SliderGrab] = rgba(palette.accent);
+    s.Colors[ImGuiCol_SliderGrabActive] = rgba(palette.accent);
+    s.Colors[ImGuiCol_Button] = rgba(palette.panel);
+    s.Colors[ImGuiCol_ButtonHovered] = rgba(palette.hover);
+    s.Colors[ImGuiCol_ButtonActive] = rgba(palette.selected);
+    s.Colors[ImGuiCol_Header] = rgba(palette.accent, 0.14f);
+    s.Colors[ImGuiCol_HeaderHovered] = rgba(palette.accent, 0.20f);
+    s.Colors[ImGuiCol_HeaderActive] = rgba(palette.accent, 0.28f);
+    s.Colors[ImGuiCol_Separator] = rgba(palette.border);
     s.Colors[ImGuiCol_ScrollbarBg] = ImVec4(0, 0, 0, 0);
-    s.Colors[ImGuiCol_ScrollbarGrab] = rgba(k_col_card_hover);
-    s.Colors[ImGuiCol_ScrollbarGrabHovered] = rgba(k_col_dim, 0.55f);
-    s.Colors[ImGuiCol_ScrollbarGrabActive] = rgba(k_col_dim, 0.75f);
-    s.Colors[ImGuiCol_PlotLines] = rgba(k_col_accent);
-    s.Colors[ImGuiCol_PlotHistogram] = rgba(k_col_accent);
+    s.Colors[ImGuiCol_ScrollbarGrab] = rgba(palette.input);
+    s.Colors[ImGuiCol_ScrollbarGrabHovered] = rgba(palette.muted, 0.55f);
+    s.Colors[ImGuiCol_ScrollbarGrabActive] = rgba(palette.muted, 0.75f);
+    s.Colors[ImGuiCol_PlotLines] = rgba(palette.accent);
+    s.Colors[ImGuiCol_PlotHistogram] = rgba(palette.accent);
+    s.Colors[ImGuiCol_PlotLinesHovered] = rgba(palette.sub);
+    s.Colors[ImGuiCol_PlotHistogramHovered] = rgba(palette.sub);
+    s.Colors[ImGuiCol_SeparatorHovered] = rgba(palette.input);
+    s.Colors[ImGuiCol_SeparatorActive] = rgba(palette.accent);
+    s.Colors[ImGuiCol_TextSelectedBg] = rgba(palette.accent, 0.24f);
+    s.Colors[ImGuiCol_InputTextCursor] = rgba(palette.accent);
+    s.Colors[ImGuiCol_NavCursor] = rgba(palette.accent);
     s.WindowRounding = 8.0f;
     s.ChildRounding = 6.0f;
     s.FrameRounding = 5.0f;
@@ -360,19 +358,20 @@ static bool overlay_init(ID3D12CommandQueue* queue, DXGI_FORMAT rtv_format) {
     // Achievement card artwork reserves its rectangles here too (bounded, see achievement_ui.cpp):
     // registered before the first frame, filled once after the glyph bake, immutable afterwards.
     achievement_art_init(io.Fonts);
+    palette = appearance_palette(appearance_theme_load());
     apply_style(g->base_style);
     ImGui::GetStyle() = g->base_style;
     {
         ImPlotStyle& ps = ImPlot::GetStyle();
         // AddColormap requires at least two colors (upstream assert); the line samples index 0.
-        const ImVec4 line[] = {rgba(k_col_graph), rgba(k_col_accent)};
+        const ImVec4 line[] = {rgba(palette.accent), rgba(palette.sub)};
         ps.Colormap = ImPlot::AddColormap("overlay", line, ARRAY_COUNT(line));
-        ps.Colors[ImPlotCol_FrameBg] = rgba(k_col_bg);
-        ps.Colors[ImPlotCol_PlotBg] = rgba(k_col_sidebar);
-        ps.Colors[ImPlotCol_AxisBg] = rgba(k_col_sidebar);
-        ps.Colors[ImPlotCol_AxisGrid] = rgba(k_col_edge, 0.6f);
-        ps.Colors[ImPlotCol_AxisText] = rgba(k_col_dim);
-        ps.Colors[ImPlotCol_PlotBorder] = rgba(k_col_edge);
+        ps.Colors[ImPlotCol_FrameBg] = rgba(palette.bg);
+        ps.Colors[ImPlotCol_PlotBg] = rgba(palette.chrome);
+        ps.Colors[ImPlotCol_AxisBg] = rgba(palette.chrome);
+        ps.Colors[ImPlotCol_AxisGrid] = rgba(palette.border, 0.6f);
+        ps.Colors[ImPlotCol_AxisText] = rgba(palette.muted);
+        ps.Colors[ImPlotCol_PlotBorder] = rgba(palette.border);
         ps.PlotPadding = {0.0f, 0.0f};
         ps.PlotBorderSize = 0.0f;
         ps.UseLocalTime = false;
@@ -523,7 +522,7 @@ static void help_tooltip(const char* text) {
 
 static void section(const char* title) {
     ImGui::Spacing();
-    ImGui::PushStyleColor(ImGuiCol_Text, rgba(k_col_accent));
+    ImGui::PushStyleColor(ImGuiCol_Text, rgba(palette.accent));
     ImGui::SeparatorText(title);
     ImGui::PopStyleColor();
 }
@@ -548,7 +547,7 @@ static void info_row(const char* label, const char* fmt, ...) {
     vsnprintf(value, sizeof(value), fmt, args);
     va_end(args);
     ImGui::TextDisabled("%s", label);
-    same_line_right(value, k_col_text);
+    same_line_right(value, palette.fg);
 }
 
 static void status_line(const char* text, u32 color) {
@@ -571,11 +570,11 @@ static bool row_check(const char* label, const char* help, bool* value) {
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const float x = p.x + width, y = p.y + height * 0.5f;
     dl->AddText(ImVec2(p.x, y - ImGui::GetTextLineHeight() * 0.5f),
-                rgba32(ImGui::IsItemHovered() ? k_col_accent : k_col_text), label);
+                rgba32(ImGui::IsItemHovered() ? palette.accent : palette.fg), label);
     dl->AddRectFilled(ImVec2(x - ui(36), y - ui(10)), ImVec2(x, y + ui(10)),
-                      rgba32(*value ? k_col_accent : k_col_card_hover), ui(10));
+                      rgba32(*value ? palette.accent : palette.hover), ui(10));
     dl->AddCircleFilled(ImVec2(x - ui(*value ? 10 : 26), y), ui(7),
-                        rgba32(*value ? k_col_bg : k_col_text));
+                        rgba32(*value ? palette.ink : palette.fg));
     help_tooltip(help);
     return changed;
 }
@@ -615,7 +614,7 @@ static void row_slider(const char* label, const char* help, float* value, float 
     help_tooltip(help);
     char percent[16];
     snprintf(percent, sizeof(percent), "%.0f%%", *value * 100.0);
-    same_line_right(percent, k_col_accent);
+    same_line_right(percent, palette.accent);
     ImGui::PushID(label);
     ImGui::SetNextItemWidth(-FLT_MIN);
     if (ImGui::SliderFloat("##value", value, lo, hi, "", ImGuiSliderFlags_NoInput))
@@ -735,7 +734,7 @@ static void build_hud() {
         f32 row_h = icon_h > big_h ? icon_h : big_h;
         f32 big_y = line_y + (row_h - big_h) * 0.5f;
         ImGui::SetCursorPosY(big_y);
-        ImGui::TextColored(rgba(k_col_accent), "%.1f", (double)fps);
+        ImGui::TextColored(rgba(palette.accent), "%.1f", (double)fps);
         if (big_font)
             ImGui::PopFont();
         f32 small_y = big_y + big_h - ImGui::GetFontSize();
@@ -744,7 +743,7 @@ static void build_hud() {
         ImGui::SameLine(0.0f, ui(5.0f));
         ImGui::SetCursorPosY(small_y);
         ImGui::TextDisabled("native FPS");
-        same_line_right(ms, k_col_text, small_y);
+        same_line_right(ms, palette.fg, small_y);
 
         if (set.graph) {
             ImGui::Spacing();
@@ -822,14 +821,14 @@ static void nav_item(const char* label, int index, f32 width, f32 height) {
     bool selected = g->category == index;
     ImDrawList* dl = ImGui::GetWindowDrawList();
     if (selected)
-        dl->AddRectFilled(p, ImVec2(p.x + width, p.y + height), rgba32(k_col_selected), ui(6));
+        dl->AddRectFilled(p, ImVec2(p.x + width, p.y + height), rgba32(palette.selected), ui(6));
     else if (hovered)
-        dl->AddRectFilled(p, ImVec2(p.x + width, p.y + height), rgba32(0xffffff, 0.05f), ui(6.0f));
+        dl->AddRectFilled(p, ImVec2(p.x + width, p.y + height), rgba32(palette.secondary), ui(6.0f));
     if (selected)
         dl->AddRectFilled(ImVec2(p.x, p.y + ui(7.0f)), ImVec2(p.x + ui(2.0f), p.y + height - ui(7.0f)),
-                          rgba32(k_col_accent), ui(1.0f));
+                          rgba32(palette.accent), ui(1.0f));
     f32 ty = p.y + (height - ImGui::GetTextLineHeight()) * 0.5f;
-    ImU32 ink = rgba32(selected ? k_col_accent : hovered ? k_col_text : k_col_dim);
+    ImU32 ink = rgba32(selected ? palette.accent : hovered ? palette.fg : palette.muted);
     auto point = [&](float x, float y) {
         return ImVec2(p.x + ui(22 + x), p.y + height * 0.5f + ui(y));
     };
@@ -901,12 +900,12 @@ static void build_page(int category) {
                                "Unsupported frames use FSR.");
         } else {
             status_line(ffx_quality_queried() ? "Game requested an FSR render ratio" : "No FSR size request yet",
-                        k_col_dim);
+                        palette.muted);
             ImGui::TextWrapped("FSR mode applies next launch. Games that set their own render size ignore it.");
             if (!ready) {
                 const char* why = options.warp ? "DLSS can't run on WARP; launch without --gpu-warp"
                                                : streamline_dlss_unavailable_reason();
-                ImGui::PushStyleColor(ImGuiCol_Text, rgba(k_col_amber));
+                ImGui::PushStyleColor(ImGuiCol_Text, rgba(k_warning));
                 ImGui::TextWrapped("%s", why);
                 ImGui::PopStyleColor();
             }
@@ -1063,9 +1062,9 @@ static void build_panel(OverlayBackdrop& backdrop) {
     ImVec2 size = ImGui::GetWindowSize();
     backdrop = {ui(10) * scale.x, wp.x * scale.x, wp.y * scale.y,
                 (wp.x + size.x) * scale.x, (wp.y + size.y) * scale.y};
-    dl->AddRectFilled(wp, ImVec2(wp.x + w, wp.y + header_h), rgba32(k_col_header, 0.78f), ui(10.0f),
+    dl->AddRectFilled(wp, ImVec2(wp.x + w, wp.y + header_h), rgba32(palette.chrome, 0.78f), ui(10.0f),
                       ImDrawFlags_RoundCornersTop);
-    dl->AddLine(ImVec2(wp.x, wp.y + header_h), ImVec2(wp.x + w, wp.y + header_h), rgba32(k_col_edge));
+    dl->AddLine(ImVec2(wp.x, wp.y + header_h), ImVec2(wp.x + w, wp.y + header_h), rgba32(palette.border));
 
     // Header: icon and wordmark.
     f32 tx = wp.x + pad;
@@ -1089,7 +1088,7 @@ static void build_panel(OverlayBackdrop& backdrop) {
             ImGui::PopFont();
         ImGui::SameLine(0.0f, ui(7.0f));
         ImGui::SetCursorPosY((header_h - ImGui::GetFontSize()) * 0.5f);
-        ImGui::TextColored(rgba(k_col_accent), " / ");
+        ImGui::TextColored(rgba(palette.accent), " / ");
         ImGui::SameLine(0, ui(6));
         ImGui::SetCursorPosY((header_h - ImGui::GetFontSize()) * 0.5f);
         ImGui::TextDisabled("settings");
@@ -1101,8 +1100,8 @@ static void build_panel(OverlayBackdrop& backdrop) {
     f32 body_h = h - header_h - footer_h;
     if (body_h < ui(40.0f))
         body_h = ui(40.0f);
-    dl->AddRectFilled(ImVec2(wp.x, body_y), ImVec2(wp.x + sw, body_y + body_h), rgba32(k_col_sidebar, 0.68f));
-    dl->AddLine(ImVec2(wp.x + sw, body_y), ImVec2(wp.x + sw, body_y + body_h), rgba32(k_col_edge));
+    dl->AddRectFilled(ImVec2(wp.x, body_y), ImVec2(wp.x + sw, body_y + body_h), rgba32(palette.chrome, 0.68f));
+    dl->AddLine(ImVec2(wp.x + sw, body_y), ImVec2(wp.x + sw, body_y + body_h), rgba32(palette.border));
     {
         ImGui::SetCursorScreenPos(ImVec2(wp.x + ui(8), body_y + ui(10)));
         ImGui::BeginChild("##categories", ImVec2(sw - ui(16), body_h - ui(16)));
@@ -1126,15 +1125,15 @@ static void build_panel(OverlayBackdrop& backdrop) {
 
     // Save feedback stays visible even when the page scrolls.
     f32 fy = wp.y + h - footer_h;
-    dl->AddRectFilled(ImVec2(wp.x, fy), ImVec2(wp.x + w, fy + footer_h), rgba32(k_col_header, 0.78f),
+    dl->AddRectFilled(ImVec2(wp.x, fy), ImVec2(wp.x + w, fy + footer_h), rgba32(palette.chrome, 0.78f),
                       ui(10), ImDrawFlags_RoundCornersBottom);
-    dl->AddLine(ImVec2(wp.x, fy), ImVec2(wp.x + w, fy), rgba32(k_col_edge));
+    dl->AddLine(ImVec2(wp.x, fy), ImVec2(wp.x + w, fy), rgba32(palette.border));
     f32 ty = fy + (footer_h - ImGui::GetTextLineHeight()) * 0.5f;
     ImGui::SetCursorScreenPos(ImVec2(wp.x + pad, ty));
     if (g->save_failed)
-        ImGui::TextColored(rgba(k_col_amber), "Could not save settings");
+        ImGui::TextColored(rgba(k_error), "Could not save settings");
     else if (io.DisplaySize.x > 0.0f && ImGui::GetTime() - g->saved_at < 2.0)
-        ImGui::TextColored(rgba(k_col_accent), "Saved");
+        ImGui::TextColored(rgba(k_success), "Saved");
     else
         ImGui::TextDisabled("Settings save automatically");
     ImGui::End();
@@ -1166,7 +1165,7 @@ static void build_text_entry() {
             ImGui::PopFont();
         }
         if (!e->description.empty())
-            ImGui::TextColored(rgba(k_col_dim), "%s", e->description.c_str());
+            ImGui::TextColored(rgba(palette.muted), "%s", e->description.c_str());
         ImGui::Separator();
         std::string shown = e->password ? std::string(e->length, '*') : e->text;
         shown += fmod(ImGui::GetTime(), 1.0) < 0.5 ? "|" : " ";

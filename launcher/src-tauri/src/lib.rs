@@ -1,4 +1,5 @@
 mod account;
+mod appearance_theme;
 mod achievements;
 mod cloud_saves;
 mod friends;
@@ -26,6 +27,22 @@ async fn get_state(app: tauri::AppHandle) -> Result<config::LauncherState, Strin
     tauri::async_runtime::spawn_blocking(move || config::load_state(&app))
         .await
         .map_err(|e| format!("Load failed: {}", e))?
+}
+
+/// Independent from game defaults: changing appearance never saves a pending
+/// settings draft or rewrites game configuration while a title is running.
+#[tauri::command]
+async fn get_appearance_theme() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(|| appearance_theme::load().to_owned())
+        .await
+        .map_err(|e| format!("Cannot load appearance: {e}"))
+}
+
+#[tauri::command]
+async fn save_appearance_theme(theme: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || appearance_theme::save(&theme))
+        .await
+        .map_err(|e| format!("Cannot save appearance: {e}"))?
 }
 
 fn add_title_with_path(
@@ -422,6 +439,8 @@ pub fn run() {
             account::account_action,
             account::cancel_account,
             get_state,
+            get_appearance_theme,
+            save_appearance_theme,
             add_title_from_picker,
             set_title_favorite,
             relink_title_from_picker,

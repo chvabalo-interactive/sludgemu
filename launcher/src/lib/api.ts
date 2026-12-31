@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { DEFAULT_APPEARANCE_THEME, isAppearanceTheme, type AppearanceTheme } from "./appearance";
 import type { GameProfile, Hotkeys, LauncherState, Profile, TitleEntry } from "./types";
 
 /**
@@ -106,6 +107,16 @@ export function getCloudSaves(id: string): Promise<CloudSaves> {
 /** Resolves to the folder the replaced local saves were copied to, if any were. */
 export function downloadCloudSaves(id: string, account: string, names: string[], replace: [string, string][]): Promise<string | null> {
   return call("download_cloud_saves", { id, account, names, replace }) as Promise<string | null>;
+}
+
+/** Shared appearance preference; independent of the gameplay profile, layout and account. */
+export async function getAppearanceTheme(): Promise<AppearanceTheme> {
+  const stored = await call("get_appearance_theme");
+  return isAppearanceTheme(stored) ? stored : DEFAULT_APPEARANCE_THEME;
+}
+
+export function saveAppearanceTheme(theme: AppearanceTheme): Promise<void> {
+  return call("save_appearance_theme", { theme }) as Promise<void>;
 }
 
 export function getState(): Promise<LauncherState> {

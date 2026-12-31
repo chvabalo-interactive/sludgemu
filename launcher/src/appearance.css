@@ -1,0 +1,69 @@
+/* Global appearance: :root is also the first-paint fallback before native preferences load.
+   Keep palette values aligned with the native overlay. Portals inherit them from html. */
+:root {
+  --appearance-canvas: #121117;
+  --appearance-chrome: #0d0c12;
+  --appearance-panel: #201e29;
+  --appearance-popover: #292635;
+  --appearance-secondary: #302c3d;
+  --appearance-hover: #3d374d;
+  --appearance-selected: #362c48;
+  --appearance-border: #40394f;
+  --appearance-input: #7a708d;
+  --appearance-muted: #b9b0c7;
+  --appearance-accent: #b4a0f8;
+  --appearance-on-accent: #1c1533;
+  --appearance-text: #f4f0fb;
+  --appearance-secondary-text: #e2daef;
+}
+
+:root[data-appearance-theme="xbox-carbon"] {
+  --appearance-canvas: #101211;
+  --appearance-chrome: #0c0e0d;
+  --appearance-panel: #1b201d;
+  --appearance-popover: #222924;
+  --appearance-secondary: #28332c;
+  --appearance-hover: #303d34;
+  --appearance-selected: #26382b;
+  --appearance-border: #35443a;
+  --appearance-input: #69786d;
+  --appearance-muted: #aab8ae;
+  --appearance-accent: #65d479;
+  --appearance-on-accent: #102117;
+  --appearance-text: #f0f5f1;
+  --appearance-secondary-text: #d9e5dc;
+}
+
+:root[data-appearance-theme="molten"] {
+  --appearance-canvas: #141414;
+  --appearance-chrome: #101010;
+  --appearance-panel: #202020;
+  --appearance-popover: #292929;
+  --appearance-secondary: #303030;
+  --appearance-hover: #3a3a3a;
+  --appearance-selected: #362d25;
+  --appearance-border: #3b3b3b;
+  --appearance-input: #737373;
+  --appearance-muted: #b6b6b6;
+  --appearance-accent: #f5a45b;
+  --appearance-on-accent: #28180a;
+  --appearance-text: #f3f3f3;
+  --appearance-secondary-text: #e0e0e0;
+}
+
+:root[data-appearance-theme="arctic"] {
+  --appearance-canvas: #11151c;
+  --appearance-chrome: #0b1017;
+  --appearance-panel: #1c2330;
+  --appearance-popover: #242e3c;
+  --appearance-secondary: #2a3648;
+  --appearance-hover: #334258;
+  --appearance-selected: #263a50;
+  --appearance-border: #344358;
+  --appearance-input: #6b7e96;
+  --appearance-muted: #afbbcb;
+  --appearance-accent: #7cc4f5;
+  --appearance-on-accent: #102336;
+  --appearance-text: #eff5fd;
+  --appearance-secondary-text: #d9e3f0;
+}

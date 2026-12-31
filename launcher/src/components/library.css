@@ -14,9 +14,9 @@
   align-items: end;
   min-height: clamp(15rem, 45vh, 27rem);
   overflow: hidden;
-  border: 1px solid #40565a;
+  border: 1px solid var(--appearance-border);
   border-radius: 14px;
-  background: #142628;
+  background: var(--appearance-canvas);
 }
 .game-cover > .game-cover-art {
   position: absolute;
@@ -29,8 +29,8 @@
   inset: 0;
   pointer-events: none;
   background:
-    linear-gradient(90deg, #142628 0%, #142628 22%, #142628eb 32%, #14262899 48%, #14262811 71%, transparent 86%),
-    linear-gradient(0deg, #0b171b70, transparent 62%);
+    linear-gradient(90deg, var(--appearance-canvas) 0%, var(--appearance-canvas) 22%, color-mix(in srgb, var(--appearance-canvas) 92%, transparent) 32%, color-mix(in srgb, var(--appearance-canvas) 60%, transparent) 48%, color-mix(in srgb, var(--appearance-canvas) 6.7%, transparent) 71%, transparent 86%),
+    linear-gradient(0deg, color-mix(in srgb, var(--appearance-chrome) 44%, transparent), transparent 62%);
 }
 .game-cover-copy {
   position: relative;
@@ -41,7 +41,7 @@
 }
 .game-cover-publisher {
   margin: 0 0 10px;
-  color: #d3dddb;
+  color: var(--appearance-secondary-text);
   font-size: .73rem;
   line-height: 1.4;
   font-weight: 500;
@@ -104,19 +104,19 @@
 .game-details .game-cover-copy { padding: 28px; }
 .game-details .game-cover-heading { font-size: clamp(1.75rem, 3vw, 2.7rem); }
 .game-details-utilities { padding: 0 20px 17px; }
-.game-details > button[aria-label="Close"] { z-index: 2; border: 1px solid #ffffff3b; color: #fff; background-color: #132123d9; }
-.game-details > button[aria-label="Close"]:hover { background-color: #16272a; }
+.game-details > button[aria-label="Close"] { z-index: 2; border: 1px solid #ffffff3b; color: #fff; background-color: color-mix(in srgb, var(--appearance-chrome) 85%, transparent); }
+.game-details > button[aria-label="Close"]:hover { background-color: var(--appearance-panel); }
 
 /* The geometry constants in VirtualGrid drive row placement. Keep its 56px
    caption (and the 32px play button centered within it) in sync here. */
 .game-tile-art { border: 1px solid var(--color-border); border-radius: 10px; }
 .game-tile-details, .game-tile-play, .game-tile-favorite { cursor: pointer; }
-.game-tile-details:hover .game-tile-art, .game-tile .game-tile-selected { border-color: #869c99; }
+.game-tile-details:hover .game-tile-art, .game-tile .game-tile-selected { border-color: var(--appearance-input); }
 .game-tile-details:focus-visible .game-tile-art, .game-tile .game-tile-selected { outline: 2px solid var(--color-ring); outline-offset: 2px; }
 .game-tile-caption { display: flex; flex-direction: column; justify-content: center; gap: 2px; min-width: 0; height: 56px; padding-inline: 2px; }
 .game-tile-caption-with-play { padding-right: 42px; }
 .game-tile-play, .game-tile-favorite { position: absolute; display: grid; place-items: center; width: 32px; height: 32px; border-radius: 50%; }
-.game-tile-favorite { top: 9px; right: 9px; opacity: 0; color: #f6f7f6; background: #122124e6; border: 1px solid #ffffff40; }
+.game-tile-favorite { top: 9px; right: 9px; opacity: 0; color: #f6f7f6; background: color-mix(in srgb, var(--appearance-chrome) 90%, transparent); border: 1px solid #ffffff40; }
 .game-tile-favorite[aria-pressed="true"], .game-tile:hover .game-tile-favorite, .game-tile:focus-within .game-tile-favorite { opacity: 1; }
 .game-tile-favorite:disabled { cursor: default; }
 .game-tile-play { right: 0; bottom: 12px; color: var(--color-secondary-foreground); border: 1px solid var(--color-border); }
@@ -140,7 +140,7 @@
   --session-ink: #94c4b8;
   flex-shrink: 0;
   color: var(--color-foreground);
-  background-color: #1c3335;
+  background-color: var(--appearance-panel);
   border-block-end: 1px solid #93ada42b;
 }
 .game-session[data-tone="problem"] { --session-ink: #ffc0ad; background-color: #382d2e; border-color: #b282713e; }
@@ -149,7 +149,7 @@
 .game-session-mark { width: 24px; height: 24px; display: grid; place-items: center; flex: none; color: var(--session-ink); }
 .game-session-info h2 { color: var(--session-ink); }
 .game-session-steps { display: flex; gap: 3px; width: 114px; margin-top: 7px; }
-.game-session-steps span { flex: 1; height: 3px; border-radius: 2px; background: #466061; }
+.game-session-steps span { flex: 1; height: 3px; border-radius: 2px; background: var(--appearance-border); }
 .game-session-steps span[data-active="true"] { background: var(--session-ink); }
 .game-session-actions { display: flex; flex-wrap: wrap; gap: 5px; }
 @media (hover: none) { .game-tile-favorite { opacity: 1; } }
@@ -157,7 +157,7 @@
   .game-feature-scroller { padding-inline: 16px; }
   .game-cover-copy { width: 85%; padding: 20px; }
   .game-cover > .game-cover-art { left: 0; }
-  .game-cover::after { background: linear-gradient(0deg, #112224fa, #142628ad 42%, #14262811); }
+  .game-cover::after { background: linear-gradient(0deg, color-mix(in srgb, var(--appearance-chrome) 98%, transparent), color-mix(in srgb, var(--appearance-canvas) 68%, transparent) 42%, color-mix(in srgb, var(--appearance-canvas) 6.7%, transparent)); }
   .game-cover .game-cover-heading { font-size: 1.9rem; }
   .game-details .game-cover-copy { padding: 20px; }
 }

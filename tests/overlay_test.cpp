@@ -2,6 +2,7 @@
 #include <string.h>
 
 #include "gpu/overlay_telemetry.h"
+#include "gpu/appearance_palette.h"
 #include "gpu/achievement_toast_motion.h"
 #include "gpu/achievement_toast_asset.h"
 #include "gpu/achievement_sound.h"
@@ -188,7 +189,35 @@ static void test_achievement_sound() {
     CHECK(!player.advance(31.97, false, pop) && !player.needs_draw(false));
 }
 
+// WCAG contrast on the opaque UI surfaces; title content and user HUD opacity
+// can change the final composition. Never substitute a passive/disabled color for legible body copy.
+static double theme_luminance(u32 rgb) {
+    auto lin = [](u32 channel) {
+        const double s = channel / 255.0;
+        return s <= 0.04045 ? s / 12.92 : pow((s + 0.055) / 1.055, 2.4);
+    };
+    return .2126 * lin(rgb >> 16) + .7152 * lin((rgb >> 8) & 255) + .0722 * lin(rgb & 255);
+}
+
+static void test_theme_colors() {
+    constexpr AppearanceTheme themes[] = {AppearanceTheme::Midnight, AppearanceTheme::XboxCarbon,
+                                           AppearanceTheme::Molten, AppearanceTheme::Arctic};
+    constexpr u32 accents[] = {0xb4a0f8, 0x65d479, 0xf5a45b, 0x7cc4f5};
+    static_assert(ARRAY_COUNT(themes) == ARRAY_COUNT(accents));
+    for (size_t i = 0; i < ARRAY_COUNT(themes); ++i) {
+        const auto& p = appearance_palette(themes[i]);
+        CHECK(p.accent == accents[i]);
+        auto readable = [](u32 lighter, u32 darker) {
+            return (theme_luminance(lighter) + .05) / (theme_luminance(darker) + .05) >= 4.5;
+        };
+        CHECK(readable(p.fg, p.bg) && readable(p.fg, p.panel));
+        CHECK(readable(p.muted, p.bg) && readable(p.muted, p.panel));
+        CHECK(readable(p.accent, p.selected) && readable(p.accent, p.ink));
+    }
+}
+
 void test_overlay() {
+    test_theme_colors();
     test_achievement_banner();
     test_achievement_toast_position();
     test_optional_toast_art();

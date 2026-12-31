@@ -106,6 +106,7 @@ add_test(NAME achievements COMMAND sludgemu_achievements_test)
 # Test the real shared INI load/save path without creating a title or using
 # the user's own LOCALAPPDATA (the test redirects it into a unique temp root).
 add_executable(sludgemu_user_settings_test user_settings_test.cpp
+    "${PROJECT_SOURCE_DIR}/src/gpu/appearance_theme.cpp"
     "${PROJECT_SOURCE_DIR}/src/gpu/user_settings.cpp")
 target_include_directories(sludgemu_user_settings_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
 target_link_libraries(sludgemu_user_settings_test PRIVATE sludge_options)

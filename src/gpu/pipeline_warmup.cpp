@@ -9,6 +9,7 @@
 #include <psapi.h>
 
 #include "common/log.h"
+#include "gpu/appearance_palette.h"
 #include "gpu/code_store.h"
 #include "gpu/gpu.h"
 #include "gpu/pipeline_admission.h"
@@ -83,6 +84,7 @@ struct Warmup {
     HWND heading, stage, amount;
     HFONT heading_font, detail_font;
     bool high_contrast;
+    const AppearancePalette* palette = &appearance_palette(AppearanceTheme::Midnight);
     const wchar_t* shown_stage;
     u32 shown_done, shown_total;
     volatile LONG* live_finished;
@@ -132,8 +134,13 @@ static void update_progress(Warmup* w) {
     InvalidateRect(w->window, nullptr, FALSE);
 }
 
-static COLORREF window_color(const Warmup* w, int system_color, COLORREF theme_color) {
-    return w->high_contrast ? GetSysColor(system_color) : theme_color;
+// AppearancePalette is 0xRRGGBB; Win32 COLORREF stores red in the low byte.
+static constexpr COLORREF to_colorref(u32 rgb) {
+    return RGB((rgb >> 16) & 0xff, (rgb >> 8) & 0xff, rgb & 0xff);
+}
+
+static COLORREF window_color(const Warmup* w, int system_color, u32 palette_rgb) {
+    return w->high_contrast ? GetSysColor(system_color) : to_colorref(palette_rgb);
 }
 
 static void refresh_theme(HWND hwnd, Warmup* w) {
@@ -146,7 +153,7 @@ static void refresh_theme(HWND hwnd, Warmup* w) {
         auto set = (decltype(&DwmSetWindowAttribute))GetProcAddress(dwm, "DwmSetWindowAttribute");
         if (set) {
             BOOL dark = !w->high_contrast;
-            COLORREF caption = w->high_contrast ? 0xFFFFFFFFu : RGB(21, 37, 40);
+            COLORREF caption = w->high_contrast ? 0xFFFFFFFFu : to_colorref(w->palette->chrome);
             // Documented DWM attribute IDs; older SDK headers may not name these yet.
             constexpr DWORD kDwmImmersiveDarkMode = 20, kDwmCaptionColor = 35;
             set(hwnd, kDwmImmersiveDarkMode, &dark, sizeof(dark));
@@ -189,6 +196,9 @@ static void layout_progress(HWND hwnd, Warmup* w, UINT dpi) {
 
 // Quick starts never show a window. Don't load DWM or create any controls or fonts for them.
 static void show_progress(Warmup* w) {
+    // Load only when the delayed window is actually going to be displayed.
+    // Repaints, DPI changes and system high-contrast changes reuse this palette.
+    w->palette = &appearance_palette(appearance_theme_load());
     auto label = [w](const wchar_t* text, DWORD align) {
         return CreateWindowExW(0, L"STATIC", text, WS_CHILD | WS_VISIBLE | SS_NOPREFIX | align, 0, 0, 0, 0,
                                w->window, nullptr, GetModuleHandleW(nullptr), nullptr);
@@ -224,10 +234,10 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         break;
     case WM_CTLCOLORSTATIC: {
         HDC dc = (HDC)wp;
-        COLORREF bg = window_color(w, COLOR_WINDOW, RGB(21, 37, 40));
+        COLORREF bg = window_color(w, COLOR_WINDOW, w->palette->bg);
         SetBkColor(dc, bg);
-        SetTextColor(dc, window_color(w, COLOR_WINDOWTEXT, (HWND)lp == w->stage ? RGB(158, 180, 179)
-                                                                                : RGB(233, 239, 238)));
+        SetTextColor(dc, window_color(w, COLOR_WINDOWTEXT, (HWND)lp == w->stage ? w->palette->muted
+                                                                                : w->palette->fg));
         SetDCBrushColor(dc, bg);
         return (LRESULT)GetStockObject(DC_BRUSH);
     }
@@ -241,17 +251,17 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         RECT r;
         GetClientRect(hwnd, &r);
         HBRUSH brush = (HBRUSH)GetStockObject(DC_BRUSH);
-        SetDCBrushColor(dc, window_color(w, COLOR_WINDOW, RGB(21, 37, 40)));
+        SetDCBrushColor(dc, window_color(w, COLOR_WINDOW, w->palette->bg));
         FillRect(dc, &r, brush);
         UINT dpi = GetDpiForWindow(hwnd);
         auto px = [dpi](int dip) { return MulDiv(dip, (int)dpi, 96); };
         RECT bar = {px(24), px(94), r.right - px(24), px(99)};
-        SetDCBrushColor(dc, window_color(w, COLOR_GRAYTEXT, RGB(45, 79, 86)));
+        SetDCBrushColor(dc, window_color(w, COLOR_GRAYTEXT, w->palette->border));
         FillRect(dc, &bar, brush);
         if (w->shown_total && w->shown_done && bar.right > bar.left) {
             u32 bounded = w->shown_done < w->shown_total ? w->shown_done : w->shown_total;
             bar.right = bar.left + (LONG)((u64)(bar.right - bar.left) * bounded / w->shown_total);
-            SetDCBrushColor(dc, window_color(w, COLOR_HIGHLIGHT, RGB(253, 164, 127)));
+            SetDCBrushColor(dc, window_color(w, COLOR_HIGHLIGHT, w->palette->accent));
             FillRect(dc, &bar, brush);
         }
         EndPaint(hwnd, &ps);

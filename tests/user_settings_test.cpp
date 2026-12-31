@@ -1,15 +1,18 @@
 #include "gpu/user_settings.h"
+#include "gpu/appearance_theme.h"
 
 #include <windows.h>
 #include <cstdio>
 #include <cstring>
+#include <string_view>
+#include <utility>
 
 namespace {
 int failures;
 #define CHECK(test) do { if (!(test)) { std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #test); ++failures; } } while (0)
 
 struct IsolatedSettings {
-    wchar_t previous[MAX_PATH]{}, root[MAX_PATH]{}, folder[MAX_PATH]{}, ini[MAX_PATH]{};
+    wchar_t previous[MAX_PATH]{}, root[MAX_PATH]{}, folder[MAX_PATH]{}, ini[MAX_PATH]{}, theme[MAX_PATH]{};
     bool redirected = false, created = false;
 
     bool init() {
@@ -23,6 +26,7 @@ struct IsolatedSettings {
         created = true;
         if (_snwprintf_s(folder, MAX_PATH, _TRUNCATE, L"%s\\sludgemu", root) < 0 ||
             _snwprintf_s(ini, MAX_PATH, _TRUNCATE, L"%s\\settings.ini", folder) < 0 ||
+            _snwprintf_s(theme, MAX_PATH, _TRUNCATE, L"%s\\appearance-theme", folder) < 0 ||
             !CreateDirectoryW(folder, nullptr))
             return false;
         redirected = SetEnvironmentVariableW(L"LOCALAPPDATA", root) != FALSE;
@@ -34,6 +38,7 @@ struct IsolatedSettings {
             SetEnvironmentVariableW(L"LOCALAPPDATA", previous[0] ? previous : nullptr);
         if (created) {
             DeleteFileW(ini);
+            DeleteFileW(theme);
             RemoveDirectoryW(folder);
             RemoveDirectoryW(root);
         }
@@ -44,6 +49,15 @@ struct IsolatedSettings {
         CHECK(file);
         if (file) {
             CHECK(std::fputs(body, file) >= 0);
+            CHECK(std::fclose(file) == 0);
+        }
+    }
+
+    void write_theme(std::string_view bytes) {
+        FILE* file = _wfopen(theme, L"wb");
+        CHECK(file);
+        if (file) {
+            CHECK(std::fwrite(bytes.data(), 1, bytes.size(), file) == bytes.size());
             CHECK(std::fclose(file) == 0);
         }
     }
@@ -68,6 +82,19 @@ int main() {
         std::fputs("Could not isolate settings.ini test; refusing to touch real user settings.\n", stderr);
         return 1;
     }
+    using Theme = AppearanceTheme;
+    CHECK(appearance_theme_load() == Theme::Midnight);
+    for (const auto& test : {std::pair{"midnight", Theme::Midnight}, {"xbox-carbon", Theme::XboxCarbon},
+                             {"molten", Theme::Molten}, {"arctic", Theme::Arctic}, {"arctic\n", Theme::Arctic},
+                             {"xbox-carbon\r\n", Theme::XboxCarbon}, {"Arctic", Theme::Midnight},
+                             {"arctic\n\n", Theme::Midnight}, {"arctic\r", Theme::Midnight},
+                             {"molten012345678901234567890123456789", Theme::Midnight}}) {
+        temp.write_theme(test.first);
+        CHECK(appearance_theme_load() == test.second);
+    }
+    temp.write_theme(std::string_view("arctic\0garbage", 14));
+    CHECK(appearance_theme_load() == Theme::Midnight);
+    temp.write_theme("molten");
     using Position = AchievementToastPosition;
     // Legacy/missing settings retain guest hints, initially bottom-center.
     CHECK(user_settings_load().achievement_toast_position == Position::GameDefault);
@@ -103,6 +130,7 @@ int main() {
     CHECK(user_settings_save_edits(effective));
     CHECK(user_settings_load().achievement_toast_position == Position::GameDefault);
     CHECK(!temp.contains_position());
+    CHECK(appearance_theme_load() == Theme::Molten); // Native INI saves do not overwrite appearance.
     if (!failures)
         std::puts("native settings: missing/malformed, all six anchors, session override, reset round-trip PASS");
     return failures != 0;

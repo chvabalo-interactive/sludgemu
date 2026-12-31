@@ -36,6 +36,7 @@ import type { RuntimeSession } from "@/lib/api";
 import { playMode, saveIdentity } from "@/lib/account";
 import { libraryRoute, loadNavigationLayout, navigationIntent, storeNavigationLayout, type NavigationLayout } from "@/lib/navigation";
 import type { PageRoute } from "@/lib/navigation";
+import { useAppearanceTheme } from "@/lib/use-appearance-theme";
 import { libraryTitles, replaceLibraryEntry, type LibraryFilter } from "@/lib/library";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -71,6 +72,7 @@ export function App() {
   const [state, setState] = useState<LauncherState | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [route, setRoute] = useState<PageRoute>(libraryRoute);
+  const appearance = useAppearanceTheme();
   const [navigationLayout, setNavigationLayout] = useState(loadNavigationLayout);
   const changeNavigationLayout = (layout: NavigationLayout) => {
     setNavigationLayout(layout);
@@ -170,7 +172,7 @@ export function App() {
   const sessionTitle = session ? state?.titles.find((t) => t.id === session.titleId) : null;
   const sessionTerminal = session !== null && isTerminalSession(session.phase);
   const launchActive = pendingLaunch !== null || (session !== null && !sessionTerminal);
-  const launchDisabled = launchActive || libraryWriting || checkingSession || sessionTerminal || sessionStatusError !== null;
+  const launchDisabled = launchActive || appearance.phase === "saving" || libraryWriting || checkingSession || sessionTerminal || sessionStatusError !== null;
 
   const titles = useMemo(
     () => libraryTitles(state?.titles ?? [], search, libraryFilter),
@@ -638,6 +640,7 @@ export function App() {
                   onError={setErrorDialog}
                   dlss={dlss}
                   launching={launchActive || checkingSession || sessionStatusError !== null}
+                  appearance={appearance}
                   navigationLayout={navigationLayout}
                   onNavigationLayoutChange={changeNavigationLayout}
                 />

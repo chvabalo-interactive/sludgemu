@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@import "./appearance.css";
 
 @font-face {
   font-family: "Inter";
@@ -26,25 +27,25 @@
 
 @theme {
   /* One quiet acrylic tint for the canvas; controls and text remain opaque. */
-  --color-background: #17262af5;
-  --color-foreground: #edf3f2;
-  --color-card: #203439;
-  --color-card-foreground: #e8efee;
-  --color-popover: #223438;
-  --color-popover-foreground: #e8efee;
-  --color-primary: #ffac89;
-  --color-primary-foreground: #202725;
-  --color-secondary: #31464a;
-  --color-secondary-foreground: #e3ecea;
-  --color-muted: #34494d;
-  --color-muted-foreground: #afc0c0;
-  --color-accent: #34494d;
-  --color-accent-foreground: #e8efee;
+  --color-background: color-mix(in srgb, var(--appearance-canvas) 96%, transparent);
+  --color-foreground: var(--appearance-text);
+  --color-card: var(--appearance-panel);
+  --color-card-foreground: var(--appearance-text);
+  --color-popover: var(--appearance-popover);
+  --color-popover-foreground: var(--appearance-text);
+  --color-primary: var(--appearance-accent);
+  --color-primary-foreground: var(--appearance-on-accent);
+  --color-secondary: var(--appearance-secondary);
+  --color-secondary-foreground: var(--appearance-secondary-text);
+  --color-muted: var(--appearance-hover);
+  --color-muted-foreground: var(--appearance-muted);
+  --color-accent: var(--appearance-hover);
+  --color-accent-foreground: var(--appearance-text);
   --color-destructive: #ff9288;
-  --color-destructive-foreground: #202725;
-  --color-border: #3a4e52;
-  --color-input: #62787b;
-  --color-ring: #ffac89;
+  --color-destructive-foreground: var(--appearance-on-accent);
+  --color-border: var(--appearance-border);
+  --color-input: var(--appearance-input);
+  --color-ring: var(--appearance-accent);
   --font-sans: "Inter", ui-sans-serif, system-ui, "Segoe UI", sans-serif;
   --font-mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
 }
@@ -76,19 +77,19 @@ body {
 }
 
 *::-webkit-scrollbar-thumb {
-  background-color: #627779;
+  background-color: var(--appearance-input);
   border-radius: 6px;
   border: 3px solid transparent;
   background-clip: padding-box;
 }
 
 *::-webkit-scrollbar-thumb:hover {
-  background-color: #829698;
+  background-color: var(--appearance-muted);
   background-clip: padding-box;
 }
 
 *::-webkit-scrollbar-thumb:active {
-  background-color: #98aeaf;
+  background-color: var(--appearance-muted);
   background-clip: padding-box;
 }
 
@@ -129,7 +130,7 @@ body {
   flex: none;
   height: 52px;
   padding-left: var(--launcher-gutter);
-  background: #101d20;
+  background: var(--appearance-chrome);
   border-bottom: 1px solid var(--color-border);
   user-select: none;
 }
@@ -181,7 +182,7 @@ body {
   color: var(--color-foreground);
 }
 .launcher-nav-item[aria-current="page"] {
-  background: #2a393a;
+  background: var(--appearance-selected);
   color: var(--color-foreground);
 }
 .launcher-nav-item[aria-current="page"] svg { color: var(--color-primary); }
@@ -194,7 +195,7 @@ body {
   overflow-y: auto;
   padding: 14px 10px;
   border-right: 1px solid var(--color-border);
-  background: #101d20;
+  background: var(--appearance-chrome);
 }
 .launcher-sidebar .launcher-navigation {
   display: flex;
@@ -302,13 +303,13 @@ body {
   overflow: auto;
   text-align: center;
 }
-.launcher-state-icon { width: 36px; height: 36px; margin-bottom: 5px; color: #b6c8c6; stroke-width: 1.5; }
+.launcher-state-icon { width: 36px; height: 36px; margin-bottom: 5px; color: var(--appearance-muted); stroke-width: 1.5; }
 .launcher-state-panel p { max-width: 23rem; color: var(--color-muted-foreground); font-size: 14px; line-height: 1.55; overflow-wrap: anywhere; }
 .launcher-state-panel .launcher-button { margin-top: 9px; }
 
 .launcher-surface, .launcher-featured-art, .launcher-thumbnail,
 .launcher-select-menu { border-color: var(--color-border); }
-.launcher-artwork { background-color: #263c40; }
+.launcher-artwork { background-color: var(--appearance-panel); }
 .launcher-button, .launcher-select { cursor: pointer; }
 .launcher-button:disabled, .launcher-select:disabled { cursor: default; }
 .launcher-select[data-state="open"] { border-color: var(--color-primary); }

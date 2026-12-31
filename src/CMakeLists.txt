@@ -175,6 +175,9 @@ set(SLUDGE_RUNTIME_SOURCES
 
     gpu/streamline.h
     gpu/streamline.cpp
+    gpu/appearance_theme.h
+    gpu/appearance_palette.h
+    gpu/appearance_theme.cpp
     gpu/user_settings.h
     gpu/user_settings.cpp
     gpu/presenter.h

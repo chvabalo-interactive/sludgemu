@@ -15,6 +15,8 @@ import { ProfileEditor, UserRow } from "@/components/ProfileEditor";
 import { SettingsFooter, SettingsGroup, SettingsLayout, type SettingsArea } from "@/components/SettingsLayout";
 import { settingsAreaForError } from "@/lib/settings-model";
 import { reconcileDraft } from "@/lib/settings-draft";
+import { APPEARANCE_THEMES, isAppearanceTheme } from "@/lib/appearance";
+import type { useAppearanceTheme } from "@/lib/use-appearance-theme";
 import type { NavigationLayout } from "@/lib/navigation";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
@@ -170,6 +172,7 @@ interface SettingsPageProps {
   onError: (message: string) => void;
   dlss: DlssSetup;
   launching: boolean;
+  appearance: ReturnType<typeof useAppearanceTheme>;
   navigationLayout: NavigationLayout;
   onNavigationLayoutChange: (layout: NavigationLayout) => void;
 }
@@ -183,6 +186,7 @@ export function SettingsPage({
   onError,
   dlss,
   launching,
+  appearance,
   navigationLayout,
   onNavigationLayoutChange,
 }: SettingsPageProps) {
@@ -267,7 +271,17 @@ export function SettingsPage({
           upscalerSetup={<DlssSettings setup={dlss} launching={launching} onError={onError} />} />
       ) : area === "system" ? (
         <>
-          <SettingsGroup title="Appearance" description="Launcher only.">
+          <SettingsGroup title="Appearance">
+            <UserRow label="Theme" description="Changes the launcher now and the in-game overlay on your next launch." error={appearance.error}>{(control) => (
+              <Select value={appearance.theme} disabled={appearance.phase !== "ready"} onValueChange={(value) => {
+                if (isAppearanceTheme(value)) void appearance.choose(value);
+              }}>
+                <SelectTrigger {...control} aria-label="Theme" aria-busy={appearance.phase !== "ready"}><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  {APPEARANCE_THEMES.map(([id, name]) => <SelectItem key={id} value={id}>{name}</SelectItem>)}
+                </SelectContent>
+              </Select>
+            )}</UserRow>
             <UserRow label="Navigation layout" description="Changes immediately, without saving game settings.">{(control) => (
               <Select value={navigationLayout} onValueChange={(value) => {
                 if (value === "sidebar" || value === "top") onNavigationLayoutChange(value);

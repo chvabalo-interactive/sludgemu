@@ -450,7 +450,7 @@ fn save_config(path: &Path, cfg: &ConfigFile) -> Result<(), String> {
     atomic_write(path, text.as_bytes())
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(super) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = path
         .parent()
         .ok_or_else(|| format!("{} has no parent directory.", path.display()))?;
