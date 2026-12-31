@@ -708,9 +708,16 @@ static IrVal op_flag_value(OpFlagCase c, IrVal tid) {
         return op(DXOP_Msad, IR_I32, a, 3);
     }
     case OF_CHECK_ACCESS: {
-        IrVal a[5] = {binding_handle(raw_uav_u0()), c32(0), iundef, c32(1), c32(4)};
-        IrVal status = ir_extract(m, op(DXOP_RawBufferLoad, IR_I32, a, 5), 4);
-        return ir_cast(m, IR_ZEXT, IR_I32, op(DXOP_CheckAccessFullyMapped, IR_I32, &status, 1));
+        // Mixed raw data users can share a float load, but the access status is
+        // always i32 and must go directly to CheckAccessFullyMapped.
+        IrVal a[5] = {binding_handle(raw_uav_u0()), c32(0), iundef, c32(7), c32(4)};
+        IrVal raw = op(DXOP_RawBufferLoad, IR_I32, a, 5);
+        IrVal status = ir_extract(m, raw, 4);
+        IrVal mapped = op(DXOP_CheckAccessFullyMapped, IR_I32, &status, 1);
+        IrVal x = ir_cast(m, IR_BITCAST, IR_F32, ir_extract(m, raw, 0));
+        IrVal y = ir_cast(m, IR_BITCAST, IR_F32, ir_extract(m, raw, 1));
+        IrVal sum = ir_cast(m, IR_BITCAST, IR_I32, binop(IR_FADD, x, y));
+        return ir_select(m, mapped, sum, ir_extract(m, raw, 2));
     }
     case OF_RAY_QUERY: {
         IrVal flags = c32(0);
@@ -834,6 +841,17 @@ static u32 test_implied_op_flags(IDxcValidator* validator) {
         d.sm_minor = 8; // the newest ops among the cases
         DxilBytes out[2];
         if (lower(test.name, d, out)) {
+            if (c == OF_CHECK_ACCESS) {
+                u32 fields = 0;
+                for (u32 j = 0; j < ir_inst_count(g_ir, 0); ++j) {
+                    IrInstView in = ir_inst(g_ir, 0, j);
+                    if (in.opcode == IR_OP_EXTRACT) {
+                        CHECK(in.type == (in.aux == 4 ? IR_I32 : IR_F32));
+                        fields |= 1u << in.aux;
+                    }
+                }
+                CHECK(fields == 0x17);
+            }
             u64 implied = dxil_lowering_stats(g_lowering).implied_flags & ~heap_flags;
             if (implied != test.implied)
                 printf("FAIL dxil from ir: %s implies flags 0x%llx, expected 0x%llx\n", test.name,

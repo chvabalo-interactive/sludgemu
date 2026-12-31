@@ -5312,7 +5312,10 @@ static void coalesce_float_choices(IrModule* m) {
         reverse.release();
         sweep_and_compact(m);
     }
-    first.release();queue.release();edges.release();nodes.release();
+    first.release();
+    queue.release();
+    edges.release();
+    nodes.release();
 }
 
 void ir_optimize(IrModule* m) {

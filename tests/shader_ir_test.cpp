@@ -569,17 +569,30 @@ static void test_long_dxops() {
         args[i] = i32c(0); // offsets
     IrVal grad = ir_dxop(m, DXOP_SampleGrad, IR_F32, args, 16);
     IrVal cmp = ir_dxop(m, DXOP_SampleCmpGrad, IR_F32, args, 17);
-    IrVal vote = ir_const_bool(m, true);
-    ir_dxop(m, DXOP_WaveAnyTrue, IR_VOID, &vote, 1);
+    IrVal predicate = ir_icmp(m, IR_ICMP_EQ, thread_id(m, 0), i32c(3));
+    IrVal vote = ir_dxop(m, DXOP_WaveAnyTrue, IR_VOID, &predicate, 1);
     CHECK(ir_dxop(m, DXOP_SampleGrad, IR_F32, args, 16) == grad);
-    IrArray out = ir_array(m, IR_ARRAY_LOCAL, 2);
+    IrArray out = ir_array(m, IR_ARRAY_LOCAL, 4);
     ir_store(m, out, i32c(0), ir_cast(m, IR_BITCAST, IR_I32, ir_extract(m, grad, 0)));
     ir_store(m, out, i32c(1), ir_cast(m, IR_BITCAST, IR_I32, ir_extract(m, cmp, 0)));
-    CHECK(ir_dxop(m, DXOP_SampleGrad, IR_F32, args, 16) != grad); // a store still closes the epoch
+    IrVal after_store = ir_dxop(m, DXOP_SampleGrad, IR_F32, args, 16);
+    CHECK(after_store != grad);
+    IrVal sync = i32c(9);
+    ir_dxop(m, DXOP_Barrier, IR_VOID, &sync, 1);
+    IrVal after_fence = ir_dxop(m, DXOP_SampleGrad, IR_F32, args, 16);
+    CHECK(after_fence != after_store);
+    IrVal x = ir_extract(m, after_store, 1), y = ir_extract(m, after_fence, 1);
+    ir_store(m, out, i32c(2), ir_cast(m, IR_BITCAST, IR_I32, ir_select(m, vote, x, y)));
     ir_ret(m);
     CHECK(verifies(m));
     ir_optimize(m);
-    CHECK(verifies(m) && count_opcode(m, IR_OP_DXOP) == 5);
+    CHECK(verifies(m));
+    u32 samples = 0;
+    for (u32 j = 0; j < ir_inst_count(m, 0); ++j) {
+        IrInstView in = ir_inst(m, 0, j);
+        samples += in.opcode == IR_OP_DXOP && in.aux == DXOP_SampleGrad;
+    }
+    CHECK(samples == 3 && count_opcode(m, IR_OP_DXOP) == 9);
 }
 
 static void check_back_edge_values(IrModule* m);
@@ -1956,6 +1969,13 @@ static void test_cfg_cleanup() {
     IrVal low = ir_binop(m, IR_AND, tid, i32c(255));
     IrVal wrap = ir_binop(m, IR_ADD, low, i32c(~0u));
     CHECK(!ir_const_value(m, ir_icmp(m, IR_ICMP_ULT, wrap, i32c(255)), &bits));
+    IrVal positive = ir_binop(m, IR_OR, low, i32c(256));
+    IrVal wrapped = ir_binop(m, IR_ADD, positive, i32c(0xffffff00u));
+    CHECK(ir_icmp(m, IR_ICMP_ULT, wrapped, i32c(256)) == ir_const_bool(m, true));
+    IrVal top = ir_binop(m, IR_LSHR, tid, i32c(24));
+    CHECK(ir_icmp(m, IR_ICMP_UGT, top, i32c(255)) == ir_const_bool(m, false));
+    IrVal narrow = ir_cast(m, IR_ZEXT, IR_I32, ir_cast(m, IR_TRUNC, IR_I16, tid));
+    CHECK(ir_icmp(m, IR_ICMP_ULT, narrow, i32c(65536)) == ir_const_bool(m, true));
     // UMin identities, range subsumption, and select(ult(x, K), x, K) -> UMin(x, K).
     IrVal umin_zero[2] = {tid, i32c(0)};
     IrVal umin_all[2] = {tid, i32c(0xFFFFFFFFu)};
@@ -2708,36 +2728,6 @@ static void test_exact_wave_skip_folding() {
     }
 }
 
-// All data fields of a raw load share one overload. An integer observer must get unchanged
-// bits and the status must remain i32, even when two other fields are consumed as floats.
-static void test_raw_load_bits() {
-    IrModule* m = g_m;
-    begin(m);
-    u32 bind[4] = {0, 0, 101, 0};
-    IrVal args[] = {ir_const_struct(m, IR_RESBIND, bind, 4), i32c(0), ir_const_bool(m, false)};
-    IrVal handle = ir_dxop(m, DXOP_CreateHandleFromBinding, IR_VOID, args, 3);
-    IrVal load[] = {handle, thread_id(m, 0), ir_undef(m, IR_I32), i32c(7), i32c(4)};
-    IrVal raw = ir_dxop(m, DXOP_RawBufferLoad, IR_I32, load, 5);
-    for (u32 j = 0; j < 2; j++) {
-        IrVal out[] = {i32c(j), i32c(0), i32c(0), ir_cast(m, IR_BITCAST, IR_F32, ir_extract(m, raw, j))};
-        ir_dxop(m, DXOP_StoreOutput, IR_F32, out, 4);
-    }
-    IrArray mem = ir_array(m, IR_ARRAY_LOCAL, 2);
-    ir_store(m, mem, i32c(0), ir_extract(m, raw, 2));
-    ir_store(m, mem, i32c(1), ir_extract(m, raw, 4));
-    ir_ret(m);
-    ir_optimize(m);
-    CHECK(verifies(m));
-    CHECK(count_opcode(m, IR_OP_CAST) == 1 && count_opcode(m, IR_OP_STORE) == 2);
-    for (u32 j = 0; j < ir_inst_count(m, 0); j++) {
-        IrInstView in = ir_inst(m, 0, j);
-        if (in.opcode == IR_OP_EXTRACT)
-            CHECK(in.type == (in.aux == 4 ? IR_I32 : IR_F32));
-        if (in.opcode == IR_OP_CAST)
-            CHECK(in.sub == IR_BITCAST && in.type == IR_I32);
-    }
-}
-
 // Guest registers carry raw 32-bit payloads, including signed zeros and unusual NaNs.
 // Keep a cyclic choice with a real integer observer; both types of exit must agree.
 static void test_float_choice_bits() {
@@ -2836,7 +2826,6 @@ void test_shader_ir() {
     test_deep_reads();
     test_verify_catches();
     test_dump();
-    test_raw_load_bits();
     test_float_choice_bits();
     test_random_programs();
     test_late_switch();

@@ -614,8 +614,9 @@ static bool build(Paths& p, const char* what, const u32* code, u32 size, const S
         printf("FAIL shader graphics: %s: HLSL translation: %s\n", what, b->hlsl_out.error);
         return false;
     }
+    const wchar_t* pixel_profile = p.target.helper_lane_waves ? L"ps_6_7" : L"ps_6_6";
     b->dxc = dxc_compile(p, what, b->hlsl_out.hlsl.data, b->hlsl_out.hlsl.length,
-                         info.stage == SHADER_VERTEX ? L"vs_6_6" : p.target.helper_lane_waves ? L"ps_6_7" : L"ps_6_6");
+                         info.stage == SHADER_VERTEX ? L"vs_6_6" : pixel_profile);
     if (!b->dxc)
         return false;
     if (!build_ours(p, what, code, size, info, b))

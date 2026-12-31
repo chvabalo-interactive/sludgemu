@@ -4080,6 +4080,119 @@ static ShaderInfo compute_info(u16 threads, u32 lds_bytes) {
     return info;
 }
 
+// Exercise marking by translated heap stores. Only the last store can dirty the second 4 KiB
+// part: a correct spill bitmap alone cannot make that part flush.
+static bool test_eager_store_gpu(GpuBench& b) {
+    constexpr u32 view_slot = SCALAR_SLOT + 3;
+    constexpr u32 eager_slot = SHADER_EAGER_SLOTS - 2;
+    constexpr u64 page = ((u64)SHADER_DIRECTORY_GRANULES << SHADER_DIRECTORY_GRANULE_SHIFT) -
+                         (1u << SHADER_DIRECTORY_PAGE_SHIFT);
+    constexpr u32 base = 0xef00;
+    static constexpr u32 offsets[] = {0x20, 0x7c, 0xfc};
+    static const u32 code[] = {
+        0xbe830380,                                 // s_mov_b32 s3, 0
+        0xf4080301, 0xfa000000u | (view_slot * 32u), // s_load_dwordx4 s[12:15], s[2:3], slot
+        0x34040082,                                 // v_lshlrev_b32 v2, 2, v0 (thread ID)
+        0x7e080281, 0x7e0a0282, 0x7e0c0283, 0x7e0e0284, // v[4:7] = {1, 2, 3, 4}
+        0xbf8cc07f,                                 // s_waitcnt lgkmcnt(0)
+        0xbefe0381,                                 // s_mov_b32 exec_lo, 1
+        0xe0781000u | offsets[0], 0x80030402,       // buffer_store_dwordx4 v[4:7], v2, s[12:15], 0 offen
+        0xe0781000u | offsets[1], 0x80030402,       // spills to the next bitmap word in the same part
+        0xe0781000u | offsets[2], 0x80030402,       // spills into the next part
+        0xbf810000,                                 // s_endpgm
+    };
+
+    D3D12_CPU_DESCRIPTOR_HANDLE at = b.heap->GetCPUDescriptorHandleForHeapStart();
+    u32 stride = b.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    at.ptr += (u64)view_slot * stride;
+    D3D12_UNORDERED_ACCESS_VIEW_DESC view = {};
+    view.Format = DXGI_FORMAT_R32_TYPELESS;
+    view.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    view.Buffer.NumElements = OUTPUT_BYTES / 4;
+    view.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+    b.device->CreateUnorderedAccessView(b.output, nullptr, &view, at);
+    u32* p = nullptr;
+    D3D12_RANGE none = {0, 0};
+    if (FAILED(b.shadow->Map(0, &none, (void**)&p)))
+        return false;
+    u32* record = p + view_slot * (SHADER_SHADOW_RECORD_BYTES / 4);
+    memset(record, 0, SHADER_SHADOW_RECORD_BYTES);
+    shadow_buffer_descriptor(page + base, 0, OUTPUT_BYTES, record + SHADER_SHADOW_DATA_OFFSET / 4);
+    record[SHADER_SHADOW_KIND_OFFSET / 4] = SHADOW_VIEW_UAV;
+    b.shadow->Unmap(0, nullptr);
+
+    // Seed the last entry of the last table block; block 0 and the out-of-range granule stay zero.
+    ID3D12Resource* seed = make_buffer(b.device, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE,
+                                      D3D12_RESOURCE_STATE_GENERIC_READ, SHADER_MISS_BUFFER_BYTES);
+    if (!seed || FAILED(seed->Map(0, &none, (void**)&p))) {
+        release(seed);
+        return false;
+    }
+    memset(p, 0, SHADER_MISS_BUFFER_BYTES);
+    p[SHADER_EAGER_GRANULES_OFFSET / 4 + (page >> SHADER_DIRECTORY_GRANULE_SHIFT)] = SHADER_EAGER_BLOCKS - 1;
+    p[SHADER_EAGER_SUMMARY_OFFSET / 4 - 1] = eager_slot + 1;
+    seed->Unmap(0, nullptr);
+    b.allocator->Reset();
+    b.list->Reset(b.allocator, nullptr);
+    b.list->CopyResource(b.misses, seed);
+    bool seeded = bench_finish(b);
+    release(seed);
+    if (!seeded)
+        return false;
+
+    ShaderInfo info = compute_info(32, 0);
+    info.wave_size = 32;
+    info.user_sgprs = 3;
+    info.resource_heap_sgpr = 2;
+    u32 out[OUTPUT_BYTES / 4];
+    if (run_dxil(b, "eager store", code, sizeof(code), info, false, false, out) != 1)
+        return false;
+    auto expected = [](const void*, u32 n) -> u32 {
+        for (u32 offset : offsets)
+            if (n >= offset / 4 && n < offset / 4 + 4)
+                return n - offset / 4 + 1;
+        return UNWRITTEN;
+    };
+    bool ok = check_output("eager store", "DXIL", out, expected, nullptr, true);
+
+    constexpr u32 summary = SHADER_EAGER_SUMMARY_OFFSET + eager_slot * 4;
+    constexpr u32 bits = SHADER_EAGER_BITS_OFFSET + eager_slot * SHADER_EAGER_SLOT_BITS_BYTES;
+    constexpr u32 summary_bytes = 3 * sizeof(u32);
+    constexpr u32 bits_bytes = SHADER_EAGER_SLOT_BITS_BYTES + 2 * sizeof(u32);
+    static_assert(summary_bytes + bits_bytes <= OUTPUT_BYTES);
+    b.allocator->Reset();
+    b.list->Reset(b.allocator, nullptr);
+    b.list->CopyBufferRegion(b.readback, 0, b.misses, summary - 4, summary_bytes);
+    b.list->CopyBufferRegion(b.readback, summary_bytes, b.misses, bits - 4, bits_bytes);
+    D3D12_RANGE range = {0, summary_bytes + bits_bytes};
+    if (!bench_finish(b) || FAILED(b.readback->Map(0, &range, (void**)&p)))
+        return false;
+
+    constexpr u32 expected_summary = (1u << 14) | (1u << 15);
+    if (p[0] || p[1] != expected_summary || p[2]) {
+        printf("FAIL shader lanes: eager summaries {0x%x, 0x%x, 0x%x}, expected {0, 0x%x, 0}\n",
+               p[0], p[1], p[2], expected_summary);
+        ok = false;
+    }
+    u32 bitmap[bits_bytes / 4] = {}; // previous slot's last word and next slot's first included
+    for (u32 offset : offsets) {
+        for (u32 i = 0; i < 4; ++i) {
+            u32 dword = (base + offset) / 4 + i;
+            bitmap[1 + dword / 32] |= 1u << (dword % 32);
+        }
+    }
+    for (u32 i = 0; i < ARRAY_COUNT(bitmap); ++i) {
+        u32 got = p[summary_bytes / 4 + i];
+        if (got != bitmap[i]) {
+            printf("FAIL shader lanes: eager bitmap readback word %u: 0x%x, expected 0x%x\n", i, got, bitmap[i]);
+            ok = false;
+            break;
+        }
+    }
+    b.readback->Unmap(0, &none);
+    return ok;
+}
+
 // Each four-lane group converts the same value into all four bytes of a distinct packed source.
 static const struct {
     u32 bits;
@@ -4369,6 +4482,18 @@ void test_shader_lanes() {
     static const char* const k_spill_lanes[] = {"spill0_5 = ", "spill0_40 = ", nullptr};
     ShaderInfo flow64 = compute_info(64, 0), flow32 = compute_info(32, 0);
     flow32.wave_size = 32;
+    // Only lane 3 is enabled. WQM must enable its diagonal (lane 0) as
+    // well as lanes 1 and 2, and leave every other quad untouched.
+    static const u32 diagonal[] = {
+        0xbe8203c1, 0xbe830380, // s[2:3] = {-1, 0}
+        0x34040082,             // v_lshlrev_b32 v2, 2, v0
+        0xbefe0488,             // s_mov_b64 exec, 8
+        0xbefe0a7e,             // s_wqm_b64 exec, exec
+        0xe0701000, 0x80000002, // buffer_store_dword v0, v2, s[0:3], 0 offen
+        0xbf810000,
+    };
+    auto quad_expected = [](const void*, u32 i) -> u32 { return i < 4 ? i : UNWRITTEN; };
+    CHECK(run_program(b, "WQM diagonal", diagonal, sizeof(diagonal), flow64, quad_expected, nullptr));
     // Program O: the heap's base in s2.
     ShaderInfo traced = compute_info(64, 0);
     traced.user_sgprs = 3;
@@ -4517,6 +4642,9 @@ void test_shader_lanes() {
                 alu_bisect(b, alu, info);
         }
     }
+
+    // The eager fixture seeds the miss buffer and a private heap view. Run it last.
+    CHECK(test_eager_store_gpu(b));
 
     const DxilTally& t = g_tally;
     printf("shader lanes: %u programs run on the GPU (waves of %u-%u lanes); DXIL path: %u run, %u match, "

@@ -539,7 +539,15 @@ static bool emit_scalar_op(IrTranslator& x, const RdnaInst& in) {
         auto quad_any = [&](IrVal mask) {
             IrVal q = x.bool32(x.nonzero(mask));
             IrVal row = x.bor(q, x.dx(DXOP_QuadOp, IR_I32, q, x.k(0)));
-            return x.mask_of(x.nonzero(x.bor(row, x.dx(DXOP_QuadOp, IR_I32, row, x.k(1)))));
+            // A diagonal value may travel through another lane only when the
+            // intermediate lane participates. Otherwise read the source directly.
+            bool whole = ir_current_block(x.m) == x.whole_entry &&
+                         (t.info->stage == SHADER_COMPUTE ||
+                          (t.info->stage == SHADER_PIXEL && t.target->helper_lane_waves));
+            IrVal other = x.dx(DXOP_QuadOp, IR_I32, whole ? row : q, x.k(1));
+            if (!whole)
+                other = x.bor(other, x.dx(DXOP_QuadOp, IR_I32, q, x.k(2)));
+            return x.mask_of(x.nonzero(x.bor(row, other)));
         };
         if (native_wave64(t)) {
             if (in.op == OP_S_WQM_B32) {
