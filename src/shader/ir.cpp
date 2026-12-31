@@ -1431,6 +1431,50 @@ static u32 active_bits(const IrModule* m, IrVal v, u32 depth = 0) {
 
 static bool value_range(const IrModule* m, IrVal v, u64* lo, u64* hi, u32 depth);
 
+// Unlike an interval, a pair of masks retains holes in packed fields. Bound the walk: this is
+// queried while building addresses and before value numbering, when definitions can still change.
+struct KnownBits {
+    u32 zero, one;
+};
+
+static KnownBits known_bits(const IrModule* m, IrVal v, u32 depth) {
+    v = resolve(m, v);
+    if (is_const(m, v)) {
+        u32 k = (u32)const_bits(m, v);
+        return {~k, k};
+    }
+    const Inst* in = def_of(m, v);
+    if (!in || !depth)
+        return {};
+    const IrVal* args = m->operands.data + in->args;
+    if (in->opcode == IR_OP_CAST && in->sub == IR_ZEXT)
+        return {~(u32)type_mask(ir_type(m, args[0])), 0};
+    if (in->opcode == IR_OP_SELECT) {
+        KnownBits a = known_bits(m, args[1], depth - 1), b = known_bits(m, args[2], depth - 1);
+        return {a.zero & b.zero, a.one & b.one};
+    }
+    if (in->opcode != IR_OP_BINOP)
+        return {};
+    if (in->sub == IR_AND || in->sub == IR_OR || in->sub == IR_XOR) {
+        KnownBits a = known_bits(m, args[0], depth - 1), b = known_bits(m, args[1], depth - 1);
+        if (in->sub == IR_AND)
+            return {a.zero | b.zero, a.one & b.one};
+        if (in->sub == IR_OR)
+            return {a.zero & b.zero, a.one | b.one};
+        return {(a.zero & b.zero) | (a.one & b.one), (a.zero & b.one) | (a.one & b.zero)};
+    }
+    if ((in->sub == IR_SHL || in->sub == IR_LSHR) && is_const(m, args[1])) {
+        u32 shift = (u32)const_bits(m, args[1]);
+        if (shift < 32) {
+            KnownBits a = known_bits(m, args[0], depth - 1);
+            if (in->sub == IR_SHL)
+                return {~(~a.zero << shift), a.one << shift};
+            return {~(~a.zero >> shift), a.one >> shift};
+        }
+    }
+    return {};
+}
+
 static IrVal simplify_binop(IrModule* m, IrBinOp op, IrVal a, IrVal b, bool create) {
     IrType t = ir_type(m, a);
     bool ca = is_const(m, a), cb = is_const(m, b);
@@ -1532,6 +1576,15 @@ static IrVal simplify_binop(IrModule* m, IrBinOp op, IrVal a, IrVal b, bool crea
                         return a; // The mask can only clear bits already known zero.
                 }
             }
+        }
+        if (t == IR_I32 && (op == IR_AND || op == IR_OR)) {
+            KnownBits bits = known_bits(m, a, 4);
+            u32 mask = (u32)y;
+            u32 kept = op == IR_AND ? mask : ~mask;
+            if (!(kept & ~(bits.zero | bits.one)))
+                return ir_const_i32(m, op == IR_AND ? bits.one & mask : bits.one | mask);
+            if (!(~kept & ~(op == IR_AND ? bits.zero : bits.one)))
+                return a;
         }
         // Unsigned division and remainder by a power of two are a shift and a mask.
         if ((op == IR_UDIV || op == IR_UREM) && y && !(y & (y - 1))) {
@@ -1715,6 +1768,11 @@ static bool value_range(const IrModule* m, IrVal v, u64* lo, u64* hi, u32 depth)
             *hi = m->lanes - 1;
             return true;
         }
+        if (in->aux == DXOP_LegacyF32ToF16) {
+            *lo = 0;
+            *hi = 0xFFFF;
+            return true;
+        }
         if (in->aux == DXOP_UMin && in->arg_count == 3) {
             bool ra = value_range(m, args[1], &a0, &a1, depth + 1);
             bool rb = value_range(m, args[2], &b0, &b1, depth + 1);
@@ -1731,10 +1789,10 @@ static bool value_range(const IrModule* m, IrVal v, u64* lo, u64* hi, u32 depth)
         }
         return false;
     case IR_OP_CAST:
-        if (in->sub != IR_ZEXT || ir_type(m, args[0]) != IR_I1)
+        if (in->sub != IR_ZEXT)
             return false;
         *lo = 0;
-        *hi = 1;
+        *hi = type_mask(ir_type(m, args[0]));
         return true;
     case IR_OP_SELECT:
         if (!value_range(m, args[1], &a0, &a1, depth + 1) || !value_range(m, args[2], &b0, &b1, depth + 1))
@@ -1843,16 +1901,24 @@ static bool value_range(const IrModule* m, IrVal v, u64* lo, u64* hi, u32 depth)
         *hi = k - 1;
         return true;
     case IR_LSHR:
-        if (!kb || k >= 32 || !value_range(m, args[0], &a0, &a1, depth + 1))
+        if (!kb || k >= 32)
             return false;
+        if (!value_range(m, args[0], &a0, &a1, depth + 1)) {
+            a0 = 0;
+            a1 = max;
+        }
         *lo = a0 >> k;
         *hi = a1 >> k;
         return true;
     case IR_ADD:
-        if (!kb || !value_range(m, args[0], &a0, &a1, depth + 1) || a1 + k > max)
+        if (!value_range(m, args[0], &a0, &a1, depth + 1) ||
+            !value_range(m, args[1], &b0, &b1, depth + 1))
             return false;
-        *lo = a0 + k;
-        *hi = a1 + k;
+        // A constant negative displacement often wraps the entire interval, not just one end.
+        if ((a0 + b0 > max) != (a1 + b1 > max))
+            return false;
+        *lo = (u32)(a0 + b0);
+        *hi = (u32)(a1 + b1);
         return true;
     case IR_MUL:
     case IR_SHL:
@@ -2232,6 +2298,11 @@ static IrVal simplify_icmp(IrModule* m, IrPred pred, IrVal a, IrVal b, bool crea
             return ir_const_bool(m, true);
         if (pred == IR_ICMP_SGT && k == smax)
             return ir_const_bool(m, false);
+    }
+    if (t == IR_I32 && (pred == IR_ICMP_EQ || pred == IR_ICMP_NE)) {
+        KnownBits bits = known_bits(m, a, 4);
+        if ((bits.zero & k) || (bits.one & ~k))
+            return ir_const_bool(m, pred == IR_ICMP_NE);
     }
     // Bitwise NaN test: ((bitcast f32->i32 v) & 0x7FFFFFFF) > 0x7F800000 is false when v is never NaN.
     if (t == IR_I32 && pred == IR_ICMP_UGT && k == 0x7F800000ull) {
@@ -4931,8 +5002,8 @@ static void promote_private_lds(IrModule* m) {
 }
 
 // Carry raw guest 32-bit register values through phi/select using the bit-identical
-// f32 representation where this removes conversions. Not floating-point arithmetic:
-// never retag an ALU, memory, IO, wave, or interpolator operation. A mixed integer
+// f32 representation where this removes conversions. Only raw dword loads may
+// change overload, never arithmetic, typed accesses, wave operations or IO. A mixed integer
 // consumer keeps an explicit inverse bitcast at the definition. Positive savings
 // are required independently for each connected component.
 static void coalesce_float_choices(IrModule* m) {
@@ -4967,9 +5038,17 @@ static void coalesce_float_choices(IrModule* m) {
         IrVal a = m->operands[i->args];
         return ir_type(m, a) == t ? a : IR_NONE;
     };
+    // Raw and constant buffers transport bits. Changing the overload changes neither the
+    // address nor the access width. Keep typed resources and the i32 status field untouched.
+    auto raw_load = [](const Inst& i) {
+        return i.opcode == IR_OP_DXOP && i.overload == IR_I32 &&
+               (i.aux == DXOP_RawBufferLoad || i.aux == DXOP_CBufferLoadLegacy);
+    };
     u32 choices = 0;
     walk([&](const Inst& i) {
-        if (i.type == IR_I32 && (i.opcode == IR_OP_SELECT || i.opcode == IR_OP_PHI)) {
+        if (raw_load(i) || (i.type == IR_I32 && (i.opcode == IR_OP_SELECT || i.opcode == IR_OP_PHI ||
+                                                 (i.opcode == IR_OP_EXTRACT && i.aux < 4 &&
+                                                  nodes[m->operands[i.args]].choice)))) {
             nodes[i.value].choice = true;
             nodes[i.value].parent = i.value;
             ++choices;
@@ -4983,7 +5062,17 @@ static void coalesce_float_choices(IrModule* m) {
     // A choice may only transport float producers, raw constants, undef, or other
     // such choices. Propagate rejection around loop phis once per edge.
     walk([&](const Inst& i) {
-        if (!nodes[i.value].choice)
+        // An aggregate flowing through a phi or select cannot change type independently.
+        if (i.opcode == IR_OP_PHI || i.opcode == IR_OP_SELECT) {
+            for (u32 j = i.opcode == IR_OP_SELECT; j < i.arg_count; ++j) {
+                IrVal v = m->operands[i.args + j];
+                if (nodes[v].choice && ir_type(m, v) != IR_I32 && !nodes[v].invalid) {
+                    nodes[v].invalid = true;
+                    queue.push(v);
+                }
+            }
+        }
+        if (!nodes[i.value].choice || raw_load(i))
             return;
         for (u32 j = i.opcode == IR_OP_SELECT; j < i.arg_count; ++j) {
             IrVal v = m->operands[i.args + j];
@@ -5025,7 +5114,7 @@ static void coalesce_float_choices(IrModule* m) {
     walk([&](const Inst& i) {
         for (u32 j = 0; j < i.arg_count; ++j) {
             IrVal a = m->operands[i.args + j];
-            bool edge = ok(i.value) && (i.opcode != IR_OP_SELECT || j != 0);
+            bool edge = ok(i.value) && !raw_load(i) && (i.opcode != IR_OP_SELECT || j != 0);
             if (edge && ok(a))
                 unite(i.value, a);
             else if (edge && cast_from(a, IR_F32)) {
@@ -5035,7 +5124,8 @@ static void coalesce_float_choices(IrModule* m) {
                     first[a] = i.value;
             } else {
                 ++nodes[a].remaining;
-                if (ok(a) && !(i.opcode == IR_OP_CAST && i.sub == IR_BITCAST && i.type == IR_F32))
+                if (ok(a) && ir_type(m, a) == IR_I32 &&
+                    !(i.opcode == IR_OP_CAST && i.sub == IR_BITCAST && i.type == IR_F32))
                     nodes[a].needs_int = true;
             }
         }
@@ -5070,7 +5160,7 @@ static void coalesce_float_choices(IrModule* m) {
                 cast_ids[v] = i;
             }
         walk([&](Inst& i) {
-            if (chosen(i.value)) {
+            if (chosen(i.value) && !raw_load(i)) {
                 for (u32 j = i.opcode == IR_OP_SELECT; j < i.arg_count; ++j) {
                     IrVal& v = m->operands[i.args + j];
                     if (chosen(v))
@@ -5088,12 +5178,18 @@ static void coalesce_float_choices(IrModule* m) {
                        chosen(m->operands[i.args])) {
                 forward_value(m, i.value, m->operands[i.args]);
                 i.flags |= INST_DEAD;
-            } else
+            } else {
+                if (chosen(i.value)) {
+                    i.overload = IR_F32;
+                    i.type = i.aux == DXOP_RawBufferLoad ? IR_RESRET_F32 : IR_CBUFRET_F32;
+                    m->values[i.value].type = i.type;
+                }
                 for (u32 j = 0; j < i.arg_count; ++j) {
                     IrVal& v = m->operands[i.args + j];
                     if (v < n && reverse[v])
                         v = reverse[v];
                 }
+            }
         });
         // Insert each mixed-use boundary cast just after its definition. SSA phis
         // stay together before all body instructions, including on loop backedges.
