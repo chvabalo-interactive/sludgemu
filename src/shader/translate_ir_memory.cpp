@@ -2177,7 +2177,7 @@ IrVal ti_direct_read(IrTranslator& x) {
 // view bounds the rest. A stride of 0 (which the shadow gives raw views, with OOB_SELECT 0 and records in
 // bytes) checks the byte offset.
 static IrVal indexed_offset(IrTranslator& x, u32 rsrc, IrVal index, IrVal offset, bool oob_zero,
-                            bool load, IrVal* header, bool* safe_bias) {
+                            bool load, IrVal* header, IrVal* kind, bool* safe_bias) {
     IrVal d1, records;
     const IrVal* words = x.bounds_words[(rsrc & 127) / 4];
     if (oob_zero && words[0] == ti_sgpr(x, rsrc) && words[1] == ti_sgpr(x, rsrc + 1) &&
@@ -2185,6 +2185,7 @@ static IrVal indexed_offset(IrTranslator& x, u32 rsrc, IrVal index, IrVal offset
         // The handle and the packed metadata share one bounded slot calculation.
         IrVal at = x.mul(descriptor_slot(x, rsrc), x.k(SHADER_SHADOW_RECORD_BYTES));
         *header = ti_shadow_raw_load(x, at, 15);
+        *kind = ir_extract(x.m, *header, 0);
         d1 = ir_extract(x.m, *header, 2);
         records = ir_extract(x.m, *header, 3);
     } else {
@@ -2222,16 +2223,12 @@ static IrVal indexed_offset(IrTranslator& x, u32 rsrc, IrVal index, IrVal offset
     if (oob_zero) {
         // Heap descriptors written by shadow_buffer_descriptor() / NATIVE_CBV_FORMAT_BITS always have
         // OOB_SELECT == 0 (dword 3 == 0x0002403C): skip the dword-3 shadow load and 4-mode decode.
-        if (load) {
-            // With zero stride index*stride contributes nothing. Unsigned subtraction
-            // maps zero stride to UINT_MAX, accepting every offset in this special mode.
-            // For all other strides, offset <= stride-1 is exactly offset < stride.
-            lhs = x.sel(stride_zero, offset, index);
-            off_ok = x.icmp(IR_ICMP_ULE, offset, x.sub(stride, x.k(1)));
-        } else {
-            lhs = x.sel(stride_zero, b, index);
-            off_ok = x.lor(stride_zero, x.icmp(IR_ICMP_ULT, offset, stride));
-        }
+        // At zero stride b == offset, and stride - 1 wraps to UINT_MAX,
+        // accepting every offset for the byte-count check. Otherwise
+        // offset <= stride - 1 is exactly offset < stride. Writes still
+        // use the full overflow check above and the exact b for tracking.
+        lhs = x.sel(stride_zero, offset, index);
+        off_ok = x.icmp(IR_ICMP_ULE, offset, x.sub(stride, x.k(1)));
     } else {
         // Collapse all 4 OOB_SELECT modes + stride==0 into one `lhs < records_eff` compare so scalar mode
         // bits never build nested `select i1` chains that lower to VGPR 0/-1 masks and cross-pipe waits:
@@ -2393,13 +2390,15 @@ static bool emit_buffer(IrTranslator& x, const RdnaInst& in) {
             if (in.mem.idxen) {
                 if (buffer_bounds_readable(t, rsrc)) {
                     bool oob_zero = descriptor_origin(t, rsrc, 4, HEAP_RESOURCES, 0) == ORIGIN_HEAP;
-                    b = indexed_offset(x, rsrc, index, offset, oob_zero, !store && !atomic, &header, &safe_bias);
+                    b = indexed_offset(x, rsrc, index, offset, oob_zero, !store && !atomic, &header, &kind,
+                                       &safe_bias);
                 } else {
                     IrVal stride = x.band(x.lshri(ti_sgpr_data(x, rsrc + 1), 16), x.k(0x3FFFu));
                     b = x.add(x.mul(index, stride), offset);
                 }
             }
-            kind = header ? ir_extract(x.m, header, 0) : shadow_kind_dword(x, rsrc);
+            if (kind == IR_NONE)
+                kind = shadow_kind_dword(x, rsrc);
             address = view_offset(x, rsrc, b, kind, safe_bias);
             written_at = b;
             u32 bytes = atomic ? 4 : dwords * 4;
