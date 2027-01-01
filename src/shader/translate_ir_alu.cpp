@@ -2128,7 +2128,9 @@ static bool emit_vector(IrTranslator& x, const RdnaInst& in) {
     case OP_V_READFIRSTLANE_B32: {
         t.exec_bits = t.exact; // data, also when written to EXEC
         IrVal value;
-        if (!t.exact) {
+        if (in.each_lane) {
+            value = u(x, in, 0);
+        } else if (!t.exact) {
             value = read_first(x, u(x, in, 0), ti_sgpr(x, SRC_EXEC_LO));
         } else if (in.src[0].kind != OPND_VGPR) {
             value = u(x, in, 0); // the same in every lane

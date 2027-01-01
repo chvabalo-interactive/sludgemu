@@ -134,6 +134,25 @@ static const u32 k_root_load[] = {
     END,
 };
 
+// Each lane reads through the descriptor it picks, a pass of the loop for every one of them.
+static const u32 k_descriptor_loop[] = {
+    0xbe8c0302,             // s_mov_b32 s12, s2
+    0xbe8d0380,             // s_mov_b32 s13, 0
+    0x34020085,             // v_lshlrev_b32_e32 v1, 5, v0
+    0x34040082,             // v_lshlrev_b32_e32 v2, 2, v0
+    0xbe94037e,             // s_mov_b32 s20, exec_lo
+    0x7e2a0501,             // v_readfirstlane_b32 s21, v1
+    0x7da40215,             // v_cmpx_eq_u32 s21, v1
+    0xf4080406, 0x2a000000, // s_load_dwordx4 s[16:19], s[12:13], s21
+    0xbf8cc07f,             // s_waitcnt lgkmcnt(0)
+    0xe0301000, 0x80040402, // buffer_load_dword v4, v2, s[16:19], 0 offen
+    0xbe944714,             // s_andn2_wrexec_b32 s20, s20
+    0xbf89fff7,             // s_cbranch_execnz -9
+    0xbefe03c1,             // s_mov_b32 exec_lo, -1
+    0x4a080880,             // v_add_nc_u32_e32 v4, 0, v4
+    STORE_V4,   END,
+};
+
 // Sampling through slot 0 with the sampler table's slot 0; slot 1 written, so read through its read-write
 // view (a typed read-write texture load).
 static const u32 k_images[] = {
@@ -985,6 +1004,23 @@ static void test_memory(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out,
     CHECK(shader_translate(k_signed_lds_atomic, sizeof(k_signed_lds_atomic), wave32, {32, 32}, &hlsl));
     CHECK(hlsl.hlsl.data &&
           strstr(hlsl.hlsl.data, "InterlockedCompareExchange(g_lds[lds_at(a_)]") != nullptr);
+
+    // A descriptor for each lane: one read through a view that differs by lane, and no loop.
+    CHECK(
+        translate_with(ir, k_descriptor_loop, sizeof(k_descriptor_loop), wave32, false, &desc, &out, &dump));
+    CHECK(count(dump, "phi") == 0 && count(dump, "waveActive") == 0);
+    CHECK(count(dump, "createHandleFromHeap") == 1 && count(dump, "i1 false, i1 true)") == 1);
+    // The loop stays where the last pass' scalar is read after it, and where it starts with other lanes
+    // than EXEC's.
+    u32 kept[ARRAY_COUNT(k_descriptor_loop)];
+    memcpy(kept, k_descriptor_loop, sizeof(kept));
+    kept[15] = 0x4a080815; // v_add_nc_u32_e32 v4, s21, v4
+    CHECK(translate_with(ir, kept, sizeof(kept), wave32, false, &desc, &out, &dump));
+    CHECK(count(dump, "phi") != 0 && count(dump, "i1 false, i1 true)") == 0);
+    memcpy(kept, k_descriptor_loop, sizeof(kept));
+    kept[4] = 0xbe940391; // s_mov_b32 s20, 17
+    CHECK(translate_with(ir, kept, sizeof(kept), wave32, false, &desc, &out, &dump));
+    CHECK(count(dump, "phi") != 0 && count(dump, "i1 false, i1 true)") == 0);
 
     // What the HLSL refuses fails here with the same reason.
     CHECK(!translate_with(ir, k_ray_tracing, sizeof(k_ray_tracing), wave32, false, &desc, &out, &dump));
