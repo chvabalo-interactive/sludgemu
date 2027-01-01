@@ -26,7 +26,7 @@ game; other keyboard input still goes to the game.
 
 - Native FPS and average frame time from the game's presents
 - A frametime graph
-- RAM (this process) and VRAM usage/budget
+- RAM (this process) and GPU memory. A discrete adapter shows VRAM usage against the OS budget. A unified adapter shows usage against the driver's dedicated figure; the OS budget includes shared system memory and is a memory-detail row named GPU budget, not VRAM
 - Streaming rate (DirectStorage requests and data per second)
 
 Super Resolution does not generate frames. There is no generated FPS counter.

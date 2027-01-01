@@ -65,13 +65,17 @@ bool gpu_read_views();
 // anew at every boot, while driver caches last.
 u64 gpu_driver_fingerprint();
 
-// The adapter's memory as the OS accounts it to this process: `local` is the GPU's own (VRAM),
-// `shared` system memory it uses. Budgets are what the OS lets the process keep resident.
+// The adapter's memory as the OS accounts it to this process. `local` is the local segment: the
+// GPU's own memory on a discrete adapter, system memory on UMA. `shared` is the non-local segment;
+// UMA adapters that fold shared memory into local report 0. Budgets are what the OS lets the process
+// keep resident, not capacity. `local_dedicated` is DedicatedVideoMemory (what Task Manager calls
+// dedicated); on UMA that is a driver advertisement, not a separate chip.
 struct GpuVideoMemory {
     u64 local_usage;
     u64 local_budget;
     u64 shared_usage;
     u64 shared_budget;
+    u64 local_dedicated;
 };
 bool gpu_video_memory(GpuVideoMemory* out);
 

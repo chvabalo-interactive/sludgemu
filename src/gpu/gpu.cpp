@@ -925,6 +925,10 @@ bool gpu_video_memory(GpuVideoMemory* out) {
     out->local_budget = local.Budget;
     out->shared_usage = shared.CurrentUsage;
     out->shared_budget = shared.Budget;
+    out->local_dedicated = 0;
+    DXGI_ADAPTER_DESC1 desc = {};
+    if (SUCCEEDED(g_adapter->GetDesc1(&desc)))
+        out->local_dedicated = desc.DedicatedVideoMemory;
     return true;
 }
 
