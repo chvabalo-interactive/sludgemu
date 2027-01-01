@@ -15,6 +15,7 @@
 #include "gpu/pipeline_admission.h"
 #include "gpu/pipeline_book.h"
 #include "gpu/pipeline_store.h"
+#include "gpu/replay_signature_cache.h"
 #include "gpu/shader_cache.h"
 #include "gpu/shader_programs.h"
 #include "gpu/shader_schedule.h"
@@ -50,6 +51,8 @@
 struct WarmCounts {
     u32 count; // handed to the helpers
     u32 finished, made, reused, bad, skipped, later, unflushed;
+    u64 driver_ms_sum;
+    u32 driver_ms_max;
 };
 
 // Dispatched compute first, then drawn graphics, then the compute pipelines no run dispatched, then the
@@ -347,6 +350,9 @@ static void on_done(void* context, u32 index, WarmStatus status, u32 ms) {
     c.finished++;
     if (status == WARM_MADE) {
         c.made++; // kept in the pipeline store by the helper
+        c.driver_ms_sum += ms;
+        if (ms > c.driver_ms_max)
+            c.driver_ms_max = ms;
         pipeline_store_note(id);
         forget_failure(id);
         // The time of a cold compile, which the book keeps the longest of (slow pipelines are scheduled
@@ -875,9 +881,26 @@ static int compare_heavy_desc(const void* a, const void* b) {
 // the driver's own disk cache. That has a file per process with a device at once, and a process finds only
 // what is in the file it gets: the title's, starting alone, gets the first.
 static bool run_phase(Warmup* w, const wchar_t* exe_path, u32 count, u32 recorded) {
+    struct PhaseTiming {
+        Warmup* w;
+        u32 start;
+        u32 programs_done = ~0u, filter_done = ~0u;
+        u64 driver_before;
+        ~PhaseTiming() {
+            u32 end = elapsed_ms(w);
+            u32 programs = programs_done != ~0u ? programs_done : end;
+            u32 filter = filter_done != ~0u ? filter_done : end;
+            const WarmCounts& c = phase(w);
+            LOG_I("gpu", "pipeline warm-up timing (%s): program %u ms, filter %u ms, "
+                  "helper lifecycle %u ms; successful driver creates %llu ms summed, %u ms max",
+                  w->graphics ? "graphics" : "compute", programs - start, filter - programs, end - filter,
+                  (unsigned long long)(c.driver_ms_sum - driver_before), c.driver_ms_max);
+        }
+    } timing = {w, elapsed_ms(w), ~0u, ~0u, phase(w).driver_ms_sum};
     bool quit = false;
     WarmPrograms batch = {};
     count = provide_programs(w, count, &quit, batch);
+    timing.programs_done = elapsed_ms(w);
     if (quit) {
         batch.release();
         return false;
@@ -970,6 +993,7 @@ static bool run_phase(Warmup* w, const wchar_t* exe_path, u32 count, u32 recorde
     }
 
     phase(w).reused += reused;
+    timing.filter_done = elapsed_ms(w);
     u32 to_compile = light_count + heavy_count;
     if (!to_compile) {
         if (reused)
@@ -1151,6 +1175,9 @@ static void add_counts(WarmCounts* to, const WarmCounts& c) {
     to->skipped += c.skipped;
     to->later += c.later;
     to->unflushed += c.unflushed;
+    to->driver_ms_sum += c.driver_ms_sum;
+    if (c.driver_ms_max > to->driver_ms_max)
+        to->driver_ms_max = c.driver_ms_max;
 }
 
 // One snapshot per title, compacted before the cold workers start. Only stable book indices
@@ -1166,8 +1193,25 @@ u32 pipeline_replay_remaining() {
     return g_replay.count;
 }
 
-static ReplayResult pipeline_replay_one(u32 index) {
+using StartupSignatures = ReplaySignatureCache<ID3D12Device, ID3D12RootSignature>;
+
+static ID3D12RootSignature* create_replay_signature(ID3D12Device* device, u64 signature,
+                                                    const void* bytes, u32 size) {
+    ID3D12RootSignature* rs = nullptr;
+    if (!bytes || !device || book_hash(bytes, size) != signature)
+        return nullptr;
+    if (FAILED(device->CreateRootSignature(0, bytes, size, IID_PPV_ARGS(&rs))) || !rs) {
+        if (rs)
+            rs->Release();
+        return nullptr;
+    }
+    pipeline_note_signature(rs, bytes, size);
+    return rs;
+}
+
+static ReplayResult pipeline_replay_one(u32 index, StartupSignatures* signatures = nullptr) {
     const BookReplay item = g_replay[index];
+    ID3D12Device* device = gpu_device();
     const PipelineBook* book = pipeline_book_hold();
     BookPipeline p = {};
     BookRecipe r;
@@ -1178,16 +1222,25 @@ static ReplayResult pipeline_replay_one(u32 index) {
     u64 signature = item.compute ? p.signature : r.signature;
     u64 key = item.compute ? book_entry_id(p) : book_recipe_id(r);
     const BookSignature* sig = book_find_signature(book, signature);
+    if (sig && (!sig->size || sig->offset > book->blobs.count ||
+                sig->size > book->blobs.count - sig->offset))
+        sig = nullptr;
     u32 size = sig ? sig->size : 0;
-    void* bytes = size ? malloc(size) : nullptr;
+    const void* serialized = sig ? book->blobs.data + sig->offset : nullptr;
+    u32 slot = sig && signatures
+        ? signatures->match(device, (u32)(sig - book->signatures.data), signature, serialized, size)
+        : StartupSignatures::invalid;
+    // Unavailable/changed snapshots and all later runtime replays use the
+    // original copy and verification path. No driver call holds the book.
+    void* bytes = size && slot == StartupSignatures::invalid ? malloc(size) : nullptr;
     if (bytes)
-        memcpy(bytes, book->blobs.data + sig->offset, size);
+        memcpy(bytes, serialized, size);
     pipeline_book_release();
-    ID3D12Device* device = gpu_device();
     ID3D12RootSignature* rs = nullptr;
-    if (bytes && device && !warm_log_is_bad(key) && book_hash(bytes, size) == signature &&
-        SUCCEEDED(device->CreateRootSignature(0, bytes, size, IID_PPV_ARGS(&rs))))
-        pipeline_note_signature(rs, bytes, size);
+    if (device && !warm_log_is_bad(key))
+        rs = slot != StartupSignatures::invalid
+            ? signatures->get(device, slot, create_replay_signature)
+            : create_replay_signature(device, signature, bytes, size);
     free(bytes);
     if (!rs)
         return ReplayResult::Unavailable;
@@ -1239,11 +1292,23 @@ static void prepare_live(Warmup* w) {
     u32 count = pipeline_replay_remaining();
     if (!count || !on_tick(w))
         return;
+    // A snapshot of the exact root-signature bytes, held only for startup
+    // prefetch on this final device. Drivers see the same descriptions as
+    // demand; no retained device objects cross a reopen or into runtime replay.
+    u32 started = elapsed_ms(w);
+    StartupSignatures signatures;
+    ID3D12Device* device = gpu_device();
+    const PipelineBook* book = pipeline_book_hold();
+    signatures.init(device, book->signatures.data, book->signatures.count,
+                    book->blobs.data, book->blobs.count);
+    pipeline_book_release();
     struct Batch {
         ReplayResult* results;
         volatile LONG finished;
         u32 first;
+        StartupSignatures* signatures;
     } batch = {};
+    batch.signatures = &signatures;
     batch.results = (ReplayResult*)malloc(count * sizeof(ReplayResult));
     if (!batch.results)
         return;
@@ -1269,7 +1334,7 @@ static void prepare_live(Warmup* w) {
         bool complete = warm_reads(w, n, [](void* data, u32 i) {
             auto& b = *(Batch*)data;
             u32 index = b.first + i;
-            b.results[index] = pipeline_replay_one(index);
+            b.results[index] = pipeline_replay_one(index, b.signatures);
             InterlockedIncrement(&b.finished);
         }, &batch);
         batch.first += n;
@@ -1297,8 +1362,11 @@ static void prepare_live(Warmup* w) {
     }
     g_replay.count = left;
     free(batch.results);
-    LOG_I("gpu", "pipeline readiness: %u selected, %u live, %u deferred, %u unavailable", count, ready,
-          left, count - ready - left);
+    if (signatures.attempts() || signatures.hits())
+        LOG_I("gpu", "pipeline readiness: %u root signatures created (%u attempts, %u reused)",
+              signatures.created(), signatures.attempts(), signatures.hits());
+    LOG_I("gpu", "pipeline readiness: %u selected, %u live, %u deferred, %u unavailable; %u ms", count, ready,
+          left, count - ready - left, elapsed_ms(w) - started);
 }
 
 void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path, bool everything) {

@@ -4971,6 +4971,7 @@ void test_shader_dxil_shrink();
 void test_shader_schedule();
 void test_shader_flow_tails();
 void test_pipeline_book();
+void test_replay_signature_cache();
 void test_pipeline_fixed_intern();
 void test_pipeline_variant_publication();
 void test_code_store();
@@ -5131,6 +5132,7 @@ int main(int argc, char** argv) {
     RUN_TEST(test_shader_schedule);
     RUN_TEST(test_shader_flow_tails);
     RUN_TEST(test_pipeline_book);
+    RUN_TEST(test_replay_signature_cache);
     RUN_TEST(test_pipeline_fixed_intern);
     RUN_TEST(test_pipeline_variant_publication);
     RUN_TEST(test_code_store);
