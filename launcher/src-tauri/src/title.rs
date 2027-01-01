@@ -107,6 +107,31 @@ pub fn has_config(dir: &Path) -> bool {
     dir.join(CONFIG_NAME).is_file()
 }
 
+/// The publisher of the Xbox 360 title a back-compatible package wraps, whose
+/// own manifest only has placeholders. The package names the title's ID in its
+/// protocol, and those IDs start with two letters for the publisher.
+fn xbox_360_publisher(xml: &str) -> Option<&'static str> {
+    let id = xml.split("\"ms-360-").nth(1)?;
+    Some(match id.get(..4)?.to_ascii_uppercase().as_str() {
+        "4156" => "Activision",
+        "4253" => "Bethesda Softworks",
+        "4343" => "Capcom",
+        "434D" => "Codemasters",
+        "4541" => "Electronic Arts",
+        "4553" => "Eidos Interactive",
+        "4B4E" => "Konami",
+        "4D53" => "Microsoft Studios",
+        "4E4D" => "Namco Bandai",
+        "5345" => "SEGA",
+        "5351" => "Square Enix",
+        "5451" => "THQ",
+        "5454" => "Take-Two Interactive",
+        "5553" => "Ubisoft",
+        "5752" => "Warner Bros. Interactive",
+        _ => return None,
+    })
+}
+
 /// Reads MicrosoftGame.Config strictly read-only (modeled on
 /// title_resolve in src/core/title.cpp). The title package may be on
 /// read-only media; the launcher never writes into it.
@@ -121,6 +146,11 @@ fn read_meta(dir: &Path) -> TitleMeta {
         meta.display_name = text("DisplayName");
         meta.publisher = text("PublisherDisplayName");
         meta.description = text("Description");
+        let fission = find_tag(&xml, "mx:XboxFission");
+        if fission.and_then(|t| xml_attr(t, "IsFissionApp")) == Some("true") {
+            meta.publisher = xbox_360_publisher(&xml).unwrap_or_default().to_string();
+            meta.description.clear();
+        }
         if let Some(id) = find_tag(&xml, "mx:XboxLive").and_then(|t| xml_attr(t, "TitleId")) {
             meta.title_id = id.to_string();
         }
@@ -205,7 +235,7 @@ fn load_resource(dir: &Path, value: &str) -> Option<String> {
 }
 
 /// ShellVisuals artwork file names referenced by the package manifest,
-/// widest intent first. Attribute values are split out of the tag text;
+/// the splash screen first, then wide tiles. Attribute values are split out of the tag text;
 /// only values that look like image paths survive. Safety (relative
 /// path, containment) is enforced by the artwork loader.
 pub fn parse_shell_artwork(xml: &str) -> Vec<String> {
@@ -229,12 +259,11 @@ pub fn parse_shell_artwork(xml: &str) -> Vec<String> {
             }
         }
     }
-    let (mut wide, rest): (Vec<String>, Vec<String>) = values.into_iter().partition(|v| {
+    values.sort_by_key(|v| {
         let l = v.to_ascii_lowercase();
-        l.contains("wide") || l.contains("splash")
+        (!l.contains("splash"), !l.contains("wide"))
     });
-    wide.extend(rest);
-    wide
+    values
 }
 
 pub fn shell_artwork_names(dir: &Path) -> Vec<String> {
@@ -716,6 +745,28 @@ mod tests {
                 "Images/Square.png".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn shell_artwork_prefers_the_splash_screen_over_wide_logo() {
+        let xml = r#"<Game><ShellVisuals StoreLogo="images\StoreLogo.png" Square480x480Logo="images\WideLogo.png" SplashScreenImage="images\SplashScreen.png"/></Game>"#;
+        assert_eq!(
+            parse_shell_artwork(xml),
+            ["images\\SplashScreen.png", "images\\WideLogo.png", "images\\StoreLogo.png"]
+        );
+    }
+
+    #[test]
+    fn names_the_publisher_of_a_wrapped_xbox_360_title() {
+        let xml = "<Package><Properties><DisplayName>My Game</DisplayName><PublisherDisplayName>TempDisplayPublisher</PublisherDisplayName><Description>TempDescription</Description></Properties><mx:OSName>era</mx:OSName><Application Executable=\"game.exe\"/><Protocol Name=\"ms-360-45410850\"/><mx:XboxFission IsFissionApp=\"true\"/></Package>";
+        let dir = fixture("<Game/>", "game.exe");
+        std::fs::remove_file(dir.join(CONFIG_NAME)).unwrap();
+        for (id, publisher) in [("45410850", "Electronic Arts"), ("00000850", "")] {
+            std::fs::write(dir.join(MANIFEST_NAME), xml.replace("45410850", id)).unwrap();
+            let meta = resolve_for_add(&dir).unwrap().meta;
+            assert_eq!((meta.publisher.as_str(), meta.description.as_str()), (publisher, ""));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
