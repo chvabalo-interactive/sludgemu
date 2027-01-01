@@ -1917,6 +1917,35 @@ static void test_flat_choice(IrModule* ir, IrShaderDesc* desc, TranslatedShader*
     // Inactive arms need compatible float, uint and raw null UAVs, not the
     // directory's null raw SRV.
     CHECK(count(chosen, "i32 0xF3241") && count(chosen, "i32 0xF3242") && count(chosen, "i32 0xF3243"));
+    // A real memory guard in each mutually exclusive sibling's tail opens
+    // separate IR blocks. The selected typed load must be numbered before
+    // either tail, or both sibling loads use the *real* view under the union
+    // PC predicate, even though only one guest path ran.
+    static const u32 table_walk_guarded_tail[] = {
+        0xbe8c0302, 0xbe8d0380, // s[12:13] = table base
+        0xf4080406, 0xfa000000, // s_load_dwordx4 s[16:19], s[12:13], 0
+        0x34040082,             // v_lshlrev_b32 v2, 2, v0
+        0x7e120280,             // v9 = 0
+        0xbf068000, 0xbf850008, // s_cmp_eq_u32 s0, 0; s_cbranch_scc1 right
+        0x7e100281,             // v8 = 1
+        0xe0002000, 0x80040808, // v8 = table[v8]
+        0xbefe0381,             // exec_lo = 1
+        0xe0301000, 0x80000902, // buffer_load_dword v9, v2, s[0:3], 0 offen
+        0xbefe03c1,             // exec_lo = -1
+        0xbf820007,             // s_branch join
+        0x7e100282,             // right: v8 = 2
+        0xe0002000, 0x80040808, // v8 = table[v8]
+        0xbefe0382,             // exec_lo = 2
+        0xe0301000, 0x80000902, // buffer_load_dword v9, v2, s[0:3], 0 offen
+        0xbefe03c1,             // exec_lo = -1
+        0x4a081308,             // join: v_add_nc_u32 v4, v8, v9
+        STORE_V4, END,
+    };
+    CHECK(translate_flat(ir, table_walk_guarded_tail, sizeof(table_walk_guarded_tail), memory_info(32),
+                         IR_FLAT_ALWAYS, 0, desc, out, &chosen));
+    CHECK(count(chosen, "bufferLoad.f32") == 1 && count(chosen, "bufferLoad.i32") == 1);
+    CHECK(count(chosen, "rawBufferLoad.i32") == 4); // shadow, float3 view and both guarded root loads
+    CHECK(count(chosen, "br i1") >= 2); // the tail guards are retained
     // A program the flat order can't take keeps its branches whatever they cost: here waves of a group
     // that wait for each other at a barrier, which leave capped loops by a way the flat order doesn't have.
     static const u32 k_barrier_skip[] = {

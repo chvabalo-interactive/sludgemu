@@ -2895,6 +2895,7 @@ static void finish_lookups(IrTranslator& x, const u32* rpo, FlatBlock* f, FlatRe
         if (!head.live)
             continue;
         IrVal active = head.live, index = head.index, old = head.old;
+        u32 members = 1;
         for (u32 k = j + 1; k < count; ++k) {
             const FlatLookup& other = pending[k];
             if (!head.slot || other.slot != head.slot || !other.live)
@@ -2902,18 +2903,33 @@ static void finish_lookups(IrTranslator& x, const u32* rpo, FlatBlock* f, FlatRe
             index = x.sel(other.live, other.index, index);
             old = x.sel(other.live, other.old, old);
             active = x.lor(active, other.live);
+            ++members;
         }
-        for (u32 k = j; k < count && !x.t.failed; ++k) {
-            FlatLookup& q = pending[k];
-            if (!q.live || (k != j && (!head.slot || q.slot != head.slot)))
-                continue;
-            u32 i = q.place, b = rpo[i], row = i - f[i].region, a = f[i].lookup - 1;
-            const Block& blk = p.blocks[b];
+        // Emit the shared lookup in all mutually exclusive siblings before
+        // their tails. A tail can contain a guarded root/directory load or
+        // diagnostic, which opens an IR block or advances the memory epoch.
+        // If that happens between otherwise identical loads, numbering
+        // cannot share them and *each* sibling reads the real view on the
+        // union predicate instead of only the selected sibling doing so.
+        // Eligible single FORMAT_X loads are branchless (`element_access`,
+        // `emit_element_run`); their slot, selected index and active guard
+        // match, so their three underlying memory accesses number together.
+        auto restore = [&](u32 b, u32 row, u32 stop) {
             start_body(x, b);
-            for (u32 n = blk.first; n < a; ++n)
+            for (u32 n = p.blocks[b].first; n < stop; ++n)
                 tags_transfer(x.t, x.t.tags, p.insts[n], n);
             for (u32 n = 0; n < run.regs.count; ++n)
                 ir_var_write(x.m, run.regs[n].var, run.regs[n].values[row]);
+        };
+        auto member = [&](u32 k) {
+            return pending[k].live && (k == j || (head.slot && pending[k].slot == head.slot));
+        };
+        for (u32 k = j; k < count && !x.t.failed; ++k) {
+            if (!member(k))
+                continue;
+            FlatLookup& q = pending[k];
+            u32 i = q.place, b = rpo[i], row = i - f[i].region, a = f[i].lookup - 1;
+            restore(b, row, a);
             ir_begin_writes(x.m, active);
             if (head.slot) {
                 x.lookup_index = index;
@@ -2921,8 +2937,25 @@ static void finish_lookups(IrTranslator& x, const u32* rpo, FlatBlock* f, FlatRe
             }
             emit_range(x, a, a + 1);
             x.lookup_index = IR_NONE;
+            if (members == 1) {
+                // No sibling to share this load: keep the original suspension path.
+                ir_begin_writes(x.m, q.live);
+                emit_range(x, a + 1, p.blocks[b].end);
+                if (!x.t.failed)
+                    route_flat(x, f, run, b, q.live, width);
+                q.live = IR_NONE;
+            } else {
+                save_flat_row(x, run, row, width);
+            }
+        }
+        for (u32 k = j; k < count && !x.t.failed; ++k) {
+            if (!member(k))
+                continue;
+            FlatLookup& q = pending[k];
+            u32 i = q.place, b = rpo[i], row = i - f[i].region, a = f[i].lookup - 1;
+            restore(b, row, a + 1);
             ir_begin_writes(x.m, q.live);
-            emit_range(x, a + 1, blk.end);
+            emit_range(x, a + 1, p.blocks[b].end);
             if (!x.t.failed)
                 route_flat(x, f, run, b, q.live, width);
             q.live = IR_NONE;
