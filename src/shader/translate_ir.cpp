@@ -1730,8 +1730,104 @@ static void fill_edge(IrTranslator& x, u32 b, IrBlock edge, s32 next, bool skip_
         ir_br(x.m, x.block_ir[next]);
 }
 
+// EXECZ may skip a run of operations that have no observable effect on an
+// empty EXEC. Only consider a forward, acyclic, contiguous chain of matching
+// exits. Every scalar mask write in the suffix must be dead at the common
+// join, and no vector instruction may bypass EXEC. A zero mask remains zero
+// through CMPX. Retain the join's original restoration and all other edges.
+static bool elide_empty_exec_suffix(IrTranslator& x, u32 b) {
+    const Translator& t = x.t;
+    const Program& p = t.program;
+    const Block& from = p.blocks[b];
+    const RdnaInst& branch = p.insts[from.end - 1];
+    if (!native_wave64(t) || t.info->stage != SHADER_COMPUTE || t.ray_tracing || t.info->gfx7 || x.flat || x.break_at_cap ||
+        branch.op != OP_S_CBRANCH_EXECZ || from.next[0] <= (s32)b || from.next[1] != (s32)b + 1)
+        return false;
+    u32 join = (u32)from.next[0];
+    if (join - b > 128 || p.blocks[join].first - from.end > 512 ||
+        x.rpo_index[join] <= x.rpo_index[b] || x.loop_cap[join] ||
+        join_conversions(x, from.next[0], false) || join_conversions(x, from.next[1], false))
+        return false;
+    auto dead = [&](u32 reg) {
+        return reg < SRC_EXEC_LO && !sgpr_live_in(t, join, reg);
+    };
+    auto dead_pair = [&](const RdnaOperand& d) {
+        return d.kind == OPND_SGPR && d.count == 2 && dead(d.reg) && dead(d.reg + 1);
+    };
+    for (u32 j = b + 1; j < join; ++j) {
+        const Block& blk = p.blocks[j];
+        // Its only ways out are the same EXECZ exit or the next block.
+        if (!t.block_reached[j] || x.rpo_index[j] <= x.rpo_index[b] || x.loop_cap[j])
+            return false;
+        if (blk.next[0] != (s32)j + 1 && blk.next[0] != (s32)join)
+            return false;
+        if (blk.next[1] >= 0 && blk.next[1] != (s32)j + 1)
+            return false;
+        TagState tags = t.block_entry[j];
+        for (u32 k = blk.first; k < blk.end; ++k) {
+            const RdnaInst& in = p.insts[k];
+            if (in.has_dpp || in.has_sdwa || in.dst[1].kind != OPND_NONE)
+                return false;
+            if (in.op == OP_S_CBRANCH_EXECZ) {
+                if (k + 1 != blk.end || blk.next[0] != (s32)join || blk.next[1] != (s32)j + 1)
+                    return false;
+            } else if (in.op == OP_S_MOV_B64) {
+                if (!dead_pair(in.dst[0]) || in.src[0].kind != OPND_SPECIAL || in.src[0].reg != SRC_EXEC_LO ||
+                    in.src[0].count != 2)
+                    return false;
+            } else if (in.op == OP_V_CMPX_NE_U32 || in.op == OP_V_CMP_EQ_U32 || in.op == OP_V_CMP_NE_U32 ||
+                       in.op == OP_V_MOV_B32 || in.op == OP_V_CNDMASK_B32) {
+                // No descriptor shadow reads or cross-lane operations in this suffix.
+                for (u32 n = 0; n < in.num_src; n++) {
+                    const RdnaOperand& v = in.src[n];
+                    if (v.kind == OPND_VGPR) {
+                        if (v.count != 1 || tag_kind(tags.vgpr[v.reg & 255]) != TAG_NONE ||
+                            t.spill_slot[v.reg & 255] != 0xFF)
+                            return false;
+                    } else if (v.kind != OPND_INLINE && v.kind != OPND_LITERAL &&
+                               !(in.op == OP_V_CNDMASK_B32 && n == 2 && v.kind == OPND_SPECIAL && v.reg == SRC_VCC_LO &&
+                                 !heap_loaded(tags.sgpr[SRC_VCC_LO]) && !heap_loaded(tags.sgpr[SRC_VCC_HI])))
+                        return false;
+                }
+                if (in.op == OP_V_CMP_EQ_U32 || in.op == OP_V_CMP_NE_U32) {
+                    if (in.dst[0].kind == OPND_SPECIAL && in.dst[0].reg == SRC_VCC_LO) {
+                        if (!dead(SRC_VCC_LO) || !dead(SRC_VCC_HI)) return false;
+                    } else if (!dead_pair(in.dst[0])) return false;
+                } else if (in.op != OP_V_CMPX_NE_U32) {
+                    const RdnaOperand& d = in.dst[0];
+                    if (d.kind != OPND_VGPR || d.count != 1 || tag_kind(tags.vgpr[d.reg & 255]) != TAG_NONE ||
+                        t.spill_slot[d.reg & 255] != 0xFF)
+                        return false;
+                }
+            } else if (in.op != OP_S_NOP && in.op != OP_V_NOP) {
+                return false;
+            }
+            tags_transfer(x.t, tags, in, k);
+        }
+        // A representation conversion on an edge can read descriptor memory or
+        // change a held (tagged) register. Do not execute it on the extra path.
+        TagState saved = t.tags;
+        x.t.tags = tags;
+        bool converts = join_conversions(x, blk.next[0], false) || join_conversions(x, blk.next[1], false);
+        x.t.tags = saved;
+        if (converts)
+            return false;
+        // A non-branching block must fall through to the next physical block.
+        if (p.insts[blk.end - 1].op != OP_S_CBRANCH_EXECZ &&
+            (blk.next[0] != (s32)j + 1 || blk.next[1] >= 0))
+            return false;
+    }
+    // The eliminated edge permits an empty wave to execute instructions that
+    // lane liveness might previously have proved safe as all-lane writes.
+    // Keep their original guest EXEC guards for the newly reached path.
+    for (u32 j = b + 1; j < join; ++j)
+        for (u32 k = p.blocks[j].first; k < p.blocks[j].end; ++k)
+            t.lane_write[k] = 0;
+    return true;
+}
+
 // Where block b goes, after its instructions (t.tags: the state at its end).
-static void emit_jump(IrTranslator& x, u32 b) {
+static void emit_jump(IrTranslator& x, u32 b, bool has_caps) {
     const Program& p = x.t.program;
     const Block& blk = p.blocks[b];
     const RdnaInst& last = p.insts[blk.end - 1];
@@ -1755,7 +1851,8 @@ static void emit_jump(IrTranslator& x, u32 b) {
         return;
     }
     // A conditional jump at the program's last instruction falls through to the end (other < 0).
-    IrVal cond = branch_taken(x, last);
+    // Capped loops may also read otherwise-dead scalar values for diagnostics.
+    IrVal cond = !has_caps && elide_empty_exec_suffix(x, b) ? x.kbool(false) : branch_taken(x, last);
     bool skip_cap = false;
     if (x.break_at_cap) {
         bool cap_taken = capped_back_edge(x, b, taken);
@@ -3744,7 +3841,7 @@ static bool build(IrTranslator& x) {
             }
             emit_block_body(x, b);
             if (!t.failed)
-                emit_jump(x, b);
+                emit_jump(x, b, capped);
         }
     }
     free(rpo);

@@ -1425,6 +1425,63 @@ static void test_native_wave64(IrModule* ir, IrShaderDesc* desc, TranslatedShade
 
     check_case("w64_count_exec", k_count_exec, sizeof(k_count_exec), wave64_info(), 64);
 
+    // Integer choice chains narrow EXEC and save intermediate masks before
+    // a shared restoration. An empty wave can fall through the remaining
+    // masked writes, but only if no scalar result of the skipped path is live.
+    static const u32 empty_exec_choice[] = {
+        0x34040082,             // v_lshlrev_b32 v2, 2, v0
+        0x7e080291,             // v_mov_b32 v4, 17
+        0xbe86047e,             // s_mov_b64 s[6:7], exec
+        0x7daa0080,             // v_cmpx_ne_u32 0, v0
+        0xbf880005,             // s_cbranch_execz join
+        0x7e080281,             // v_mov_b32 v4, 1
+        0xbe88047e,             // s_mov_b64 s[8:9], exec
+        0x7daa0081,             // v_cmpx_ne_u32 1, v0
+        0xbf880001,             // s_cbranch_execz join
+        0x7e080282,             // v_mov_b32 v4, 2
+        0xbefe0406,             // join: s_mov_b64 exec, s[6:7]
+        STORE_V4, END,
+    };
+    check_case("w64_empty_exec_choice", empty_exec_choice, sizeof(empty_exec_choice), wave64_info(), 64);
+    CHECK(count(*dump, "waveAnyTrue") == 0 && count(*dump, "rawBufferStore") == 1);
+    CHECK(count(*dump, "select i1") >= 1); // guest EXEC masks still apply to VGPR writes
+
+    // The mask saved in the skipped path must not be clobbered if the join
+    // reads it. Only the later EXECZ can disappear.
+    static const u32 live_saved_mask[] = {
+        0x34040082, 0x7e080291,
+        0xbe88047e,             // s_mov_b64 s[8:9], exec (old value)
+        0xbe86047e, 0x7daa0080, 0xbf880005,
+        0x7e080281, 0xbe88047e, 0x7daa0081, 0xbf880001, 0x7e080282,
+        0xbefe0406,
+        0xd5010004, 0x00210a83, // v_cndmask_b32 v4, 3, 5, s[8:9]
+        STORE_V4, END,
+    };
+    check_case("w64_empty_exec_live_save", live_saved_mask, sizeof(live_saved_mask), wave64_info(), 64);
+    CHECK(count(*dump, "waveAnyTrue") >= 1);
+
+    // A skip over a lane revival is not a skip over an empty wave: EXEC may
+    // be nonempty halfway through the skipped code. Preserve the branch.
+    static const u32 revive_exec[] = {
+        0x34040082, 0x7e080291, 0xbe86047e, 0x7daa0080,
+        0xbf880002,             // s_cbranch_execz join
+        0xbefe04c1,             // s_mov_b64 exec, -1
+        0x7e080287,             // v_mov_b32 v4, 7
+        0xbefe0406, STORE_V4, END,
+    };
+    check_case("w64_empty_exec_revive", revive_exec, sizeof(revive_exec), wave64_info(), 64);
+    CHECK(count(*dump, "waveAnyTrue") != 0);
+
+    // Do not move into a memory-side-effect region or touch Wave32 emulation.
+    static const u32 skipped_store[] = {
+        0x34040082, 0x7e080291, 0xbe86047e, 0x7daa0080,
+        0xbf880002, STORE_V4, 0xbefe0406, STORE_V4, END,
+    };
+    check_case("w64_empty_exec_store", skipped_store, sizeof(skipped_store), wave64_info(), 64);
+    CHECK(count(*dump, "waveAnyTrue") != 0);
+    CHECK(translate(ir, empty_exec_choice, sizeof(empty_exec_choice), false, desc, out, dump));
+    CHECK(desc->desc.wave_size == 32);
+
     // 5. Verify {32, 32} target still emits wave_size == 32, numthreads == 32.
     CHECK(translate(ir, k_full_exec, sizeof(k_full_exec), true, desc, out, dump));
     CHECK(desc->desc.wave_size == 32 && desc->desc.numthreads[0] == 32);
