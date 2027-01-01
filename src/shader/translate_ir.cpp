@@ -3954,7 +3954,7 @@ static bool flat_tail_loads(const Program& p, u32 minimum) {
 static bool translate_ir_once(const void* code, u32 size, const ShaderInfo& info, const ShaderTarget& target,
                               IrModule* ir, IrShaderDesc* desc, TranslatedShader* out,
                               const IrTranslateOptions& options, bool keep_exec_guards, bool* recheck,
-                              bool* too_big, bool try_flat_tails, bool* shared_flat_tails) {
+                              bool* too_big, bool try_flat_tails, bool* shared_flat_tails, FlatRetryTags* retry) {
     Text keep = out->hlsl;
     memset(out, 0, sizeof(*out));
     out->hlsl = keep;
@@ -3990,7 +3990,7 @@ static bool translate_ir_once(const void* code, u32 size, const ShaderInfo& info
     x->stub_sink = ~0u;
     x->t.may_split = !options.whole_waves;
     x->t.keep_lane_liveness = options.flat == IR_FLAT_ALWAYS && !keep_exec_guards;
-    bool ok = translate_prepare(x->t, code, size, info, target, out, keep_exec_guards, nullptr, true);
+    bool ok = translate_prepare(x->t, code, size, info, target, out, keep_exec_guards, nullptr, true, retry);
     // This is a second front-end analysis, only warranted on very large flat programs. Bound the
     // extra retained state per compile: worker scheduling must not get an unbounded allocation.
     const Program& guest = x->t.program;
@@ -4096,6 +4096,34 @@ static bool translate_ir_once(const void* code, u32 size, const ShaderInfo& info
         }
     }
     *recheck = x->t.lane_check_failed;
+    if (ok && *too_big && !*recheck && !keep_exec_guards && !info.gfx7 && info.stage == SHADER_COMPUTE &&
+        !x->t.ray_tracing && !*shared_flat_tails) {
+        // The size decision was made by the original branchy build, not a
+        // guessed threshold. Non-RT emission reads the decoded graph and its
+        // block-entry tags; mutable lane-write annotations and all IR state
+        // are intentionally not retained. The next flat analysis rebuilds
+        // liveness, lane annotations and its own memory summary.
+        retry->program = x->t.program;
+        retry->entry = x->t.block_entry;
+        retry->reached = x->t.block_reached;
+        retry->xor_role = x->t.xor_swap_role;
+        retry->lane_read = x->t.lane_read_value;
+        memcpy(retry->spill_slot, x->t.spill_slot, sizeof(retry->spill_slot));
+        memcpy(retry->spill_lanes, x->t.spill_lanes, sizeof(retry->spill_lanes));
+        retry->vgpr_count = x->t.vgpr_count;
+        retry->group_waves = x->t.group_waves;
+        retry->wave_threads = x->t.wave_threads;
+        retry->lanes = x->t.lanes;
+        retry->wave_lanes = x->t.wave_lanes;
+        retry->wave32 = x->t.wave32;
+        retry->exact = x->t.exact;
+        retry->split = x->t.split;
+        x->t.program = {};
+        x->t.block_entry = nullptr;
+        x->t.block_reached = nullptr;
+        x->t.xor_swap_role = nullptr;
+        x->t.lane_read_value = nullptr;
+    }
     translate_release(x->t);
     free(x->block_ir);
     free(x->edges_expected);
@@ -4132,17 +4160,20 @@ bool shader_translate_ir(const void* code, u32 size, const ShaderInfo& info, con
         choice.flat = IR_FLAT_ALWAYS;
     bool keep_exec_guards = false, recheck = false, too_big = false, ok = false;
     bool try_flat_tails = true, shared_flat_tails = false;
+    FlatRetryTags retry = {};
     for (;;) {
         ok = translate_ir_once(code, size, info, target, ir, desc, out, choice, keep_exec_guards, &recheck,
-                               &too_big, try_flat_tails, &shared_flat_tails);
+                               &too_big, try_flat_tails, &shared_flat_tails, &retry);
         // New join points can make static descriptor tags less precise. Retain every program that
         // translated before: on failure retry the original guest CFG before other fallbacks.
         if (!ok && shared_flat_tails) {
+            translate_release_retry(retry);
             try_flat_tails = false;
             continue;
         }
         // The lane analysis is only an optimization: where emission disagrees with it, do without.
         if (recheck && !keep_exec_guards) {
+            translate_release_retry(retry);
             keep_exec_guards = true;
             continue;
         }
@@ -4151,6 +4182,7 @@ bool shader_translate_ir(const void* code, u32 size, const ShaderInfo& info, con
             choice.flat = IR_FLAT_ALWAYS;
             continue;
         }
+        translate_release_retry(retry);
         return ok;
     }
 }

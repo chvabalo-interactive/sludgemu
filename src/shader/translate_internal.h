@@ -159,6 +159,24 @@ struct TagState {
     u16 spill_desc[SHADER_MAX_SPILL_VGPRS][64];
 };
 
+// A successful branchy native compute translation may exceed the driver-cost limit.
+// Its decoded graph and tag fixedpoint are immutable during non-RT emission, and
+// the flat retry has identical guest inputs. Keep ownership only for that retry.
+struct FlatRetryTags {
+    Program program;
+    TagState* entry;
+    bool* reached;
+    u8* xor_role;
+    u8* lane_read;
+    u8 spill_slot[256];
+    u64 spill_lanes[SHADER_MAX_SPILL_VGPRS];
+    u32 vgpr_count, group_waves, wave_threads;
+    u8 lanes, wave_lanes;
+    bool wave32, exact, split;
+};
+
+void translate_release_retry(FlatRetryTags& retry);
+
 #define EXEC_ANY 0xFFFFFFFFu
 
 inline bool vgpr_constant(const TagState& s, u32 reg, u32* value) {
@@ -451,7 +469,7 @@ void translator_fail(Translator& t, const char* format, ...);
 // out->error set. translate_release frees what it allocated (also after a failure).
 bool translate_prepare(Translator& t, const void* code, u32 size, const ShaderInfo& info,
                        const ShaderTarget& target, TranslatedShader* out, bool keep_exec_guards,
-                       Program* prepared = nullptr, bool defer_summary = false);
+                       Program* prepared = nullptr, bool defer_summary = false, FlatRetryTags* retry = nullptr);
 void translate_memory_summary(Translator& t);
 void normalize_flat_tail_state(TagState& s);
 bool same_flat_tail_state(const TagState& a, const TagState& b);

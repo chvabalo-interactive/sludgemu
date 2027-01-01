@@ -2,6 +2,7 @@
 
 #include "shader/translate.h"
 
+#include <bit>
 #include <math.h>
 #include <stdarg.h>
 #include <stddef.h>
@@ -1879,27 +1880,58 @@ static SamplerClass sampler_class(const TagState& s, u32 reg) {
 // stays the constant, two constants stay one where they agree. Whether that changed `into`.
 static bool samplers_merge(TagState& into, const TagState& from) {
     bool changed = false;
-    for (u32 i = 0; i < 128; i++) {
-        SamplerClass a = sampler_class(into, i), b = sampler_class(from, i);
-        SamplerClass joined = SAMPLER_CONFLICT;
-        if (a == SAMPLER_PLAIN && b == SAMPLER_PLAIN)
-            joined = SAMPLER_PLAIN;
-        else if ((a == SAMPLER_KNOWN && b == SAMPLER_PLAIN) || (a == SAMPLER_PLAIN && b == SAMPLER_KNOWN) ||
-                 (a == SAMPLER_KNOWN && b == SAMPLER_KNOWN && into.constant[i] == from.constant[i]))
-            joined = SAMPLER_KNOWN;
-        u64 bit = 1ull << (i % 64);
-        u64 known = joined == SAMPLER_KNOWN ? bit : 0, conflict = joined == SAMPLER_CONFLICT ? bit : 0;
-        if (joined == SAMPLER_KNOWN && a == SAMPLER_PLAIN && into.constant[i] != from.constant[i]) {
-            into.constant[i] = from.constant[i]; // (not a constant of into's: its bit is clear)
-            changed = true;
+    static_assert(TAG_NONE == 0 && TAG_MASK == 1 && sizeof(Tag) == 2);
+    // A group of four tags whose upper three kind bits are clear cannot
+    // implicitly conflict (only NONE/MASK). Plain+plain with no metadata
+    // performs no writes; visit just the lanes that might change.
+    for (u32 w = 0; w < 2; ++w) {
+        u64 possible = into.sampler_known[w] | from.sampler_known[w] |
+                       into.sampler_conflict[w] | from.sampler_conflict[w];
+        for (u32 k = 0; k < 64; k += 4) {
+            u64 a, b;
+            memcpy(&a, into.sgpr + w * 64 + k, sizeof(a));
+            memcpy(&b, from.sgpr + w * 64 + k, sizeof(b));
+            if ((a | b) & 0xE000E000E000E000ull)
+                possible |= 15ull << k;
         }
-        if ((into.sampler_known[i / 64] & bit) != known || (into.sampler_conflict[i / 64] & bit) != conflict) {
-            into.sampler_known[i / 64] = (into.sampler_known[i / 64] & ~bit) | known;
-            into.sampler_conflict[i / 64] = (into.sampler_conflict[i / 64] & ~bit) | conflict;
-            changed = true;
+        while (possible) {
+            u32 i = w * 64 + (u32)std::countr_zero(possible);
+            possible &= possible - 1;
+            SamplerClass a = sampler_class(into, i), b = sampler_class(from, i);
+            SamplerClass joined = SAMPLER_CONFLICT;
+            if (a == SAMPLER_PLAIN && b == SAMPLER_PLAIN)
+                joined = SAMPLER_PLAIN;
+            else if ((a == SAMPLER_KNOWN && b == SAMPLER_PLAIN) || (a == SAMPLER_PLAIN && b == SAMPLER_KNOWN) ||
+                     (a == SAMPLER_KNOWN && b == SAMPLER_KNOWN && into.constant[i] == from.constant[i]))
+                joined = SAMPLER_KNOWN;
+            u64 bit = 1ull << (i % 64);
+            u64 known = joined == SAMPLER_KNOWN ? bit : 0, conflict = joined == SAMPLER_CONFLICT ? bit : 0;
+            if (joined == SAMPLER_KNOWN && a == SAMPLER_PLAIN && into.constant[i] != from.constant[i]) {
+                into.constant[i] = from.constant[i]; // (not a constant of into's: its bit is clear)
+                changed = true;
+            }
+            if ((into.sampler_known[i / 64] & bit) != known || (into.sampler_conflict[i / 64] & bit) != conflict) {
+                into.sampler_known[i / 64] = (into.sampler_known[i / 64] & ~bit) | known;
+                into.sampler_conflict[i / 64] = (into.sampler_conflict[i / 64] & ~bit) | conflict;
+                changed = true;
+            }
         }
     }
     return changed;
+}
+
+// Bulk form of sgpr_neutral for the two 64-register words. Neutral
+// flags and unwritten registers win; only remaining known constants need
+// their actual value checked.
+static u64 neutral_word(const TagState& s, u32 w) {
+    u64 bits = s.unwritten[w] | s.neutral[w];
+    for (u64 known = s.constant_known[w] & ~bits; known; known &= known - 1) {
+        u32 k = (u32)std::countr_zero(known);
+        u32 v = s.constant[w * 64 + k];
+        if (v == 0 || v == 0xFFFFFFFFu)
+            bits |= 1ull << k;
+    }
+    return bits;
 }
 
 // Merges the state `from` (where a predecessor ends) into block `block`'s entry `into`; whether that changed
@@ -1924,22 +1956,30 @@ static bool tags_merge(const Translator& t, TagState& into, const TagState& from
     // Sampler constants and slot indices first, while the tags still tell what each register holds.
     changed |= samplers_merge(into, from);
     for (u32 i = 0; i < 128; i++)
-        if ((into.descriptor[i] != from.descriptor[i] || !same_table(into.sgpr[i], from.sgpr[i])) &&
-            into.descriptor[i] != NO_DESCRIPTOR) {
+        if (into.descriptor[i] != NO_DESCRIPTOR &&
+            (into.descriptor[i] != from.descriptor[i] || !same_table(into.sgpr[i], from.sgpr[i]))) {
             into.descriptor[i] = NO_DESCRIPTOR;
             changed = true;
         }
-    for (u32 i = 0; i < 128; i++) {
-        bool into_neutral = sgpr_neutral(into, i), from_neutral = sgpr_neutral(from, i);
-        Tag joined_tag = merge_tag(t, into.sgpr[i], from.sgpr[i], into_neutral, from_neutral, true);
-        if (join_converts(into.sgpr[i]) && !heap_loaded(joined_tag))
-            late.sgpr[i / 64] |= 1ull << (i % 64);
-        changed |= lower_tag(into.sgpr[i], joined_tag);
-        // Neutral on both paths (if different constants) stays neutral.
-        u64 bit = 1ull << (i % 64);
-        bool neutral = into_neutral && from_neutral && tag_kind(joined_tag) != TAG_MASK;
-        if (((into.neutral[i / 64] & bit) != 0) != neutral) {
-            into.neutral[i / 64] ^= bit;
+    for (u32 w = 0; w < 2; ++w) {
+        u64 a = neutral_word(into, w), b = neutral_word(from, w);
+        u64 neutral = a & b;
+        for (u32 r = 0; r < 64; ++r) {
+            u32 i = w * 64 + r;
+            u64 bit = 1ull << r;
+            Tag& tag = into.sgpr[i];
+            // Identical tags cannot convert and merged_tag returns that tag.
+            if (tag != from.sgpr[i]) {
+                Tag v = merge_tag(t, tag, from.sgpr[i], (a & bit) != 0, (b & bit) != 0, true);
+                if (join_converts(tag) && !heap_loaded(v))
+                    late.sgpr[w] |= bit;
+                changed |= lower_tag(tag, v);
+            }
+            if (tag_kind(tag) == TAG_MASK)
+                neutral &= ~bit;
+        }
+        if (into.neutral[w] != neutral) {
+            into.neutral[w] = neutral;
             changed = true;
         }
     }
@@ -1948,6 +1988,8 @@ static bool tags_merge(const Translator& t, TagState& into, const TagState& from
     // as a value do, lanes outside EXEC included (they may hold anything, and shadow reads stay in its
     // bounds whatever the address). Spill VGPRs hold their lanes' tags apart.
     for (u32 i = 0; i < 256; i++) {
+        if (into.vgpr[i] == from.vgpr[i])
+            continue;
         Tag joined_tag = merged_tag(into.vgpr[i], from.vgpr[i], t.spill_slot[i] == 0xFF);
         if (join_converts(into.vgpr[i]) && !heap_loaded(joined_tag))
             late.vgpr[i / 64] |= 1ull << (i % 64);
@@ -2000,9 +2042,11 @@ static bool tags_merge(const Translator& t, TagState& into, const TagState& from
     // Constants survive a join only where both paths agree.
     for (u32 w = 0; w < 2; w++) {
         u64 keep = into.constant_known[w] & from.constant_known[w];
-        for (u32 b = 0; b < 64; b++)
-            if ((keep & (1ull << b)) && into.constant[w * 64 + b] != from.constant[w * 64 + b])
+        for (u64 known = keep; known; known &= known - 1) {
+            u32 b = (u32)std::countr_zero(known);
+            if (into.constant[w * 64 + b] != from.constant[w * 64 + b])
                 keep &= ~(1ull << b);
+        }
         if (keep != into.constant_known[w]) {
             into.constant_known[w] = keep;
             changed = true;
@@ -3271,6 +3315,12 @@ static bool tags_fixpoint(Translator& t, JoinValues* late, bool* passed) {
         entry_ver[0] = 1; // block 0's entry is set below, before any processing
     }
 
+    // If an ordinary CFG edge previously left the destination and its late
+    // conversion set unchanged, repeat merging only when either exact version
+    // changes. The special if/else entry states have separate transfer rules
+    // and intentionally retain their original computation/order.
+    struct EdgeStamp { u32 source, destination; };
+    EdgeStamp* edge_stamps = cache_ok ? (EdgeStamp*)calloc(2ull * p.block_count, sizeof(EdgeStamp)) : nullptr;
     u64 added = 0;
     tags_entry(t, *t.info, t.block_entry[0]);
     reached[0] = true;
@@ -3282,8 +3332,11 @@ static bool tags_fixpoint(Translator& t, JoinValues* late, bool* passed) {
             if (!reached[b])
                 continue;
             TagState s;
+            const TagState* state = &s;
             if (cache_ok && done_ver[b] == entry_ver[b]) {
-                s = exit_cache[b];
+                // The cached exit is immutable until this block is processed
+                // again; edge merges only write destination entry snapshots.
+                state = &exit_cache[b];
             } else {
                 s = t.block_entry[b];
                 for (u32 i = p.blocks[b].first; i != p.blocks[b].end; i++)
@@ -3291,6 +3344,7 @@ static bool tags_fixpoint(Translator& t, JoinValues* late, bool* passed) {
                 if (cache_ok) {
                     exit_cache[b] = s;
                     done_ver[b] = entry_ver[b];
+                    state = &exit_cache[b];
                 }
             }
             passed[b] = true;
@@ -3302,7 +3356,11 @@ static bool tags_fixpoint(Translator& t, JoinValues* late, bool* passed) {
                 // `else: s_andn2 exec, s[saved], exec; s_cbranch_execz end`), a wave that skipped the
                 // then-branch with EXEC=0 enters `else` with EXEC=s[saved] != 0 and never takes the
                 // `s_cbranch_execz end` edge with live lanes. Propagate only the then-branch state on k==0.
-                const TagState* out = &s;
+                bool ordinary = !else_count || ((else_saved[b] < 0 || k != 0) && else_saved[n] < 0);
+                EdgeStamp* stamp = edge_stamps && ordinary ? &edge_stamps[b * 2 + k] : nullptr;
+                if (stamp && stamp->source == done_ver[b] && stamp->destination == entry_ver[n])
+                    continue;
+                const TagState* out = state;
                 TagState s_then;
                 if (else_count && else_saved[b] >= 0 && k == 0) {
                     u32 slot = else_slot[b];
@@ -3334,10 +3392,17 @@ static bool tags_fixpoint(Translator& t, JoinValues* late, bool* passed) {
                     continue;
                 }
                 JoinValues made = {};
-                if (tags_merge(t, t.block_entry[n], *out, (u32)n, made)) {
+                bool entry_changed = tags_merge(t, t.block_entry[n], *out, (u32)n, made);
+                if (entry_changed) {
                     changed = true;
                     if (cache_ok)
                         entry_ver[n]++;
+                } else if (stamp) {
+                    bool conversion = false;
+                    for (u64 v : made.sgpr) conversion |= v != 0;
+                    for (u64 v : made.vgpr) conversion |= v != 0;
+                    if (!conversion)
+                        *stamp = {done_ver[b], entry_ver[n]};
                 }
                 if (passed[n]) {
                     for (u32 w = 0; w < 2; w++) {
@@ -3360,6 +3425,7 @@ static bool tags_fixpoint(Translator& t, JoinValues* late, bool* passed) {
     free(exit_cache);
     free(entry_ver);
     free(done_ver);
+    free(edge_stamps);
     return added != 0;
 }
 
@@ -3435,8 +3501,34 @@ static bool name_image_dimensions(Translator& t) {
     return true;
 }
 
-static bool analyze_tags(Translator& t) {
+static bool analyze_tags(Translator& t, FlatRetryTags* retry) {
     Program& p = t.program;
+    if (retry && retry->entry) {
+        // Same decoded graph, target and native non-RT guest inputs. Neither tag
+        // propagation nor xor analysis depends on the IR flat/branchy choice.
+        // Spill discovery can fall back under allocation pressure; reuse only
+        // when the newly selected lane/representation inputs agree exactly.
+        bool same = retry->wave32 == t.wave32 && retry->exact == t.exact && retry->split == t.split &&
+                    retry->lanes == t.lanes && retry->wave_lanes == t.wave_lanes &&
+                    retry->vgpr_count == t.vgpr_count && retry->group_waves == t.group_waves &&
+                    retry->wave_threads == t.wave_threads &&
+                    !memcmp(retry->spill_slot, t.spill_slot, sizeof(t.spill_slot)) &&
+                    !memcmp(retry->spill_lanes, t.spill_lanes, sizeof(t.spill_lanes)) &&
+                    ((!retry->lane_read && !t.lane_read_value) ||
+                     (retry->lane_read && t.lane_read_value &&
+                      !memcmp(retry->lane_read, t.lane_read_value, p.count)));
+        if (same) {
+            t.block_entry = retry->entry;
+            t.block_reached = retry->reached;
+            t.xor_swap_role = retry->xor_role;
+            retry->entry = nullptr;
+            retry->reached = nullptr;
+            retry->xor_role = nullptr;
+            translate_release_retry(*retry);
+            return name_image_dimensions(t) && analyze_liveness(t) && analyze_lane_writes(t);
+        }
+        translate_release_retry(*retry);
+    }
     t.xor_swap_role = (u8*)calloc(p.count + 1, 1);
     if (!t.xor_swap_role)
         return false;
@@ -3554,6 +3646,17 @@ void translator_fail(Translator& t, const char* format, ...) {
     va_start(args, format);
     vsnprintf(t.out->error, sizeof(t.out->error), format, args);
     va_end(args);
+}
+
+void translate_release_retry(FlatRetryTags& retry) {
+    free(retry.program.insts);
+    free(retry.program.blocks);
+    free(retry.program.block_of);
+    free(retry.entry);
+    free(retry.reached);
+    free(retry.xor_role);
+    free(retry.lane_read);
+    retry = {};
 }
 
 void translate_release(Translator& t) {
@@ -3690,7 +3793,7 @@ void translate_memory_summary(Translator& t) {
 
 bool translate_prepare(Translator& t, const void* code, u32 size, const ShaderInfo& info,
                        const ShaderTarget& target, TranslatedShader* out, bool keep_exec_guards,
-                       Program* prepared, bool defer_summary) {
+                       Program* prepared, bool defer_summary, FlatRetryTags* retry) {
     t.info = &info;
     t.target = &target;
     t.out = out;
@@ -3700,6 +3803,8 @@ bool translate_prepare(Translator& t, const void* code, u32 size, const ShaderIn
     t.code_size = size;
     t.keep_exec_guards = keep_exec_guards;
     bool ok = true;
+    if (retry && retry->program.insts)
+        prepared = &retry->program;
     if (prepared) {
         t.program = *prepared;
         *prepared = {};
@@ -3720,7 +3825,7 @@ bool translate_prepare(Translator& t, const void* code, u32 size, const ShaderIn
         u32 count = info.vgpr_count ? info.vgpr_count : info.vgpr_blocks * (t.wave32 ? 8u : 4u);
         t.vgpr_count = count <= 256 ? count : 0;
         find_spill_vgprs(t);
-        ok = choose_lanes(t) && analyze_tags(t);
+        ok = choose_lanes(t) && analyze_tags(t, retry);
     }
     if (ok && (!defer_summary || t.ray_tracing))
         translate_memory_summary(t);

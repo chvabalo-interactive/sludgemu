@@ -2021,6 +2021,14 @@ static void test_flat_choice(IrModule* ir, IrShaderDesc* desc, TranslatedShader*
                          &chosen));
     CHECK(count(chosen, "bufferLoad.f32") == 2 && count(chosen, "bufferLoad.i32") == 2);
     CHECK(count(chosen, "i32 0xF3241") && count(chosen, "i32 0xF3242") && count(chosen, "i32 0xF3243"));
+    // A real branchy-to-flat retry must retain the exact descriptor tags,
+    // then rebuild its own lane annotations and joins. Force the cost limit
+    // with an actual mixed-slot formatted-load graph, not just a scalar skip.
+    Text retry_flat = {};
+    CHECK(translate_flat(ir, two_slots, sizeof(two_slots), memory_info(32), IR_FLAT_BY_COST, 1, desc, out,
+                         &retry_flat));
+    CHECK(same_text(chosen, retry_flat));
+    retry_flat.release();
     // A real memory guard in each mutually exclusive sibling's tail opens
     // separate IR blocks. The selected typed load must be numbered before
     // either tail, or both sibling loads use the *real* view under the union
