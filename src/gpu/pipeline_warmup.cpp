@@ -21,13 +21,17 @@
 #include "gpu/shader_schedule.h"
 #include "gpu/static_samplers.h"
 #include "gpu/warm_pool.h"
+#include "gpu/warm_progress.h"
 #include "gpu/warm_programs.h"
 
 #define WARM_BATCH_LIGHT      256u         // fast small-PSO batch per multi-threaded helper
 #define WARM_BATCH_HEAVY      32u          // heavy isolated-PSO batch per helper before recycling
 #define WARM_BATCH_GRAPHICS   1024u        // graphics pipelines for the one helper before recycling
-#define WARM_HEAVY_DXIL_BYTES KiB(128)     // >= 128 KiB DXIL runs in isolated single-threaded helpers
-#define WARM_HEAVY_DRIVER_MS  1000u        // >= 1 s historical driver compile also runs isolated
+#define WARM_HEAVY_DXIL_BYTES  KiB(128) // >= 128 KiB DXIL, or a >= 1 s history, shares a device
+#define WARM_HEAVY_DRIVER_MS   1000u
+#define WARM_HEAVY_THREADS     2u      // this driver's compiler overlaps compiles in one process; two stay
+                                       // near the 3 GiB helper cap (a compute compile can reach ~2 GiB)
+#define WARM_MONSTER_DRIVER_MS 10000u  // >= 10 s stays one-at-a-time, so a pair of them can't trip that cap
 #define WARM_SILENCE_MS       (120 * 1000) // a helper this long on one pipeline is taken for hung
 #define WARM_RECYCLE_MS       (180 * 1000) // recycle helpers cleanly after 3 min to flush driver caches
 #define WARM_STOP_DRAIN_MS    (25 * 1000)  // let in-flight helpers finish and flush caches on timeout stop
@@ -88,6 +92,10 @@ struct Warmup {
     HFONT heading_font, detail_font;
     bool high_contrast;
     const AppearancePalette* palette = &appearance_palette(AppearanceTheme::Midnight);
+    WarmUiSet ui_set = WarmUiSet::None;
+    u32 ui_index = 0; // 1-based among the sets this launch will actually run
+    u32 ui_sets = 0;
+    const wchar_t* shown_heading = nullptr;
     const wchar_t* shown_stage;
     u32 shown_done, shown_total;
     volatile LONG* live_finished;
@@ -109,32 +117,52 @@ static WarmCounts& phase(Warmup* w) {
     return w->counts[w->graphics ? 1 : 0];
 }
 
-// Counts describe the current stage, not a percent of the whole launch.
+// The count is this set's, not a percent of the launch. The heading names the set, so a reset is a
+// new set rather than the same job starting over.
 static void update_progress(Warmup* w) {
     u32 done = w->translating ? w->programs_done : phase(w).finished;
     u32 total = w->translating ? w->programs : phase(w).count;
-    const wchar_t* stage;
+    WarmUiAction action = WarmUiAction::Creating;
     if (w->translating)
-        stage = w->graphics ? L"Graphics shader translation" : L"Compute shader translation";
-    else if (!total)
-        stage = L"Checking cache";
+        action = WarmUiAction::Translating;
     else if (w->live_finished)
-        stage = L"Loading cached pipelines";
-    else
-        stage = w->graphics ? L"Creating graphics pipelines" : L"Creating compute pipelines";
-    bool changed_stage = stage != w->shown_stage;
-    if (!changed_stage && done == w->shown_done && total == w->shown_total)
+        action = WarmUiAction::Loading;
+    else if (w->solo)
+        action = WarmUiAction::Retrying;
+    else if (!total)
+        action = WarmUiAction::Checking;
+    const wchar_t* heading = warm_ui_heading(w->ui_set);
+    const wchar_t* stage = warm_ui_action(action);
+    bool changed = heading != w->shown_heading || stage != w->shown_stage;
+    if (!changed && done == w->shown_done && total == w->shown_total)
         return;
-    if (changed_stage)
+    if (w->heading && heading != w->shown_heading) {
+        wchar_t titled[80];
+        if (w->ui_sets > 1 && w->ui_index && w->ui_set != WarmUiSet::Cached && w->ui_set != WarmUiSet::None)
+            _snwprintf(titled, ARRAY_COUNT(titled), L"%u/%u  %s", w->ui_index, w->ui_sets, heading);
+        else
+            _snwprintf(titled, ARRAY_COUNT(titled), L"%s", heading);
+        SetWindowTextW(w->heading, titled);
+    }
+    if (w->stage && stage != w->shown_stage)
         SetWindowTextW(w->stage, stage);
     wchar_t text[40] = {};
     if (total)
         _snwprintf(text, ARRAY_COUNT(text), L"%u of %u", done, total);
-    SetWindowTextW(w->amount, text);
+    if (w->amount)
+        SetWindowTextW(w->amount, text);
+    w->shown_heading = heading;
     w->shown_stage = stage;
     w->shown_done = done;
     w->shown_total = total;
-    InvalidateRect(w->window, nullptr, FALSE);
+    if (w->window)
+        InvalidateRect(w->window, nullptr, FALSE);
+}
+
+static void begin_ui_set(Warmup* w, WarmUiSet set) {
+    w->ui_set = set;
+    if (w->ui_index < w->ui_sets)
+        w->ui_index++;
 }
 
 // AppearancePalette is 0xRRGGBB; Win32 COLORREF stores red in the low byte.
@@ -1050,11 +1078,31 @@ static bool run_phase(Warmup* w, const wchar_t* exe_path, u32 count, u32 recorde
     pipeline_store_warm_prefix_end();
     if (heavy_count > 1)
         qsort(heavy_items, heavy_count, sizeof(HeavySortItem), compare_heavy_desc);
+    u32 monster_count = 0;
     if (w->graphics) {
         // One list for the one helper, the quick ones first: the most are ready when the time runs out.
         for (u32 i = 0; i < heavy_count; i++)
             light_idx[light_count++] = heavy_items[i].index;
         heavy_count = 0;
+    } else if (heavy_count) {
+        // A >= 10 s history is isolated. The rest of this tier shares a device, two compiles at a time:
+        // one thread per process left the heavy tier at the D3D12 device cap (8 here) and made the round
+        // take minutes. Graphics on the same adapter overlapped 12 compiles in one process.
+        u32 i = 0;
+        while (i < heavy_count) {
+            if (heavy_items[i].driver_ms < WARM_MONSTER_DRIVER_MS) {
+                i++;
+                continue;
+            }
+            HeavySortItem swapped = heavy_items[i];
+            heavy_items[i] = heavy_items[heavy_count - 1];
+            heavy_items[--heavy_count] = swapped;
+            monster_count++;
+        }
+        if (heavy_count > 1)
+            qsort(heavy_items, heavy_count, sizeof(HeavySortItem), compare_heavy_desc);
+        if (monster_count > 1)
+            qsort(heavy_items + heavy_count, monster_count, sizeof(HeavySortItem), compare_heavy_desc);
     }
 
     // Snapshot original arrays before rewriting w->entries / w->recipes per sub-pass.
@@ -1121,15 +1169,16 @@ static bool run_phase(Warmup* w, const wchar_t* exe_path, u32 count, u32 recorde
             light_threads = schedule.workers;
     }
 
-    // Heavy tier: one isolated single-threaded helper per shader worker for >= 128 KiB DXIL or >= 1 s
-    // shaders (the spare-memory guard below keeps the count honest on small machines).
+    // Heavy tier shares a device, two compiles at a time. A >= 10 s history stays one-at-a-time.
+    // The spare-memory guard keeps the process count honest on small machines.
     u32 heavy_procs = schedule.workers;
     if (spare_phys / WARM_MEMORY_PER_HELPER_HEAVY < heavy_procs)
         heavy_procs = (u32)(spare_phys / WARM_MEMORY_PER_HELPER_HEAVY);
     if (heavy_procs == 0)
         heavy_procs = 1;
-    if (heavy_count && heavy_procs > heavy_count)
-        heavy_procs = heavy_count;
+    u32 heavy_jobs = heavy_count + monster_count;
+    if (heavy_jobs && heavy_procs > heavy_jobs)
+        heavy_procs = heavy_jobs;
 
     if (!w->graphics) {
         w->again = (BookPipeline*)malloc(((usize)to_compile + 1) * sizeof(BookPipeline));
@@ -1141,14 +1190,16 @@ static bool run_phase(Warmup* w, const wchar_t* exe_path, u32 count, u32 recorde
               "pipeline warm-up: graphics phase (%u recorded) — %u reused from store, %u in one helper of "
               "%u threads",
               recorded, reused, light_count, light_threads);
-    else
+    else {
+        u32 heavy_helpers = heavy_procs > heavy_count ? heavy_count : heavy_procs;
         LOG_I("gpu",
-              "pipeline warm-up: compute phase (%u recorded) — %u reused from store, %u light (<128 KiB, "
-              "<1s) in %ux%u threads, %u heavy (>=128 KiB or >=1s) in %u isolated helpers",
-              recorded, reused, light_count, light_procs, light_threads, heavy_count, heavy_procs);
+              "pipeline warm-up: compute phase (%u recorded) — %u reused from store, %u light in %ux%u "
+              "threads, %u heavy in %u helpers of %u threads, %u isolated (>=%u s)",
+              recorded, reused, light_count, light_procs, light_threads, heavy_count, heavy_helpers,
+              WARM_HEAVY_THREADS, monster_count, WARM_MONSTER_DRIVER_MS / 1000);
+    }
 
-    // Sub-passes 1 and 2: light PSOs first (fast multi-threaded completion), then heavy ones in isolated
-    // single-threaded helpers (slowest/largest first).
+    // Light first, then heavy sharing a device two-at-a-time, then the >= 10 s compiles one-at-a-time.
     for (u32 pass = 0; pass < 2; pass++) {
         bool heavy = pass == 1;
         u32 n = heavy ? heavy_count : light_count;
@@ -1168,9 +1219,19 @@ static bool run_phase(Warmup* w, const wchar_t* exe_path, u32 count, u32 recorde
         if (w->graphics) {
             run_pool(w, exe_path, n, 1, light_threads, WARM_BATCH_GRAPHICS, 0, alone);
         } else {
-            run_pool(w, exe_path, n, heavy ? heavy_procs : light_procs, heavy ? 1 : light_threads,
+            u32 procs = heavy ? heavy_procs : light_procs;
+            if (procs > n)
+                procs = n;
+            run_pool(w, exe_path, n, procs, heavy ? WARM_HEAVY_THREADS : light_threads,
                      heavy ? WARM_BATCH_HEAVY : WARM_BATCH_LIGHT, WARM_COMPILE_COMMIT_LIMIT);
         }
+    }
+    if (!w->graphics && monster_count && !w->closed && !w->out_of_time) {
+        for (u32 k = 0; k < monster_count; k++)
+            w->entries[k] = orig_entries[heavy_items[heavy_count + k].index];
+        u32 procs = heavy_procs > monster_count ? monster_count : heavy_procs;
+        if (write_phase_list(w, nullptr, monster_count))
+            run_pool(w, exe_path, monster_count, procs, 1, WARM_BATCH_HEAVY, WARM_COMPILE_COMMIT_LIMIT);
     }
 
     // Sub-pass 3: Dispatched compute pipelines past the 3 GiB cap, their programs built flat: one helper,
@@ -1338,6 +1399,7 @@ static void prepare_live(Warmup* w) {
     // prefetch on this final device. Drivers see the same descriptions as
     // demand; no retained device objects cross a reopen or into runtime replay.
     u32 started = elapsed_ms(w);
+    w->ui_set = WarmUiSet::Cached;
     StartupSignatures signatures;
     ID3D12Device* device = gpu_device();
     const PipelineBook* book = pipeline_book_hold();
@@ -1519,14 +1581,19 @@ void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path, b
     g_warmup = &w;
     w.window = create_window();
     bool open = true;
+    w.ui_sets = (ordered_compute ? 1u : 0) + (ordered_recipes ? 1u : 0) + (ordered_rest ? 1u : 0) +
+                (ordered_undrawn ? 1u : 0);
     w.dispatched = true;
-    if (ordered_compute)
+    if (ordered_compute) {
+        begin_ui_set(&w, WarmUiSet::DispatchedCompute);
         open = run_phase(&w, exe_path, ordered_compute, recorded_dispatched);
+    }
     w.dispatched = false;
     w.cut_from_ms = elapsed_ms(&w);
     // Graphics pipelines immediately after dispatched compute: what isn't made goes on in the next run.
     if (open && ordered_recipes && !w.out_of_time) {
         w.graphics = true;
+        begin_ui_set(&w, WarmUiSet::DrawnGraphics);
         open = run_phase(&w, exe_path, ordered_recipes, recorded_recipes);
     }
     WarmCounts c = w.counts[0];
@@ -1535,6 +1602,7 @@ void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path, b
         w.graphics = false;
         w.entries = rest;
         w.counts[0] = {};
+        begin_ui_set(&w, WarmUiSet::UnusedCompute);
         open = run_phase(&w, exe_path, ordered_rest, recorded - recorded_dispatched);
         add_counts(&c, w.counts[0]);
     }
@@ -1544,6 +1612,7 @@ void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path, b
         w.graphics = true;
         w.recipes = undrawn;
         w.counts[1] = {};
+        begin_ui_set(&w, WarmUiSet::UnusedGraphics);
         open = run_phase(&w, exe_path, ordered_undrawn, recorded_undrawn);
         add_counts(&g, w.counts[1]);
     }
