@@ -4,6 +4,7 @@
 
 #include "gpu/hud_memory.h"
 #include "gpu/overlay_telemetry.h"
+#include "gpu/shader_notice.h"
 #include "gpu/warm_progress.h"
 #include "gpu/appearance_palette.h"
 #include "gpu/achievement_toast_motion.h"
@@ -261,6 +262,30 @@ static void test_hud_gpu_memory() {
 }
 
 void test_overlay() {
+    ShaderNotice notice;
+    CHECK(!notice.update(0, 0, 1000));
+    const u32 baseline = shader_activity.completed.load();
+    auto sample = [&](u64 now) {
+        return notice.update(shader_activity.active.load(), shader_activity.completed.load() - baseline, now);
+    };
+    {
+        ShaderCompileScope first;
+        {
+            ShaderCompileScope second;
+            CHECK(sample(1100) && notice.active == 2);
+        }
+        CHECK(sample(1200) && notice.active == 1);
+        CHECK(sample(3000));
+    }
+    CHECK(sample(4000) && notice.active == 0);
+    CHECK(notice.update(0, 2, 4749));
+    CHECK(!notice.update(0, 2, 4750));
+    // Both starts and finishes fell between frames. A new burst extends the hold.
+    CHECK(notice.update(0, 4, 6000) && notice.active == 0);
+    CHECK(notice.update(0, 5, 6600));
+    CHECK(notice.update(0, 5, 6800));
+    CHECK(!notice.update(0, 5, 7350));
+
     test_warm_progress_labels();
     test_hud_gpu_memory();
     test_theme_colors();

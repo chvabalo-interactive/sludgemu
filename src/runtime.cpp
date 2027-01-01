@@ -18,6 +18,7 @@
 #include "gpu/gpu_window.h"
 #include "gpu/pipeline_warmup.h"
 #include "gpu/presenter.h"
+#include "gpu/shader_notice.h"
 #include "gpu/streamline.h"
 #include "gpu/user_settings.h"
 #include "gpu/warm_pool.h"
@@ -393,6 +394,8 @@ int runtime_run(const LaunchConfig& opt, LaunchReport observer) {
     // Before the title takes memory: the heaps over physical memory open while nothing uses it.
     if (gpu_device())
         gpu_window_init();
+    // Do not announce startup warm-up on the first game frame.
+    shader_activity.completed.store(0, std::memory_order_relaxed);
     report(LaunchPhase::Running);
     g_loader.run_main();
 }

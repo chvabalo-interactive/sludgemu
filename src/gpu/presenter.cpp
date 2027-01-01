@@ -986,7 +986,6 @@ u64 presenter_present(ID3D12CommandQueue* queue, u32 slot, u64 number, const Pre
     const u64 present_us = shader_wait_now_us();
     Presenter* p = &g_presenter;
     AcquireSRWLockExclusive(&p->lock);
-    // Two volatile reads while the overlay was never activated (see gpu/overlay.h).
     overlay_poll_toggles();
     if (!p->swap_chain && !p->failed && !setup(p)) {
         LOG_E("present", "presentation unavailable; frames are dropped");

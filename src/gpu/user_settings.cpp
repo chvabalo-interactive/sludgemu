@@ -62,6 +62,9 @@ void parse_line(UserSettings& settings, char* line) {
     else if (!strcmp(line, "achievement_toast_position")) {
         if (const auto position = achievement_toast_position_from_ini((unsigned)number))
             settings.achievement_toast_position = *position;
+    } else if (!strcmp(line, "shader_notice_position")) {
+        if (const auto position = achievement_toast_position_from_ini((unsigned)number))
+            settings.shader_notice_position = *position;
     } else if (number <= 1) {
         for (const Toggle& toggle : toggles)
             if (!strcmp(line, toggle.name))
@@ -105,6 +108,8 @@ static bool save_preferences(const UserSettings& settings) {
     fprintf(file, "hud_x=%.0f\nhud_y=%.0f\n", settings.hud_x * 1000.0, settings.hud_y * 1000.0);
     if (valid_achievement_toast_anchor((unsigned)settings.achievement_toast_position))
         fprintf(file, "achievement_toast_position=%u\n", (unsigned)settings.achievement_toast_position);
+    if (valid_achievement_toast_anchor((unsigned)settings.shader_notice_position))
+        fprintf(file, "shader_notice_position=%u\n", (unsigned)settings.shader_notice_position);
     for (const Toggle& toggle : toggles)
         fprintf(file, "%s=%d\n", toggle.name, settings.*toggle.field);
     bool ok = !ferror(file);
@@ -141,6 +146,7 @@ bool user_settings_save_edits(const UserSettings& settings) {
     merge(&UserSettings::hud_x);
     merge(&UserSettings::hud_y);
     merge(&UserSettings::achievement_toast_position);
+    merge(&UserSettings::shader_notice_position);
     if (!save_preferences(saved))
         return false;
     current = settings;

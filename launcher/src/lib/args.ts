@@ -40,6 +40,8 @@ export function validateProfile(p: Profile): string | null {
   }
   if (p.achievementToastPosition !== null && !ACHIEVEMENT_TOAST_POSITIONS.includes(p.achievementToastPosition))
     return "Unknown achievement toast position.";
+  if (p.shaderNoticePosition !== null && !ACHIEVEMENT_TOAST_POSITIONS.includes(p.shaderNoticePosition))
+    return "Unknown shader compilation position.";
   if (!["trace", "debug", "info", "warn", "error"].includes(p.logLevel)) return "Unknown log level.";
   if (!["inherit", "on", "off"].includes(p.overlay)) return "Unknown overlay setting.";
   if (!["inherit", "on", "off"].includes(p.shaderCache)) return "Unknown shader cache setting.";

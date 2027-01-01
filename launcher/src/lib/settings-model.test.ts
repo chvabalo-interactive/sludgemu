@@ -6,6 +6,7 @@ import { DEFAULT_PROFILE } from "./types";
 describe("settings validation navigation", () => {
   it("finds input and system fields, including duplicate hotkeys", () => {
     expect(settingsAreaForError(validateProfile({ ...DEFAULT_PROFILE, lanPort: 99 }))).toBe("system");
+    expect(settingsAreaForError(validateProfile({ ...DEFAULT_PROFILE, shaderNoticePosition: 6 as 3 }))).toBe("system");
     expect(settingsAreaForError(validateHotkeys({ overlay: "Insert", settings: "Insert" }))).toBe("system");
   });
 

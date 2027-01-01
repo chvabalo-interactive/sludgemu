@@ -1,7 +1,7 @@
 use std::io::{ErrorKind, Read, Write};
 use std::path::Path;
 
-use super::{atomic_write, Profile, ACHIEVEMENT_TOAST_POSITIONS, OUTPUT_HEIGHTS, UPSCALE_MODES};
+use super::{atomic_write, Profile, NOTIFICATION_POSITIONS, OUTPUT_HEIGHTS, UPSCALE_MODES};
 
 // Keep the parsing rules aligned with src/gpu/user_settings.cpp.
 const NATIVE_LIMIT: usize = 4096;
@@ -51,7 +51,7 @@ macro_rules! optional_boolean {
 }
 
 const DLSS_KEY: &str = "dlss";
-const FIELDS: [Field; 12] = [
+const FIELDS: [Field; 13] = [
     Field {
         key: DLSS_KEY,
         valid: &[0, 1],
@@ -82,7 +82,8 @@ const FIELDS: [Field; 12] = [
     optional_number!(output_height, OUTPUT_HEIGHTS),
     optional_number!(dlss_mode, UPSCALE_MODES),
     optional_number!(fsr_mode, UPSCALE_MODES),
-    optional_number!(achievement_toast_position, ACHIEVEMENT_TOAST_POSITIONS),
+    optional_number!(achievement_toast_position, NOTIFICATION_POSITIONS),
+    optional_number!(shader_notice_position, NOTIFICATION_POSITIONS),
 ];
 
 pub(super) struct SettingsIni {
@@ -282,6 +283,32 @@ mod tests {
         let bad = SettingsIni::parse(b"achievement_toast_position=42\n".to_vec());
         bad.apply(&mut profile);
         assert_eq!(profile.achievement_toast_position, None);
+    }
+
+    #[test]
+    fn shader_notice_position_round_trips_without_changing_other_notifications() {
+        let original = b"hud_x=0.25\r\nachievement_toast_position=2\r\n";
+        let mut ini = SettingsIni::parse(original.to_vec());
+        let mut profile = Profile::default();
+        ini.apply(&mut profile);
+        assert_eq!(profile.shader_notice_position, None);
+        ini.update(&profile);
+        assert_eq!(ini.render(), original);
+
+        for position in 0..=5 {
+            profile.shader_notice_position = Some(position);
+            ini.update(&profile);
+            let mut expected = original.to_vec();
+            expected.extend_from_slice(format!("shader_notice_position={position}\r\n").as_bytes());
+            assert_eq!(ini.render(), expected);
+            ini = SettingsIni::parse(expected);
+            ini.apply(&mut profile);
+            assert_eq!(profile.shader_notice_position, Some(position));
+            assert_eq!(profile.achievement_toast_position, Some(2));
+        }
+        let bad = SettingsIni::parse(b"shader_notice_position=42\n".to_vec());
+        bad.apply(&mut profile);
+        assert_eq!(profile.shader_notice_position, None);
     }
 
     #[test]

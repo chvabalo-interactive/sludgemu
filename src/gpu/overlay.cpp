@@ -20,6 +20,7 @@
 #include "gpu/overlay_telemetry.h"
 #include "generated/overlay_icon.h" // build-time RGBA pixels of sludgemu32.png (src/CMakeLists.txt)
 #include "gpu/presenter.h"
+#include "gpu/shader_notice.h"
 #include "gpu/streamline.h"
 #include "gpu/user_settings.h"
 #include "hle/fidelityfx/fidelityfx.h"
@@ -144,6 +145,8 @@ struct OverlayState {
     ImVec2 hud_size;
     ImGuiStyle base_style;    // unscaled style for DPI and user scale changes
     f32 ui_scale;             // current dpi * settings.scale, set before NewFrame, used by ui()
+    ShaderNotice shader_notice;
+    bool show_shader_notice;
     bool settings_dirty;      // an edit awaits its debounced save
     bool save_failed;         // last save attempt failed (shown in the panel footer)
     double saved_at;          // ImGui time of the last successful save (for the "Saved" cue)
@@ -1238,10 +1241,41 @@ static void build_text_entry() {
     text_entry_unlock();
 }
 
+static void draw_shader_notice() {
+    const unsigned anchor = (unsigned)g_overlay.settings.shader_notice_position;
+    const ImVec2 screen = ImGui::GetIO().DisplaySize;
+    ImGui::PushFont(g_overlay.font_semibold, 0.0f);
+    const u32 active = g_overlay.shader_notice.active;
+    char label[40] = "Recent shader activity";
+    if (active)
+        snprintf(label, sizeof(label), "Compiling shaders (%u)", active);
+    const ImVec2 text = ImGui::CalcTextSize(label);
+    const float h = text.y + ui(16), w = text.x + ui(50), margin = ui(16);
+    const float x = anchor % 3 == 1 ? margin : anchor % 3 == 2 ? screen.x - w - margin : (screen.x - w) * .5f;
+    const float y = anchor >= 3 ? margin : screen.y - h - margin;
+    const ImVec2 lo(roundf(x), roundf(y)), hi(lo.x + w, lo.y + h);
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    dl->AddRectFilled(lo, hi, rgba32(palette.bg, .96f), h * .5f);
+    dl->AddRect(lo, hi, rgba32(palette.border), h * .5f);
+    const ImVec2 center(lo.x + ui(19), lo.y + h * .5f);
+    if (active) {
+        const float angle = (float)fmod(ImGui::GetTime() * 5.0, 6.283185);
+        dl->AddCircle(center, ui(6), rgba32(palette.secondary), 24, ui(2));
+        dl->PathArcTo(center, ui(6), angle, angle + 4.2f, 16);
+        dl->PathStroke(rgba32(palette.accent), ui(2));
+    } else {
+        dl->AddCircleFilled(center, ui(4), rgba32(palette.accent));
+    }
+    dl->AddText(ImVec2(lo.x + ui(34), lo.y + ui(8)), rgba32(palette.fg), label);
+    ImGui::PopFont();
+}
+
 static void build_ui(OverlayBackdrop& backdrop) {
     OverlayState* g = &g_overlay;
     if (g->active)
         build_hud();
+    if (g->show_shader_notice)
+        draw_shader_notice();
     if (g->panel)
         build_panel(backdrop);
     if (achievement_toast_active())
@@ -1251,7 +1285,13 @@ static void build_ui(OverlayBackdrop& backdrop) {
 }
 
 bool overlay_active() {
-    return !g_overlay.failed && (g_overlay.active || g_overlay.panel || achievement_toast_active() || text_entry_open());
+    OverlayState& g = g_overlay;
+    if (g.failed)
+        return false;
+    const u32 active = shader_activity.active.load(std::memory_order_acquire);
+    const u32 completed = shader_activity.completed.load(std::memory_order_relaxed);
+    g.show_shader_notice = g.shader_notice.update(active, completed, GetTickCount64());
+    return g.show_shader_notice || g.active || g.panel || achievement_toast_active() || text_entry_open();
 }
 
 void overlay_presented(u64 now_us) {

@@ -89,10 +89,11 @@ const VSYNC_CHOICES = [[true, "On"], [false, "Off"]] as const;
 const OUTPUT_CHOICES = OUTPUT_HEIGHTS.map((height) => [height, height === 0 ? "Match window" : `${height}p`] as const);
 const MODE_CHOICES = UPSCALE_MODES.map((name, mode) => [mode, name] as const);
 const TRISTATE = [["inherit", "Runtime default"], ["on", "On"], ["off", "Off"]] as const;
-const TOAST_POSITIONS = [
-  ["default", "Game default"], ["4", "Top left"], ["3", "Top center"], ["5", "Top right"],
+const NOTIFICATION_POSITIONS = [
+  ["4", "Top left"], ["3", "Top center"], ["5", "Top right"],
   ["1", "Bottom left"], ["0", "Bottom center"], ["2", "Bottom right"],
 ] as const;
+const TOAST_POSITIONS = [["default", "Game default"], ...NOTIFICATION_POSITIONS] as const;
 
 export type EditorVariant = "user" | "developer" | "full";
 
@@ -192,6 +193,10 @@ export function ProfileEditor({ value, onChange, variant = "full", global = fals
             value={value.achievementToastPosition == null ? "default" : String(value.achievementToastPosition)}
             error={fieldError(/achievement toast position/i)} options={TOAST_POSITIONS}
             onChange={(v) => onChange({ ...value, achievementToastPosition: v === "default" ? null : Number(v) as AchievementToastPosition })} />}
+          {global && <ChoiceRow label="Shader compilation position" description="Where the in-game “Compiling shaders” notice appears."
+            value={String(value.shaderNoticePosition ?? 3)}
+            error={fieldError(/shader compilation position/i)} options={NOTIFICATION_POSITIONS}
+            onChange={(v) => onChange({ ...value, shaderNoticePosition: Number(v) as AchievementToastPosition })} />}
         </SettingsGroup>
       </>}
       {showDeveloper && <>
