@@ -888,10 +888,7 @@ IrVal ti_heap_handle(IrTranslator& x, IrVal index, const DxilResource& shape, bo
     // A predicated block (emit_flat) reads its views on paths it isn't on too, from registers that may hold
     // anything there: those read the null view, as heap addresses past the heap do (ti_heap_slot).
     IrVal pred = ir_write_predicate(x.m);
-    if (x.each_lane) { // lanes outside EXEC would pick views of their own
-        pred = pred == IR_NONE ? ti_exec_cond(x) : x.land(pred, ti_exec_cond(x));
-        nonuniform = true;
-    }
+    nonuniform |= x.each_lane;
     if ((pred || x.view_cond) && shape.resource_class == DXIL_CLASS_UAV &&
         (shape.kind == DXIL_KIND_RAW_BUFFER || shape.kind == DXIL_KIND_TYPED_BUFFER)) {
         // Speculative loads must not view a raw null SRV as a typed UAV.
@@ -919,10 +916,7 @@ IrVal ti_heap_handle(IrTranslator& x, IrVal index, const DxilResource& shape, bo
 }
 
 IrVal ti_heap_sampler(IrTranslator& x, IrVal index, bool comparison, bool nonuniform) {
-    if (x.each_lane) {
-        index = x.sel(ti_exec_cond(x), index, x.k(0));
-        nonuniform = true;
-    }
+    nonuniform |= x.each_lane;
     IrVal handle = x.dx(DXOP_CreateHandleFromHeap, IR_VOID, index, x.kbool(true), x.kbool(nonuniform));
     return annotate(x, handle, sampler_resource(0, comparison));
 }
@@ -1307,38 +1301,49 @@ static bool descriptor_loop(const Translator& t, u32 b) {
             (!t.wave32 && writes_sgpr(in, mask + 1)))
             return false;
     }
-    TagState* tags = (TagState*)malloc(sizeof(TagState));
-    if (!tags)
-        return false;
-    *tags = t.block_entry[b];
-    bool ok = true;
-    for (u32 i = blk.first; ok && i < blk.end - 2; i++) {
+    TagState tags = t.block_entry[b];
+    u32 width = t.wave32 ? 1 : 2;
+    for (u32 i = blk.first; i < blk.end - 2; i++) {
         const RdnaInst& in = p.insts[i];
-        tags_transfer(const_cast<Translator&>(t), *tags, in, i);
+        // EXEC is the matching group, sM the remaining lanes, and SCC changes on the back edge.
+        // None of those values can be reconstructed by executing the body once.
+        if (reads_any(in, mask, width) || reads_any(in, SRC_EXEC_LO, 2))
+            return false;
+        for (u32 s = 0; s < in.num_src; s++)
+            if (in.src[s].kind == OPND_SPECIAL && (in.src[s].reg == SRC_SCC || in.src[s].reg == SRC_EXECZ))
+                return false;
+        for (const RdnaOperand& dst : in.dst) {
+            if (!is_scalar_register(dst))
+                continue;
+            for (u32 j = 0; j < (dst.count ? dst.count : 1u); j++) {
+                u32 r = (dst.reg + j) & 127;
+                if (r < SRC_EXEC_LO && (r - mask < width || sgpr_live_in(t, (u32)blk.next[1], r) ||
+                                        sgpr_live_in(t, b, r)))
+                    return false;
+            }
+        }
+        tags_transfer(t, tags, in, i);
         if (i < blk.first + 2 || in.op == OP_S_NOP || in.op == OP_S_WAITCNT || in.op == OP_V_NOP)
             continue;
         if (in.enc == ENC_SMEM) { // descriptors alone: other loads read memory once for the whole wave
-            ok = in.dst[0].kind == OPND_SGPR;
-            for (u32 r = 0; ok && r < in.dst[0].count; r++)
-                ok = heap_loaded(tags->sgpr[(in.dst[0].reg + r) & 127]);
+            if (in.dst[0].kind != OPND_SGPR || !in.dst[0].count)
+                return false;
+            for (u32 r = 0; r < in.dst[0].count; r++)
+                if (!heap_loaded(tags.sgpr[(in.dst[0].reg + r) & 127]))
+                    return false;
         } else if (in.enc == ENC_MUBUF || in.enc == ENC_MTBUF || in.enc == ENC_MIMG) {
-            ok = !stores_data(in) && !is_cache_invalidation(in.op) && !in.mem.lds &&
-                 in.op != OP_IMAGE_BVH_INTERSECT_RAY && in.op != OP_IMAGE_BVH64_INTERSECT_RAY;
+            if (stores_data(in) || is_cache_invalidation(in.op) || in.mem.lds ||
+                in.op == OP_IMAGE_BVH_INTERSECT_RAY || in.op == OP_IMAGE_BVH64_INTERSECT_RAY)
+                return false;
         } else {
-            ok = is_pure_lane_local_valu(in) && in.dst[0].kind == OPND_VGPR && in.dst[1].kind == OPND_NONE;
-            for (u32 s = 0; ok && s < in.num_src; s++)
-                ok = !mask_position(in, s);
+            if (!is_pure_lane_local_valu(in) || in.dst[0].kind != OPND_VGPR || in.dst[1].kind != OPND_NONE)
+                return false;
+            for (u32 s = 0; s < in.num_src; s++)
+                if (mask_position(in, s))
+                    return false;
         }
     }
-    free(tags);
-    for (u32 r = 0; ok && r < SRC_EXEC_LO; r++) {
-        if (r == mask || (!t.wave32 && r == mask + 1))
-            continue;
-        for (u32 i = blk.first; ok && i < blk.end - 2; i++)
-            ok = !writes_sgpr(p.insts[i], r) ||
-                 (!sgpr_live_in(t, (u32)blk.next[1], r) && !sgpr_live_in(t, b, r));
-    }
-    return ok;
+    return true;
 }
 
 // Desktop shaders index the heap by a value of each lane (NonUniformResourceIndex), and the driver makes the

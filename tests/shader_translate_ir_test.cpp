@@ -1022,6 +1022,25 @@ static void test_memory(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out,
     CHECK(translate_with(ir, kept, sizeof(kept), wave32, false, &desc, &out, &dump));
     CHECK(count(dump, "phi") != 0 && count(dump, "i1 false, i1 true)") == 0);
 
+    // Even an ordinary add can observe the per-pass masks as data.
+    memcpy(kept, k_descriptor_loop, sizeof(kept));
+    const u32 mask_adds[] = {0x4a040414u, 0x4a04047eu}; // v_add_nc_u32 v2, s20/exec_lo, v2
+    for (u32 add : mask_adds) {
+        kept[9] = add;
+        CHECK(translate_with(ir, kept, sizeof(kept), wave32, false, &desc, &out, &dump));
+        CHECK(count(dump, "phi") != 0 && count(dump, "i1 false, i1 true)") == 0);
+    }
+    // With partial EXEC the inactive lanes must share a valid texture with the first active lane.
+    memcpy(kept, k_descriptor_loop, sizeof(kept));
+    kept[3] = 0xbefe0391;  // s_mov_b32 exec_lo, 17
+    kept[7] = 0xf40c0606;  // s_load_dwordx8 s[24:31], s[12:13], s21
+    kept[10] = 0xf0001108; // image_load v4, v[0:1], s[24:31] dmask:0x1 dim:2D unorm
+    kept[11] = 0x00060400;
+    CHECK(translate_with(ir, kept, sizeof(kept), wave32, false, &desc, &out, &dump));
+    // The dynamic format branches join with a phi; every arm needs a non-uniform handle.
+    CHECK(count(dump, "waveActiveBit") == 1 && count(dump, "textureLoad") != 0);
+    CHECK(count(dump, "createHandleFromHeap") == count(dump, "i1 false, i1 true)"));
+
     // What the HLSL refuses fails here with the same reason.
     CHECK(!translate_with(ir, k_ray_tracing, sizeof(k_ray_tracing), wave32, false, &desc, &out, &dump));
     CHECK(!shader_translate(k_ray_tracing, sizeof(k_ray_tracing), wave32, {32, 32}, &hlsl));

@@ -33,11 +33,6 @@
 #define CONSOLE_RESOURCE_FLAG_FORCE_TEXTURE_COMPATIBILITY 0x800000u
 #define CONSOLE_RESOURCE_FLAG_DENY_DEPTH_STENCIL_HTILE    0x80000000u
 
-// Whether a barrier that discards a texture of these flags leaves it reading zero: the console initializes
-// its compression metadata, whose first value says every block holds zeros. Without metadata its texels stay
-// what the memory held.
-bool console_discard_zeroes(u32 flags);
-
 enum ConsolePlaneUsage : u32 {
     CONSOLE_PLANE_UNUSED = 0,
     CONSOLE_PLANE_DEFAULT = 1,
@@ -120,6 +115,9 @@ struct ConsoleTextureDesc {
     u32 layout; // D3D12_TEXTURE_LAYOUT, or a console swizzle mode (CONSOLE_LAYOUT_SWIZZLE | mode)
     u32 flags;  // D3D12 resource flags, console flags included
 };
+
+// Discard initializes DCC metadata. Model the initial value as zero, as inferred from title reads.
+bool console_discard_zeroes(const ConsoleTextureDesc& d);
 
 // Sets up layout computation for a console model. Call once, before any layout is computed.
 // Titles of the Xbox One's first system layer have the first model's layouts on all of them: their textures

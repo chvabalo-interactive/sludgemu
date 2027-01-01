@@ -60,6 +60,9 @@ DXGI_FORMAT format_desktop_resource(DXGI_FORMAT format);
 // with UAV access (format_srgb_typeless).
 DXGI_FORMAT format_desktop_target(DXGI_FORMAT format, u32 resource_flags);
 
+// A typed RTV for clearing a desktop color target to all-zero bits.
+DXGI_FORMAT format_zero_rtv(DXGI_FORMAT format);
+
 // sRGB formats with UAV access: desktop D3D12 has no sRGB UAVs, so such a texture is created in the
 // typeless format of its family (format_desktop_target), its shader resource and render target views keep
 // the sRGB format and its UAV views take the UNORM sibling (format_desktop_uav), which stores the same bits.

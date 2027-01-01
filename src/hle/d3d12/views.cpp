@@ -1507,7 +1507,7 @@ void WINAPI device_create_render_target_view(ConsoleDevice* self, void* resource
 
 void record_zero_target(ConsoleCommandList* list, const ConsoleResource* r, ID3D12Resource* desktop) {
     D3D12_RENDER_TARGET_VIEW_DESC d = whole_texture_rtv(r->desc);
-    if (!texture_view_format(r, DXGI_FORMAT_UNKNOWN, false, &d.Format))
+    if (!texture_view_format(r, format_zero_rtv(r->desc.Format), false, &d.Format))
         return;
     // Clears read the view while they are recorded, so one slot serves them all.
     static SRWLOCK s_lock = SRWLOCK_INIT;

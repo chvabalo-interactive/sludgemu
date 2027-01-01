@@ -849,6 +849,15 @@ static __declspec(noinline) void record_enhanced_twin(ConsoleCommandList* self, 
     }
 }
 
+static bool zeroing_discard(const D3D12_RESOURCE_DESC1& d, const D3D12_TEXTURE_BARRIER& b) {
+    if (!console_discard_zeroes({(u32)d.Dimension, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels,
+                                 d.Format, d.SampleDesc.Count, (u32)d.Layout, (u32)d.Flags}))
+        return false;
+    const auto desktop = b.pResource->GetDesc();
+    u32 slices = desktop.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : desktop.DepthOrArraySize;
+    return target_tiles_whole_range(b.Subresources, desktop.MipLevels, slices, 1);
+}
+
 // Takes the texture of `b`, which discards it, through a clear to zero (see console_discard_zeroes). `b` goes
 // on from there.
 static void record_zeroing_discard(ConsoleCommandList* self, EnhancedBarrierBatch* eb,
@@ -1004,9 +1013,7 @@ void console_record_barrier_groups(ConsoleCommandList* self, u32 count, const D3
                 // compute lists or of part of a texture leave its texels, until a title relies on those.
                 bool zeroes = direct && (b.Flags & D3D12_TEXTURE_BARRIER_FLAG_DISCARD) && !r->sync_tracks &&
                               b.LayoutAfter != D3D12_BARRIER_LAYOUT_UNDEFINED &&
-                              console_discard_zeroes(r->desc.Flags) &&
-                              target_tiles_whole_range(b.Subresources, b.pResource->GetDesc().MipLevels,
-                                                       r->desc.DepthOrArraySize, 1);
+                              zeroing_discard(r->desc, b);
                 if ((b.SyncBefore == D3D12_BARRIER_SYNC_SPLIT || b.SyncAfter == D3D12_BARRIER_SYNC_SPLIT) &&
                     !console_texture_split(&b, D3D12_RESOURCE_BARRIER_FLAG_NONE,
                                            r->loses_uav || r->sync_tracks || zeroes, r->desc.Flags))

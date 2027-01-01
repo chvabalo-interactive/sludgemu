@@ -2120,8 +2120,11 @@ static bool emit_vector(IrTranslator& x, const RdnaInst& in) {
     case OP_V_READFIRSTLANE_B32: {
         t.exec_bits = t.exact; // data, also when written to EXEC
         IrVal value;
-        if (in.each_lane) {
+        IrVal active = in.each_lane ? ti_exec_cond(x) : IR_NONE;
+        u64 full;
+        if (in.each_lane && ir_const_value(x.m, active, &full) && full) {
             value = u(x, in, 0);
+            active = IR_NONE;
         } else if (!t.exact) {
             value = read_first(x, u(x, in, 0), ti_sgpr(x, SRC_EXEC_LO));
         } else if (in.src[0].kind != OPND_VGPR) {
@@ -2146,6 +2149,10 @@ static bool emit_vector(IrTranslator& x, const RdnaInst& in) {
             IrVal first = firstbitlow(x, ti_mask_bits(x, ti_sgpr(x, SRC_EXEC_LO)));
             value = ti_read_uniform_lane(x, u(x, in, 0), x.sel(x.eq(first, x.k(0xFFFFFFFFu)), x.k(0), first));
         }
+        // Inactive lanes still issue speculative reads. Keep the original first lane's descriptor
+        // there: the heap's raw null buffer is not a valid texture or sampler.
+        if (active != IR_NONE)
+            value = x.sel(active, u(x, in, 0), value);
         ti_write_sgpr(x, in.dst[0], 0, value);
         t.exec_bits = false;
         return true;

@@ -704,6 +704,7 @@ bool whole_wave(const Translator& t, const RdnaInst& in);
 bool is_valu(const RdnaInst& in);
 // Operands vector instructions read as lane masks (the lane's bit): selects and carries in.
 bool mask_position(const RdnaInst& in, u32 i);
+bool reads_any(const RdnaInst& in, u32 reg, u32 width); // reads a scalar in [reg, reg + width)
 bool writes_sgpr(const RdnaInst& in, u32 reg); // whether a destination covers scalar register `reg`
 
 // Desktop groups get 32 KiB of LDS, console ones up to 64 KiB.
