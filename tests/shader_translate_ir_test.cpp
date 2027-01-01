@@ -842,7 +842,7 @@ static void test_memory(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out,
     CHECK(count(dump, "br i1") == 3);
     CHECK(count(dump, "textureLoad.i32") == 2 && count(dump, "textureLoad.f32") == 2);
     // 16-bit texture loads pack float channels via hardware legacyF32ToF16 (matching the HLSL front end).
-    CHECK(count(dump, "legacyF32ToF16") == 4 && count(dump, "0xC8000FFF") == 0);
+    CHECK(count(dump, "legacyF32ToF16") == 4 && count(dump, ", i32 113)") == 0);
     CHECK(count(dump, "fptoui") == 0 && count(dump, "fptosi") == 0);
     // The HLSL front end makes the same choice.
     CHECK(shader_translate(k_image_store_types, sizeof(k_image_store_types), wave32, {32, 32}, &hlsl));
@@ -2259,7 +2259,39 @@ void test_shader_translate_ir() {
             dump.clear();
             ir_dump(ir, &dump);
             CHECK(count(dump, native16 ? "fadd half" : "fadd float") == 1 &&
-                  count(dump, "0xC8000FFF") == (native16 ? 0 : 1));
+                  count(dump, ", i32 113)") == (native16 ? 0 : 1));
+        }
+    }
+
+    // Explicit RNE conversion: both sides of midpoint ties with even/odd low bits, the
+    // subnormal/normal boundary, overflow, signed zero, and signed NaN payload preservation.
+    {
+        static constexpr u32 cases[][2] = {
+            {0x00000000, 0x0000}, {0x80000000, 0x8000}, {0x807fffff, 0x8000},
+            {0x32ffffff, 0x0000}, {0x33000000, 0x0000}, {0x33000001, 0x0001},
+            {0x33bfffff, 0x0001}, {0x33c00000, 0x0002}, {0x387fdfff, 0x03ff},
+            {0x387fe000, 0x0400}, {0x38800000, 0x0400}, {0x3f800fff, 0x3c00},
+            {0x3f801000, 0x3c00}, {0x3f801001, 0x3c01}, {0x3f803000, 0x3c02},
+            {0x477fefff, 0x7bff}, {0x477ff000, 0x7c00}, {0xff800000, 0xfc00},
+            {0x7f800001, 0x7e00}, {0xffa12000, 0xff09}, {0x7fffffff, 0x7fff},
+        };
+        for (const auto& c : cases) {
+            u32 guest[] = {
+                0x7e0802ff, 0xa5a50000, // v_mov_b32 v4, literal: high half must survive
+                0x7e0814ff, c[0],       // v_cvt_f16_f32 v4, literal
+                STORE_V4, END,
+            };
+            CHECK(translate_with(ir, guest, sizeof(guest), w32, true, &desc, &out, &dump));
+            bool stored = false;
+            for (u32 b = 0; b < ir_block_count(ir); ++b) {
+                for (u32 j = 0; j < ir_inst_count(ir, b); ++j) {
+                    const IrInstView op = ir_inst(ir, b, j);
+                    u64 bits;
+                    if (op.opcode == IR_OP_STORE && ir_const_value(ir, op.args[1], &bits))
+                        stored |= bits == (0xa5a50000u | c[1]);
+                }
+            }
+            CHECK(stored);
         }
     }
 

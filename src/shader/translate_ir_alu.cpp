@@ -1126,24 +1126,21 @@ IrVal ti_f16_bits(IrTranslator& x, IrVal f, bool rtz) {
     IrVal bits = x.as_u(f);
     IrVal sign = x.band(x.lshri(bits, 16u), x.k(0x8000u));
     IrVal a = x.band(bits, x.k(0x7FFFFFFFu));
-    // Normal halves: the exponent rebased, the mantissa rounded to nearest even.
-    IrVal rebased = x.sub(a, x.k(0x38000000u));
-    IrVal lsb = x.band(x.lshri(rebased, 13u), x.k(1));
-    IrVal normal = x.lshri(x.add(x.add(rebased, x.k(0xFFFu)), lsb), 13u);
-    normal = x.sel(x.icmp(IR_ICMP_UGE, normal, x.k(0x7C00u)), x.k(0x7C00u), normal);
-    // Denormal halves: the mantissa shifted into units of 2^-24.
+    // Round one integer significand for both normal and subnormal halves. Exponents
+    // above 113 need only a 13-bit shift; below 102 every result rounds to zero.
+    // Clamp the shift to [13,25] so even the artificial hidden bit of binary32
+    // subnormals is strictly below the first half-precision tie.
     IrVal e = x.lshri(a, 23u);
-    IrVal s = x.sub(x.k(126), e);
-    s = x.sel(x.icmp(IR_ICMP_UGT, s, x.k(31)), x.k(31), s);
+    IrVal lo = x.umin(e, x.k(113));
+    IrVal s = x.umin(x.sub(x.k(126), lo), x.k(25));
     IrVal mant = x.bor(x.band(a, x.k(0x7FFFFFu)), x.k(0x800000u));
-    mant = x.sel(x.eq(e, x.k(0)), x.k(0), mant);
-    IrVal q = x.lshr(mant, s);
-    IrVal s1 = x.sub(s, x.k(1));
-    IrVal half = x.band(x.lshr(mant, s1), x.k(1));
-    IrVal rest = x.bool32(x.ne(x.band(mant, x.sub(x.shl(x.k(1), s1), x.k(1))), x.k(0)));
-    IrVal up = x.band(half, x.bor(rest, x.band(q, x.k(1))));
-    IrVal denormal = x.add(q, up);
-    IrVal r = x.sel(x.icmp(IR_ICMP_ULT, a, x.k(0x38800000u)), denormal, normal);
+    IrVal lsb = x.band(x.lshr(mant, s), x.k(1));
+    // For a right shift by s, add half minus one plus the retained LSB
+    // so exact ties round to even, independent of host floating-point mode.
+    IrVal bias = x.sub(x.shl(x.k(1), x.sub(s, x.k(1))), x.k(1));
+    IrVal rounded = x.lshr(x.add(x.add(mant, bias), lsb), s);
+    IrVal exp = x.shli(x.sub(e, lo), 10u);
+    IrVal r = x.umin(x.add(exp, rounded), x.k(0x7C00u)); // infinity and overflow
     IrVal nan = x.bor(x.band(x.lshri(a, 13u), x.k(0x3FFu)), x.k(0x7E00u));
     r = x.sel(x.icmp(IR_ICMP_UGT, a, x.k(0x7F800000u)), nan, r);
     return x.bor(r, sign);
