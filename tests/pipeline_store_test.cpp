@@ -843,6 +843,36 @@ void test_pipeline_store() {
                 CHECK(SUCCEEDED(hr3) && pso3);
                 CHECK(o2 == PIPELINE_FROM_STORE || o2 == PIPELINE_REFUSED);
                 CHECK(o3 == PIPELINE_FROM_STORE && pso3 == pso2 && pipeline_store_has(key_m));
+                // The helper deliberately recompiles an exact kept pipeline without its stored
+                // blob. Its digest must be identical, and a mismatched description must instead
+                // follow ordinary store creation and publish its new exact digest.
+                PipelineDigest desired;
+                graphics_pipeline_digest(*mesh_desc, &desired);
+                u64 kept[PIPELINE_DIGEST_PARTS] = {};
+                CHECK(pipeline_store_read_digest(key_m, kept) && !memcmp(kept, desired.parts, sizeof(kept)));
+                LARGE_INTEGER start = {};
+                ID3D12PipelineState* warm = nullptr;
+                CHECK(SUCCEEDED(graphics_pipeline_create_for_warmup(*mesh_desc, key_m, &warm, &start)) && warm);
+                CHECK(start.QuadPart && pipeline_store_read_digest(key_m, kept) &&
+                      !memcmp(kept, desired.parts, sizeof(kept)));
+                if (warm)
+                    warm->Release();
+                // A distinct, valid sample mask changes the digest, independently of shader bytes.
+                mesh_desc->stream.sample_mask.value = 1;
+                graphics_pipeline_digest(*mesh_desc, &desired);
+                CHECK(memcmp(kept, desired.parts, sizeof(kept)) != 0);
+                warm = nullptr;
+                CHECK(SUCCEEDED(graphics_pipeline_create_for_warmup(*mesh_desc, key_m, &warm, &start)) && warm);
+                CHECK(pipeline_store_read_digest(key_m, kept) && !memcmp(kept, desired.parts, sizeof(kept)));
+                if (warm)
+                    warm->Release();
+                // Missing direct key: no prefix match, but ordinary exact-content reuse is allowed.
+                warm = nullptr;
+                const u64 absent = 0xC44Cull;
+                CHECK(!pipeline_store_has(absent));
+                CHECK(SUCCEEDED(graphics_pipeline_create_for_warmup(*mesh_desc, absent, &warm, &start)) && warm);
+                if (warm)
+                    warm->Release();
                 if (pso1)
                     pso1->Release();
                 if (pso2)

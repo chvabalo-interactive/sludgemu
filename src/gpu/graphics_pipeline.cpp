@@ -700,15 +700,38 @@ void graphics_pipeline_digest(const GraphicsPipelineDesc& desc, PipelineDigest* 
     out->parts[5] = digest_value(d.SampleDesc, h);
 }
 
-HRESULT graphics_pipeline_create(const GraphicsPipelineDesc& desc, u64 key, ID3D12PipelineState** out,
-                                 PipelineOrigin* origin, PipelineStoreWrite* write) {
+static HRESULT graphics_pipeline_create_impl(const GraphicsPipelineDesc& desc, u64 key,
+                                             ID3D12PipelineState** out, PipelineOrigin* origin,
+                                             PipelineStoreWrite* write, const PipelineDigest* prepared) {
     *out = nullptr;
     *origin = PIPELINE_COMPILED;
     if (desc.mesh ? !g_device2 : !g_device)
         return E_NOINTERFACE;
     PipelineDigest digest;
+    if (!prepared) {
+        graphics_pipeline_digest(desc, &digest);
+        prepared = &digest;
+    }
+    return pipeline_store_make(key, *prepared, create_described, (void*)&desc, out, origin, write);
+}
+
+HRESULT graphics_pipeline_create(const GraphicsPipelineDesc& desc, u64 key, ID3D12PipelineState** out,
+                                 PipelineOrigin* origin, PipelineStoreWrite* write) {
+    return graphics_pipeline_create_impl(desc, key, out, origin, write, nullptr);
+}
+
+HRESULT graphics_pipeline_create_for_warmup(const GraphicsPipelineDesc& desc, u64 key,
+                                             ID3D12PipelineState** out, LARGE_INTEGER* driver_start) {
+    PipelineDigest digest;
     graphics_pipeline_digest(desc, &digest);
-    return pipeline_store_make(key, digest, create_described, (void*)&desc, out, origin, write);
+    u64 stored[PIPELINE_DIGEST_PARTS];
+    bool kept = pipeline_store_read_digest(key, stored) && !memcmp(stored, digest.parts, sizeof(stored));
+    QueryPerformanceCounter(driver_start);
+    if (kept) // populate the driver's shader cache, not just load the stored pipeline blob
+        return graphics_pipeline_compile(desc, out);
+    PipelineOrigin origin;
+    // Same exact description and digest used above; no second pass over its shader bytecode.
+    return graphics_pipeline_create_impl(desc, key, out, &origin, nullptr, &digest);
 }
 
 ReplayResult graphics_pipeline_prefetch(const GraphicsPipelineDesc& desc, u64 key, u32 driver_ms) {

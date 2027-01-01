@@ -241,6 +241,11 @@ void graphics_pipeline_digest(const GraphicsPipelineDesc& desc, PipelineDigest* 
 // (gpu/pipeline_store.h) under `key` (book_recipe_id; 0: compiled, not kept). `origin` says how.
 HRESULT graphics_pipeline_create(const GraphicsPipelineDesc& desc, u64 key, ID3D12PipelineState** out,
                                  PipelineOrigin* origin, PipelineStoreWrite* write = nullptr);
+// Warm helper: if the exact blob is already kept, compile without it to populate the driver's
+// own shader cache; otherwise create through the store. Hash the immutable description only once.
+// driver_start is sampled immediately before the compile/store call, excluding the prefix check.
+HRESULT graphics_pipeline_create_for_warmup(const GraphicsPipelineDesc& desc, u64 key,
+                                             ID3D12PipelineState** out, LARGE_INTEGER* driver_start);
 // Stage a previous draw's verified driver blob for the first matching description.
 ReplayResult graphics_pipeline_prefetch(const GraphicsPipelineDesc& desc, u64 key, u32 driver_ms);
 // The same without the pipeline store: nothing kept is used, nor is what it makes kept.

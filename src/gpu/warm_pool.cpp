@@ -869,18 +869,8 @@ static WarmStatus make_graphics(ID3D12Device* device, const WarmListEntry& e, ID
     if (graphics_pipeline_describe(*e.fixed, e.outputs, e.mesh, rs, first, e.pixel_program ? &pixel : nullptr,
                                    e.geometry_size ? &gs : nullptr, &d)) {
         ID3D12PipelineState* pso = nullptr;
-        PipelineOrigin origin;
-        // One kept already is made without its blob: the driver would take the shaders in it from there and
-        // leave them out of its disk cache, where new pipelines of them look.
-        PipelineDigest digest;
-        graphics_pipeline_digest(d, &digest);
-        u64 stored[PIPELINE_DIGEST_PARTS];
-        bool kept =
-            pipeline_store_read_digest(e.key, stored) && !memcmp(stored, digest.parts, sizeof(stored));
         LARGE_INTEGER start;
-        QueryPerformanceCounter(&start);
-        HRESULT hr = kept ? graphics_pipeline_compile(d, &pso)
-                          : graphics_pipeline_create(d, e.key, &pso, &origin);
+        HRESULT hr = graphics_pipeline_create_for_warmup(d, e.key, &pso, &start);
         *ms = elapsed_ms(start);
         status = SUCCEEDED(hr) ? WARM_MADE : no_verdict(device, hr) ? WARM_LATER : WARM_FAILED;
         if (pso)
