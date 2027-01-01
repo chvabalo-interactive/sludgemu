@@ -2041,7 +2041,7 @@ static void test_cfg_cleanup() {
 // The select that settles which zero a maximum gives goes where no use can tell, and stays where one can.
 static void test_zero_signs() {
     IrModule* m = g_m;
-    enum { COMPARED, LEGACY_FACTOR, ADDED_TO_ONE, STORED, DIVISOR, FACTOR, USES };
+    enum { COMPARED, LEGACY_FACTOR, ADDED_TO_ONE, STORED, DIVISOR, FACTOR, MIXED, OTHER_GUARDED, USES };
     for (u32 use = 0; use < USES; use++) {
         ir_reset(m);
         IrBlock entry = ir_block(m);
@@ -2062,11 +2062,15 @@ static void test_zero_signs() {
         IrVal product = ir_binop(m, IR_FMUL, max, f[2]), r = max;
         if (use == COMPARED)
             r = ir_select(m, ir_fcmp(m, IR_FCMP_OLT, max, one), one, f[2]);
-        else if (use == LEGACY_FACTOR)
+        else if (use == LEGACY_FACTOR || use == MIXED) {
             r = ir_select(
                 m,
                 ir_binop(m, IR_OR, ir_fcmp(m, IR_FCMP_OEQ, max, zero), ir_fcmp(m, IR_FCMP_OEQ, f[2], zero)),
                 zero, product);
+            if (use == MIXED)
+                ir_store(m, lds, ir_const_i32(m, 0), ir_cast(m, IR_BITCAST, IR_I32, product));
+        } else if (use == OTHER_GUARDED)
+            r = ir_select(m, ir_fcmp(m, IR_FCMP_OEQ, f[2], zero), zero, product);
         else if (use == ADDED_TO_ONE)
             r = ir_binop(m, IR_FADD, max, one);
         else if (use == DIVISOR)
