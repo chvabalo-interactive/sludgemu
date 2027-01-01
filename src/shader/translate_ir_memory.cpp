@@ -3359,6 +3359,30 @@ static void lds_load(IrTranslator& x, IrVal index, u32 dwords, IrVal* out) {
     }
 }
 
+// With an 8-byte-aligned base and even first dword offset, the companion is
+// odd and cannot wrap. For an even-sized LDS allocation the addresses are
+// either both in range or both out of range.
+static bool lds_aligned_pair(IrTranslator& x, IrVal addr, u32 off0, u32 off1) {
+    return !x.lds_wraps && x.lds_dwords >= 2 && !(x.lds_dwords & 1) && !(off0 & 1) &&
+           off1 == off0 + 1 && ir_known_aligned(x.m, addr, 3);
+}
+
+static void lds_load_pair(IrTranslator& x, IrVal index, IrVal out[2]) {
+    IrVal fits = lds_fits(x, index, 2);
+    bool always = known(x, fits, true);
+    if (known(x, fits, false)) {
+        out[0] = out[1] = x.k(0);
+        return;
+    }
+    for (u32 i = 0; i < 2; ++i) {
+        IrVal at = x.add(index, x.k(i));
+        if (!always)
+            at = x.sel(fits, at, x.k(0));
+        IrVal v = ir_load(x.m, x.lds, at);
+        out[i] = always ? v : x.sel(fits, v, x.k(0));
+    }
+}
+
 // Opens the guard of a write (or atomic) of `dwords` dwords at dword `index`: the lanes of EXEC whose access
 // is in range (begin_exec_guard). Returns whether one was opened.
 static bool begin_lds_guard(IrTranslator& x, IrVal index, u32 dwords) {
@@ -3481,11 +3505,20 @@ static bool emit_lds(IrTranslator& x, const RdnaInst& in) {
         u32 n = b64 ? 2 : 1;
         // In order: where the two places overlap, the second one's data stays. Each place is checked on its
         // own, as the hardware checks each address.
-        IrVal i0 = lds_index(x, addr, off0 * unit), i1 = lds_index(x, addr, off1 * unit);
+        bool pair = in.op == OP_DS_WRITE2_B32 && lds_aligned_pair(x, addr, off0, off1);
+        IrVal i0 = lds_index(x, addr, off0 * unit);
+        IrVal i1 = pair ? IR_NONE : lds_index(x, addr, off1 * unit);
         IrVal v0[2], v1[2];
         for (u32 i = 0; i < n; i++) {
             v0[i] = ti_vgpr(x, d0r + i);
             v1[i] = ti_vgpr(x, d1r + i);
+        }
+        if (pair) {
+            bool guarded = begin_lds_guard(x, i0, 2);
+            ir_store(m, x.lds, i0, v0[0]);
+            ir_store(m, x.lds, x.add(i0, x.k(1)), v1[0]);
+            end_exec_guard(x, guarded);
+            return true;
         }
         bool guarded = begin_lds_guard(x, i0, n);
         for (u32 i = 0; i < n; i++)
@@ -3539,8 +3572,12 @@ static bool emit_lds(IrTranslator& x, const RdnaInst& in) {
         u32 unit = (b64 ? 8 : 4) * (st64 ? 64 : 1);
         u32 n = b64 ? 2 : 1;
         IrVal r[4];
-        lds_load(x, lds_index(x, addr, off0 * unit), n, r);
-        lds_load(x, lds_index(x, addr, off1 * unit), n, r + n);
+        if (in.op == OP_DS_READ2_B32 && lds_aligned_pair(x, addr, off0, off1))
+            lds_load_pair(x, lds_index(x, addr, off0 * unit), r);
+        else {
+            lds_load(x, lds_index(x, addr, off0 * unit), n, r);
+            lds_load(x, lds_index(x, addr, off1 * unit), n, r + n);
+        }
         for (u32 i = 0; i < 2 * n; i++)
             ti_write_vgpr(x, in, dst + i, r[i]);
         return true;

@@ -1476,6 +1476,50 @@ static KnownBits known_bits(const IrModule* m, IrVal v, u32 depth) {
     return {};
 }
 
+// Prove address alignment without trusting loop PHIs or unknown producer masks.
+static bool known_aligned(const IrModule* m, IrVal v, u32 bits, u32 budget) {
+    v = resolve(m, v);
+    if (!bits)
+        return true;
+    if (bits >= 32 || ir_type(m, v) != IR_I32)
+        return false;
+    u32 mask = (1u << bits) - 1;
+    if (is_const(m, v))
+        return (const_bits(m, v) & mask) == 0;
+    if (!budget)
+        return false;
+    const Inst* in = def_of(m, v);
+    if (!in)
+        return false;
+    const IrVal* args = m->operands.data + in->args;
+    if (in->opcode == IR_OP_SELECT)
+        return known_aligned(m, args[1], bits, budget - 1) && known_aligned(m, args[2], bits, budget - 1);
+    if (in->opcode != IR_OP_BINOP)
+        return false;
+    switch (in->sub) {
+    case IR_SHL:
+        if (is_const(m, args[1])) {
+            u32 shift = (u32)const_bits(m, args[1]);
+            return shift < 32 && (shift >= bits || known_aligned(m, args[0], bits - shift, budget - 1));
+        }
+        return false;
+    case IR_AND:
+    case IR_MUL:
+        return known_aligned(m, args[0], bits, budget - 1) || known_aligned(m, args[1], bits, budget - 1);
+    case IR_ADD:
+    case IR_SUB:
+    case IR_OR:
+    case IR_XOR:
+        return known_aligned(m, args[0], bits, budget - 1) && known_aligned(m, args[1], bits, budget - 1);
+    default:
+        return false;
+    }
+}
+
+bool ir_known_aligned(const IrModule* m, IrVal v, u32 bits) {
+    return known_aligned(m, v, bits, 4);
+}
+
 static IrVal simplify_binop(IrModule* m, IrBinOp op, IrVal a, IrVal b, bool create) {
     IrType t = ir_type(m, a);
     bool ca = is_const(m, a), cb = is_const(m, b);

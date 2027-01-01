@@ -199,6 +199,8 @@ IrVal ir_const_struct(IrModule* m, IrType type, const u32* fields, u32 count);
 IrType ir_type(const IrModule* m, IrVal v);
 // The constant's bits (zero extended) if `v` is an integer, float or bool constant.
 bool ir_const_value(const IrModule* m, IrVal v, u64* bits);
+// Proven low zero bits of an integer value before sealing.
+bool ir_known_aligned(const IrModule* m, IrVal v, u32 bits);
 // The fields of a struct constant (ir_const_struct), at most `max` of them: how many it has, 0 if `v` is
 // not one.
 u32 ir_const_fields(const IrModule* m, IrVal v, u32* fields, u32 max);
