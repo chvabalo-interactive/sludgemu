@@ -1659,6 +1659,7 @@ static bool pipeline_kept(const ConsolePipelineState* pso, ID3D12RootSignature* 
 static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineVariant* v,
                                             ID3D12RootSignature* signature, ID3DBlob* serialized,
                                             bool urgent, bool* abandoned, PipelineStoreWrite* write) {
+    PipelineDemandScope demand(v->demand);
     // A program recorded flat after this pipeline was created with its branches: the pipeline store may
     // hold the pipeline made from the flat one, under the same key.
     if (pso->compute && pso->programs[0] && warm_log_is_flat(pso->programs[0]->key)) {
@@ -1666,6 +1667,8 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
         // Workers don't wait for programs (shader_program_then); compiles run on them only when the
         // store holds the pipeline, and so the program is built.
         u64 deadline = gpu_job_worker() ? 0 : SHADER_WAIT_NO_DEADLINE;
+        if (flat && (urgent || v->wanted) && flat->state != PROGRAM_READY)
+            flat->demand.request();
         if (!flat || shader_program_wait(flat, deadline) != SHADER_WAIT_READY)
             return nullptr;
         InterlockedExchangePointer((void* volatile*)&pso->programs[0], flat);
@@ -2500,6 +2503,7 @@ static void wait_variant(ConsolePipelineState* pso, PipelineVariant* v, u64 dead
 
 // A new variant a draw needs, built on a worker ahead of other work.
 static void queue_variant(ConsolePipelineState* pso, PipelineVariant* v) {
+    v->demand.request();
     VariantJob* job = (VariantJob*)malloc(sizeof(VariantJob));
     if (!job || !console_try_add_ref(pso)) {
         free(job);
@@ -2577,8 +2581,10 @@ static ShaderWaitResult wait_program(const ConsolePipelineState* pso, ShaderProg
 
 static ShaderWaitResult wait_programs(ConsolePipelineState* pso, ShaderWait* wait, bool* begun) {
     for (u32 i = 0; i < PIPELINE_PROGRAMS; i++)
-        if (pso->programs[i])
-            shader_program_hurry(pso->programs[i]);
+        if (ShaderProgram* p = pso->programs[i]; p && p->state != PROGRAM_READY) {
+            p->demand.request();
+            shader_program_hurry(p);
+        }
     for (u32 i = 0; i < PIPELINE_PROGRAMS; i++) {
         ShaderWaitResult r = wait_program(pso, pso->programs[i], wait, begun);
         if (r != SHADER_WAIT_READY)
@@ -2629,8 +2635,10 @@ static ID3D12PipelineState* wait_for_pipeline(ConsolePipelineState* pso, const P
     ShaderWaitResult r = wait_programs(pso, &wait, &begun);
     if (r == SHADER_WAIT_READY && outputs && outputs->quad_mask && pso->programs[1]) {
         ShaderProgram* q = quad_program(pso);
-        if (q)
+        if (q && q->state != PROGRAM_READY) {
+            q->demand.request();
             shader_program_hurry(q);
+        }
         r = q ? wait_program(pso, q, &wait, &begun) : SHADER_WAIT_FAILED;
     }
     PipelineVariant* v = nullptr;
@@ -2655,6 +2663,7 @@ static ID3D12PipelineState* wait_for_pipeline(ConsolePipelineState* pso, const P
             }
             // One built ahead may be waiting for memory behind those something waits for.
             v->wanted = true;
+            v->demand.request();
             cold_compile_promote(pso, v);
             begin_wait(&wait, &begun, pso->compute);
             if (!pso->compute) {
@@ -2812,6 +2821,7 @@ PipelineAvailability console_pipeline_request(ConsolePipelineState* pso, Pipelin
         if (!pso->dispatch_book_noted && !InterlockedExchange(&pso->dispatch_book_noted, 1))
             note_compute_pipeline_now(pso, BOOK_DISPATCHED);
         v->wanted = true;
+        v->demand.request();
         hold_variant(v);
         cold_compile_promote(pso, v);
         if (v->state == VARIANT_BUILDING)

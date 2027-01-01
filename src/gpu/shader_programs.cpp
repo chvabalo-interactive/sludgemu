@@ -567,7 +567,6 @@ static void check_translation(const ShaderProgram* p, const TranslatedShader& t)
 
 // Translates the program to HLSL in `t`; false (logged, and the HLSL released) if it can't be.
 static bool translate_program(const ShaderProgram* p, TranslatedShader* t) {
-    ShaderCompileScope compiling;
     ProfActivityGuard act("shader_hlsl_trans", p->key);
     u64 t0 = prof_now_qpc();
     bool translated = shader_translate(p->code, p->code_size, *p->info, g_target, t);
@@ -598,7 +597,6 @@ bool shader_programs_built_hlsl() {
 // Compiles the translation into `out` using `compiler`; false (logged) if it can't be.
 static bool compile_program_with(IDxcCompiler3* compiler, const ShaderProgram* p, const TranslatedShader& t,
                                  ShaderBinary* out) {
-    ShaderCompileScope compiling;
     ProfActivityGuard act("shader_dxc_compile", p->key);
     InterlockedExchange(&g_built_hlsl, 1);
     u64 t0 = prof_now_qpc();
@@ -729,6 +727,7 @@ bool shader_program_compile_hlsl(const ShaderProgram* p, ShaderBinary* out) {
         if (!code && !code_store_get(p->key, &code, &code_size, &info))
             return false;
     }
+    ShaderCompileScope compiling;
     ShaderProgram tmp = {};
     tmp.stage = p->stage;
     tmp.key = p->key;
@@ -940,6 +939,7 @@ static void finish_program(ShaderProgram* p, bool ready, const ShaderBinary& b, 
     p->stored = stored;
     release_code(p);
     shader_compile_progress();
+    p->demand.finish();
     InterlockedExchange((volatile LONG*)&p->state, ready ? PROGRAM_READY : PROGRAM_FAILED);
     WakeByAddressAll((void*)&p->state);
     AcquireSRWLockExclusive(&g_job_lock);
@@ -1088,7 +1088,6 @@ enum DxilBuild : u32 {
 // translation in `t`. Programs the front end doesn't handle yet, and the few the lowering or the device
 // can't take, are refused (logged once per reason).
 static DxilBuild build_dxil(Worker& w, const ShaderProgram* p, TranslatedShader* t, ShaderBinary* out) {
-    ShaderCompileScope compiling;
     {
         ProfActivityGuard act("shader_ir_lift", p->key);
         u64 t0 = prof_now_qpc();
@@ -1192,6 +1191,8 @@ static void build_program(Worker& w, ShaderProgram* p, bool urgent) {
         finish_program(p, false, b, false);
         return;
     }
+    // One outstanding program through IR, fallback, and any wait for compile memory.
+    p->demand.begin();
     TranslatedShader t = {};
     // DXIL builds take a fraction of a compile's time and memory: nothing to put aside for memory.
     if (g_backend == BACKEND_DXIL) {

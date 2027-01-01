@@ -561,13 +561,13 @@ void test_pipeline_store() {
         const u32 before = shader_activity.completed.load();
         CHECK(SUCCEEDED(pipeline_store_make_compute(g.device, da, key_a, &first, &origin, false, &write)));
         CHECK(first && origin == PIPELINE_COMPILED && !pipeline_store_has(key_a));
-        CHECK(shader_activity.active == 0 && shader_activity.completed == before + 1);
+        CHECK(shader_activity.active == 0 && shader_activity.completed == before);
         // A draw can obtain the exact live object before its owner persists
         // anything. Both callers can then release it before the write runs.
         ID3D12PipelineState* second = nullptr;
         CHECK(SUCCEEDED(pipeline_store_make_compute(g.device, da, key_a, &second, &origin, true)));
         CHECK(second && second == first && origin == PIPELINE_FROM_STORE && !pipeline_store_has(key_a));
-        CHECK(shader_activity.completed == before + 1);
+        CHECK(shader_activity.completed == before);
         if (second)
             second->Release();
         if (first)
@@ -585,11 +585,15 @@ void test_pipeline_store() {
     pipeline_store_open(driver);
     CHECK(!pipeline_store_has(key_b));
     CHECK(pipeline_store_has(key_a));
-    const u32 before_blob = shader_activity.completed.load();
-    CHECK(make(g.device, da, key_a, &origin) && origin == PIPELINE_FROM_STORE);
-    CHECK(shader_activity.completed == before_blob);
-    // Key 0: made, not kept.
-    CHECK(make(g.device, db, 0, &origin) && origin == PIPELINE_COMPILED);
+    {
+        PipelineDemandScope draw;
+        const u32 before_blob = shader_activity.completed.load();
+        CHECK(make(g.device, da, key_a, &origin) && origin == PIPELINE_FROM_STORE);
+        CHECK(shader_activity.completed == before_blob);
+        // Key 0: made for this draw, not kept.
+        CHECK(make(g.device, db, 0, &origin) && origin == PIPELINE_COMPILED);
+        CHECK(shader_activity.active == 0 && shader_activity.completed == before_blob + 1);
+    }
     u32 count = 0;
     u64 bytes = 0;
     pipeline_store_usage(&count, &bytes);

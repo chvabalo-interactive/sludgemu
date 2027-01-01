@@ -33,9 +33,10 @@ Super Resolution does not generate frames. There is no generated FPS counter.
 
 ## Shader compilation notice
 
-**Compiling shaders (6)** means six shader or pipeline jobs are running, not six left
-in the queue. Cache hits don't count. When the last job finishes, **Recent shader activity**
-stays visible for 750 ms so you can see it after a stalled frame resumes.
+**Compiling shaders (6)** means six shader or pipeline builds are still needed by live
+draws or dispatches. Background work only counts once the game needs it. Multiple draws
+waiting on the same build count once. Cache hits don't count. When the last job finishes,
+**Recent shader activity** stays visible for 750 ms so you can see it after a stalled frame resumes.
 The notice works even with the performance HUD and settings panel closed.
 
 Change **Shader compilation position** in desktop Settings to move the notice from

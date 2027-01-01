@@ -19,6 +19,7 @@
 #include "common/types.h"
 #include "gpu/pipeline_store.h"
 #include "gpu/shader_cache.h"
+#include "gpu/shader_notice.h"
 #include "shader/translate.h"
 
 // The output formats a draw renders to: desktop pipelines are made per set.
@@ -131,6 +132,7 @@ struct PipelineVariant {
     // when memory is short (gpu/pipeline_admission.h).
     volatile bool wanted;
     volatile bool guessed; // made as a draw waited for a pipeline created next to it; no draw used it yet
+    ShaderDemand demand;
     u64 done_us; // shader_wait_now_us() when it was made or failed (set before `state`)
 };
 

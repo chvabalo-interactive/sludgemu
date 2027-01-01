@@ -17,6 +17,7 @@
 #include "common/types.h"
 #include "gpu/gpu.h"
 #include "gpu/shader_cache.h"
+#include "gpu/shader_notice.h"
 #include "shader/translate.h"
 
 enum ShaderProgramState : u32 {
@@ -40,6 +41,7 @@ struct ShaderProgram {
     SRWLOCK binary_lock; // binary.dxil: shared while pipeline creations read it, exclusive to let go or reload
     bool stored;         // binary is in the disk cache: dxil may be let go and reloaded
     bool dxil_interned;  // binary.dxil is heap memory owned by the DXIL intern table (never a pack pointer)
+    ShaderDemand demand;
     volatile s64 last_use_ms; // last pipeline creation needing the DXIL (GetTickCount64)
 
     // The translation inputs, kept until the program is built and kept in the code store
