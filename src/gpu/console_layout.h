@@ -33,6 +33,11 @@
 #define CONSOLE_RESOURCE_FLAG_FORCE_TEXTURE_COMPATIBILITY 0x800000u
 #define CONSOLE_RESOURCE_FLAG_DENY_DEPTH_STENCIL_HTILE    0x80000000u
 
+// Whether a barrier that discards a texture of these flags leaves it reading zero: the console initializes
+// its compression metadata, whose first value says every block holds zeros. Without metadata its texels stay
+// what the memory held.
+bool console_discard_zeroes(u32 flags);
+
 enum ConsolePlaneUsage : u32 {
     CONSOLE_PLANE_UNUSED = 0,
     CONSOLE_PLANE_DEFAULT = 1,

@@ -330,6 +330,11 @@ static void test_tile_modes() {
 }
 
 void test_layout_addressing() {
+    const u32 dcc = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | CONSOLE_RESOURCE_FLAG_ALLOW_DCC;
+    CHECK(console_discard_zeroes(dcc));
+    CHECK(!console_discard_zeroes(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET));
+    CHECK(!console_discard_zeroes(CONSOLE_RESOURCE_FLAG_ALLOW_DCC));
+    CHECK(!console_discard_zeroes(dcc | CONSOLE_RESOURCE_FLAG_DENY_COLOR_COMPRESSION_DATA));
     if (!console_layout_init(CONSOLE_SERIES_X)) {
         printf("FAIL console_layout_init\
 ");

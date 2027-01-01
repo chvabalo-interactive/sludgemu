@@ -157,6 +157,11 @@ static ADDR2_SURFACE_FLAGS surface_flags(const ConsoleTextureDesc& d, const Form
     return f;
 }
 
+bool console_discard_zeroes(u32 flags) {
+    return (flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) && (flags & CONSOLE_RESOURCE_FLAG_ALLOW_DCC) &&
+           !(flags & CONSOLE_RESOURCE_FLAG_DENY_COLOR_COMPRESSION_DATA);
+}
+
 // The console runtime's choice, which differs from addrlib's own preference: small standard
 // swizzled pages for textures that are only sampled, 64 KiB render-target swizzles for anything the
 // GPU renders to or compresses, depth swizzles for depth, and for UAVs whichever page size fits the
