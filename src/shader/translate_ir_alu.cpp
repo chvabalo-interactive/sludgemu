@@ -1121,26 +1121,18 @@ IrVal ti_f16_bits(IrTranslator& x, IrVal f, bool rtz) {
         // matching the HLSL front end's f32tof16 (v_cvt_pkrtz_f16_f32).
         return x.f32tof16(f);
     }
-    // Software IEEE-754 RNE f32 -> f16 for explicit f32 narrowing (DXIL fptrunc float -> half uses RTZ
-    // on AMD drivers).
+    // Round to nearest even (DXIL's fptrunc float -> half rounds toward zero on AMD drivers). Adding 2^13
+    // times the value's power of two leaves a float's last bit where the half's is, so the addition rounds:
+    // the sum's steps past that power are the half's significand. Exponents are held to the half's least
+    // (subnormals have its step) and to the first past its greatest, where every result is infinity.
     IrVal bits = x.as_u(f);
     IrVal sign = x.band(x.lshri(bits, 16u), x.k(0x8000u));
     IrVal a = x.band(bits, x.k(0x7FFFFFFFu));
-    // Round one integer significand for both normal and subnormal halves. Exponents
-    // above 113 need only a 13-bit shift; below 102 every result rounds to zero.
-    // Clamp the shift to [13,25] so even the artificial hidden bit of binary32
-    // subnormals is strictly below the first half-precision tie.
-    IrVal e = x.lshri(a, 23u);
-    IrVal lo = x.umin(e, x.k(113));
-    IrVal s = x.umin(x.sub(x.k(126), lo), x.k(25));
-    IrVal mant = x.bor(x.band(a, x.k(0x7FFFFFu)), x.k(0x800000u));
-    IrVal lsb = x.band(x.lshr(mant, s), x.k(1));
-    // For a right shift by s, add half minus one plus the retained LSB
-    // so exact ties round to even, independent of host floating-point mode.
-    IrVal bias = x.sub(x.shl(x.k(1), x.sub(s, x.k(1))), x.k(1));
-    IrVal rounded = x.lshr(x.add(x.add(mant, bias), lsb), s);
-    IrVal exp = x.shli(x.sub(e, lo), 10u);
-    IrVal r = x.umin(x.add(exp, rounded), x.k(0x7C00u)); // infinity and overflow
+    IrVal e = x.umin(x.umax(x.band(a, x.k(0x7F800000u)), x.k(113u << 23)), x.k(143u << 23));
+    IrVal power = x.add(e, x.k(13u << 23));
+    IrVal significand = x.sub(x.as_u(x.fadd(x.as_f(a), x.as_f(power))), power);
+    IrVal r = x.add(significand, x.sub(x.lshri(e, 13u), x.k(113u << 10)));
+    r = x.umin(r, x.k(0x7C00u)); // infinity and overflow
     IrVal nan = x.bor(x.band(x.lshri(a, 13u), x.k(0x3FFu)), x.k(0x7E00u));
     r = x.sel(x.icmp(IR_ICMP_UGT, a, x.k(0x7F800000u)), nan, r);
     return x.bor(r, sign);

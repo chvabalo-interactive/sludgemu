@@ -2389,8 +2389,9 @@ void test_shader_translate_ir() {
             CHECK(ir_verify(ir, err, sizeof(err)));
             dump.clear();
             ir_dump(ir, &dump);
-            CHECK(count(dump, native16 ? "fadd half" : "fadd float") == 1 &&
-                  count(dump, ", i32 113)") == (native16 ? 0 : 1));
+            // The fallback rounds with a second addition.
+            CHECK(count(dump, "fadd half") == (native16 ? 1 : 0) &&
+                  count(dump, "fadd float") == (native16 ? 0 : 2));
         }
     }
 
