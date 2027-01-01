@@ -301,6 +301,183 @@ static bool flow_loops(Flow& f) {
     return true;
 }
 
+// Tail merging on *guest* register code, before tag, liveness and EXEC analyses. Large
+// shaders contain duplicated decision subtrees. Keeping those copies distinct through
+// flattening builds masks, resource lookups and live-value selects for every copy.
+// Compare instructions AND the resolved successors; this never speculates or elides a
+// load on an executed path. Keep PCs, observable diagnostic sites and loop edges distinct.
+static bool tail_op(const RdnaInst& in) {
+    switch (in.enc) {
+    case ENC_SOP1:
+        return (in.op >= OP_S_MOV_B32 && in.op <= OP_S_BITSET1_B64) ||
+               (in.op >= OP_S_AND_SAVEEXEC_B64 && in.op <= OP_S_MOVRELSD_2_B32);
+    case ENC_SOP2: case ENC_SOPC: case ENC_VOP1: case ENC_VOP2:
+    case ENC_VOP3: case ENC_VOP3P: case ENC_VOPC:
+        return true;
+    case ENC_SOPP:
+        return in.op == OP_S_BRANCH || in.op == OP_S_NOP || in.op == OP_S_WAITCNT ||
+               (in.op >= OP_S_CBRANCH_SCC0 && in.op <= OP_S_CBRANCH_EXECNZ);
+    case ENC_SMEM:
+        return (in.op >= OP_S_LOAD_DWORD && in.op <= OP_S_LOAD_DWORDX16) ||
+               (in.op >= OP_S_BUFFER_LOAD_DWORD && in.op <= OP_S_BUFFER_LOAD_DWORDX16);
+    case ENC_MUBUF:
+        return in.op == OP_BUFFER_LOAD_FORMAT_X && !in.mem.lds && !in.mem.tfe;
+    default:
+        return false;
+    }
+}
+
+static bool tail_nop(RdnaOp op) { return op == OP_S_NOP || op == OP_V_NOP || op == OP_S_BRANCH; }
+
+static bool tail_cond(RdnaOp op) {
+    return op >= OP_S_CBRANCH_SCC0 && op <= OP_S_CBRANCH_EXECNZ;
+}
+
+// A known address or descriptor can have an entirely different representation from a plain
+// register with the same bits (e.g. a code-pool offset versus a guest VA). Equal guest opcodes
+// alone are not sufficient. Ignore only stale values behind unset validity bits and unreferenced
+// EXEC identities, never a descriptor class, spill, conflict, or a live constant.
+void normalize_flat_tail_state(TagState& s) {
+    for (u32 r = 0; r < 128; ++r)
+        if (!((s.constant_known[r / 64] | s.sampler_known[r / 64]) & (1ull << (r % 64))))
+            s.constant[r] = 0;
+    bool version_observed = s.exec_full || s.exec_saved;
+    for (u32 r = 0; r < 256; ++r)
+        if (!s.vgpr_const[r])
+            s.vgpr_val[r] = s.vgpr_exec[r] = 0;
+        else
+            version_observed |= s.vgpr_exec[r] != EXEC_ANY;
+    if (!version_observed)
+        s.exec_version = 0;
+    if (!s.exec_saved)
+        s.exec_saved_version = 0;
+}
+
+bool same_flat_tail_state(const TagState& a, const TagState& b) {
+    TagState x = a, y = b;
+    normalize_flat_tail_state(x);
+    normalize_flat_tail_state(y);
+    return memcmp(&x, &y, sizeof(x)) == 0;
+}
+
+static bool same_tail(const Translator& t, const Block& a, const Block& b) {
+    const RdnaInst* in = t.program.insts;
+    u32 i = a.first, j = b.first;
+    for (;;) {
+        while (i != a.end && tail_nop(in[i].op)) ++i;
+        while (j != b.end && tail_nop(in[j].op)) ++j;
+        if (i == a.end || j == b.end)
+            return i == a.end && j == b.end;
+        const RdnaInst& x = in[i++];
+        const RdnaInst& y = in[j++];
+        if (x.op != y.op || x.dwords != y.dwords ||
+            flat_tail_annotation(t, i - 1) != flat_tail_annotation(t, j - 1))
+            return false;
+        // The encoded displacement is position-relative. The destination itself is
+        // part of the key; every non-branch instruction must match byte for byte.
+        if (!tail_cond(x.op) && memcmp(t.code + x.offset, t.code + y.offset, 4u * x.dwords))
+            return false;
+    }
+}
+
+bool flow_share_flat_tails(Translator& t, u32 minimum_loads) {
+    Program& p = t.program;
+    if (p.block_count < 4)
+        return false;
+    Flow f;
+    if (!flow_alloc(f, p.block_count) || !flow_order(f, p)) {
+        flow_release(f);
+        return false;
+    }
+    flow_predecessors(f, p);
+    flow_dominators(f);
+    if (!flow_reducible(f) || !flow_loops(f)) {
+        flow_release(f);
+        return false;
+    }
+    u32 slots = 1;
+    while (slots < f.reached && slots < 0x40000000u) slots *= 2;
+    slots *= 2;
+    u32* rep = (u32*)malloc(sizeof(u32) * p.block_count);
+    u32* table = (u32*)calloc(slots, sizeof(u32));
+    bool changed = false;
+    if (rep && table) {
+        for (u32 b = 0; b < p.block_count; ++b) rep[b] = b;
+        for (u32 o = f.reached; o--;) {
+            u32 b = f.rpo[o];
+            Block& blk = p.blocks[b];
+            bool allow = b && !f.header[b];
+            for (s32& next : blk.next) {
+                if (next < 0) continue;
+                // Do not share latch bodies, nor change backedge targets. Their identities
+                // matter to dynamic iteration limits and diagnostics.
+                if (f.order[next] <= o) allow = false;
+                else if (rep[next] != (u32)next) {
+                    next = (s32)rep[next];
+                    changed = true;
+                }
+            }
+            if (!allow) continue;
+            u32 hash = 2166136261u;
+            auto mix = [&](u32 value) { hash = (hash ^ value) * 16777619u; };
+            mix((u32)blk.next[0]); mix((u32)blk.next[1]); mix(f.loop[b]);
+            bool empty = true;
+            for (u32 i = blk.first; i < blk.end; ++i) {
+                const RdnaInst& in = p.insts[i];
+                if (!tail_op(in)) { allow = false; break; }
+                if (tail_nop(in.op)) continue;
+                empty = false;
+                mix((u32)in.op);
+                if (!tail_cond(in.op)) {
+                    for (u32 w = 0; w < in.dwords; ++w) {
+                        u32 word;
+                        memcpy(&word, t.code + in.offset + 4 * w, sizeof(word));
+                        mix(word);
+                    }
+                }
+            }
+            if (!allow) continue;
+            if (empty && blk.next[0] >= 0 && blk.next[1] < 0 &&
+                f.loop[blk.next[0]] == f.loop[b] &&
+                same_flat_tail_state(t.block_entry[b], t.block_entry[blk.next[0]])) {
+                rep[b] = (u32)blk.next[0];
+                continue;
+            }
+            for (u32 slot = (hash ^ (hash >> 16)) & (slots - 1);; slot = (slot + 1) & (slots - 1)) {
+                if (!table[slot]) { table[slot] = b + 1; break; }
+                u32 other = table[slot] - 1;
+                const Block& hit = p.blocks[other];
+                if (f.loop[other] == f.loop[b] && hit.next[0] == blk.next[0] && hit.next[1] == blk.next[1] &&
+                    same_tail(t, blk, hit) && same_flat_tail_state(t.block_entry[b], t.block_entry[other])) {
+                    rep[b] = other;
+                    break;
+                }
+            }
+        }
+    }
+    if (changed && minimum_loads) {
+        // Count only bodies actually removed from the structural graph. The original RPO
+        // remains available, independently of annotation-induced reachability.
+        Flow after;
+        changed = flow_alloc(after, p.block_count) && flow_order(after, p);
+        u32 loads = 0;
+        for (u32 o = 0; changed && o < f.reached; ++o) {
+            u32 b = f.rpo[o];
+            if (after.order[b] != FLOW_NONE)
+                continue;
+            const Block& blk = p.blocks[b];
+            for (u32 i = blk.first; i < blk.end; ++i)
+                loads += p.insts[i].op == OP_BUFFER_LOAD_FORMAT_X;
+        }
+        flow_release(after);
+        changed = changed && loads >= minimum_loads;
+    }
+    free(rep);
+    free(table);
+    flow_release(f);
+    return changed;
+}
+
 // Whether every loop has a way out: an edge leaving it, or the program's end. The desktop compiler
 // rejects a loop without one (a console program that got there would never end, but may never get
 // there), while the dispatcher's loop always has one. Compute programs only have such loops where what

@@ -1564,19 +1564,18 @@ static IrBlock capped_block(IrTranslator& x) {
 // The compare deciding a way out of the loop headed by `h` with latch `b`, for the loop cap report: the first
 // block placed between them in the reverse postorder (the loop's body) that leaves that span on SCC, if its
 // last scalar instruction is a 32-bit compare of data. nullptr if there is none.
-static const RdnaInst* exit_compare(IrTranslator& x, u32 b, s32 h) {
-    const Program& p = x.t.program;
-    u32 lo = x.rpo_index[h], hi = x.rpo_index[b];
+static const RdnaInst* block_exit_compare(const Program& p, const u32* pos, u32 b, s32 h) {
+    u32 lo = pos[h], hi = pos[b];
     for (u32 k = 0; k < p.block_count; k++) {
         const Block& blk = p.blocks[k];
         const RdnaInst& last = p.insts[blk.end - 1];
-        if (x.rpo_index[k] < lo || x.rpo_index[k] > hi ||
+        if (pos[k] < lo || pos[k] > hi ||
             (last.op != OP_S_CBRANCH_SCC0 && last.op != OP_S_CBRANCH_SCC1))
             continue;
         bool leaves = false;
         for (u32 j = 0; j < 2; j++)
             leaves =
-                leaves || blk.next[j] < 0 || x.rpo_index[blk.next[j]] < lo || x.rpo_index[blk.next[j]] > hi;
+                leaves || blk.next[j] < 0 || pos[blk.next[j]] < lo || pos[blk.next[j]] > hi;
         if (!leaves)
             continue;
         for (u32 i = blk.end - 1; i-- > blk.first;) {
@@ -1590,6 +1589,44 @@ static const RdnaInst* exit_compare(IrTranslator& x, u32 b, s32 h) {
         }
     }
     return nullptr;
+}
+
+static const RdnaInst* exit_compare(IrTranslator& x, u32 b, s32 h) {
+    return block_exit_compare(x.t.program, x.rpo_index, b, h);
+}
+
+struct FlatCapProof {
+    u32 header[2], limit[2], compare[2];
+};
+
+// A latch's packet is observable. Compare the selected guest comparison (and hence its
+// operands) as well as the bound and the header, not just the presence of a backedge.
+static bool flat_cap_proof(const Translator& t, FlatCapProof* proof) {
+    const Program& p = t.program;
+    u32* scratch = (u32*)calloc(3ull * (p.block_count + 1), sizeof(u32));
+    if (!scratch)
+        return false;
+    u32* pos = scratch + p.block_count + 1;
+    u32* caps = pos + p.block_count + 1;
+    u32 reached = 0;
+    bool reducible = false;
+    bool ok = !flow_block_order(t, scratch, &reached, caps, &reducible) && reducible;
+    for (u32 i = 0; ok && i < reached; ++i)
+        pos[scratch[i]] = i;
+    for (u32 i = 0; ok && i < reached; ++i) {
+        u32 b = scratch[i];
+        for (u32 k = 0; k < 2; ++k) {
+            s32 h = p.blocks[b].next[k];
+            if (h < 0 || pos[h] > i)
+                continue;
+            const RdnaInst* cmp = caps[h] ? block_exit_compare(p, pos, b, h) : nullptr;
+            proof[b].header[k] = (u32)h + 1;
+            proof[b].limit[k] = caps[h];
+            proof[b].compare[k] = cmp ? cmp->offset + 1 : 0;
+        }
+    }
+    free(scratch);
+    return ok;
 }
 
 struct FlatBlock;
@@ -3728,10 +3765,99 @@ static bool build(IrTranslator& x) {
     return t.info->stage != SHADER_MESH || ti_mesh_check(x);
 }
 
+// Lossless delta encoding of normalized tag snapshots. Adjacent guest blocks commonly
+// keep most fields unchanged. Bound speculative packing memory and retain the original
+// allocation when the input is incompressible. No probabilistic equality is used.
+struct FlatTagProof {
+    static constexpr usize CHUNK = 64;
+    static constexpr usize CHUNKS = (sizeof(TagState) + CHUNK - 1) / CHUNK;
+    static constexpr usize BITMAP_BYTES = (CHUNKS + 7) / 8;
+    u8* data = nullptr;
+    usize size = 0;
+    const TagState* dense = nullptr;
+    TagState decoded;
+    usize cursor = 0;
+    u32 count = 0, next = 0;
+
+    void capture(const TagState* old, u32 n) {
+        dense = old;
+        count = n;
+        usize capacity = (usize)n * sizeof(TagState) / 2;
+        data = (u8*)malloc(capacity);
+        if (!data) return;
+        TagState prev = {};
+        memset(&prev, 0, sizeof(prev));
+        for (u32 b = 0; b < n; ++b) {
+            TagState cur = old[b];
+            normalize_flat_tail_state(cur);
+            if (BITMAP_BYTES > capacity - size) break;
+            u8* bitmap = data + size;
+            memset(bitmap, 0, BITMAP_BYTES);
+            size += BITMAP_BYTES;
+            bool ok = true;
+            for (usize k = 0; k < CHUNKS; ++k) {
+                usize offset = k * CHUNK;
+                usize bytes = sizeof(TagState) - offset;
+                if (bytes > CHUNK) bytes = CHUNK;
+                const u8* src = (const u8*)&cur + offset;
+                if (!memcmp(src, (const u8*)&prev + offset, bytes)) continue;
+                if (bytes > capacity - size) { ok = false; break; }
+                bitmap[k / 8] |= (u8)(1u << (k & 7));
+                memcpy(data + size, src, bytes);
+                size += bytes;
+            }
+            if (!ok) break;
+            memcpy(&prev, &cur, sizeof(prev));
+            if (b + 1 == n) {
+                dense = nullptr;
+                memset(&decoded, 0, sizeof(decoded));
+                return;
+            }
+        }
+        free(data);
+        data = nullptr;
+        size = 0;
+    }
+
+    bool decode(u32 block) {
+        if (!data || block != next || block >= count || BITMAP_BYTES > size - cursor)
+            return false;
+        const u8* bitmap = data + cursor;
+        cursor += BITMAP_BYTES;
+        for (usize k = 0; k < CHUNKS; ++k) {
+            if (!(bitmap[k / 8] & (1u << (k & 7)))) continue;
+            usize offset = k * CHUNK;
+            usize bytes = sizeof(TagState) - offset;
+            if (bytes > CHUNK) bytes = CHUNK;
+            if (bytes > size - cursor) return false;
+            memcpy((u8*)&decoded + offset, data + cursor, bytes);
+            cursor += bytes;
+        }
+        ++next;
+        return true;
+    }
+
+    bool check(u32 block, bool reached, const TagState& state) {
+        if (dense) return !reached || same_flat_tail_state(dense[block], state);
+        return decode(block) && (!reached || same_flat_tail_state(decoded, state));
+    }
+    bool complete() const { return dense || (next == count && cursor == size); }
+    ~FlatTagProof() { free(data); }
+};
+
+// Cheap preliminary screen before building the full dominance and proof information.
+// A few duplicate ALU operations do not justify another analysis of a giant shader.
+static bool flat_tail_loads(const Program& p, u32 minimum) {
+    for (u32 i = 0, loads = 0; i < p.count; ++i)
+        if (p.insts[i].op == OP_BUFFER_LOAD_FORMAT_X && ++loads >= minimum)
+            return true;
+    return false;
+}
+
 static bool translate_ir_once(const void* code, u32 size, const ShaderInfo& info, const ShaderTarget& target,
                               IrModule* ir, IrShaderDesc* desc, TranslatedShader* out,
                               const IrTranslateOptions& options, bool keep_exec_guards, bool* recheck,
-                              bool* too_big) {
+                              bool* too_big, bool try_flat_tails, bool* shared_flat_tails) {
     Text keep = out->hlsl;
     memset(out, 0, sizeof(*out));
     out->hlsl = keep;
@@ -3749,6 +3875,7 @@ static bool translate_ir_once(const void* code, u32 size, const ShaderInfo& info
                          (info.stage == SHADER_MESH && (target.wave_min != 32 || target.wave_max != 32));
     *recheck = false;
     *too_big = false;
+    *shared_flat_tails = false;
     IrTranslator* x = (IrTranslator*)calloc(1, sizeof(IrTranslator));
     if (!x) {
         snprintf(out->error, sizeof(out->error), "out of memory");
@@ -3766,8 +3893,79 @@ static bool translate_ir_once(const void* code, u32 size, const ShaderInfo& info
     x->stub_sink = ~0u;
     x->t.may_split = !options.whole_waves;
     x->t.keep_lane_liveness = options.flat == IR_FLAT_ALWAYS && !keep_exec_guards;
-    bool ok = translate_prepare(x->t, code, size, info, target, out, keep_exec_guards);
-     if (ok) {
+    bool ok = translate_prepare(x->t, code, size, info, target, out, keep_exec_guards, nullptr, true);
+    // This is a second front-end analysis, only warranted on very large flat programs. Bound the
+    // extra retained state per compile: worker scheduling must not get an unbounded allocation.
+    const Program& guest = x->t.program;
+    u64 proof_bytes = (u64)guest.block_count * (sizeof(TagState) + sizeof(Block) + 2 * sizeof(FlatCapProof)) +
+                      guest.count;
+    if (ok && try_flat_tails && x->t.keep_lane_liveness && !x->t.ray_tracing && !info.gfx7 &&
+        info.stage == SHADER_COMPUTE && guest.block_count >= 1024 && guest.count <= 262144 &&
+        proof_bytes <= MiB(144) && flat_tail_loads(guest, 64)) {
+        u32 n = x->t.program.block_count;
+        Program& p = x->t.program;
+        // Plan against a small copy of the edges. Skip the expensive proof/re-analysis unless
+        // enough expensive loads actually disappear (rather than only a few empty blocks).
+        Block* original = p.blocks;
+        Block* planned = (Block*)malloc((usize)n * sizeof(Block));
+        bool profitable = false;
+        if (planned) {
+            memcpy(planned, original, (usize)n * sizeof(Block));
+            p.blocks = planned;
+            profitable = flow_share_flat_tails(x->t, 16);
+            p.blocks = original;
+        }
+        FlatCapProof* caps = profitable ? (FlatCapProof*)calloc(2ull * n, sizeof(FlatCapProof)) : nullptr;
+        u8* annotations = profitable ? (u8*)malloc(p.count) : nullptr;
+        if (caps && annotations && flat_cap_proof(x->t, caps)) {
+            for (u32 i = 0; i < p.count; ++i)
+                annotations[i] = flat_tail_annotation(x->t, i);
+            u8 spill_slot[256];
+            u64 spill_lanes[SHADER_MAX_SPILL_VGPRS];
+            memcpy(spill_slot, x->t.spill_slot, sizeof(spill_slot));
+            memcpy(spill_lanes, x->t.spill_lanes, sizeof(spill_lanes));
+            *shared_flat_tails = true;
+            FlatTagProof old;
+            old.capture(x->t.block_entry, n);
+            if (old.dense)
+                x->t.block_entry = nullptr;
+            Program guest_program = p;
+            guest_program.blocks = planned;
+            planned = nullptr;
+            free(original);
+            p = {};
+            translate_release(x->t);
+            memset(&x->t, 0, sizeof(x->t));
+            Text keep_hlsl = out->hlsl;
+            memset(out, 0, sizeof(*out));
+            out->hlsl = keep_hlsl;
+            x->t.may_split = !options.whole_waves;
+            x->t.keep_lane_liveness = true;
+            ok = translate_prepare(x->t, code, size, info, target, out, keep_exec_guards, &guest_program, true);
+            // Do not change the compiler's representation of retained blocks downstream either:
+            // a join can lose information yet still *successfully* emit different code.
+            ok = ok && !memcmp(spill_slot, x->t.spill_slot, sizeof(spill_slot)) &&
+                 !memcmp(spill_lanes, x->t.spill_lanes, sizeof(spill_lanes));
+            for (u32 b = 0; ok && b < n; ++b) {
+                bool reached = x->t.block_reached[b];
+                ok = old.check(b, reached, x->t.block_entry[b]);
+                if (!reached) continue;
+                const Block& blk = x->t.program.blocks[b];
+                for (u32 i = blk.first; ok && i < blk.end; ++i)
+                    ok = annotations[i] == flat_tail_annotation(x->t, i);
+            }
+            if (ok)
+                ok = old.complete() && flat_cap_proof(x->t, caps + n) && !memcmp(caps, caps + n, n * sizeof(*caps));
+            free(const_cast<TagState*>(old.dense));
+        }
+        free(planned);
+        free(caps);
+        free(annotations);
+    }
+    if (ok && !x->t.ray_tracing)
+        translate_memory_summary(x->t);
+
+    if (ok) {
         ir_set_wave_lanes(ir, any_wave_size ? 0 : x->t.wave_lanes);
         ir_set_full_wave_votes(ir, info.stage != SHADER_PIXEL || target.helper_lane_waves);
         ir_set_single_wave_group(ir, info.stage == SHADER_COMPUTE && x->t.group_waves == 1);
@@ -3836,9 +4034,16 @@ bool shader_translate_ir(const void* code, u32 size, const ShaderInfo& info, con
     if (info.cs_flat && choice.flat == IR_FLAT_BY_COST)
         choice.flat = IR_FLAT_ALWAYS;
     bool keep_exec_guards = false, recheck = false, too_big = false, ok = false;
+    bool try_flat_tails = true, shared_flat_tails = false;
     for (;;) {
         ok = translate_ir_once(code, size, info, target, ir, desc, out, choice, keep_exec_guards, &recheck,
-                               &too_big);
+                               &too_big, try_flat_tails, &shared_flat_tails);
+        // New join points can make static descriptor tags less precise. Retain every program that
+        // translated before: on failure retry the original guest CFG before other fallbacks.
+        if (!ok && shared_flat_tails) {
+            try_flat_tails = false;
+            continue;
+        }
         // The lane analysis is only an optimization: where emission disagrees with it, do without.
         if (recheck && !keep_exec_guards) {
             keep_exec_guards = true;

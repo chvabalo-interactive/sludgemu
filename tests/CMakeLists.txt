@@ -37,6 +37,7 @@ add_executable(sludgemu_tests
     dxil_test_gpu.h
     dxil_test_gpu.cpp
     shader_ir_test.cpp
+    shader_flow_test.cpp
     shader_translate_ir_test.cpp
     indirect_check_test.cpp
     rt_standin_test.cpp

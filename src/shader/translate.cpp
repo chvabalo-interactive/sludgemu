@@ -3683,8 +3683,14 @@ u32 loop_cap_info(const Translator& t, u32 cap) {
     return ((u32)(t.info->stage + 1) << 24) | cap;
 }
 
+void translate_memory_summary(Translator& t) {
+    find_slot_uses(t);
+    find_memory_ordering(t);
+}
+
 bool translate_prepare(Translator& t, const void* code, u32 size, const ShaderInfo& info,
-                       const ShaderTarget& target, TranslatedShader* out, bool keep_exec_guards) {
+                       const ShaderTarget& target, TranslatedShader* out, bool keep_exec_guards,
+                       Program* prepared, bool defer_summary) {
     t.info = &info;
     t.target = &target;
     t.out = out;
@@ -3693,10 +3699,16 @@ bool translate_prepare(Translator& t, const void* code, u32 size, const ShaderIn
     size -= info.gfx7_images * (u32)sizeof(Gfx7Image) + info.gfx7_uses * (u32)sizeof(Gfx7Use);
     t.code_size = size;
     t.keep_exec_guards = keep_exec_guards;
-    bool ok = decode_program(code, size, info.gfx7 != 0, info.stage == SHADER_VERTEX && info.es_item_dwords,
-                             t.program, out->error, sizeof(out->error)) &&
-              build_blocks(t.program, out->error, sizeof(out->error)) &&
-              end_endless_paths(t.program, info.stage == SHADER_COMPUTE, out->error, sizeof(out->error));
+    bool ok = true;
+    if (prepared) {
+        t.program = *prepared;
+        *prepared = {};
+    } else {
+        ok = decode_program(code, size, info.gfx7 != 0, info.stage == SHADER_VERTEX && info.es_item_dwords,
+                            t.program, out->error, sizeof(out->error)) &&
+             build_blocks(t.program, out->error, sizeof(out->error)) &&
+             end_endless_paths(t.program, info.stage == SHADER_COMPUTE, out->error, sizeof(out->error));
+    }
     // Ray tracing programs walk the acceleration structure's console memory themselves (see TAG_BVH), which
     // no desktop structure has the layout of. Until they are lifted onto desktop ray queries, they run
     // against an empty structure: whatever node they ask about holds nothing, and every ray misses.
@@ -3710,10 +3722,8 @@ bool translate_prepare(Translator& t, const void* code, u32 size, const ShaderIn
         find_spill_vgprs(t);
         ok = choose_lanes(t) && analyze_tags(t);
     }
-    if (ok) {
-        find_slot_uses(t);
-        find_memory_ordering(t);
-    }
+    if (ok && (!defer_summary || t.ray_tracing))
+        translate_memory_summary(t);
     if (ok && t.ray_tracing)
         ok = find_acceleration_structures(t);
     if (ok && t.ray_tracing) {

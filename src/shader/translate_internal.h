@@ -450,7 +450,17 @@ void translator_fail(Translator& t, const char* format, ...);
 // picks the wave size and lanes, runs the tag, liveness and lane analyses and find_slot_uses. False with
 // out->error set. translate_release frees what it allocated (also after a failure).
 bool translate_prepare(Translator& t, const void* code, u32 size, const ShaderInfo& info,
-                       const ShaderTarget& target, TranslatedShader* out, bool keep_exec_guards);
+                       const ShaderTarget& target, TranslatedShader* out, bool keep_exec_guards,
+                       Program* prepared = nullptr, bool defer_summary = false);
+void translate_memory_summary(Translator& t);
+void normalize_flat_tail_state(TagState& s);
+bool same_flat_tail_state(const TagState& a, const TagState& b);
+// The complete per-instruction lane/spill/idiom choices; absent tables mean conservative defaults.
+inline u8 flat_tail_annotation(const Translator& t, u32 i) {
+    return (t.lane_write ? t.lane_write[i] : 0) | (t.lane_read_value ? t.lane_read_value[i] << 1 : 0) |
+           (t.xor_swap_role ? t.xor_swap_role[i] << 2 : 0);
+}
+bool flow_share_flat_tails(Translator& t, u32 minimum_loads = 0);
 void translate_release(Translator& t);
 void detect_wave_size(Translator& t);
 // The tags an instruction's operands have where it reads them (descriptor operands, see
