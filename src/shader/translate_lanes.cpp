@@ -60,6 +60,7 @@ enum : u32 {
 struct ExecChain {
     u32 version[CHAIN_MAX]; // outermost first; the last is EXEC's own version
     u8 depth;
+    u8 nonempty; // prefix proved to contain an active lane, even after restoring a saved EXEC
     bool all; // EXEC holds every lane (whole-wave code); `version` is the chain to go back to
 };
 
@@ -94,7 +95,8 @@ static bool chain_has(const ExecChain& c, u32 v, u32* at = nullptr) {
 }
 
 static bool same_chain(const ExecChain& a, const ExecChain& b) {
-    return a.depth == b.depth && a.all == b.all && memcmp(a.version, b.version, a.depth * sizeof(u32)) == 0;
+    return a.depth == b.depth && a.all == b.all && a.nonempty == b.nonempty &&
+           memcmp(a.version, b.version, a.depth * sizeof(u32)) == 0;
 }
 
 // The version EXEC is, for reads and writes: NO_VERSION in whole-wave code.
@@ -107,6 +109,8 @@ static void drop_version(ExecState& s, u32 v, u32 held_slots) {
     u32 at;
     if (chain_has(s.chain, v, &at)) {
         memmove(&s.chain.version[at], &s.chain.version[at + 1], (s.chain.depth - at - 1) * sizeof(u32));
+        if (at < s.chain.nonempty)
+            --s.chain.nonempty;
         s.chain.depth--;
     }
     for (u32 r = 0; r < held_slots; r++)
@@ -123,8 +127,12 @@ static void narrow(ExecState& s, u32 v, u32 held_slots) {
     s.chain.all = false;
     if (s.chain.depth == CHAIN_MAX) {
         memmove(&s.chain.version[0], &s.chain.version[1], (CHAIN_MAX - 1) * sizeof(u32));
+        if (s.chain.nonempty)
+            --s.chain.nonempty;
         s.chain.depth--;
     }
+    if (s.chain.nonempty > s.chain.depth)
+        s.chain.nonempty = s.chain.depth;
     s.chain.version[s.chain.depth++] = v;
 }
 
@@ -133,12 +141,16 @@ static void restart(ExecState& s, u32 v, u32 held_slots) {
     drop_version(s, v, held_slots);
     s.chain.all = false;
     s.chain.depth = s.chain.depth && s.chain.version[0] == ALL_VERSION ? 1 : 0;
+    if (s.chain.nonempty > s.chain.depth)
+        s.chain.nonempty = s.chain.depth;
     s.chain.version[s.chain.depth++] = v;
 }
 
 // EXEC goes back to version `v` of the chain.
 static void return_to(ExecState& s, u32 at) {
     s.chain.depth = (u8)(at + 1);
+    if (s.chain.nonempty > s.chain.depth)
+        s.chain.nonempty = s.chain.depth;
     s.chain.all = false;
 }
 
@@ -469,6 +481,16 @@ static bool exec_merge(ExecState& into, const ExecState& from, u32 block, u32 he
         into.chain.version[n] = joined;
         into.chain.depth = (u8)(n + 1);
     }
+    // Only the shared prefix retains proofs about saved versions. The
+    // incoming edges establish whether the new current version is nonempty.
+    into.chain.nonempty = 0;
+    while (into.chain.nonempty < into.chain.depth) {
+        u32 i = into.chain.nonempty;
+        if (i >= old.chain.nonempty || i >= from.chain.nonempty ||
+            old.chain.version[i] != into.chain.version[i] || from.chain.version[i] != into.chain.version[i])
+            break;
+        ++into.chain.nonempty;
+    }
     for (u32 r = 0; r < held_slots; r++)
         into.held[r] = merged_held(into.chain, old.chain, into.held[r], from.chain, from.held[r], joined);
     return !same_chain(old.chain, into.chain) || memcmp(old.held, into.held, held_slots * sizeof(u32)) != 0;
@@ -740,7 +762,11 @@ static void live_transfer(Translator& t, const LaneAnalysis& a, u32 i, u32* live
     u8 regs[256] = {};
     vector_reads(in, write, regs);
     u32 seen = cur;
-    if (reads_any_lane(t, in) || cur == NO_VERSION)
+    // With empty EXEC, readfirstlane observes the previous lane zero, even
+    // on a backedge. A nonempty wave reads only within the current version.
+    bool fallback = in.op == OP_V_READFIRSTLANE_B32 && t.info->stage == SHADER_COMPUTE &&
+                    before.nonempty < before.depth;
+    if (reads_any_lane(t, in) || cur == NO_VERSION || fallback)
         // shortcut: true of every program, but it changes most pixel shaders, which then compile again on
         // every PC; drop the check along with another change that does.
         seen = t.info->gfx7 && rdna_op_encoding(in.op) == ENC_MIMG ? whole_quads(t, before) : ANY_LANE;
@@ -773,6 +799,7 @@ static bool forward(const Translator& t, LaneAnalysis& a) {
         (t.exact && t.wave_threads % (t.wave32 ? 32u : 64u) == 0) || t.info->stage == SHADER_VERTEX;
     start.chain.version[0] = whole_waves ? ALL_VERSION : START_VERSION;
     start.chain.depth = 1;
+    start.chain.nonempty = whole_waves;
     ExecState* s = (ExecState*)malloc(sizeof(ExecState) * 2);
     u32* rpo = (u32*)malloc(p.block_count * sizeof(u32));
     u32* rpo_pos = (u32*)malloc(p.block_count * sizeof(u32));
@@ -838,18 +865,36 @@ static bool forward(const Translator& t, LaneAnalysis& a) {
         for (u32 oi = 0; oi < rpo_count; oi++) {
             u32 b = rpo[oi];
             bool any = b == 0;
+            bool active = b != 0 && t.info->stage == SHADER_COMPUTE;
             if (any)
                 in = start;
             for (u32 k = a.pred_first[b]; k < a.pred_first[b + 1]; k++) {
                 u32 from = a.preds[k];
                 if (!a.reached[from])
                     continue;
+                if (active) {
+                    const ExecChain& c = a.exit[from].chain;
+                    const Block& pred = p.blocks[from];
+                    RdnaOp last = p.insts[pred.end - 1].op;
+                    bool tested = pred.next[0] != pred.next[1] &&
+                                  ((last == OP_S_CBRANCH_EXECZ && pred.next[1] == (s32)b) ||
+                                   (last == OP_S_CBRANCH_EXECNZ && pred.next[0] == (s32)b));
+                    // At a capped latch the normal exit can be forced even
+                    // when the guest branch would have taken the backedge.
+                    if (tested)
+                        for (s32 n : pred.next)
+                            if (n >= 0 && rpo_pos[n] <= rpo_pos[from])
+                                tested = false;
+                    active = tested || c.all || (c.depth && c.nonempty == c.depth);
+                }
                 if (!any)
                     in = a.exit[from];
                 else
                     exec_merge(in, a.exit[from], b, held_slots);
                 any = true;
             }
+            if (any && active && !in.chain.all)
+                in.chain.nonempty = in.chain.depth;
             if (!any || (a.reached[b] && same_state(in, a.entry[b], held_slots)))
                 continue;
             bool was_reached = a.reached[b];

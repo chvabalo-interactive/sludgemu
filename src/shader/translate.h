@@ -382,6 +382,11 @@ struct InlineSampler {
 // address directory's view 0, gpu/address_directory.h: title slots stay below it) and a zero record in its
 // shadow, which therefore holds a record for it. Garbage descriptor addresses then read zeros.
 #define SHADER_HEAP_NULL_SLOT 995904u
+// Inactive format arms still execute their loads. Directory views 1..3
+// are null UAVs matching those handles, never indices into the shadow.
+#define SHADER_NULL_FLOAT_UAV (SHADER_HEAP_NULL_SLOT + 1u)
+#define SHADER_NULL_UINT_UAV  (SHADER_HEAP_NULL_SLOT + 2u)
+#define SHADER_NULL_RAW_UAV   (SHADER_HEAP_NULL_SLOT + 3u)
 // Where the device's heaps have the room (ShaderTarget::read_views), each slot up to SHADER_HEAP_NULL_SLOT
 // has a read-only view of its buffer view's memory this many slots on, a null view where it holds no buffer
 // view. Scalar buffer loads read through it: driver compilers load a value the whole wave shares once per

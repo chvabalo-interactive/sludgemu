@@ -1946,7 +1946,7 @@ static bool make_directory(GpuBench& b) {
                            D3D12_RESOURCE_STATE_GENERIC_READ, DIRECTORY_MEMORY_BYTES);
     b.misses = make_buffer(b.device, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                            D3D12_RESOURCE_STATE_COMMON, SHADER_MISS_BUFFER_BYTES);
-    D3D12_DESCRIPTOR_HEAP_DESC hd = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, SHADER_HEAP_NULL_SLOT + 1,
+    D3D12_DESCRIPTOR_HEAP_DESC hd = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, SHADER_NULL_RAW_UAV + 1,
                                      D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     u32* d = nullptr;
     u32* m = nullptr;
@@ -2045,6 +2045,16 @@ static bool make_directory(GpuBench& b) {
         b.device->CreateUnorderedAccessView(b.output, nullptr, &u, at);
     }
     at = b.heap->GetCPUDescriptorHandleForHeapStart();
+    for (u32 slot = SHADER_NULL_FLOAT_UAV; slot <= SHADER_NULL_RAW_UAV; ++slot) {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC null_view = {};
+        null_view.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        null_view.Buffer.NumElements = 1;
+        null_view.Format = slot == SHADER_NULL_FLOAT_UAV ? DXGI_FORMAT_R32G32B32A32_FLOAT
+                           : slot == SHADER_NULL_UINT_UAV ? DXGI_FORMAT_R32G32B32A32_UINT : DXGI_FORMAT_R32_TYPELESS;
+        if (slot == SHADER_NULL_RAW_UAV)
+            null_view.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+        b.device->CreateUnorderedAccessView(nullptr, nullptr, &null_view, {at.ptr + (u64)slot * stride});
+    }
     at.ptr += (SHADER_HEAP_NULL_SLOT - 1) * stride;
     D3D12_CONSTANT_BUFFER_VIEW_DESC cb = {b.memory->GetGPUVirtualAddress(), 65536};
     b.device->CreateConstantBufferView(&cb, at);

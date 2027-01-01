@@ -713,6 +713,10 @@ static u64 cast(u32 op, IrType from, IrType to, u64 a) {
 }
 
 static u64 handle_from_heap(u64 index, bool sampler) {
+    // Different annotations of the same null resource must see the same
+    // synthetic memory in predicated and branched translations.
+    if (!sampler && index >= SHADER_NULL_FLOAT_UAV && index <= SHADER_NULL_RAW_UAV)
+        index = SHADER_HEAP_NULL_SLOT;
     return (1ull << 52) | ((u64)sampler << 40) | (index & 0xFFFFFFFFull);
 }
 

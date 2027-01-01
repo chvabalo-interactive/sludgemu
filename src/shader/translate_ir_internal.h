@@ -244,6 +244,7 @@ struct IrTranslator {
     // A branchless typed buffer load's arm (emit_branchless_load): the condition under which the arm's view
     // is the slot's (the null view's elsewhere), and the destination writes it makes, held back.
     IrVal view_cond;
+    IrVal lookup_index; // index selected across exclusive flat paths, only during their formatted load
     bool capturing;
     u32 capture_count;
     u32 capture_reg[TI_MAX_CAPTURE];
@@ -593,6 +594,8 @@ bool ti_emit_view_region(IrTranslator& x, u32 first, u32 block_end, u32* next);
 // SHADER_SHADOW_ELEMENT_SHIFT): false (nothing emitted) if `first` doesn't start one; else `*next` is the
 // instruction after the run.
 bool ti_emit_element_region(IrTranslator& x, u32 first, u32 block_end, u32* next);
+// Heap slot of a formatted lookup eligible for a flat read frontier, or IR_NONE.
+IrVal ti_lookup_slot(IrTranslator& x, const RdnaInst& in);
 // What the memory instructions need from the prologue (called at its end): the constant data in the code
 // that loads read at run-time offsets, as local arrays. Leaves t.tags undefined. translate_ir_memory.cpp
 void ti_memory_prologue(IrTranslator& x);

@@ -5074,6 +5074,84 @@ static void prune_masked_values(IrModule* m) {
     }
 }
 
+// Scalar control often observes an elected lane's word only through a
+// bit test. OR distributes over a uniform mask, so vote on that predicate
+// instead of communicating 32 bits and rebuilding the predicate afterwards.
+// Match only adjacent live instructions: no change of wave participation,
+// and the mask must already be available at the old reduction. Both senses
+// of the test can share one vote. Any escaping data use keeps the word.
+static void project_wave_tests(IrModule* m, const Array<u8>& uses) {
+    auto constant = [&](IrVal v, u32 k) { return is_const(m, v) && const_bits(m, v) == k; };
+    for (IrBlock b = 0; b < m->blocks.count; ++b) {
+        const auto& body = m->blocks[b].body;
+        for (u32 j = 0; j < body.count; ++j) {
+            Inst& r = m->insts[body[j]];
+            if (!(r.flags & INST_LIVE) || r.opcode != IR_OP_DXOP || r.aux != DXOP_WaveActiveBit ||
+                r.overload != IR_I32 || uses[r.value] != 1 || !constant(m->operands[r.args + 2], 1))
+                continue;
+            u32 next = j + 1;
+            auto take = [&]() -> Inst* {
+                while (next < body.count) {
+                    Inst& i = m->insts[body[next++]];
+                    if (i.flags & INST_LIVE)
+                        return &i;
+                }
+                return nullptr;
+            };
+            Inst* a = take();
+            if (!a || a->opcode != IR_OP_BINOP || a->sub != IR_AND || uses[a->value] > 2)
+                continue;
+            IrVal* args = m->operands.data + a->args;
+            if (args[0] != r.value && args[1] != r.value)
+                continue;
+            IrVal mask = args[args[0] == r.value];
+            const Inst* rev = def_of(m, mask);
+            if (!is_const(m, mask) && !(rev && rev->opcode == IR_OP_DXOP && rev->aux == DXOP_Bfrev &&
+                                        is_const(m, m->operands[rev->args + 1])))
+                continue;
+            auto test = [&](Inst* i) {
+                return i && i->opcode == IR_OP_ICMP && (i->sub == IR_ICMP_EQ || i->sub == IR_ICMP_NE) &&
+                       m->operands[i->args] == a->value && constant(m->operands[i->args + 1], 0);
+            };
+            Inst* z = take();
+            Inst* inv = uses[a->value] == 2 ? take() : nullptr;
+            if (!test(z) || (uses[a->value] == 2 && (!test(inv) || inv->sub == z->sub)))
+                continue;
+
+            u32 vote = z->sub == IR_ICMP_NE ? DXOP_WaveAnyTrue : DXOP_WaveAllTrue;
+            r.opcode = IR_OP_BINOP;
+            r.sub = IR_AND;
+            r.aux = 0;
+            r.overload = IR_VOID;
+            r.arg_count = 2;
+            m->operands[r.args] = m->operands[r.args + 1];
+            m->operands[r.args + 1] = mask;
+            a->opcode = IR_OP_ICMP;
+            a->sub = z->sub;
+            m->values[a->value].type = a->type = IR_I1;
+            args[0] = r.value;
+            args[1] = m->operands[z->args + 1];
+            z->opcode = IR_OP_DXOP;
+            z->sub = 0;
+            z->aux = vote;
+            m->operands[z->args] = ir_const_i32(m, vote);
+            m->operands[z->args + 1] = a->value;
+            if (inv) {
+                inv->opcode = IR_OP_BINOP;
+                inv->sub = IR_XOR;
+                m->operands[inv->args] = z->value;
+                m->operands[inv->args + 1] = ir_const_bool(m, true);
+            }
+            // The new constants may not have been live before projection.
+            if (m->remap.count < m->values.count)
+                m->remap.resize_zeroed(m->values.count);
+            m->remap[m->operands[z->args]] = 1;
+            if (inv)
+                m->remap[m->operands[inv->args + 1]] = 1;
+        }
+    }
+}
+
 // Dead code removal and the final layout in one go: marks what side effects and terminators need
 // (resolving operands on the way), then keeps only marked instructions, drops removed blocks and
 // renumbers values densely: referenced constants and undefs first (in creation order), then instruction
@@ -5082,6 +5160,11 @@ static void sweep_and_compact(IrModule* m) {
     Array<u32>& map = m->remap; // old value id -> new; first a "referenced" flag for non-instructions
     map.clear();
     map.resize_zeroed(m->values.count);
+    Array<u8>& uses = m->marks;
+    uses.clear();
+    if (m->full_wave_votes)
+        uses.resize_zeroed(m->values.count);
+    bool has_word_vote = false;
     Array<u32>& work = m->work;
     work.clear();
     for (u32 b = 0; b < m->blocks.count; b++) {
@@ -5106,12 +5189,18 @@ static void sweep_and_compact(IrModule* m) {
                 continue;
             }
             Inst& def = m->insts[value_def(val)];
+            if (m->full_wave_votes && uses[v] < 3)
+                ++uses[v];
             if (!(def.flags & INST_LIVE)) {
+                has_word_vote |= def.opcode == IR_OP_DXOP && def.aux == DXOP_WaveActiveBit;
                 def.flags |= INST_LIVE;
                 work.push(value_def(val));
             }
         }
     }
+
+    if (has_word_vote && m->full_wave_votes)
+        project_wave_tests(m, uses);
 
     // Compact the referenced constants and undefs in place, in creation order. The mark already
     // distinguishes them from instructions. After this only their old IDs (in map) are needed.

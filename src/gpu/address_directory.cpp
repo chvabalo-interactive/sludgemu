@@ -44,6 +44,8 @@ static_assert(SHADER_MISS_RECORD_BYTES <= REPORT_SLOT_BYTES, "a copy of the miss
 static_assert(SHADER_MISS_RECORD_BYTES <= SHADER_EAGER_OFFSET, "the miss record ends before the eager units' part");
 // Translated programs bound heap slots to view 0 of the directory, the null view (SHADER_HEAP_NULL_SLOT).
 static_assert(GPU_DIRECTORY_VIEW_BASE == SHADER_HEAP_NULL_SLOT, "the heap's null slot is directory view 0");
+static constexpr u32 FIRST_BUFFER_VIEW = SHADER_NULL_RAW_UAV + 1 - GPU_DIRECTORY_VIEW_BASE;
+static_assert(FIRST_BUFFER_VIEW < GPU_DIRECTORY_FIRST_STRUCTURE_VIEW);
 static_assert(GPU_DIRECTORY_VIEWS <= SHADER_DIRECTORY_DESCRIPTORS,
               "the descriptor shadow's entry names no view");
 
@@ -201,7 +203,7 @@ void gpu_directory_init() {
     for (u32 e = 0; e < SHADER_RT_TABLE_ENTRIES; e++)
         g_dir.header[SHADER_RT_TABLE_OFFSET / 4 + e * 2 + 1] = SHADER_RT_EMPTY_VIEW;
     g_dir.views[0].used = true;
-    g_dir.views_high = 1;
+    g_dir.views_high = FIRST_BUFFER_VIEW;
     g_dir.block_count = 1; // block 0: zeros
     g_dir.header[0] = GPU_DIRECTORY_VIEW_BASE;
     g_dir.header_dirty = true;
@@ -247,6 +249,20 @@ u32 gpu_directory_heap_size() {
 }
 
 void gpu_directory_add_heap(ID3D12DescriptorHeap* heap) {
+    u32 stride = gpu_device()->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    u64 base = heap->GetCPUDescriptorHandleForHeapStart().ptr;
+    auto null_uav = [&](u32 slot, DXGI_FORMAT format) {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC view = {};
+        view.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        view.Format = format;
+        view.Buffer.NumElements = 1;
+        if (format == DXGI_FORMAT_R32_TYPELESS)
+            view.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+        gpu_device()->CreateUnorderedAccessView(nullptr, nullptr, &view, {base + (u64)slot * stride});
+    };
+    null_uav(SHADER_NULL_FLOAT_UAV, DXGI_FORMAT_R32G32B32A32_FLOAT);
+    null_uav(SHADER_NULL_UINT_UAV, DXGI_FORMAT_R32G32B32A32_UINT);
+    null_uav(SHADER_NULL_RAW_UAV, DXGI_FORMAT_R32_TYPELESS);
     if (gpu_read_views())
         write_null_view(heap, SHADER_READ_VIEW_OFFSET + SHADER_HEAP_NULL_SLOT);
     if (!g_dir.directory) {
@@ -259,14 +275,16 @@ void gpu_directory_add_heap(ID3D12DescriptorHeap* heap) {
     if (g_dir.heap_count < MAX_HEAPS) {
         g_dir.heaps[g_dir.heap_count++] = heap;
         // Every slot ever used: free slots keep their last view, which work submitted before may still read.
-        for (u32 i = 0; i < g_dir.views_high; i++)
+        copy_view(heap, 0);
+        for (u32 i = FIRST_BUFFER_VIEW; i < g_dir.views_high; i++)
             copy_view(heap, i);
         for (u32 v = GPU_DIRECTORY_FIRST_STRUCTURE_VIEW; v <= SHADER_RT_EMPTY_VIEW && g_dir.structure_views; v++)
             copy_view(heap, v);
     } else {
         // Its view slots get null views: an unwritten descriptor isn't safe to read through.
         u64 at = heap->GetCPUDescriptorHandleForHeapStart().ptr + (u64)GPU_DIRECTORY_VIEW_BASE * g_dir.stride;
-        for (u32 i = 0; i < GPU_DIRECTORY_VIEWS; i++)
+        copy_view(heap, 0);
+        for (u32 i = FIRST_BUFFER_VIEW; i < GPU_DIRECTORY_VIEWS; i++)
             gpu_device()->CopyDescriptorsSimple(1, {at + (u64)i * g_dir.stride}, {g_dir.views_cpu},
                                                 D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         LOG_E("gpu",
@@ -293,7 +311,7 @@ static u32 view_of(ID3D12Resource* buffer, u32 part) {
     if (last.buffer == buffer && last.part == part)
         return g_dir.last_view;
     u32 free_slot = 0;
-    for (u32 i = 1; i < g_dir.views_high; i++) {
+    for (u32 i = FIRST_BUFFER_VIEW; i < g_dir.views_high; i++) {
         const View& v = g_dir.views[i];
         if (v.buffer == buffer && v.part == part)
             return g_dir.last_view = i;

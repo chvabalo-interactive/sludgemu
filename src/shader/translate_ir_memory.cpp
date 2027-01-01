@@ -156,18 +156,10 @@ static IrVal descriptor_slot(IrTranslator& x, u32 reg) {
     return ti_heap_slot(x, address);
 }
 
-// The slot of the heap descriptor in `reg` to view: the null slot where the access isn't to happen.
-static IrVal viewed_slot(IrTranslator& x, u32 reg) {
-    IrVal slot = descriptor_slot(x, reg);
-    if (x.view_cond != IR_NONE)
-        slot = x.sel(x.view_cond, slot, x.k(SHADER_HEAP_NULL_SLOT));
-    return slot;
-}
-
 // The desktop view of the heap descriptor in `reg` (translated code holds its heap byte address; its slot
 // is bounded, see ti_heap_slot). Descriptors are in scalar registers: uniform indices.
 static IrVal heap_view(IrTranslator& x, u32 reg, const DxilResource& shape) {
-    return ti_heap_handle(x, viewed_slot(x, reg), shape, false);
+    return ti_heap_handle(x, descriptor_slot(x, reg), shape, false);
 }
 
 // The view scalar loads read the heap buffer descriptor in `reg` through: its read-only one where slots have
@@ -176,7 +168,7 @@ static IrVal heap_view(IrTranslator& x, u32 reg, const DxilResource& shape) {
 static IrVal scalar_load_view(IrTranslator& x, u32 reg) {
     if (!scalar_read_views(x.t))
         return heap_view(x, reg, raw_shape(true));
-    return ti_heap_handle(x, viewed_slot(x, reg), raw_shape(false), false, SHADER_READ_VIEW_OFFSET);
+    return ti_heap_handle(x, descriptor_slot(x, reg), raw_shape(false), false, SHADER_READ_VIEW_OFFSET);
 }
 
 // One aligned shadow read for the kind and guest address (and count for indexed
@@ -570,6 +562,16 @@ static bool element_access(const Translator& t, const RdnaInst& in, u32* reg) {
     return true;
 }
 
+IrVal ti_lookup_slot(IrTranslator& x, const RdnaInst& in) {
+    u32 reg;
+    // The address and preserved destination must be ordinary lane data, not
+    // shadow addresses whose representation is particular to their path.
+    if (!element_access(x.t, in, &reg) || heap_loaded(x.t.tags.vgpr[in.src[0].reg & 255]) ||
+        heap_loaded(x.t.tags.vgpr[in.dst[0].reg & 255]))
+        return IR_NONE;
+    return descriptor_slot(x, reg);
+}
+
 // Whether `in`, with t.tags the state before it, continues a run through the descriptor in `reg`, whose
 // registers the run has written so far by bit from `reg` (`written`).
 typedef bool RunContinues(const Translator& t, const RdnaInst& in, u32 reg, u32 written);
@@ -681,8 +683,14 @@ static void emit_element_run(IrTranslator& x, u32 reg, u32 first, u32 end) {
         emit_branchless_load(x, first, element);
         return;
     }
-    // The arms annotate one handle, made where it dominates them (ir_optimize merges theirs into it).
-    x.dx(DXOP_CreateHandleFromHeap, IR_VOID, descriptor_slot(x, reg), x.kbool(false), x.kbool(false));
+    // Share the validity check across speculative arms; their null UAVs
+    // require different shapes. Otherwise one handle dominates all arms.
+    IrVal slot = descriptor_slot(x, reg);
+    IrVal pred = ir_write_predicate(x.m);
+    if (buffers && pred)
+        x.land(pred, x.ne(slot, x.k(SHADER_HEAP_NULL_SLOT)));
+    else
+        x.dx(DXOP_CreateHandleFromHeap, IR_VOID, slot, x.kbool(false), x.kbool(false));
     // Arms: float, integer, and for typed buffers 3-channel floats (SHADOW_ELEMENT_FLOAT3).
     IrVar tail[4];
     const bool share = t.info->stage == SHADER_COMPUTE && !x.flat && !x.view_forced && !x.single_store_eager_tail &&
@@ -2321,7 +2329,7 @@ static bool emit_buffer(IrTranslator& x, const RdnaInst& in) {
     }
     u32 vaddr = in.src[0].reg;
     u32 voffset_reg = vaddr + (in.mem.idxen ? 1 : 0);
-    IrVal index = in.mem.idxen ? ti_vgpr_data(x, vaddr) : x.k(0);
+    IrVal index = x.lookup_index ? x.lookup_index : in.mem.idxen ? ti_vgpr_data(x, vaddr) : x.k(0);
     IrVal voffset = in.mem.offen ? ti_vgpr_data(x, voffset_reg) : x.k(0);
 
     if (tag_kind(hi) == TAG_ROOT_HI) {

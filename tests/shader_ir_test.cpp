@@ -2767,6 +2767,32 @@ static void test_exact_short_loop_folding() {
     }
 }
 
+static void test_wave_bit_demand() {
+    enum { ANY, ALL, BOTH, ESCAPE, VARYING, HELPERS, XOR_WORD };
+    IrModule* m = g_m;
+    for (u32 mode = ANY; mode <= XOR_WORD; ++mode) {
+        begin(m);
+        ir_set_full_wave_votes(m, mode != HELPERS);
+        IrArray out = ir_array(m, IR_ARRAY_LOCAL, 2);
+        IrVal x = thread_id(m, 0);
+        IrVal mask = mode == VARYING ? thread_id(m, 1) : i32c(0x80000002u);
+        IrVal args[] = {x, ir_const_i8(m, mode == XOR_WORD ? 2 : 1)};
+        IrVal word = ir_dxop(m, DXOP_WaveActiveBit, IR_I32, args, 2);
+        IrVal bits = ir_binop(m, IR_AND, word, mask);
+        IrVal p = ir_icmp(m, mode == ALL ? IR_ICMP_EQ : IR_ICMP_NE, bits, i32c(0));
+        IrVal q = mode == BOTH ? ir_icmp(m, IR_ICMP_EQ, bits, i32c(0)) : IR_NONE;
+        ir_store(m, out, i32c(0), ir_select(m, p, x, i32c(3)));
+        if (q || mode == ESCAPE)
+            ir_store(m, out, i32c(1), q ? ir_select(m, q, i32c(5), x) : bits);
+        ir_ret(m);
+        ir_optimize(m);
+        CHECK(verifies(m));
+        CHECK((block_of(m, IR_OP_DXOP, DXOP_WaveActiveBit) != IR_NO_BLOCK) == (mode >= ESCAPE));
+        CHECK((block_of(m, IR_OP_DXOP, DXOP_WaveAnyTrue) != IR_NO_BLOCK) == (mode == ANY || mode == BOTH));
+        CHECK((block_of(m, IR_OP_DXOP, DXOP_WaveAllTrue) != IR_NO_BLOCK) == (mode == ALL));
+    }
+}
+
 static void test_first_lane_broadcast() {
     enum { SIMPLE, MASKED, WIDE, HELPERS, FENCE, BRANCH, OTHER_OP, NONZERO };
     IrModule* m = g_m;
@@ -3063,6 +3089,7 @@ void test_shader_ir() {
     test_loop_pressure();
     test_loop_invariants();
     test_exact_short_loop_folding();
+    test_wave_bit_demand();
     test_first_lane_broadcast();
     test_exact_wave_skip_folding();
     test_pool_release();
