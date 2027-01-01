@@ -2167,9 +2167,14 @@ static u32 f32_props(const IrModule* m, IrVal v, u32 depth) {
             u32 p0 = f32_props(m, a0, depth - 1), p1 = f32_props(m, a1, depth - 1);
             if ((p0 & k_pos_fin) == k_pos_fin &&
                 (p1 & (IR_F32_NONNEG | IR_F32_NEVER_NAN)) == (IR_F32_NONNEG | IR_F32_NEVER_NAN)) {
-                u32 r = IR_F32_NONNEG | IR_F32_NEVER_NEG_ZERO | IR_F32_NEVER_NAN;
-                if (p1 & IR_F32_NEVER_ZERO)
-                    r |= IR_F32_NEVER_INF;
+                u32 r = IR_F32_NONNEG | IR_F32_NEVER_NEG_ZERO;
+                // Nonzero as raw bits does not rule out a flushed subnormal. In particular,
+                // +subnormal / +0 can be 0/0. Nonzero converted integers and normal constants
+                // remain nonzero under either denormal mode.
+                if (is_int_to_f32(m, a0) || (is_const(m, a0) && const_bits(m, a0) >= 0x00800000u))
+                    r |= IR_F32_NEVER_NAN;
+                // A finite positive numerator divided by a nonzero denominator may still
+                // overflow: FLT_MAX / 0.25 is +infinity. Do not infer NEVER_INF from sign.
                 if (is_const(m, a0) && ((u32)const_bits(m, a0) & 0x7FFFFFFFu) >= 0x3F800000u &&
                     is_int_to_f32(m, a1))
                     r |= IR_F32_NEVER_ZERO;

@@ -2022,6 +2022,17 @@ static void test_cfg_cleanup() {
     CHECK((ir_f32_props(m, pos_f) &
            (IR_F32_NEVER_NAN | IR_F32_NEVER_INF | IR_F32_NONNEG | IR_F32_NEVER_ZERO)) ==
           (IR_F32_NEVER_NAN | IR_F32_NEVER_INF | IR_F32_NONNEG | IR_F32_NEVER_ZERO));
+    // A nonzero finite denominator is not a bound on the magnitude of the result.
+    // tid=0: FLT_MAX / 0.25 overflows; multiplying this infinity by 0 must still allow NaN.
+    IrVal denom_args[] = {uf, ir_const_f32(m, 0x3e800000u)};
+    IrVal denom = ir_dxop(m, DXOP_FMax, IR_F32, denom_args, 2);
+    IrVal quotient = ir_binop(m, IR_FDIV, ir_const_f32(m, 0x7f7fffffu), denom);
+    CHECK(!(ir_f32_props(m, quotient) & IR_F32_NEVER_INF));
+    IrVal prod = ir_binop(m, IR_FMUL, quotient, uf);
+    CHECK(!(ir_f32_props(m, prod) & IR_F32_NEVER_NAN));
+    // With DAZ, a positive binary32 subnormal divided by 0 is 0/0.
+    IrVal tiny_quotient = ir_binop(m, IR_FDIV, ir_const_f32(m, 1u), uf);
+    CHECK(!(ir_f32_props(m, tiny_quotient) & IR_F32_NEVER_NAN));
     IrVal abs_uf_bits = ir_binop(m, IR_AND, ir_cast(m, IR_BITCAST, IR_I32, uf), i32c(0x7FFFFFFFu));
     CHECK(ir_icmp(m, IR_ICMP_UGT, abs_uf_bits, i32c(0x7F800000u)) == ir_const_bool(m, false));
     ir_ret(m);
