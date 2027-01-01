@@ -282,6 +282,17 @@ export function SettingsPage({
                 </SelectContent>
               </Select>
             )}</UserRow>
+            <UserRow label="Surface style" description="Classic uses dark surfaces with colored accents. Tinted colors the entire interface.">{(control) => (
+              <Select value={appearance.style} disabled={appearance.phase !== "ready"} onValueChange={(value) => {
+                if (value === "classic" || value === "tinted") void appearance.chooseStyle(value);
+              }}>
+                <SelectTrigger {...control} aria-label="Surface style" aria-busy={appearance.phase !== "ready"}><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="classic">Classic</SelectItem>
+                  <SelectItem value="tinted">Tinted</SelectItem>
+                </SelectContent>
+              </Select>
+            )}</UserRow>
             <UserRow label="Navigation layout" description="Changes immediately, without saving game settings.">{(control) => (
               <Select value={navigationLayout} onValueChange={(value) => {
                 if (value === "sidebar" || value === "top") onNavigationLayoutChange(value);

@@ -6,11 +6,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 const DEFAULT: &str = "midnight";
-const THEMES: [&str; 4] = [DEFAULT, "xbox-carbon", "molten", "arctic"];
+const THEMES: [&str; 10] = [DEFAULT, "xbox-carbon", "molten", "arctic", "crimson",
+    "midnight-tinted", "xbox-carbon-tinted", "molten-tinted", "arctic-tinted", "crimson-tinted"];
 const FILE_NAME: &str = "appearance-theme";
-// Longest valid ID is eleven bytes; also allow one text-file line ending.
+// Longest valid ID is eighteen bytes; also allow one text-file line ending.
 // Match src/gpu/appearance_theme.cpp and do not read arbitrarily large files.
-const READ_LIMIT: u64 = 16;
+const READ_LIMIT: u64 = 32;
 static WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 fn path() -> Option<PathBuf> {
@@ -65,11 +66,13 @@ mod tests {
             save_to(&path, theme).unwrap();
             assert_eq!(fs::read(&path).unwrap(), theme.as_bytes());
             assert_eq!(read_from(&path), theme);
+            fs::write(&path, format!("{theme}\r\n")).unwrap();
+            assert_eq!(read_from(&path), theme);
         }
         // Reject unrecognized API inputs rather than silently persisting a fallback.
         for invalid in ["", "Arctic", "arctic\n", " arctic", "../settings.ini"] {
             assert!(save_to(&path, invalid).is_err());
-            assert_eq!(read_from(&path), "arctic");
+            assert_eq!(read_from(&path), "crimson-tinted");
         }
         fs::write(&path, b"xbox-carbon\r\n").unwrap();
         assert_eq!(read_from(&path), "xbox-carbon");

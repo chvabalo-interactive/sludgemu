@@ -18,6 +18,18 @@ constexpr AppearanceTheme parse_theme(std::string_view text) {
         return AppearanceTheme::Molten;
     if (text == "arctic")
         return AppearanceTheme::Arctic;
+    if (text == "crimson")
+        return AppearanceTheme::Crimson;
+    if (text == "midnight-tinted")
+        return AppearanceTheme::MidnightTinted;
+    if (text == "xbox-carbon-tinted")
+        return AppearanceTheme::XboxCarbonTinted;
+    if (text == "molten-tinted")
+        return AppearanceTheme::MoltenTinted;
+    if (text == "arctic-tinted")
+        return AppearanceTheme::ArcticTinted;
+    if (text == "crimson-tinted")
+        return AppearanceTheme::CrimsonTinted;
     return AppearanceTheme::Midnight;
 }
 } // namespace
@@ -36,7 +48,9 @@ AppearanceTheme appearance_theme_load() {
                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE)
         return AppearanceTheme::Midnight;
-    char bytes[16];
+    // Longest ID is 18 bytes; allow one LF or CRLF and reject oversized files.
+    // Keep the bound identical to the launcher reader.
+    char bytes[32];
     DWORD read = 0;
     const bool ok = ReadFile(file, bytes, sizeof(bytes), &read, nullptr) != FALSE;
     CloseHandle(file);

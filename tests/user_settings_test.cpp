@@ -85,7 +85,14 @@ int main() {
     using Theme = AppearanceTheme;
     CHECK(appearance_theme_load() == Theme::Midnight);
     for (const auto& test : {std::pair{"midnight", Theme::Midnight}, {"xbox-carbon", Theme::XboxCarbon},
-                             {"molten", Theme::Molten}, {"arctic", Theme::Arctic}, {"arctic\n", Theme::Arctic},
+                             {"molten", Theme::Molten}, {"arctic", Theme::Arctic}, {"crimson", Theme::Crimson},
+                             {"crimson\r\n", Theme::Crimson}, {"Crimson", Theme::Midnight},
+                             {"midnight-tinted", Theme::MidnightTinted}, {"midnight-tinted\r\n", Theme::MidnightTinted},
+                             {"xbox-carbon-tinted", Theme::XboxCarbonTinted}, {"xbox-carbon-tinted\r\n", Theme::XboxCarbonTinted},
+                             {"molten-tinted", Theme::MoltenTinted}, {"molten-tinted\r\n", Theme::MoltenTinted},
+                             {"arctic-tinted", Theme::ArcticTinted}, {"arctic-tinted\r\n", Theme::ArcticTinted},
+                             {"crimson-tinted", Theme::CrimsonTinted}, {"crimson-tinted\r\n", Theme::CrimsonTinted},
+                             {"crimson-tinted\n\n", Theme::Midnight}, {"xbox-carbon-tinted!", Theme::Midnight}, {"arctic\n", Theme::Arctic},
                              {"xbox-carbon\r\n", Theme::XboxCarbon}, {"Arctic", Theme::Midnight},
                              {"arctic\n\n", Theme::Midnight}, {"arctic\r", Theme::Midnight},
                              {"molten012345678901234567890123456789", Theme::Midnight}}) {
