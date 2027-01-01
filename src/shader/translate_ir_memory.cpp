@@ -3367,22 +3367,6 @@ static bool lds_aligned_pair(IrTranslator& x, IrVal addr, u32 off0, u32 off1) {
            off1 == off0 + 1 && ir_known_aligned(x.m, addr, 3);
 }
 
-static void lds_load_pair(IrTranslator& x, IrVal index, IrVal out[2]) {
-    IrVal fits = lds_fits(x, index, 2);
-    bool always = known(x, fits, true);
-    if (known(x, fits, false)) {
-        out[0] = out[1] = x.k(0);
-        return;
-    }
-    for (u32 i = 0; i < 2; ++i) {
-        IrVal at = x.add(index, x.k(i));
-        if (!always)
-            at = x.sel(fits, at, x.k(0));
-        IrVal v = ir_load(x.m, x.lds, at);
-        out[i] = always ? v : x.sel(fits, v, x.k(0));
-    }
-}
-
 // Opens the guard of a write (or atomic) of `dwords` dwords at dword `index`: the lanes of EXEC whose access
 // is in range (begin_exec_guard). Returns whether one was opened.
 static bool begin_lds_guard(IrTranslator& x, IrVal index, u32 dwords) {
@@ -3573,7 +3557,7 @@ static bool emit_lds(IrTranslator& x, const RdnaInst& in) {
         u32 n = b64 ? 2 : 1;
         IrVal r[4];
         if (in.op == OP_DS_READ2_B32 && lds_aligned_pair(x, addr, off0, off1))
-            lds_load_pair(x, lds_index(x, addr, off0 * unit), r);
+            lds_load(x, lds_index(x, addr, off0 * unit), 2, r);
         else {
             lds_load(x, lds_index(x, addr, off0 * unit), n, r);
             lds_load(x, lds_index(x, addr, off1 * unit), n, r + n);
