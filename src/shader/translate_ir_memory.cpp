@@ -149,6 +149,8 @@ static DxilResource raw_shape(bool read_write) {
 // The slot of the resource descriptor in `reg`. An image with its number format set to UNORM has a view of
 // its own in the slot after (see descriptor_edit).
 static IrVal descriptor_slot(IrTranslator& x, u32 reg) {
+    if (x.lookup_slot != IR_NONE)
+        return x.lookup_slot; // same slot for the view, format and raw bias
     IrVal address = ti_sgpr(x, reg);
     Tag dword1 = sgpr_tag(x.t, reg + 1);
     if (heap_loaded(dword1) && tag_payload(dword1) & HEAP_EDITED)

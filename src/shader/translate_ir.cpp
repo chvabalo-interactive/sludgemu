@@ -891,12 +891,18 @@ IrVal ti_heap_handle(IrTranslator& x, IrVal index, const DxilResource& shape, bo
     if ((pred || x.view_cond) && shape.resource_class == DXIL_CLASS_UAV &&
         (shape.kind == DXIL_KIND_RAW_BUFFER || shape.kind == DXIL_KIND_TYPED_BUFFER)) {
         // Speculative loads must not view a raw null SRV as a typed UAV.
-        // Combine the PC and format guards before selecting the descriptor.
+        // Select a compatible resource before applying per-site reachability.
         u32 null_slot = shape.kind == DXIL_KIND_RAW_BUFFER      ? SHADER_NULL_RAW_UAV
                         : shape.component_type == DXIL_COMP_F32 ? SHADER_NULL_FLOAT_UAV
                                                                 : SHADER_NULL_UINT_UAV;
-        IrVal active = pred && x.view_cond ? x.land(pred, x.view_cond) : pred ? pred : x.view_cond;
-        index = x.sel(x.land(active, x.ne(index, x.k(SHADER_HEAP_NULL_SLOT))), index, x.k(null_slot));
+        // A slot's format and validity often dominate many PC predicates.
+        // Neither selection dereferences the heap.
+        IrVal valid = x.ne(index, x.k(SHADER_HEAP_NULL_SLOT));
+        if (x.view_cond)
+            valid = x.land(x.view_cond, valid);
+        index = x.sel(valid, index, x.k(null_slot));
+        if (pred)
+            index = x.sel(pred, index, x.k(null_slot));
     } else if (pred != IR_NONE) {
         index = x.sel(pred, index, x.k(SHADER_HEAP_NULL_SLOT));
     }
@@ -2894,12 +2900,13 @@ static void finish_lookups(IrTranslator& x, const u32* rpo, FlatBlock* f, FlatRe
         FlatLookup& head = pending[j];
         if (!head.live)
             continue;
-        IrVal active = head.live, index = head.index, old = head.old;
+        IrVal active = head.live, slot = head.slot, index = head.index, old = head.old;
         u32 members = 1;
         for (u32 k = j + 1; k < count; ++k) {
             const FlatLookup& other = pending[k];
-            if (!head.slot || other.slot != head.slot || !other.live)
+            if (!head.slot || !other.slot || !other.live)
                 continue;
+            slot = x.sel(other.live, other.slot, slot);
             index = x.sel(other.live, other.index, index);
             old = x.sel(other.live, other.old, old);
             active = x.lor(active, other.live);
@@ -2912,8 +2919,9 @@ static void finish_lookups(IrTranslator& x, const u32* rpo, FlatBlock* f, FlatRe
         // cannot share them and *each* sibling reads the real view on the
         // union predicate instead of only the selected sibling doing so.
         // Eligible single FORMAT_X loads are branchless (`element_access`,
-        // `emit_element_run`); their slot, selected index and active guard
-        // match, so their three underlying memory accesses number together.
+        // `emit_element_run`); multiplex their bounded descriptor slots along
+        // with index and old destination so their format, raw bias, compatible
+        // null view and active guard match across the sibling emissions.
         auto restore = [&](u32 b, u32 row, u32 stop) {
             start_body(x, b);
             for (u32 n = p.blocks[b].first; n < stop; ++n)
@@ -2922,7 +2930,7 @@ static void finish_lookups(IrTranslator& x, const u32* rpo, FlatBlock* f, FlatRe
                 ir_var_write(x.m, run.regs[n].var, run.regs[n].values[row]);
         };
         auto member = [&](u32 k) {
-            return pending[k].live && (k == j || (head.slot && pending[k].slot == head.slot));
+            return pending[k].live && (k == j || (head.slot && pending[k].slot));
         };
         for (u32 k = j; k < count && !x.t.failed; ++k) {
             if (!member(k))
@@ -2932,10 +2940,12 @@ static void finish_lookups(IrTranslator& x, const u32* rpo, FlatBlock* f, FlatRe
             restore(b, row, a);
             ir_begin_writes(x.m, active);
             if (head.slot) {
+                x.lookup_slot = slot;
                 x.lookup_index = index;
                 ir_var_write(x.m, x.vgpr_var[p.insts[a].dst[0].reg][0], old);
             }
             emit_range(x, a, a + 1);
+            x.lookup_slot = IR_NONE;
             x.lookup_index = IR_NONE;
             if (members == 1) {
                 // No sibling to share this load: keep the original suspension path.

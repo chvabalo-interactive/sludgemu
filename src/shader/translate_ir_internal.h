@@ -244,6 +244,7 @@ struct IrTranslator {
     // A branchless typed buffer load's arm (emit_branchless_load): the condition under which the arm's view
     // is the slot's (the null view's elsewhere), and the destination writes it makes, held back.
     IrVal view_cond;
+    IrVal lookup_slot; // bounded active-arm descriptor slot across exclusive indexed lookups
     IrVal lookup_index; // index selected across exclusive flat paths, only during their formatted load
     bool capturing;
     u32 capture_count;
