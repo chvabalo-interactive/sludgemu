@@ -2038,6 +2038,56 @@ static void test_cfg_cleanup() {
     ir_ret(m);
 }
 
+// The select that settles which zero a maximum gives goes where no use can tell, and stays where one can.
+static void test_zero_signs() {
+    IrModule* m = g_m;
+    enum { COMPARED, LEGACY_FACTOR, ADDED_TO_ONE, STORED, DIVISOR, FACTOR, USES };
+    for (u32 use = 0; use < USES; use++) {
+        ir_reset(m);
+        IrBlock entry = ir_block(m);
+        ir_seal(m, entry);
+        ir_set_block(m, entry);
+        IrArray lds = ir_array(m, IR_ARRAY_GROUPSHARED, 4);
+        IrVal zero = ir_const_f32(m, 0), one = ir_const_f32(m, 0x3F800000u);
+        IrVal bits[3], f[3];
+        for (u32 i = 0; i < 3; i++) {
+            bits[i] = ir_load(m, lds, ir_const_i32(m, i));
+            f[i] = ir_cast(m, IR_BITCAST, IR_F32, bits[i]);
+        }
+        IrVal either =
+            ir_binop(m, IR_AND, ir_binop(m, IR_OR, bits[0], bits[1]), ir_const_i32(m, 0x7FFFFFFFu));
+        IrVal both = ir_cast(m, IR_BITCAST, IR_F32, ir_binop(m, IR_AND, bits[0], bits[1]));
+        IrVal max = ir_select(m, ir_icmp(m, IR_ICMP_EQ, either, ir_const_i32(m, 0)), both,
+                              ir_dxop(m, DXOP_FMax, IR_F32, f, 2));
+        IrVal product = ir_binop(m, IR_FMUL, max, f[2]), r = max;
+        if (use == COMPARED)
+            r = ir_select(m, ir_fcmp(m, IR_FCMP_OLT, max, one), one, f[2]);
+        else if (use == LEGACY_FACTOR)
+            r = ir_select(
+                m,
+                ir_binop(m, IR_OR, ir_fcmp(m, IR_FCMP_OEQ, max, zero), ir_fcmp(m, IR_FCMP_OEQ, f[2], zero)),
+                zero, product);
+        else if (use == ADDED_TO_ONE)
+            r = ir_binop(m, IR_FADD, max, one);
+        else if (use == DIVISOR)
+            r = ir_binop(m, IR_FDIV, one, max);
+        else if (use == FACTOR)
+            r = product;
+        ir_store(m, lds, ir_const_i32(m, 3), ir_cast(m, IR_BITCAST, IR_I32, r));
+        ir_ret(m);
+        ir_optimize(m);
+        CHECK(!ir_error(m));
+        bool settled = false;
+        for (IrBlock b = 0; b < ir_block_count(m); b++) {
+            for (u32 i = 0; i < ir_inst_count(m, b); i++) {
+                IrInstView in = ir_inst(m, b, i);
+                settled |= in.opcode == IR_OP_ICMP;
+            }
+        }
+        CHECK(settled == (use >= STORED));
+    }
+}
+
 static void test_random_programs() {
     IrModule* m = g_m;
     Rng r = {0x5EED1234ABCDull};
@@ -3120,6 +3170,7 @@ void test_shader_ir() {
     test_masked_phi();
     test_masked_back_edge();
     test_float_choice_bits();
+    test_zero_signs();
     test_random_programs();
     test_late_switch();
     test_cfg_cleanup();

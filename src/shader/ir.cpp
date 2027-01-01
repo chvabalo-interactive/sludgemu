@@ -5123,6 +5123,155 @@ static void prune_masked_values(IrModule* m) {
     }
 }
 
+// The console orders -0 below +0 in a minimum or maximum, where the desktop's may give either zero: the
+// translator follows each with a select that settles the sign (min_max). Whether `in` is one: where its
+// condition holds, both arms are zeros.
+static bool settles_zero_sign(const IrModule* m, const Inst& in) {
+    if (in.opcode != IR_OP_SELECT || in.type != IR_F32)
+        return false;
+    auto arg = [&](const Inst* i, u32 a) { return resolve(m, m->operands[i->args + a]); };
+    auto zero = [&](IrVal v) { return is_const(m, v) && !(const_bits(m, v) & 0x7FFFFFFF); };
+    auto bits_of = [&](IrVal f) { // the register a float was made from, or the float itself
+        const Inst* d = def_of(m, f);
+        return d && d->opcode == IR_OP_CAST && d->sub == IR_BITCAST ? arg(d, 0) : f;
+    };
+    auto binop = [&](IrVal v, u32 sub) -> const Inst* {
+        const Inst* d = def_of(m, v);
+        return d && d->opcode == IR_OP_BINOP && d->sub == sub ? d : nullptr;
+    };
+    const Inst* test = def_of(m, arg(&in, 0));
+    const Inst* r = def_of(m, arg(&in, 2));
+    if (!test || test->opcode != IR_OP_ICMP || test->sub != IR_ICMP_EQ || !r || r->opcode != IR_OP_DXOP ||
+        (r->aux != DXOP_FMin && r->aux != DXOP_FMax))
+        return false;
+    IrVal a = arg(r, 1), b = arg(r, 2), settled = arg(&in, 1);
+    if (zero(a) || zero(b)) // the other one is the opposite zero
+        return zero(settled) && zero(arg(test, 1)) && bits_of(arg(test, 0)) == bits_of(zero(a) ? b : a);
+    const Inst* magnitude = binop(arg(test, 0), IR_AND);
+    const Inst* either = magnitude ? binop(arg(magnitude, 0), IR_OR) : nullptr;
+    IrVal sign = bits_of(settled);
+    const Inst* both = binop(sign, IR_AND);
+    if (!both)
+        both = binop(sign, IR_OR);
+    auto of_both = [&](const Inst* i) {
+        IrVal p = bits_of(arg(i, 0)), q = bits_of(arg(i, 1)), u = bits_of(a), v = bits_of(b);
+        return (p == u && q == v) || (p == v && q == u);
+    };
+    return either && both && is_const(m, arg(magnitude, 1)) &&
+           const_bits(m, arg(magnitude, 1)) == 0x7FFFFFFF && is_const(m, arg(test, 1)) &&
+           !const_bits(m, arg(test, 1)) && of_both(either) && of_both(both);
+}
+
+// Drops the selects that settle a zero's sign (settles_zero_sign) where nothing can tell: works back from
+// what the program does, marking the values some use of which depends on the sign of a zero in them. An
+// unmarked value may change from one zero to the other, which reaches only other unmarked values.
+static void drop_unseen_zero_signs(IrModule* m) {
+    // A product seen only where a select found it has no zero factor (mul_legacy) shows the sign of a zero
+    // in factor 0 or 1 alone (SEEN_FACTOR << factor), if the select doesn't test that one.
+    enum : u8 { REACHED = 1, SEEN = 2, SEEN_FACTOR = 4 };
+    Array<u8>& marks = m->marks;
+    marks.clear();
+    marks.resize_zeroed(m->values.count);
+    Array<u32>& work = m->work;
+    work.clear();
+    auto mark = [&](IrVal v, u32 how) {
+        v = resolve(m, v);
+        if (m->values[v].kind != IR_VALUE_INST || (marks[v] | how | REACHED) == marks[v])
+            return;
+        marks[v] |= how | REACHED;
+        work.push(value_def(m->values[v]));
+    };
+    auto tests_zero = [&](auto& self, IrVal c, IrVal v) -> bool {
+        const Inst* d = def_of(m, c);
+        if (!d || (d->opcode != IR_OP_FCMP && d->opcode != IR_OP_BINOP))
+            return false;
+        IrVal a = resolve(m, m->operands[d->args]), b = resolve(m, m->operands[d->args + 1]);
+        if (d->opcode == IR_OP_BINOP)
+            return d->sub == IR_OR && (self(self, a, v) || self(self, b, v));
+        return d->sub == IR_FCMP_OEQ && a == v && is_const(m, b) && !(const_bits(m, b) & 0x7FFFFFFF);
+    };
+    // A constant that hides the sign of a zero added to it or taken from it: +0, or one that no float mode
+    // takes for a zero.
+    auto hides = [&](IrVal v) {
+        v = resolve(m, v);
+        return is_const(m, v) && ir_type(m, v) == IR_F32 &&
+               (!const_bits(m, v) || (const_bits(m, v) & 0x7F800000));
+    };
+    for (u32 b = 0; b < m->blocks.count; b++) {
+        const Array<u32>& body = m->blocks[b].body;
+        for (u32 i = 0; i < body.count; i++) {
+            u32 index = body[i];
+            if (!(m->insts[index].flags & INST_DEAD) && has_side_effects(m->insts[index]))
+                work.push(index);
+        }
+    }
+    while (work.count) {
+        const Inst& in = m->insts[work.pop()];
+        const IrVal* args = m->operands.data + in.args;
+        u32 how = has_side_effects(in) ? (u32)SEEN : marks[in.value], seen = how & SEEN;
+        if (in.opcode == IR_OP_SELECT) {
+            if (!seen && settles_zero_sign(m, in)) {
+                mark(args[2], 0);
+                continue;
+            }
+            mark(args[0], SEEN);
+            mark(args[1], seen);
+            IrVal other = resolve(m, args[2]);
+            const Inst* product = def_of(m, other);
+            if (seen && product && product->opcode == IR_OP_BINOP && product->sub == IR_FMUL) {
+                seen = 0;
+                for (u32 a = 0; a < 2; a++) {
+                    if (!tests_zero(tests_zero, resolve(m, args[0]),
+                                    resolve(m, m->operands[product->args + a])))
+                        seen |= SEEN_FACTOR << a;
+                }
+            }
+            mark(other, seen);
+            continue;
+        }
+        for (u32 a = 0; a < in.arg_count; a++) {
+            u32 use = SEEN;
+            if (in.opcode == IR_OP_FCMP)
+                use = 0;
+            else if (in.opcode == IR_OP_PHI ||
+                     (in.opcode == IR_OP_CAST &&
+                      (in.sub == IR_BITCAST || in.sub == IR_FPEXT || in.sub == IR_FPTRUNC)))
+                use = seen;
+            else if (in.opcode == IR_OP_BINOP && (in.sub == IR_FADD || in.sub == IR_FSUB))
+                use = (in.sub == IR_FADD || a) && hides(args[!a]) ? 0 : seen;
+            else if (in.opcode == IR_OP_BINOP && in.sub == IR_FMUL)
+                use = seen || (how & (SEEN_FACTOR << a)) ? SEEN : 0;
+            else if (in.opcode == IR_OP_BINOP && in.sub == IR_AND) {
+                IrVal mask = resolve(m, args[!a]);
+                use = in.type == IR_I32 && is_const(m, mask) && !(const_bits(m, mask) >> 31) ? 0 : SEEN;
+            } else if (in.opcode == IR_OP_BINOP && in.sub == IR_FDIV && !a)
+                use = seen;
+            else if (in.opcode == IR_OP_DXOP &&
+                     (in.aux == DXOP_FAbs || in.aux == DXOP_Exp || in.aux == DXOP_Log))
+                use = 0;
+            else if (in.opcode == IR_OP_DXOP && in.aux == DXOP_FMad)
+                use = a < 3 && hides(args[3]) ? 0 : seen;
+            else if (in.opcode == IR_OP_DXOP &&
+                     (in.aux == DXOP_FMin || in.aux == DXOP_FMax || in.aux == DXOP_Saturate ||
+                      in.aux == DXOP_Sqrt || in.aux == DXOP_Round_ne || in.aux == DXOP_Round_ni ||
+                      in.aux == DXOP_Round_pi || in.aux == DXOP_Round_z))
+                use = seen;
+            mark(args[a], use);
+        }
+    }
+    for (u32 b = 0; b < m->blocks.count; b++) {
+        const Array<u32>& body = m->blocks[b].body;
+        for (u32 i = 0; i < body.count; i++) {
+            Inst& in = m->insts[body[i]];
+            if ((in.flags & INST_DEAD) || in.opcode != IR_OP_SELECT || marks[in.value] != REACHED ||
+                !settles_zero_sign(m, in))
+                continue;
+            forward_value(m, in.value, resolve(m, m->operands[in.args + 2]));
+            in.flags |= INST_DEAD;
+        }
+    }
+}
+
 // Scalar control often observes an elected lane's word only through a
 // bit test. OR distributes over a uniform mask, so vote on that predicate
 // instead of communicating 32 bits and rebuilding the predicate afterwards.
@@ -5813,6 +5962,7 @@ void ir_optimize(IrModule* m) {
     remove_trivial_phis(m);
     promote_private_lds(m);
     prune_masked_values(m);
+    drop_unseen_zero_signs(m);
     remove_trivial_phis(m); // a pruned select can leave phis of one value: AMD's compiler crashes on some
     sweep_and_compact(m);
     coalesce_float_choices(m);
