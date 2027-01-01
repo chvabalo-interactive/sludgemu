@@ -61,6 +61,21 @@ u64 shader_cache_generation();
 // `out`, its DXIL newly allocated.
 bool shader_cache_load(u64 key, u32 code_size, ShaderBinary* out);
 
+// Optional warm-up-only metadata from a checksum-validated packed program. A hint is never used
+// to supply a runtime shader or PSO to the driver. Check the whole pack stamp after the parallel
+// read batch and repeat hinted reads without hints if it changed.
+struct ShaderWarmMetadata {
+    u64 digest;
+    u32 dxil_size, vs_param_mask, vertex_element_mask, reserved;
+    u32 element_format[SHADER_MAX_VERTEX_ELEMENTS];
+};
+void shader_cache_warm_begin();
+bool shader_cache_warm_current();
+void shader_cache_warm_end();
+bool shader_cache_warm_load(u64 key, u32 code_size, bool graphics, ShaderWarmMetadata* out,
+                            bool allow_hint, bool* hinted);
+
+
 // Writes the program with `key`. False (unlogged) if it can't; the cache is only an optimization.
 bool shader_cache_store(u64 key, u32 code_size, const ShaderBinary& binary);
 

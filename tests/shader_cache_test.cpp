@@ -51,9 +51,9 @@ static bool load_matches(u64 key, u32 code_size, const ShaderBinary& expected) {
 
 // Damages the pack file: `cut` bytes off its end, or else the byte at `flip` flipped (counted
 // from the end when negative). Must be called while the cache is closed (Windows locks mapped views).
-static bool damage_pack(const wchar_t* folder, u32 cut, s64 flip) {
+static bool damage_cache_file(const wchar_t* folder, const wchar_t* file, u32 cut, s64 flip) {
     wchar_t path[MAX_PATH];
-    _snwprintf(path, MAX_PATH, L"%sprograms.pack", folder);
+    _snwprintf(path, MAX_PATH, L"%s%s", folder, file);
     HANDLE f = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
     if (f == INVALID_HANDLE_VALUE)
         return false;
@@ -76,6 +76,18 @@ static bool damage_pack(const wchar_t* folder, u32 cut, s64 flip) {
     }
     CloseHandle(f);
     return ok;
+}
+
+static bool damage_pack(const wchar_t* folder, u32 cut, s64 flip) {
+    return damage_cache_file(folder, L"programs.pack", cut, flip);
+}
+
+static bool warm_matches(const ShaderWarmMetadata& m, const ShaderBinary& b, bool graphics) {
+    return m.dxil_size == b.dxil_size &&
+           m.digest == (graphics ? pipeline_digest_bytes(b.dxil, b.dxil_size, 1)
+                                 : pipeline_digest_hash(b.dxil, b.dxil_size)) &&
+           m.vs_param_mask == b.vs_param_mask && m.vertex_element_mask == b.vertex_element_mask &&
+           !memcmp(m.element_format, b.element_format, sizeof(m.element_format));
 }
 
 static void append_garbage_to_records(u32 bytes) {
@@ -191,6 +203,70 @@ void test_shader_cache() {
     }
     batch.release();
 
+    // Warm metadata persists only for an exact, stable pack. Close/reopen first so the writer's
+    // file timestamps have settled, then prove both distinct digest seeds, full graphics metadata,
+    // a wrong code size, mutation invalidation, and a damaged optional index. An unsupported
+    // filesystem simply cannot certify hints; ordinary validated reads still work.
+    shader_cache_close();
+    CHECK(shader_cache_open(root, gen1));
+    shader_cache_warm_begin();
+    const bool warm_supported = shader_cache_warm_current();
+    ShaderWarmMetadata meta = {};
+    bool hinted = true;
+    CHECK(shader_cache_warm_load(0xA, 64, true, &meta, true, &hinted));
+    CHECK(!hinted && warm_matches(meta, a, true));
+    CHECK(shader_cache_warm_load(0xA, 64, false, &meta, true, &hinted));
+    CHECK(!hinted && warm_matches(meta, a, false));
+    CHECK(shader_cache_warm_load(0xB, 96, true, &meta, true, &hinted));
+    CHECK(!hinted && warm_matches(meta, b, true));
+    CHECK(!shader_cache_warm_load(0xA, 65, true, &meta, true, &hinted));
+    shader_cache_warm_end();
+    shader_cache_close();
+    CHECK(shader_cache_open(root, gen1));
+    shader_cache_warm_begin();
+    CHECK(shader_cache_warm_load(0xA, 64, true, &meta, true, &hinted));
+    CHECK(hinted == warm_supported && warm_matches(meta, a, true));
+    CHECK(shader_cache_warm_load(0xA, 64, false, &meta, true, &hinted));
+    CHECK(hinted == warm_supported && warm_matches(meta, a, false));
+    CHECK(!shader_cache_warm_load(0xA, 65, true, &meta, true, &hinted));
+    CHECK(shader_cache_store(0xA, 64, b)); // appended replacement, same key, different pack offset
+    CHECK(!shader_cache_warm_current()); // even another key's old hint must not be used now
+    CHECK(shader_cache_warm_load(0xA, 64, true, &meta, false, &hinted));
+    CHECK(!hinted && warm_matches(meta, b, true));
+    CHECK(shader_cache_warm_load(0xB, 96, true, &meta, true, &hinted));
+    CHECK(!hinted && warm_matches(meta, b, true));
+    shader_cache_warm_end();
+    CHECK(shader_cache_store(0xA, 64, a)); // restore test state
+    shader_cache_close();
+    CHECK(shader_cache_open(root, gen1));
+    shader_cache_warm_begin();
+    CHECK(shader_cache_warm_load(0xA, 64, true, &meta, true, &hinted));
+    CHECK(!hinted && warm_matches(meta, a, true));
+    shader_cache_warm_end();
+    wchar_t warm_folder[MAX_PATH];
+    wcscpy(warm_folder, shader_cache_folder());
+    shader_cache_close();
+    if (warm_supported) {
+        CHECK(damage_cache_file(warm_folder, L"warm-programs.idx", 0, 0));
+        CHECK(shader_cache_open(root, gen1));
+        shader_cache_warm_begin();
+        CHECK(shader_cache_warm_load(0xA, 64, true, &meta, true, &hinted));
+        CHECK(!hinted && warm_matches(meta, a, true)); // corrupt index falls back
+        shader_cache_warm_end();
+        shader_cache_close();
+        // Replacement by a byte-identical copy has a different file identity. No stale hint.
+        wchar_t old_pack[MAX_PATH], copy_pack[MAX_PATH];
+        _snwprintf(old_pack, MAX_PATH, L"%sprograms.pack", warm_folder);
+        _snwprintf(copy_pack, MAX_PATH, L"%sprograms.replacement", warm_folder);
+        CHECK(CopyFileW(old_pack, copy_pack, FALSE));
+        CHECK(MoveFileExW(copy_pack, old_pack, MOVEFILE_REPLACE_EXISTING));
+    }
+    CHECK(shader_cache_open(root, gen1));
+    shader_cache_warm_begin();
+    CHECK(shader_cache_warm_load(0xA, 64, true, &meta, true, &hinted));
+    CHECK(!hinted && warm_matches(meta, a, true));
+    shader_cache_warm_end();
+
     // Damage in programs.pack: flipped DXIL byte, truncated tail record, and append recovery.
     wchar_t gen1_folder[MAX_PATH];
     wcscpy(gen1_folder, shader_cache_folder());
@@ -198,6 +274,10 @@ void test_shader_cache() {
     // Flip the last DXIL byte of the last appended record (0xA).
     CHECK(damage_pack(gen1_folder, 0, -1));
     CHECK(shader_cache_open(root, gen1));
+    shader_cache_warm_begin();
+    CHECK(!shader_cache_warm_load(0xA, 64, true, &meta, true, &hinted)); // same-size pack corruption
+    CHECK(!hinted);
+    shader_cache_warm_end();
     CHECK(!load_matches(0xA, 64, a));
     CHECK(load_matches(0xB, 96, b)); // earlier record still valid
     CHECK(batch.init(2, false));

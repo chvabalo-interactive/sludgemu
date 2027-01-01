@@ -14,6 +14,7 @@ struct WarmProgram {
     ShaderProgram* program; // requested from the code store on a cache miss
     u64 digest;
     u32 dxil_size; // zero until a validated read
+    bool metadata_hint; // must be checked against the unchanged pack after each read batch
 };
 
 // Only graphics phases need the metadata for rectangle expansion and input layout digests.
@@ -65,22 +66,22 @@ struct WarmPrograms {
 
     // Keep only what the filter needs. No borrowed DXIL survives a read, and a damaged
     // record is a miss even if its key and size were in the pack index.
-    bool read(u32 i) {
+    bool read(u32 i, bool allow_hint = true) {
         WarmProgram& item = items[i];
-        ShaderBinary bin = {};
-        if (!shader_cache_load(item.key, item.code_size, &bin))
+        ShaderWarmMetadata meta = {};
+        item.dxil_size = 0;
+        item.metadata_hint = false;
+        if (!shader_cache_warm_load(item.key, item.code_size, layouts != nullptr, &meta,
+                                    allow_hint, &item.metadata_hint))
             return false;
-        item.dxil_size = (u32)bin.dxil_size;
+        item.dxil_size = meta.dxil_size;
+        item.digest = meta.digest;
         if (layouts) {
-            item.digest = pipeline_digest_bytes(bin.dxil, bin.dxil_size, 1);
             WarmLayout& layout = layouts[i];
-            layout.vs_param_mask = bin.vs_param_mask;
-            layout.vertex_element_mask = bin.vertex_element_mask;
-            memcpy(layout.element_format, bin.element_format, sizeof(layout.element_format));
-        } else {
-            item.digest = pipeline_digest_hash(bin.dxil, bin.dxil_size);
+            layout.vs_param_mask = meta.vs_param_mask;
+            layout.vertex_element_mask = meta.vertex_element_mask;
+            memcpy(layout.element_format, meta.element_format, sizeof(layout.element_format));
         }
-        shader_binary_free(&bin);
         return true;
     }
 

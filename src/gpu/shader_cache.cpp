@@ -440,6 +440,7 @@ bool shader_cache_open(const wchar_t* root, u64 generation, bool records) {
 }
 
 void shader_cache_close() {
+    shader_cache_warm_end(); // finish or discard a warm-only table before closing the pack
     if (g_cache.records != INVALID_HANDLE_VALUE)
         CloseHandle(g_cache.records);
     g_cache.records = INVALID_HANDLE_VALUE;
@@ -694,7 +695,14 @@ bool shader_cache_store(u64 key, u32 code_size, const ShaderBinary& b) {
     return ok;
 }
 
-bool shader_cache_load(u64 key, u32 code_size, ShaderBinary* out) {
+struct PackRecordLocation {
+    u64 offset;
+    u32 payload_size;
+};
+
+static bool shader_cache_load_impl(u64 key, u32 code_size, ShaderBinary* out, PackRecordLocation* location) {
+    if (location)
+        *location = {};
     if (!g_cache.open)
         return false;
     // Indexed lookup in programs.pack, read at its offset.
@@ -773,8 +781,11 @@ bool shader_cache_load(u64 key, u32 code_size, ShaderBinary* out) {
             if (counted)
                 pack_read_done();
             // decode takes ownership of buf on both success (transfer) and failure (free).
-            if (got && decode_program_owned(buf, total, key, code_size, out))
+            if (got && decode_program_owned(buf, total, key, code_size, out)) {
+                if (location)
+                    *location = {offset, payload_size};
                 return true;
+            }
             if (!got)
                 shader_binary_free_owner(buf);
         } else if (counted) {
@@ -807,6 +818,317 @@ bool shader_cache_load(u64 key, u32 code_size, ShaderBinary* out) {
         pack_append_bytes(key, code_size, (u32)((usize)size.QuadPart - sizeof(ProgramHeader)),
                           (const u8*)out->dxil_owner, (usize)size.QuadPart);
     return ok;
+}
+
+bool shader_cache_load(u64 key, u32 code_size, ShaderBinary* out) {
+    return shader_cache_load_impl(key, code_size, out, nullptr);
+}
+
+// Warm-up metadata describes a previously validated read of the same pack record. The runtime
+// always uses shader_cache_load; neither a shader nor a pipeline blob is supplied from these hints.
+struct ShaderPackStamp {
+    u64 generation, volume, file_id[2], size;
+    s64 created, written, changed;
+};
+static_assert(sizeof(ShaderPackStamp) == 64);
+
+static bool shader_pack_stamp(ShaderPackStamp* stamp) {
+    *stamp = {};
+    FILE_ID_INFO id = {};
+    FILE_BASIC_INFO basic = {};
+    FILE_STANDARD_INFO standard = {};
+    wchar_t volume_path[MAX_PATH] = {}, filesystem[16] = {};
+    // File identity and change times on network/unsupported filesystems may not have the same
+    // semantics as a local Windows pack. Retain the ordinary checksum path there.
+    if (!g_cache.open || !GetVolumePathNameW(g_cache.folder, volume_path, ARRAY_COUNT(volume_path)) ||
+        GetDriveTypeW(volume_path) != DRIVE_FIXED)
+        return false;
+    AcquireSRWLockShared(&g_cache.pack_lock);
+    HANDLE f = g_cache.pack_read_file;
+    bool ok = g_cache.open && f != INVALID_HANDLE_VALUE &&
+              GetVolumeInformationByHandleW(f, nullptr, 0, nullptr, nullptr, nullptr,
+                                            filesystem, ARRAY_COUNT(filesystem)) &&
+              (!_wcsicmp(filesystem, L"NTFS") || !_wcsicmp(filesystem, L"ReFS")) &&
+              GetFileInformationByHandleEx(f, FileIdInfo, &id, sizeof(id)) &&
+              GetFileInformationByHandleEx(f, FileBasicInfo, &basic, sizeof(basic)) &&
+              GetFileInformationByHandleEx(f, FileStandardInfo, &standard, sizeof(standard)) &&
+              !standard.DeletePending && !standard.Directory && standard.EndOfFile.QuadPart >= 0;
+    if (ok) {
+        stamp->generation = g_cache.generation;
+        stamp->volume = id.VolumeSerialNumber;
+        memcpy(stamp->file_id, id.FileId.Identifier, sizeof(stamp->file_id));
+        stamp->size = (u64)standard.EndOfFile.QuadPart;
+        stamp->created = basic.CreationTime.QuadPart;
+        stamp->written = basic.LastWriteTime.QuadPart;
+        stamp->changed = basic.ChangeTime.QuadPart;
+        ok = stamp->volume && (stamp->file_id[0] || stamp->file_id[1]) && stamp->created &&
+             stamp->written && stamp->changed;
+    }
+    ReleaseSRWLockShared(&g_cache.pack_lock);
+    return ok;
+}
+
+static bool warm_location(u64 key, u32 code_size, PackRecordLocation* out) {
+    AcquireSRWLockShared(&g_cache.pack_lock);
+    bool ok = g_cache.open && g_cache.pack_read_file != INVALID_HANDLE_VALUE &&
+              pack_index_get_locked(key, code_size, &out->offset, &out->payload_size);
+    ReleaseSRWLockShared(&g_cache.pack_lock);
+    return ok;
+}
+
+#define WARM_METADATA_FILE L"warm-programs.idx"
+#define WARM_METADATA_MAGIC 0x4d57534cu
+#define WARM_METADATA_FORMAT 1u
+#define WARM_METADATA_LIMIT (1u << 17)
+
+struct WarmMetadataHeader {
+    u32 magic, format;
+    ShaderPackStamp stamp;
+    u32 count, record_bytes;
+    u64 check;
+};
+struct WarmMetadataRecord {
+    u64 key, offset;
+    u32 code_size, payload_size, graphics, pad;
+    ShaderWarmMetadata metadata;
+    u64 check;
+};
+static_assert(sizeof(WarmMetadataHeader) == 88);
+static_assert(sizeof(WarmMetadataRecord) == 192);
+
+// The loaded sorted records are immutable while the parallel readers borrow them. New validated
+// records go into a separate append array under the lock, compacted at the end of warm-up.
+static struct {
+    SRWLOCK lock;
+    bool active, invalidated;
+    ShaderPackStamp stamp;
+    WarmMetadataRecord* known;
+    u32 known_count;
+    WarmMetadataRecord* additions;
+    u32 added_count, added_capacity;
+} g_warm_metadata = {SRWLOCK_INIT};
+
+static u64 warm_header_check(const WarmMetadataHeader& h) {
+    return hash_bytes(&h, offsetof(WarmMetadataHeader, check), HASH_BASIS);
+}
+static u64 warm_record_check(const WarmMetadataRecord& r) {
+    return hash_bytes(&r, offsetof(WarmMetadataRecord, check), HASH_BASIS ^ g_warm_metadata.stamp.generation);
+}
+static bool warm_record_valid(const WarmMetadataRecord& r) {
+    const auto& s = g_warm_metadata.stamp;
+    return r.graphics <= 1 && !r.pad && !r.metadata.reserved &&
+           r.payload_size > PAYLOAD_FIXED_BYTES &&
+           r.payload_size <= PROGRAM_MAX_FILE - sizeof(ProgramHeader) &&
+           r.metadata.dxil_size == r.payload_size - PAYLOAD_FIXED_BYTES &&
+           r.offset <= s.size && sizeof(ProgramHeader) + (u64)r.payload_size <= s.size - r.offset &&
+           r.check == warm_record_check(r);
+}
+static int warm_compare(const void* a, const void* b) {
+    const auto& x = *(const WarmMetadataRecord*)a;
+    const auto& y = *(const WarmMetadataRecord*)b;
+    if (x.key != y.key)
+        return x.key < y.key ? -1 : 1;
+    if (x.code_size != y.code_size)
+        return x.code_size < y.code_size ? -1 : 1;
+    if (x.graphics != y.graphics)
+        return x.graphics < y.graphics ? -1 : 1;
+    return 0;
+}
+// A checksummed but conflicting duplicate key is not a trustworthy hint.
+static u32 warm_compact(WarmMetadataRecord* records, u32 count) {
+    qsort(records, count, sizeof(WarmMetadataRecord), warm_compare);
+    u32 kept = 0;
+    for (u32 i = 0; i < count;) {
+        u32 end = i + 1;
+        bool equal = true;
+        while (end < count && !warm_compare(&records[i], &records[end])) {
+            equal &= !memcmp(&records[i], &records[end], sizeof(WarmMetadataRecord));
+            end++;
+        }
+        if (equal)
+            records[kept++] = records[i];
+        i = end;
+    }
+    return kept;
+}
+
+static void warm_metadata_clear_locked() {
+    free(g_warm_metadata.known);
+    free(g_warm_metadata.additions);
+    g_warm_metadata.known = g_warm_metadata.additions = nullptr;
+    g_warm_metadata.known_count = g_warm_metadata.added_count = g_warm_metadata.added_capacity = 0;
+    g_warm_metadata.active = g_warm_metadata.invalidated = false;
+    g_warm_metadata.stamp = {};
+}
+
+void shader_cache_warm_begin() {
+    ShaderPackStamp stamp = {};
+    bool ok = shader_pack_stamp(&stamp);
+    AcquireSRWLockExclusive(&g_warm_metadata.lock);
+    warm_metadata_clear_locked();
+    if (!ok) {
+        ReleaseSRWLockExclusive(&g_warm_metadata.lock);
+        return;
+    }
+    g_warm_metadata.active = true;
+    g_warm_metadata.stamp = stamp;
+    wchar_t path[MAX_PATH];
+    int chars = _snwprintf(path, MAX_PATH, L"%s%s", g_cache.folder, WARM_METADATA_FILE);
+    HANDLE f = (chars < 0 || chars >= MAX_PATH) ? INVALID_HANDLE_VALUE
+        : CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
+                      OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (f != INVALID_HANDLE_VALUE) {
+        WarmMetadataHeader h = {};
+        LARGE_INTEGER size = {};
+        DWORD read = 0;
+        bool valid = GetFileSizeEx(f, &size) && ReadFile(f, &h, sizeof(h), &read, nullptr) &&
+                     read == sizeof(h) && h.magic == WARM_METADATA_MAGIC && h.format == WARM_METADATA_FORMAT &&
+                     h.record_bytes == sizeof(WarmMetadataRecord) && h.count <= WARM_METADATA_LIMIT &&
+                     size.QuadPart == (LONGLONG)(sizeof(h) + (u64)h.count * sizeof(WarmMetadataRecord)) &&
+                     !memcmp(&h.stamp, &stamp, sizeof(stamp)) && h.check == warm_header_check(h);
+        if (valid && h.count) {
+            DWORD bytes = h.count * sizeof(WarmMetadataRecord);
+            auto* table = (WarmMetadataRecord*)malloc(bytes);
+            if (table && ReadFile(f, table, bytes, &read, nullptr) && read == bytes) {
+                u32 count = 0;
+                for (u32 i = 0; i < h.count; i++)
+                    if (warm_record_valid(table[i]))
+                        table[count++] = table[i];
+                g_warm_metadata.known = table;
+                g_warm_metadata.known_count = warm_compact(table, count);
+            } else {
+                free(table);
+            }
+        }
+        CloseHandle(f);
+    }
+    ReleaseSRWLockExclusive(&g_warm_metadata.lock);
+}
+
+bool shader_cache_warm_current() {
+    ShaderPackStamp now = {};
+    bool ok = shader_pack_stamp(&now);
+    AcquireSRWLockExclusive(&g_warm_metadata.lock);
+    ok = ok && g_warm_metadata.active && !g_warm_metadata.invalidated &&
+         !memcmp(&now, &g_warm_metadata.stamp, sizeof(now));
+    if (!ok)
+        g_warm_metadata.invalidated = true;
+    ReleaseSRWLockExclusive(&g_warm_metadata.lock);
+    return ok;
+}
+
+void shader_cache_warm_end() {
+    // All phase readers have joined. Recheck the pack stamp before writing: an append, truncation,
+    // timestamp change or unsupported identity leaves the old index harmlessly stale.
+    AcquireSRWLockShared(&g_warm_metadata.lock);
+    bool active = g_warm_metadata.active;
+    ReleaseSRWLockShared(&g_warm_metadata.lock);
+    if (!active)
+        return;
+    ShaderPackStamp stamp = {};
+    bool current = shader_pack_stamp(&stamp);
+    AcquireSRWLockExclusive(&g_warm_metadata.lock);
+    u32 count = g_warm_metadata.known_count + g_warm_metadata.added_count;
+    if (current && g_warm_metadata.active && !g_warm_metadata.invalidated && g_warm_metadata.added_count &&
+        count <= WARM_METADATA_LIMIT && !memcmp(&stamp, &g_warm_metadata.stamp, sizeof(stamp))) {
+        auto* all = (WarmMetadataRecord*)malloc((usize)count * sizeof(WarmMetadataRecord));
+        if (all) {
+            if (g_warm_metadata.known_count)
+                memcpy(all, g_warm_metadata.known,
+                       (usize)g_warm_metadata.known_count * sizeof(WarmMetadataRecord));
+            memcpy(all + g_warm_metadata.known_count, g_warm_metadata.additions,
+                   (usize)g_warm_metadata.added_count * sizeof(WarmMetadataRecord));
+            u32 kept = warm_compact(all, count);
+            wchar_t path[MAX_PATH], temp[MAX_PATH];
+            int chars = _snwprintf(path, MAX_PATH, L"%s%s", g_cache.folder, WARM_METADATA_FILE);
+            int temp_chars = _snwprintf(temp, MAX_PATH, L"%s%s.%lu.tmp", g_cache.folder, WARM_METADATA_FILE,
+                                        GetCurrentProcessId());
+            HANDLE f = (chars < 0 || chars >= MAX_PATH || temp_chars < 0 || temp_chars >= MAX_PATH)
+                ? INVALID_HANDLE_VALUE
+                : CreateFileW(temp, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (f != INVALID_HANDLE_VALUE) {
+                WarmMetadataHeader h = {WARM_METADATA_MAGIC, WARM_METADATA_FORMAT, stamp,
+                                        kept, sizeof(WarmMetadataRecord)};
+                h.check = warm_header_check(h);
+                DWORD written = 0, bytes = kept * sizeof(WarmMetadataRecord);
+                bool ok = WriteFile(f, &h, sizeof(h), &written, nullptr) && written == sizeof(h) &&
+                          (!bytes || (WriteFile(f, all, bytes, &written, nullptr) && written == bytes));
+                CloseHandle(f);
+                if (ok)
+                    ok = MoveFileExW(temp, path, MOVEFILE_REPLACE_EXISTING);
+                if (!ok)
+                    DeleteFileW(temp);
+            }
+            free(all);
+        }
+    }
+    warm_metadata_clear_locked();
+    ReleaseSRWLockExclusive(&g_warm_metadata.lock);
+}
+
+bool shader_cache_warm_load(u64 key, u32 code_size, bool graphics, ShaderWarmMetadata* out,
+                            bool allow_hint, bool* hinted) {
+    memset(out, 0, sizeof(*out));
+    *hinted = false;
+    PackRecordLocation location = {};
+    if (allow_hint && warm_location(key, code_size, &location)) {
+        AcquireSRWLockShared(&g_warm_metadata.lock);
+        WarmMetadataRecord wanted = {};
+        wanted.key = key;
+        wanted.code_size = code_size;
+        wanted.graphics = graphics;
+        auto* slot = g_warm_metadata.active && !g_warm_metadata.invalidated && g_warm_metadata.known_count
+            ? (const WarmMetadataRecord*)bsearch(&wanted, g_warm_metadata.known,
+                g_warm_metadata.known_count, sizeof(WarmMetadataRecord), warm_compare) : nullptr;
+        bool hit = slot && slot->offset == location.offset && slot->payload_size == location.payload_size;
+        if (hit) {
+            *hinted = true;
+            *out = slot->metadata;
+        }
+        ReleaseSRWLockShared(&g_warm_metadata.lock);
+        if (hit)
+            return true; // owning warm-up checks the full pack stamp before acting
+    }
+    ShaderBinary b = {};
+    if (!shader_cache_load_impl(key, code_size, &b, &location))
+        return false;
+    out->dxil_size = (u32)b.dxil_size;
+    out->digest = hash_bytes(b.dxil, b.dxil_size, graphics ? 1 : HASH_BASIS);
+    out->vs_param_mask = b.vs_param_mask;
+    out->vertex_element_mask = b.vertex_element_mask;
+    memcpy(out->element_format, b.element_format, sizeof(out->element_format));
+    shader_binary_free(&b);
+    // Only the pack path sets a location, and only after decode_program_owned checked the full
+    // payload. A legacy .prog hit may migrate into the pack, but cannot certify its new location.
+    if (location.payload_size) {
+        AcquireSRWLockExclusive(&g_warm_metadata.lock);
+        if (g_warm_metadata.active && !g_warm_metadata.invalidated &&
+            g_warm_metadata.added_count + g_warm_metadata.known_count < WARM_METADATA_LIMIT) {
+            WarmMetadataRecord r = {};
+            r.key = key;
+            r.code_size = code_size;
+            r.offset = location.offset;
+            r.payload_size = location.payload_size;
+            r.graphics = graphics;
+            r.metadata = *out;
+            r.check = warm_record_check(r);
+            if (warm_record_valid(r)) {
+                if (g_warm_metadata.added_count == g_warm_metadata.added_capacity) {
+                    u32 capacity = g_warm_metadata.added_capacity ? g_warm_metadata.added_capacity * 2 : 256;
+                    auto* grown = (WarmMetadataRecord*)realloc(g_warm_metadata.additions,
+                                                               (usize)capacity * sizeof(WarmMetadataRecord));
+                    if (grown) {
+                        g_warm_metadata.additions = grown;
+                        g_warm_metadata.added_capacity = capacity;
+                    }
+                }
+                if (g_warm_metadata.added_count < g_warm_metadata.added_capacity)
+                    g_warm_metadata.additions[g_warm_metadata.added_count++] = r;
+            }
+        }
+        ReleaseSRWLockExclusive(&g_warm_metadata.lock);
+    }
+    return true;
 }
 
 // --- pruning -----------------------------------------------------------------------------------------

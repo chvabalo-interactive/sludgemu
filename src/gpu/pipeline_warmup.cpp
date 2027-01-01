@@ -620,6 +620,21 @@ static u32 provide_programs(Warmup* w, u32 count, bool* quit, WarmPrograms& batc
             if (!programs.read(i))
                 item.program = program_from_store(item.key, item.code_size);
         }, &batch);
+    // A concurrent pack append or replacement invalidates the snapshot. No metadata hint reaches
+    // geometry construction or the pipeline store's digest filter unless the pack remains exactly
+    // the same. Re-read only hinted entries, preserving full validation and normal miss handling.
+    if (!stopped) {
+        bool hinted = false;
+        for (u32 i = 0; i < batch.count; i++)
+            hinted |= batch.items[i].metadata_hint;
+        if (hinted && !shader_cache_warm_current())
+            stopped = !warm_reads(w, batch.count, [](void* data, u32 i) {
+                auto& programs = *(WarmPrograms*)data;
+                WarmProgram& item = programs.items[i];
+                if (item.metadata_hint && !programs.read(i, false))
+                    item.program = program_from_store(item.key, item.code_size);
+            }, &batch);
+    }
     u32 translating = 0;
     for (u32 i = 0; i < batch.count; i++)
         translating += batch.items[i].program != nullptr;
@@ -676,7 +691,21 @@ static u32 provide_programs(Warmup* w, u32 count, bool* quit, WarmPrograms& batc
                 auto& programs = *(WarmPrograms*)data;
                 ShaderProgram* p = programs.items[i].program;
                 if (p && p->state == PROGRAM_READY)
-                    programs.read(i);
+                    programs.read(i, false);
+            }, &batch);
+    }
+    if (!stopped && translating) {
+        // A program already available when this phase began can be lost during the build of other
+        // programs. Treat that concurrent loss as a missing record rather than starting an endless
+        // new translation wait; the title's normal demand path rebuilds it (as WARM_NO_PROGRAM would).
+        bool hinted = false;
+        for (u32 i = 0; i < batch.count; i++)
+            hinted |= batch.items[i].metadata_hint;
+        if (hinted && !shader_cache_warm_current())
+            stopped = !warm_reads(w, batch.count, [](void* data, u32 i) {
+                auto& programs = *(WarmPrograms*)data;
+                if (programs.items[i].metadata_hint)
+                    programs.read(i, false);
             }, &batch);
     }
     *quit = w->closed;
@@ -1473,6 +1502,7 @@ void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path, b
 
     QueryPerformanceFrequency(&w.frequency);
     QueryPerformanceCounter(&w.start);
+    shader_cache_warm_begin();
     g_warmup = &w;
     w.window = create_window();
     bool open = true;
@@ -1508,6 +1538,7 @@ void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path, b
     free(drawn);
     free(undrawn);
     free(rest);
+    shader_cache_warm_end();
     if (c.count || c.reused || c.skipped || g.count || g.reused || g.skipped)
         LOG_I("gpu",
               "pipeline warm-up: compute %u made (%u reused), %u failed, %u skipped, %u for next run, %u "
