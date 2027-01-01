@@ -198,6 +198,8 @@ struct RdnaInst {
 
     RdnaMemory mem;
     RdnaExport exp;
+
+    bool each_lane; // in a flattened descriptor loop (see flatten_descriptor_loops)
 };
 
 const char* rdna_op_name(RdnaOp op);

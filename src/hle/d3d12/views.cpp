@@ -1505,6 +1505,34 @@ void WINAPI device_create_render_target_view(ConsoleDevice* self, void* resource
     finish_target_write(slot, d.Format, r, desktop);
 }
 
+void record_zero_target(ConsoleCommandList* list, const ConsoleResource* r, ID3D12Resource* desktop) {
+    D3D12_RENDER_TARGET_VIEW_DESC d = whole_texture_rtv(r->desc);
+    if (!texture_view_format(r, format_zero_rtv(r->desc.Format), false, &d.Format))
+        return;
+    // Clears read the view while they are recorded, so one slot serves them all.
+    static SRWLOCK s_lock = SRWLOCK_INIT;
+    static ID3D12DescriptorHeap* s_heap;
+    AcquireSRWLockExclusive(&s_lock);
+    D3D12_DESCRIPTOR_HEAP_DESC heap = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
+    if (!s_heap && FAILED(gpu_device()->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&s_heap))))
+        FATAL("cannot make the descriptor heap for clears of discarded render targets");
+    D3D12_CPU_DESCRIPTOR_HANDLE view = s_heap->GetCPUDescriptorHandleForHeapStart();
+    const FLOAT zero[4] = {};
+    const ListState& s = list->state;
+    if (s.predication)
+        list->desktop->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+    u32 mips = desktop->GetDesc().MipLevels;
+    for (u32 mip = 0; mip < mips; mip++) {
+        if (r->desc.SampleDesc.Count <= 1)
+            d.Texture2D.MipSlice = mip; // the first member for every dimension with mips
+        gpu_device()->CreateRenderTargetView(desktop, &d, view);
+        list->desktop->ClearRenderTargetView(view, zero, 0, nullptr);
+    }
+    if (s.predication)
+        list->desktop->SetPredication(s.predication, s.predication_offset, s.predication_op);
+    ReleaseSRWLockExclusive(&s_lock);
+}
+
 void WINAPI device_create_depth_stencil_view(ConsoleDevice* self, void* resource,
                                              const D3D12_DEPTH_STENCIL_VIEW_DESC* desc,
                                              D3D12_CPU_DESCRIPTOR_HANDLE dest) {

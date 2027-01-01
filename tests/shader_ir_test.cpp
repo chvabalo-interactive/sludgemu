@@ -2928,6 +2928,31 @@ static void test_masked_demand() {
     }
 }
 
+// A pruned select can leave a phi with one value, which goes too.
+static void test_masked_phi() {
+    IrModule* m = g_m;
+    begin(m);
+    IrArray mem = ir_array(m, IR_ARRAY_LOCAL, 2);
+    IrVal x = thread_id(m, 0), y = thread_id(m, 1);
+    IrVal p = ir_icmp(m, IR_ICMP_ULT, x, i32c(8)), q = ir_icmp(m, IR_ICMP_NE, y, i32c(0));
+    IrVar reg = ir_var(m, IR_I32);
+    ir_var_write(m, reg, i32c(99));
+    IrBlock arm = ir_block(m), join = ir_block(m);
+    ir_cbr(m, q, arm, join);
+    ir_seal(m, arm);
+    ir_set_block(m, arm);
+    ir_store(m, mem, i32c(1), y);
+    ir_var_write(m, reg, ir_select(m, ir_binop(m, IR_AND, p, ir_icmp(m, IR_ICMP_ULT, y, x)), x, i32c(99)));
+    ir_br(m, join);
+    ir_seal(m, join);
+    ir_set_block(m, join);
+    ir_store(m, mem, i32c(0), ir_select(m, p, y, ir_var_read(m, reg)));
+    ir_ret(m);
+    ir_optimize(m);
+    CHECK(verifies(m));
+    CHECK(count_opcode(m, IR_OP_SELECT) == 1 && count_opcode(m, IR_OP_PHI) == 0);
+}
+
 // A value consumed under p in iteration 1 was produced under !p in iteration 0.
 // The same SSA condition names both dynamic instances.
 static void test_masked_back_edge() {
@@ -3092,6 +3117,7 @@ void test_shader_ir() {
     test_dump();
     test_selected_phi_edge();
     test_masked_demand();
+    test_masked_phi();
     test_masked_back_edge();
     test_float_choice_bits();
     test_random_programs();

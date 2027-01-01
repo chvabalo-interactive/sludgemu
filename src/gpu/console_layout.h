@@ -116,6 +116,9 @@ struct ConsoleTextureDesc {
     u32 flags;  // D3D12 resource flags, console flags included
 };
 
+// Discard initializes DCC metadata. Model the initial value as zero, as inferred from title reads.
+bool console_discard_zeroes(const ConsoleTextureDesc& d);
+
 // Sets up layout computation for a console model. Call once, before any layout is computed.
 // Titles of the Xbox One's first system layer have the first model's layouts on all of them: their textures
 // come laid out for it.

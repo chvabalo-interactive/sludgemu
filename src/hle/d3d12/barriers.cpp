@@ -8,6 +8,7 @@
 #include "hle/d3d12/texture_sync.h"
 
 #include "common/log.h"
+#include "gpu/console_layout.h"
 #include "gpu/depth_plane_pass.h"
 #include "gpu/formats.h"
 #include "gpu/gpu.h"
@@ -15,6 +16,7 @@
 #include "gpu/pix_events.h"
 #include "hle/d3d12/target_readback.h"
 #include "hle/d3d12/target_tiles.h"
+#include "hle/d3d12/views.h"
 #include "gpu/shader_programs.h"
 #include "hle/d3d12/command_list.h"
 #include "hle/d3d12/command_fixups.h"
@@ -847,6 +849,31 @@ static __declspec(noinline) void record_enhanced_twin(ConsoleCommandList* self, 
     }
 }
 
+static bool zeroing_discard(const D3D12_RESOURCE_DESC1& d, const D3D12_TEXTURE_BARRIER& b) {
+    if (!console_discard_zeroes({(u32)d.Dimension, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels,
+                                 d.Format, d.SampleDesc.Count, (u32)d.Layout, (u32)d.Flags}))
+        return false;
+    const auto desktop = b.pResource->GetDesc();
+    u32 slices = desktop.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : desktop.DepthOrArraySize;
+    return target_tiles_whole_range(b.Subresources, desktop.MipLevels, slices, 1);
+}
+
+// Takes the texture of `b`, which discards it, through a clear to zero (see console_discard_zeroes). `b` goes
+// on from there.
+static void record_zeroing_discard(ConsoleCommandList* self, EnhancedBarrierBatch* eb,
+                                   const ConsoleResource* r, D3D12_TEXTURE_BARRIER* b) {
+    if (eb->tn == BARRIER_BATCH_TEXTURE)
+        flush_enhanced_batch(self, eb);
+    D3D12_TEXTURE_BARRIER& discard = eb->textures[eb->tn++];
+    discard = *b;
+    discard.SyncAfter = b->SyncBefore = D3D12_BARRIER_SYNC_RENDER_TARGET;
+    discard.AccessAfter = b->AccessBefore = D3D12_BARRIER_ACCESS_RENDER_TARGET;
+    discard.LayoutAfter = b->LayoutBefore = D3D12_BARRIER_LAYOUT_RENDER_TARGET;
+    b->Flags = D3D12_TEXTURE_BARRIER_FLAG_NONE;
+    flush_enhanced_batch(self, eb);
+    record_zero_target(self, r, b->pResource);
+}
+
 void console_record_barrier_groups(ConsoleCommandList* self, u32 count, const D3D12_BARRIER_GROUP* groups) {
     EnhancedBarrierBatch eb;
     eb.gn = eb.bn = eb.tn = 0;
@@ -982,9 +1009,14 @@ void console_record_barrier_groups(ConsoleCommandList* self, u32 count, const D3
                 D3D12_BARRIER_LAYOUT title_after = console_desktop_layout(b.LayoutAfter);
                 b.LayoutBefore = console_texture_layout(r, title_before);
                 b.LayoutAfter = console_texture_layout(r, title_after);
+                // shortcut: render target clears need a direct list and take whole textures; discards on
+                // compute lists or of part of a texture leave its texels, until a title relies on those.
+                bool zeroes = direct && (b.Flags & D3D12_TEXTURE_BARRIER_FLAG_DISCARD) && !r->sync_tracks &&
+                              b.LayoutAfter != D3D12_BARRIER_LAYOUT_UNDEFINED &&
+                              zeroing_discard(r->desc, b);
                 if ((b.SyncBefore == D3D12_BARRIER_SYNC_SPLIT || b.SyncAfter == D3D12_BARRIER_SYNC_SPLIT) &&
-                    !console_texture_split(&b, D3D12_RESOURCE_BARRIER_FLAG_NONE, r->loses_uav || r->sync_tracks,
-                                           r->desc.Flags))
+                    !console_texture_split(&b, D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                                           r->loses_uav || r->sync_tracks || zeroes, r->desc.Flags))
                     continue;
                 // As for legacy transitions: written back before it goes on to another layout.
                 if (w.count == ARRAY_COUNT(w.items) || writes_back(w, r)) {
@@ -1032,6 +1064,8 @@ void console_record_barrier_groups(ConsoleCommandList* self, u32 count, const D3
                                          ? D3D12_BARRIER_ACCESS_NO_ACCESS
                                          : D3D12_BARRIER_ACCESS_COMMON;
                 }
+                if (zeroes)
+                    record_zeroing_discard(self, &eb, r, &b);
                 if (!r->loses_uav) {
                     if (eb.tn == BARRIER_BATCH_TEXTURE)
                         flush_enhanced_batch(self, &eb);

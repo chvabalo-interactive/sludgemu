@@ -330,12 +330,33 @@ static void test_tile_modes() {
 }
 
 void test_layout_addressing() {
+    const u32 dcc = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | CONSOLE_RESOURCE_FLAG_ALLOW_DCC;
+    ConsoleTextureDesc rt = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 128, 128, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM,
+                             1, CONSOLE_LAYOUT_SWIZZLE | TILE_MODE_THIN_2D, dcc};
+    CHECK(console_layout_init(CONSOLE_ONE_X));
+    CHECK(console_discard_zeroes(rt));
+    rt.layout = CONSOLE_LAYOUT_SWIZZLE | TILE_MODE_RESERVED_THIN_2D;
+    CHECK(!console_discard_zeroes(rt));
+    rt.layout = 0;
+    rt.mip_levels = 0; // full chain
+    CHECK(!console_discard_zeroes(rt));
+    rt.mip_levels = 1;
+    rt.dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    rt.depth_or_array_size = 8;
+    CHECK(!console_discard_zeroes(rt));
     if (!console_layout_init(CONSOLE_SERIES_X)) {
         printf("FAIL console_layout_init\
 ");
         g_failures++;
         return;
     }
+    CHECK(console_discard_zeroes(rt));
+    rt.flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    CHECK(!console_discard_zeroes(rt));
+    rt.flags = CONSOLE_RESOURCE_FLAG_ALLOW_DCC;
+    CHECK(!console_discard_zeroes(rt));
+    rt.flags = dcc | CONSOLE_RESOURCE_FLAG_DENY_COLOR_COMPRESSION_DATA;
+    CHECK(!console_discard_zeroes(rt));
     test_mip_limit();
     test_placement_layout();
     const DXGI_FORMAT formats[] = {DXGI_FORMAT_R8_UNORM,           DXGI_FORMAT_R8G8_UNORM,

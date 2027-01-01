@@ -888,6 +888,7 @@ IrVal ti_heap_handle(IrTranslator& x, IrVal index, const DxilResource& shape, bo
     // A predicated block (emit_flat) reads its views on paths it isn't on too, from registers that may hold
     // anything there: those read the null view, as heap addresses past the heap do (ti_heap_slot).
     IrVal pred = ir_write_predicate(x.m);
+    nonuniform |= x.each_lane;
     if ((pred || x.view_cond) && shape.resource_class == DXIL_CLASS_UAV &&
         (shape.kind == DXIL_KIND_RAW_BUFFER || shape.kind == DXIL_KIND_TYPED_BUFFER)) {
         // Speculative loads must not view a raw null SRV as a typed UAV.
@@ -915,6 +916,7 @@ IrVal ti_heap_handle(IrTranslator& x, IrVal index, const DxilResource& shape, bo
 }
 
 IrVal ti_heap_sampler(IrTranslator& x, IrVal index, bool comparison, bool nonuniform) {
+    nonuniform |= x.each_lane;
     IrVal handle = x.dx(DXOP_CreateHandleFromHeap, IR_VOID, index, x.kbool(true), x.kbool(nonuniform));
     return annotate(x, handle, sampler_resource(0, comparison));
 }
@@ -1254,6 +1256,123 @@ static bool is_cmpx(const RdnaInst& in) {
            strstr(rdna_op_name(in.op), "_cmpx_") != nullptr;
 }
 
+// Whether block `b` is a loop giving each descriptor its lanes pick a pass of its own, as the console needs:
+//   loop: v_readfirstlane sN, vI; v_cmpx_eq sN, vI; (descriptor loads by sN, reads through them);
+//         s_andn2_wrexec sM, sM; s_cbranch_execnz loop
+// with sM the EXEC the loop starts with, and no scalar result used after it.
+static bool descriptor_loop(const Translator& t, u32 b) {
+    const Program& p = t.program;
+    const Block& blk = p.blocks[b];
+    if (blk.end - blk.first < 5 || blk.next[0] != (s32)b || blk.next[1] < 0)
+        return false;
+    const RdnaInst &pick = p.insts[blk.first], &match = p.insts[blk.first + 1];
+    const RdnaInst &rest = p.insts[blk.end - 2], &back = p.insts[blk.end - 1];
+    if (back.op != OP_S_CBRANCH_EXECNZ ||
+        rest.op != (t.wave32 ? OP_S_ANDN2_WREXEC_B32 : OP_S_ANDN2_WREXEC_B64) ||
+        rest.dst[0].kind != OPND_SGPR || rest.src[0].kind != OPND_SGPR || rest.src[0].reg != rest.dst[0].reg)
+        return false;
+    if (pick.op != OP_V_READFIRSTLANE_B32 || pick.has_dpp || pick.has_sdwa || pick.dst[0].kind != OPND_SGPR ||
+        pick.src[0].kind != OPND_VGPR || match.op != OP_V_CMPX_EQ_U32 || match.has_dpp || match.has_sdwa)
+        return false;
+    bool swapped = match.src[0].kind == OPND_VGPR;
+    const RdnaOperand &picked = match.src[swapped], &own = match.src[!swapped];
+    if (picked.kind != OPND_SGPR || picked.reg != pick.dst[0].reg || own.kind != OPND_VGPR ||
+        own.reg != pick.src[0].reg)
+        return false;
+    // The one way in saves EXEC to sM last.
+    u32 mask = rest.dst[0].reg, from = ~0u;
+    for (u32 i = 0; i < p.block_count; i++)
+        for (s32 next : p.blocks[i].next)
+            if (next == (s32)b && i != b && t.block_reached[i]) {
+                if (from != ~0u && from != i)
+                    return false;
+                from = i;
+            }
+    if (from == ~0u)
+        return false;
+    for (u32 i = p.blocks[from].end;; i--) {
+        if (i == p.blocks[from].first)
+            return false;
+        const RdnaInst& in = p.insts[i - 1];
+        if (in.op == (t.wave32 ? OP_S_MOV_B32 : OP_S_MOV_B64) && in.dst[0].kind == OPND_SGPR &&
+            in.dst[0].reg == mask && in.src[0].kind == OPND_SPECIAL && in.src[0].reg == SRC_EXEC_LO)
+            break;
+        if (inst_writes_exec(in) || is_cmpx(in) || writes_sgpr(in, mask) ||
+            (!t.wave32 && writes_sgpr(in, mask + 1)))
+            return false;
+    }
+    TagState tags = t.block_entry[b];
+    u32 width = t.wave32 ? 1 : 2;
+    for (u32 i = blk.first; i < blk.end - 2; i++) {
+        const RdnaInst& in = p.insts[i];
+        // EXEC is the matching group, sM the remaining lanes, and SCC changes on the back edge.
+        // None of those values can be reconstructed by executing the body once.
+        if (reads_any(in, mask, width) || reads_any(in, SRC_EXEC_LO, 2))
+            return false;
+        for (u32 s = 0; s < in.num_src; s++)
+            if (in.src[s].kind == OPND_SPECIAL && (in.src[s].reg == SRC_SCC || in.src[s].reg == SRC_EXECZ))
+                return false;
+        for (const RdnaOperand& dst : in.dst) {
+            if (!is_scalar_register(dst))
+                continue;
+            for (u32 j = 0; j < (dst.count ? dst.count : 1u); j++) {
+                u32 r = (dst.reg + j) & 127;
+                if (r < SRC_EXEC_LO && (r - mask < width || sgpr_live_in(t, (u32)blk.next[1], r) ||
+                                        sgpr_live_in(t, b, r)))
+                    return false;
+            }
+        }
+        tags_transfer(t, tags, in, i);
+        if (i < blk.first + 2 || in.op == OP_S_NOP || in.op == OP_S_WAITCNT || in.op == OP_V_NOP)
+            continue;
+        if (in.enc == ENC_SMEM) { // descriptors alone: other loads read memory once for the whole wave
+            if (in.dst[0].kind != OPND_SGPR || !in.dst[0].count)
+                return false;
+            for (u32 r = 0; r < in.dst[0].count; r++)
+                if (!heap_loaded(tags.sgpr[(in.dst[0].reg + r) & 127]))
+                    return false;
+        } else if (in.enc == ENC_MUBUF || in.enc == ENC_MTBUF || in.enc == ENC_MIMG) {
+            if (stores_data(in) || is_cache_invalidation(in.op) || in.mem.lds ||
+                in.op == OP_IMAGE_BVH_INTERSECT_RAY || in.op == OP_IMAGE_BVH64_INTERSECT_RAY)
+                return false;
+        } else {
+            if (!is_pure_lane_local_valu(in) || in.dst[0].kind != OPND_VGPR || in.dst[1].kind != OPND_NONE)
+                return false;
+            for (u32 s = 0; s < in.num_src; s++)
+                if (mask_position(in, s))
+                    return false;
+        }
+    }
+    return true;
+}
+
+// Desktop shaders index the heap by a value of each lane (NonUniformResourceIndex), and the driver makes the
+// loop its GPU needs. Translated as it is, the console's loop needs wave operations over every lane to pick
+// and match a value, and hides what it is for from the driver. So its body is emitted once, for all lanes:
+// its scalar registers hold a value per lane.
+static void flatten_descriptor_loops(Translator& t) {
+    if (t.lanes != 1) // two console lanes in one would share the registers
+        return;
+    Program& p = t.program;
+    for (u32 b = 0; b < p.block_count; b++) {
+        if (!t.block_reached[b] || !descriptor_loop(t, b))
+            continue;
+        Block& blk = p.blocks[b];
+        for (u32 i = blk.first; i < blk.end - 2; i++)
+            p.insts[i].each_lane = true;
+        u32 dropped[] = {blk.first + 1, blk.end - 1}; // EXEC stays as it is; no second pass
+        for (u32 i : dropped) {
+            u32 offset = p.insts[i].offset;
+            p.insts[i] = {};
+            p.insts[i].op = OP_S_NOP;
+            p.insts[i].enc = ENC_SOPP;
+            p.insts[i].offset = offset;
+        }
+        blk.next[0] = blk.next[1];
+        blk.next[1] = -1;
+    }
+}
+
 static bool is_lazy_safe_mem_read(const RdnaInst& in) {
     if (in.has_dpp || in.has_sdwa || inst_writes_exec(in))
         return false;
@@ -1292,6 +1411,7 @@ void ti_emit_one(IrTranslator& x, u32 i) {
     t.write_all_lanes = t.lane_write[i] != 0;
     t.lane_written = 0;
     x.scc_live = x.scc_live_after[i] != 0;
+    x.each_lane = in.each_lane;
     bool lazy_ok = (x.guard_join == IR_NO_BLOCK) &&
                    (is_pure_lane_local_valu(in) || is_lazy_safe_mem_read(in) || is_cmpx(in));
     bool keep_lazy = lazy_ok || ((x.guard_join == IR_NO_BLOCK) && is_scalar_non_exec(in));
@@ -4059,6 +4179,8 @@ static bool translate_ir_once(const void* code, u32 size, const ShaderInfo& info
         free(caps);
         free(annotations);
     }
+    if (ok)
+        flatten_descriptor_loops(x->t);
     if (ok && !x->t.ray_tracing)
         translate_memory_summary(x->t);
 

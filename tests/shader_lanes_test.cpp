@@ -556,7 +556,8 @@ static const u32 k_spill_reuse_program[] = {
 };
 
 // Program L: one console wave of 64 lanes, regions as in program A. v_rndne_f32 of constants (ties at
-// -0.5, 2.5, -1.5, 0.5) and of per-lane values (lane - 32) / 2, ties every other lane.
+// -0.5, 2.5, -1.5, 0.5) and of per-lane values (lane - 32) / 2, ties every other lane. Then v_cvt_f16_f32 of
+// values from half the least subnormal half to past the greatest half, ties among them.
 static const u32 k_round_program[] = {
     0xbe8203c1,             // 0x0: s_mov_b32 s2, -1
     0xbe830380,             // 0x4: s_mov_b32 s3, 0
@@ -579,7 +580,13 @@ static const u32 k_round_program[] = {
     0x7e0e4105,             // 0x6c: v_fract_f32 v7, v5
     0x7e104707,             // 0x70: v_rndne_f32 v8, v7
     0xe0701500, 0x80000802, // 0x74: buffer_store_dword v8, v2, s[0:3], 0 offen offset:1280
-    0xbf810000,             // 0x7c: s_endpgm
+    0xd5690005, 0x0001ff01, // 0x7c: v_mul_lo_u32 v5, v1, 0x535000
+    0x00535000,             //
+    0x4a0a0aff, 0x33000000, // 0x88: v_add_nc_u32 v5, 0x33000000, v5
+    0x7e0802ff, 0xa5a50000, // 0x90: v_mov_b32 v4, 0xa5a50000
+    0x7e081505,             // 0x98: v_cvt_f16_f32 v4, v5
+    0xe0701600, 0x80000402, // 0x9c: buffer_store_dword v4, v2, s[0:3], 0 offen offset:1536
+    0xbf810000,             // 0xa4: s_endpgm
 };
 
 // v_mul_legacy_f32 of operands that vary by lane, so no compare folds: a zero gives +0 whatever the other
@@ -1718,6 +1725,14 @@ static u32 round_expected(u32 r, u32 i) {
     }
     case 5: // the fraction of that (0 or 0.5), rounded: 0
         return 0;
+    case 6: { // the half nearest the value, in steps of its last bit; the high half kept
+        u32 bits = 0x33000000u + i * 0x535000u;
+        f32 f;
+        memcpy(&f, &bits, 4);
+        int e = ilogbf(f) < -14 ? -14 : ilogbf(f);
+        u32 half = (u32)rintf(ldexpf(f, 10 - e)) + ((u32)(e + 14) << 10);
+        return 0xa5a50000u | (half < 0x7C00u ? half : 0x7C00u);
+    }
     default:
         return UNWRITTEN;
     }

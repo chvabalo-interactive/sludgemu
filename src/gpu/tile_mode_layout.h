@@ -28,6 +28,9 @@ bool tile_mode_layout_init(bool one_x); // or as all models before the X
 // Whether a tile mode is one of reserved resources.
 bool tile_mode_reserved(u32 mode);
 
+// Whether the dimensions and tile mode admit render-target compression metadata.
+bool tile_mode_color_metadata(const ConsoleTextureDesc& d, u32 mips, u32 mode);
+
 // The tile mode the console runtime picks for a texture.
 u32 tile_mode_suggest(const ConsoleTextureDesc& desc);
 

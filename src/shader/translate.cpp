@@ -2177,7 +2177,7 @@ static bool writes_any(const Translator& t, const RdnaInst& in, u32 reg, u32 wid
 
 // Whether an instruction reads any of the scalar registers [reg, reg + width), including the VCC reads the
 // decoder leaves implicit.
-static bool reads_any(const RdnaInst& in, u32 reg, u32 width) {
+bool reads_any(const RdnaInst& in, u32 reg, u32 width) {
     bool vcc = reg <= SRC_VCC_HI && SRC_VCC_LO < reg + width;
     for (u32 k = 0; k < in.num_src; k++)
         if (overlaps(in.src[k], reg, width) ||

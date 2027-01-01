@@ -121,6 +121,10 @@ static bool mode_supported(u32 mode) {
     return mode < TILE_MODE_COUNT && (modes >> mode & 1);
 }
 
+bool tile_mode_color_metadata(const ConsoleTextureDesc& d, u32 mips, u32 mode) {
+    return mips == 1 && d.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && !tile_mode_reserved(mode);
+}
+
 bool tile_mode_reserved(u32 mode) {
     return mode == TILE_MODE_RESERVED_DEPTH || mode == TILE_MODE_RESERVED_THIN_1D ||
            mode == TILE_MODE_RESERVED_THIN_2D;
@@ -444,8 +448,7 @@ bool tile_mode_texture_layout(const ConsoleTextureDesc& d, u32 mode, ConsoleText
     // Compression metadata of render targets: FMask with multisampling, CMask unless DCC takes its place, DCC
     // where the title allows it.
     if (!(d.flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) ||
-        (d.flags & CONSOLE_RESOURCE_FLAG_DENY_COLOR_COMPRESSION_DATA) || mips > 1 ||
-        d.dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || tile_mode_reserved(mode))
+        (d.flags & CONSOLE_RESOURCE_FLAG_DENY_COLOR_COMPRESSION_DATA) || !tile_mode_color_metadata(d, mips, mode))
         return true;
     bool msaa = d.sample_count > 1;
     bool dcc = (d.flags & CONSOLE_RESOURCE_FLAG_ALLOW_DCC) != 0;

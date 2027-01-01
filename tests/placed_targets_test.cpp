@@ -454,6 +454,9 @@ static void test_placed_resource_backing_sharing() {
 }
 
 void test_placed_targets() {
+    CHECK(format_zero_rtv(DXGI_FORMAT_R8G8B8A8_TYPELESS) == DXGI_FORMAT_R8G8B8A8_UNORM);
+    CHECK(format_zero_rtv(DXGI_FORMAT_R16G16B16A16_TYPELESS) == DXGI_FORMAT_R16G16B16A16_FLOAT);
+    CHECK(format_zero_rtv(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
     test_cast_families();
     test_cast_lists();
     test_colour_targets();
