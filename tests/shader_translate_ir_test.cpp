@@ -883,6 +883,36 @@ static void test_memory(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out,
     CHECK(translate_with(ir, k_lds, sizeof(k_lds), small_lds, false, &desc, &out, &dump));
     CHECK(count(dump, "br i1") >= 1);
 
+    // A DS_READ2/WRITE2 pair may share its bounds guard only when the even first
+    // dword and its odd companion cannot wrap or straddle the LDS allocation.
+    ShaderInfo pair_info = wave64_info();
+    pair_info.threads[0] = pair_info.wave_size = 32;
+    pair_info.group_id_mask = 1;
+    pair_info.lds_bytes = 128;
+    u32 pair_code[] = {
+        0x34020081, 0x4a020202, 0x34020283, // v1 = (2 * v0 + group_id.x) << 3
+        0x7e0c0300, 0x7e0e0202,             // v6 = v0; v7 = group_id.x
+        0x7da80090,                         // v_cmpx_gt_u32 16, v0
+        0xd8380100, 0x00070601,             // ds_write2_b32 v1, v6, v7, offsets 0,1
+        0xbefe03c1, 0xbf8cc07f, 0xbf8a0000, // restore EXEC, wait, barrier
+        0xd8dc0100, 0x04000001,             // ds_read2_b32 v[4:5], v1, offsets 0,1
+        0xbf8cc07f, 0x34040083, 0xe0741000, 0x80000402, END,
+    };
+    CHECK(translate_with(ir, pair_code, sizeof(pair_code), pair_info, false, &desc, &out, &dump));
+    CHECK(count(dump, "br i1") == 1 && count(dump, "icmp ule") == 1 && count(dump, "load i32 @lds") == 2);
+    // Unknown alignment, odd first offset, nonadjacent offsets, and an odd-sized
+    // allocation all need independent bounds checks. Do not elide them.
+    for (u32 mode = 0; mode < 4; ++mode) {
+        pair_code[0] = mode == 0 ? 0x34020084 : 0x34020081;
+        pair_code[2] = mode == 0 ? 0xbf800000 : 0x34020283;
+        u32 offsets = mode == 1 ? 0x0201 : mode == 2 ? 0x0300 : 0x0100;
+        pair_code[6] = 0xd8380000 | offsets;
+        pair_code[11] = 0xd8dc0000 | offsets;
+        pair_info.lds_bytes = mode == 3 ? 124 : 128;
+        CHECK(translate_with(ir, pair_code, sizeof(pair_code), pair_info, false, &desc, &out, &dump));
+        CHECK(count(dump, "br i1") == 2 && count(dump, "icmp ule") == 2 && count(dump, "load i32 @lds") == 2);
+    }
+
     // A glc load makes the program's read-write views globally coherent: the heap view and the root UAV.
     CHECK(translate_with(ir, k_coherent, sizeof(k_coherent), wave32, false, &desc, &out, &dump));
     CHECK(count(dump, "ResourceProperties { i32 20491, i32 0 }") == 2);
