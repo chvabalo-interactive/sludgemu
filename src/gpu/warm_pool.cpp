@@ -596,21 +596,26 @@ static void on_reply(Pool* pool, Helper* h) {
         }
         WarmStatus raw_status = (WarmStatus)r.status;
         WarmStatus status = raw_status;
-        if (status == WARM_LATER && d.compile_commit_limit && clamped_helper_threads(d.helper_threads) == 1) {
+        // A pair sharing a device can cross the cap together. Both are retried alone; neither is blamed.
+        bool over_commit = false;
+        if (status == WARM_LATER && d.compile_commit_limit) {
             PROCESS_MEMORY_COUNTERS m = {};
             m.cb = sizeof(m);
             if (K32GetProcessMemoryInfo(h->process, &m, sizeof(m)) &&
                 m.PeakPagefileUsage > h->commit_at_hello + d.compile_commit_limit)
-                status = WARM_TOO_MUCH_MEMORY;
+                over_commit = true;
         }
+        if (over_commit)
+            status = WARM_TOO_MUCH_MEMORY;
         if (status == WARM_MADE)
             note_made(h, r.entry);
         d.done(d.context, r.entry, status, r.ms);
         if (raw_status == WARM_LATER) {
             // The helper is exiting (code 6) and will not process further entries.
+            WarmStatus rest = over_commit ? WARM_TOO_MUCH_MEMORY : WARM_LATER;
             if (!pool->stopping) {
                 for (u32 k = 0; k < h->inflight_count; k++)
-                    d.done(d.context, h->inflight[k], WARM_LATER, 0);
+                    d.done(d.context, h->inflight[k], rest, 0);
             }
             h->inflight_count = 0;
             end_helper(pool, h);

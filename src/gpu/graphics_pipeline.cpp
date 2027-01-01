@@ -1,5 +1,6 @@
 #include "gpu/graphics_pipeline.h"
 #include "gpu/pipeline_admission.h"
+#include "gpu/shader_notice.h"
 
 #include <string.h>
 
@@ -614,6 +615,7 @@ static HRESULT call_create_graphics(ID3D12Device* device, const D3D12_GRAPHICS_P
 static HRESULT create_described(void* context, const D3D12_CACHED_PIPELINE_STATE& cached,
                                 ID3D12PipelineState** out) {
     const auto& desc = *(const GraphicsPipelineDesc*)context;
+    ShaderCompileScope compiling(!cached.CachedBlobSizeInBytes);
     if (desc.mesh) {
         CachedMeshStream s = {};
         s.stream = desc.stream;

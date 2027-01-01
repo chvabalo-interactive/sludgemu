@@ -44,6 +44,14 @@ describe("validateProfile", () => {
       expect(validateProfile(patched({ achievementToastPosition: invalid as Profile["achievementToastPosition"] }))).not.toBeNull();
   });
 
+  it("validates all six shader notice anchors and an unset preference", () => {
+    for (const shaderNoticePosition of [0, 1, 2, 3, 4, 5, null] as const)
+      expect(validateProfile(patched({ shaderNoticePosition }))).toBeNull();
+    for (const invalid of [-1, 6, 2.5, "3"])
+      expect(validateProfile(patched({ shaderNoticePosition: invalid as Profile["shaderNoticePosition"] })))
+        .toBe("Unknown shader compilation position.");
+  });
+
   it("does not freeze shared preferences in a new game profile", () => {
     expect(gameProfileFromDefaults(patched({
       upscaler: "fsr", fullscreen: true, vsync: false, outputHeight: 900, dlssMode: 3, fsrMode: 4, console: true,

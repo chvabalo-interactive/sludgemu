@@ -103,18 +103,28 @@ int main() {
     CHECK(appearance_theme_load() == Theme::Midnight);
     temp.write_theme("molten");
     using Position = AchievementToastPosition;
-    // Legacy/missing settings retain guest hints, initially bottom-center.
-    CHECK(user_settings_load().achievement_toast_position == Position::GameDefault);
+    // Legacy/missing settings retain guest toast hints but default shader notices to top-center.
+    UserSettings defaults = user_settings_load();
+    CHECK(defaults.achievement_toast_position == Position::GameDefault);
+    CHECK(defaults.shader_notice_position == Position::TopCenter);
     temp.write("scale=110\nachievement_toast_position=-1\nachievement_toast_position=6\n"
-               "achievement_toast_position=bogus\nachievement_toast_position=2x\n");
-    CHECK(user_settings_load().achievement_toast_position == Position::GameDefault);
-    CHECK(user_settings_load().scale == 1.10f);
+               "achievement_toast_position=bogus\nachievement_toast_position=2x\n"
+               "shader_notice_position=-1\nshader_notice_position=6\n"
+               "shader_notice_position=bogus\nshader_notice_position=2x\n");
+    UserSettings malformed = user_settings_load();
+    CHECK(malformed.achievement_toast_position == Position::GameDefault);
+    CHECK(malformed.shader_notice_position == Position::TopCenter);
+    CHECK(malformed.scale == 1.10f);
 
     for (unsigned i = 0; i < 6; ++i) {
-        char text[128];
-        std::snprintf(text, sizeof(text), "achievement_toast_position=%u\nachievement_toast_position=garbage\n", i);
+        char text[160];
+        std::snprintf(text, sizeof(text),
+                      "achievement_toast_position=%u\nachievement_toast_position=garbage\n"
+                      "shader_notice_position=%u\nshader_notice_position=garbage\n", i, 5 - i);
         temp.write(text);
-        CHECK(user_settings_load().achievement_toast_position == (Position)i);
+        UserSettings positions = user_settings_load();
+        CHECK(positions.achievement_toast_position == (Position)i);
+        CHECK(positions.shader_notice_position == (Position)(5 - i));
     }
     // An effective CLI override is never written back by an unrelated overlay
     // edit; the global user's explicit saved setting survives.
@@ -137,6 +147,16 @@ int main() {
     CHECK(user_settings_save_edits(effective));
     CHECK(user_settings_load().achievement_toast_position == Position::GameDefault);
     CHECK(!temp.contains_position());
+    CHECK(user_settings_load().shader_notice_position == Position::BottomCenter);
+
+    // In-game edits must preserve a shader notice position changed in the launcher.
+    temp.write("shader_notice_position=4\n");
+    effective.opacity = .78f;
+    CHECK(user_settings_save_edits(effective));
+    UserSettings saved = user_settings_load();
+    CHECK(saved.shader_notice_position == Position::TopLeft);
+    CHECK(saved.opacity == .78f);
+
     // Existing users retain the exact compact HUD. Only explicit extra metrics are saved.
     temp.write("graph=1\nmemory=1\nstreaming=0\n");
     UserSettings compact = user_settings_load();

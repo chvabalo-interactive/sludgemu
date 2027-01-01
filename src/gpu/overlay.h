@@ -22,15 +22,15 @@
 // launch-time options persist across titles and launches. Command-line flags still win for the
 // session and are never persisted.
 //
-// Laziness: before the first activation (a hotkey or SLUDGE_OVERLAY=1) no ImGui context, font,
-// heap, queue or device object exists and nothing is polled. Costly telemetry is polled on the
+// Laziness: until a surface or notification first needs drawing, no ImGui context, font,
+// heap, queue or device object exists. Costly telemetry is polled on the
 // present thread at most every OVERLAY_POLL_INTERVAL_US (see gpu/overlay_telemetry.h), only
 // while the HUD is visible.
 
 struct ID3D12CommandQueue;
 struct ID3D12GraphicsCommandList;
 
-// True while the HUD, panel or a non-interactive achievement notification needs drawing.
+// Samples shader activity on the presenter and reports whether any surface needs drawing.
 bool overlay_active();
 // The presenter reports only successful native presents, under its lock.
 void overlay_presented(u64 now_us);

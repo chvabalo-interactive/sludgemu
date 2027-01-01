@@ -19,6 +19,13 @@ describe("per-game settings", () => {
     expect(effectiveGameProfile(DEFAULT_PROFILE, game).achievementToastPosition).toBeNull();
   });
 
+  it("uses the global shader notice position even if a game profile contains a stale value", () => {
+    const game = { vsync: false, shaderNoticePosition: 5 as const };
+    expect(effectiveGameProfile({ ...DEFAULT_PROFILE, shaderNoticePosition: 0 }, game))
+      .toMatchObject({ vsync: false, shaderNoticePosition: 0 });
+    expect(effectiveGameProfile(DEFAULT_PROFILE, game).shaderNoticePosition).toBeNull();
+  });
+
   it("keeps explicit false and zero, and resets only the requested field", () => {
     const game = patchGameProfile({}, { vsync: false, outputHeight: 0, kbm: false });
     expect(patchGameProfile(game, { vsync: null })).toEqual({ outputHeight: 0, kbm: false });

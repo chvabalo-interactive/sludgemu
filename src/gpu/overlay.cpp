@@ -16,9 +16,11 @@
 #include "hle/xgameruntime/achievements.h"
 #include "hle/xgameruntime/text_entry.h"
 #include "gpu/gpu.h"
+#include "gpu/hud_memory.h"
 #include "gpu/overlay_telemetry.h"
 #include "generated/overlay_icon.h" // build-time RGBA pixels of sludgemu32.png (src/CMakeLists.txt)
 #include "gpu/presenter.h"
+#include "gpu/shader_notice.h"
 #include "gpu/streamline.h"
 #include "gpu/user_settings.h"
 #include "hle/fidelityfx/fidelityfx.h"
@@ -143,6 +145,8 @@ struct OverlayState {
     ImVec2 hud_size;
     ImGuiStyle base_style;    // unscaled style for DPI and user scale changes
     f32 ui_scale;             // current dpi * settings.scale, set before NewFrame, used by ui()
+    ShaderNotice shader_notice;
+    bool show_shader_notice;
     bool settings_dirty;      // an edit awaits its debounced save
     bool save_failed;         // last save attempt failed (shown in the panel footer)
     double saved_at;          // ImGui time of the last successful save (for the "Saved" cue)
@@ -713,8 +717,11 @@ static void build_hud() {
     // For the expanded HUD only, fit optional rows even on a short handheld display.
     // The published compact HUD uses its exact original metrics, size and layout.
     const f32 original_scale = g->ui_scale;
+    const HudGpuMemory gpu_row = hud_gpu_memory(gpu_uma(), g->video.local_budget, g->video.local_dedicated);
+    const unsigned memory_detail_rows = 3 + ((g->video_ok && gpu_row.detail_label) ? 1 : 0);
     const unsigned groups = set.hud_frame_details + set.hud_memory_details + set.hud_storage_details;
-    const unsigned rows = 2 * set.hud_frame_details + 3 * set.hud_memory_details + 3 * set.hud_storage_details;
+    const unsigned rows =
+        2 * set.hud_frame_details + memory_detail_rows * set.hud_memory_details + 3 * set.hud_storage_details;
     const f32 estimate = ui(190.0f + rows * 24.0f + groups * 12.0f);
     const f32 room = ImGui::GetIO().DisplaySize.y - ui(24.0f);
     const f32 fit = groups && estimate > 0.0f ? fminf(1.0f, fmaxf(0.1f, room / estimate)) : 1.0f;
@@ -811,14 +818,16 @@ static void build_hud() {
         if (set.memory) {
             info_row("Private memory", "%.0f MiB", (double)g->ram_private / MiB(1));
             if (g->video_ok)
-                info_row("VRAM", "%.0f / %.0f MiB", (double)g->video.local_usage / MiB(1),
-                         (double)g->video.local_budget / MiB(1));
+                info_row(gpu_row.label, "%.0f / %.0f MiB", (double)g->video.local_usage / MiB(1),
+                         (double)gpu_row.ceiling / MiB(1));
         }
         if (set.hud_memory_details) {
             ImGui::Separator();
             info_row("Working set", "%.0f MiB", (double)g->ram_working / MiB(1));
             info_row("Peak working set", "%.0f MiB", (double)g->ram_peak / MiB(1));
             info_row("System available", "%.0f MiB", (double)g->sys_avail / MiB(1));
+            if (g->video_ok && gpu_row.detail_label)
+                info_row(gpu_row.detail_label, "%.0f MiB", (double)gpu_row.detail / MiB(1));
         }
         if (set.streaming) {
             ImGui::TextDisabled("stream");
@@ -1028,12 +1037,17 @@ static void build_page(int category) {
         if (row_check("Show HUD", "Toggle for this session. Set startup visibility in the launcher.", &visible))
             visible ? hud_show() : hud_hide();
         g.settings_dirty |= row_check("Frame time graph", "Show intervals between native presents.", &set.graph);
-        g.settings_dirty |= row_check("Memory usage", "Show private bytes and video memory usage and budget.", &set.memory);
+        g.settings_dirty |= row_check("Memory usage",
+                                      "Show private bytes and GPU memory. Discrete GPUs show VRAM against the OS "
+                                      "budget; unified GPUs show usage against dedicated memory.",
+                                      &set.memory);
         g.settings_dirty |= row_check("Streaming", "Show DirectStorage requests and throughput.", &set.streaming);
         section("Additional metrics");
         g.settings_dirty |= row_check("Frame time details", "Add median, 95th percentile and total native presents.",
                                       &set.hud_frame_details);
-        g.settings_dirty |= row_check("Memory details", "Add working set, peak working set and available system RAM.",
+        g.settings_dirty |= row_check("Memory details",
+                                      "Add working set, peak working set, available system RAM, and on unified "
+                                      "GPUs the GPU figure the main row does not show.",
                                       &set.hud_memory_details);
         g.settings_dirty |= row_check("Storage details", "Add cumulative requests, Zlib, BCPack and tiled pages.",
                                       &set.hud_storage_details);
@@ -1227,10 +1241,41 @@ static void build_text_entry() {
     text_entry_unlock();
 }
 
+static void draw_shader_notice() {
+    const unsigned anchor = (unsigned)g_overlay.settings.shader_notice_position;
+    const ImVec2 screen = ImGui::GetIO().DisplaySize;
+    ImGui::PushFont(g_overlay.font_semibold, 0.0f);
+    const u32 active = g_overlay.shader_notice.active;
+    char label[40] = "Recent shader activity";
+    if (active)
+        snprintf(label, sizeof(label), "Compiling shaders (%u)", active);
+    const ImVec2 text = ImGui::CalcTextSize(label);
+    const float h = text.y + ui(16), w = text.x + ui(50), margin = ui(16);
+    const float x = anchor % 3 == 1 ? margin : anchor % 3 == 2 ? screen.x - w - margin : (screen.x - w) * .5f;
+    const float y = anchor >= 3 ? margin : screen.y - h - margin;
+    const ImVec2 lo(roundf(x), roundf(y)), hi(lo.x + w, lo.y + h);
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    dl->AddRectFilled(lo, hi, rgba32(palette.bg, .96f), h * .5f);
+    dl->AddRect(lo, hi, rgba32(palette.border), h * .5f);
+    const ImVec2 center(lo.x + ui(19), lo.y + h * .5f);
+    if (active) {
+        const float angle = (float)fmod(ImGui::GetTime() * 5.0, 6.283185);
+        dl->AddCircle(center, ui(6), rgba32(palette.secondary), 24, ui(2));
+        dl->PathArcTo(center, ui(6), angle, angle + 4.2f, 16);
+        dl->PathStroke(rgba32(palette.accent), ui(2));
+    } else {
+        dl->AddCircleFilled(center, ui(4), rgba32(palette.accent));
+    }
+    dl->AddText(ImVec2(lo.x + ui(34), lo.y + ui(8)), rgba32(palette.fg), label);
+    ImGui::PopFont();
+}
+
 static void build_ui(OverlayBackdrop& backdrop) {
     OverlayState* g = &g_overlay;
     if (g->active)
         build_hud();
+    if (g->show_shader_notice)
+        draw_shader_notice();
     if (g->panel)
         build_panel(backdrop);
     if (achievement_toast_active())
@@ -1240,7 +1285,13 @@ static void build_ui(OverlayBackdrop& backdrop) {
 }
 
 bool overlay_active() {
-    return !g_overlay.failed && (g_overlay.active || g_overlay.panel || achievement_toast_active() || text_entry_open());
+    OverlayState& g = g_overlay;
+    if (g.failed)
+        return false;
+    const u32 active = shader_activity.active.load(std::memory_order_acquire);
+    const u32 completed = shader_activity.completed.load(std::memory_order_relaxed);
+    g.show_shader_notice = g.shader_notice.update(active, completed, GetTickCount64());
+    return g.show_shader_notice || g.active || g.panel || achievement_toast_active() || text_entry_open();
 }
 
 void overlay_presented(u64 now_us) {

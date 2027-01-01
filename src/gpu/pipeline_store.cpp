@@ -10,6 +10,7 @@
 #include "gpu/pipeline_admission.h"
 #include "gpu/warm_prefix_certificate.h"
 #include "gpu/shader_cache.h"
+#include "gpu/shader_notice.h"
 #include "gpu/shader_schedule.h"
 
 #define STORE_MAGIC  0x50534c53u // "SLSP"
@@ -1742,6 +1743,7 @@ static HRESULT create_compute(void* context, const D3D12_CACHED_PIPELINE_STATE& 
     if (m->cached_only && !cached.CachedBlobSizeInBytes)
         return PIPELINE_E_CACHE_MISS;
     m->desc.CachedPSO = cached;
+    ShaderCompileScope compiling(!cached.CachedBlobSizeInBytes);
     return call_create_compute(m->device, &m->desc, out);
 }
 

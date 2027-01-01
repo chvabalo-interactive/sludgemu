@@ -188,6 +188,7 @@ set(SLUDGE_RUNTIME_SOURCES
     gpu/achievement_toast.cpp
     gpu/achievement_ui.h
     gpu/overlay_telemetry.h
+    gpu/shader_notice.h
     gpu/gpu.h
     gpu/gpu_ring.h
     gpu/gpu_ring.cpp

@@ -12,7 +12,7 @@ mod native_settings;
 const CONFIG_VERSION: u32 = 3;
 const OUTPUT_HEIGHTS: &[u32] = &[0, 720, 900, 1080, 1440, 2160];
 const UPSCALE_MODES: &[u32] = &[0, 1, 2, 3, 4];
-const ACHIEVEMENT_TOAST_POSITIONS: &[u32] = &[0, 1, 2, 3, 4, 5];
+const NOTIFICATION_POSITIONS: &[u32] = &[0, 1, 2, 3, 4, 5];
 
 /// Native UTF-8 buffer sizes in src/runtime.h (watch_write[128], trace_exec[256]).
 pub const WATCH_WRITE_MAX: usize = 127;
@@ -57,6 +57,8 @@ pub struct Profile {
     pub fsr_mode: Option<u32>,
     /// A global native preference only: None permits the title notification hint.
     pub achievement_toast_position: Option<u32>,
+    /// Global only: None uses the runtime default of top center.
+    pub shader_notice_position: Option<u32>,
     pub log_level: String,
     pub kbm: bool,
     pub console: bool,
@@ -94,6 +96,7 @@ impl Default for Profile {
             dlss_mode: None,
             fsr_mode: None,
             achievement_toast_position: None,
+            shader_notice_position: None,
             log_level: "info".to_string(),
             kbm: false,
             console: false,
@@ -132,8 +135,9 @@ impl GameProfile {
         let mut fields: BTreeMap<String, serde_json::Value> =
             serde_json::from_value(serde_json::to_value(profile).expect("Profile serializes"))
                 .expect("Profile is an object");
-        // Global-only preference did not exist in v1/v2. Never create a game override.
+        // Global-only preferences did not exist in v1/v2. Never create game overrides.
         fields.remove("achievementToastPosition");
+        fields.remove("shaderNoticePosition");
         Self(fields)
     }
 
@@ -150,6 +154,9 @@ impl GameProfile {
         for (name, value) in &self.0 {
             if name == "achievementToastPosition" {
                 return Err("Achievement toast position is a global setting.".into());
+            }
+            if name == "shaderNoticePosition" {
+                return Err("Shader compilation position is a global setting.".into());
             }
             if !object.contains_key(name) {
                 return Err(format!("Unknown game setting: {name}"));
@@ -197,8 +204,11 @@ pub fn validate_profile(p: &Profile) -> Result<(), String> {
     {
         return Err("Unknown upscaling mode.".to_string());
     }
-    if p.achievement_toast_position.is_some_and(|position| !ACHIEVEMENT_TOAST_POSITIONS.contains(&position)) {
+    if p.achievement_toast_position.is_some_and(|position| !NOTIFICATION_POSITIONS.contains(&position)) {
         return Err("Unknown achievement toast position.".into());
+    }
+    if p.shader_notice_position.is_some_and(|position| !NOTIFICATION_POSITIONS.contains(&position)) {
+        return Err("Unknown shader compilation position.".into());
     }
     one_of(
         &p.log_level,
@@ -726,6 +736,25 @@ mod tests {
     }
 
     #[test]
+    fn shader_notice_position_is_global_only() {
+        let old: Profile = serde_json::from_str(r#"{"kbm":true}"#).unwrap();
+        assert_eq!(old.shader_notice_position, None);
+        let migrated = GameProfile::legacy(old);
+        assert!(!migrated.0.contains_key("shaderNoticePosition"));
+        let game: GameProfile = serde_json::from_str(r#"{"vsync":false}"#).unwrap();
+        for position in 0..=5 {
+            let global = Profile { shader_notice_position: Some(position), ..Profile::default() };
+            validate_profile(&global).unwrap();
+            assert_eq!(game.effective(&global).unwrap().shader_notice_position, Some(position));
+            assert_eq!(migrated.effective(&global).unwrap().shader_notice_position, Some(position));
+        }
+        let invalid = Profile { shader_notice_position: Some(6), ..Profile::default() };
+        assert_eq!(validate_profile(&invalid).unwrap_err(), "Unknown shader compilation position.");
+        let bad: GameProfile = serde_json::from_str(r#"{"shaderNoticePosition":0}"#).unwrap();
+        assert_eq!(bad.effective(&Profile::default()).unwrap_err(), "Shader compilation position is a global setting.");
+    }
+
+    #[test]
     fn legacy_profiles_remain_full_and_keep_old_launch_values() {
         let old: Profile = serde_json::from_str(r#"{"vsync":false,"model":"series-x"}"#).unwrap();
         let game = GameProfile::legacy(old.clone());
@@ -789,17 +818,24 @@ mod tests {
         // Same config path used by save_defaults, get_state and launch_title.
         with_config_paths(&config, &settings, true, |cfg| {
             assert_eq!(cfg.defaults.achievement_toast_position, None);
+            assert_eq!(cfg.defaults.shader_notice_position, None);
             cfg.defaults.achievement_toast_position = Some(0);
+            cfg.defaults.shader_notice_position = Some(5);
             Ok(())
         }).unwrap();
-        assert_eq!(std::fs::read_to_string(&settings).unwrap(), "dlss=1\ngpu_debug=0\nvsync=0\nhud_x=500\nachievement_toast_position=0\n");
+        assert_eq!(std::fs::read_to_string(&settings).unwrap(), "dlss=1\ngpu_debug=0\nvsync=0\nhud_x=500\nachievement_toast_position=0\nshader_notice_position=5\n");
+        let saved = std::fs::read_to_string(&config).unwrap();
+        assert!(serde_json::from_str::<serde_json::Value>(&saved).unwrap()["defaults"].get("shaderNoticePosition").is_none());
         with_config_paths(&config, &settings, false, |cfg| {
             assert_eq!(cfg.defaults.achievement_toast_position, Some(0));
             assert_eq!(cfg.profiles["game"].effective(&cfg.defaults).unwrap().achievement_toast_position, Some(0));
+            assert_eq!(cfg.defaults.shader_notice_position, Some(5));
+            assert_eq!(cfg.profiles["game"].effective(&cfg.defaults).unwrap().shader_notice_position, Some(5));
             Ok(())
         }).unwrap();
         with_config_paths(&config, &settings, true, |cfg| {
             cfg.defaults.achievement_toast_position = None;
+            cfg.defaults.shader_notice_position = None;
             Ok(())
         }).unwrap();
         assert_eq!(std::fs::read_to_string(&settings).unwrap(), "dlss=1\ngpu_debug=0\nvsync=0\nhud_x=500\n");

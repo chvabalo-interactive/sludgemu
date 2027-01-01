@@ -47,6 +47,7 @@
 #include "gpu/shader_programs.h"
 #include "gpu/shader_schedule.h"
 #include "gpu/static_samplers.h"
+#include "gpu/shader_notice.h"
 #include "gpu/warm_pool.h"
 #include "hle/d3d12/d3d12_objects.h"
 #include "hle/d3d12/d3d12_tables.h"
@@ -1611,7 +1612,12 @@ static bool compile_compute_isolated(ConsolePipelineState* pso, u64 key, ID3DBlo
     pool.unflushed = isolated_unflushed_cb;
     pool.context = &res;
     pool.dred = gpu_options().dred;
-    bool ran = warm_pool_run(pool);
+    bool ran;
+    {
+        // The helper has its own counters. Count its one admitted job here, not the wait for a slot.
+        ShaderCompileScope compiling;
+        ran = warm_pool_run(pool);
+    }
 
     AcquireSRWLockExclusive(&g_isolated_lock);
     g_isolated_active--;

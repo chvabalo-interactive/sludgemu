@@ -1,7 +1,11 @@
 #include <math.h>
 #include <string.h>
+#include <wchar.h>
 
+#include "gpu/hud_memory.h"
 #include "gpu/overlay_telemetry.h"
+#include "gpu/shader_notice.h"
+#include "gpu/warm_progress.h"
 #include "gpu/appearance_palette.h"
 #include "gpu/achievement_toast_motion.h"
 #include "gpu/achievement_toast_asset.h"
@@ -216,7 +220,74 @@ static void test_theme_colors() {
     }
 }
 
+static void test_warm_progress_labels() {
+    const wchar_t* compute_ran = warm_ui_heading(WarmUiSet::DispatchedCompute);
+    const wchar_t* compute_idle = warm_ui_heading(WarmUiSet::UnusedCompute);
+    const wchar_t* graphics_drew = warm_ui_heading(WarmUiSet::DrawnGraphics);
+    const wchar_t* graphics_idle = warm_ui_heading(WarmUiSet::UnusedGraphics);
+    CHECK(wcscmp(compute_ran, compute_idle) != 0);
+    CHECK(wcscmp(graphics_drew, graphics_idle) != 0);
+    CHECK(wcscmp(compute_ran, graphics_drew) != 0);
+    CHECK(wcscmp(warm_ui_heading(WarmUiSet::Cached), compute_ran) != 0);
+    CHECK(wcscmp(warm_ui_action(WarmUiAction::Translating), warm_ui_action(WarmUiAction::Creating)) != 0);
+    CHECK(wcscmp(warm_ui_action(WarmUiAction::Loading), warm_ui_action(WarmUiAction::Creating)) != 0);
+}
+
+static void test_hud_gpu_memory() {
+    // Discrete: the local budget is the chip, and there is no second figure.
+    HudGpuMemory discrete = hud_gpu_memory(false, MiB(8192), MiB(8192));
+    CHECK(strcmp(discrete.label, "VRAM") == 0);
+    CHECK(discrete.ceiling == MiB(8192) && !discrete.detail_label);
+
+    // This 780M: dedicated 8088, local budget 19468. The row must not claim 19468 as VRAM.
+    HudGpuMemory uma = hud_gpu_memory(true, MiB(19468), MiB(8088));
+    CHECK(strcmp(uma.label, "GPU memory") == 0);
+    CHECK(uma.ceiling == MiB(8088));
+    CHECK(uma.detail_label && strcmp(uma.detail_label, "GPU budget") == 0 && uma.detail == MiB(19468));
+
+    // A sub-1 GiB dedicated figure is a carveout, not the pool. Budget stays the ceiling, unnamed as VRAM.
+    HudGpuMemory carveout = hud_gpu_memory(true, MiB(8000), MiB(128));
+    CHECK(strcmp(carveout.label, "GPU memory") == 0);
+    CHECK(carveout.ceiling == MiB(8000));
+    CHECK(carveout.detail_label && strcmp(carveout.detail_label, "Dedicated") == 0 && carveout.detail == MiB(128));
+
+    // No dedicated figure: nothing extra to show. Dedicated above the budget means the OS already
+    // tightened the pool, so the ceiling is the budget and the details row names the advertisement.
+    HudGpuMemory none = hud_gpu_memory(true, MiB(4096), 0);
+    CHECK(none.ceiling == MiB(4096) && !none.detail_label);
+    HudGpuMemory tight = hud_gpu_memory(true, MiB(6000), MiB(8000));
+    CHECK(tight.ceiling == MiB(6000) && tight.detail_label && strcmp(tight.detail_label, "Dedicated") == 0);
+    HudGpuMemory same = hud_gpu_memory(true, MiB(8088), MiB(8088));
+    CHECK(same.ceiling == MiB(8088) && !same.detail_label);
+}
+
 void test_overlay() {
+    ShaderNotice notice;
+    CHECK(!notice.update(0, 0, 1000));
+    const u32 baseline = shader_activity.completed.load();
+    auto sample = [&](u64 now) {
+        return notice.update(shader_activity.active.load(), shader_activity.completed.load() - baseline, now);
+    };
+    {
+        ShaderCompileScope first;
+        {
+            ShaderCompileScope second;
+            CHECK(sample(1100) && notice.active == 2);
+        }
+        CHECK(sample(1200) && notice.active == 1);
+        CHECK(sample(3000));
+    }
+    CHECK(sample(4000) && notice.active == 0);
+    CHECK(notice.update(0, 2, 4749));
+    CHECK(!notice.update(0, 2, 4750));
+    // Both starts and finishes fell between frames. A new burst extends the hold.
+    CHECK(notice.update(0, 4, 6000) && notice.active == 0);
+    CHECK(notice.update(0, 5, 6600));
+    CHECK(notice.update(0, 5, 6800));
+    CHECK(!notice.update(0, 5, 7350));
+
+    test_warm_progress_labels();
+    test_hud_gpu_memory();
     test_theme_colors();
     test_achievement_banner();
     test_achievement_toast_position();

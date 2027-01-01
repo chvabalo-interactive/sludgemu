@@ -18,8 +18,10 @@
 // After the last device reopen, remaining time goes to creating costly recorded pipelines on the
 // title device itself. Admission and live retention are memory bounded even for --warm-all-pipelines.
 //
-// After a second a small native window shows the title in its caption and the current warm-up stage
-// and count in its body. Quick starts show nothing; closing the window still quits the title.
+// After a second a small native window shows the title in its caption, which set is being prepared
+// (compute the game ran, graphics it drew, compute not yet run, graphics not yet drawn) and that
+// set's count. The count resets when the set changes. Quick starts show nothing; closing the window
+// still quits the title.
 
 #pragma once
 

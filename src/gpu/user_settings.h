@@ -21,6 +21,8 @@ struct UserSettings {
     // Unset follows the title's notification hint (bottom-center initially).
     // An explicit choice is shared by launcher and native CLI, not a game override.
     AchievementToastPosition achievement_toast_position = AchievementToastPosition::GameDefault;
+    // Global only; shader notices do not follow the title's notification hint.
+    AchievementToastPosition shader_notice_position = AchievementToastPosition::TopCenter;
 };
 
 UserSettings user_settings_load();

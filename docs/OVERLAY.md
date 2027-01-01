@@ -26,10 +26,24 @@ game; other keyboard input still goes to the game.
 
 - Native FPS and average frame time from the game's presents
 - A frametime graph
-- RAM (this process) and VRAM usage/budget
+- RAM (this process) and GPU memory. A discrete adapter shows VRAM usage against the OS budget. A unified adapter shows usage against the driver's dedicated figure; the OS budget includes shared system memory and is a memory-detail row named GPU budget, not VRAM
 - Streaming rate (DirectStorage requests and data per second)
 
 Super Resolution does not generate frames. There is no generated FPS counter.
+
+## Shader compilation notice
+
+**Compiling shaders (6)** means six shader or pipeline jobs are running, not six left
+in the queue. Cache hits don't count. When the last job finishes, **Recent shader activity**
+stays visible for 750 ms so you can see it after a stalled frame resumes.
+The notice works even with the performance HUD and settings panel closed.
+
+Change **Shader compilation position** in desktop Settings to move the notice from
+top-center. This preference applies to all games, including direct CLI launches.
+
+The shared `settings.ini` key `shader_notice_position` accepts `0` for bottom-center,
+`1` for bottom-left, `2` for bottom-right, `3` for top-center, `4` for top-left, and `5`
+for top-right. Removing the key restores top-center.
 
 ## Local achievements
 

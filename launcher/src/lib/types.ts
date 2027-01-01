@@ -21,6 +21,7 @@ export interface Profile {
   dlssMode: number | null;
   fsrMode: number | null;
   achievementToastPosition: AchievementToastPosition | null;
+  shaderNoticePosition: AchievementToastPosition | null;
   logLevel: LogLevel;
   kbm: boolean;
   console: boolean;
@@ -55,6 +56,7 @@ export const DEFAULT_PROFILE: Profile = {
   dlssMode: null,
   fsrMode: null,
   achievementToastPosition: null,
+  shaderNoticePosition: null,
   logLevel: "info",
   kbm: false,
   console: false,
@@ -79,7 +81,7 @@ export const DEFAULT_PROFILE: Profile = {
 };
 
 /** Stored game settings contain only fields that the user explicitly overrides. */
-export type GameProfile = Partial<Omit<Profile, "achievementToastPosition">>;
+export type GameProfile = Partial<Omit<Profile, "achievementToastPosition" | "shaderNoticePosition">>;
 
 /** A game without overrides follows freshly read defaults, while these native preferences
  * stay unset so the runtime can use its saved preference and allow in-game adjustments. */
@@ -96,7 +98,12 @@ export function gameProfileFromDefaults(defaults: Profile): Profile {
 }
 
 export function effectiveGameProfile(defaults: Profile, overrides: GameProfile): Profile {
-  return { ...gameProfileFromDefaults(defaults), ...overrides, achievementToastPosition: defaults.achievementToastPosition };
+  return {
+    ...gameProfileFromDefaults(defaults),
+    ...overrides,
+    achievementToastPosition: defaults.achievementToastPosition,
+    shaderNoticePosition: defaults.shaderNoticePosition,
+  };
 }
 
 export function sameGameProfile(a: GameProfile, b: GameProfile): boolean {
@@ -106,7 +113,7 @@ export function sameGameProfile(a: GameProfile, b: GameProfile): boolean {
 
 export function inheritGameField(overrides: GameProfile, key: keyof Profile): GameProfile {
   const next = { ...overrides };
-  if (key !== "achievementToastPosition") delete next[key];
+  if (key !== "achievementToastPosition" && key !== "shaderNoticePosition") delete next[key];
   return next;
 }
 
