@@ -319,6 +319,7 @@ struct Translator {
     u64 (*live_in)[2];
     // Those of them it may read as plain values (see analyze_liveness).
     u64 (*value_live_in)[2];
+    u64 (*flat_defs)[2]; // retained to account for injected loop-cap reads after planning
     TagState tags;   // tags before the instruction being emitted
     u32 inst_offset; // the instruction being emitted, for messages
     u32 inst_index;  // and its index in the program

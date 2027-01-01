@@ -3145,7 +3145,10 @@ static bool analyze_liveness(Translator& t) {
     solve_liveness(p, use, def, t.live_in);
     solve_liveness(p, value_use, value_def, t.value_live_in);
     free(use);
-    free(def);
+    if (t.keep_lane_liveness)
+        t.flat_defs = def;
+    else
+        free(def);
     free(value_use);
     free(value_def);
     return true;
@@ -3562,6 +3565,7 @@ void translate_release(Translator& t) {
     free(t.xor_swap_role);
     free(t.live_in);
     free(t.value_live_in);
+    free(t.flat_defs);
     free(t.lane_write);
     free(t.lane_read_value);
     exec_nesting_release(t.exec_nesting);

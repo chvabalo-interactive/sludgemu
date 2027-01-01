@@ -2055,13 +2055,17 @@ static bool emit_readlane_wave64(IrTranslator& x, const RdnaInst& in) {
     return true;
 }
 
-// read_first(v, m) without exact lanes: the value of the first lane of the desktop wave whose mask is set,
+// read_first(v, m): the value of the first lane of the desktop wave whose mask is set,
 // lane 0's if none is.
 static IrVal read_first(IrTranslator& x, IrVal v, IrVal mask) {
-    IrVal candidate = x.sel(x.nonzero(mask), x.lane, x.k(0xFFFFFFFFu));
-    IrVal first = x.dx(DXOP_WaveActiveOp, IR_I32, candidate, x.k(2), x.k(1)); // WaveActiveMin, unsigned
-    IrVal lane = x.sel(x.eq(first, x.k(0xFFFFFFFFu)), x.k(0), first);
-    return x.dx(DXOP_WaveActiveBit, IR_I32, x.sel(x.eq(x.lane, lane), v, x.k(0)), x.k(1)); // WaveActiveBitOr
+    // Elect a source directly, without reducing lane indices and broadcasting the
+    // minimum just to compare it with each lane. Preserve the empty EXEC fallback:
+    // an excluded lane zero contributes nothing, not the first participating lane.
+    IrVal active = x.nonzero(mask);
+    IrVal first = ti_first_active_lane(x, active);
+    IrVal empty = x.lnot(ti_wave_any(x, active));
+    IrVal source = x.lor(first, x.land(empty, x.eq(x.lane, x.k(0))));
+    return x.dx(DXOP_WaveActiveBit, IR_I32, x.sel(source, v, x.k(0)), x.k(1));
 }
 
 static bool emit_relative_move(IrTranslator& x, const RdnaInst& in) {

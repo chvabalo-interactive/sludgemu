@@ -633,7 +633,9 @@ static void decode_vop3(Reader& r, u32 w, u32 w1, RdnaOp op, RdnaInst* in) {
     in->omod = (u8)bits(w1, 27, 2);
     in->clamp = bits(w, 15, 1);
     if (base == ENC_VOPC) {
-        in->dst[0] = sgpr(bits(w, 0, 8), 2);
+        // CMPX only defines EXEC on RDNA. Treating the ignored field as a register
+        // kills a live SGPR at joins. gfx7_exec_compare adds the second result on GFX7.
+        in->dst[0] = name_has(in->op, "_cmpx_") ? special(SRC_EXEC_LO, 2) : sgpr(bits(w, 0, 8), 2);
     } else if (is_vop3b(in->op)) {
         in->dst[0] = vgpr(bits(w, 0, 8), wd.dst);
         in->dst[1] = sgpr(bits(w, 8, 7), 2);

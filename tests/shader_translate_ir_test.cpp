@@ -1859,6 +1859,12 @@ static bool same_text(const Text& a, const Text& b) {
 }
 
 static void test_flat_choice(IrModule* ir, IrShaderDesc* desc, TranslatedShader* out) {
+    // RDNA VOP3 CMPX encodes zero in the ignored destination field. It narrows
+    // EXEC, not s0:s1: the following root UAV access still needs its descriptor.
+    static const u32 cmpx[] = {0xd4d40000, 0x00020090};
+    RdnaInst cmp{};
+    CHECK(rdna_decode(cmpx, ARRAY_COUNT(cmpx), 0, &cmp));
+    CHECK(cmp.op == OP_V_CMPX_GT_U32 && cmp.dst[0].kind == OPND_SPECIAL && cmp.dst[0].reg == SRC_EXEC_LO);
     ShaderInfo info = wave64_info();
     Text branchy = {}, flat = {}, chosen = {};
     CHECK(translate_flat(ir, k_scalar_skip, sizeof(k_scalar_skip), info, IR_FLAT_NEVER, 0, desc, out,

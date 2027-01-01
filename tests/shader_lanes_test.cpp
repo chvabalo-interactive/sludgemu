@@ -4486,6 +4486,10 @@ void test_shader_lanes() {
     static const char* const k_spill_lanes[] = {"spill0_5 = ", "spill0_40 = ", nullptr};
     ShaderInfo flow64 = compute_info(64, 0), flow32 = compute_info(32, 0);
     flow32.wave_size = 32;
+    // Keep real backedges and guarded stores, but use the virtual CFG for
+    // forward branches. The oracle checks skipped writes and reconvergence.
+    ShaderInfo flat32 = flow32, flat64 = flow64;
+    flat32.cs_flat = flat64.cs_flat = 1;
     // Only lane 3 is enabled. WQM must enable its diagonal (lane 0) as
     // well as lanes 1 and 2, and leave every other quad untouched.
     static const u32 diagonal[] = {
@@ -4522,6 +4526,8 @@ void test_shader_lanes() {
         {"program C", k_forms_program, sizeof(k_forms_program), compute_info(64, 0), forms_at, nullptr},
         {"program D (wave64)", k_flow_program, sizeof(k_flow_program), flow64, flow64_at, k_go},
         {"program D (wave32)", k_flow32_program, sizeof(k_flow32_program), flow32, flow32_at, k_go},
+        {"flat flow (wave32)", k_flow32_program, sizeof(k_flow32_program), flat32, flow32_at, k_go},
+        {"flat flow (wave64)", k_flow_program, sizeof(k_flow_program), flat64, flow64_at, k_go},
         {"program E", k_irreducible_program, sizeof(k_irreducible_program), compute_info(64, 0),
          irreducible_at, k_dispatched},
         {"program G", k_lane_writes_program, sizeof(k_lane_writes_program), compute_info(64, 64),

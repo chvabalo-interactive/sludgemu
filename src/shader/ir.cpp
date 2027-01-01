@@ -110,7 +110,6 @@ struct Var {
     IrBlock last_block; // IR_NO_BLOCK: none yet
     IrVal last_value;   // the definition in last_block, newer than any entry in the map for that block
     IrVal unpredicated; // written under the write predicate: the value from before (else IR_NONE)
-    bool stands;        // ir_var_keep_arm settled the merge
 };
 
 struct ArrayInfo {
@@ -159,11 +158,12 @@ struct ConstCacheEntry {
     IrType type;
 };
 
-// Two nearest mask facts, intersected across all uses. An empty set with seen=true
-// denotes unconditional demand, not a dead value.
+// Keep an outer mask across short chains of nested writes, including the
+// intervening arithmetic guards. Losing a fact only forgoes an optimization.
 struct Demand {
-    IrVal condition[2];
-    bool truth[2];
+    static constexpr u32 limit = 4;
+    IrVal condition[limit];
+    bool truth[limit];
     bool seen;
 };
 
@@ -186,7 +186,7 @@ struct IrModule {
     ConstCacheEntry const_cache[256]; // recent constants, ahead of the table
     IrVal undefs[IR_TYPE_COUNT];
     IrBlock current;
-    IrVal write_predicate;   // ir_set_write_predicate
+    IrVal write_predicate;   // ir_begin_writes
     Array<IrVar> predicated; // the variables written under it
     u32 epoch;
     bool optimized;
@@ -3328,7 +3328,7 @@ void ir_ret(IrModule* m) {
 // -----------------------------------------------------------------------------------------
 
 IrVar ir_var(IrModule* m, IrType type) {
-    Var v = {type, IR_NO_BLOCK, IR_NONE, IR_NONE, false};
+    Var v = {type, IR_NO_BLOCK, IR_NONE, IR_NONE};
     m->vars.push(v);
     return m->vars.count - 1;
 }
@@ -3529,32 +3529,20 @@ void ir_var_write(IrModule* m, IrVar var, IrVal value) {
     write_def(m, var, m->current, value);
 }
 
-void ir_set_write_predicate(IrModule* m, IrVal pred) {
-    for (u32 i = 0; i < m->predicated.count; i++) {
-        IrVar var = m->predicated[i];
-        IrVal before = m->vars[var].unpredicated;
-        bool stands = m->vars[var].stands;
-        m->vars[var].unpredicated = IR_NONE;
-        m->vars[var].stands = false;
-        if (!stands)
-            write_def(m, var, m->current,
-                      ir_select(m, m->write_predicate, read_var(m, var, m->current), before));
-    }
-    m->predicated.clear();
-    m->write_predicate = pred;
+void ir_begin_writes(IrModule* m, IrVal predicate) {
+    m->write_predicate = predicate;
 }
 
-void ir_var_keep_arm(IrModule* m, IrVar var, bool taken) {
-    if (var >= m->vars.count) {
-        set_error(m, "masked write of unknown variable %u", var);
-        return;
+bool ir_take_write(IrModule* m, IrVar* var, IrVal* before, IrVal* after) {
+    if (!m->predicated.count) {
+        m->write_predicate = IR_NONE;
+        return false;
     }
-    Var& v = m->vars[var];
-    if (v.unpredicated == IR_NONE)
-        return;
-    if (!taken)
-        write_def(m, var, m->current, v.unpredicated);
-    v.stands = true;
+    *var = m->predicated.pop();
+    *before = m->vars[*var].unpredicated;
+    *after = read_var(m, *var, m->current);
+    m->vars[*var].unpredicated = IR_NONE;
+    return true;
 }
 
 IrVal ir_write_predicate(const IrModule* m) {
@@ -4947,6 +4935,24 @@ static bool hoist_loop_invariants(IrModule* m) {
 }
 
 // A register version can have many intervening lane-local users before the next masked write.
+// A value consumed only outside p cannot observe the true arm of a nested p && q.
+// Unlike simplifying the enclosing select, discarding the inner choice cannot expose
+// the other operand of q to a previously masked use. Never infer a lane fact from a vote.
+static bool demanded_arm(const IrModule* m, IrVal known, bool truth, IrVal query, bool* arm, u32 depth) {
+    if (predicate_fact(m, known, truth, query, arm, 4))
+        return true;
+    const Inst* op = def_of(m, query);
+    if (!depth || !op || op->opcode != IR_OP_BINOP || (op->sub != IR_AND && op->sub != IR_OR))
+        return false;
+    bool decisive = op->sub == IR_OR;
+    for (u32 j = 0; j < 2; ++j) {
+        IrVal input = resolve(m, m->operands[op->args + j]);
+        if (demanded_arm(m, known, truth, input, arm, depth - 1) && *arm == decisive)
+            return true;
+    }
+    return false;
+}
+
 // Work backwards from observations, intersecting the conditions required by *all* uses. A select
 // arm adds a fact. Carry demand across forward joins but cut every back edge: a loop can change
 // the predicate on the next iteration. Treat a value used by a back edge as unconditionally live.
@@ -4965,17 +4971,30 @@ static void prune_masked_values(IrModule* m) {
             d = use;
             return;
         }
-        for (u32 i = 0; i < 2; ++i) {
-            IrVal c = d.condition[i];
-            if (c && !(c == use.condition[0] && d.truth[i] == use.truth[0]) &&
-                !(c == use.condition[1] && d.truth[i] == use.truth[1]))
-                d.condition[i] = IR_NONE;
+        u32 keep = 0;
+        for (u32 i = 0; i < Demand::limit && d.condition[i]; ++i) {
+            for (u32 j = 0; j < Demand::limit && use.condition[j]; ++j) {
+                if (d.condition[i] != use.condition[j] || d.truth[i] != use.truth[j])
+                    continue;
+                d.condition[keep] = d.condition[i];
+                d.truth[keep++] = d.truth[i];
+                break;
+            }
         }
+        while (keep < Demand::limit)
+            d.condition[keep++] = IR_NONE;
     };
     auto guarded = [](Demand d, IrVal c, bool truth) -> Demand {
-        if (d.condition[0] == c)
-            return d;
-        return {{c, d.condition[0]}, {truth, d.truth[0]}, true};
+        u32 n = 0;
+        while (n < Demand::limit - 1 && d.condition[n] && d.condition[n] != c)
+            ++n;
+        for (; n; --n) {
+            d.condition[n] = d.condition[n - 1];
+            d.truth[n] = d.truth[n - 1];
+        }
+        d.condition[0] = c;
+        d.truth[0] = truth;
+        return d;
     };
     const Dominators& dom = m->dom;
     for (u32 o = 0; o < dom.order.count; ++o) {
@@ -5013,8 +5032,10 @@ static void prune_masked_values(IrModule* m) {
             if (in.opcode == IR_OP_SELECT) {
                 IrVal c = resolve(m, args[0]);
                 bool take = false;
-                if ((d.condition[0] && predicate_fact(m, d.condition[0], d.truth[0], c, &take, 4)) ||
-                    (d.condition[1] && predicate_fact(m, d.condition[1], d.truth[1], c, &take, 4))) {
+                bool known = false;
+                for (u32 i = 0; i < Demand::limit && d.condition[i] && !known; ++i)
+                    known = demanded_arm(m, d.condition[i], d.truth[i], c, &take, 3);
+                if (known) {
                     IrVal arm = resolve(m, args[take ? 1 : 2]);
                     forward_value(m, in.value, arm);
                     in.flags |= INST_DEAD;

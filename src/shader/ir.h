@@ -237,15 +237,11 @@ void ir_ret(IrModule* m);
 
 IrVar ir_var(IrModule* m, IrType type);
 void ir_var_write(IrModule* m, IrVar var, IrVal value);
-// While a predicate (i1) is set, writes stand for code that runs only where it holds, emitted
-// unconditionally: reads see them, and when the predicate changes, each variable written under it takes
-// back, where it is false, its value from before (one select however often it was written). IR_NONE: none
-// (the default).
-void ir_set_write_predicate(IrModule* m, IrVal pred);
+// Record a virtual block's register definitions. The predicate also guards speculative
+// resource accesses. Drain all writes before routing the block's outgoing edges.
+void ir_begin_writes(IrModule* m, IrVal predicate);
 IrVal ir_write_predicate(const IrModule* m);
-// End this variable's masked update without a select. Only one version is live at the join:
-// the new one on the taken path, or the old one on the bypass. Call after the block's last read.
-void ir_var_keep_arm(IrModule* m, IrVar var, bool taken);
+bool ir_take_write(IrModule* m, IrVar* var, IrVal* before, IrVal* after);
 // The variable's value at the current position; undef if it was never written on some path.
 IrVal ir_var_read(IrModule* m, IrVar var);
 

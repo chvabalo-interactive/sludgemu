@@ -2317,9 +2317,8 @@ static void emit_irred_header(IrTranslator& x, IrredPlan& plan, u32 h) {
 // than BRANCHY_MAX_COST blocks times instructions are built again, flat (see shader_translate_ir): the
 // blocks one after another in reverse postorder, each run where `live` holds (control reached it in order)
 // or `pc` names it (a jump over the blocks in between). Only loop headers keep their own IR block, for the
-// back edges, which stay branches. Blocks that only compute and load are predicated: emitted in line, each
-// variable they write selected once on their condition (scalar registers only where a block a pending jump
-// goes to reads them: the sets grow with the number of values too); the others go under a branch on it.
+// back edges, which stay branches. Regions that only compute and load retain guest SSA edges but
+// emit straight-line IR. Observable operations remain guarded by real branches.
 // Few branches then remain for the driver, and a skip branch every FLAT_SKIP_INSTS instructions jumps over
 // runs no path can enter, so that waves step through the code their path takes rather than through all of
 // it. Branches stay wherever the driver can afford them: a wave runs only the blocks its path takes, and
@@ -2335,7 +2334,7 @@ static void emit_irred_header(IrTranslator& x, IrredPlan& plan, u32 h) {
 #define FLAT_SKIP_INSTS 200
 
 // Indexed by reverse postorder. The jump PC survives real IR branches; within straight-line
-// runs, incoming predicates carry control and kept records the registers live on bypass paths.
+// runs, incoming predicates carry control and register versions follow the original edges.
 struct FlatBlock {
     bool header;
     bool target;    // receives a forward jump from another run
@@ -2344,7 +2343,8 @@ struct FlatBlock {
     u32 skip_to;    // zero if no skip branch starts here
     u32 region;     // first place of a branch-free run
     IrVal incoming; // disjunction of its internal forward edges, not a PC comparison
-    u64 kept[6]; // two words of scalar and four of vector register live-ins on bypass paths
+    u32 first_edge; // 1-based list of internal predecessors
+    u64 cap_live[2]; // extra SGPR live-ins for diagnostics inserted at capped latches
 };
 
 static bool scalar_load(RdnaOp op) {
@@ -2398,8 +2398,11 @@ static bool predicable(const Program& p, const Block& blk) {
     return true;
 }
 
+// Limit the width of the virtual SSA table even in a long sequence of one-instruction blocks.
+static constexpr u32 FLAT_REGION_BLOCKS = 64;
+
 // The plan of a flat program (nullptr: out of memory).
-static FlatBlock* plan_flat(const IrTranslator& x, const u32* rpo, u32 reached) {
+static FlatBlock* plan_flat(IrTranslator& x, const u32* rpo, u32 reached) {
     const Program& p = x.t.program;
     FlatBlock* f = (FlatBlock*)calloc(reached, sizeof(FlatBlock));
     u32* last_latch = (u32*)calloc(reached, sizeof(u32)); // per loop header's place
@@ -2420,6 +2423,17 @@ static FlatBlock* plan_flat(const IrTranslator& x, const u32* rpo, u32 reached) 
             if (j <= i) {
                 f[j].header = true;
                 last_latch[j] = i > last_latch[j] ? i : last_latch[j];
+                // The cap report reads the original comparison's SGPRs at the
+                // latch, even if the guest itself no longer observes them.
+                if (x.loop_cap[blk.next[k]]) {
+                    if (const RdnaInst* cmp = exit_compare(x, rpo[i], blk.next[k])) {
+                        for (u32 a = 0; a < 2; ++a) {
+                            const RdnaOperand& src = cmp->src[a];
+                            if (src.kind == OPND_SGPR)
+                                f[i].cap_live[src.reg / 64] |= 1ull << (src.reg % 64);
+                        }
+                    }
+                }
                 forward = false;
             } else if (j != i + 1) {
                 arrivals[j]++;
@@ -2428,6 +2442,24 @@ static FlatBlock* plan_flat(const IrTranslator& x, const u32* rpo, u32 reached) 
         // (A lifted ray query traces where it runs: its header keeps a branch.)
         u32 query;
         f[i].predicated = forward && !ti_rt_lifted_header(x, rpo[i], &query) && predicable(p, blk);
+    }
+    // Propagate report operands only as far as their reaching definitions. These
+    // are raw latch reads, not guest uses: they must not trigger tag conversions.
+    if (x.t.flat_defs) {
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (u32 i = reached; i--;) {
+                for (u32 word = 0; word < 2; ++word) {
+                    u64 live = f[i].cap_live[word];
+                    for (s32 next : p.blocks[rpo[i]].next)
+                        if (next >= 0)
+                            live |= f[x.rpo_index[next]].cap_live[word];
+                    live &= ~x.t.flat_defs[rpo[i]][word];
+                    changed |= live != f[i].cap_live[word];
+                    f[i].cap_live[word] = live;
+                }
+            }
+        }
     }
     // Skip branches end before a loop that goes on past them (a jump into a loop past its header would give
     // it a second entry), and runs too short to be worth a branch have none.
@@ -2450,11 +2482,14 @@ static FlatBlock* plan_flat(const IrTranslator& x, const u32* rpo, u32 reached) 
             f[i].skip_to = j;
         i = j;
     }
+    // Keep windows disjoint. A second level of guards would extend the
+    // lifetimes of all bypassed registers to the outer join.
     // A run has no internal entry from the emitted CFG. A skip's landing pad, a loop header and
     // the join after a guarded operation all cut it. Only cross-run jumps need a persistent PC.
     u32 start = 0, landing = 0;
     for (u32 i = 0; i < reached; ++i) {
-        if (i == landing || f[i].skip_to || f[i].header || !f[i].predicated || (i && !f[i - 1].predicated))
+        if (i == landing || f[i].skip_to || f[i].header || !f[i].predicated ||
+            i - start == FLAT_REGION_BLOCKS || (i && !f[i - 1].predicated))
             start = i;
         if (f[i].skip_to)
             landing = f[i].skip_to;
@@ -2470,52 +2505,14 @@ static FlatBlock* plan_flat(const IrTranslator& x, const u32* rpo, u32 reached) 
                 f[j].target = true;
         }
     }
-    // A pending edge protects only what its destination reads. Outside guarded windows all
-    // forward jumps count. Inside one, a jump from before the window to its end or beyond
-    // bypasses the entire window: it cannot observe *any* of its register updates.
-    const Translator& t = x.t;
-    auto live = [&](u32 b, u64* set) {
-        set[0] = t.live_in[b][0];
-        set[1] = t.live_in[b][1];
-        if (t.exec_nesting && !t.ray_tracing && !t.keep_exec_guards)
-            for (u32 r = 0; r < 256; ++r)
-                if (exec_nesting_live(t.exec_nesting, b, r))
-                    set[2 + r / 64] |= 1ull << (r % 64);
-    };
-    auto include = [](u64* set, const u64* more) {
-        for (u32 w = 0; w < 6; ++w)
-            set[w] |= more[w];
-    };
-    // In the unguarded gaps retain the global scalar live sets and assume any vector
-    // register may be read. Use counts rather than walking arbitrarily long jump spans.
-    u32 pending[128] = {};
-    for (u32 i = 0; i < reached; ++i) {
-        for (u32 r = 0; r < 128; ++r) {
-            if (arrivals[i] && sgpr_live_in(t, rpo[i], r))
-                pending[r] -= arrivals[i];
-            if (pending[r])
-                f[i].kept[r / 64] |= 1ull << (r % 64);
-        }
-        for (u32 w = 2; w < 6; ++w)
-            f[i].kept[w] = ~0ull;
-        for (s32 next : p.blocks[rpo[i]].next) {
-            if (next >= 0 && x.rpo_index[next] > i + 1)
-                for (u32 r = 0; r < 128; ++r)
-                    pending[r] += sgpr_live_in(t, next, r);
-        }
-    }
-    // Within a window, mark internal spans directly, accumulate exits forward and
-    // external entries backward. No outstanding span means the block must execute.
+    // Inside a skip window only internal jumps and entries from outside can bypass
+    // a block. Track the furthest outstanding jump and discount internal arrivals.
     for (u32 first = 0; first < reached; ++first) {
         u32 end = f[first].skip_to;
         if (!end)
             continue;
-        for (u32 i = first; i < end; ++i)
-            memset(f[i].kept, 0, sizeof(f[i].kept));
-        u64 exits[6] = {};
         u32 farthest = first;
         for (u32 i = first; i < end; ++i) {
-            include(f[i].kept, exits);
             f[i].converged = farthest <= i;
             const Block& blk = p.blocks[rpo[i]];
             const RdnaOp op = p.insts[blk.end - 1].op;
@@ -2527,29 +2524,15 @@ static FlatBlock* plan_flat(const IrTranslator& x, const u32* rpo, u32 reached) 
                 u32 j = x.rpo_index[next];
                 if (j > farthest)
                     farthest = j;
-                u64 regs[6] = {};
-                live(next, regs);
-                if (j >= end) {
-                    include(exits, regs);
-                } else {
-                    --arrivals[j]; // internal edge: not an entry from before the window
-                    for (u32 k = i + 1; k < j; ++k)
-                        include(f[k].kept, regs);
-                }
+                if (j < end)
+                    --arrivals[j];
             }
         }
-        u64 entries[6] = {};
         bool later_entry = false;
         for (u32 i = end; i-- > first;) {
-            include(f[i].kept, entries);
             if (later_entry)
                 f[i].converged = false;
-            if (arrivals[i]) {
-                u64 regs[6] = {};
-                live(rpo[i], regs);
-                include(entries, regs);
-                later_entry = true;
-            }
+            later_entry |= arrivals[i] != 0;
         }
     }
     free(last_latch);
@@ -2618,10 +2601,125 @@ static void flat_conversions(IrTranslator& x, IrVal cond, s32 taken, s32 other) 
     }
 }
 
-// Predicated runs form an acyclic subgraph. Route control directly in SSA inside the run: at a
-// join the incoming predicates are mutually exclusive. A stale PC after a local jump names a place
-// already passed, so it cannot activate a later block. An exit overwrites it before the next run.
-static void route_flat(IrTranslator& x, FlatBlock* f, u32 b, IrVal live) {
+// Recover the acyclic guest CFG inside each straight-line run without giving the driver
+// a basic block per guest branch. A register has a column only once written. Its row is the
+// *unmasked* value leaving a guest block: only real multi-entry joins and exits need selects.
+// In particular, siblings never read a value merged with the other sibling's temporaries.
+struct FlatRegister {
+    IrVar var;
+    IrVal entry;
+    IrVal values[FLAT_REGION_BLOCKS];
+};
+
+struct FlatEdge {
+    u32 source;
+    s32 target;
+    IrVal condition;
+    u32 previous;
+};
+
+struct FlatRegion {
+    Array<FlatRegister> regs;
+    FlatEdge edges[2 * FLAT_REGION_BLOCKS];
+    u32 count;
+    u32 exits;
+};
+
+static void begin_flat_block(IrTranslator& x, FlatRegion& run, const FlatBlock& block, u32 i) {
+    u32 row = i - block.region;
+    for (u32 j = 0; j < run.regs.count; ++j) {
+        FlatRegister& r = run.regs[j];
+        IrVal v = block.target ? r.entry : IR_NONE;
+        for (u32 e = block.first_edge; e; e = run.edges[e - 1].previous) {
+            const FlatEdge& edge = run.edges[e - 1];
+            IrVal incoming = r.values[edge.source];
+            v = v ? x.sel(edge.condition, incoming, v) : incoming;
+        }
+        r.values[row] = v ? v : r.entry;
+        ir_var_write(x.m, r.var, r.values[row]);
+    }
+}
+
+static bool flat_observed(const IrTranslator& x, const FlatBlock* f, IrVar var, s32 next) {
+    const Translator& t = x.t;
+    if (next < 0 || t.ray_tracing)
+        return true;
+    if (var >= x.sgpr_var[0] && var <= x.sgpr_var[SRC_VCC_HI]) {
+        u32 reg = var - x.sgpr_var[0];
+        return !t.flat_defs || sgpr_live_in(t, next, reg) ||
+               ((f[x.rpo_index[next]].cap_live[reg / 64] >> (reg % 64)) & 1);
+    }
+    if (var == x.scc_var) {
+        u32 first = t.program.blocks[next].first;
+        const RdnaInst& in = t.program.insts[first];
+        return reads_scc(in) || (!always_writes_scc(in) && x.scc_live_after[first]);
+    }
+    if (t.exec_nesting && !t.keep_exec_guards && var >= x.vgpr_var[0][0] &&
+        var <= x.vgpr_var[255][t.lanes - 1])
+        return exec_nesting_live(t.exec_nesting, next, (var - x.vgpr_var[0][0]) / t.lanes);
+    return true;
+}
+
+// Only one region exit can fire. Coalesce masks per destination, not per branch:
+// a decision tree can have hundreds of edges to the same continuation.
+struct FlatChoice {
+    IrVal value;
+    IrVal mask;
+};
+
+static IrVal flat_merge(IrTranslator& x, FlatChoice* arms, u32 count, IrVal fallback) {
+    IrVal initial = fallback;
+    for (u32 j = 0; j < count; ++j) {
+        if (arms[j].value == initial)
+            continue;
+        for (u32 k = j + 1; k < count; ++k)
+            if (arms[k].value == arms[j].value) {
+                arms[j].mask = x.lor(arms[j].mask, arms[k].mask);
+                arms[k].value = initial;
+            }
+        fallback = x.sel(arms[j].mask, arms[j].value, fallback);
+    }
+    return fallback;
+}
+
+static void end_flat_region(IrTranslator& x, const FlatBlock* f, FlatRegion& run, bool entered, u32 end) {
+    FlatChoice arms[2 * FLAT_REGION_BLOCKS];
+    u32 targets = 0;
+    for (u32 e = run.exits; e; e = run.edges[e - 1].previous) {
+        const FlatEdge& edge = run.edges[e - 1];
+        u32 pc = edge.target < 0 ? ~0u : x.rpo_index[edge.target];
+        if (pc == end)
+            ir_var_write(x.m, x.flat_live, x.lor(ir_var_read(x.m, x.flat_live), edge.condition));
+        else
+            arms[targets++] = {x.k(pc), edge.condition};
+    }
+    if (targets)
+        ir_var_write(x.m, x.flat_pc, flat_merge(x, arms, targets, ir_var_read(x.m, x.flat_pc)));
+    for (u32 j = 0; j < run.regs.count; ++j) {
+        FlatRegister& r = run.regs[j];
+        // Disjoint exits can share a definition. Keep the entry version as the
+        // default when possible, without inserting a select per unchanged edge.
+        IrVal v = r.entry;
+        u32 count = 0;
+        bool keep = !entered;
+        for (u32 e = run.exits; e; e = run.edges[e - 1].previous) {
+            const FlatEdge& edge = run.edges[e - 1];
+            if (!flat_observed(x, f, r.var, edge.target))
+                continue;
+            if (r.values[edge.source] == r.entry)
+                keep = true;
+            else
+                arms[count++] = {r.values[edge.source], edge.condition};
+        }
+        if (!keep && count)
+            v = arms[--count].value;
+        ir_var_write(x.m, r.var, flat_merge(x, arms, count, v));
+    }
+    run.count = run.exits = 0;
+    run.regs.clear();
+}
+
+static void route_flat(IrTranslator& x, FlatBlock* f, FlatRegion& run, u32 b, IrVal live, u32 reached) {
     const Program& p = x.t.program;
     const Block& blk = p.blocks[b];
     const RdnaInst& last = p.insts[blk.end - 1];
@@ -2636,49 +2734,45 @@ static void route_flat(IrTranslator& x, FlatBlock* f, u32 b, IrVal live) {
         join_conversions(x, blk.next[0], true);
     }
     u32 i = x.rpo_index[b];
-    // Merge only where both versions are observed. Many blocks transiently use the same
-    // registers for long-jump addresses, descriptors and load results. If neither successor
-    // reads one, retire the temporary and let pending jumps keep the old SSA value directly.
-    const Translator& t = x.t;
-    for (u32 r = 0; r <= SRC_VCC_HI; ++r) {
-        bool bypass = (f[i].kept[r / 64] >> (r % 64)) & 1;
-        if (!bypass)
-            ir_var_keep_arm(x.m, x.sgpr_var[r], true);
-        else if (!t.ray_tracing && (blk.next[0] < 0 || !sgpr_live_in(t, blk.next[0], r)) &&
-                 (blk.next[1] < 0 || !sgpr_live_in(t, blk.next[1], r)))
-            ir_var_keep_arm(x.m, x.sgpr_var[r], false);
-    }
-    if (!x.scc_live_after[blk.end - 1])
-        ir_var_keep_arm(x.m, x.scc_var, false);
-    if (t.exec_nesting && !t.keep_exec_guards && !t.ray_tracing) {
-        for (u32 r = 0; r < 256; ++r) {
-            if (!t.vgpr_used[r] || t.spill_slot[r] != 0xFF)
-                continue;
-            bool bypass = (f[i].kept[2 + r / 64] >> (r % 64)) & 1;
-            if (bypass && ((blk.next[0] >= 0 && exec_nesting_live(t.exec_nesting, blk.next[0], r)) ||
-                           (blk.next[1] >= 0 && exec_nesting_live(t.exec_nesting, blk.next[1], r))))
-                continue;
-            for (u32 h = 0; h < t.lanes; ++h)
-                ir_var_keep_arm(x.m, x.vgpr_var[r][h], !bypass);
+    u32 row = i - f[i].region;
+    IrVar var;
+    IrVal before, after;
+    while (ir_take_write(x.m, &var, &before, &after)) {
+        u32 j = 0;
+        while (j < run.regs.count && run.regs[j].var != var)
+            ++j;
+        if (j == run.regs.count) {
+            FlatRegister& r = *run.regs.grow(1);
+            r.var = var;
+            r.entry = before;
+            for (u32 k = 0; k < row; ++k)
+                r.values[k] = before;
         }
+        run.regs[j].values[row] = after;
     }
-    ir_set_write_predicate(x.m, IR_NONE);
 
     IrVal fall = x.kbool(false);
+    IrVal taken = conditional ? x.land(live, cond) : live;
     for (u32 k = 0; k < (conditional ? 2u : 1u); ++k) {
         s32 next = blk.next[k];
         u32 j = next < 0 ? ~0u : x.rpo_index[next];
-        IrVal edge = conditional ? x.land(live, k ? x.lnot(cond) : cond) : live;
-        if (j == i + 1) {
+        // Taken is a subset of live. Subtracting it avoids rebuilding an inverse
+        // comparison and a second EXEC intersection for the other edge.
+        IrVal edge = k ? x.bxor(live, taken) : taken;
+        bool inside = next >= 0 && f[j].region == f[i].region;
+        u32& head = inside ? f[j].first_edge : run.exits;
+        run.edges[run.count++] = {row, next, edge, head};
+        head = run.count;
+        if (j == i + 1)
             fall = edge;
-        } else if (next >= 0 && f[j].region == f[i].region) {
+        else if (inside)
             f[j].incoming = f[j].incoming ? x.lor(f[j].incoming, edge) : edge;
-        } else {
-            IrVal pc = ir_var_read(x.m, x.flat_pc);
-            ir_var_write(x.m, x.flat_pc, x.sel(edge, x.k(j), pc));
-        }
     }
     ir_var_write(x.m, x.flat_live, fall);
+    if (i + 1 == reached || f[i + 1].region != f[i].region) {
+        const FlatBlock& first = f[f[i].region];
+        end_flat_region(x, f, run, first.converged || first.skip_to == i + 1, i + 1);
+    }
 }
 
 // A guarded block's exits: control is known to have reached this block.
@@ -2730,6 +2824,7 @@ static void emit_flat(IrTranslator& x, const u32* rpo, u32 reached, FlatBlock* f
     IrModule* m = x.m;
     IrBlock end = ir_block(m);
     bool open = false; // the current IR block goes on into the next program block
+    FlatRegion region{};
     for (u32 i = 0; i < reached && !t.failed; i++) {
         u32 b = rpo[i];
         if (x.block_ir[b] == IR_NO_BLOCK) {
@@ -2741,8 +2836,7 @@ static void emit_flat(IrTranslator& x, const u32* rpo, u32 reached, FlatBlock* f
             if (!f[i].header) // (headers once their back edges are in: see build)
                 ir_seal(m, x.block_ir[b]);
         }
-        if (f[i].skip_to) {
-            u32 j = f[i].skip_to;
+        if (u32 j = f[i].skip_to) {
             IrVal ahead = x.icmp(IR_ICMP_ULT, x.sub(ir_var_read(m, x.flat_pc), x.k(i)), x.k(j - i));
             IrBlock run = ir_block(m);
             ir_cbr(m, x.lor(ir_var_read(m, x.flat_live), ahead), run, flat_block_at(x, rpo, reached, j, end));
@@ -2759,10 +2853,11 @@ static void emit_flat(IrTranslator& x, const u32* rpo, u32 reached, FlatBlock* f
         }
         ir_var_write(m, x.flat_live, live);
         if (f[i].predicated) {
-            ir_set_write_predicate(m, live);
+            begin_flat_block(x, region, f[i], i);
+            ir_begin_writes(m, live);
             emit_block_body(x, b);
             if (!t.failed)
-                route_flat(x, f, b, live);
+                route_flat(x, f, region, b, live, reached);
             open = true;
             continue;
         }
@@ -2780,6 +2875,7 @@ static void emit_flat(IrTranslator& x, const u32* rpo, u32 reached, FlatBlock* f
             flat_jump(x, b, next);
         open = false;
     }
+    region.regs.release();
     if (t.failed)
         return;
     if (open)

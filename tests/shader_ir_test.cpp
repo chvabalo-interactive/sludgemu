@@ -2857,14 +2857,15 @@ static void test_exact_wave_skip_folding() {
 
 static void test_masked_demand() {
     IrModule* m = g_m;
-    enum { NESTED, MIXED, CROSS_LANE };
-    for (u32 mode = NESTED; mode <= CROSS_LANE; ++mode) {
+    enum { NESTED, MIXED, CROSS_LANE, OUTSIDE };
+    for (u32 mode = NESTED; mode <= OUTSIDE; ++mode) {
         begin(m);
         IrArray mem = ir_array(m, IR_ARRAY_LOCAL, 4);
         IrVal x = thread_id(m, 0), y = thread_id(m, 1);
         IrVal p = ir_icmp(m, IR_ICMP_ULT, x, i32c(8));
         IrVal q = ir_icmp(m, IR_ICMP_NE, y, i32c(0));
-        IrVal reg = ir_select(m, p, x, i32c(99));
+        IrVal nested = ir_binop(m, IR_AND, p, q);
+        IrVal reg = ir_select(m, mode == OUTSIDE ? nested : p, x, i32c(99));
         IrVal sum = ir_binop(m, IR_ADD, reg, i32c(7));
         if (mode == MIXED)
             ir_store(m, mem, i32c(1), sum);
@@ -2872,17 +2873,18 @@ static void test_masked_demand() {
             IrVal args[] = {sum, i32c(12)};
             sum = ir_dxop(m, DXOP_WaveReadLaneAt, IR_I32, args, 2);
         }
-        ir_store(m, mem, i32c(0), ir_select(m, ir_binop(m, IR_AND, p, q), sum, y));
+        ir_store(m, mem, i32c(0), mode == OUTSIDE ? ir_select(m, p, y, sum) : ir_select(m, nested, sum, y));
         ir_ret(m);
         ir_optimize(m);
         CHECK(verifies(m));
-        CHECK(count_opcode(m, IR_OP_SELECT) == (mode == NESTED ? 1u : 2u));
+        CHECK(count_opcode(m, IR_OP_SELECT) == (mode == NESTED || mode == OUTSIDE ? 1u : 2u));
         if (mode != CROSS_LANE)
             for (u32 a : {0u, 7u, 8u, 31u})
                 for (u32 b : {0u, 1u}) {
                     u32 inputs[] = {a, b, 0};
                     interp_program(m, g_interp, inputs);
-                    CHECK(!g_interp.failed && g_interp.mem[0] == (a < 8 && b ? a + 7 : b));
+                    u32 expected = mode == OUTSIDE ? (a < 8 ? b : 106) : (a < 8 && b ? a + 7 : b);
+                    CHECK(!g_interp.failed && g_interp.mem[0] == expected);
                     if (mode == MIXED)
                         CHECK(g_interp.mem[1] == (a < 8 ? a + 7 : 106));
                 }
