@@ -2855,6 +2855,70 @@ static void test_exact_wave_skip_folding() {
     }
 }
 
+static void test_masked_demand() {
+    IrModule* m = g_m;
+    enum { NESTED, MIXED, CROSS_LANE };
+    for (u32 mode = NESTED; mode <= CROSS_LANE; ++mode) {
+        begin(m);
+        IrArray mem = ir_array(m, IR_ARRAY_LOCAL, 4);
+        IrVal x = thread_id(m, 0), y = thread_id(m, 1);
+        IrVal p = ir_icmp(m, IR_ICMP_ULT, x, i32c(8));
+        IrVal q = ir_icmp(m, IR_ICMP_NE, y, i32c(0));
+        IrVal reg = ir_select(m, p, x, i32c(99));
+        IrVal sum = ir_binop(m, IR_ADD, reg, i32c(7));
+        if (mode == MIXED)
+            ir_store(m, mem, i32c(1), sum);
+        if (mode == CROSS_LANE) {
+            IrVal args[] = {sum, i32c(12)};
+            sum = ir_dxop(m, DXOP_WaveReadLaneAt, IR_I32, args, 2);
+        }
+        ir_store(m, mem, i32c(0), ir_select(m, ir_binop(m, IR_AND, p, q), sum, y));
+        ir_ret(m);
+        ir_optimize(m);
+        CHECK(verifies(m));
+        CHECK(count_opcode(m, IR_OP_SELECT) == (mode == NESTED ? 1u : 2u));
+        if (mode != CROSS_LANE)
+            for (u32 a : {0u, 7u, 8u, 31u})
+                for (u32 b : {0u, 1u}) {
+                    u32 inputs[] = {a, b, 0};
+                    interp_program(m, g_interp, inputs);
+                    CHECK(!g_interp.failed && g_interp.mem[0] == (a < 8 && b ? a + 7 : b));
+                    if (mode == MIXED)
+                        CHECK(g_interp.mem[1] == (a < 8 ? a + 7 : 106));
+                }
+    }
+}
+
+// A value consumed under p in iteration 1 was produced under !p in iteration 0.
+// The same SSA condition names both dynamic instances.
+static void test_masked_back_edge() {
+    IrModule* m = g_m;
+    begin(m);
+    IrArray out = ir_array(m, IR_ARRAY_LOCAL, 1);
+    IrVar index = ir_var(m, IR_I32), carried = ir_var(m, IR_I32);
+    ir_var_write(m, index, i32c(0));
+    ir_var_write(m, carried, i32c(0));
+    IrBlock loop = ir_block(m), done = ir_block(m);
+    ir_br(m, loop);
+    ir_set_block(m, loop);
+    IrVal i = ir_var_read(m, index);
+    IrVal p = ir_icmp(m, IR_ICMP_NE, i, i32c(0));
+    IrVal old = ir_var_read(m, carried);
+    ir_store(m, out, i32c(0), ir_select(m, p, old, i32c(0)));
+    ir_var_write(m, carried, ir_select(m, p, i32c(7), i32c(99)));
+    ir_var_write(m, index, ir_binop(m, IR_ADD, i, i32c(1)));
+    ir_cbr(m, p, done, loop);
+    ir_seal(m, loop);
+    ir_seal(m, done);
+    ir_set_block(m, done);
+    ir_ret(m);
+    ir_optimize(m);
+    CHECK(verifies(m));
+    u32 inputs[3] = {};
+    interp_program(m, g_interp, inputs);
+    CHECK(!g_interp.failed && g_interp.mem[0] == 99);
+}
+
 static void test_selected_phi_edge() {
     IrModule* m = g_m;
     for (u32 mode = 0; mode < 3; ++mode) {
@@ -2988,6 +3052,8 @@ void test_shader_ir() {
     test_verify_catches();
     test_dump();
     test_selected_phi_edge();
+    test_masked_demand();
+    test_masked_back_edge();
     test_float_choice_bits();
     test_random_programs();
     test_late_switch();

@@ -110,7 +110,7 @@ struct Var {
     IrBlock last_block; // IR_NO_BLOCK: none yet
     IrVal last_value;   // the definition in last_block, newer than any entry in the map for that block
     IrVal unpredicated; // written under the write predicate: the value from before (else IR_NONE)
-    bool stands;        // ir_var_unpredicated
+    bool stands;        // ir_var_keep_arm settled the merge
 };
 
 struct ArrayInfo {
@@ -159,6 +159,14 @@ struct ConstCacheEntry {
     IrType type;
 };
 
+// Two nearest mask facts, intersected across all uses. An empty set with seen=true
+// denotes unconditional demand, not a dead value.
+struct Demand {
+    IrVal condition[2];
+    bool truth[2];
+    bool seen;
+};
+
 struct IrModule {
     Array<Value> values;
     Array<Inst> insts;
@@ -192,6 +200,7 @@ struct IrModule {
     Dominators dom;
     Array<u32> work;
     Array<u32> remap;
+    Array<Demand> demands;
     Array<u32> loops; // hoist_loop_invariants: the loop forest
     Array<u8> marks;
     Array<Block> blocks_scratch; // shallow copies while sweep_and_compact permutes the blocks
@@ -760,6 +769,7 @@ static u64 release_module_pools(IrModule* m) {
     release(m->dom.stack);
     release(m->work);
     release(m->remap);
+    release(m->demands);
     release(m->loops);
     release(m->marks);
     release(m->blocks_scratch);
@@ -3534,13 +3544,17 @@ void ir_set_write_predicate(IrModule* m, IrVal pred) {
     m->write_predicate = pred;
 }
 
-void ir_var_unpredicated(IrModule* m, IrVar var) {
+void ir_var_keep_arm(IrModule* m, IrVar var, bool taken) {
     if (var >= m->vars.count) {
-        set_error(m, "unpredicated write of unknown variable %u", var);
+        set_error(m, "masked write of unknown variable %u", var);
         return;
     }
-    if (m->vars[var].unpredicated != IR_NONE)
-        m->vars[var].stands = true;
+    Var& v = m->vars[var];
+    if (v.unpredicated == IR_NONE)
+        return;
+    if (!taken)
+        write_def(m, var, m->current, v.unpredicated);
+    v.stands = true;
 }
 
 IrVal ir_write_predicate(const IrModule* m) {
@@ -4932,6 +4946,113 @@ static bool hoist_loop_invariants(IrModule* m) {
     return changed;
 }
 
+// A register version can have many intervening lane-local users before the next masked write.
+// Work backwards from observations, intersecting the conditions required by *all* uses. A select
+// arm adds a fact. Carry demand across forward joins but cut every back edge: a loop can change
+// the predicate on the next iteration. Treat a value used by a back edge as unconditionally live.
+// Nothing here moves instructions, changes participation, or treats a wave vote as a lane fact.
+static void prune_masked_values(IrModule* m) {
+    Array<Demand>& demands = m->demands;
+    demands.clear();
+    demands.resize_zeroed(m->values.count);
+    const Demand all = {{}, {}, true};
+    auto observe = [&](IrVal v, Demand use) {
+        v = resolve(m, v);
+        if (m->values[v].kind != IR_VALUE_INST)
+            return;
+        Demand& d = demands[v];
+        if (!d.seen) {
+            d = use;
+            return;
+        }
+        for (u32 i = 0; i < 2; ++i) {
+            IrVal c = d.condition[i];
+            if (c && !(c == use.condition[0] && d.truth[i] == use.truth[0]) &&
+                !(c == use.condition[1] && d.truth[i] == use.truth[1]))
+                d.condition[i] = IR_NONE;
+        }
+    };
+    auto guarded = [](Demand d, IrVal c, bool truth) -> Demand {
+        if (d.condition[0] == c)
+            return d;
+        return {{c, d.condition[0]}, {truth, d.truth[0]}, true};
+    };
+    const Dominators& dom = m->dom;
+    for (u32 o = 0; o < dom.order.count; ++o) {
+        const Block& block = m->blocks[dom.order[o]];
+        for (u32 a = 0; a < block.pred_count && block.phis.count; ++a) {
+            if (dom.rpo_index[m->operands[block.preds + a]] < o)
+                continue;
+            for (u32 j = 0; j < block.phis.count; ++j) {
+                const Inst& phi = m->insts[block.phis[j]];
+                if (!(phi.flags & INST_DEAD))
+                    observe(m->operands[phi.args + a], all);
+            }
+        }
+    }
+    auto edge = [&](Demand d, IrBlock from, IrBlock to) {
+        const Inst& t = terminator_of(m, from);
+        if (t.opcode == IR_OP_CBR && m->operands[t.blocks] != m->operands[t.blocks + 1])
+            return guarded(d, resolve(m, m->operands[t.args]), m->operands[t.blocks] == to);
+        return d;
+    };
+    for (u32 o = m->dom.order.count; o--;) {
+        const Block& block = m->blocks[m->dom.order[o]];
+        if (block.removed)
+            continue;
+        for (u32 j = block.body.count; j--;) {
+            Inst& in = m->insts[block.body[j]];
+            if (in.flags & INST_DEAD)
+                continue;
+            Demand d = demands[in.value];
+            if (has_side_effects(in))
+                d = all;
+            if (!d.seen)
+                continue;
+            const IrVal* args = m->operands.data + in.args;
+            if (in.opcode == IR_OP_SELECT) {
+                IrVal c = resolve(m, args[0]);
+                bool take = false;
+                if ((d.condition[0] && predicate_fact(m, d.condition[0], d.truth[0], c, &take, 4)) ||
+                    (d.condition[1] && predicate_fact(m, d.condition[1], d.truth[1], c, &take, 4))) {
+                    IrVal arm = resolve(m, args[take ? 1 : 2]);
+                    forward_value(m, in.value, arm);
+                    in.flags |= INST_DEAD;
+                    observe(arm, d);
+                    continue;
+                }
+                observe(c, d);
+                observe(args[1], guarded(d, c, true));
+                observe(args[2], guarded(d, c, false));
+                continue;
+            }
+            // Memory addresses, shift counts, divisors, wave/quad inputs and derivatives are
+            // observations even if their result is subsequently masked. Only propagate through
+            // total per-lane calculations. In particular a readnone dx.op need not be lane-local.
+            bool local = in.opcode == IR_OP_ICMP || in.opcode == IR_OP_FCMP ||
+                         (in.opcode == IR_OP_CAST && in.sub != IR_FPTOUI && in.sub != IR_FPTOSI) ||
+                         (in.opcode == IR_OP_BINOP && can_speculate(in)) ||
+                         (in.opcode == IR_OP_DXOP &&
+                          (in.aux == DXOP_FMad || in.aux == DXOP_FAbs || in.aux == DXOP_FMin ||
+                           in.aux == DXOP_FMax || in.aux == DXOP_LegacyF32ToF16 || in.aux == DXOP_LegacyF16ToF32));
+            bool shift = in.opcode == IR_OP_BINOP && (in.sub == IR_SHL || in.sub == IR_LSHR || in.sub == IR_ASHR);
+            for (u32 a = 0; a < in.arg_count; ++a)
+                observe(args[a], local && !(shift && a == 1) ? d : all);
+        }
+        for (u32 j = 0; j < block.phis.count; ++j) {
+            const Inst& phi = m->insts[block.phis[j]];
+            Demand d = demands[phi.value];
+            if (!d.seen || (phi.flags & INST_DEAD))
+                continue;
+            for (u32 a = 0; a < phi.arg_count; ++a) {
+                IrBlock pred = m->operands[block.preds + a];
+                if (dom.rpo_index[pred] < o)
+                    observe(m->operands[phi.args + a], edge(d, pred, dom.order[o]));
+            }
+        }
+    }
+}
+
 // Dead code removal and the final layout in one go: marks what side effects and terminators need
 // (resolving operands on the way), then keeps only marked instructions, drops removed blocks and
 // renumbers values densely: referenced constants and undefs first (in creation order), then instruction
@@ -5532,6 +5653,7 @@ void ir_optimize(IrModule* m) {
         number_values(m, m->marks.data);
     remove_trivial_phis(m);
     promote_private_lds(m);
+    prune_masked_values(m);
     sweep_and_compact(m);
     coalesce_float_choices(m);
     // Dominators of the final layout, for readers (ir_dominates).

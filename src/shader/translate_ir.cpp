@@ -2334,15 +2334,17 @@ static void emit_irred_header(IrTranslator& x, IrredPlan& plan, u32 h) {
 // wave steps through for nothing (200 kept the largest programs both quick to compile and to run).
 #define FLAT_SKIP_INSTS 200
 
-// Per place in the reverse postorder: whether the block heads a loop (a back edge goes to it), whether a
-// jump over other blocks goes to it (it tests `pc`), whether it is predicated, the place a skip branch at
-// its start goes to (0: none), and the scalar registers the blocks that jumps pending past it go to read.
+// Indexed by reverse postorder. The jump PC survives real IR branches; within straight-line
+// runs, incoming predicates carry control and kept records the registers live on bypass paths.
 struct FlatBlock {
     bool header;
-    bool target;
+    bool target;    // receives a forward jump from another run
     bool predicated;
-    u32 skip_to;
-    u64 kept[2];
+    bool converged; // all paths admitted by the enclosing skip reach this place
+    u32 skip_to;    // zero if no skip branch starts here
+    u32 region;     // first place of a branch-free run
+    IrVal incoming; // disjunction of its internal forward edges, not a PC comparison
+    u64 kept[6]; // two words of scalar and four of vector register live-ins on bypass paths
 };
 
 static bool scalar_load(RdnaOp op) {
@@ -2420,7 +2422,6 @@ static FlatBlock* plan_flat(const IrTranslator& x, const u32* rpo, u32 reached) 
                 last_latch[j] = i > last_latch[j] ? i : last_latch[j];
                 forward = false;
             } else if (j != i + 1) {
-                f[j].target = true;
                 arrivals[j]++;
             }
         }
@@ -2449,23 +2450,106 @@ static FlatBlock* plan_flat(const IrTranslator& x, const u32* rpo, u32 reached) 
             f[i].skip_to = j;
         i = j;
     }
-    // Where a predicated block doesn't run, control is on a jump past it, to a block that reads only the
-    // scalar registers live there: the others needn't keep their values (see emit_flat). The jumps pending
-    // past each place, as counts per register live where they go.
+    // A run has no internal entry from the emitted CFG. A skip's landing pad, a loop header and
+    // the join after a guarded operation all cut it. Only cross-run jumps need a persistent PC.
+    u32 start = 0, landing = 0;
+    for (u32 i = 0; i < reached; ++i) {
+        if (i == landing || f[i].skip_to || f[i].header || !f[i].predicated || (i && !f[i - 1].predicated))
+            start = i;
+        if (f[i].skip_to)
+            landing = f[i].skip_to;
+        f[i].region = start;
+        f[i].target = false;
+    }
+    for (u32 i = 0; i < reached; ++i) {
+        for (s32 next : p.blocks[rpo[i]].next) {
+            if (next < 0)
+                continue;
+            u32 j = x.rpo_index[next];
+            if (j > i + 1 && f[j].region != f[i].region)
+                f[j].target = true;
+        }
+    }
+    // A pending edge protects only what its destination reads. Outside guarded windows all
+    // forward jumps count. Inside one, a jump from before the window to its end or beyond
+    // bypasses the entire window: it cannot observe *any* of its register updates.
+    const Translator& t = x.t;
+    auto live = [&](u32 b, u64* set) {
+        set[0] = t.live_in[b][0];
+        set[1] = t.live_in[b][1];
+        if (t.exec_nesting && !t.ray_tracing && !t.keep_exec_guards)
+            for (u32 r = 0; r < 256; ++r)
+                if (exec_nesting_live(t.exec_nesting, b, r))
+                    set[2 + r / 64] |= 1ull << (r % 64);
+    };
+    auto include = [](u64* set, const u64* more) {
+        for (u32 w = 0; w < 6; ++w)
+            set[w] |= more[w];
+    };
+    // In the unguarded gaps retain the global scalar live sets and assume any vector
+    // register may be read. Use counts rather than walking arbitrarily long jump spans.
     u32 pending[128] = {};
-    for (u32 i = 0; i < reached; i++) {
-        const Block& blk = p.blocks[rpo[i]];
-        for (u32 r = 0; r < 128; r++) {
-            if (sgpr_live_in(x.t, rpo[i], r))
+    for (u32 i = 0; i < reached; ++i) {
+        for (u32 r = 0; r < 128; ++r) {
+            if (arrivals[i] && sgpr_live_in(t, rpo[i], r))
                 pending[r] -= arrivals[i];
             if (pending[r])
                 f[i].kept[r / 64] |= 1ull << (r % 64);
         }
-        for (u32 k = 0; k < 2; k++) {
-            if (blk.next[k] < 0 || x.rpo_index[blk.next[k]] <= i + 1)
-                continue;
-            for (u32 r = 0; r < 128; r++)
-                pending[r] += sgpr_live_in(x.t, (u32)blk.next[k], r);
+        for (u32 w = 2; w < 6; ++w)
+            f[i].kept[w] = ~0ull;
+        for (s32 next : p.blocks[rpo[i]].next) {
+            if (next >= 0 && x.rpo_index[next] > i + 1)
+                for (u32 r = 0; r < 128; ++r)
+                    pending[r] += sgpr_live_in(t, next, r);
+        }
+    }
+    // Within a window, mark internal spans directly, accumulate exits forward and
+    // external entries backward. No outstanding span means the block must execute.
+    for (u32 first = 0; first < reached; ++first) {
+        u32 end = f[first].skip_to;
+        if (!end)
+            continue;
+        for (u32 i = first; i < end; ++i)
+            memset(f[i].kept, 0, sizeof(f[i].kept));
+        u64 exits[6] = {};
+        u32 farthest = first;
+        for (u32 i = first; i < end; ++i) {
+            include(f[i].kept, exits);
+            f[i].converged = farthest <= i;
+            const Block& blk = p.blocks[rpo[i]];
+            const RdnaOp op = p.insts[blk.end - 1].op;
+            if (blk.next[0] < 0 || (op >= OP_S_CBRANCH_SCC0 && op <= OP_S_CBRANCH_EXECNZ && blk.next[1] < 0))
+                farthest = end;
+            for (s32 next : blk.next) {
+                if (next < 0 || x.rpo_index[next] <= i + 1)
+                    continue;
+                u32 j = x.rpo_index[next];
+                if (j > farthest)
+                    farthest = j;
+                u64 regs[6] = {};
+                live(next, regs);
+                if (j >= end) {
+                    include(exits, regs);
+                } else {
+                    --arrivals[j]; // internal edge: not an entry from before the window
+                    for (u32 k = i + 1; k < j; ++k)
+                        include(f[k].kept, regs);
+                }
+            }
+        }
+        u64 entries[6] = {};
+        bool later_entry = false;
+        for (u32 i = end; i-- > first;) {
+            include(f[i].kept, entries);
+            if (later_entry)
+                f[i].converged = false;
+            if (arrivals[i]) {
+                u64 regs[6] = {};
+                live(rpo[i], regs);
+                include(entries, regs);
+                later_entry = true;
+            }
         }
     }
     free(last_latch);
@@ -2498,6 +2582,8 @@ static bool flat_edge(IrTranslator& x, u32 b, s32 next) {
     join_conversions(x, next, true);
     if (next >= 0 && x.rpo_index[next] <= x.rpo_index[b]) {
         ir_var_write(x.m, x.flat_live, x.kbool(true));
+        // A PC consumed on the previous iteration may name a later place in this one.
+        ir_var_write(x.m, x.flat_pc, x.k(0));
         if (capped_back_edge(x, b, next))
             emit_latch(x, b, next);
         else
@@ -2532,9 +2618,70 @@ static void flat_conversions(IrTranslator& x, IrVal cond, s32 taken, s32 other) 
     }
 }
 
-// Where block b of a flat program goes, after its instructions (t.tags: the state at its end): the flat
-// order goes on at IR block `next`, or with IR_NO_BLOCK (a predicated block, whose jumps all go ahead) where
-// the jump leaves the current one.
+// Predicated runs form an acyclic subgraph. Route control directly in SSA inside the run: at a
+// join the incoming predicates are mutually exclusive. A stale PC after a local jump names a place
+// already passed, so it cannot activate a later block. An exit overwrites it before the next run.
+static void route_flat(IrTranslator& x, FlatBlock* f, u32 b, IrVal live) {
+    const Program& p = x.t.program;
+    const Block& blk = p.blocks[b];
+    const RdnaInst& last = p.insts[blk.end - 1];
+    bool conditional = last.op >= OP_S_CBRANCH_SCC0 && last.op <= OP_S_CBRANCH_EXECNZ &&
+                       blk.next[0] != blk.next[1];
+    enter_loops(x, b);
+    IrVal cond = IR_NONE;
+    if (conditional) {
+        cond = branch_taken(x, last);
+        flat_conversions(x, cond, blk.next[0], blk.next[1]);
+    } else {
+        join_conversions(x, blk.next[0], true);
+    }
+    u32 i = x.rpo_index[b];
+    // Merge only where both versions are observed. Many blocks transiently use the same
+    // registers for long-jump addresses, descriptors and load results. If neither successor
+    // reads one, retire the temporary and let pending jumps keep the old SSA value directly.
+    const Translator& t = x.t;
+    for (u32 r = 0; r <= SRC_VCC_HI; ++r) {
+        bool bypass = (f[i].kept[r / 64] >> (r % 64)) & 1;
+        if (!bypass)
+            ir_var_keep_arm(x.m, x.sgpr_var[r], true);
+        else if (!t.ray_tracing && (blk.next[0] < 0 || !sgpr_live_in(t, blk.next[0], r)) &&
+                 (blk.next[1] < 0 || !sgpr_live_in(t, blk.next[1], r)))
+            ir_var_keep_arm(x.m, x.sgpr_var[r], false);
+    }
+    if (!x.scc_live_after[blk.end - 1])
+        ir_var_keep_arm(x.m, x.scc_var, false);
+    if (t.exec_nesting && !t.keep_exec_guards && !t.ray_tracing) {
+        for (u32 r = 0; r < 256; ++r) {
+            if (!t.vgpr_used[r] || t.spill_slot[r] != 0xFF)
+                continue;
+            bool bypass = (f[i].kept[2 + r / 64] >> (r % 64)) & 1;
+            if (bypass && ((blk.next[0] >= 0 && exec_nesting_live(t.exec_nesting, blk.next[0], r)) ||
+                           (blk.next[1] >= 0 && exec_nesting_live(t.exec_nesting, blk.next[1], r))))
+                continue;
+            for (u32 h = 0; h < t.lanes; ++h)
+                ir_var_keep_arm(x.m, x.vgpr_var[r][h], !bypass);
+        }
+    }
+    ir_set_write_predicate(x.m, IR_NONE);
+
+    IrVal fall = x.kbool(false);
+    for (u32 k = 0; k < (conditional ? 2u : 1u); ++k) {
+        s32 next = blk.next[k];
+        u32 j = next < 0 ? ~0u : x.rpo_index[next];
+        IrVal edge = conditional ? x.land(live, k ? x.lnot(cond) : cond) : live;
+        if (j == i + 1) {
+            fall = edge;
+        } else if (next >= 0 && f[j].region == f[i].region) {
+            f[j].incoming = f[j].incoming ? x.lor(f[j].incoming, edge) : edge;
+        } else {
+            IrVal pc = ir_var_read(x.m, x.flat_pc);
+            ir_var_write(x.m, x.flat_pc, x.sel(edge, x.k(j), pc));
+        }
+    }
+    ir_var_write(x.m, x.flat_live, fall);
+}
+
+// A guarded block's exits: control is known to have reached this block.
 static void flat_jump(IrTranslator& x, u32 b, IrBlock next) {
     const Program& p = x.t.program;
     const Block& blk = p.blocks[b];
@@ -2543,21 +2690,18 @@ static void flat_jump(IrTranslator& x, u32 b, IrBlock next) {
     bool conditional = last.op >= OP_S_CBRANCH_SCC0 && last.op <= OP_S_CBRANCH_EXECNZ && taken != other;
     enter_loops(x, b);
     if (!conditional) {
-        if (!flat_edge(x, b, taken) && next != IR_NO_BLOCK)
+        if (!flat_edge(x, b, taken))
             ir_br(x.m, next);
         return;
     }
     IrVal cond = branch_taken(x, last);
-    if (next == IR_NO_BLOCK)
-        flat_conversions(x, cond, taken, other);
-    if (next == IR_NO_BLOCK || (flat_plain(x, b, taken) && flat_plain(x, b, other))) {
+    if (flat_plain(x, b, taken) && flat_plain(x, b, other)) {
         IrVal live[2], pc[2];
         flat_target(x, b, taken, &live[0], &pc[0]);
         flat_target(x, b, other, &live[1], &pc[1]);
         ir_var_write(x.m, x.flat_live, x.sel(cond, live[0], live[1]));
         ir_var_write(x.m, x.flat_pc, x.sel(cond, pc[0], pc[1]));
-        if (next != IR_NO_BLOCK)
-            ir_br(x.m, next);
+        ir_br(x.m, next);
         return;
     }
     IrBlock arms[2] = {ir_block(x.m), ir_block(x.m)};
@@ -2581,7 +2725,7 @@ static IrBlock flat_block_at(IrTranslator& x, const u32* rpo, u32 reached, u32 j
 }
 
 // The blocks of a flat program, in the IR block the prologue jumps to (block_ir of the first).
-static void emit_flat(IrTranslator& x, const u32* rpo, u32 reached, const FlatBlock* f) {
+static void emit_flat(IrTranslator& x, const u32* rpo, u32 reached, FlatBlock* f) {
     Translator& t = x.t;
     IrModule* m = x.m;
     IrBlock end = ir_block(m);
@@ -2605,19 +2749,20 @@ static void emit_flat(IrTranslator& x, const u32* rpo, u32 reached, const FlatBl
             ir_seal(m, run);
             ir_set_block(m, run);
         }
-        IrVal live = ir_var_read(m, x.flat_live);
-        if (f[i].target)
-            live = x.lor(live, x.eq(ir_var_read(m, x.flat_pc), x.k(i)));
+        IrVal live = x.kbool(true);
+        if (!f[i].converged) {
+            live = ir_var_read(m, x.flat_live);
+            if (f[i].target)
+                live = x.lor(live, x.eq(ir_var_read(m, x.flat_pc), x.k(i)));
+            if (f[i].incoming)
+                live = x.lor(live, f[i].incoming);
+        }
         ir_var_write(m, x.flat_live, live);
         if (f[i].predicated) {
             ir_set_write_predicate(m, live);
             emit_block_body(x, b);
             if (!t.failed)
-                flat_jump(x, b, IR_NO_BLOCK);
-            for (u32 r = 0; r < 128; r++)
-                if (!((f[i].kept[r / 64] >> (r % 64)) & 1))
-                    ir_var_unpredicated(m, x.sgpr_var[r]);
-            ir_set_write_predicate(m, IR_NONE);
+                route_flat(x, f, b, live);
             open = true;
             continue;
         }
@@ -3293,6 +3438,7 @@ static bool translate_ir_once(const void* code, u32 size, const ShaderInfo& info
     x->flat_choice = options.flat;
     x->stub_sink = ~0u;
     x->t.may_split = !options.whole_waves;
+    x->t.keep_lane_liveness = options.flat == IR_FLAT_ALWAYS && !keep_exec_guards;
     bool ok = translate_prepare(x->t, code, size, info, target, out, keep_exec_guards);
      if (ok) {
         ir_set_wave_lanes(ir, any_wave_size ? 0 : x->t.wave_lanes);

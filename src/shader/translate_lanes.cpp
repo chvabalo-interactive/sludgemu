@@ -1065,7 +1065,7 @@ bool analyze_lane_writes(Translator& t) {
         return false;
     // Ray tracing programs keep the analysis for the traversal lifting (see exec_nesting_inside), with
     // or without the writes it decides.
-    bool keep = t.ray_tracing && t.exact;
+    bool keep = (t.ray_tracing || t.keep_lane_liveness) && t.exact;
     // The HLSL front end sets keep_exec_guards for graphics stages (where DXC merges branches on EXEC);
     // the IR front end runs the analysis on all stages to eliminate EXEC-masked selects.
     if (t.keep_exec_guards && !keep)

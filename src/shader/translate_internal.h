@@ -423,6 +423,7 @@ struct Translator {
     // instruction being emitted. keep_exec_guards turns the analysis off; lane_check_failed: emission
     // found an instruction the analysis modelled wrongly (translation starts over without it).
     u8* lane_write;
+    bool keep_lane_liveness; // flat IR needs live-in sets at guest joins
     bool keep_exec_guards;
     bool write_all_lanes;
     bool lane_check_failed;
@@ -571,8 +572,8 @@ bool xor_swap_registers(const Translator& t, u32 inst_idx, u32* a, u32* b, u32* 
 bool analyze_lane_writes(Translator& t);
 // Whether the analysis takes an instruction's vector write to replace its destination outright (not
 // reading the old value): emission must not read it then (see lane_check_failed).
-// EXEC nesting for other analyses (translate_rt.cpp), which the lane analysis keeps for ray tracing programs
-// (Translator::exec_nesting, null where it doesn't settle): its chains of EXEC versions before each
+// EXEC nesting retained for ray queries and flat register merges (Translator::exec_nesting,
+// null where the analysis doesn't settle): its chains of EXEC versions before each
 // instruction and its liveness of vector registers where blocks start. exec_nesting_inside: whether
 // instruction `use` runs with its EXEC inside the EXEC instruction `def` ran with, assuming no path between
 // them makes `def`'s version again (callers rule out paths around loops). exec_nesting_live: whether some

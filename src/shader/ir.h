@@ -243,9 +243,9 @@ void ir_var_write(IrModule* m, IrVar var, IrVal value);
 // (the default).
 void ir_set_write_predicate(IrModule* m, IrVal pred);
 IrVal ir_write_predicate(const IrModule* m);
-// The variable's writes so far under the current predicate stand where it is false too: nothing reads it
-// there.
-void ir_var_unpredicated(IrModule* m, IrVar var);
+// End this variable's masked update without a select. Only one version is live at the join:
+// the new one on the taken path, or the old one on the bypass. Call after the block's last read.
+void ir_var_keep_arm(IrModule* m, IrVar var, bool taken);
 // The variable's value at the current position; undef if it was never written on some path.
 IrVal ir_var_read(IrModule* m, IrVar var);
 
