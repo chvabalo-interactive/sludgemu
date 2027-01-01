@@ -48,6 +48,24 @@ bool pipeline_store_has(u64 key);
 // Reads the stored PipelineDigest::parts of a kept pipeline (header + digest parts only, without reading
 // the full PSO blob). Returns false if absent, closed, damaged, or written without digest parts.
 bool pipeline_store_read_digest(u64 key, u64 out_parts[PIPELINE_DIGEST_PARTS]);
+
+// During uninterrupted warm-up filter phases (workers joined before end), remember validated
+// prefixes using a watched directory snapshot and persisted exact file-identity stamps. Begin
+// retains an unchanged snapshot; end before helper writes/device closure, and before the title.
+// A miss always takes the ordinary header path. Demand/prefetch must use the ordinary APIs.
+void pipeline_store_warm_prefix_begin();
+// A completed directory notification invalidates all earlier filter hits; rerun the filter ordinarily.
+bool pipeline_store_warm_prefix_retry_needed();
+void pipeline_store_warm_prefix_end();
+bool pipeline_store_warm_read_digest(u64 key, u64 out_parts[PIPELINE_DIGEST_PARTS]);
+struct PipelineDigest;
+bool pipeline_store_warm_has_digest(const PipelineDigest& digest);
+#ifdef SLUDGE_PIPELINE_STORE_TEST
+bool pipeline_store_warm_prefix_test_active();
+u32 pipeline_store_warm_prefix_test_hits();
+bool pipeline_store_warm_prefix_test_changed(u32 timeout_ms);
+#endif
+
 // Notes a pipeline kept by another process (e.g. a warm-up helper) so this process finds it in the store.
 void pipeline_store_note(u64 key);
 // Deletes a kept pipeline from the store (no-op while closed or absent).

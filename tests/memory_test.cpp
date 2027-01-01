@@ -4977,6 +4977,7 @@ void test_pipeline_variant_publication();
 void test_code_store();
 void test_warm_pool();
 void test_pipeline_store();
+void test_warm_prefix_cache();
 void test_graphics_pipeline();
 void test_submission();
 void test_command_args();
@@ -5136,6 +5137,7 @@ int main(int argc, char** argv) {
     RUN_TEST(test_pipeline_fixed_intern);
     RUN_TEST(test_pipeline_variant_publication);
     RUN_TEST(test_code_store);
+    RUN_TEST(test_warm_prefix_cache);
     if (!cpu_only) {
         RUN_TEST(test_warm_pool);
         RUN_TEST(test_pipeline_store);

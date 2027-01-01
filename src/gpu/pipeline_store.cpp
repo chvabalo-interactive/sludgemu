@@ -8,6 +8,7 @@
 #include "common/log.h"
 #include "common/profile.h"
 #include "gpu/pipeline_admission.h"
+#include "gpu/warm_prefix_certificate.h"
 #include "gpu/shader_cache.h"
 #include "gpu/shader_schedule.h"
 
@@ -480,7 +481,7 @@ bool pipeline_store_has(u64 key) {
     return has;
 }
 
-bool pipeline_store_read_digest(u64 key, u64 out_parts[PIPELINE_DIGEST_PARTS]) {
+static bool read_digest_prefix(u64 key, u64 out_parts[PIPELINE_DIGEST_PARTS], WarmPrefixStamp* stamp = nullptr) {
     if (!key || !out_parts)
         return false;
     wchar_t path[MAX_PATH];
@@ -501,6 +502,25 @@ bool pipeline_store_read_digest(u64 key, u64 out_parts[PIPELINE_DIGEST_PARTS]) {
     StorePrefix prefix;
     DWORD read = 0;
     bool ok = ReadFile(f, &prefix, sizeof(prefix), &read, nullptr) && read == sizeof(prefix);
+    WarmPrefixStamp checked = {};
+    if (ok && stamp) {
+        FILE_ID_INFO id;
+        FILE_BASIC_INFO basic;
+        FILE_STANDARD_INFO standard;
+        if (GetFileInformationByHandleEx(f, FileIdInfo, &id, sizeof(id)) &&
+            GetFileInformationByHandleEx(f, FileBasicInfo, &basic, sizeof(basic)) &&
+            GetFileInformationByHandleEx(f, FileStandardInfo, &standard, sizeof(standard)) &&
+            !standard.Directory && !standard.DeletePending &&
+            !(basic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+            checked.volume = id.VolumeSerialNumber;
+            memcpy(&checked.id_lo, id.FileId.Identifier, 8);
+            memcpy(&checked.id_hi, id.FileId.Identifier + 8, 8);
+            checked.bytes = (u64)standard.EndOfFile.QuadPart;
+            checked.created = (u64)basic.CreationTime.QuadPart;
+            checked.written = (u64)basic.LastWriteTime.QuadPart;
+            checked.changed = (u64)basic.ChangeTime.QuadPart;
+        }
+    }
     CloseHandle(f);
     if (!ok)
         return false;
@@ -509,7 +529,13 @@ bool pipeline_store_read_digest(u64 key, u64 out_parts[PIPELINE_DIGEST_PARTS]) {
         !h.blob_size || h.part_count != PIPELINE_DIGEST_PARTS)
         return false;
     memcpy(out_parts, prefix.parts, sizeof(prefix.parts));
+    if (stamp && checked.bytes == sizeof(StorePrefix) + (u64)h.blob_size)
+        *stamp = checked;
     return true;
+}
+
+bool pipeline_store_read_digest(u64 key, u64 out_parts[PIPELINE_DIGEST_PARTS]) {
+    return read_digest_prefix(key, out_parts);
 }
 
 bool pipeline_store_has_digest(const PipelineDigest& digest) {
@@ -520,6 +546,367 @@ bool pipeline_store_has_digest(const PipelineDigest& digest) {
     return pipeline_store_read_digest(key, parts) &&
            memcmp(parts, digest.parts, sizeof(parts)) == 0;
 }
+
+// --- warm-only validated prefix cache -----------------------------------------------------------------
+// A .pso is written whole then atomically renamed. For a sequence of warm-only filter reads, a
+// directory identity snapshot avoids a separate file open for every matching blob. A change watch
+// invalidates the snapshot if anything mutates during the filter. No assumption is made about a
+// filesystem without stable IDs/change times, or about a stale append record. Actual blob loads still
+// use the original full checksums, and helper writes happen only after the filter workers have joined.
+static_assert(WARM_PREFIX_PARTS == PIPELINE_DIGEST_PARTS);
+constexpr u32 WARM_PREFIX_MAGIC = 0x46575053u;
+constexpr u32 WARM_PREFIX_FORMAT = 1u;
+constexpr u32 WARM_PREFIX_MAX = 1u << 20;
+struct WarmPrefixHeader {
+    u32 magic, format;
+    u64 driver;
+    u32 count, reserved;
+};
+static_assert(sizeof(WarmPrefixHeader) == 24);
+struct WarmPrefixEntry {
+    WarmPrefixRecord record;
+    bool verified;
+};
+static struct {
+    SRWLOCK lock;
+    WarmPrefixEntry* entries;
+    u32 count;
+    u64 driver;
+    wchar_t path[MAX_PATH];
+    HANDLE watch, event;
+    OVERLAPPED ov;
+    alignas(DWORD) u8 notifications[8192];
+    bool watched;
+    bool dirty;
+#ifdef SLUDGE_PIPELINE_STORE_TEST
+    volatile LONG hits;
+#endif
+} g_warm_prefix = {SRWLOCK_INIT};
+
+// Entries and watch are stable until all readers join. Once signalled, keep falling back for the phase.
+static bool warm_prefix_unchanged() {
+    return g_warm_prefix.watched && WaitForSingleObject(g_warm_prefix.event, 0) == WAIT_TIMEOUT;
+}
+
+static WarmPrefixEntry* warm_prefix_find(u64 key) {
+    u32 lo = 0, hi = g_warm_prefix.count;
+    while (lo < hi) {
+        u32 mid = lo + (hi - lo) / 2;
+        if (g_warm_prefix.entries[mid].record.key < key)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo < g_warm_prefix.count && g_warm_prefix.entries[lo].record.key == key
+               ? &g_warm_prefix.entries[lo]
+               : nullptr;
+}
+
+static int warm_prefix_compare(const void* a, const void* b) {
+    u64 x = ((const WarmPrefixEntry*)a)->record.key;
+    u64 y = ((const WarmPrefixEntry*)b)->record.key;
+    return x < y ? -1 : x > y ? 1 : 0;
+}
+
+static void warm_prefix_load() {
+    HANDLE f = CreateFileW(g_warm_prefix.path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (f == INVALID_HANDLE_VALUE)
+        return;
+    WarmPrefixHeader header = {};
+    LARGE_INTEGER size;
+    DWORD read;
+    if (GetFileSizeEx(f, &size) && ReadFile(f, &header, sizeof(header), &read, nullptr) &&
+        read == sizeof(header) && header.magic == WARM_PREFIX_MAGIC && header.format == WARM_PREFIX_FORMAT &&
+        header.driver == g_warm_prefix.driver && !header.reserved && header.count <= WARM_PREFIX_MAX &&
+        size.QuadPart == (LONGLONG)(sizeof(header) + (u64)header.count * sizeof(WarmPrefixRecord))) {
+        WarmPrefixRecord records[128];
+        u64 previous = 0;
+        bool complete = true;
+        for (u32 left = header.count; left && complete;) {
+            u32 n = left < ARRAY_COUNT(records) ? left : ARRAY_COUNT(records);
+            if (!ReadFile(f, records, n * sizeof(records[0]), &read, nullptr) || read != n * sizeof(records[0])) {
+                complete = false;
+                break;
+            }
+            for (u32 i = 0; i < n; ++i) {
+                const WarmPrefixRecord& r = records[i];
+                if (r.key <= previous) { // writer emits strictly sorted, unique keys
+                    complete = false;
+                    break;
+                }
+                previous = r.key;
+                WarmPrefixEntry* e = warm_prefix_find(r.key);
+                if (e && warm_prefix_record_matches(r, header.driver, e->record.key, e->record.stamp)) {
+                    e->record = r;
+                    e->verified = true;
+                }
+            }
+            left -= n;
+        }
+        if (!complete) // malformed/truncated/duplicate manifest cannot supply ambiguous entries
+            for (u32 i = 0; i < g_warm_prefix.count; ++i)
+                g_warm_prefix.entries[i].verified = false;
+    }
+    CloseHandle(f);
+}
+
+// One bulk directory read gives every file's stable identity, size and change time. Reparse points,
+// unsupported identity APIs, malformed entries and duplicate numeric names never qualify.
+static bool warm_prefix_scan(u32 capacity) {
+    HANDLE dir = g_warm_prefix.watch;
+    FILE_ID_INFO directory_id = {};
+    constexpr u32 buffer_bytes = 64 * 1024;
+    u8* buffer = (u8*)malloc(buffer_bytes);
+    FILE_BASIC_INFO directory_basic = {};
+    wchar_t file_system[16] = {};
+    FILE_REMOTE_PROTOCOL_INFO remote = {};
+    // Coarse timestamps, synthetic IDs and network/server-delayed metadata do not establish an
+    // immutable local store snapshot. Other filesystems keep the original per-file prefix path.
+    bool local = GetVolumeInformationByHandleW(dir, nullptr, 0, nullptr, nullptr, nullptr,
+                                               file_system, ARRAY_COUNT(file_system)) &&
+                 (!_wcsicmp(file_system, L"NTFS") || !_wcsicmp(file_system, L"ReFS")) &&
+                 !GetFileInformationByHandleEx(dir, FileRemoteProtocolInfo, &remote, sizeof(remote));
+    bool ok = local && buffer && GetFileInformationByHandleEx(dir, FileIdInfo, &directory_id, sizeof(directory_id)) &&
+              directory_id.VolumeSerialNumber &&
+              GetFileInformationByHandleEx(dir, FileBasicInfo, &directory_basic, sizeof(directory_basic)) &&
+              !(directory_basic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT);
+    while (ok) {
+        if (!GetFileInformationByHandleEx(dir, FileIdExtdDirectoryInfo, buffer, buffer_bytes)) {
+            ok = GetLastError() == ERROR_NO_MORE_FILES;
+            break;
+        }
+        u32 offset = 0;
+        for (;;) {
+            if (offset > buffer_bytes - offsetof(FILE_ID_EXTD_DIR_INFO, FileName)) {
+                ok = false;
+                break;
+            }
+            const auto& d = *(const FILE_ID_EXTD_DIR_INFO*)(buffer + offset);
+            if ((usize)d.FileNameLength > buffer_bytes - offset - offsetof(FILE_ID_EXTD_DIR_INFO, FileName)) {
+                ok = false;
+                break;
+            }
+            if (!(d.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) &&
+                d.FileNameLength == 20 * sizeof(wchar_t) && !wmemcmp(d.FileName + 16, L".pso", 4)) {
+                // Only the exact name blob_path() would open can certify the canonical key.
+                u64 key = 0;
+                bool canonical = true;
+                for (u32 j = 0; j < 16; ++j) {
+                    wchar_t c = d.FileName[j];
+                    if (c >= L'0' && c <= L'9')
+                        key = (key << 4) | (u64)(c - L'0');
+                    else if (c >= L'a' && c <= L'f')
+                        key = (key << 4) | (u64)(c - L'a' + 10);
+                    else {
+                        canonical = false;
+                        break;
+                    }
+                }
+                if (canonical && key && g_warm_prefix.count < capacity) {
+                    WarmPrefixStamp stamp = {};
+                    stamp.volume = directory_id.VolumeSerialNumber;
+                    memcpy(&stamp.id_lo, d.FileId.Identifier, 8);
+                    memcpy(&stamp.id_hi, d.FileId.Identifier + 8, 8);
+                    stamp.bytes = (u64)d.EndOfFile.QuadPart;
+                    stamp.created = (u64)d.CreationTime.QuadPart;
+                    stamp.written = (u64)d.LastWriteTime.QuadPart;
+                    stamp.changed = (u64)d.ChangeTime.QuadPart;
+                    if (warm_prefix_stamp_valid(stamp) && stamp.bytes > sizeof(StorePrefix) &&
+                        stamp.bytes <= STORE_MAX_FILE) {
+                        WarmPrefixEntry& e = g_warm_prefix.entries[g_warm_prefix.count++];
+                        e.record.key = key;
+                        e.record.stamp = stamp;
+                    }
+                }
+            }
+            if (!d.NextEntryOffset)
+                break;
+            if (d.NextEntryOffset % 8 || d.NextEntryOffset < offsetof(FILE_ID_EXTD_DIR_INFO, FileName) +
+                    d.FileNameLength || d.NextEntryOffset > buffer_bytes - offset) {
+                ok = false;
+                break;
+            }
+            offset += d.NextEntryOffset;
+        }
+    }
+    free(buffer);
+    if (!ok)
+        return false;
+    qsort(g_warm_prefix.entries, g_warm_prefix.count, sizeof(WarmPrefixEntry), warm_prefix_compare);
+    // Win32 usually uses case-insensitive names. Never choose between duplicate keys on a case-sensitive FS.
+    u32 kept = 0;
+    for (u32 i = 0; i < g_warm_prefix.count;) {
+        u32 next = i + 1;
+        while (next < g_warm_prefix.count &&
+               g_warm_prefix.entries[next].record.key == g_warm_prefix.entries[i].record.key)
+            ++next;
+        if (next == i + 1)
+            g_warm_prefix.entries[kept++] = g_warm_prefix.entries[i];
+        i = next;
+    }
+    g_warm_prefix.count = kept;
+    return true;
+}
+
+static void warm_prefix_save() {
+    if (!g_warm_prefix.dirty || !warm_prefix_unchanged())
+        return;
+    WarmPrefixHeader header = {WARM_PREFIX_MAGIC, WARM_PREFIX_FORMAT, g_warm_prefix.driver, 0, 0};
+    for (u32 i = 0; i < g_warm_prefix.count; ++i)
+        header.count += g_warm_prefix.entries[i].verified;
+    if (!header.count)
+        return;
+    wchar_t temp[MAX_PATH];
+    int chars = _snwprintf(temp, MAX_PATH, L"%s.%lu.%lu.tmp", g_warm_prefix.path, GetCurrentProcessId(),
+                          GetCurrentThreadId());
+    if (chars < 0 || chars >= MAX_PATH)
+        return;
+    HANDLE f = CreateFileW(temp, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE)
+        return;
+    DWORD written;
+    bool ok = WriteFile(f, &header, sizeof(header), &written, nullptr) && written == sizeof(header);
+    WarmPrefixRecord records[128];
+    u32 n = 0;
+    for (u32 i = 0; i < g_warm_prefix.count && ok; ++i) {
+        const WarmPrefixEntry& e = g_warm_prefix.entries[i];
+        if (e.verified)
+            records[n++] = e.record;
+        if (n == ARRAY_COUNT(records) || (n && i + 1 == g_warm_prefix.count)) {
+            ok = WriteFile(f, records, n * sizeof(records[0]), &written, nullptr) &&
+                 written == n * sizeof(records[0]);
+            n = 0;
+        }
+    }
+    CloseHandle(f);
+    // The temp itself may trigger the directory watch; those stamps were already captured. A concurrent
+    // change during persistence is harmless: the next snapshot will reject its old exact stamp.
+    ok = ok && MoveFileExW(temp, g_warm_prefix.path, MOVEFILE_REPLACE_EXISTING);
+    if (!ok)
+        DeleteFileW(temp);
+}
+
+bool pipeline_store_warm_prefix_retry_needed() {
+    return g_warm_prefix.watched && !warm_prefix_unchanged();
+}
+
+void pipeline_store_warm_prefix_end() {
+    warm_prefix_save();
+    if (g_warm_prefix.watched) {
+        CancelIoEx(g_warm_prefix.watch, &g_warm_prefix.ov);
+        DWORD transferred;
+        GetOverlappedResult(g_warm_prefix.watch, &g_warm_prefix.ov, &transferred, TRUE);
+    }
+    if (g_warm_prefix.event)
+        CloseHandle(g_warm_prefix.event);
+    if (g_warm_prefix.watch && g_warm_prefix.watch != INVALID_HANDLE_VALUE)
+        CloseHandle(g_warm_prefix.watch);
+    free(g_warm_prefix.entries);
+    g_warm_prefix.entries = nullptr;
+    g_warm_prefix.count = 0;
+    g_warm_prefix.watch = g_warm_prefix.event = nullptr;
+    g_warm_prefix.watched = g_warm_prefix.dirty = false;
+#ifdef SLUDGE_PIPELINE_STORE_TEST
+    g_warm_prefix.hits = 0;
+#endif
+    g_warm_prefix.ov = {};
+}
+
+void pipeline_store_warm_prefix_begin() {
+    // All-reused phases do not touch the PSO directory. Amortize the directory walk across them.
+    if (warm_prefix_unchanged())
+        return;
+    pipeline_store_warm_prefix_end();
+    wchar_t folder[MAX_PATH] = {};
+    AcquireSRWLockShared(&g_store.lock);
+    u32 capacity = g_store.open ? g_store.key_count : 0;
+    if (capacity) {
+        wcscpy_s(folder, ARRAY_COUNT(folder), g_store.folder);
+        g_warm_prefix.driver = g_store.driver;
+    }
+    ReleaseSRWLockShared(&g_store.lock);
+    if (!capacity || capacity > WARM_PREFIX_MAX)
+        return;
+    // Allow atomic helpers or a separate generation to add blobs without overflowing our optional snapshot.
+    capacity = capacity + 64 > WARM_PREFIX_MAX ? WARM_PREFIX_MAX : capacity + 64;
+    g_warm_prefix.entries = (WarmPrefixEntry*)calloc(capacity, sizeof(WarmPrefixEntry));
+    if (!g_warm_prefix.entries)
+        return;
+    int path_chars = _snwprintf(g_warm_prefix.path, MAX_PATH, L"%swarm-prefixes.v1.idx", folder);
+    if (path_chars < 0 || path_chars >= MAX_PATH) {
+        pipeline_store_warm_prefix_end();
+        return;
+    }
+    usize chars = wcslen(folder);
+    if (chars && folder[chars - 1] == L'\\')
+        folder[chars - 1] = 0;
+    // Do not share directory deletion/rename: the snapshot and path must refer to the same folder.
+    g_warm_prefix.watch = CreateFileW(folder, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+                                     FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                     OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr);
+    g_warm_prefix.event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_warm_prefix.ov.hEvent = g_warm_prefix.event;
+    if (g_warm_prefix.watch != INVALID_HANDLE_VALUE && g_warm_prefix.event) {
+        g_warm_prefix.watched = ReadDirectoryChangesW(g_warm_prefix.watch, g_warm_prefix.notifications,
+            sizeof(g_warm_prefix.notifications), FALSE, FILE_NOTIFY_CHANGE_FILE_NAME |
+            FILE_NOTIFY_CHANGE_ATTRIBUTES | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE |
+            FILE_NOTIFY_CHANGE_CREATION, nullptr, &g_warm_prefix.ov, nullptr) != 0;
+    }
+    if (!warm_prefix_unchanged() || !warm_prefix_scan(capacity) || !warm_prefix_unchanged()) {
+        pipeline_store_warm_prefix_end();
+        return;
+    }
+    warm_prefix_load();
+}
+
+bool pipeline_store_warm_read_digest(u64 key, u64 out_parts[PIPELINE_DIGEST_PARTS]) {
+    if (!key || !out_parts || !warm_prefix_unchanged())
+        return pipeline_store_read_digest(key, out_parts);
+    if (!pipeline_store_has(key))
+        return false;
+    AcquireSRWLockShared(&g_warm_prefix.lock);
+    WarmPrefixEntry* e = warm_prefix_find(key);
+    bool hit = e && e->verified;
+    if (hit)
+        memcpy(out_parts, e->record.parts, sizeof(e->record.parts));
+    ReleaseSRWLockShared(&g_warm_prefix.lock);
+    if (hit && warm_prefix_unchanged()) {
+#ifdef SLUDGE_PIPELINE_STORE_TEST
+        InterlockedIncrement(&g_warm_prefix.hits);
+#endif
+        return true;
+    }
+    if (!e || !warm_prefix_unchanged())
+        return pipeline_store_read_digest(key, out_parts);
+    WarmPrefixStamp stamp = {};
+    bool ok = read_digest_prefix(key, out_parts, &stamp);
+    if (ok && warm_prefix_unchanged() && warm_prefix_stamp_matches(stamp, e->record.stamp)) {
+        AcquireSRWLockExclusive(&g_warm_prefix.lock);
+        memcpy(e->record.parts, out_parts, sizeof(e->record.parts));
+        e->record.check = warm_prefix_checksum(e->record, g_warm_prefix.driver);
+        e->verified = true;
+        g_warm_prefix.dirty = true;
+        ReleaseSRWLockExclusive(&g_warm_prefix.lock);
+    }
+    return ok;
+}
+
+bool pipeline_store_warm_has_digest(const PipelineDigest& digest) {
+    u64 key = digest_find(digest.parts);
+    if (!key)
+        return false;
+    u64 parts[PIPELINE_DIGEST_PARTS];
+    return pipeline_store_warm_read_digest(key, parts) && memcmp(parts, digest.parts, sizeof(parts)) == 0;
+}
+
+#ifdef SLUDGE_PIPELINE_STORE_TEST
+bool pipeline_store_warm_prefix_test_active() { return warm_prefix_unchanged(); }
+u32 pipeline_store_warm_prefix_test_hits() { return (u32)g_warm_prefix.hits; }
+bool pipeline_store_warm_prefix_test_changed(u32 timeout_ms) {
+    return g_warm_prefix.watched && WaitForSingleObject(g_warm_prefix.event, timeout_ms) == WAIT_OBJECT_0;
+}
+#endif
 
 void pipeline_store_note(u64 key) {
     if (!key)

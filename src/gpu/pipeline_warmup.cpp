@@ -837,11 +837,11 @@ static bool pipeline_store_matches_compute(const WarmPrograms& batch, const Book
     if (!s)
         return false;
     u64 kept[PIPELINE_DIGEST_PARTS];
-    bool stored = pipeline_store_read_digest(book_entry_id(p), kept);
+    bool stored = pipeline_store_warm_read_digest(book_entry_id(p), kept);
     PipelineDigest digest = {};
     digest.parts[0] = cs.digest;
     digest.parts[PIPELINE_DIGEST_SIGNATURE] = pipeline_digest_hash(book->blobs.data + s->offset, s->size);
-    return (stored && !memcmp(kept, digest.parts, sizeof(kept))) || pipeline_store_has_digest(digest);
+    return (stored && !memcmp(kept, digest.parts, sizeof(kept))) || pipeline_store_warm_has_digest(digest);
 }
 
 static bool pipeline_store_matches_recipe(const WarmPrograms& batch, const BookRecipe& r,
@@ -853,8 +853,8 @@ static bool pipeline_store_matches_recipe(const WarmPrograms& batch, const BookR
                                     &digest, out_dxil_bytes))
         return false;
     u64 kept[PIPELINE_DIGEST_PARTS];
-    return (pipeline_store_read_digest(book_recipe_id(r), kept) && !memcmp(kept, digest.parts, sizeof(kept))) ||
-           pipeline_store_has_digest(digest);
+    return (pipeline_store_warm_read_digest(book_recipe_id(r), kept) && !memcmp(kept, digest.parts, sizeof(kept))) ||
+           pipeline_store_warm_has_digest(digest);
 }
 
 // Makes the `count` pipelines of w->list_path in up to `processes` helpers (`helper_threads` workers each),
@@ -986,7 +986,8 @@ static bool run_phase(Warmup* w, const wchar_t* exe_path, u32 count, u32 recorde
     // The formats and blending the device has go into the descriptions compared.
     if (w->graphics)
         graphics_pipeline_init(gpu_device());
-    bool complete = warm_reads(w, count, [](void* data, u32 i) {
+    pipeline_store_warm_prefix_begin();
+    auto filter_one = [](void* data, u32 i) {
         Filter& f = *(Filter*)data;
         Warmup* warm = f.warm;
         u64 bytes = 0;
@@ -999,7 +1000,16 @@ static bool run_phase(Warmup* w, const wchar_t* exe_path, u32 count, u32 recorde
             match = !pipeline_store_has(book_recipe_id(warm->recipes[i]));
         u32 ms = warm->graphics ? warm->recipes[i].driver_ms : warm->entries[i].driver_ms;
         f.results[i] = {match ? ~0u : i, ms, bytes};
-    }, &filter);
+    };
+    bool complete = warm_reads(w, count, filter_one, &filter);
+    bool retry = pipeline_store_warm_prefix_retry_needed();
+    // A watch can complete after some workers returned cached matches. Redo the entire filter
+    // with ordinary reads before consuming its results, not just the workers which observed the event.
+    if (retry || !complete) {
+        pipeline_store_warm_prefix_end();
+        if (complete)
+            complete = warm_reads(w, count, filter_one, &filter);
+    }
     pipeline_book_release();
     batch.release();
     if (w->graphics)
@@ -1035,6 +1045,9 @@ static bool run_phase(Warmup* w, const wchar_t* exe_path, u32 count, u32 recorde
         free(geometry);
         return !w->closed;
     }
+    // The following compiler helpers may change the store or reopen the device. Do not retain
+    // the snapshot across them; all-reused phases above can share it without a second directory walk.
+    pipeline_store_warm_prefix_end();
     if (heavy_count > 1)
         qsort(heavy_items, heavy_count, sizeof(HeavySortItem), compare_heavy_desc);
     if (w->graphics) {
@@ -1534,6 +1547,7 @@ void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path, b
         open = run_phase(&w, exe_path, ordered_undrawn, recorded_undrawn);
         add_counts(&g, w.counts[1]);
     }
+    pipeline_store_warm_prefix_end();
     free(entries);
     free(drawn);
     free(undrawn);

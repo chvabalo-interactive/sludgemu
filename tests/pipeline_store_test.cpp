@@ -18,6 +18,7 @@
 #include "dxil_test_gpu.h"
 #include "gpu/graphics_pipeline.h"
 #include "gpu/pipeline_store.h"
+#include "gpu/warm_prefix_certificate.h"
 #include "gpu/shader_cache.h"
 #include "test.h"
 
@@ -269,6 +270,210 @@ static void priority_lend_round(ID3D12Device* device, const D3D12_COMPUTE_PIPELI
         owner.pso->Release();
     if (waiter.pso)
         waiter.pso->Release();
+}
+
+// These exact certificate comparisons run even on a machine without D3D12.
+static void test_warm_prefix_certificate() {
+    const u64 driver = 9, key = 10;
+    WarmPrefixStamp stamp = {1, 2, 3, 104, 4, 5, 6};
+    WarmPrefixRecord record = {};
+    record.key = key;
+    record.stamp = stamp;
+    for (u32 i = 0; i < WARM_PREFIX_PARTS; ++i)
+        record.parts[i] = 101 + i;
+    record.check = warm_prefix_checksum(record, driver);
+    CHECK(warm_prefix_record_matches(record, driver, key, stamp));
+    CHECK(!warm_prefix_record_matches(record, driver + 1, key, stamp));
+    CHECK(!warm_prefix_record_matches(record, driver, key + 1, stamp));
+    // Same-size replacement, same-ID rewrite, restored LastWriteTime but changed ChangeTime.
+    for (u32 i = 0; i < 7; ++i) {
+        WarmPrefixStamp changed = stamp;
+        u64 field = 0;
+        memcpy(&field, (u8*)&changed + i * sizeof(u64), sizeof(field));
+        field ^= 1;
+        memcpy((u8*)&changed + i * sizeof(u64), &field, sizeof(field));
+        CHECK(!warm_prefix_record_matches(record, driver, key, changed));
+    }
+    WarmPrefixStamp unsupported = stamp;
+    unsupported.id_lo = unsupported.id_hi = 0;
+    CHECK(!warm_prefix_stamp_valid(unsupported));
+    CHECK(!warm_prefix_record_matches(record, driver, key, unsupported));
+    unsupported = stamp;
+    unsupported.changed = 0;
+    CHECK(!warm_prefix_stamp_valid(unsupported));
+    for (u32 i = 0; i < WARM_PREFIX_PARTS; ++i) {
+        WarmPrefixRecord corrupt = record;
+        corrupt.parts[i] ^= 1;
+        CHECK(!warm_prefix_record_matches(corrupt, driver, key, stamp));
+    }
+    ++record.check;
+    CHECK(!warm_prefix_record_matches(record, driver, key, stamp));
+}
+
+struct WarmPrefixFixtureFile {
+    u32 magic, format;
+    u64 driver, key;
+    u32 blob_size, part_count;
+    u64 checksum, parts[PIPELINE_DIGEST_PARTS], payload;
+};
+static_assert(sizeof(WarmPrefixFixtureFile) == 104);
+
+static bool write_warm_prefix_fixture(const wchar_t* file, u64 driver, u64 key, u64 first,
+                                      bool valid_header = true, bool flush = false) {
+    WarmPrefixFixtureFile data = {0x50534c53u, valid_header ? 1u : 0u, driver, key, 8,
+                                  PIPELINE_DIGEST_PARTS, 0, {}, 0};
+    data.parts[0] = first;
+    HANDLE f = CreateFileW(file, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE)
+        return false;
+    DWORD written = 0;
+    bool ok = WriteFile(f, &data, sizeof(data), &written, nullptr) && written == sizeof(data) &&
+              (!flush || FlushFileBuffers(f));
+    CloseHandle(f);
+    return ok;
+}
+
+// A real file-system fixture, not a D3D compiler test. It exercises the warm-only
+// store path with a valid header and digest and disposable dummy payload. The ordinary
+// driver loader is never invoked and requires its own independent full checksum.
+static void test_warm_prefix_files() {
+    wchar_t temp[MAX_PATH], root[MAX_PATH], path[MAX_PATH], replacement[MAX_PATH], manifest[MAX_PATH];
+    GetTempPathW(MAX_PATH, temp);
+    _snwprintf(root, MAX_PATH, L"%ssludgemu_warm_prefix_test_%lu", temp, GetCurrentProcessId());
+    remove_tree(root);
+    constexpr u64 generation = 0x73570ull, driver = 0x7771ull, key = 0xA721ull;
+    if (!shader_cache_open(root, generation)) {
+        CHECK(false);
+        return;
+    }
+    pipeline_store_open(driver);
+    _snwprintf(path, MAX_PATH, L"%spipelines\\%016llx\\%016llx.pso", shader_cache_root(),
+               (unsigned long long)driver, (unsigned long long)key);
+    _snwprintf(replacement, MAX_PATH, L"%spipelines\\%016llx\\replacement.tmp", shader_cache_root(),
+               (unsigned long long)driver);
+    _snwprintf(manifest, MAX_PATH, L"%spipelines\\%016llx\\warm-prefixes.v1.idx", shader_cache_root(),
+               (unsigned long long)driver);
+    auto write = [=](const wchar_t* file, u64 first, bool valid_header = true) {
+        return write_warm_prefix_fixture(file, driver, key, first, valid_header, true);
+    };
+    CHECK(write(path, 101));
+    pipeline_store_close();
+    pipeline_store_open(driver);
+    u64 digest[PIPELINE_DIGEST_PARTS] = {};
+    pipeline_store_warm_prefix_begin();
+    bool active = pipeline_store_warm_prefix_test_active();
+    CHECK(pipeline_store_warm_read_digest(key, digest) && digest[0] == 101);
+    CHECK(pipeline_store_warm_prefix_test_hits() == 0);
+    pipeline_store_warm_prefix_end();
+    pipeline_store_warm_prefix_begin();
+    active = active && pipeline_store_warm_prefix_test_active();
+    CHECK(pipeline_store_warm_read_digest(key, digest) && digest[0] == 101);
+    if (active) {
+        CHECK(GetFileAttributesW(manifest) != INVALID_FILE_ATTRIBUTES);
+        CHECK(pipeline_store_warm_prefix_test_hits() == 1);
+    } else
+        printf("warm prefix: identity/watch unsupported; fallback paths tested\n");
+    // Replacement while workers could still be active must invalidate the watch.
+    CHECK(write(replacement, 102));
+    CHECK(MoveFileExW(replacement, path, MOVEFILE_REPLACE_EXISTING));
+    if (active)
+        CHECK(pipeline_store_warm_prefix_test_changed(2000));
+    CHECK(pipeline_store_warm_read_digest(key, digest) && digest[0] == 102);
+    pipeline_store_warm_prefix_end();
+    // Persisted stale identity: same size and same key, but not the same file.
+    pipeline_store_warm_prefix_begin();
+    CHECK(pipeline_store_warm_read_digest(key, digest) && digest[0] == 102);
+    CHECK(pipeline_store_warm_prefix_test_hits() == 0);
+    pipeline_store_warm_prefix_end();
+    pipeline_store_warm_prefix_begin();
+    CHECK(pipeline_store_warm_read_digest(key, digest) && digest[0] == 102);
+    if (active && pipeline_store_warm_prefix_test_active())
+        CHECK(pipeline_store_warm_prefix_test_hits() == 1);
+    pipeline_store_warm_prefix_end();
+    // A corrupted/replaced prefix must not be hidden by a stale certificate.
+    CHECK(write(replacement, 103, false));
+    CHECK(MoveFileExW(replacement, path, MOVEFILE_REPLACE_EXISTING));
+    pipeline_store_warm_prefix_begin();
+    CHECK(!pipeline_store_warm_read_digest(key, digest));
+    CHECK(pipeline_store_warm_prefix_test_hits() == 0);
+    pipeline_store_warm_prefix_end();
+    pipeline_store_close();
+    shader_cache_close();
+    remove_tree(root);
+}
+
+// Opt-in benchmark using the actual captured phase cardinalities and two misses. This exercises the
+// real Win32 production prefix read/manifest paths without any GPU, game, or captured PSO contents.
+// Creation of the disposable 104-byte fixture files and store opening are outside the measured interval.
+static void benchmark_warm_prefix_files() {
+    wchar_t gate[2];
+    if (!GetEnvironmentVariableW(L"SLUDGE_WARM_PREFIX_BENCH", gate, ARRAY_COUNT(gate)))
+        return;
+    constexpr u32 phases[] = {1348, 2976, 1389, 6212};
+    constexpr u32 total = 11925;
+    constexpr u64 generation = 0x73571ull, driver = 0x7772ull;
+    wchar_t temp[MAX_PATH], root[MAX_PATH], path[MAX_PATH];
+    GetTempPathW(MAX_PATH, temp);
+    _snwprintf(root, MAX_PATH, L"%ssludgemu_warm_prefix_bench_%lu", temp, GetCurrentProcessId());
+    remove_tree(root);
+    if (!shader_cache_open(root, generation)) {
+        CHECK(false);
+        return;
+    }
+    pipeline_store_open(driver);
+    bool ready = true;
+    for (u64 key = 1; key <= total - 2 && ready; ++key) {
+        _snwprintf(path, MAX_PATH, L"%spipelines\\%016llx\\%016llx.pso", shader_cache_root(),
+                   (unsigned long long)driver, (unsigned long long)key);
+        ready = write_warm_prefix_fixture(path, driver, key, key + 1);
+    }
+    CHECK(ready);
+    pipeline_store_close();
+    pipeline_store_open(driver);
+    if (ready) {
+        LARGE_INTEGER frequency;
+        QueryPerformanceFrequency(&frequency);
+        auto run = [&](const char* label, bool warm) {
+            LARGE_INTEGER start, end;
+            u32 hits = 0, misses = 0, correct = 0, key = 1;
+            QueryPerformanceCounter(&start);
+            for (u32 count : phases) {
+                if (warm)
+                    pipeline_store_warm_prefix_begin();
+                for (u32 i = 0; i < count; ++i, ++key) {
+                    u64 parts[PIPELINE_DIGEST_PARTS] = {};
+                    bool ok = warm ? pipeline_store_warm_read_digest(key, parts)
+                                   : pipeline_store_read_digest(key, parts);
+                    hits += ok;
+                    misses += !ok;
+                    correct += key <= total - 2 ? ok && parts[0] == key + 1 : !ok;
+                }
+            }
+            u32 certs = warm ? pipeline_store_warm_prefix_test_hits() : 0;
+            if (warm)
+                pipeline_store_warm_prefix_end();
+            QueryPerformanceCounter(&end);
+            printf("warm prefix bench: %s %.3f ms, %u hits / %u misses, %u certified\n", label,
+                   1000.0 * (end.QuadPart - start.QuadPart) / frequency.QuadPart, hits, misses, certs);
+            CHECK(correct == total && hits == total - 2 && misses == 2);
+        };
+        run("ordinary-1", false);
+        run("first-manifest", true);
+        run("repeat-1", true);
+        run("ordinary-2", false);
+        run("repeat-2", true);
+        run("ordinary-3", false);
+        run("repeat-3", true);
+    }
+    pipeline_store_close();
+    shader_cache_close();
+    remove_tree(root);
+}
+
+void test_warm_prefix_cache() {
+    test_warm_prefix_certificate();
+    test_warm_prefix_files();
+    benchmark_warm_prefix_files();
 }
 
 void test_pipeline_store() {
