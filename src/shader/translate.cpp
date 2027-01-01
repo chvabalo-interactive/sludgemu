@@ -3174,8 +3174,15 @@ static bool analyze_liveness(Translator& t) {
             u64 loaded[2] = {};
             if (t.block_reached[b]) {
                 tags_prepare(s, in);
-                for (u32 r = 0; r < 128; r++)
-                    loaded[r / 64] |= (u64)heap_loaded(s.sgpr[r]) << (r % 64);
+                // Only reads & loaded enters the value-use/def equations below.
+                // Check the actual (including implicit and wrapping) SGPR reads
+                // instead of classifying all 128 registers on every instruction.
+                for (u32 w = 0; w < 2; ++w)
+                    for (u64 pending = reads[w]; pending; pending &= pending - 1) {
+                        u32 bit = (u32)std::countr_zero(pending);
+                        if (heap_loaded(s.sgpr[w * 64 + bit]))
+                            loaded[w] |= 1ull << bit;
+                    }
                 tags_transfer(t, s, in, i);
             }
             for (u32 w = 0; w < 2; w++) {

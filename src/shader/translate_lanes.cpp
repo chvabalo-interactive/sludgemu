@@ -34,6 +34,7 @@
 // register is written (see lane_write_replaces, lane_write_complete); translation starts over without
 // the analysis if not.
 
+#include <bit>
 #include <stdlib.h>
 #include <string.h>
 
@@ -618,45 +619,45 @@ static bool changes_exec(const RdnaInst& in) {
     return writes_exec_register(in) || is_saveexec(in.op) || is_cmpx(in) || leaves_the_program(in);
 }
 
-static void mark_range(u8* regs, u32 first, u32 count) {
+template <typename Mark> static void mark_range(const Mark& mark, u32 first, u32 count) {
     for (u32 k = 0; k < count; k++)
-        regs[(first + k) & 255] = 1;
+        mark((first + k) & 255);
 }
 
 // The vector registers an instruction reads (destinations counted where vector_write says so).
-static void vector_reads(const RdnaInst& in, VectorWrite write, u8* regs) {
+template <typename Mark> static void vector_reads(const RdnaInst& in, VectorWrite write, const Mark& mark) {
     if (in.enc == ENC_EXP) {
         if (in.exp.compressed) {
             if (in.exp.enable & 3u)
-                regs[in.src[0].reg & 255] = 1;
+                mark(in.src[0].reg & 255);
             if (in.exp.enable & 0xCu)
-                regs[in.src[1].reg & 255] = 1;
+                mark(in.src[1].reg & 255);
         } else {
             for (u32 j = 0; j < 4; j++)
                 if (in.exp.enable & (1u << j))
-                    regs[in.src[j].reg & 255] = 1;
+                    mark(in.src[j].reg & 255);
         }
         return;
     }
     for (u32 j = 0; j < in.num_src; j++)
         if (in.src[j].kind == OPND_VGPR)
-            mark_range(regs, in.src[j].reg, in.src[j].count ? in.src[j].count : 1u);
+            mark_range(mark, in.src[j].reg, in.src[j].count ? in.src[j].count : 1u);
     if (rdna_op_encoding(in.op) == ENC_MIMG) {
         if (in.mem.nsa_count)
             for (u32 k = 0; k < in.mem.nsa_count && k < sizeof(in.mem.nsa_addr); k++)
-                regs[in.mem.nsa_addr[k]] = 1;
+                mark(in.mem.nsa_addr[k]);
         else if (in.src[0].kind == OPND_VGPR)
-            mark_range(regs, in.src[0].reg, rdna_image_address_count(in.op, in.mem.dim));
+            mark_range(mark, in.src[0].reg, rdna_image_address_count(in.op, in.mem.dim));
     }
     // Stores name their data as the destination; partial writes keep part of it.
     if (in.dst[0].kind == OPND_VGPR && (write == WRITE_KEEP || write == WRITE_OTHER))
-        mark_range(regs, in.dst[0].reg, in.dst[0].count ? in.dst[0].count : 1u);
+        mark_range(mark, in.dst[0].reg, in.dst[0].count ? in.dst[0].count : 1u);
     if (in.dst[1].kind == OPND_VGPR)
-        mark_range(regs, in.dst[1].reg, in.dst[1].count ? in.dst[1].count : 1u);
+        mark_range(mark, in.dst[1].reg, in.dst[1].count ? in.dst[1].count : 1u);
 }
 
 void vector_registers_read(const RdnaInst& in, u8* regs) {
-    vector_reads(in, destination_write(in), regs);
+    vector_reads(in, destination_write(in), [&](u32 r) { regs[r] = 1; });
 }
 
 // --- the analysis ------------------------------------------------------------------------------------
@@ -728,17 +729,26 @@ static void live_transfer(Translator& t, const LaneAnalysis& a, u32 i, u32* live
     }
     if (changes_exec(in)) {
         u32 made = FIRST_MADE + i;
+        // Every register in this transfer sees the same chains. Resolve the
+        // newly made version once, and reuse the last carried-version lookup.
+        bool narrowed = !after.all && after.depth >= 2 && after.version[after.depth - 1] == made;
+        u32 parent = narrowed ? after.version[after.depth - 2] : NO_VERSION;
+        u32 widened = narrowed && chain_has(before, parent) ? parent : ANY_LANE;
+        u32 last = NO_VERSION;
+        bool retained = false;
         for (u32 r = 0; r < 256; r++) {
             u32 v = live[r];
             if (v == DEAD || v == ANY_LANE)
                 continue;
             if (v == made) {
-                // Within the version made here: within the one it narrowed, if it did.
-                bool narrowed = !after.all && after.depth >= 2 && after.version[after.depth - 1] == made;
-                u32 parent = narrowed ? after.version[after.depth - 2] : NO_VERSION;
-                live[r] = narrowed && chain_has(before, parent) ? parent : ANY_LANE;
-            } else if (!chain_has(before, v)) {
-                live[r] = ANY_LANE;
+                live[r] = widened;
+            } else {
+                if (last != v) {
+                    last = v;
+                    retained = chain_has(before, v);
+                }
+                if (!retained)
+                    live[r] = ANY_LANE;
             }
         }
     }
@@ -759,8 +769,10 @@ static void live_transfer(Translator& t, const LaneAnalysis& a, u32 i, u32* live
         if (decide)
             t.lane_write[i] = every_lane ? 1 : 0;
     }
-    u8 regs[256] = {};
-    vector_reads(in, write, regs);
+    u64 reads[4] = {};
+    vector_reads(in, write, [&](u32 r) { reads[r / 64] |= 1ull << (r % 64); });
+    if (!(reads[0] | reads[1] | reads[2] | reads[3]))
+        return;
     u32 seen = cur;
     // With empty EXEC, readfirstlane observes the previous lane zero, even
     // on a backedge. A nonempty wave reads only within the current version.
@@ -770,9 +782,11 @@ static void live_transfer(Translator& t, const LaneAnalysis& a, u32 i, u32* live
         // shortcut: true of every program, but it changes most pixel shaders, which then compile again on
         // every PC; drop the check along with another change that does.
         seen = t.info->gfx7 && rdna_op_encoding(in.op) == ENC_MIMG ? whole_quads(t, before) : ANY_LANE;
-    for (u32 r = 0; r < 256; r++)
-        if (regs[r])
+    for (u32 w = 0; w < 4; ++w)
+        for (u64 set = reads[w]; set; set &= set - 1) {
+            u32 r = w * 64 + (u32)std::countr_zero(set);
             live[r] = live_join(live[r], seen, before);
+        }
 }
 
 static u32 add_chain(LaneAnalysis& a, const ExecChain& c) {
@@ -987,58 +1001,39 @@ static void live_out(const Translator& t, const LaneAnalysis& a, u32 b, u32* liv
 static bool backward(Translator& t, LaneAnalysis& a) {
     const Program& p = t.program;
     u32 live[256];
-    // Liveness only widens, through a lattice a few chain entries high: a handful of rounds settle it.
-    // The backward transfer over a block is a pure function of its successors' live sets, so cache its
-    // result keyed on their versions (bumped whenever a live set changes); settling rounds then mostly
-    // reuse it instead of re-walking the block.
+    // a.live[b] already holds the last computed transfer result; when both
+    // exact successor versions agree, neither re-joining their live sets nor
+    // copying a second cache of this result can change it. The forward EXEC
+    // snapshots are fixed for the duration of this pass.
     u32* live_ver = (u32*)calloc(p.block_count, sizeof(u32));
-    u32(*cache_in)[256] = (u32(*)[256])malloc((usize)p.block_count * sizeof(u32[256]));
-    u32(*cache_key)[2] = (u32(*)[2])calloc(p.block_count, sizeof(u32[2]));
-    bool cache_ok = live_ver != nullptr && cache_in != nullptr && cache_key != nullptr;
-    if (!cache_ok) {
-        free(live_ver);
-        free(cache_in);
-        free(cache_key);
-        live_ver = nullptr;
-        cache_in = nullptr;
-        cache_key = nullptr;
-    }
+    struct LiveStamp { u32 key[2]; bool valid; };
+    LiveStamp* stamps = (LiveStamp*)calloc(p.block_count, sizeof(LiveStamp));
+    bool cache_ok = live_ver && stamps;
     for (u32 round = 0;; round++) {
         if (round == 64) {
             free(live_ver);
-            free(cache_in);
-            free(cache_key);
+            free(stamps);
             return false;
         }
         bool changed = false;
         for (u32 b = p.block_count; b-- != 0;) {
             if (!a.reached[b])
                 continue;
-            live_out(t, a, b, live);
-            bool cached = false;
             if (cache_ok) {
                 s32 n0 = p.blocks[b].next[0], n1 = p.blocks[b].next[1];
-                u32 key0 = n0 == -1 ? 0 : live_ver[n0];
-                u32 key1 = n1 == -1 ? 0 : live_ver[n1];
-                if (live_ver[b] != 0 && cache_key[b][0] == key0 && cache_key[b][1] == key1) {
-                    memcpy(live, cache_in[b], sizeof(live));
-                    cached = true;
-                } else {
-                    for (u32 i = p.blocks[b].end; i != p.blocks[b].first;) {
-                        i--;
-                        live_transfer(t, a, i, live, false);
-                    }
-                    memcpy(cache_in[b], live, sizeof(live));
-                    cache_key[b][0] = key0;
-                    cache_key[b][1] = key1;
-                    cached = true;
-                }
+                u32 key0 = n0 < 0 ? 0 : live_ver[n0];
+                u32 key1 = n1 < 0 ? 0 : live_ver[n1];
+                LiveStamp& stamp = stamps[b];
+                if (stamp.valid && stamp.key[0] == key0 && stamp.key[1] == key1)
+                    continue;
+                // Capture before the transfer: even a self edge must see the
+                // exact old live set during this iteration.
+                stamp = {{key0, key1}, true};
             }
-            if (!cached) {
-                for (u32 i = p.blocks[b].end; i != p.blocks[b].first;) {
-                    i--;
-                    live_transfer(t, a, i, live, false);
-                }
+            live_out(t, a, b, live);
+            for (u32 i = p.blocks[b].end; i != p.blocks[b].first;) {
+                i--;
+                live_transfer(t, a, i, live, false);
             }
             if (memcmp(live, a.live[b], sizeof(live)) != 0) {
                 memcpy(a.live[b], live, sizeof(live));
@@ -1051,8 +1046,7 @@ static bool backward(Translator& t, LaneAnalysis& a) {
             break;
     }
     free(live_ver);
-    free(cache_in);
-    free(cache_key);
+    free(stamps);
     for (u32 b = 0; b != p.block_count; b++) {
         if (!a.reached[b])
             continue;
