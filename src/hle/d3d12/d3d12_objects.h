@@ -77,6 +77,8 @@ struct ConsoleCommandQueue {
     // per depth): events begun while work is held back are left out, and so must their ends be.
     u32 event_depth;
     u64 events_sent;
+    // GPU work submitted on this queue since the last eager-unit flush; skipped when false.
+    bool eager_dirty;
 };
 
 // Console fences also have a GPU address holding their value, which command lists write to signal
@@ -361,9 +363,11 @@ struct DeferredDispatch;
 struct RecordingList {
     ID3D12GraphicsCommandList8* list;
     bool used;
+    bool eager_dirty; // any command recorded since the last flush_eager_units
 
     operator ID3D12GraphicsCommandList8*() {
         used = true;
+        eager_dirty = true;
         return list;
     }
     ID3D12GraphicsCommandList8* operator->() { return *this; }
@@ -378,8 +382,9 @@ struct ListSegment {
     DeferredDispatch* deferred; // LIST_SYNC_DEFERRED: the dispatch (referenced)
     // Closed successfully: executing a list whose Close failed removes the device.
     bool closed;
-    bool empty;       // nothing but state recorded: left out of submissions
-    bool signal_only; // follows a signal and only writes the value of its own: both go after one submission
+    bool empty;         // nothing but state recorded: left out of submissions
+    bool signal_only;   // follows a signal and only writes the value of its own: both go after one submission
+    bool eager_flushed; // ended with an eager flush and no subsequent GPU work in this segment
     // Strong references keeping baked desktop addresses valid until this segment's recording is
     // reset/destroyed: private window buffers whose VAs were encoded into the segment (root
     // descriptors, inherited bundle segments), and executed bundle desktop lists themselves.
@@ -490,6 +495,7 @@ struct ConsoleCommandList {
     ConsoleCommandAllocator* allocator; // the allocator of the current recording
     ID3D12Device13* device;
     bool recording;
+    bool eager_flushed_since_work; // flush_eager_units ran with no dirty work recorded since
     u32 skipped_draws; // draws and dispatches skipped: their pipeline can't be made, or wasn't in time
     // Queries begun and not ended: a desktop list can't be split inside one (it wouldn't close), so
     // dispatches wait for their pipeline there rather than be deferred.

@@ -1082,6 +1082,7 @@ static void execute_lists(ConsoleCommandQueue* self, UINT count, ListRecording* 
             if (seg.closed && !seg.empty) {
                 b.owners[b.count] = list;
                 b.lists[b.count++] = seg.list;
+                self->eager_dirty = !seg.eager_flushed;
             }
             if (s + 1 == list->segment_count)
                 break;
@@ -1119,6 +1120,7 @@ static void execute_lists(ConsoleCommandQueue* self, UINT count, ListRecording* 
                 break;
             }
             case LIST_SYNC_DEFERRED:
+                self->eager_dirty = true;
                 last = submit_deferred(self, seg.deferred, &b, last, &pt_synced);
                 break;
             }
@@ -1271,9 +1273,14 @@ static void write_fence_value(ConsoleCommandQueue* self, ConsoleFence* fence, u6
     if (!list)
         return;
     // What GPU work wrote in eager units reaches title memory before the title can see the work done
-    // (gpu/eager_units.h). Copy queues run no translated programs: nothing to carry.
-    if (self->type != D3D12_COMMAND_LIST_TYPE_COPY)
-        gpu_eager_record_flush(list);
+    // (gpu/eager_units.h). Copy queues run no translated programs, and if no work ran since the last
+    // flush (e.g., after write_bottom_of_pipe or an earlier signal), there is nothing to flush.
+    bool flushed = false;
+    if (self->type != D3D12_COMMAND_LIST_TYPE_COPY && self->eager_dirty) {
+        // When work is held back in the backlog, slots could become eager before that work runs.
+        gpu_eager_record_flush(list, self->backlog.count != 0);
+        flushed = true;
+    }
     D3D12_WRITEBUFFERIMMEDIATE_PARAMETER params[2] = {{fence->value_desktop, (u32)value},
                                                       {fence->value_desktop + 4, (u32)(value >> 32)}};
     D3D12_WRITEBUFFERIMMEDIATE_MODE modes[2] = {D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT,
@@ -1285,6 +1292,8 @@ static void write_fence_value(ConsoleCommandQueue* self, ConsoleFence* fence, u6
             LOG_E("d3d12", "cannot write a fence value from the queue (0x%08lx)", (unsigned long)hr);
         return;
     }
+    if (flushed)
+        self->eager_dirty = false;
     ID3D12CommandList* lists[] = {list};
     gpu_list_pool_submitted(&self->writers, entry, submit(self, 1, lists, GPU_NO_QUEUE, 0, 0, 0, true));
 }

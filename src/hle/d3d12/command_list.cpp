@@ -1334,7 +1334,10 @@ static HRESULT begin_segment(ConsoleCommandList* self, u32 index) {
     seg.deferred = nullptr;
     seg.closed = false;
     seg.signal_only = false;
-    self->desktop = {seg.list, false};
+    seg.eager_flushed = false;
+    self->desktop = {seg.list, false, false};
+    if (index == 0)
+        self->eager_flushed_since_work = false;
     self->work->segment_count = index + 1;
     console_allocator_segment_recorded(self->allocator); // only successful segments count
     return S_OK;
@@ -1378,12 +1381,15 @@ static void release_segment_refs(ListRecording* work, bool free_arrays = false) 
 static void close_segment(ConsoleCommandList* self) {
     ListSegment& seg = self->work->segments[self->work->segment_count - 1];
     seg.empty = !self->desktop.used;
+    seg.eager_flushed = self->eager_flushed_since_work && !self->desktop.eager_dirty;
     if (!seg.empty && self->type != D3D12_COMMAND_LIST_TYPE_COPY &&
         self->type != D3D12_COMMAND_LIST_TYPE_BUNDLE)
         gpu_directory_report(self->desktop, false);
     gpu_dred_close_list(self->desktop);
     HRESULT hr = self->desktop->Close();
     seg.closed = SUCCEEDED(hr);
+    if (!seg.closed)
+        self->eager_flushed_since_work = false;
     if (FAILED(hr) && !gpu_device_lost(hr)) {
         static volatile long logged = 0;
         if (log_once_flag(&logged))
@@ -1411,6 +1417,8 @@ static bool split(ConsoleCommandList* self, const ListSegment& between) {
     }
     apply_state(self);
     self->desktop.used = false; // state alone does nothing
+    self->desktop.eager_dirty = false;
+    self->eager_flushed_since_work = false;
     return true;
 }
 

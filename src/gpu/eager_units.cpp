@@ -16,7 +16,8 @@
 // The shaders' copies of the layout (src/CMakeLists.txt, EAGER_DEFINES).
 static_assert(SHADER_EAGER_SUMMARY_OFFSET == 1056768 && SHADER_EAGER_BITS_OFFSET == 1064960 &&
                   SHADER_EAGER_SLOT_BITS_BYTES == 2048 && SHADER_EAGER_GRANULES_OFFSET == 4096 &&
-                  SHADER_EAGER_BLOCKS_OFFSET == 8192 && SHADER_DIRECTORY_BLOCK_BYTES == 131072,
+                  SHADER_EAGER_BLOCKS_OFFSET == 8192 && SHADER_DIRECTORY_BLOCK_BYTES == 131072 &&
+                  GPU_EAGER_SLOTS == 1536u,
               "the eager layout changed: update EAGER_DEFINES in src/CMakeLists.txt");
 
 // Root parameters of cs_flush and cs_sync (PASS_SIGNATURE in gpu/shaders/eager.hlsl), and of cs_mark's.
@@ -32,7 +33,8 @@ static_assert(SHADER_EAGER_SUMMARY_OFFSET == 1056768 && SHADER_EAGER_BITS_OFFSET
 #define SNAPSHOT_BYTES 65536u
 static_assert(LIVE_SLOTS <= SHADER_EAGER_SLOTS, "live slots are slots the tables can name");
 
-#define INFO_BYTES       (LIVE_SLOTS * 4u) // cs_flush's t0: a dword per slot, non-zero while it is live
+// cs_flush's t0: a dword per slot (non-zero while live), followed by the live high watermark at LIVE_SLOTS.
+#define INFO_BYTES       ((LIVE_SLOTS + 1u) * 4u)
 // One cs_sync group per selected 4 KiB, packed as slot:27, fill:1, part:4.
 static_assert(LIVE_SLOTS * 16 <= D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION);
 
@@ -83,7 +85,8 @@ static struct {
     ID3D12Resource* snapshots; // LIVE_SLOTS x SNAPSHOT_BYTES
     u64 snapshots_address;
     Slot slots[LIVE_SLOTS];
-    u32 high; // slots below it have been used
+    u32 high; // slots below it are live or retiring
+    volatile long active_high; // mirror of `high` for lock-free one-shot flush dispatch sizing
     volatile long live;
     bool stopped; // gpu_eager_stop
     bool info_dirty;
@@ -216,6 +219,10 @@ static void retire_slots() {
         free(slot.seed);
         slot = {};
     }
+    while (g_eager.high > 0 && !g_eager.slots[g_eager.high - 1].page &&
+           !g_eager.slots[g_eager.high - 1].retiring)
+        g_eager.high--;
+    InterlockedExchange(&g_eager.active_high, (long)g_eager.high);
 }
 
 // Writes view `index` of the heap: a raw view of the page at `offset` in `buffer`. Lock held.
@@ -261,8 +268,10 @@ u32 gpu_eager_add(u64 page, ID3D12Resource* tile, u64 tile_offset, ID3D12Resourc
             hold->Release();
         return 0;
     }
-    if (s == g_eager.high)
+    if (s == g_eager.high) {
         g_eager.high++;
+        InterlockedExchange(&g_eager.active_high, (long)g_eager.high);
+    }
     Slot& slot = g_eager.slots[s];
     slot = {};
     slot.page = page;
@@ -481,8 +490,13 @@ bool gpu_eager_record(ID3D12GraphicsCommandList* list, GpuRing* staging) {
     if (g_eager.info_dirty) {
         u32* info = (u32*)(staging->mapped + pos);
         memset(info, 0, INFO_BYTES);
-        for (u32 s = 0; s < g_eager.high; s++)
+        u32 live_high = 0;
+        for (u32 s = 0; s < g_eager.high; s++) {
             info[s] = g_eager.slots[s].info;
+            if (info[s])
+                live_high = s + 1;
+        }
+        info[LIVE_SLOTS] = live_high;
         l7->CopyBufferRegion(g_eager.info, 0, staging->buffer, pos, INFO_BYTES);
         pos += INFO_BYTES;
         g_eager.info_dirty = false;
@@ -550,9 +564,19 @@ bool gpu_eager_record(ID3D12GraphicsCommandList* list, GpuRing* staging) {
     return true;
 }
 
-bool gpu_eager_record_flush(ID3D12GraphicsCommandList7* list) {
+bool gpu_eager_record_flush(ID3D12GraphicsCommandList7* list, bool replayable) {
     if (!g_eager.ready)
         return false;
+    // cs_flush takes 32 slot summaries per group, one bit each in its local work mask.
+    static_assert(LIVE_SLOTS % 32 == 0);
+    constexpr u32 max_groups = LIVE_SLOTS / 32;
+    u32 groups = max_groups;
+    if (!replayable) {
+        u32 high = (u32)InterlockedCompareExchange(&g_eager.active_high, 0, 0);
+        if (!high)
+            return false;
+        groups = high < max_groups ? high : max_groups;
+    }
     InterlockedIncrement((volatile long*)&g_eager.stats.flushes);
     SLUDGE_PIX_GPU(list, "Coherence/Eager writeback");
     // The queue's earlier work, whatever it wrote: done before the bits and tiles are read.
@@ -566,9 +590,6 @@ bool gpu_eager_record_flush(ID3D12GraphicsCommandList7* list) {
     list->SetComputeRootShaderResourceView(ROOT_LIST, g_eager.info->GetGPUVirtualAddress());
     list->SetComputeRootUnorderedAccessView(ROOT_EAGER, g_eager.eager_address);
     list->SetComputeRootUnorderedAccessView(ROOT_SNAPSHOTS, g_eager.snapshots_address);
-    // cs_flush takes 32 slot summaries per group, one bit each in its local work mask.
-    static_assert(LIVE_SLOTS % 32 == 0);
-    constexpr u32 groups = LIVE_SLOTS / 32;
     list->SetComputeRoot32BitConstant(0, groups, 0);
     list->Dispatch(groups, 1, 1);
     // Title memory written before what follows (the fence value write, then the signal).

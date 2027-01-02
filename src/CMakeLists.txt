@@ -311,10 +311,10 @@ sludge_shader(runtime_headers gpu/shaders/untile.hlsl cs_retile cs_6_0 retile_fl
 sludge_shader(runtime_headers gpu/shaders/untile_x360.hlsl cs_main cs_6_0 untile_x360_cs)
 sludge_shader(runtime_headers gpu/shaders/sample_count.hlsl cs_main cs_6_0 sample_count_cs)
 sludge_shader(runtime_headers gpu/shaders/indirect_check.hlsl cs_main cs_6_0 indirect_check_cs)
-# As SHADER_EAGER_* in shader/translate.h (gpu/eager_units.cpp checks them).
+# As SHADER_EAGER_* in shader/translate.h and GPU_EAGER_SLOTS in gpu/eager_units.h (gpu/eager_units.cpp checks them).
 set(EAGER_DEFINES EAGER_GRANULES=4096 EAGER_BLOCKS=8192 EAGER_BLOCK_BYTES=131072 EAGER_SUMMARY=1056768
-    EAGER_BITS=1064960 EAGER_SLOT_BITS=2048)
-sludge_shader(runtime_headers gpu/shaders/eager.hlsl cs_flush cs_6_6 eager_flush_cs ${EAGER_DEFINES})
+    EAGER_BITS=1064960 EAGER_SLOT_BITS=2048 EAGER_SLOTS=1536)
+sludge_shader(runtime_headers gpu/shaders/eager.hlsl cs_flush cs_6_6 eager_flush_cs ${EAGER_DEFINES} EAGER_FLUSH=1)
 sludge_shader(runtime_headers gpu/shaders/eager.hlsl cs_sync cs_6_6 eager_sync_cs ${EAGER_DEFINES})
 sludge_shader(runtime_headers gpu/shaders/eager.hlsl cs_mark cs_6_6 eager_mark_cs ${EAGER_DEFINES})
 sludge_shader(runtime_headers gpu/shaders/page_write.hlsl cs_main cs_6_0 page_write_cs)

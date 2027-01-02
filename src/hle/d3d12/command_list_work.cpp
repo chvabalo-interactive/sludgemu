@@ -1228,7 +1228,9 @@ static void write_values(ConsoleCommandList* self, u64 address, const u32* value
             modes[n++] = mode;
         }
     }
+    bool was_eager_dirty = self->desktop.eager_dirty;
     self->desktop->WriteBufferImmediate(n, params, modes);
+    self->desktop.eager_dirty = was_eager_dirty;
     if (!a.permanent && a.buffer)
         a.buffer->Release(); // lease consumed; the escaped baseline keeps the window mapped
 }
@@ -1271,23 +1273,28 @@ void list_note_written(ConsoleCommandList* self, void* console_resource, u64 at,
 // (again) after some are made eager. The pass sets a descriptor heap, root signature and pipeline of its
 // own; the list's state is set again for the title's work after it. It runs unpredicated.
 static void flush_eager_units(ConsoleCommandList* self) {
-    if (self->type == D3D12_COMMAND_LIST_TYPE_BUNDLE || !gpu_eager_available())
+    if (self->type == D3D12_COMMAND_LIST_TYPE_BUNDLE || self->type == D3D12_COMMAND_LIST_TYPE_COPY ||
+        !gpu_eager_available())
         return;
     ListState& s = self->state;
     if (s.predication)
         self->desktop->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
-    bool recorded = gpu_eager_record_flush(self->desktop);
+    bool recorded = gpu_eager_record_flush(self->desktop, true);
     if (s.predication)
         self->desktop->SetPredication(s.predication, s.predication_offset, s.predication_op);
-    if (recorded)
+    if (recorded) {
         list_restore_state(self);
+        self->desktop.eager_dirty = false;
+        self->eager_flushed_since_work = true;
+    }
 }
 
 static void write_bottom_of_pipe(ConsoleCommandList* self, u64 dst, u64 value, u32 words) {
     // With nothing recorded since the last signal, what it flushed is all there is.
     bool signal_only = !self->desktop.used && self->work->segment_count > 1 &&
                        self->work->segments[self->work->segment_count - 2].sync == LIST_SYNC_SIGNAL;
-    if (!signal_only)
+    bool already_flushed = self->eager_flushed_since_work && !self->desktop.eager_dirty;
+    if (!signal_only && !already_flushed)
         flush_eager_units(self);
     u32 halves[2] = {(u32)value, (u32)(value >> 32)};
     write_values(self, dst, halves, words, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT);

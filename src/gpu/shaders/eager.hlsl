@@ -30,10 +30,11 @@
 #define MARK_SIGNATURE "RootConstants(num32BitConstants=3, b0), UAV(u1)"
 #define SNAPSHOT_BYTES 65536 // per slot
 
-// As SHADER_EAGER_SUMMARY_OFFSET, SHADER_EAGER_BITS_OFFSET and SHADER_EAGER_SLOT_BITS_BYTES, relative to
-// u1's start (the miss record's buffer): passed in by the host build (-D) to stay in step.
+// As SHADER_EAGER_SUMMARY_OFFSET, SHADER_EAGER_BITS_OFFSET, SHADER_EAGER_SLOT_BITS_BYTES and
+// GPU_EAGER_SLOTS, relative to u1's start (the miss record's buffer): passed in by the host build (-D)
+// to stay in step.
 #ifndef EAGER_SUMMARY
-#error EAGER_GRANULES, EAGER_BLOCKS, EAGER_BLOCK_BYTES, EAGER_SUMMARY, EAGER_BITS and EAGER_SLOT_BITS come from the build
+#error EAGER_GRANULES, EAGER_BLOCKS, EAGER_BLOCK_BYTES, EAGER_SUMMARY, EAGER_BITS, EAGER_SLOT_BITS and EAGER_SLOTS come from the build
 #endif
 
 struct Params {
@@ -43,75 +44,137 @@ struct Params {
 };
 
 ConstantBuffer<Params> p : register(b0);
-ByteAddressBuffer list : register(t0); // cs_flush: a dword per slot, non-zero where live; cs_sync: entries
+ByteAddressBuffer list : register(t0); // cs_flush: a dword per slot + live high watermark at EAGER_SLOTS; cs_sync: entries
+#ifdef EAGER_FLUSH
+// cs_flush pre-checks EAGER_SUMMARY / EAGER_BITS with read-only loads before taking atomics: bypass L1
+// so concurrent cross-queue writes remain visible without issuing atomic RMWs on clean slots.
+globallycoherent RWByteAddressBuffer eager : register(u1);
+#else
 RWByteAddressBuffer eager : register(u1);
+#endif
 RWByteAddressBuffer snapshots : register(u2); // SNAPSHOT_BYTES per slot
 
 groupshared uint g_words[32];
-
-void flush_slot(uint t, uint slot, uint summary) {
-    RWByteAddressBuffer tile = ResourceDescriptorHeap[slot * 2];
-    RWByteAddressBuffer mem = ResourceDescriptorHeap[slot * 2 + 1];
-    while (summary != 0) {
-        uint part = firstbitlow(summary); // 4 KiB of the page
-        summary &= summary - 1;
-        if (t < 32)
-            eager.InterlockedExchange(EAGER_BITS + slot * EAGER_SLOT_BITS + (part * 32 + t) * 4, 0, g_words[t]);
-        GroupMemoryBarrierWithGroupSync();
-        uint bits = (g_words[t >> 3] >> ((t & 7) * 4)) & 15;
-        GroupMemoryBarrierWithGroupSync(); // every thread has its bits before the next part's take
-        uint at = part * 4096 + t * 16;
-        uint snap = slot * SNAPSHOT_BYTES + at;
-        // Dwords the GPU wrote with the value title memory and the tile last agreed on (the snapshot) are
-        // left alone: title memory holds that value already, or a newer one the CPU wrote, which wins as
-        // in cs_sync. GPU work often writes the same values again, and stores to title memory are the
-        // slow part of the pass.
-        if (bits == 15) {
-            // All four written (the usual case: GPU work rewrites whole buffers): one 16-byte store, which
-            // reaches title memory as part of a full burst rather than as four separate writes.
-            uint4 v = tile.Load4(at);
-            if (any(v != snapshots.Load4(snap))) {
-                mem.Store4(at, v);
-                snapshots.Store4(snap, v);
-            }
-        } else if (bits != 0) {
-            uint4 v = tile.Load4(at);
-            uint4 s = snapshots.Load4(snap);
-            [unroll] for (uint k = 0; k < 4; k++) {
-                if (((bits >> k) & 1) && v[k] != s[k]) {
-                    mem.Store(at + k * 4, v[k]);
-                    snapshots.Store(snap + k * 4, v[k]);
-                }
-            }
-        }
-    }
-}
-
 groupshared uint g_active;
 groupshared uint g_summaries[32];
 
+void flush_slot(uint lane, uint slot, uint summary) {
+    RWByteAddressBuffer tile = ResourceDescriptorHeap[slot * 2];
+    RWByteAddressBuffer mem = ResourceDescriptorHeap[slot * 2 + 1];
+    uint q = lane >> 3;
+    uint shift = (lane & 7) * 4;
+    while (summary != 0) {
+        uint part = firstbitlow(summary); // 4 KiB of the page
+        summary &= summary - 1;
+        uint word = 0;
+        uint bit_addr = EAGER_BITS + slot * EAGER_SLOT_BITS + (part * 32 + lane) * 4;
+        if (eager.Load(bit_addr) != 0)
+            eager.InterlockedExchange(bit_addr, 0, word);
+
+        uint word_mask;
+        if (WaveGetLaneCount() >= 32) {
+            word_mask = WaveActiveBallot(word != 0).x;
+        } else {
+            if (lane == 0)
+                g_active = 0;
+            g_words[lane] = word;
+            GroupMemoryBarrierWithGroupSync();
+            if (word != 0)
+                InterlockedOr(g_active, 1u << lane);
+            GroupMemoryBarrierWithGroupSync();
+            word_mask = g_active;
+        }
+
+        // Visit only non-empty 512-byte chunks (4 bitmap words = 32 uint4s = 1 per thread).
+        // Active lanes stream contiguous 512-byte bursts while clean chunks are skipped via ctz.
+        if (word_mask != 0) {
+            uint chunks = 0;
+            [unroll] for (uint c = 0; c < 8; c++)
+                if (((word_mask >> (c * 4)) & 0xFu) != 0)
+                    chunks |= 1u << c;
+            while (chunks != 0) {
+                uint j = firstbitlow(chunks);
+                chunks &= chunks - 1;
+                uint base = j * 4;
+                uint w;
+                if (WaveGetLaneCount() >= 32) {
+                    uint w0 = WaveReadLaneAt(word, base + 0);
+                    uint w1 = WaveReadLaneAt(word, base + 1);
+                    uint w2 = WaveReadLaneAt(word, base + 2);
+                    uint w3 = WaveReadLaneAt(word, base + 3);
+                    w = q < 2 ? (q == 0 ? w0 : w1) : (q == 2 ? w2 : w3);
+                } else {
+                    w = g_words[base + q];
+                }
+                uint bits = (w >> shift) & 15;
+                uint at = part * 4096 + j * 512 + lane * 16;
+                uint snap = slot * SNAPSHOT_BYTES + at;
+                // Dwords the GPU wrote with the value title memory and the tile last agreed on (the snapshot) are
+                // left alone: title memory holds that value already, or a newer one the CPU wrote, which wins as
+                // in cs_sync. GPU work often writes the same values again, and stores to title memory are the
+                // slow part of the pass.
+                if (bits == 15) {
+                    // All four written (the usual case: GPU work rewrites whole buffers): one 16-byte store, which
+                    // reaches title memory as part of a full burst rather than as four separate writes.
+                    uint4 v = tile.Load4(at);
+                    if (any(v != snapshots.Load4(snap))) {
+                        mem.Store4(at, v);
+                        snapshots.Store4(snap, v);
+                    }
+                } else if (bits != 0) {
+                    uint4 v = tile.Load4(at);
+                    uint4 s = snapshots.Load4(snap);
+                    [unroll] for (uint k = 0; k < 4; k++) {
+                        if (((bits >> k) & 1) && v[k] != s[k]) {
+                            mem.Store(at + k * 4, v[k]);
+                            snapshots.Store(snap + k * 4, v[k]);
+                        }
+                    }
+                }
+            }
+        }
+        if (WaveGetLaneCount() < 32)
+            GroupMemoryBarrierWithGroupSync(); // keep g_words/g_active intact before the next part
+    }
+}
+
 [RootSignature(PASS_SIGNATURE)]
-[numthreads(256, 1, 1)]
+[numthreads(32, 1, 1)]
 void cs_flush(uint t : SV_GroupIndex, uint3 group : SV_GroupID) {
-    if (t == 0)
-        g_active = 0;
-    GroupMemoryBarrierWithGroupSync();
+    uint high = list.Load(EAGER_SLOTS * 4);
+    if (group.x >= high)
+        return;
+    // When a wave covers all 32 threads, index by WaveGetLaneIndex() so ballot bits and
+    // WaveReadLaneAt match unconditionally without groupshared memory or barriers.
+    uint lane = WaveGetLaneCount() >= 32 ? WaveGetLaneIndex() : t;
+    uint slot = group.x + lane * p.a;
+    uint summary = 0;
+    if (slot < high && list.Load(slot * 4) != 0) {
+        uint sum_addr = EAGER_SUMMARY + slot * 4;
+        if (eager.Load(sum_addr) != 0)
+            eager.InterlockedExchange(sum_addr, 0, summary);
+    }
     // Distribute consecutive dirty slots across groups. No global append buffer or reset:
     // each live summary is claimed exactly once per dispatch, even on replay.
-    if (t < 32) {
-        uint slot = group.x + t * p.a;
-        uint summary = 0;
-        if (list.Load(slot * 4) != 0)
-            eager.InterlockedExchange(EAGER_SUMMARY + slot * 4, 0, summary);
-        if (summary != 0) {
-            g_summaries[t] = summary;
-            InterlockedOr(g_active, 1u << t);
+    if (WaveGetLaneCount() >= 32) {
+        for (uint active = WaveActiveBallot(summary != 0).x; active != 0; active &= active - 1) {
+            uint bit = firstbitlow(active);
+            uint s_summary = WaveReadLaneAt(summary, bit);
+            flush_slot(lane, group.x + bit * p.a, s_summary);
         }
-    }
-    GroupMemoryBarrierWithGroupSync();
-    for (uint active = g_active; active != 0; active &= active - 1) {
-        uint bit = firstbitlow(active);
-        flush_slot(t, group.x + bit * p.a, g_summaries[bit]);
+    } else {
+        if (lane == 0)
+            g_active = 0;
+        GroupMemoryBarrierWithGroupSync();
+        if (summary != 0) {
+            g_summaries[lane] = summary;
+            InterlockedOr(g_active, 1u << lane);
+        }
+        GroupMemoryBarrierWithGroupSync();
+        for (uint active = g_active; active != 0; active &= active - 1) {
+            uint bit = firstbitlow(active);
+            flush_slot(lane, group.x + bit * p.a, g_summaries[bit]);
+        }
     }
 }
 
