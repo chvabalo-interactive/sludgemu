@@ -591,12 +591,12 @@ IrVal ti_direct_read(IrTranslator& x);
 // kind. Where program instruction `first` is one, this emits it and the reads through the same descriptor
 // right after it (up to `block_end`) under one such branch, each arm reading through its view, and sets
 // *next past them; false (nothing emitted) for any other instruction. translate_ir_memory.cpp
-bool ti_emit_view_region(IrTranslator& x, u32 first, u32 block_end, u32* next);
+bool ti_emit_view_region(IrTranslator& x, u32 first, u32 block_end, u32 block_first, u8* emitted, u32* next);
 // A run of image loads, stores and gathers through one heap descriptor, from instruction `first` (of a
 // block ending at `block_end`), under one branch on the type of value its view holds (see
 // SHADER_SHADOW_ELEMENT_SHIFT): false (nothing emitted) if `first` doesn't start one; else `*next` is the
 // instruction after the run.
-bool ti_emit_element_region(IrTranslator& x, u32 first, u32 block_end, u32* next);
+bool ti_emit_element_region(IrTranslator& x, u32 first, u32 block_end, u32 block_first, u8* emitted, u32* next);
 // Heap slot of a formatted lookup eligible for a flat read frontier, or IR_NONE.
 IrVal ti_lookup_slot(IrTranslator& x, const RdnaInst& in);
 // What the memory instructions need from the prologue (called at its end): the constant data in the code

@@ -1541,12 +1541,24 @@ static void start_body(IrTranslator& x, u32 b) {
 
 // Instructions [first, end), carrying the incoming register tags through the range.
 static void emit_range(IrTranslator& x, u32 first, u32 end) {
+    u32 count = end > first ? end - first : 0;
+    u8 stack_emitted[1024];
+    u8* emitted = count <= ARRAY_COUNT(stack_emitted) ? stack_emitted : (u8*)calloc(count, 1);
+    if (emitted && count <= ARRAY_COUNT(stack_emitted))
+        memset(emitted, 0, count);
     for (u32 i = first; i < end && !x.t.failed;) {
+        if (emitted && emitted[i - first]) {
+            i++;
+            continue;
+        }
         // Reads whose view a descriptor's kind decides go in runs under one branch on it, image loads,
         // stores and gathers in runs under one branch on the type of value their view holds.
-        if (!ti_emit_view_region(x, i, end, &i) && !ti_emit_element_region(x, i, end, &i))
+        if (!ti_emit_view_region(x, i, end, first, emitted, &i) &&
+            !ti_emit_element_region(x, i, end, first, emitted, &i))
             ti_emit_one(x, i++);
     }
+    if (emitted && emitted != stack_emitted)
+        free(emitted);
     ti_flush_lazy_vgprs(x);
 }
 

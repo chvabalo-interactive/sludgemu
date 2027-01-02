@@ -16,6 +16,9 @@
 //   puts a run of them through one descriptor under one branch.
 
 #include <string.h>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 
 #include "shader/translate_ir_internal.h"
 
@@ -724,16 +727,375 @@ static void restore_lazy_state(IrTranslator& x, const LazyVgprSnapshot& snap) {
     }
 }
 
+static bool is_readonly_image_load(const RdnaInst& in) {
+    if (in.enc != ENC_MIMG || in.mem.tfe || in.mem.lwe)
+        return false;
+    ImageForm form = image_form(in.op);
+    return (form.load && in.op != OP_IMAGE_MSAA_LOAD) || in.op == OP_IMAGE_GET_RESINFO;
+}
+
+static bool is_readonly_element_access(const Translator& t, const RdnaInst& in, u32* reg, u32* dwords) {
+    if (!is_readonly_image_load(in))
+        return false;
+    u32 r = in.src[1].reg;
+    u32 n = in.src[1].count ? in.src[1].count : 8;
+    Tag tag = sgpr_tag(t, r);
+    if (tag_kind(tag) != TAG_HEAP || (tag_payload(tag) & 1) != HEAP_RESOURCES ||
+        descriptor_origin(t, r, n, HEAP_RESOURCES, 0) != ORIGIN_HEAP)
+        return false;
+    *reg = r;
+    *dwords = n;
+    return true;
+}
+
+#define COALESCE_SCAN_WINDOW 128u
+#define COALESCE_MAX_RUN     64u
+
+struct RegMasks {
+    u64 vr[4], vw[4]; // 256 VGPRs
+    u64 sr[2], sw[2]; // 128 SGPRs
+    bool barrier;
+};
+
+static inline void mask_set_v(u64 m[4], u32 r) {
+    r &= 255u;
+    m[r >> 6] |= 1ull << (r & 63u);
+}
+
+static inline void mask_set_v_range(u64 m[4], u32 first, u32 count) {
+    for (u32 k = 0; k < count; k++)
+        mask_set_v(m, first + k);
+}
+
+static inline void mask_set_s(u64 m[2], u32 r) {
+    r &= 127u;
+    m[r >> 6] |= 1ull << (r & 63u);
+}
+
+static inline void mask_set_s_range(u64 m[2], u32 first, u32 count) {
+    for (u32 k = 0; k < count; k++)
+        mask_set_s(m, first + k);
+}
+
+static inline bool mask_overlap_v(const u64 a[4], const u64 b[4]) {
+    return ((a[0] & b[0]) | (a[1] & b[1]) | (a[2] & b[2]) | (a[3] & b[3])) != 0;
+}
+
+static inline bool mask_overlap_s(const u64 a[2], const u64 b[2]) {
+    return ((a[0] & b[0]) | (a[1] & b[1])) != 0;
+}
+
+static inline void mask_union(RegMasks& dst, const RegMasks& src) {
+    for (u32 k = 0; k < 4; k++) {
+        dst.vr[k] |= src.vr[k];
+        dst.vw[k] |= src.vw[k];
+    }
+    for (u32 k = 0; k < 2; k++) {
+        dst.sr[k] |= src.sr[k];
+        dst.sw[k] |= src.sw[k];
+    }
+}
+
+static inline bool mask_has_conflict(const RegMasks& cand, const RegMasks& unpulled) {
+    // RAW: cand reads what unpulled writes.
+    if (mask_overlap_v(cand.vr, unpulled.vw) || mask_overlap_s(cand.sr, unpulled.sw))
+        return true;
+    // WAR: cand writes what unpulled reads.
+    if (mask_overlap_v(cand.vw, unpulled.vr) || mask_overlap_s(cand.sw, unpulled.sr))
+        return true;
+    // WAW: cand writes what unpulled writes.
+    if (mask_overlap_v(cand.vw, unpulled.vw) || mask_overlap_s(cand.sw, unpulled.sw))
+        return true;
+    return false;
+}
+
+static bool inst_writes_special_control(const RdnaInst& in) {
+    for (u32 d = 0; d < 2; d++) {
+        const RdnaOperand& o = in.dst[d];
+        if (!is_scalar_register(o))
+            continue;
+        u32 n = o.count ? o.count : 1u;
+        for (u32 k = 0; k < n; k++) {
+            u32 r = (o.reg + k) & 127u;
+            if (r == SRC_EXEC_LO || r == SRC_EXEC_HI || r == SRC_M0)
+                return true;
+        }
+    }
+    return false;
+}
+
+static bool valu_preserves_dst(const RdnaInst& in) {
+    if (in.has_sdwa && in.sdwa.dst_sel != SDWA_DWORD && in.sdwa.dst_unused == 2)
+        return true;
+    if (in.enc == ENC_VOP3 && (in.op_sel & 8))
+        return true;
+    switch (in.op) {
+    case OP_V_FMA_MIX_F32:
+    case OP_V_CVT_F32_F16:
+    case OP_V_PACK_B32_F16:
+    case OP_V_PK_FMA_F16:
+    case OP_V_PK_ADD_F16:
+    case OP_V_PK_MUL_F16:
+    case OP_V_PK_MIN_F16:
+    case OP_V_PK_MAX_F16:
+        return false;
+    default:
+        break;
+    }
+    const char* name = rdna_op_name(in.op);
+    return strstr(name, "mac") != nullptr || strstr(name, "mix") != nullptr || strstr(name, "16") != nullptr;
+}
+
+static void add_operand_reads(const RdnaInst& in, RegMasks& out) {
+    for (u32 j = 0; j < in.num_src; j++) {
+        const RdnaOperand& o = in.src[j];
+        u32 n = o.count ? o.count : 1u;
+        if (o.kind == OPND_VGPR)
+            mask_set_v_range(out.vr, o.reg, n);
+        else if (is_scalar_register(o))
+            mask_set_s_range(out.sr, o.reg, n);
+        else if (o.kind == OPND_SPECIAL && o.reg == SRC_VCCZ)
+            mask_set_s_range(out.sr, SRC_VCC_LO, 2);
+        else if (o.kind == OPND_SPECIAL && o.reg == SRC_EXECZ)
+            mask_set_s_range(out.sr, SRC_EXEC_LO, 2);
+    }
+}
+
+static void add_operand_writes(const RdnaInst& in, RegMasks& out) {
+    for (u32 d = 0; d < 2; d++) {
+        const RdnaOperand& o = in.dst[d];
+        u32 n = o.count ? o.count : 1u;
+        if (o.kind == OPND_VGPR)
+            mask_set_v_range(out.vw, o.reg, n);
+        else if (is_scalar_register(o))
+            mask_set_s_range(out.sw, o.reg, n);
+    }
+}
+
+static void inst_reg_masks(const Translator& t, const RdnaInst& in, u32 idx, RegMasks* out) {
+    (void)idx;
+    memset(out, 0, sizeof(*out));
+    if (emits_nothing(in))
+        return;
+    if (inst_writes_special_control(in)) {
+        out->barrier = true;
+        return;
+    }
+    switch (in.enc) {
+    case ENC_SOP1:
+    case ENC_SOP2:
+    case ENC_SOPC:
+    case ENC_SOPK: {
+        if (in.op == OP_S_GETREG_B32 || in.op == OP_S_SETREG_B32 || in.op == OP_S_SETREG_IMM32_B32 ||
+            in.op == OP_S_CALL_B64 || in.op == OP_S_SETPC_B64 || in.op == OP_S_SWAPPC_B64 ||
+            in.op == OP_S_RFE_B64 ||
+            (in.op >= OP_S_AND_SAVEEXEC_B64 && in.op <= OP_S_XNOR_SAVEEXEC_B64) ||
+            (in.op >= OP_S_ANDN1_SAVEEXEC_B64 && in.op <= OP_S_ANDN2_WREXEC_B64) ||
+            (in.op >= OP_S_AND_SAVEEXEC_B32 && in.op <= OP_S_ANDN2_WREXEC_B32)) {
+            out->barrier = true;
+            return;
+        }
+        add_operand_reads(in, *out);
+        add_operand_writes(in, *out);
+        break;
+    }
+    case ENC_SMEM:
+        if (!((in.op >= OP_S_LOAD_DWORD && in.op <= OP_S_LOAD_DWORDX16) ||
+              (in.op >= OP_S_BUFFER_LOAD_DWORD && in.op <= OP_S_BUFFER_LOAD_DWORDX16))) {
+            out->barrier = true;
+            return;
+        }
+        add_operand_reads(in, *out);
+        add_operand_writes(in, *out);
+        break;
+    case ENC_VOP1:
+    case ENC_VOP2:
+    case ENC_VOPC:
+    case ENC_VOP3:
+    case ENC_VOP3P: {
+        if (in.has_dpp) {
+            out->barrier = true;
+            return;
+        }
+        switch (in.op) {
+        case OP_V_READLANE_B32:
+        case OP_V_READFIRSTLANE_B32:
+        case OP_V_WRITELANE_B32:
+        case OP_V_PERMLANE16_B32:
+        case OP_V_PERMLANEX16_B32:
+        case OP_V_MOVRELD_B32:
+        case OP_V_MOVRELS_B32:
+        case OP_V_MOVRELSD_B32:
+        case OP_V_MOVRELSD_2_B32:
+        case OP_V_SWAP_B32:
+        case OP_V_SWAPREL_B32:
+        case OP_V_DIV_FMAS_F32:
+        case OP_V_DIV_FMAS_F64:
+        case OP_V_INTERP_P1LL_F16:
+        case OP_V_INTERP_P1LV_F16:
+        case OP_V_INTERP_P2_F16:
+            out->barrier = true;
+            return;
+        default:
+            break;
+        }
+        if (strstr(rdna_op_name(in.op), "cmpx") != nullptr) {
+            out->barrier = true;
+            return;
+        }
+        add_operand_reads(in, *out);
+        if (in.op == OP_V_CNDMASK_B32 || in.op == OP_V_ADD_CO_CI_U32 || in.op == OP_V_SUB_CO_CI_U32 ||
+            in.op == OP_V_SUBREV_CO_CI_U32)
+            mask_set_s_range(out->sr, SRC_VCC_LO, 2);
+        add_operand_writes(in, *out);
+        if (in.dst[0].kind == OPND_VGPR && valu_preserves_dst(in))
+            mask_set_v_range(out->vr, in.dst[0].reg, in.dst[0].count ? in.dst[0].count : 1u);
+        break;
+    }
+    case ENC_MIMG: {
+        if (in.mem.tfe || in.mem.lwe || !is_readonly_image_load(in)) {
+            out->barrier = true;
+            return;
+        }
+        if (in.mem.nsa_count) {
+            if (in.src[0].kind == OPND_VGPR)
+                mask_set_v(out->vr, in.src[0].reg);
+            for (u32 k = 0; k < in.mem.nsa_count && k < sizeof(in.mem.nsa_addr); k++)
+                mask_set_v(out->vr, in.mem.nsa_addr[k]);
+        } else if (in.src[0].kind == OPND_VGPR) {
+            u32 addr_n = rdna_image_address_count(in.op, in.mem.dim);
+            if (in.src[0].count > addr_n)
+                addr_n = in.src[0].count;
+            mask_set_v_range(out->vr, in.src[0].reg, addr_n ? addr_n : 1u);
+        }
+        mask_set_s_range(out->sr, in.src[1].reg, in.src[1].count ? in.src[1].count : 8u);
+        if (in.num_src > 2 && is_scalar_register(in.src[2]))
+            mask_set_s_range(out->sr, in.src[2].reg, in.src[2].count ? in.src[2].count : 4u);
+        if (in.dst[0].kind == OPND_VGPR) {
+            u32 dn = in.dst[0].count ? in.dst[0].count : 4u;
+            mask_set_v_range(out->vw, in.dst[0].reg, dn);
+            if (in.mem.d16)
+                mask_set_v_range(out->vr, in.dst[0].reg, dn);
+        }
+        break;
+    }
+    case ENC_MUBUF:
+    case ENC_MTBUF: {
+        if (is_store(in.op) || is_buffer_atomic(in.op) || in.mem.lds || in.mem.tfe || in.mem.lwe) {
+            out->barrier = true;
+            return;
+        }
+        add_operand_reads(in, *out);
+        if (in.mem.idxen && in.mem.offen && in.src[0].kind == OPND_VGPR)
+            mask_set_v_range(out->vr, in.src[0].reg, 2u);
+        if (in.dst[0].kind == OPND_VGPR) {
+            u32 dn = in.dst[0].count ? in.dst[0].count : 4u;
+            mask_set_v_range(out->vw, in.dst[0].reg, dn);
+            if (in.mem.d16 || in.enc == ENC_MTBUF || is_format_access(in.op))
+                mask_set_v_range(out->vr, in.dst[0].reg, dn);
+        }
+        break;
+    }
+    default:
+        out->barrier = true;
+        return;
+    }
+    // Never reorder across SGPR spill registers.
+    if (t.spill_vgpr_count) {
+        for (u32 w = 0; w < 4; w++) {
+            u64 bits = out->vr[w] | out->vw[w];
+            while (bits) {
+                unsigned long b = 0;
+#ifdef _MSC_VER
+                _BitScanForward64(&b, bits);
+#else
+                b = (unsigned long)__builtin_ctzll(bits);
+#endif
+                if (t.spill_slot[(w << 6) + b] != 0xFF) {
+                    out->barrier = true;
+                    return;
+                }
+                bits &= bits - 1;
+            }
+        }
+    }
+}
+
+static bool desc_sgprs_written(const RegMasks& m, u32 reg, u32 dwords) {
+    for (u32 k = 0; k < dwords; k++) {
+        u32 r = (reg + k) & 127u;
+        if (m.sw[r >> 6] & (1ull << (r & 63u)))
+            return true;
+    }
+    return false;
+}
+
+static u32 collect_readonly_region(Translator& t, u32 first, u32 block_end, u32 block_first,
+                                   const u8* emitted, u32 reg, u32 dwords, RunContinues* continues,
+                                   const TagState& start, u32 out_list[COALESCE_MAX_RUN]) {
+    const RdnaInst* insts = t.program.insts;
+    u32 count = 0;
+    out_list[count++] = first;
+    TagState pulled_tags = start;
+    tags_transfer(t, pulled_tags, insts[first], first);
+    RegMasks unpulled = {};
+    u32 scan_end = first + 1 + COALESCE_SCAN_WINDOW;
+    if (scan_end > block_end || scan_end < first)
+        scan_end = block_end;
+    for (u32 j = first + 1; j < scan_end && count < COALESCE_MAX_RUN; j++) {
+        if (emitted && emitted[j - block_first])
+            continue;
+        const RdnaInst& in = insts[j];
+        if (emits_nothing(in))
+            continue;
+        RegMasks m;
+        inst_reg_masks(t, in, j, &m);
+        if (m.barrier || desc_sgprs_written(m, reg, dwords))
+            break;
+        bool cand = false;
+        if (is_readonly_image_load(in) && !mask_has_conflict(m, unpulled) &&
+            image_takes_element(image_form(in.op)) == image_takes_element(image_form(insts[first].op))) {
+            t.tags = pulled_tags;
+            cand = continues(t, in, reg, 0);
+            t.tags = start;
+        }
+        if (cand) {
+            out_list[count++] = j;
+            tags_transfer(t, pulled_tags, in, j);
+        } else {
+            mask_union(unpulled, m);
+        }
+    }
+    t.tags = start;
+    return count;
+}
+
+static void mark_list_emitted(u8* emitted, u32 block_first, const u32* list, u32 count) {
+    if (!emitted)
+        return;
+    for (u32 k = 0; k < count; k++)
+        emitted[list[k] - block_first] = 1;
+}
+
+static u32 next_unemitted_end(u32 first, u32 block_end, u32 block_first, const u8* emitted) {
+    if (!emitted)
+        return block_end;
+    for (u32 j = first + 1; j < block_end; j++)
+        if (emitted[j - block_first])
+            return j;
+    return block_end;
+}
+
 struct RegionLazyState {
     bool active;
     IrVal exec_val;
     IrVal exec_cond;
-    u8 written_regs[64];
-    IrVal pre_old[64];
+    u8 written_regs[128];
+    IrVal pre_old[128];
     u32 written_count;
     LazyVgprSnapshot snap;
 
-    void begin(IrTranslator& x, u32 first, u32 end, bool allowed) {
+    void begin(IrTranslator& x, const u32* list, u32 count, bool allowed) {
         active = allowed && x.guard_join == IR_NO_BLOCK && x.t.lanes == 1;
         exec_val = IR_NONE;
         exec_cond = IR_NONE;
@@ -746,7 +1108,8 @@ struct RegionLazyState {
         }
         if (active) {
             u8 seen[256] = {};
-            for (u32 i = first; i < end && active; i++) {
+            for (u32 idx = 0; idx < count && active; idx++) {
+                u32 i = list[idx];
                 if (x.t.lane_write[i] != 0) {
                     active = false;
                     break;
@@ -831,12 +1194,12 @@ struct RegionLazyState {
     }
 };
 
-static void emit_element_run(IrTranslator& x, u32 reg, u32 first, u32 end) {
+static void emit_element_run(IrTranslator& x, u32 reg, const u32* list, u32 count) {
     Translator& t = x.t;
     bool elements = false, buffers = false;
     u32 first_write_site = ~0u;
-    for (u32 i = first; i < end; i++) {
-        const RdnaInst& in = t.program.insts[i];
+    for (u32 idx = 0; idx < count; idx++) {
+        const RdnaInst& in = t.program.insts[list[idx]];
         bool typed_buf = typed_buffer_access(in);
         buffers |= typed_buf;
         elements |= (in.enc == ENC_MIMG && image_takes_element(image_form(in.op))) || typed_buf;
@@ -844,13 +1207,13 @@ static void emit_element_run(IrTranslator& x, u32 reg, u32 first, u32 end) {
             first_write_site = in.offset;
     }
     if (!elements || x.element_forced) {
-        for (u32 i = first; i < end && !t.failed; i++)
-            ti_emit_one(x, i);
+        for (u32 idx = 0; idx < count && !t.failed; idx++)
+            ti_emit_one(x, list[idx]);
         return;
     }
     bool preserve_lazy = (first_write_site == ~0u && !x.flat);
     RegionLazyState lazy;
-    lazy.begin(x, first, end, preserve_lazy);
+    lazy.begin(x, list, count, preserve_lazy);
     // The run cannot overwrite the descriptor. Share its original base and
     // stride across all store formats, including their eager-page bookkeeping.
     if (first_write_site != ~0u && descriptor_origin(t, reg, 4, HEAP_RESOURCES, 0) == ORIGIN_HEAP)
@@ -859,8 +1222,8 @@ static void emit_element_run(IrTranslator& x, u32 reg, u32 first, u32 end) {
     if (first_write_site != ~0u)
         note_read_only_store(x, reg, first_write_site, true, kind);
     IrVal element = x.band(x.lshri(kind, SHADER_SHADOW_ELEMENT_SHIFT), x.k(SHADER_SHADOW_ELEMENT_MASK));
-    if (x.flat && buffers && end == first + 1 && t.lanes == 1 && !is_store(t.program.insts[first].op)) {
-        emit_branchless_load(x, first, element);
+    if (x.flat && buffers && count == 1 && t.lanes == 1 && !is_store(t.program.insts[list[0]].op)) {
+        emit_branchless_load(x, list[0], element);
         return;
     }
     // Share the validity check across speculative arms; their null UAVs
@@ -874,8 +1237,8 @@ static void emit_element_run(IrTranslator& x, u32 reg, u32 first, u32 end) {
     // Arms: float, integer, and for typed buffers 3-channel floats (SHADOW_ELEMENT_FLOAT3).
     IrVar tail[4];
     const bool share = t.info->stage == SHADER_COMPUTE && !x.flat && !x.view_forced && !x.single_store_eager_tail &&
-                       t.lanes == 1 && !t.split && end == first + 1 && buffers && first_write_site != ~0u &&
-                       is_store(t.program.insts[first].op) && !is_buffer_atomic(t.program.insts[first].op) &&
+                       t.lanes == 1 && !t.split && count == 1 && buffers && first_write_site != ~0u &&
+                       is_store(t.program.insts[list[0]].op) && !is_buffer_atomic(t.program.insts[list[0]].op) &&
                        ir_write_predicate(x.m) == IR_NONE;
     if (share) {
         for (u32 j = 0; j < 4; ++j) {
@@ -905,8 +1268,8 @@ static void emit_element_run(IrTranslator& x, u32 reg, u32 first, u32 end) {
         lazy.restore_arm(x, a);
         x.element_integer = a == 1;
         x.element_float3 = a == 2;
-        for (u32 i = first; i < end && !t.failed; i++)
-            ti_emit_one(x, i);
+        for (u32 idx = 0; idx < count && !t.failed; idx++)
+            ti_emit_one(x, list[idx]);
         lazy.commit_arm(x);
         ir_br(x.m, join);
     }
@@ -928,14 +1291,36 @@ static void emit_element_run(IrTranslator& x, u32 reg, u32 first, u32 end) {
     }
 }
 
-bool ti_emit_element_region(IrTranslator& x, u32 first, u32 block_end, u32* next) {
+bool ti_emit_element_region(IrTranslator& x, u32 first, u32 block_end, u32 block_first, u8* emitted,
+                            u32* next) {
     Translator& t = x.t;
-    u32 reg;
+    u32 reg, dwords = 0;
     if (x.stub_memory || x.element_forced || !element_access(t, t.program.insts[first], &reg))
         return false;
     x.element_tags = t.tags;
-    u32 end = run_end(t, first, block_end, reg, continues_element_run, x.element_tags);
-    emit_element_run(x, reg, first, end);
+    u32 list[COALESCE_MAX_RUN];
+    if (is_readonly_element_access(t, t.program.insts[first], &reg, &dwords)) {
+        u32 count = collect_readonly_region(t, first, block_end, block_first, emitted, reg, dwords,
+                                            continues_element_run, x.element_tags, list);
+        emit_element_run(x, reg, list, count);
+        mark_list_emitted(emitted, block_first, list, count);
+        *next = first + 1;
+        return true;
+    }
+    u32 contig_end = next_unemitted_end(first, block_end, block_first, emitted);
+    u32 end = run_end(t, first, contig_end, reg, continues_element_run, x.element_tags);
+    u32 count = end - first;
+    if (count <= COALESCE_MAX_RUN) {
+        for (u32 k = 0; k < count; k++)
+            list[k] = first + k;
+        emit_element_run(x, reg, list, count);
+    } else {
+        u32* big = (u32*)malloc(count * sizeof(u32));
+        for (u32 k = 0; k < count; k++)
+            big[k] = first + k;
+        emit_element_run(x, reg, big, count);
+        free(big);
+    }
     *next = end;
     return true;
 }
@@ -1029,19 +1414,23 @@ static bool emit_scalar_region(IrTranslator& x, u32 first, u32 block_end, u32* n
     return true;
 }
 
-bool ti_emit_view_region(IrTranslator& x, u32 first, u32 block_end, u32* next) {
+bool ti_emit_view_region(IrTranslator& x, u32 first, u32 block_end, u32 block_first, u8* emitted,
+                         u32* next) {
     Translator& t = x.t;
     u32 reg, dwords;
-    if (emit_scalar_region(x, first, block_end, next))
+    u32 contig_end = next_unemitted_end(first, block_end, block_first, emitted);
+    if (emit_scalar_region(x, first, contig_end, next))
         return true;
     if (x.stub_memory || !reads_by_shadow(t, t.program.insts[first], &reg, &dwords))
         return false;
     x.region_tags = t.tags; // for subsequent arms
-    u32 end = run_end(t, first, block_end, reg, continues_view_run, x.region_tags);
+    u32 list[COALESCE_MAX_RUN];
+    u32 count = collect_readonly_region(t, first, block_end, block_first, emitted, reg, dwords,
+                                        continues_view_run, x.region_tags, list);
     bool elements = false;
     if (!x.element_forced) {
-        for (u32 i = first; i < end && !elements; i++) {
-            const RdnaInst& in = t.program.insts[i];
+        for (u32 idx = 0; idx < count && !elements; idx++) {
+            const RdnaInst& in = t.program.insts[list[idx]];
             elements =
                 (in.enc == ENC_MIMG && image_takes_element(image_form(in.op))) || typed_buffer_access(in);
         }
@@ -1051,7 +1440,7 @@ bool ti_emit_view_region(IrTranslator& x, u32 first, u32 block_end, u32* next) {
     // arms so address computations avoid pre-branch selects and loaded results join as raw values before
     // staying lazy under the same EXEC.
     RegionLazyState lazy;
-    lazy.begin(x, first, end, true);
+    lazy.begin(x, list, count, true);
 
     IrVal is_uav = region_kind_is_uav(x, reg, t.program.block_of[first]);
     if (elements) {
@@ -1080,8 +1469,8 @@ bool ti_emit_view_region(IrTranslator& x, u32 first, u32 block_end, u32* next) {
             lazy.restore_arm(x, a);
             x.view_read_write = (a & 2) != 0;
             x.element_integer = (a & 1) != 0;
-            for (u32 i = first; i < end && !t.failed; i++)
-                ti_emit_one(x, i);
+            for (u32 idx = 0; idx < count && !t.failed; idx++)
+                ti_emit_one(x, list[idx]);
             lazy.commit_arm(x);
             ir_br(x.m, join);
         }
@@ -1090,7 +1479,8 @@ bool ti_emit_view_region(IrTranslator& x, u32 first, u32 block_end, u32* next) {
         ir_seal(x.m, join);
         ir_set_block(x.m, join);
         lazy.finish_join(x);
-        *next = end;
+        mark_list_emitted(emitted, block_first, list, count);
+        *next = first + 1;
         return true;
     }
     IrBlock read_only, join;
@@ -1103,8 +1493,8 @@ bool ti_emit_view_region(IrTranslator& x, u32 first, u32 block_end, u32* next) {
         }
         lazy.restore_arm(x, pass);
         x.view_read_write = pass == 0;
-        for (u32 i = first; i < end && !t.failed; i++)
-            ti_emit_one(x, i);
+        for (u32 idx = 0; idx < count && !t.failed; idx++)
+            ti_emit_one(x, list[idx]);
         lazy.commit_arm(x);
         ir_br(x.m, join);
     }
@@ -1112,7 +1502,8 @@ bool ti_emit_view_region(IrTranslator& x, u32 first, u32 block_end, u32* next) {
     ir_seal(x.m, join);
     ir_set_block(x.m, join);
     lazy.finish_join(x);
-    *next = end;
+    mark_list_emitted(emitted, block_first, list, count);
+    *next = first + 1;
     return true;
 }
 
