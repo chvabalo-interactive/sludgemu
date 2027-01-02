@@ -1548,11 +1548,25 @@ bool mem_physical_alloc(u64 count, u64* pfns) {
         return false;
     }
     u64 found = 0;
-    u64 i = g_mem.id_hint;
-    for (u64 scanned = 0; found < count && scanned < g_mem.total_pages; scanned++, i++) {
-        if (i >= g_mem.total_pages)
-            i = 0;
-        if (!bit_get(g_mem.id_bitmap, i)) {
+    const u64 total = g_mem.total_pages;
+    const u64 nwords = (total + 63ull) >> 6;
+    u64 w = g_mem.id_hint >> 6;
+    if (w >= nwords)
+        w = 0;
+    u64 first_bit = g_mem.id_hint & 63ull;
+    u64 words_left = nwords + (first_bit ? 1ull : 0ull);
+    while (found < count && words_left--) {
+        u64 valid_mask = (w + 1 == nwords && (total & 63ull)) ? ((1ull << (total & 63ull)) - 1ull) : ~0ull;
+        u64 free_bits = (~g_mem.id_bitmap[w]) & valid_mask;
+        if (first_bit) {
+            free_bits &= (~0ull << first_bit);
+            first_bit = 0;
+        }
+        while (free_bits && found < count) {
+            unsigned long bit = 0;
+            _BitScanForward64(&bit, free_bits);
+            free_bits &= free_bits - 1ull;
+            u64 i = (w << 6) | (u64)bit;
             bit_set(g_mem.id_bitmap, i);
             // A new lifetime, also when the ID is handed out again after being freed: any shadow naming
             // the old (id, generation) can never validate against this allocation. Per ID, so another
@@ -1561,10 +1575,15 @@ bool mem_physical_alloc(u64 count, u64* pfns) {
                 FATAL("frame %llu exhausted its lifetime generations", i);
             g_mem.frame_generation[i]++;
             pfns[found++] = i << MEM_PAGE_NUMBER_SHIFT;
+            if (found == count) {
+                g_mem.id_hint = i + 1 < total ? i + 1 : 0;
+                break;
+            }
         }
+        if (++w >= nwords)
+            w = 0;
     }
     SLUDGE_ASSERT(found == count);
-    g_mem.id_hint = i < g_mem.total_pages ? i : 0;
     g_mem.used_pages += count;
     ReleaseSRWLockExclusive(&g_mem.phys_lock);
     return true;
@@ -1572,6 +1591,8 @@ bool mem_physical_alloc(u64 count, u64* pfns) {
 
 // Frees frames without telling the listener (the caller does, with no locks held).
 static void physical_free(u64 count, const u64* pfns) {
+    u32 run_start = MEM_INVALID_PFN;
+    u32 run_len = 0;
     AcquireSRWLockExclusive(&g_mem.phys_lock);
     for (u64 k = 0; k < count; k++) {
         u32 id = frame_of_locked(pfns[k]);
@@ -1594,10 +1615,19 @@ static void physical_free(u64 count, const u64* pfns) {
             g_mem.bound_real--;
             g_mem.chunk_bound_now[real / (u32)MEM_CHUNK_PAGES]--;
             bit_set(g_mem.dirty_bitmap, real);
-            // Hand the RAM back; the frame is zeroed when it's bound again.
-            DiscardVirtualMemory(real_ptr(real), MEM_PAGE_SIZE);
+            // Coalesce contiguous real-frame runs to batch DiscardVirtualMemory syscalls.
+            if (run_len && real == run_start + run_len) {
+                run_len++;
+            } else {
+                if (run_len)
+                    DiscardVirtualMemory(real_ptr(run_start), (SIZE_T)run_len * MEM_PAGE_SIZE);
+                run_start = real;
+                run_len = 1;
+            }
         }
     }
+    if (run_len)
+        DiscardVirtualMemory(real_ptr(run_start), (SIZE_T)run_len * MEM_PAGE_SIZE);
     ReleaseSRWLockExclusive(&g_mem.phys_lock);
 }
 

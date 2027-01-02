@@ -278,18 +278,36 @@ struct HeapBlockHeader {
 
 // A range cut into blocks of one size.
 struct Slab {
-    Slab* next;
+    Slab* next;      // all-slabs list (or empty cache list when unused)
+    Slab* pnext;     // partial-slabs list for (block_size, gpu_32bit)
+    Slab* pprev;
     u8* memory;
     u32 block_size;
     u32 block_count;
     u32 free_count;
     bool gpu_32bit;
-    u64 used[SLAB_BLOCKS_MAX / 64]; // a bit per block
+    bool in_partial;
+    bool in_cache;
+    u64 used[SLAB_BLOCKS_MAX / 64];  // a bit per block
     u64 dirty[SLAB_BLOCKS_MAX / 64]; // and for those used before: new memory is zero, as ranges are
 };
 
+struct SlabBucket {
+    u32 block_size;
+    bool gpu_32bit;
+    Slab* partial;
+};
+
+#define SLAB_MAX_BUCKETS 64u
+#define SLAB_EMPTY_CACHE_MAX 4u
+
 static SRWLOCK g_slab_lock = SRWLOCK_INIT;
 static Slab* g_slabs;
+static Slab* g_last_free_slab;
+static SlabBucket g_slab_buckets[SLAB_MAX_BUCKETS];
+static u32 g_slab_bucket_count;
+static Slab* g_empty_slabs;
+static u32 g_empty_slab_count;
 
 // The size of the block for an allocation, 0 if it gets a range of its own. Blocks smaller than a page have
 // a power of two, so each is aligned to it; the others are as many pages as the range would have.
@@ -308,8 +326,58 @@ static u32 slab_size(u32 block_size) {
     return block_size < MEM_PAGE_SIZE ? MiB(1) : MiB(4);
 }
 
+static SlabBucket* slab_bucket_locked(u32 block_size, bool gpu_32bit, bool create) {
+    for (u32 i = 0; i < g_slab_bucket_count; i++) {
+        if (g_slab_buckets[i].block_size == block_size && g_slab_buckets[i].gpu_32bit == gpu_32bit)
+            return &g_slab_buckets[i];
+    }
+    if (!create || g_slab_bucket_count >= SLAB_MAX_BUCKETS)
+        return nullptr;
+    SlabBucket* b = &g_slab_buckets[g_slab_bucket_count++];
+    b->block_size = block_size;
+    b->gpu_32bit = gpu_32bit;
+    b->partial = nullptr;
+    return b;
+}
+
+static void slab_link_partial_locked(SlabBucket* b, Slab* s) {
+    if (!b || s->in_partial)
+        return;
+    s->pprev = nullptr;
+    s->pnext = b->partial;
+    if (b->partial)
+        b->partial->pprev = s;
+    b->partial = s;
+    s->in_partial = true;
+}
+
+static void slab_unlink_partial_locked(SlabBucket* b, Slab* s) {
+    if (!b || !s->in_partial)
+        return;
+    if (s->pprev)
+        s->pprev->pnext = s->pnext;
+    else if (b->partial == s)
+        b->partial = s->pnext;
+    if (s->pnext)
+        s->pnext->pprev = s->pprev;
+    s->pprev = s->pnext = nullptr;
+    s->in_partial = false;
+}
+
 // Lock held exclusively.
 static Slab* new_slab(u32 block_size, bool gpu_32bit) {
+    // Check small empty-slab cache first (reuses backing without Win32 section create/release churn).
+    Slab** ep = &g_empty_slabs;
+    while (*ep && ((*ep)->block_size != block_size || (*ep)->gpu_32bit != gpu_32bit))
+        ep = &(*ep)->next;
+    if (Slab* cached = *ep) {
+        *ep = cached->next;
+        g_empty_slab_count--;
+        cached->in_cache = false;
+        cached->next = g_slabs;
+        g_slabs = cached;
+        return cached;
+    }
     u64 xflags = XMEMF_CPU | XMEMF_GPU | (gpu_32bit ? XMEMF_GPU_32BIT : 0);
     void* memory =
         xmem_virtual_alloc(nullptr, slab_size(block_size), MEM_RESERVE | MEM_COMMIT, xflags, PAGE_READWRITE);
@@ -319,7 +387,12 @@ static Slab* new_slab(u32 block_size, bool gpu_32bit) {
     if (!s)
         FATAL("out of memory tracking graphics memory");
     u32 count = slab_size(block_size) / block_size;
-    *s = {g_slabs, (u8*)memory, block_size, count, count, gpu_32bit};
+    s->next = g_slabs;
+    s->memory = (u8*)memory;
+    s->block_size = block_size;
+    s->block_count = count;
+    s->free_count = count;
+    s->gpu_32bit = gpu_32bit;
     return g_slabs = s;
 }
 
@@ -327,10 +400,17 @@ static void* slab_alloc(u32 block_size, bool gpu_32bit) {
     void* p = nullptr;
     bool dirty = false;
     AcquireSRWLockExclusive(&g_slab_lock);
-    Slab* s = g_slabs;
-    while (s && (!s->free_count || s->block_size != block_size || s->gpu_32bit != gpu_32bit))
-        s = s->next;
-    if (s || (s = new_slab(block_size, gpu_32bit))) {
+    SlabBucket* b = slab_bucket_locked(block_size, gpu_32bit, true);
+    Slab* s = b ? b->partial : nullptr;
+    if (!s) {
+        for (s = g_slabs; s && (!s->free_count || s->block_size != block_size || s->gpu_32bit != gpu_32bit);)
+            s = s->next;
+        if (!s)
+            s = new_slab(block_size, gpu_32bit);
+        if (s && b)
+            slab_link_partial_locked(b, s);
+    }
+    if (s) {
         u32 word = 0;
         unsigned long bit;
         while (!_BitScanForward64(&bit, ~s->used[word])) // a free one is there, below the block count
@@ -339,6 +419,8 @@ static void* slab_alloc(u32 block_size, bool gpu_32bit) {
         dirty = s->dirty[word] >> bit & 1;
         s->dirty[word] |= 1ull << bit;
         s->free_count--;
+        if (s->free_count == 0 && b)
+            slab_unlink_partial_locked(b, s);
         p = s->memory + (usize)(word * 64 + bit) * s->block_size;
     }
     ReleaseSRWLockExclusive(&g_slab_lock);
@@ -351,19 +433,46 @@ static void* slab_alloc(u32 block_size, bool gpu_32bit) {
 static bool slab_free(void* p) {
     void* unused = nullptr;
     AcquireSRWLockExclusive(&g_slab_lock);
-    Slab** link = &g_slabs;
-    while (*link && (usize)((u8*)p - (*link)->memory) >= slab_size((*link)->block_size))
-        link = &(*link)->next;
-    Slab* s = *link;
+    Slab* s = g_last_free_slab;
+    Slab** link = nullptr;
+    if (!s || (usize)((u8*)p - s->memory) >= slab_size(s->block_size)) {
+        link = &g_slabs;
+        while (*link && (usize)((u8*)p - (*link)->memory) >= slab_size((*link)->block_size))
+            link = &(*link)->next;
+        s = *link;
+    }
     if (s) {
+        g_last_free_slab = s;
         u32 block = (u32)((usize)((u8*)p - s->memory) / s->block_size);
         u64 bit = 1ull << (block & 63);
+        bool was_full = s->free_count == 0;
         s->free_count += (s->used[block / 64] & bit) != 0;
         s->used[block / 64] &= ~bit;
+        SlabBucket* b = slab_bucket_locked(s->block_size, s->gpu_32bit, false);
+        if (was_full && s->free_count > 0 && b)
+            slab_link_partial_locked(b, s);
         if (s->free_count == s->block_count) {
-            unused = s->memory;
-            *link = s->next;
-            free(s);
+            if (!link) {
+                link = &g_slabs;
+                while (*link && *link != s)
+                    link = &(*link)->next;
+            }
+            if (*link == s) {
+                *link = s->next;
+                if (b)
+                    slab_unlink_partial_locked(b, s);
+                if (g_last_free_slab == s)
+                    g_last_free_slab = nullptr;
+                if (g_empty_slab_count < SLAB_EMPTY_CACHE_MAX) {
+                    s->next = g_empty_slabs;
+                    s->in_cache = true;
+                    g_empty_slabs = s;
+                    g_empty_slab_count++;
+                } else {
+                    unused = s->memory;
+                    free(s);
+                }
+            }
         }
     }
     ReleaseSRWLockExclusive(&g_slab_lock);

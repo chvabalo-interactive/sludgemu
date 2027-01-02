@@ -126,13 +126,10 @@ struct alignas(64) ProtectStripeLock {
 };
 static ProtectStripeLock g_protect_locks[PROTECT_STRIPES];
 alignas(64) static volatile long g_any_tighten_in_flight = 0;
+alignas(64) static volatile long g_any_relax_in_flight = 0;
 
-static bool any_relax_in_flight() {
-    for (u32 i = 0; i < PROTECT_STRIPES; i++) {
-        if (g_protect_locks[i].in_flight_relax != 0)
-            return true;
-    }
-    return false;
+static inline bool any_relax_in_flight() {
+    return *(const volatile long*)&g_any_relax_in_flight != 0;
 }
 
 static inline u32 protect_stripe_index(u64 block) {
@@ -292,6 +289,7 @@ void tracking_init() {
         g_protect_locks[i].in_flight_relax = 0;
     }
     g_any_tighten_in_flight = 0;
+    g_any_relax_in_flight = 0;
     g_step_active = 0;
     for (u32 i = 0; i < 2; i++) {
         g_step_page[i].init();
@@ -622,6 +620,9 @@ static const RangeSlot* range_of(u64 va) {
 }
 
 static bool va_range_has_in_flight(u64 start, u64 end, bool tighten) {
+    if (tighten ? *(const volatile long*)&g_any_tighten_in_flight == 0
+                : *(const volatile long*)&g_any_relax_in_flight == 0)
+        return false;
     u64 b0 = start >> PROTECT_STRIPE_SHIFT;
     u64 b1 = (end - 1) >> PROTECT_STRIPE_SHIFT;
     // The stripe hash folds high block bits in, so a run of PROTECT_STRIPES blocks need not reach every
@@ -719,6 +720,8 @@ static void mark_runs_in_flight(const VaRunList& runs, StripeTrack* track, InFli
             inc_stripe_in_flight(s, (u8)kind);
             if (kind & IN_FLIGHT_TIGHTEN)
                 InterlockedIncrement(&g_any_tighten_in_flight);
+            if (kind & IN_FLIGHT_RELAX)
+                InterlockedIncrement(&g_any_relax_in_flight);
             return;
         }
     }
@@ -745,6 +748,8 @@ static void mark_runs_in_flight(const VaRunList& runs, StripeTrack* track, InFli
     track->kind = (u8)kind;
     if (kind & IN_FLIGHT_TIGHTEN)
         InterlockedIncrement(&g_any_tighten_in_flight);
+    if (kind & IN_FLIGHT_RELAX)
+        InterlockedIncrement(&g_any_relax_in_flight);
 }
 
 static void release_runs_in_flight(const StripeTrack& track) {
@@ -765,6 +770,8 @@ static void release_runs_in_flight(const StripeTrack& track) {
     }
     if (track.kind & IN_FLIGHT_TIGHTEN)
         InterlockedDecrement(&g_any_tighten_in_flight);
+    if (track.kind & IN_FLIGHT_RELAX)
+        InterlockedDecrement(&g_any_relax_in_flight);
 }
 
 static inline void publish_live_empty() {
@@ -2263,12 +2270,10 @@ void tracking_frame_freed(u32 id) {
 bool tracking_frame_taken(u32 id) {
     if (!g_track.taken || !g_track.frame_counts)
         return false;
-    const volatile u16* c = &g_track.frame_counts[(u64)id * FRAME_HOST_PAGES];
-    for (u32 p = 0; p < FRAME_HOST_PAGES; p++) {
-        if (c[p] & TAKEN)
-            return true;
-    }
-    return false;
+    static_assert(FRAME_HOST_PAGES == 16, "tracking_frame_taken expects 16 host pages per 64 KiB frame");
+    constexpr u64 k_taken_mask = (u64)TAKEN | ((u64)TAKEN << 16) | ((u64)TAKEN << 32) | ((u64)TAKEN << 48);
+    const u64* w = (const u64*)&g_track.frame_counts[(u64)id * FRAME_HOST_PAGES];
+    return ((w[0] | w[1] | w[2] | w[3]) & k_taken_mask) != 0;
 }
 
 // --- faults ------------------------------------------------------------------------------------------
@@ -2577,12 +2582,34 @@ static bool page_protected_hint(u64 va) {
 }
 
 bool mem_write_watched_hint(const void* addr, u64 size) {
-    if (!g_serve.client)
+    if (!g_serve.client || !size)
         return false;
     u64 end = (u64)addr + size;
-    for (u64 va = (u64)addr & ~(u64)(HOST_PAGE - 1); va < end; va += HOST_PAGE)
-        if (page_protected_hint(va))
-            return true;
+    u64 va = (u64)addr & ~(u64)(HOST_PAGE - 1);
+    while (va < end) {
+        u64 table = va >> 30;
+        if (table >= TRACKING_PROTECTED_TABLES)
+            return false;
+        const volatile LONG64* bits = g_protected_tables[table];
+        u64 table_end = (table + 1) << 30;
+        if (!bits) {
+            va = table_end;
+            continue;
+        }
+        u64 stop = end < table_end ? end : table_end;
+        while (va < stop) {
+            u64 bit = (va >> 12) & (TRACKING_PROTECTED_TABLE_PAGES - 1);
+            u64 word_idx = bit >> 6;
+            u64 bit_in_word = bit & 63;
+            u64 word_end = ((va & ~((64ull << 12) - 1)) + (64ull << 12));
+            u64 seg_stop = stop < word_end ? stop : word_end;
+            u64 pages = ((seg_stop - va) + HOST_PAGE - 1) >> 12;
+            u64 mask = pages >= 64 ? ~0ull : (((1ull << pages) - 1ull) << bit_in_word);
+            if (((u64)bits[word_idx] & mask) != 0)
+                return true;
+            va = word_end;
+        }
+    }
     return false;
 }
 

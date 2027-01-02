@@ -2,6 +2,7 @@
 #include "gpu/pix_events.h"
 
 #include <bit>
+#include <immintrin.h>
 #include <intrin.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -664,11 +665,29 @@ static void copy_subpages(u8* dst, const u8* src, u16 mask) {
         memcpy(dst + first * 4096u, src + first * 4096u, count * 4096u);
 }
 
+static bool span_is_zero(const u8* ptr, usize bytes) {
+    const __m256i* p = (const __m256i*)ptr;
+    const usize vecs = bytes / 32;
+    __m256i acc0 = _mm256_setzero_si256();
+    __m256i acc1 = _mm256_setzero_si256();
+    usize i = 0;
+    for (; i + 4 <= vecs; i += 4) {
+        acc0 = _mm256_or_si256(acc0, _mm256_or_si256(_mm256_loadu_si256(p + i),
+                                                     _mm256_loadu_si256(p + i + 1)));
+        acc1 = _mm256_or_si256(acc1, _mm256_or_si256(_mm256_loadu_si256(p + i + 2),
+                                                     _mm256_loadu_si256(p + i + 3)));
+    }
+    for (; i < vecs; i++)
+        acc0 = _mm256_or_si256(acc0, _mm256_loadu_si256(p + i));
+    __m256i acc = _mm256_or_si256(acc0, acc1);
+    return _mm256_testz_si256(acc, acc) != 0;
+}
+
 static bool readback_is_zero(u16 mask) {
     if (mask == 0xFFFFu)
-        return !memcmp(g_pt.readback_mapped, s_zero_tile, GPU_TILE_SIZE);
+        return span_is_zero(g_pt.readback_mapped, GPU_TILE_SIZE);
     for (u32 at = 0, first, count; pt_mask_next_run(mask, &at, &first, &count);)
-        if (memcmp(g_pt.readback_mapped + first * 4096u, s_zero_tile, count * 4096u))
+        if (!span_is_zero(g_pt.readback_mapped + first * 4096u, count * 4096u))
             return false;
     return true;
 }
@@ -2281,7 +2300,7 @@ static void apply_served_stores_locked() {
     if (!g_pt_watch_inbox.pending)
         return;
     SectionUnits* last_sec = nullptr;
-    PtWatchEvent served[64];
+    PtWatchEvent served[256];
     for (bool more = true; more;) {
         u32 n = 0;
         more = false;
@@ -2297,6 +2316,8 @@ static void apply_served_stores_locked() {
         }
         g_pt_watch_inbox.count = kept;
         ReleaseSRWLockExclusive(&g_pt_watch_inbox.lock);
+        if (!n)
+            break; // no served stores drained; skip system-wide FlushProcessWriteBuffers() IPI
         mem_served_reports_taken(); // after they are taken, before the memory is read
         for (u32 i = 0; i < n; i++)
             apply_watch_event(served[i], &last_sec);
@@ -2321,7 +2342,15 @@ static void drain_pt_watch_inbox_locked() {
     }
     InterlockedExchange(&g_pt_watch_inbox.pending, 0);
     ReleaseSRWLockExclusive(&g_pt_watch_inbox.lock);
-    mem_served_reports_taken(); // after they are taken, before the memory is read
+    bool any_served = false;
+    for (u32 i = 0; i < n; i++) {
+        if (batch[i].served) {
+            any_served = true;
+            break;
+        }
+    }
+    if (any_served)
+        mem_served_reports_taken(); // after they are taken, before the memory is read
 
     SectionUnits* last_sec = nullptr;
     for (u32 i = 0; i < n; i++)
