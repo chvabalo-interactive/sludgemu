@@ -72,6 +72,7 @@
 static ShaderTarget g_target = {32, 32, true, true, true};
 
 int dxil_all_command(int argc, char** argv, const ShaderTarget& target); // shader_tool_dxil.cpp
+int dxil_bench_command(int argc, char** argv, const ShaderTarget& target); // shader_tool_bench.cpp
 int lane_diff_command(int argc, char** argv);                            // shader_tool_lanes.cpp
 int ir_stats_command(int argc, char** argv, const ShaderTarget& target); // shader_tool_irstats.cpp
 
@@ -1465,6 +1466,8 @@ int main(int argc, char** argv) {
         return lane_diff_command(argc, argv);
     if (argc >= 3 && strcmp(argv[1], "dxil-all") == 0)
         return dxil_all_command(argc, argv, g_target);
+    if (argc >= 3 && strcmp(argv[1], "dxil-bench") == 0)
+        return dxil_bench_command(argc, argv, g_target);
     if (argc >= 3 && strcmp(argv[1], "ir-stats") == 0)
         return ir_stats_command(argc, argv, g_target);
     fprintf(stderr,
