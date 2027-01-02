@@ -1,9 +1,18 @@
 # Writes a header defining NAME as a 64-bit hash of the contents of SOURCES (a ;-separated list).
-# Run as a build step that depends on the sources, so the value changes with any edit to them:
+# Strips full-line `//` comments, trailing whitespace, and blank lines so comment-only and formatting
+# edits do not invalidate the persistent shader cache. Operates on the whole string via file(READ) to
+# preserve semicolons verbatim.
+# Run as a build step that depends on the sources, so the value changes with any code edit to them:
 #   cmake -DNAME=... -DOUT=<header> -DSOURCES=<files> -P source_hash.cmake
 set(all "")
 foreach(source IN LISTS SOURCES)
-    file(SHA256 "${source}" digest)
+    file(READ "${source}" content)
+    string(REPLACE "\r" "" content "${content}")
+    set(content "\n${content}")
+    string(REGEX REPLACE "\n[ \t]*//([^\n]*[^\n\\\\])?" "\n" content "${content}")
+    string(REGEX REPLACE "[ \t]+\n" "\n" content "${content}")
+    string(REGEX REPLACE "\n\n+" "\n" content "${content}")
+    string(SHA256 digest "${content}")
     string(APPEND all "${digest}")
 endforeach()
 string(SHA256 digest "${all}")

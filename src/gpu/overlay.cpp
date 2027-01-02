@@ -23,6 +23,7 @@
 #include "gpu/shader_notice.h"
 #include "gpu/streamline.h"
 #include "gpu/user_settings.h"
+#include "core/render_scale_profile.h"
 #include "hle/fidelityfx/fidelityfx.h"
 #include "implot.h"
 #include "imgui.h"
@@ -956,8 +957,11 @@ static void build_page(int category) {
             g.settings_dirty = true;
         }
         UpscaleMode& mode = dlss ? set.dlss_mode : set.fsr_mode;
+        bool override_active = render_scale_override_active();
         int choice = row_choice("Upscaling mode",
-                                dlss ? "Prefer this DLSS mode when it accepts the game's render size. Automatic prefers Quality."
+                                override_active
+                                    ? "Change the internal 3D resolution next launch from the active compatibility profile. Automatic keeps the title's default."
+                                : dlss ? "Prefer this DLSS mode when it accepts the game's render size. Automatic prefers Quality."
                                      : "Request this render ratio when the game asks FSR for its render size. Automatic uses the game's choice.",
                                 modes, (int)mode);
         if (choice != (int)mode) {
@@ -966,15 +970,23 @@ static void build_page(int category) {
                 streamline_set_dlss_mode(mode);
             g.settings_dirty = true;
         }
+        if (override_active) {
+            info_row("Internal render scale", "%.3f", render_scale_override_scale());
+            note("Restart the game to change its internal 3D resolution.");
+            if (mode != render_scale_override_mode())
+                note("Saved mode differs from the active launch mode until restart.");
+        }
         if (dlss) {
             UpscaleMode last = streamline_last_dlss_mode();
             if (last != UpscaleMode::Automatic)
                 info_row("Last DLSS evaluation", "%s", modes[(int)last]);
             note("Unsupported DLSS frames fall back to FSR.");
         } else {
-            status_line(ffx_quality_queried() ? "Game requested an FSR render ratio" : "No FSR size request yet",
-                        palette.muted);
-            note("Applies next launch if the game requests an FSR render ratio.");
+            if (!override_active) {
+                status_line(ffx_quality_queried() ? "Game requested an FSR render ratio" : "No FSR size request yet",
+                            palette.muted);
+                note("Applies next launch if the game requests an FSR render ratio.");
+            }
             if (!ready) {
                 const char* why = options.warp ? "DLSS can't run on WARP; launch without --gpu-warp"
                                                : streamline_dlss_unavailable_reason();

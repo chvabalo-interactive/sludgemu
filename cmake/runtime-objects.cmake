@@ -35,6 +35,7 @@ set(unit_runtime_sources
     common/str.cpp
     core/memory.cpp
     core/memory_tracking.cpp
+    core/render_scale_profile.cpp
     core/thread_parking.cpp
     core/title.cpp
     core/vfs.cpp

@@ -425,6 +425,19 @@ static const char* const k_role_names[] = {"entry", "zero", "const", "node",  "r
                                            "res2",  "res3", "rcp",   "t",     "bi",   "bj",
                                            "hk",    "iter", "mem",   "other", "top",  "clr"};
 
+struct RdCacheSlot {
+    u64 key;
+    u32 offset;
+    u32 count;
+    u8 used;
+};
+
+struct NpCacheSlot {
+    u64 key;
+    u32 value;
+    u8 used;
+};
+
 struct Scan {
     const Translator* t;
     const Program* p;
@@ -447,7 +460,93 @@ struct Scan {
     // HT: the scalar register the TLAS intersection's node pointer is copied from (the TLAS walk's current
     // node, an instance while the BLAS loop runs); ~0u if none.
     u32 top_scalar;
+    // Per-loop memoization caches for reaching_defs and node_pointer_read (cleared in scan_begin).
+    RdCacheSlot* rd_slots;
+    u32 rd_cap;
+    u32 rd_count;
+    u32* rd_defs;
+    u32 rd_defs_count;
+    u32 rd_defs_cap;
+    NpCacheSlot* np_slots;
+    u32 np_cap;
+    u32 np_count;
 };
+
+static u32 scan_hash_key(u64 k) {
+    k ^= k >> 30;
+    k *= 0xbf58476d1ce4e5b9ull;
+    k ^= k >> 27;
+    k *= 0x94d049bb133111ebull;
+    k ^= k >> 31;
+    return (u32)k;
+}
+
+static void scan_clear_caches(Scan& s) {
+    if (s.rd_slots && s.rd_cap)
+        memset(s.rd_slots, 0, s.rd_cap * sizeof(RdCacheSlot));
+    s.rd_count = 0;
+    s.rd_defs_count = 0;
+    if (s.np_slots && s.np_cap)
+        memset(s.np_slots, 0, s.np_cap * sizeof(NpCacheSlot));
+    s.np_count = 0;
+}
+
+static void scan_clear_np_cache(Scan& s) {
+    if (s.np_slots && s.np_cap)
+        memset(s.np_slots, 0, s.np_cap * sizeof(NpCacheSlot));
+    s.np_count = 0;
+}
+
+static void scan_release(Scan& s) {
+    free(s.rd_slots);
+    free(s.rd_defs);
+    free(s.np_slots);
+    s.rd_slots = nullptr;
+    s.rd_defs = nullptr;
+    s.np_slots = nullptr;
+    s.rd_cap = s.rd_count = s.rd_defs_count = s.rd_defs_cap = 0;
+    s.np_cap = s.np_count = 0;
+}
+
+static bool rd_cache_grow(Scan& s) {
+    u32 new_cap = s.rd_cap ? s.rd_cap * 2 : 256;
+    RdCacheSlot* ns = (RdCacheSlot*)calloc(new_cap, sizeof(RdCacheSlot));
+    if (!ns)
+        return false;
+    u32 mask = new_cap - 1;
+    for (u32 i = 0; i < s.rd_cap; i++) {
+        if (!s.rd_slots[i].used)
+            continue;
+        u32 idx = scan_hash_key(s.rd_slots[i].key) & mask;
+        while (ns[idx].used)
+            idx = (idx + 1) & mask;
+        ns[idx] = s.rd_slots[i];
+    }
+    free(s.rd_slots);
+    s.rd_slots = ns;
+    s.rd_cap = new_cap;
+    return true;
+}
+
+static bool np_cache_grow(Scan& s) {
+    u32 new_cap = s.np_cap ? s.np_cap * 2 : 256;
+    NpCacheSlot* ns = (NpCacheSlot*)calloc(new_cap, sizeof(NpCacheSlot));
+    if (!ns)
+        return false;
+    u32 mask = new_cap - 1;
+    for (u32 i = 0; i < s.np_cap; i++) {
+        if (!s.np_slots[i].used)
+            continue;
+        u32 idx = scan_hash_key(s.np_slots[i].key) & mask;
+        while (ns[idx].used)
+            idx = (idx + 1) & mask;
+        ns[idx] = s.np_slots[i];
+    }
+    free(s.np_slots);
+    s.np_slots = ns;
+    s.np_cap = new_cap;
+    return true;
+}
 
 #define DEF_ENTRY 0xFFFFFFFFu
 #define MAX_DEFS  64
@@ -501,9 +600,49 @@ static void search_defs(Scan& s, u32 reg, u32 use, u32 b, u32 at, bool around, u
 }
 
 static u32 reaching_defs(Scan& s, u32 reg, u32 at, u32* defs) {
+    u64 key = ((u64)reg << 32) | (u64)at;
+    if (s.rd_slots && s.rd_cap) {
+        u32 mask = s.rd_cap - 1;
+        u32 idx = scan_hash_key(key) & mask;
+        while (s.rd_slots[idx].used) {
+            if (s.rd_slots[idx].key == key) {
+                u32 count = s.rd_slots[idx].count;
+                if (count)
+                    memcpy(defs, s.rd_defs + s.rd_slots[idx].offset, count * sizeof(u32));
+                return count;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
     memset(s.visited, 0, s.p->block_count);
     u32 count = 0;
     search_defs(s, reg, at, s.p->block_of[at], at, false, defs, &count);
+    if (s.rd_count * 4 >= s.rd_cap * 3)
+        rd_cache_grow(s);
+    if (s.rd_defs_count + count > s.rd_defs_cap) {
+        u32 ncap = s.rd_defs_cap ? s.rd_defs_cap * 2 : 1024;
+        while (ncap < s.rd_defs_count + count)
+            ncap *= 2;
+        u32* nd = (u32*)realloc(s.rd_defs, ncap * sizeof(u32));
+        if (nd) {
+            s.rd_defs = nd;
+            s.rd_defs_cap = ncap;
+        }
+    }
+    if (s.rd_slots && s.rd_cap && s.rd_count * 4 < s.rd_cap * 3 &&
+        s.rd_defs_count + count <= s.rd_defs_cap) {
+        u32 offset = s.rd_defs_count;
+        if (count) {
+            memcpy(s.rd_defs + offset, defs, count * sizeof(u32));
+            s.rd_defs_count += count;
+        }
+        u32 mask = s.rd_cap - 1;
+        u32 idx = scan_hash_key(key) & mask;
+        while (s.rd_slots[idx].used)
+            idx = (idx + 1) & mask;
+        s.rd_slots[idx] = {key, offset, count, 1};
+        s.rd_count++;
+    }
     return count;
 }
 
@@ -621,14 +760,37 @@ static bool unchanged_since(Scan& s, u32 reg, u32 from, u32 b, u32 at) {
 // The node pointer role of `reg` read at instruction `at`: ROLE_NODE_TOP if it holds the node pointer an
 // HT TLAS intersection read, ROLE_NODE if another intersection's, 0 if neither.
 static u32 node_pointer_read(Scan& s, u32 reg, u32 at) {
+    u64 key = ((u64)reg << 32) | (u64)at;
+    if (s.np_slots && s.np_cap) {
+        u32 mask = s.np_cap - 1;
+        u32 idx = scan_hash_key(key) & mask;
+        while (s.np_slots[idx].used) {
+            if (s.np_slots[idx].key == key)
+                return s.np_slots[idx].value;
+            idx = (idx + 1) & mask;
+        }
+    }
+    u32 result = 0;
     for (u32 k = 0; k < s.ix_count; k++) {
         if (s.node_reg[k] != reg)
             continue;
         memset(s.visited, 0, s.p->block_count);
-        if (unchanged_since(s, reg, s.node_at[k], s.p->block_of[at], at))
-            return s.ix_count == 2 && k == 0 ? ROLE_NODE_TOP : ROLE_NODE;
+        if (unchanged_since(s, reg, s.node_at[k], s.p->block_of[at], at)) {
+            result = s.ix_count == 2 && k == 0 ? ROLE_NODE_TOP : ROLE_NODE;
+            break;
+        }
     }
-    return 0;
+    if (s.np_count * 4 >= s.np_cap * 3)
+        np_cache_grow(s);
+    if (s.np_slots && s.np_cap && s.np_count * 4 < s.np_cap * 3) {
+        u32 mask = s.np_cap - 1;
+        u32 idx = scan_hash_key(key) & mask;
+        while (s.np_slots[idx].used)
+            idx = (idx + 1) & mask;
+        s.np_slots[idx] = {key, result, 1};
+        s.np_count++;
+    }
+    return result;
 }
 
 static u32 eval_source(Scan& s, const RdnaInst& in, u32 j, u32 at) {
@@ -803,6 +965,7 @@ static void scan_begin(Scan& s, const Translator& t, const RtAnalysis& a, u32 lo
     memset(s.memo, 0, t.program.count * sizeof(u32));
     memset(s.memo_state, 0, t.program.count);
     s.ix_count = 0;
+    scan_clear_caches(s);
     const Program& p = t.program;
     for (u32 b = 0; b < p.block_count; b++)
         if (rt_loop_holds(a.flow, loop, b))
@@ -810,6 +973,7 @@ static void scan_begin(Scan& s, const Translator& t, const RtAnalysis& a, u32 lo
                 if (is_intersection(p.insts[i].op) && s.ix_count < 2)
                     s.ix[s.ix_count++] = i;
     find_node_pointers(s);
+    scan_clear_np_cache(s);
 }
 
 // The registers whose values from before the region the intersections read: the ray, the structure's
@@ -1492,8 +1656,10 @@ bool rt_analyze(const Translator& t, RtAnalysis& a) {
         if (!q.failure[0])
             find_mask(s, q);
     }
-    if (!region_liveness(t, a, a.live))
+    if (!region_liveness(t, a, a.live)) {
+        scan_release(s);
         return false;
+    }
     for (u32 k = 0; k < a.query_count; k++) {
         RtQuery& q = a.queries[k];
         if (q.loop == ~0u)
@@ -1502,6 +1668,7 @@ bool rt_analyze(const Translator& t, RtAnalysis& a) {
         find_outputs(s, a, q, a.live);
         find_feed(t, a, q);
     }
+    scan_release(s);
     return true;
 }
 

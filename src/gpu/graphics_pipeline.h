@@ -19,6 +19,7 @@
 #include "common/types.h"
 #include "gpu/pipeline_store.h"
 #include "gpu/shader_cache.h"
+#include "gpu/shader_notice.h"
 #include "shader/translate.h"
 
 // The output formats a draw renders to: desktop pipelines are made per set.
@@ -119,7 +120,10 @@ struct PipelineVariant {
     ID3D12RootSignature* signature; // the desktop signature it was made with (owned by the signature)
     // Deferred dispatches wait for it (counted once in shader_hold_begin): its end wakes the queues.
     volatile long held;
-    u64 hold_rank; // when the hold began (a running count from 1, set after `held`): older holds go first
+    u64 hold_rank; // when the hold/block began (a running count from 1, set via CAS): older go first
+    u64 hold_begin_us; // QPC us when hold began (for PROF_PIPELINE_HOLD)
+    // Title threads currently blocked waiting on this variant in wait_for_pipeline.
+    volatile long blocked_threads;
     // A job took on building it (the first of those queued for it; see variant_job).
     volatile long build_claimed;
     // A deferred dispatch at the front of a queue, or a draw past its budget, waits for it
@@ -131,6 +135,7 @@ struct PipelineVariant {
     // when memory is short (gpu/pipeline_admission.h).
     volatile bool wanted;
     volatile bool guessed; // made as a draw waited for a pipeline created next to it; no draw used it yet
+    ShaderDemand demand;
     u64 done_us; // shader_wait_now_us() when it was made or failed (set before `state`)
 };
 

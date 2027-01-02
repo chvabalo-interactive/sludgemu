@@ -67,22 +67,50 @@ bool pipeline_compile_fits(u64 available, u64 reserved, u64 reserve, u32 priorit
 // older) taking `reserve` may start with `available` bytes free, `running` compiles under way
 // (`reserved` bytes for them together), `others_wanted`
 // other compiles something waits for deferred (those made ahead yield to them), `oldest_held` the rank of
-// the oldest COMPILE_HELD compile running (PIPELINE_NO_HELD_RANK if none) and `past_memory` compiles
-// running that started past the memory check. A held compile older than every held one running starts
-// whatever the memory, but one at a time: each such compile takes the driver's compiler memory too, and
-// several at once ran the system out of commit.
+// the oldest COMPILE_HELD compile running (PIPELINE_NO_HELD_RANK if none), `past_memory` compiles
+// running that started past the memory check, and `blocking_stall` whether a title wait/hold/urgent
+// compile is currently active (when true, COMPILE_AHEAD may not claim the guaranteed running==0 slot).
 bool pipeline_compile_admissible(u64 available, u32 running, u64 reserved, u64 reserve, u32 priority,
-                                 u64 rank, u32 others_wanted, u64 oldest_held, u32 past_memory);
+                                 u64 rank, u32 others_wanted, u64 oldest_held, u32 past_memory,
+                                 bool blocking_stall = false);
+
+// Adaptive per-class compile memory reserve estimator (pure/testable).
+enum PipelineReserveClass : u32 {
+    PIPELINE_CLASS_CS_SMALL = 0,  // compute < 128 KiB DXIL
+    PIPELINE_CLASS_GFX_SMALL = 1, // graphics/mesh < 32 KiB DXIL
+    PIPELINE_CLASS_GFX_MED = 2,   // graphics/mesh 32..128 KiB DXIL
+    PIPELINE_CLASS_GFX_LARGE = 3, // graphics/mesh >= 128 KiB DXIL
+    PIPELINE_CLASS_COUNT = 4,
+};
+#define PIPELINE_RESERVE_RING      64u
+#define PIPELINE_RESERVE_WARMUP    8u
+#define PIPELINE_RESERVE_MIN       MiB(64)
+
+struct PipelineReserveEstimator {
+    u64 samples[PIPELINE_CLASS_COUNT][PIPELINE_RESERVE_RING];
+    u32 count[PIPELINE_CLASS_COUNT];
+    u32 head[PIPELINE_CLASS_COUNT];
+};
+
+// Returns PIPELINE_CLASS_COUNT for unlearned classes (compute >= 128 KiB DXIL).
+u32 pipeline_reserve_class(bool compute, u64 dxil_bytes);
+bool pipeline_reserve_sample_usable(u32 max_concurrent, u32 samples, u64 begin, u64 peak);
+void pipeline_reserve_observe(PipelineReserveEstimator* e, u32 cls, u64 peak_delta_bytes);
+u64 pipeline_reserve_estimate(const PipelineReserveEstimator* e, bool compute, u64 dxil_bytes);
+
+// Process-wide adaptive reserve (honors SLUDGE_PSO_ADAPTIVE_RESERVE=0).
+u64 pipeline_compile_estimate(bool compute, u64 dxil_bytes);
 
 // Optional work has no progress guarantee: it must leave the background floor
 // intact even when the last running compiler exits. Never queues a waiter.
 bool pipeline_compile_try_background(u64 reserve);
 // Blocks until a compile taking `reserve` may start, then counts it as running. `priority(context, &rank)`
 // says how much it is waited for now, and for COMPILE_HELD its rank (asked again while it waits; nullptr:
-// COMPILE_AHEAD).
-void pipeline_compile_begin(u64 reserve, u32 (*priority)(void* context, u64* rank), void* context);
-// The compile counted by pipeline_compile_begin with `reserve` ended.
-void pipeline_compile_end(u64 reserve);
+// COMPILE_AHEAD). `cls` identifies the adaptive reserve class (PIPELINE_CLASS_COUNT to skip learning).
+void pipeline_compile_begin(u64 reserve, u32 (*priority)(void* context, u64* rank), void* context,
+                            u32 cls = PIPELINE_CLASS_COUNT);
+// The compile counted by pipeline_compile_begin with `reserve` ended. `driver_ms`: measured driver time.
+void pipeline_compile_end(u64 reserve, u32 driver_ms = 0);
 
 // After the driver refused a compile with E_OUTOFMEMORY (not counted as running any more): waits a short
 // delay, then until another compile ends or memory frees up, a few seconds at most. `final`: no retry

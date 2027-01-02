@@ -22,6 +22,7 @@
 #include "gpu/streamline.h"
 #include "gpu/user_settings.h"
 #include "gpu/warm_pool.h"
+#include "core/render_scale_profile.h"
 #include "hle/fidelityfx/fidelityfx.h"
 #include "hle/hle.h"
 #include "hle/kernel/overrides.h"
@@ -392,6 +393,9 @@ int runtime_run(const LaunchConfig& opt, LaunchReport observer) {
         } else if (opt.settings.dlss)
             LOG_W("main", "DLSS is unavailable; FidelityFX upscales");
     }
+
+    const auto mode = streamline_dlss_enabled() ? opt.settings.dlss_mode : opt.settings.fsr_mode;
+    render_scale_configure(*g_loader.main_image(), console_profile().model, mode);
 
     // Before the title takes memory: the heaps over physical memory open while nothing uses it.
     if (gpu_device())

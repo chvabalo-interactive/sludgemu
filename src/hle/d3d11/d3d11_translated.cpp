@@ -122,6 +122,7 @@ static ShaderProgram* build(const ConsoleContainerShader& c, const ShaderInfo& i
     ShaderProgram* p = shader_program_get(c.code, c.code_size, info);
     if (!p || p->state == PROGRAM_READY)
         return p;
+    p->demand.request();
     ShaderWait wait;
     shader_wait_begin(&wait, false);
     ShaderWaitResult r = shader_program_wait(p, SHADER_WAIT_NO_DEADLINE);
@@ -168,6 +169,7 @@ ID3D12PipelineState* d3d11_translated_graphics(const ConsoleContainerShader& vs,
     ID3D12PipelineState* pipeline = nullptr;
     HRESULT hr = E_FAIL;
     if (v && (p || !pixel) && !v->sampler_count && !(p && p->sampler_count)) {
+        PipelineDemandScope demand;
         GraphicsPipelineDesc d;
         if (graphics_pipeline_describe(*fixed, outputs, false, d3d11_translated_signature(false), *v, p,
                                        outputs.rect_list ? shader_rect_list_gs(v->vs_param_mask) : nullptr,
@@ -203,6 +205,7 @@ ID3D12PipelineState* d3d11_translated_compute(const ConsoleContainerShader& cs) 
         d.pRootSignature = d3d11_translated_signature(true);
         d.CS = {c->dxil, c->dxil_size};
         PipelineOrigin origin;
+        PipelineDemandScope demand;
         hr = pipeline_store_make_compute(gpu_device(), d, pipeline_digest_hash(c->dxil, c->dxil_size),
                                          &pipeline, &origin);
     }

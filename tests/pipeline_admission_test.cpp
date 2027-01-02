@@ -64,10 +64,46 @@ void test_pipeline_admission() {
     CHECK(!pipeline_compile_fits(GiB(4) - 1, reserve, reserve, COMPILE_AHEAD));
     CHECK(pipeline_compile_fits(GiB(3), reserve, reserve, COMPILE_WANTED));
     CHECK(!pipeline_compile_fits(GiB(3) - 1, reserve, reserve, COMPILE_WANTED));
+    // During a blocking stall, COMPILE_AHEAD cannot take the running==0 bypass slot unless it fits.
+    CHECK(!pipeline_compile_admissible(0, 0, 0, reserve, COMPILE_AHEAD, PIPELINE_NO_HELD_RANK, 0,
+                                       PIPELINE_NO_HELD_RANK, 0, true));
+    CHECK(pipeline_compile_admissible(GiB(4), 0, 0, reserve, COMPILE_AHEAD, PIPELINE_NO_HELD_RANK, 0,
+                                      PIPELINE_NO_HELD_RANK, 0, true));
+    CHECK(pipeline_compile_admissible(0, 0, 0, reserve, COMPILE_WANTED, PIPELINE_NO_HELD_RANK, 0,
+                                      PIPELINE_NO_HELD_RANK, 0, true));
+    CHECK(pipeline_compile_admissible(0, 0, 0, reserve, COMPILE_HELD, 1, 0, PIPELINE_NO_HELD_RANK, 0, true));
+
     // Graphics pipelines count for their size, compute ones and the largest for all of the reserve.
     CHECK(pipeline_compile_reserve(false, KiB(100)) == MiB(300));
     CHECK(pipeline_compile_reserve(false, MiB(1)) == reserve &&
           pipeline_compile_reserve(true, KiB(1)) == reserve);
+
+    // Adaptive reserve estimator: warm-up, p90 * 1.25 + 32 MiB, clamps, and large compute pinned.
+    PipelineReserveEstimator est = {};
+    CHECK(pipeline_reserve_estimate(&est, false, KiB(16)) == pipeline_compile_reserve(false, KiB(16)));
+    CHECK(pipeline_reserve_class(true, KiB(64)) == PIPELINE_CLASS_CS_SMALL);
+    CHECK(pipeline_reserve_class(true, KiB(128)) == PIPELINE_CLASS_COUNT);
+    CHECK(pipeline_reserve_class(false, KiB(16)) == PIPELINE_CLASS_GFX_SMALL);
+    CHECK(pipeline_reserve_class(false, KiB(64)) == PIPELINE_CLASS_GFX_MED);
+    CHECK(pipeline_reserve_class(false, KiB(256)) == PIPELINE_CLASS_GFX_LARGE);
+    for (u32 i = 0; i < 7; i++)
+        pipeline_reserve_observe(&est, PIPELINE_CLASS_GFX_MED, MiB(20));
+    // Still below warmup (8).
+    CHECK(pipeline_reserve_estimate(&est, false, KiB(64)) == pipeline_compile_reserve(false, KiB(64)));
+    pipeline_reserve_observe(&est, PIPELINE_CLASS_GFX_MED, MiB(20));
+    // 20 * 1.25 + 32 = 57 MiB -> clamped up to 64 MiB minimum.
+    CHECK(pipeline_reserve_estimate(&est, false, KiB(64)) == MiB(64));
+    for (u32 i = 0; i < 10; i++)
+        pipeline_reserve_observe(&est, PIPELINE_CLASS_CS_SMALL, MiB(100));
+    // 100 * 1.25 + 32 = 157 MiB (within [64 MiB, 1 GiB]).
+    CHECK(pipeline_reserve_estimate(&est, true, KiB(32)) == MiB(157));
+    // Large compute stays pinned at 1 GiB.
+    CHECK(pipeline_reserve_estimate(&est, true, KiB(128)) == PIPELINE_COMPILE_RESERVE);
+    // Reserve sample usability requires isolated run, >=3 samples, and non-decreasing peak.
+    CHECK(pipeline_reserve_sample_usable(1, 3, MiB(100), MiB(120)));
+    CHECK(!pipeline_reserve_sample_usable(1, 2, MiB(100), MiB(120)));
+    CHECK(!pipeline_reserve_sample_usable(2, 5, MiB(100), MiB(120)));
+    CHECK(!pipeline_reserve_sample_usable(1, 5, MiB(120), MiB(100)));
 
     // The gate: begin and end balance, and a lone compile is never held back.
     pipeline_compile_begin(reserve, nullptr, nullptr);

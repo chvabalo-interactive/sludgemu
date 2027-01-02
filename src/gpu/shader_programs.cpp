@@ -99,25 +99,136 @@ static ShaderWaitBudget g_wait_budget;
 static u32 g_gpu_holds;   // pipelines GPU work is held back for
 
 // Scoped stall tracking for watchdog mitigation: active only while a title wait, GPU queue hold, or
-// urgent PSO compile is in flight, bounded by a hard failsafe ceiling so real deadlocks still surface.
-#define STALL_TOTAL_FAILSAFE_US       600000000ull // 10 min hard total ceiling
-static volatile long g_active_stalls = 0;
-static volatile LONG64 g_stall_begin_us = 0;
-static volatile LONG64 g_stall_last_progress_us = 0;
-static volatile long g_stall_failsafe_logged = 0;
+// urgent PSO compile is in flight. Progress-aware (shader_stall_verdict) rather than a hard total cap.
+#define STALL_TABLE_CAP 1024 // power of two
 
-static void stall_counter_inc() {
-    if (InterlockedIncrement(&g_active_stalls) == 1) {
-        u64 now = shader_wait_now_us();
-        InterlockedExchange64(&g_stall_begin_us, (LONG64)now);
-        InterlockedExchange64(&g_stall_last_progress_us, (LONG64)now);
-        InterlockedExchange(&g_stall_failsafe_logged, 0);
-    }
+struct StallEntry {
+    const void* id;
+    u64 begin_us;
+    u32 refcount;
+    u8 state; // 0: empty, 1: live, 2: tombstone
+};
+
+static StallEntry g_stall_table[STALL_TABLE_CAP];
+static u32 g_stall_live_count = 0;
+static volatile long g_active_stalls = 0;
+static volatile LONG64 g_stall_last_any_us = 0;
+static volatile LONG64 g_stall_last_blocking_us = 0;
+static volatile LONG64 g_stall_oldest_begin_us = 0;
+static volatile LONG64 g_stall_verdict_stamp_us = 0;
+static volatile long g_stall_cached_verdict = STALL_NONE;
+static SRWLOCK g_stall_verdict_lock = SRWLOCK_INIT;
+static volatile long g_stall_overflow_logged = 0;
+
+static u32 stall_hash_ptr(const void* id) {
+    u64 x = (u64)(uintptr_t)id;
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdull;
+    x ^= x >> 33;
+    return (u32)x & (STALL_TABLE_CAP - 1);
 }
 
-static void stall_counter_dec() {
-    if (InterlockedDecrement(&g_active_stalls) <= 0) {
-        InterlockedExchange64(&g_stall_begin_us, 0);
+static void stall_recompute_oldest_locked() {
+    u64 oldest = 0;
+    for (u32 i = 0; i < STALL_TABLE_CAP; i++) {
+        if (g_stall_table[i].state == 1) {
+            u64 b = g_stall_table[i].begin_us;
+            if (!oldest || b < oldest)
+                oldest = b;
+        }
+    }
+    InterlockedExchange64(&g_stall_oldest_begin_us, (LONG64)oldest);
+}
+
+static bool stall_item_begin_locked(const void* id, u64 now, bool* overflow) {
+    *overflow = false;
+    u32 slot = stall_hash_ptr(id);
+    u32 tomb = STALL_TABLE_CAP;
+    for (u32 i = 0; i < STALL_TABLE_CAP; i++) {
+        StallEntry& e = g_stall_table[(slot + i) & (STALL_TABLE_CAP - 1)];
+        if (e.state == 0) {
+            u32 at = tomb != STALL_TABLE_CAP ? tomb : ((slot + i) & (STALL_TABLE_CAP - 1));
+            g_stall_table[at] = {id, now, 1, 1};
+            g_stall_live_count++;
+            u64 cur_oldest = (u64)g_stall_oldest_begin_us;
+            if (!cur_oldest || now < cur_oldest)
+                InterlockedExchange64(&g_stall_oldest_begin_us, (LONG64)now);
+            break;
+        }
+        if (e.state == 2) {
+            if (tomb == STALL_TABLE_CAP)
+                tomb = (slot + i) & (STALL_TABLE_CAP - 1);
+        } else if (e.id == id) {
+            e.refcount++;
+            break;
+        }
+        if (i == STALL_TABLE_CAP - 1) {
+            if (tomb != STALL_TABLE_CAP) {
+                g_stall_table[tomb] = {id, now, 1, 1};
+                g_stall_live_count++;
+                u64 cur_oldest = (u64)g_stall_oldest_begin_us;
+                if (!cur_oldest || now < cur_oldest)
+                    InterlockedExchange64(&g_stall_oldest_begin_us, (LONG64)now);
+            } else {
+                *overflow = true;
+            }
+        }
+    }
+    if (InterlockedIncrement(&g_active_stalls) == 1) {
+        InterlockedExchange64(&g_stall_last_any_us, (LONG64)now);
+        InterlockedExchange64(&g_stall_last_blocking_us, (LONG64)now);
+        InterlockedExchange64(&g_stall_verdict_stamp_us, (LONG64)now);
+        InterlockedExchange(&g_stall_cached_verdict, STALL_PRODUCTIVE);
+        return true;
+    }
+    return false;
+}
+
+static bool stall_item_end_locked(const void* id, u64 now) {
+    InterlockedExchange64(&g_stall_last_any_us, (LONG64)now);
+    InterlockedExchange64(&g_stall_last_blocking_us, (LONG64)now);
+    u32 slot = stall_hash_ptr(id);
+    for (u32 i = 0; i < STALL_TABLE_CAP; i++) {
+        StallEntry& e = g_stall_table[(slot + i) & (STALL_TABLE_CAP - 1)];
+        if (e.state == 0)
+            break;
+        if (e.state == 1 && e.id == id) {
+            if (--e.refcount == 0) {
+                u64 removed_begin = e.begin_us;
+                e.id = nullptr;
+                e.begin_us = 0;
+                e.state = 2;
+                if (g_stall_live_count)
+                    g_stall_live_count--;
+                if (removed_begin == (u64)g_stall_oldest_begin_us)
+                    stall_recompute_oldest_locked();
+            }
+            break;
+        }
+    }
+    long left = InterlockedDecrement(&g_active_stalls);
+    if (left <= 0) {
+        if (left < 0)
+            InterlockedExchange(&g_active_stalls, 0);
+        memset(g_stall_table, 0, sizeof(g_stall_table));
+        g_stall_live_count = 0;
+        InterlockedExchange64(&g_stall_oldest_begin_us, 0);
+        InterlockedExchange(&g_stall_cached_verdict, STALL_NONE);
+        return true;
+    }
+    return false;
+}
+
+static const char* stall_verdict_reason(StallVerdict v) {
+    switch (v) {
+    case STALL_NO_PROGRESS:
+        return "no shader/PSO progress";
+    case STALL_NO_BLOCKING_PROGRESS:
+        return "no blocking shader/PSO progress";
+    case STALL_ITEM_TOO_LONG:
+        return "single stall item exceeded age limit";
+    default:
+        return "unknown";
     }
 }
 
@@ -225,7 +336,11 @@ bool gpu_job_queue_background(void (*run)(void* context), void* context) {
 // (build_program): one of the two sees the other's change.
 static void hurry(ShaderProgram* p) {
     AcquireSRWLockExclusive(&g_job_lock);
-    p->urgent = true;
+    if (!p->urgent) {
+        p->urgent = true;
+        if (!p->requested_us)
+            InterlockedExchange64(&p->requested_us, (LONG64)shader_wait_now_us());
+    }
     u32 state = p->state;
     bool queued = false;
     if (!p->urgent_queued && (state == PROGRAM_PENDING || (state == PROGRAM_TRANSLATED && p->blocked)))
@@ -320,65 +435,151 @@ u64 shader_wait_now_us() {
 
 void shader_wait_begin(ShaderWait* wait, bool dispatch) {
     wait->start_us = shader_wait_now_us();
+    bool overflow = false;
+    bool first_stall = false;
     AcquireSRWLockExclusive(&g_job_lock);
     wait->deadline_us = shader_wait_budget_begin(&g_wait_budget, wait->start_us, dispatch);
-    stall_counter_inc(); // even a draw promoted immediately is blocked on its dependencies
+    first_stall = stall_item_begin_locked(wait, wait->start_us, &overflow);
     ReleaseSRWLockExclusive(&g_job_lock);
+    if (overflow && !InterlockedExchange(&g_stall_overflow_logged, 1))
+        LOG_W("gpu", "stall tracking table full (%u entries); overflow item age not tracked", STALL_TABLE_CAP);
+    prof_union_enter(PROF_UNION_TITLE_BLOCKED);
+    if (first_stall)
+        prof_union_enter(PROF_UNION_ANY_STALL);
 }
 
 void shader_wait_end(ShaderWait* wait) {
+    u64 now = shader_wait_now_us();
+    bool last_stall = false;
     AcquireSRWLockExclusive(&g_job_lock);
     if (wait->deadline_us)
-        shader_wait_budget_end(&g_wait_budget, shader_wait_now_us());
-    stall_counter_dec();
+        shader_wait_budget_end(&g_wait_budget, now);
+    last_stall = stall_item_end_locked(wait, now);
     ReleaseSRWLockExclusive(&g_job_lock);
+    prof_union_leave(PROF_UNION_TITLE_BLOCKED);
+    if (last_stall)
+        prof_union_leave(PROF_UNION_ANY_STALL);
 }
 
-void shader_hold_begin() {
+void shader_hold_begin(const void* id) {
+    u64 now = shader_wait_now_us();
+    bool overflow = false;
+    bool first_stall = false;
     AcquireSRWLockExclusive(&g_job_lock);
     g_gpu_holds++;
-    stall_counter_inc();
+    first_stall = stall_item_begin_locked(id, now, &overflow);
     ReleaseSRWLockExclusive(&g_job_lock);
+    if (overflow && !InterlockedExchange(&g_stall_overflow_logged, 1))
+        LOG_W("gpu", "stall tracking table full (%u entries); overflow item age not tracked", STALL_TABLE_CAP);
+    prof_union_enter(PROF_UNION_GPU_HELD);
+    if (first_stall)
+        prof_union_enter(PROF_UNION_ANY_STALL);
 }
 
-void shader_hold_end() {
+void shader_hold_end(const void* id) {
+    u64 now = shader_wait_now_us();
+    bool ended = false;
+    bool last_stall = false;
     AcquireSRWLockExclusive(&g_job_lock);
     if (g_gpu_holds) {
         g_gpu_holds--;
-        stall_counter_dec();
+        ended = true;
+        last_stall = stall_item_end_locked(id, now);
     }
     ReleaseSRWLockExclusive(&g_job_lock);
+    if (ended)
+        prof_union_leave(PROF_UNION_GPU_HELD);
+    if (last_stall)
+        prof_union_leave(PROF_UNION_ANY_STALL);
 }
 
-void shader_urgent_pso_begin() {
-    stall_counter_inc();
+void shader_urgent_pso_begin(const void* id) {
+    u64 now = shader_wait_now_us();
+    bool overflow = false;
+    bool first_stall = false;
+    AcquireSRWLockExclusive(&g_job_lock);
+    first_stall = stall_item_begin_locked(id, now, &overflow);
+    ReleaseSRWLockExclusive(&g_job_lock);
+    if (overflow && !InterlockedExchange(&g_stall_overflow_logged, 1))
+        LOG_W("gpu", "stall tracking table full (%u entries); overflow item age not tracked", STALL_TABLE_CAP);
+    if (first_stall)
+        prof_union_enter(PROF_UNION_ANY_STALL);
 }
 
-void shader_urgent_pso_end() {
-    stall_counter_dec();
+void shader_urgent_pso_end(const void* id) {
+    u64 now = shader_wait_now_us();
+    bool last_stall = false;
+    AcquireSRWLockExclusive(&g_job_lock);
+    last_stall = stall_item_end_locked(id, now);
+    ReleaseSRWLockExclusive(&g_job_lock);
+    if (last_stall)
+        prof_union_leave(PROF_UNION_ANY_STALL);
 }
 
 void shader_compile_progress() {
-    InterlockedExchange64(&g_stall_last_progress_us, (LONG64)shader_wait_now_us());
+    InterlockedExchange64(&g_stall_last_any_us, (LONG64)shader_wait_now_us());
+}
+
+void shader_blocking_progress() {
+    u64 now = shader_wait_now_us();
+    InterlockedExchange64(&g_stall_last_any_us, (LONG64)now);
+    InterlockedExchange64(&g_stall_last_blocking_us, (LONG64)now);
+}
+
+bool shader_stall_present() {
+    return g_active_stalls > 0;
 }
 
 bool shader_translation_stall_active() {
-    if (g_active_stalls <= 0)
+    long active = g_active_stalls;
+    if (active <= 0)
         return false;
     u64 now = shader_wait_now_us();
-    u64 last = (u64)InterlockedCompareExchange64(&g_stall_last_progress_us, 0, 0);
-    u64 begin = (u64)InterlockedCompareExchange64(&g_stall_begin_us, 0, 0);
-    if ((last && now > last && now - last >= STALL_NO_PROGRESS_FAILSAFE_US) ||
-        (begin && now > begin && now - begin >= STALL_TOTAL_FAILSAFE_US)) {
-        if (!InterlockedExchange(&g_stall_failsafe_logged, 1))
-            LOG_W("gpu",
-                  "watchdog mitigation failsafe tripped (%llu s without shader/PSO progress, %llu s total); "
-                  "releasing title clocks",
-                  (unsigned long long)(last && now > last ? (now - last) / 1000000ull : 0ull),
-                  (unsigned long long)(begin && now > begin ? (now - begin) / 1000000ull : 0ull));
-        return false;
+    u64 stamp = (u64)g_stall_verdict_stamp_us;
+    if (now >= stamp && now - stamp < 20000ull)
+        return g_stall_cached_verdict == STALL_PRODUCTIVE;
+    if (TryAcquireSRWLockExclusive(&g_stall_verdict_lock)) {
+        active = g_active_stalls;
+        if (active <= 0) {
+            ReleaseSRWLockExclusive(&g_stall_verdict_lock);
+            return false;
+        }
+        stamp = (u64)g_stall_verdict_stamp_us;
+        if (now < stamp || now - stamp >= 20000ull) {
+            StallClock clk = {};
+            clk.now_us = now;
+            clk.last_any_progress_us = (u64)g_stall_last_any_us;
+            clk.last_blocking_progress_us = (u64)g_stall_last_blocking_us;
+            clk.oldest_item_begin_us = (u64)g_stall_oldest_begin_us;
+            clk.items = (u32)active;
+            StallVerdict prev = (StallVerdict)g_stall_cached_verdict;
+            StallVerdict next = shader_stall_verdict(clk);
+            InterlockedExchange(&g_stall_cached_verdict, (long)next);
+            InterlockedExchange64(&g_stall_verdict_stamp_us, (LONG64)now);
+            ReleaseSRWLockExclusive(&g_stall_verdict_lock);
+            if (prev == STALL_PRODUCTIVE && next != STALL_PRODUCTIVE && next != STALL_NONE) {
+                u64 no_any_s = clk.last_any_progress_us && now > clk.last_any_progress_us
+                                   ? (now - clk.last_any_progress_us) / 1000000ull
+                                   : 0ull;
+                u64 no_blk_s = clk.last_blocking_progress_us && now > clk.last_blocking_progress_us
+                                   ? (now - clk.last_blocking_progress_us) / 1000000ull
+                                   : 0ull;
+                u64 old_s = clk.oldest_item_begin_us && now > clk.oldest_item_begin_us
+                                ? (now - clk.oldest_item_begin_us) / 1000000ull
+                                : 0ull;
+                LOG_W("gpu",
+                      "watchdog mitigation failsafe tripped (%s: %llu s no progress, %llu s no blocking "
+                      "progress, oldest item %llu s, %ld active); releasing title clocks",
+                      stall_verdict_reason(next), (unsigned long long)no_any_s,
+                      (unsigned long long)no_blk_s, (unsigned long long)old_s, active);
+            } else if (prev != STALL_PRODUCTIVE && prev != STALL_NONE && next == STALL_PRODUCTIVE) {
+                LOG_I("gpu", "watchdog mitigation re-armed after blocking progress (%ld active)", active);
+            }
+            return next == STALL_PRODUCTIVE;
+        }
+        ReleaseSRWLockExclusive(&g_stall_verdict_lock);
     }
-    return true;
+    return g_stall_cached_verdict == STALL_PRODUCTIVE;
 }
 
 u32 shader_wait_ms_left(u64 deadline_us) {
@@ -567,7 +768,6 @@ static void check_translation(const ShaderProgram* p, const TranslatedShader& t)
 
 // Translates the program to HLSL in `t`; false (logged, and the HLSL released) if it can't be.
 static bool translate_program(const ShaderProgram* p, TranslatedShader* t) {
-    ShaderCompileScope compiling;
     ProfActivityGuard act("shader_hlsl_trans", p->key);
     u64 t0 = prof_now_qpc();
     bool translated = shader_translate(p->code, p->code_size, *p->info, g_target, t);
@@ -598,7 +798,6 @@ bool shader_programs_built_hlsl() {
 // Compiles the translation into `out` using `compiler`; false (logged) if it can't be.
 static bool compile_program_with(IDxcCompiler3* compiler, const ShaderProgram* p, const TranslatedShader& t,
                                  ShaderBinary* out) {
-    ShaderCompileScope compiling;
     ProfActivityGuard act("shader_dxc_compile", p->key);
     InterlockedExchange(&g_built_hlsl, 1);
     u64 t0 = prof_now_qpc();
@@ -729,6 +928,7 @@ bool shader_program_compile_hlsl(const ShaderProgram* p, ShaderBinary* out) {
         if (!code && !code_store_get(p->key, &code, &code_size, &info))
             return false;
     }
+    ShaderCompileScope compiling;
     ShaderProgram tmp = {};
     tmp.stage = p->stage;
     tmp.key = p->key;
@@ -813,16 +1013,35 @@ static DxilIntern g_dxil_intern[DXIL_INTERN_SIZE];
 static u32 g_dxil_intern_count;
 static SRWLOCK g_dxil_intern_lock = SRWLOCK_INIT;
 
+// Word-at-a-time 64-bit hash for DXIL interning (in-memory only; equality is always memcmp-verified).
+static u64 dxil_hash(const void* dxil, usize size) {
+    u64 h = 0xcbf29ce484222325ull;
+    const u8* p = (const u8*)dxil;
+    usize i = 0;
+    while (i + 8 <= size) {
+        u64 w;
+        memcpy(&w, p + i, 8);
+        h ^= w;
+        h *= 0x9e3779b97f4a7c15ull;
+        h ^= h >> 30;
+        i += 8;
+    }
+    while (i < size) {
+        h ^= p[i++];
+        h *= 0x100000001b3ull;
+    }
+    h ^= (u64)size;
+    h *= 0x9e3779b97f4a7c15ull;
+    h ^= h >> 32;
+    return h;
+}
+
 // True when b.dxil now belongs to the intern table (inserted owner or joined duplicate); false
-// when it stays the caller's own heap buffer.
-static bool intern_dxil(ShaderBinary& b) {
+// when it stays the caller's own heap buffer. Stores the computed hash in *out_hash when non-null.
+static bool intern_dxil(ShaderBinary& b, u64* out_hash) {
     if (!b.dxil || b.dxil_size < 16)
         return false;
-    u64 hash = 0xcbf29ce484222325ull;
-    for (u32 i = 0; i < b.dxil_size; i++) {
-        hash ^= ((const u8*)b.dxil)[i];
-        hash *= 0x100000001b3ull;
-    }
+    u64 hash = dxil_hash(b.dxil, b.dxil_size);
     AcquireSRWLockExclusive(&g_dxil_intern_lock);
     u32 slot = (u32)hash & (DXIL_INTERN_SIZE - 1);
     u32 tombstone = DXIL_INTERN_SIZE;
@@ -835,6 +1054,8 @@ static bool intern_dxil(ShaderBinary& b) {
                 b.dxil_owner = nullptr; // the intern table owns the allocation now
                 g_dxil_intern_count++;
                 ReleaseSRWLockExclusive(&g_dxil_intern_lock);
+                if (out_hash)
+                    *out_hash = hash;
                 return true;
             }
             break;
@@ -850,6 +1071,8 @@ static bool intern_dxil(ShaderBinary& b) {
             InterlockedIncrement(&g_stats.interned);
             InterlockedExchangeAdd(&g_stats.interned_bytes, (long)(b.dxil_size >> 10));
             ReleaseSRWLockExclusive(&g_dxil_intern_lock);
+            if (out_hash)
+                *out_hash = hash;
             return true; // joined an existing payload
         }
         slot = (slot + 1) & (DXIL_INTERN_SIZE - 1);
@@ -858,20 +1081,9 @@ static bool intern_dxil(ShaderBinary& b) {
     return false; // table full: sole heap owner
 }
 
-static u64 dxil_hash(const void* dxil, usize size) {
-    u64 hash = 0xcbf29ce484222325ull;
-    const u8* bytes = (const u8*)dxil;
-    for (usize i = 0; i < size; i++) {
-        hash ^= bytes[i];
-        hash *= 0x100000001b3ull;
-    }
-    return hash;
-}
-
-// Drops one reference to an interned payload (or frees a never-interned one). The caller holds the
-// owning program's binary_lock.
-static bool intern_release(const void* ptr, usize size) {
-    u64 hash = dxil_hash(ptr, size);
+// Drops one reference to an interned payload (or frees a never-interned one) using the hash stored
+// when it was interned (no rehashing). The caller holds the owning program's binary_lock.
+static bool intern_release(const void* ptr, u64 hash) {
     AcquireSRWLockExclusive(&g_dxil_intern_lock);
     u32 slot = (u32)hash & (DXIL_INTERN_SIZE - 1);
     while (g_dxil_intern[slot].dxil) {
@@ -906,7 +1118,7 @@ const ShaderBinary* shader_program_binary_lock(ShaderProgram* p) {
     if (!p->binary.dxil && p->stored) {
         ShaderBinary b = {};
         if (shader_cache_load(p->key, p->code_size, &b)) {
-            p->dxil_interned = intern_dxil(b);
+            p->dxil_interned = intern_dxil(b, &p->dxil_hash);
             p->binary = b;
         }
     }
@@ -934,12 +1146,16 @@ static void finish_program(ShaderProgram* p, bool ready, const ShaderBinary& b, 
               "queries; those run against an empty acceleration structure (every ray misses)",
               (unsigned long long)p->key, stage_name(p->stage));
     p->binary = b;
-    p->dxil_interned = ready && intern_dxil(p->binary);
+    p->dxil_interned = ready && intern_dxil(p->binary, &p->dxil_hash);
     // An indexed record can be corrupt. Only a verified load or successful write
     // permits the shrink sweep to discard the resident binary.
     p->stored = stored;
     release_code(p);
-    shader_compile_progress();
+    if (p->blocked || p->urgent)
+        shader_blocking_progress();
+    else
+        shader_compile_progress();
+    p->demand.finish();
     InterlockedExchange((volatile LONG*)&p->state, ready ? PROGRAM_READY : PROGRAM_FAILED);
     WakeByAddressAll((void*)&p->state);
     AcquireSRWLockExclusive(&g_job_lock);
@@ -1088,12 +1304,17 @@ enum DxilBuild : u32 {
 // translation in `t`. Programs the front end doesn't handle yet, and the few the lowering or the device
 // can't take, are refused (logged once per reason).
 static DxilBuild build_dxil(Worker& w, const ShaderProgram* p, TranslatedShader* t, ShaderBinary* out) {
-    ShaderCompileScope compiling;
     {
         ProfActivityGuard act("shader_ir_lift", p->key);
         u64 t0 = prof_now_qpc();
         bool ok = shader_translate_ir(p->code, p->code_size, *p->info, g_target, w.ir, w.ir_desc, t);
         prof_record(PROF_SHADER_IR_LIFT, prof_qpc_to_us(prof_now_qpc() - t0), p->key, "shader", "ir_lift");
+        if (prof_tsc_invariant()) {
+            if (t->ir_build_ticks)
+                prof_record(PROF_SHADER_IR_BUILD, prof_tsc_to_us(t->ir_build_ticks), p->key);
+            if (t->ir_opt_ticks)
+                prof_record(PROF_SHADER_IR_OPT, prof_tsc_to_us(t->ir_opt_ticks), p->key);
+        }
         w.ir_populated = true;
         if (!ok) {
             note_fallback(p, "IR front end", t->error);
@@ -1105,9 +1326,11 @@ static DxilBuild build_dxil(Worker& w, const ShaderProgram* p, TranslatedShader*
     w.dxil.clear();
     {
         ProfActivityGuard act("shader_dxil_lower", p->key);
-        u64 t0 = prof_now_qpc();
+        u64 t0 = prof_tsc_begin();
         bool ok = dxil_from_ir(w.lowering, w.ir, w.ir_desc->desc, g_dxil_hash, &w.dxil, error, sizeof(error));
-        prof_record(PROF_SHADER_DXIL_LOWER, prof_qpc_to_us(prof_now_qpc() - t0), p->key, "shader", "dxil_lower");
+        u64 t1 = prof_tsc_end();
+        prof_record(PROF_SHADER_DXIL_LOWER, prof_tsc_to_us(t1 > t0 ? t1 - t0 : 0), p->key, "shader",
+                    "dxil_lower");
         if (!ok) {
             note_fallback(p, "DXIL lowering", error);
             return DXIL_REFUSED;
@@ -1138,6 +1361,12 @@ static DxilBuild build_dxil(Worker& w, const ShaderProgram* p, TranslatedShader*
 
 // The worker has the program from here on.
 static void start_program(Worker& w, ShaderProgram* p) {
+    u64 req_us = (u64)InterlockedExchange64(&p->requested_us, 0);
+    if (req_us) {
+        u64 now_us = shader_wait_now_us();
+        if (now_us >= req_us)
+            prof_record(PROF_SHADER_QUEUE_WAIT, now_us - req_us, p->key);
+    }
     InterlockedExchange(&p->worker, (long)job_token(w));
     WakeByAddressAll((void*)&p->state);
 }
@@ -1180,9 +1409,14 @@ static void build_program(Worker& w, ShaderProgram* p, bool urgent) {
     ShaderBinary b;
     memset(&b, 0, sizeof(b));
     // Dumps are made by building, so they bypass the cache (and refresh it).
-    u64 cache_t0 = prof_now_qpc();
-    if (!g_dump_dir[0] && shader_cache_load(p->key, p->code_size, &b)) {
-        prof_record(PROF_SHADER_CACHE_HIT, prof_qpc_to_us(prof_now_qpc() - cache_t0), p->key, "shader", "cache_hit");
+    u64 cache_t0 = prof_tsc_begin();
+    bool cache_hit = !g_dump_dir[0] && shader_cache_load(p->key, p->code_size, &b);
+    u64 cache_t1 = prof_tsc_end();
+    u64 cache_us = prof_tsc_to_us(cache_t1 > cache_t0 ? cache_t1 - cache_t0 : 0);
+    if (!g_dump_dir[0] && g_cache_open)
+        prof_record(PROF_SHADER_CACHE_LOOKUP, cache_us, p->key);
+    if (cache_hit) {
+        prof_record(PROF_SHADER_CACHE_HIT, cache_us, p->key, "shader", "cache_hit");
         InterlockedIncrement(&g_stats.cached);
         finish_program(p, true, b, true);
         return;
@@ -1192,6 +1426,8 @@ static void build_program(Worker& w, ShaderProgram* p, bool urgent) {
         finish_program(p, false, b, false);
         return;
     }
+    // One outstanding program through IR, fallback, and any wait for compile memory.
+    p->demand.begin();
     TranslatedShader t = {};
     // DXIL builds take a fraction of a compile's time and memory: nothing to put aside for memory.
     if (g_backend == BACKEND_DXIL) {
@@ -1358,11 +1594,13 @@ static DWORD WINAPI worker_main(void* param) {
             }
             SleepConditionVariableSRW(&g_job_ready, &g_job_lock, wait_ms, 0);
         }
-        g_active++;
+        bool entered_busy = g_active++ == 0;
         // Queuing wakes one thread, and the end of a job brings back only the thread that ran it: one
         // that finds more work than its own wakes the next.
         bool more = shader_pick(queue_state()) != PICK_NOTHING;
         ReleaseSRWLockExclusive(&g_job_lock);
+        if (entered_busy)
+            prof_union_enter(PROF_UNION_SHADER_BUSY);
         if (more)
             WakeConditionVariable(&g_job_ready);
 
@@ -1376,11 +1614,13 @@ static DWORD WINAPI worker_main(void* param) {
         end_job(w);
 
         AcquireSRWLockExclusive(&g_job_lock);
-        g_active--;
+        bool left_busy = --g_active == 0;
         drop_taken_compiles();
         bool drained = !g_active && queues_empty();
         LARGE_INTEGER start = g_stats.start;
         ReleaseSRWLockExclusive(&g_job_lock);
+        if (left_busy)
+            prof_union_leave(PROF_UNION_SHADER_BUSY);
         if (drained)
             report_drained(start);
     }
@@ -1544,17 +1784,23 @@ static void prune_cache(void*) {
 static void open_cache(const wchar_t* root, IDxcCompiler3* compiler) {
     char setting[8];
     if (GetEnvironmentVariableA("SLUDGE_SHADER_CACHE", setting, sizeof(setting)) && setting[0] == '0') {
-        LOG_I("gpu", "shader cache: off (SLUDGE_SHADER_CACHE=0)");
+        prof_note_shader_cache(false);
+        LOG_W("gpu",
+              "shader cache: OFF (SLUDGE_SHADER_CACHE=0): translated programs are not reused, there is no "
+              "pipeline book or warm-up, DXIL stays resident in memory, large compute shaders cannot use "
+              "isolated helpers, and pixel shader code stays resident for per-pixel quad-mask variants");
         return;
     }
     if (!root)
         return;
     u64 generation = cache_generation(compiler);
     if (!shader_cache_open(root, generation)) {
+        prof_note_shader_cache(false);
         LOG_W("gpu", "shader cache: cannot use %ls; programs are translated on every run", root);
         return;
     }
     g_cache_open = true;
+    prof_note_shader_cache(true);
     LOG_I("gpu", "shader cache: %ls", shader_cache_folder());
     // Programs' code outlives generations (gpu/code_store.h), beside them.
     g_code_store_open = code_store_open(shader_cache_root(), CODE_STORE_MAX_AGE_DAYS);
@@ -1673,7 +1919,7 @@ static u64 release_dxil(ShaderProgram* p, bool* had_dxil, bool idle_only, u64 no
         if (had_dxil)
             *had_dxil = true;
         if (p->dxil_interned) {
-            if (intern_release(b.dxil, b.dxil_size))
+            if (intern_release(b.dxil, p->dxil_hash))
                 freed = b.dxil_size;
         } else {
             shader_binary_free_owner(b.dxil_owner);
@@ -1901,7 +2147,9 @@ static ShaderProgram* get_program(const void* code, u32 code_size, const ShaderI
             p->info = info_copy;
             p->code = copy;
             p->code_size = code_size;
-            p->code_refs = need == STORE_PUT ? 2 : 1;
+            // Without the code store, retain pixel code so shader_program_with_quad_mask keeps working.
+            bool keep_pixel_code = !g_code_store_open && info.stage == SHADER_PIXEL;
+            p->code_refs = (need == STORE_PUT ? 2 : 1) + (keep_pixel_code ? 1 : 0);
             p->store_noted = by_title || store_need(key) == STORE_NOTHING;
             p->stage = info.stage;
             p->key = key;

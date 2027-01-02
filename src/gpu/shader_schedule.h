@@ -122,3 +122,29 @@ void shader_wait_budget_end(ShaderWaitBudget* b, u64 now_us);
 // Uses signed subtraction so a stale `last_shrink_ms` read behind a concurrent claim waits a full
 // interval instead of wrapping into a huge elapsed time.
 u32 shader_dxil_shrink_wait_ms(u64 last_shrink_ms, u64 now_ms, u32 interval_ms);
+
+// --- progress-aware watchdog stall verdict ------------------------------------------------------------
+
+// Bound host-only stalls discounted by the virtual title clocks, even if a driver call never returns,
+// while letting productive compilation continue past arbitrary total wall times.
+#define STALL_NO_PROGRESS_FAILSAFE_US  180000000ull // 180 s with zero shader/PSO completions
+#define STALL_NO_BLOCKING_PROGRESS_US  300000000ull // 300 s with zero blocking shader/PSO progress
+#define STALL_ITEM_MAX_US              900000000ull // 900 s max age for any single active stall item
+
+struct StallClock {
+    u64 now_us;
+    u64 last_any_progress_us;
+    u64 last_blocking_progress_us;
+    u64 oldest_item_begin_us;
+    u32 items;
+};
+
+enum StallVerdict : u32 {
+    STALL_NONE,
+    STALL_PRODUCTIVE,
+    STALL_NO_PROGRESS,
+    STALL_NO_BLOCKING_PROGRESS,
+    STALL_ITEM_TOO_LONG,
+};
+
+StallVerdict shader_stall_verdict(const StallClock& c);

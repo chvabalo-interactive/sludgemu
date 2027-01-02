@@ -2,6 +2,7 @@
 // branches), operand reads and register writes, masks, guards and resources. See translate_ir_internal.h.
 
 #include <bit>
+#include <intrin.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -4191,11 +4192,38 @@ static bool translate_ir_once(const void* code, u32 size, const ShaderInfo& info
     }
     if (ok && !x->t.exact)
         ok = ti_graphics_prepare(*x);
-    if (ok)
+    if (ok) {
+        u64 t_build0 = 0;
+        unsigned int aux = 0;
+#if defined(_M_X64)
+        _mm_lfence();
+        t_build0 = __rdtsc();
+        _mm_lfence();
+#endif
         ok = build(*x) && !x->t.failed;
+#if defined(_M_X64)
+        u64 t_build1 = __rdtscp(&aux);
+        _mm_lfence();
+        if (t_build1 >= t_build0)
+            out->ir_build_ticks = t_build1 - t_build0;
+#endif
+    }
     if (ok) {
         desc->insts_built = count_insts(ir);
+        u64 t_opt0 = 0;
+        unsigned int aux = 0;
+#if defined(_M_X64)
+        _mm_lfence();
+        t_opt0 = __rdtsc();
+        _mm_lfence();
+#endif
         ir_optimize(ir);
+#if defined(_M_X64)
+        u64 t_opt1 = __rdtscp(&aux);
+        _mm_lfence();
+        if (t_opt1 >= t_opt0)
+            out->ir_opt_ticks = t_opt1 - t_opt0;
+#endif
         if (ir_error(ir)) {
             snprintf(out->error, sizeof(out->error), "IR: %s", ir_error(ir));
             ok = false;
@@ -4283,9 +4311,13 @@ bool shader_translate_ir(const void* code, u32 size, const ShaderInfo& info, con
     bool keep_exec_guards = false, recheck = false, too_big = false, ok = false;
     bool try_flat_tails = true, shared_flat_tails = false;
     FlatRetryTags retry = {};
+    u64 total_build_ticks = 0;
+    u64 total_opt_ticks = 0;
     for (;;) {
         ok = translate_ir_once(code, size, info, target, ir, desc, out, choice, keep_exec_guards, &recheck,
                                &too_big, try_flat_tails, &shared_flat_tails, &retry);
+        total_build_ticks += out->ir_build_ticks;
+        total_opt_ticks += out->ir_opt_ticks;
         // New join points can make static descriptor tags less precise. Retain every program that
         // translated before: on failure retry the original guest CFG before other fallbacks.
         if (!ok && shared_flat_tails) {
@@ -4304,6 +4336,8 @@ bool shader_translate_ir(const void* code, u32 size, const ShaderInfo& info, con
             choice.flat = IR_FLAT_ALWAYS;
             continue;
         }
+        out->ir_build_ticks = total_build_ticks;
+        out->ir_opt_ticks = total_opt_ticks;
         translate_release_retry(retry);
         return ok;
     }

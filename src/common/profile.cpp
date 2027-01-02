@@ -11,16 +11,44 @@
 #include "common/thread_slot.h"
 
 volatile long g_prof_enabled = 0;
+volatile long g_prof_tsc_invariant = 0;
 
 static INIT_ONCE g_prof_once = INIT_ONCE_STATIC_INIT;
 static LARGE_INTEGER g_prof_freq = {};
 static LARGE_INTEGER g_prof_origin = {};
+static u64 g_tsc_cal_qpc = 0;
+static u64 g_tsc_cal_tsc = 0;
+static volatile LONG64 g_tsc_hz = 0;
+static volatile LONG64 g_tsc_last_cal_qpc = 0;
+static SRWLOCK g_tsc_lock = SRWLOCK_INIT;
 static ThreadSlot g_activity_tls;
 static bool g_tls_ready = false;
+static volatile long g_shader_cache_state = 0; // 0: unknown, 1: on, -1: off
+
+static bool detect_invariant_tsc() {
+    int info[4] = {};
+    __cpuid(info, (int)0x80000000u);
+    if ((u32)info[0] < 0x80000007u)
+        return false;
+    __cpuid(info, (int)0x80000007u);
+    return (info[3] & (1 << 8)) != 0;
+}
 
 static BOOL CALLBACK prof_bootstrap(PINIT_ONCE, void*, void**) {
     QueryPerformanceFrequency(&g_prof_freq);
     QueryPerformanceCounter(&g_prof_origin);
+    bool inv = detect_invariant_tsc();
+    InterlockedExchange(&g_prof_tsc_invariant, inv ? 1 : -1);
+    if (inv) {
+        LARGE_INTEGER q;
+        _mm_lfence();
+        u64 t = __rdtsc();
+        _mm_lfence();
+        QueryPerformanceCounter(&q);
+        g_tsc_cal_qpc = (u64)q.QuadPart;
+        g_tsc_cal_tsc = t;
+        g_tsc_last_cal_qpc = q.QuadPart;
+    }
     g_activity_tls.init();
     g_tls_ready = true;
     return TRUE;
@@ -28,6 +56,15 @@ static BOOL CALLBACK prof_bootstrap(PINIT_ONCE, void*, void**) {
 
 static void ensure_bootstrapped() {
     InitOnceExecuteOnce(&g_prof_once, prof_bootstrap, nullptr, nullptr);
+}
+
+bool prof_tsc_invariant() {
+    long v = g_prof_tsc_invariant;
+    if (v == 0) {
+        ensure_bootstrapped();
+        v = g_prof_tsc_invariant;
+    }
+    return v > 0;
 }
 
 u64 prof_now_qpc() {
@@ -45,6 +82,129 @@ u64 prof_qpc_to_us(u64 ticks) {
     if (!f)
         return 0;
     return ticks / f * 1000000ull + (ticks % f) * 1000000ull / f;
+}
+
+static u64 derive_tsc_hz(bool force) {
+    u64 f = (u64)g_prof_freq.QuadPart;
+    if (!f)
+        return 0;
+    LARGE_INTEGER qnow;
+    _mm_lfence();
+    u64 tnow = __rdtsc();
+    _mm_lfence();
+    QueryPerformanceCounter(&qnow);
+    u64 dq = (u64)qnow.QuadPart > g_tsc_cal_qpc ? (u64)qnow.QuadPart - g_tsc_cal_qpc : 0;
+    u64 dt = tnow > g_tsc_cal_tsc ? tnow - g_tsc_cal_tsc : 0;
+    // Wait until at least 100 ms has elapsed before locking in a cached frequency.
+    if (!force && dq < f / 10)
+        return (dq && dt) ? (u64)((long double)dt * (long double)f / (long double)dq) : 0;
+    if (dq < f / 100) {
+        // Fallback only when forced before 10 ms: sample briefly to get a sane estimate.
+        Sleep(10);
+        _mm_lfence();
+        tnow = __rdtsc();
+        _mm_lfence();
+        QueryPerformanceCounter(&qnow);
+        dq = (u64)qnow.QuadPart > g_tsc_cal_qpc ? (u64)qnow.QuadPart - g_tsc_cal_qpc : 0;
+        dt = tnow > g_tsc_cal_tsc ? tnow - g_tsc_cal_tsc : 0;
+    }
+    if (!dq || !dt)
+        return 0;
+    u64 hz = (u64)((long double)dt * (long double)f / (long double)dq);
+    if (hz) {
+        InterlockedExchange64(&g_tsc_hz, (LONG64)hz);
+        InterlockedExchange64(&g_tsc_last_cal_qpc, qnow.QuadPart);
+    }
+    return hz;
+}
+
+u64 prof_tsc_to_us(u64 ticks) {
+    if (!prof_tsc_invariant())
+        return prof_qpc_to_us(ticks);
+    u64 f = (u64)g_prof_freq.QuadPart;
+    u64 hz = (u64)g_tsc_hz;
+    if (hz == 0) {
+        AcquireSRWLockExclusive(&g_tsc_lock);
+        hz = (u64)g_tsc_hz;
+        if (hz == 0)
+            hz = derive_tsc_hz(true);
+        ReleaseSRWLockExclusive(&g_tsc_lock);
+    } else if (f) {
+        u64 now_q = prof_now_qpc();
+        u64 last = (u64)g_tsc_last_cal_qpc;
+        // Re-derive lazily once >= 100 ms has elapsed since the previous calibration.
+        if (now_q > last && now_q - last >= f / 10 && TryAcquireSRWLockExclusive(&g_tsc_lock)) {
+            if (now_q > (u64)g_tsc_last_cal_qpc && now_q - (u64)g_tsc_last_cal_qpc >= f / 10) {
+                u64 fresh = derive_tsc_hz(false);
+                if (fresh)
+                    hz = fresh;
+            }
+            ReleaseSRWLockExclusive(&g_tsc_lock);
+        }
+    }
+    if (!hz)
+        return 0;
+    return ticks / hz * 1000000ull + (ticks % hz) * 1000000ull / hz;
+}
+
+struct UnionBucket {
+    SRWLOCK lock;
+    u32 count;
+    u64 since_qpc;
+    u64 total_us;
+};
+
+static UnionBucket g_unions[PROF_UNION_COUNT] = {
+    {SRWLOCK_INIT, 0, 0, 0}, {SRWLOCK_INIT, 0, 0, 0}, {SRWLOCK_INIT, 0, 0, 0},
+    {SRWLOCK_INIT, 0, 0, 0}, {SRWLOCK_INIT, 0, 0, 0},
+};
+
+static const char* const k_union_names[PROF_UNION_COUNT] = {
+    "title_blocked", "gpu_held", "any_stall", "shader_busy", "driver_compile",
+};
+
+void prof_union_enter(ProfUnion id) {
+    if (id >= PROF_UNION_COUNT)
+        return;
+    ensure_bootstrapped();
+    UnionBucket& u = g_unions[id];
+    AcquireSRWLockExclusive(&u.lock);
+    if (u.count++ == 0)
+        u.since_qpc = prof_now_qpc();
+    ReleaseSRWLockExclusive(&u.lock);
+}
+
+void prof_union_leave(ProfUnion id) {
+    if (id >= PROF_UNION_COUNT)
+        return;
+    UnionBucket& u = g_unions[id];
+    AcquireSRWLockExclusive(&u.lock);
+    if (u.count > 0 && --u.count == 0) {
+        u64 now = prof_now_qpc();
+        if (now > u.since_qpc)
+            u.total_us += prof_qpc_to_us(now - u.since_qpc);
+        u.since_qpc = 0;
+    }
+    ReleaseSRWLockExclusive(&u.lock);
+}
+
+u64 prof_union_total_us(ProfUnion id) {
+    if (id >= PROF_UNION_COUNT)
+        return 0;
+    UnionBucket& u = g_unions[id];
+    AcquireSRWLockExclusive(&u.lock);
+    u64 total = u.total_us;
+    if (u.count > 0 && u.since_qpc) {
+        u64 now = prof_now_qpc();
+        if (now > u.since_qpc)
+            total += prof_qpc_to_us(now - u.since_qpc);
+    }
+    ReleaseSRWLockExclusive(&u.lock);
+    return total;
+}
+
+void prof_note_shader_cache(bool on) {
+    InterlockedExchange(&g_shader_cache_state, on ? 1 : -1);
 }
 
 // --- thread registry ---------------------------------------------------------------------------------
@@ -191,10 +351,14 @@ static StatBucket g_stats[PROF_STAT_COUNT];
 static const char* const k_stat_names[PROF_STAT_COUNT] = {
     "container_parse",
     "shader_cache_hit",
+    "shader_cache_lookup",
     "shader_ir_lift",
+    "shader_ir_build",
+    "shader_ir_opt",
     "shader_dxil_lower",
     "shader_hlsl_trans",
     "shader_dxc_compile",
+    "shader_queue_wait",
     "pso_compute_store",
     "pso_compute_cold",
     "pso_graphics_store",
@@ -202,6 +366,10 @@ static const char* const k_stat_names[PROF_STAT_COUNT] = {
     "pso_mesh_store",
     "pso_mesh_cold",
     "pso_admission",
+    "pso_admission_ahead",
+    "pso_admission_wanted",
+    "pso_admission_held",
+    "pso_queue_wait",
     "pso_isolated_wall",
     "pso_isolated_driver",
     "pso_driver_blob",
@@ -209,6 +377,7 @@ static const char* const k_stat_names[PROF_STAT_COUNT] = {
     "pso_driver_cold",
     "wait_program",
     "wait_pipeline",
+    "pipeline_hold",
     "queue_hold",
     "present",
     "placed_resource",
@@ -744,7 +913,10 @@ void prof_dump_summary(const char* reason) {
 
     LONG64 sh_hit = g_stats[PROF_SHADER_CACHE_HIT].count;
     LONG64 sh_miss = g_stats[PROF_SHADER_IR_LIFT].count + g_stats[PROF_SHADER_HLSL_TRANS].count;
-    if (sh_hit + sh_miss > 0)
+    if (g_shader_cache_state < 0)
+        LOG_I("prof", "  shader cache: OFF (SLUDGE_SHADER_CACHE=0) (%lld / %lld hits)", (long long)sh_hit,
+              (long long)(sh_hit + sh_miss));
+    else if (sh_hit + sh_miss > 0)
         LOG_I("prof", "  shader cache hit rate: %lld / %lld (%.1f%%)", (long long)sh_hit,
               (long long)(sh_hit + sh_miss), 100.0 * (f64)sh_hit / (f64)(sh_hit + sh_miss));
 
@@ -756,6 +928,34 @@ void prof_dump_summary(const char* reason) {
         LOG_I("prof", "  PSO store hit rate: %lld / %lld (%.1f%%)", (long long)pso_store,
               (long long)(pso_store + pso_cold), 100.0 * (f64)pso_store / (f64)(pso_store + pso_cold));
 
+    u64 shader_wall_us = prof_union_total_us(PROF_UNION_SHADER_BUSY);
+    u64 driver_wall_us = prof_union_total_us(PROF_UNION_DRIVER_COMPILE);
+    u64 shader_cum_us = (u64)g_stats[PROF_SHADER_IR_LIFT].total_us +
+                        (u64)g_stats[PROF_SHADER_DXIL_LOWER].total_us +
+                        (u64)g_stats[PROF_SHADER_HLSL_TRANS].total_us +
+                        (u64)g_stats[PROF_SHADER_DXC_COMPILE].total_us;
+    u64 driver_cum_us = (u64)g_stats[PROF_PSO_COMPUTE_COLD].total_us +
+                        (u64)g_stats[PROF_PSO_GRAPHICS_COLD].total_us +
+                        (u64)g_stats[PROF_PSO_MESH_COLD].total_us;
+    bool any_union = false;
+    for (u32 i = 0; i < PROF_UNION_COUNT; i++) {
+        u64 w = prof_union_total_us((ProfUnion)i);
+        if (!w)
+            continue;
+        any_union = true;
+        if (i == PROF_UNION_SHADER_BUSY && shader_cum_us)
+            LOG_I("prof", "  wall %-16s %8.2f s (cum=%8.2f s, avg concurrency=%.2fx)", k_union_names[i],
+                  (f64)w / 1e6, (f64)shader_cum_us / 1e6, (f64)shader_cum_us / (f64)w);
+        else if (i == PROF_UNION_DRIVER_COMPILE && driver_cum_us)
+            LOG_I("prof", "  wall %-16s %8.2f s (cum=%8.2f s, avg concurrency=%.2fx)", k_union_names[i],
+                  (f64)w / 1e6, (f64)driver_cum_us / 1e6, (f64)driver_cum_us / (f64)w);
+        else
+            LOG_I("prof", "  wall %-16s %8.2f s", k_union_names[i], (f64)w / 1e6);
+    }
+    (void)any_union;
+    (void)shader_wall_us;
+    (void)driver_wall_us;
+
     for (u32 i = 0; i < PROF_STAT_COUNT; i++) {
         LONG64 c = g_stats[i].count;
         if (!c)
@@ -764,12 +964,13 @@ void prof_dump_summary(const char* reason) {
         f64 avg_ms = tot_ms / (f64)c;
         f64 mx_ms = (f64)g_stats[i].max_us / 1000.0;
         u64 mx_key = (u64)g_stats[i].max_key;
+        const char* note = i == PROF_QUEUE_HOLD ? " [per deferred dispatch, overlapping]" : "";
         if (mx_key)
-            LOG_I("prof", "  %-20s count=%6lld total=%8.1f ms avg=%6.2f ms max=%7.1f ms (key %016llx)",
-                  k_stat_names[i], (long long)c, tot_ms, avg_ms, mx_ms, (unsigned long long)mx_key);
+            LOG_I("prof", "  %-20s count=%6lld total=%8.1f ms avg=%6.2f ms max=%7.1f ms (key %016llx)%s",
+                  k_stat_names[i], (long long)c, tot_ms, avg_ms, mx_ms, (unsigned long long)mx_key, note);
         else
-            LOG_I("prof", "  %-20s count=%6lld total=%8.1f ms avg=%6.2f ms max=%7.1f ms", k_stat_names[i],
-                  (long long)c, tot_ms, avg_ms, mx_ms);
+            LOG_I("prof", "  %-20s count=%6lld total=%8.1f ms avg=%6.2f ms max=%7.1f ms%s", k_stat_names[i],
+                  (long long)c, tot_ms, avg_ms, mx_ms, note);
     }
     {
         struct ThreadViewStat {

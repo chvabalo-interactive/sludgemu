@@ -349,6 +349,64 @@ static void test_dxil_shrink_wait() {
     CHECK(shader_dxil_shrink_wait_ms(near_max, 5000, 5000) == 0);
 }
 
+static void test_stall_verdict() {
+    // Idle: no stall.
+    StallClock c = {};
+    CHECK(shader_stall_verdict(c) == STALL_NONE);
+
+    // Productive for 20 minutes with blocking progress every 10 s.
+    u64 start = 1000000ull;
+    c.items = 1;
+    c.oldest_item_begin_us = start;
+    c.last_any_progress_us = start;
+    c.last_blocking_progress_us = start;
+    for (u64 t = start; t <= start + 1200000000ull; t += 10000000ull) {
+        c.now_us = t;
+        // Simulate items cycling under 900 s.
+        if (t > start && (t - start) % 600000000ull == 0)
+            c.oldest_item_begin_us = t;
+        c.last_any_progress_us = t;
+        c.last_blocking_progress_us = t;
+        CHECK(shader_stall_verdict(c) == STALL_PRODUCTIVE);
+    }
+
+    // Trips after 300 s with only speculative progress.
+    c = {start + 299000000ull, start + 299000000ull, start, start, 1};
+    CHECK(shader_stall_verdict(c) == STALL_PRODUCTIVE);
+    c.now_us = start + 300000000ull;
+    c.last_any_progress_us = c.now_us;
+    CHECK(shader_stall_verdict(c) == STALL_NO_BLOCKING_PROGRESS);
+    // Re-arms after blocking progress.
+    c.last_blocking_progress_us = c.now_us;
+    CHECK(shader_stall_verdict(c) == STALL_PRODUCTIVE);
+
+    // Trips on a 900 s item even while other progress happens.
+    c = {start + 899000000ull, start + 899000000ull, start + 899000000ull, start, 2};
+    CHECK(shader_stall_verdict(c) == STALL_PRODUCTIVE);
+    c.now_us = start + 900000000ull;
+    c.last_any_progress_us = c.now_us;
+    c.last_blocking_progress_us = c.now_us;
+    CHECK(shader_stall_verdict(c) == STALL_ITEM_TOO_LONG);
+
+    // Trips after 180 s with no progress at all.
+    c = {start + 179000000ull, start, start, start, 1};
+    CHECK(shader_stall_verdict(c) == STALL_PRODUCTIVE);
+    c.now_us = start + 180000000ull;
+    CHECK(shader_stall_verdict(c) == STALL_NO_PROGRESS);
+
+    // Replay a recorded long compile stall: continuous stall since 134 s with waits completing
+    // every <= 25 s -> must NOT trip at 734 s (600 s total).
+    u64 t_134 = 134000000ull;
+    u64 t_734 = 734000000ull;
+    c.items = 1;
+    c.now_us = t_734;
+    c.oldest_item_begin_us = t_734 - 25000000ull;
+    c.last_any_progress_us = t_734 - 4000000ull;
+    c.last_blocking_progress_us = t_734 - 25000000ull;
+    (void)t_134;
+    CHECK(shader_stall_verdict(c) == STALL_PRODUCTIVE);
+}
+
 void test_shader_schedule() {
     test_schedule_for_machine();
     test_compile_admission();
@@ -357,4 +415,5 @@ void test_shader_schedule() {
     test_wait_budget();
     test_wait_budget_bounds();
     test_dxil_shrink_wait();
+    test_stall_verdict();
 }

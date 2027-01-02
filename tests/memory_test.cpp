@@ -5001,6 +5001,7 @@ void test_view_records();
 void test_game_save();
 void test_title();
 void test_add_ons();
+void test_render_scale_profile();
 void test_placed_targets();
 void test_sync_span_index();
 void test_depth_twins();
@@ -5159,6 +5160,7 @@ int main(int argc, char** argv) {
     RUN_TEST(test_game_save);
     RUN_TEST(test_title);
     RUN_TEST(test_add_ons);
+    RUN_TEST(test_render_scale_profile);
     RUN_TEST(test_profile);
     RUN_TEST(test_overlay);
     RUN_TEST(test_placed_targets);

@@ -5181,14 +5181,19 @@ static void drop_unseen_zero_signs(IrModule* m) {
         marks[v] |= how | REACHED;
         work.push(value_def(m->values[v]));
     };
-    auto tests_zero = [&](auto& self, IrVal c, IrVal v) -> bool {
-        const Inst* d = def_of(m, c);
-        if (!d || (d->opcode != IR_OP_FCMP && d->opcode != IR_OP_BINOP))
+    auto tests_zero = [&](IrVal c, IrVal v) {
+        const Inst* d = def_of(m, resolve(m, c));
+        if (!d || d->opcode != IR_OP_FCMP || d->sub != IR_FCMP_OEQ)
             return false;
         IrVal a = resolve(m, m->operands[d->args]), b = resolve(m, m->operands[d->args + 1]);
-        if (d->opcode == IR_OP_BINOP)
-            return d->sub == IR_OR && (self(self, a, v) || self(self, b, v));
-        return d->sub == IR_FCMP_OEQ && a == v && is_const(m, b) && !(const_bits(m, b) & 0x7FFFFFFF);
+        return a == v && is_const(m, b) && !(const_bits(m, b) & 0x7FFFFFFF);
+    };
+    // mul_legacy emits one comparison or an OR of two. Don't recursively expand shared OR trees.
+    auto guards_factor = [&](IrVal c, IrVal v) {
+        const Inst* d = def_of(m, c);
+        if (d && d->opcode == IR_OP_BINOP && d->sub == IR_OR)
+            return tests_zero(m->operands[d->args], v) || tests_zero(m->operands[d->args + 1], v);
+        return tests_zero(c, v);
     };
     // A constant that hides the sign of a zero added to it or taken from it: +0, or one that no float mode
     // takes for a zero.
@@ -5221,8 +5226,7 @@ static void drop_unseen_zero_signs(IrModule* m) {
             if (seen && product && product->opcode == IR_OP_BINOP && product->sub == IR_FMUL) {
                 seen = 0;
                 for (u32 a = 0; a < 2; a++) {
-                    if (!tests_zero(tests_zero, resolve(m, args[0]),
-                                    resolve(m, m->operands[product->args + a])))
+                    if (!guards_factor(resolve(m, args[0]), resolve(m, m->operands[product->args + a])))
                         seen |= SEEN_FACTOR << a;
                 }
             }

@@ -268,18 +268,37 @@ void test_overlay() {
     auto sample = [&](u64 now) {
         return notice.update(shader_activity.active.load(), shader_activity.completed.load() - baseline, now);
     };
+    ShaderDemand program{}, pipeline{};
     {
-        ShaderCompileScope first;
+        PipelineDemandScope context(pipeline);
         {
-            ShaderCompileScope second;
+            ShaderCompileScope speculative;
+            CHECK(!sample(1010));
+        }
+        CHECK(!sample(1020));
+        program.request();
+        CHECK(!sample(1030)); // demand alone may still hit the cache
+        program.begin();
+        {
+            ShaderCompileScope promoted;
+            CHECK(sample(1050) && notice.active == 1);
+            pipeline.request();
+            pipeline.request(); // two draws need the same pipeline
             CHECK(sample(1100) && notice.active == 2);
         }
         CHECK(sample(1200) && notice.active == 1);
-        CHECK(sample(3000));
+        ShaderCompileScope cache_hit(false);
+        CHECK(sample(3000) && notice.active == 1);
     }
+    program.finish();
     CHECK(sample(4000) && notice.active == 0);
-    CHECK(notice.update(0, 2, 4749));
-    CHECK(!notice.update(0, 2, 4750));
+    CHECK(sample(4749));
+    CHECK(!sample(4750));
+    ShaderDemand background{};
+    background.begin();
+    background.finish();
+    background.request(); // a draw arriving after completion needs no compile
+    CHECK(!sample(4800));
     // Both starts and finishes fell between frames. A new burst extends the hold.
     CHECK(notice.update(0, 4, 6000) && notice.active == 0);
     CHECK(notice.update(0, 5, 6600));

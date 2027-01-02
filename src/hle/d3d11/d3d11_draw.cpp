@@ -617,6 +617,7 @@ static const Program* find_program(D3d11Shader* const* shaders) {
         D3D12_COMPUTE_PIPELINE_STATE_DESC d = {};
         d.pRootSignature = p->signature;
         d.CS = {cs->code, cs->size};
+        PipelineDemandScope demand;
         ShaderCompileScope compiling;
         HRESULT hr = gpu_device()->CreateComputePipelineState(&d, IID_PPV_ARGS(&p->compute));
         if (FAILED(hr))
@@ -793,6 +794,7 @@ static ID3D12PipelineState* make_pipeline(const D3d11DrawState* s, const Program
 #undef PART
     D3D12_PIPELINE_STATE_STREAM_DESC stream = {sizeof(d), &d};
     ID3D12PipelineState* pipeline = nullptr;
+    PipelineDemandScope demand;
     ShaderCompileScope compiling;
     HRESULT hr = gpu_device()->CreatePipelineState(&stream, IID_PPV_ARGS(&pipeline));
     if (FAILED(hr))

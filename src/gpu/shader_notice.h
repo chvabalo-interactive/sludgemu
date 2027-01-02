@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <mutex>
 
 #include "common/types.h"
 
@@ -10,22 +11,66 @@ struct ShaderActivity {
 };
 inline ShaderActivity shader_activity;
 
-struct ShaderCompileScope {
-    explicit ShaderCompileScope(bool compiling = true) : enabled(compiling) {
-        if (enabled)
+// Demand and a cache miss can arrive in either order. Serialize both with completion:
+// a draw can catch a background build just as the worker finishes it.
+struct ShaderDemand {
+    bool requested, compiling;
+
+    void request() {
+        std::lock_guard guard(lock);
+        if (!requested && compiling)
             shader_activity.active.fetch_add(1, std::memory_order_relaxed);
+        requested = true;
+    }
+
+    void begin() {
+        std::lock_guard guard(lock);
+        if (requested)
+            shader_activity.active.fetch_add(1, std::memory_order_relaxed);
+        compiling = true;
+    }
+
+    void finish() {
+        std::lock_guard guard(lock);
+        if (requested && compiling) {
+            shader_activity.completed.fetch_add(1, std::memory_order_relaxed);
+            shader_activity.active.fetch_sub(1, std::memory_order_release);
+        }
+        compiling = false;
+    }
+
+private:
+    inline static std::mutex lock;
+};
+
+// Driver callbacks know whether the cache hit; the caller owns the variant a draw can promote.
+struct PipelineDemandScope {
+    inline static thread_local ShaderDemand* current;
+    ShaderDemand* previous;
+    ShaderDemand live;
+
+    // D3D11 creates pipelines synchronously at the draw or dispatch.
+    PipelineDemandScope() : previous(current), live{true, false} { current = &live; }
+    explicit PipelineDemandScope(ShaderDemand& demand) : previous(current) { current = &demand; }
+    ~PipelineDemandScope() { current = previous; }
+    PipelineDemandScope(const PipelineDemandScope&) = delete;
+    PipelineDemandScope& operator=(const PipelineDemandScope&) = delete;
+};
+
+struct ShaderCompileScope {
+    explicit ShaderCompileScope(bool cold = true) : demand(cold ? PipelineDemandScope::current : nullptr) {
+        if (demand)
+            demand->begin();
     }
     ~ShaderCompileScope() {
-        if (!enabled)
-            return;
-        shader_activity.completed.fetch_add(1, std::memory_order_relaxed);
-        shader_activity.active.fetch_sub(1, std::memory_order_release);
+        if (demand)
+            demand->finish();
     }
     ShaderCompileScope(const ShaderCompileScope&) = delete;
     ShaderCompileScope& operator=(const ShaderCompileScope&) = delete;
 
 private:
-    const bool enabled;
+    ShaderDemand* demand;
 };
 
 // Presenter-owned. Start the hold when a completion is seen, not when the worker finished:

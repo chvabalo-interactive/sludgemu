@@ -17,6 +17,8 @@
 #include "common/types.h"
 #include "gpu/gpu.h"
 #include "gpu/shader_cache.h"
+#include "gpu/shader_notice.h"
+#include "gpu/shader_schedule.h"
 #include "shader/translate.h"
 
 enum ShaderProgramState : u32 {
@@ -40,7 +42,10 @@ struct ShaderProgram {
     SRWLOCK binary_lock; // binary.dxil: shared while pipeline creations read it, exclusive to let go or reload
     bool stored;         // binary is in the disk cache: dxil may be let go and reloaded
     bool dxil_interned;  // binary.dxil is heap memory owned by the DXIL intern table (never a pack pointer)
+    u64 dxil_hash;       // cached hash of interned binary.dxil (avoids rehashing on release)
+    ShaderDemand demand;
     volatile s64 last_use_ms; // last pipeline creation needing the DXIL (GetTickCount64)
+    volatile LONG64 requested_us; // first hurry() timestamp (QPC us) for shader_queue_wait stat
 
     // The translation inputs, kept until the program is built and kept in the code store
     // (gpu/code_store.h): `info` and `code` share one allocation from shader_binary_alloc and are freed
@@ -118,16 +123,19 @@ void shader_wait_end(ShaderWait* wait);
 
 // A pipeline that GPU work is held back for (a queue holds a deferred dispatch until the pipeline is
 // made, hle/d3d12/deferred_dispatch.h) stalls the title as a waiting thread does, a frame or two later:
-// until shader_hold_end, the workers schedule as if a title thread waited. Once per pipeline held for.
-void shader_hold_begin();
-void shader_hold_end();
-// Bound host-only stalls discounted by the virtual title clocks, even if a driver call never returns.
-#define STALL_NO_PROGRESS_FAILSAFE_US 180000000ull
+// until shader_hold_end, the workers schedule as if a title thread waited. Keyed by `id` (refcounted).
+void shader_hold_begin(const void* id);
+void shader_hold_end(const void* id);
 // Tracks urgent in-flight desktop PSO compiles and compile completion progress for scoped watchdog
 // mitigation (only active while a title thread or GPU queue is genuinely stalled on shader/PSO work).
-void shader_urgent_pso_begin();
-void shader_urgent_pso_end();
+void shader_urgent_pso_begin(const void* id);
+void shader_urgent_pso_end(const void* id);
 void shader_compile_progress();
+void shader_blocking_progress();
+// True whenever at least one title wait, GPU queue hold, or urgent PSO compile is active (even if the
+// watchdog mitigation failsafe has tripped). Use for throttling speculative background work.
+bool shader_stall_present();
+// True while a stall is active AND making progress (used to dilate virtual title clocks).
 bool shader_translation_stall_active();
 // Milliseconds until `deadline_us`, rounded up; 0 once it passed (or when it is 0).
 u32 shader_wait_ms_left(u64 deadline_us);
