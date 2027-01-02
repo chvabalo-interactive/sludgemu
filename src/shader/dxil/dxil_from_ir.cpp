@@ -599,7 +599,15 @@ static void lower_block(DxilLowering* l, const IrModule* ir, IrBlock b) {
             r = dxil_select(m, operand(l, a[0]), operand(l, a[1]), operand(l, a[2]));
             break;
         case IR_OP_CAST:
-            r = dxil_cast(m, k_casts[in.sub], lower_type(l, in.type), operand(l, a[0]));
+            if (in.sub == IR_TRUNC && in.type == IR_I1) {
+                // DXC lowers bool truncation as `(x & 1) != 0`; Microsoft WARP miscompiles raw
+                // `trunc iN %x to i1` as `icmp ne %x, 0`. Emit the canonical form.
+                DxilType st = lower_type(l, ir_type(ir, a[0]));
+                DxilValue bit = dxil_binop(m, DXIL_AND, operand(l, a[0]), dxil_const_int(m, st, 1), 0);
+                r = dxil_cmp(m, DXIL_ICMP_NE, bit, dxil_const_int(m, st, 0));
+            } else {
+                r = dxil_cast(m, k_casts[in.sub], lower_type(l, in.type), operand(l, a[0]));
+            }
             break;
         case IR_OP_EXTRACT:
             r = dxil_extract(m, operand(l, a[0]), in.aux);

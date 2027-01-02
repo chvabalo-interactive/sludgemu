@@ -10,6 +10,7 @@
 #include <windows.h>
 
 #include <d3d12.h>
+#include <dxgi1_4.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -25,6 +26,7 @@ struct CompactGpu {
     ID3D12GraphicsCommandList7* list;
     ID3D12Fence* fence;
     u64 fence_val;
+    bool software;
 };
 
 static void compact_release(IUnknown* obj) {
@@ -59,6 +61,18 @@ static bool compact_gpu_init(CompactGpu& g, const char** why) {
     if (!ok) {
         *why = "no D3D12 device with the debug layer";
         return false;
+    }
+    IDXGIFactory4* dxgi = nullptr;
+    if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&dxgi)))) {
+        IDXGIAdapter1* adapter = nullptr;
+        if (SUCCEEDED(dxgi->EnumAdapterByLuid(g.device->GetAdapterLuid(), IID_PPV_ARGS(&adapter)))) {
+            DXGI_ADAPTER_DESC1 desc = {};
+            if (SUCCEEDED(adapter->GetDesc1(&desc)))
+                g.software = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0 ||
+                             (desc.VendorId == 0x1414u && desc.DeviceId == 0x008cu);
+            adapter->Release();
+        }
+        dxgi->Release();
     }
     D3D12_FEATURE_DATA_D3D12_OPTIONS o = {};
     D3D12_FEATURE_DATA_D3D12_OPTIONS12 o12 = {};
@@ -323,7 +337,12 @@ static void run_compaction_case(CompactGpu& g, const char* label, DXGI_FORMAT fm
     D3D12_SUBRESOURCE_TILING tilings[16] = {};
     g.device->GetResourceTiling(tex, &total_tiles, &packed, &shape, &tiling_count, 0, tilings);
     u32 standard = packed.NumStandardMips < mips ? packed.NumStandardMips : mips;
-    CHECK(total_tiles > 0 && standard > 0 && standard < mips);
+    // Hardware tiled Tier 2 GPUs pack tail mips (`standard < mips`), while software WARP reports
+    // zero packed mips (`standard == mips`). Keep the hardware check strict.
+    if (g.software && packed.NumPackedMips == 0)
+        CHECK(total_tiles > 0 && standard > 0 && standard <= mips);
+    else
+        CHECK(total_tiles > 0 && standard > 0 && standard < mips);
 
     D3D12_HEAP_DESC hd = {};
     hd.SizeInBytes = (u64)total_tiles * 65536ull;

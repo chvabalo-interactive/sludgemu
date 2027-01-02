@@ -599,7 +599,9 @@ static bool build_big_cs(u32 steps, DxilBytes* out, double* build_ms) {
         }
         if (k % 16 == 15) {
             DxilBlock odd = dxil_block(m), even = dxil_block(m), merge = dxil_block(m);
-            DxilValue low = dxil_cast(m, DXIL_TRUNC, b.i1, v);
+            // DXC lowers bool truncation as `(v & 1) != 0`; Microsoft WARP miscompiles raw
+            // `trunc i32 to i1` as `icmp ne v, 0`. (DXIL_TRUNC itself is tested on i16/i32 above.)
+            DxilValue low = dxil_cmp(m, DXIL_ICMP_NE, dxil_binop(m, DXIL_AND, v, c32(b, 1)), c32(b, 0));
             dxil_cbr(m, low, odd, even);
             dxil_set_block(m, odd);
             DxilValue up = dxil_binop(m, DXIL_ADD, v, c32(b, 1));

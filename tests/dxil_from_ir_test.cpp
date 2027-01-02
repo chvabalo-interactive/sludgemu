@@ -947,6 +947,159 @@ static u32 precise_expected(u32 tid) {
     return (u32)((s32)rintf(m) + 100); // the C runtime rounds to nearest even
 }
 
+// Exhaustive GPU bit-exact test for compacted legacy multiply guards (`FMin(FAbs(a), FAbs(b)) == 0.0`)
+// across all 121 combinations of +/-0, +/-subnorm, +/-1, +/-Inf, +/-qNaN, +sNaN, and for canonical
+// `IR_TRUNC -> IR_I1` lowering (bit 0 only, not != 0).
+static void test_mul_legacy_and_trunc_gpu(Gpu* g, IDxcValidator* validator) {
+    static const u32 k_cases[11] = {
+        0x00000000u, // +0.0
+        0x80000000u, // -0.0
+        0x00000001u, // +min subnormal
+        0x80000001u, // -min subnormal
+        0x3F800000u, // +1.0
+        0xBF800000u, // -1.0
+        0x7F800000u, // +Inf
+        0xFF800000u, // -Inf
+        0x7FC00000u, // +qNaN
+        0xFFC00000u, // -qNaN
+        0x7F800001u, // +sNaN
+    };
+
+    // Part 1: mul_legacy compacted guard on all 121 pairs (two dispatches of 64 via cbuffer offset).
+    {
+        begin();
+        IrModule* m = g_ir;
+        DxilResource uav = raw_uav_u0();
+        DxilResource cb = {};
+        cb.resource_class = DXIL_CLASS_CBV;
+        cb.kind = DXIL_KIND_CBUFFER;
+        cb.space = 100;
+        cb.count = 1;
+        cb.size = 32;
+        DxilResource resources[2] = {uav, cb};
+        IrArray table = ir_array_constant(m, k_cases, 11);
+        IrVal out_h = binding_handle(uav);
+        IrVal cb_h = binding_handle(cb);
+        IrVal tid = thread_id_x();
+        IrVal row_args[2] = {cb_h, c32(0)};
+        IrVal base = ir_extract(m, op(DXOP_CBufferLoadLegacy, IR_I32, row_args, 2), 0);
+        IrVal pair = binop(IR_ADD, base, tid);
+        IrVal safe = ir_select(m, ir_icmp(m, IR_ICMP_ULT, pair, c32(121)), pair, c32(0));
+        IrVal ai = binop(IR_UDIV, safe, c32(11));
+        IrVal bi = binop(IR_UREM, safe, c32(11));
+        IrVal a = ir_cast(m, IR_BITCAST, IR_F32, ir_load(m, table, ai));
+        IrVal b = ir_cast(m, IR_BITCAST, IR_F32, ir_load(m, table, bi));
+        IrVal zero = ir_const_f32(m, 0);
+        IrVal guard = binop(IR_OR, ir_fcmp(m, IR_FCMP_OEQ, a, zero), ir_fcmp(m, IR_FCMP_OEQ, b, zero));
+        IrVal res = ir_select(m, guard, zero, binop(IR_FMUL, a, b));
+        store_dword(out_h, binop(IR_SHL, tid, c32(2)), ir_cast(m, IR_BITCAST, IR_I32, res));
+        ir_ret(m);
+        ir_optimize(m);
+        CHECK(!ir_error(m));
+        u32 n_fmin = 0, n_fabs = 0, n_fcmp = 0;
+        for (u32 blk = 0; blk < ir_block_count(m); blk++)
+            for (u32 i = 0; i < ir_inst_count(m, blk); i++) {
+                IrInstView in = ir_inst(m, blk, i);
+                if (in.opcode == IR_OP_DXOP && in.aux == DXOP_FMin)
+                    n_fmin++;
+                if (in.opcode == IR_OP_DXOP && in.aux == DXOP_FAbs)
+                    n_fabs++;
+                if (in.opcode == IR_OP_FCMP)
+                    n_fcmp++;
+            }
+        CHECK(n_fmin == 1 && n_fabs == 2 && n_fcmp == 1);
+
+        DxilShaderDesc d = compute_desc(DXIL_FLAG_RAW_STRUCTURED_BUFFERS, resources, 2);
+        DxilBytes code;
+        char error[256];
+        bool ok = dxil_from_ir(g_lowering, m, d, g && g->bypass ? DXIL_HASH_BYPASS : DXIL_HASH_RETAIL,
+                               &code, error, sizeof error);
+        CHECK(ok);
+        if (ok && validator)
+            CHECK(dxil_validate(validator, "mul_legacy matrix", code));
+        if (ok && g) {
+            u32 wrong = 0;
+            for (u32 base_idx = 0; base_idx < 121; base_idx += THREADS) {
+                u32 constants[8] = {base_idx};
+                u32 out[THREADS] = {};
+                bool ran = run_compute(*g, "mul_legacy matrix", code, BIND_ROOT_UAV_AND_CONSTANTS,
+                                       constants, out);
+                CHECK(ran);
+                for (u32 t = 0; ran && t < THREADS && base_idx + t < 121; t++) {
+                    u32 idx = base_idx + t;
+                    u32 ab = k_cases[idx / 11], bb = k_cases[idx % 11];
+                    u32 got = out[t];
+                    auto is_z = [](u32 u) { return (u & 0x7FFFFFFFu) == 0; };
+                    auto is_sub = [](u32 u) { return (u & 0x7F800000u) == 0 && (u & 0x007FFFFFu) != 0; };
+                    auto is_n = [](u32 u) { return (u & 0x7FFFFFFFu) > 0x7F800000u; };
+                    bool match = false;
+                    if (is_z(ab) || is_z(bb)) {
+                        match = (got == 0x00000000u); // exact +0.0 even against Inf/NaN/-0
+                    } else if (is_n(ab) || is_n(bb)) {
+                        // Under FTZ a subnormal flushes to zero, so legacy zero-wins forces +0.0.
+                        match = is_n(got) || ((is_sub(ab) || is_sub(bb)) && got == 0x00000000u);
+                    } else {
+                        f32 af, bf;
+                        memcpy(&af, &ab, 4);
+                        memcpy(&bf, &bb, 4);
+                        f32 prod = af * bf;
+                        u32 pb;
+                        memcpy(&pb, &prod, 4);
+                        if (is_sub(ab) || is_sub(bb))
+                            match = (got == pb) || (got == 0x00000000u); // denorm-preserve or FTZ zero-wins
+                        else
+                            match = (got == pb);
+                    }
+                    if (!match && wrong++ < 6)
+                        printf("FAIL dxil from ir: mul_legacy(0x%08x, 0x%08x) = 0x%08x\n", ab, bb, got);
+                }
+            }
+            CHECK(wrong == 0);
+        }
+        code.release();
+    }
+
+    // Part 2: IR_TRUNC -> IR_I1 must test bit 0 only (not `!= 0`).
+    {
+        begin();
+        IrModule* m = g_ir;
+        DxilResource uav = raw_uav_u0();
+        IrVal out_h = binding_handle(uav);
+        IrVal tid = thread_id_x();
+        IrVal hi = binop(IR_ADD, c32(0xFFFFFFE0u), binop(IR_SUB, tid, c32(32)));
+        IrVal v = ir_select(m, ir_icmp(m, IR_ICMP_UGE, tid, c32(32)), hi, tid);
+        IrVal bit0 = ir_cast(m, IR_TRUNC, IR_I1, v);
+        IrVal res = ir_select(m, bit0, c32(0x11111111u), c32(0x22222222u));
+        store_dword(out_h, binop(IR_SHL, tid, c32(2)), res);
+        ir_ret(m);
+        ir_optimize(m);
+        CHECK(!ir_error(m));
+        DxilShaderDesc d = compute_desc(DXIL_FLAG_RAW_STRUCTURED_BUFFERS, &uav, 1);
+        DxilBytes code;
+        char error[256];
+        bool ok = dxil_from_ir(g_lowering, m, d, g && g->bypass ? DXIL_HASH_BYPASS : DXIL_HASH_RETAIL,
+                               &code, error, sizeof error);
+        CHECK(ok);
+        if (ok && validator)
+            CHECK(dxil_validate(validator, "trunc i1", code));
+        if (ok && g) {
+            u32 out[THREADS] = {};
+            bool ran = run_compute(*g, "trunc i1", code, BIND_ROOT_UAV, nullptr, out);
+            CHECK(ran);
+            u32 wrong = 0;
+            for (u32 t = 0; ran && t < THREADS; t++) {
+                u32 v_exp = t >= 32 ? (0xFFFFFFE0u + (t - 32)) : t;
+                u32 exp = (v_exp & 1u) ? 0x11111111u : 0x22222222u;
+                if (out[t] != exp && wrong++ < 4)
+                    printf("FAIL dxil from ir: trunc i1(0x%08x) = 0x%08x, expected 0x%08x\n", v_exp, out[t],
+                           exp);
+            }
+            CHECK(wrong == 0);
+        }
+        code.release();
+    }
+}
+
 void test_dxil_from_ir() {
     g_ir = ir_create();
     g_lowering = dxil_lowering_create();
@@ -1062,6 +1215,7 @@ void test_dxil_from_ir() {
     }
 
     test_large(gpu ? &g : nullptr, validator);
+    test_mul_legacy_and_trunc_gpu(gpu ? &g : nullptr, validator);
     u32 flag_cases = test_implied_op_flags(validator);
     test_refusals();
     gpu_release(g);
