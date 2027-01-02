@@ -41,14 +41,23 @@ endif()
 # inlining at link time, in parallel and cached), full inlining (CMake's RelWithDebInfo default is
 # /Ob1) and one section per function and variable so the linker can drop unreferenced and fold
 # identical ones (/DEBUG turns that off unless asked for).
+option(SLUDGE_LTO "Enable ThinLTO in optimized builds" ON)
+option(SLUDGE_PGO "Enable profile-guided optimization" ON)
+set(SLUDGE_PGO_PROFILE "${CMAKE_SOURCE_DIR}/cmake/sludgemu.profdata" CACHE FILEPATH "PGO profile data file")
 set(SLUDGE_LTO_JOBS "" CACHE STRING "ThinLTO backend threads at link time (empty: one per physical core)")
-add_compile_options("$<$<NOT:$<CONFIG:Debug>>:-flto=thin;/Ob2;/Gy;/Gw>")
+if(SLUDGE_LTO)
+    add_compile_options("$<$<NOT:$<CONFIG:Debug>>:-flto=thin;/Ob2;/Gy;/Gw>")
+else()
+    add_compile_options("$<$<NOT:$<CONFIG:Debug>>:/Ob2;/Gy;/Gw>")
+endif()
 # /INCREMENTAL:NO: lld-link never links incrementally, and CMake's default /INCREMENTAL for
 # RelWithDebInfo only earns a warning next to /OPT:REF.
 add_link_options("$<$<NOT:$<CONFIG:Debug>>:/OPT:REF;/OPT:ICF;/INCREMENTAL:NO>")
-add_link_options("$<$<NOT:$<CONFIG:Debug>>:/lldltocache:${CMAKE_BINARY_DIR}/lto_cache>")
-if(SLUDGE_LTO_JOBS)
-    add_link_options("$<$<NOT:$<CONFIG:Debug>>:/opt:lldltojobs=${SLUDGE_LTO_JOBS}>")
+if(SLUDGE_LTO)
+    add_link_options("$<$<NOT:$<CONFIG:Debug>>:/lldltocache:${CMAKE_BINARY_DIR}/lto_cache>")
+    if(SLUDGE_LTO_JOBS)
+        add_link_options("$<$<NOT:$<CONFIG:Debug>>:/opt:lldltojobs=${SLUDGE_LTO_JOBS}>")
+    endif()
 endif()
 
 # Profile-guided optimization: cmake/sludgemu.profdata counts how often code ran while titles played, so
@@ -68,9 +77,8 @@ if(SLUDGE_RECORD_PROFILE)
     add_link_options("$<$<NOT:$<CONFIG:Debug>>:/libpath:${resource_dir}/lib/windows>")
     link_libraries("$<$<NOT:$<CONFIG:Debug>>:clang_rt.profile-x86_64.lib>")
     add_compile_definitions("$<$<NOT:$<CONFIG:Debug>>:SLUDGE_RECORD_PROFILE>")
-else()
-    set(profile "${CMAKE_SOURCE_DIR}/cmake/sludgemu.profdata")
-    add_compile_options("$<$<NOT:$<CONFIG:Debug>>:/clang:-fprofile-use=${profile}>")
+elseif(SLUDGE_PGO AND EXISTS "${SLUDGE_PGO_PROFILE}")
+    add_compile_options("$<$<NOT:$<CONFIG:Debug>>:/clang:-fprofile-use=${SLUDGE_PGO_PROFILE}>")
     # Changed functions going without is expected: no warning for each.
     add_compile_options("$<$<NOT:$<CONFIG:Debug>>:SHELL:-mllvm -no-pgo-warn-mismatch>")
 endif()
