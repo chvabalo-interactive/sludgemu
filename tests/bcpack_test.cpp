@@ -9,6 +9,9 @@
 #include "hle/dstorage/bcpack.h"
 #include "test.h"
 
+extern bool bcpack_decode_scalar(u32 bc_format, const void* src, u64 src_size, void* dst, u64 dst_size);
+extern bool bcpack_has_avx2_bmi2();
+
 // `size` bytes ending right at a no-access page, so any overrun faults.
 struct Guarded {
     u8* base;
@@ -116,8 +119,46 @@ static void test_bcpack_valid_golden() {
         CHECK(ok);
         u64 h = fnv1a_64(dst, dst_size);
         CHECK(h == k_golden[format - 1]);
+        // Cross-verify AVX2/BMI2 fast path matches portable scalar fallback byte-for-byte.
+        u8* dst_ref = (u8*)malloc(dst_size);
+        CHECK(dst_ref != nullptr);
+        if (dst_ref) {
+            memset(dst_ref, 0x33, dst_size);
+            bool ok_ref = bcpack_decode_scalar(format, src, src_size, dst_ref, dst_size);
+            CHECK(ok_ref == ok);
+            if (ok && ok_ref)
+                CHECK(memcmp(dst, dst_ref, dst_size) == 0);
+            free(dst_ref);
+        }
         free(src);
         free(dst);
+    }
+    // Boundary block counts (1, 63, 64, 65) cross-check across all formats.
+    for (u32 format = 1; format <= 7; format++) {
+        u64 block_size = (format == 1 || format == 4) ? 8 : 16;
+        const u64 block_counts[4] = {1ull, 63ull, 64ull, 65ull};
+        for (u32 bi = 0; bi < 4; bi++) {
+            u64 blocks = block_counts[bi];
+            u64 dst_size = blocks * block_size;
+            u64 src_size = (blocks + 4) * 64;
+            u8* src = (u8*)malloc(src_size);
+            u8* d_fast = (u8*)malloc(dst_size);
+            u8* d_ref = (u8*)malloc(dst_size);
+            CHECK(src && d_fast && d_ref);
+            if (src && d_fast && d_ref) {
+                fill_valid_stream(format, src, src_size, 0xDEADBEEF00000000ull + format * 131 + blocks);
+                memset(d_fast, 0xAA, dst_size);
+                memset(d_ref, 0x55, dst_size);
+                bool r1 = bcpack_decode(format, src, src_size, d_fast, dst_size);
+                bool r2 = bcpack_decode_scalar(format, src, src_size, d_ref, dst_size);
+                CHECK(r1 == r2);
+                if (r1 && r2)
+                    CHECK(memcmp(d_fast, d_ref, dst_size) == 0);
+            }
+            free(src);
+            free(d_fast);
+            free(d_ref);
+        }
     }
 }
 
@@ -182,7 +223,18 @@ void test_bcpack() {
             if (trial % 3 == 0 && src_size >= 2)
                 for (u64 i = 0; i < src_size; i += 64)
                     src.data[i] &= 0x1F;
-            bcpack_decode(format, src.data, src_size, dst.data, blocks * block_size);
+            bool ok_fast = bcpack_decode(format, src.data, src_size, dst.data, blocks * block_size);
+            if (trial < 60) {
+                u8* ref = (u8*)malloc(blocks * block_size);
+                CHECK(ref != nullptr);
+                if (ref) {
+                    bool ok_ref = bcpack_decode_scalar(format, src.data, src_size, ref, blocks * block_size);
+                    CHECK(ok_fast == ok_ref);
+                    if (ok_fast && ok_ref)
+                        CHECK(memcmp(dst.data, ref, blocks * block_size) == 0);
+                    free(ref);
+                }
+            }
             guarded_free(&src);
             guarded_free(&dst);
         }

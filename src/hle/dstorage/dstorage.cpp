@@ -21,6 +21,7 @@
 #include "gpu/pix_events.h"
 #include "core/memory.h"
 #include "core/vfs.h"
+#include "core/workload_budget.h"
 #include "gpu/gpu.h"
 #include "gpu/overlay_telemetry.h"
 #include "hle/d3d12/d3d12_objects.h"
@@ -229,22 +230,29 @@ static u64 console_options(u8 format) {
 
 #define DETAILED_REQUEST_LOGS 32
 
-static volatile long g_request_count = 0;
-static volatile long g_zlib_count = 0;
-static volatile long g_bcpack_count = 0;
-static volatile long g_swizzle_count = 0;
-static volatile long g_page_count = 0;
-static volatile long g_scattered_count = 0; // page requests through a staging buffer (see Scatter)
-static volatile s64 g_request_bytes = 0;
+struct alignas(64) AlignedCounter {
+    volatile long value;
+};
+struct alignas(64) AlignedCounter64 {
+    volatile s64 value;
+};
+
+static AlignedCounter g_request_count = {0};
+static AlignedCounter g_zlib_count = {0};
+static AlignedCounter g_bcpack_count = {0};
+static AlignedCounter g_swizzle_count = {0};
+static AlignedCounter g_page_count = {0};
+static AlignedCounter g_scattered_count = {0}; // page requests through a staging buffer (see Scatter)
+static AlignedCounter64 g_request_bytes = {0};
 
 void dstorage_overlay_stats(OverlayStreamStats* out) {
-    out->requests = (u64)g_request_count;
-    out->bytes = (u64)g_request_bytes;
-    out->zlib = (u64)g_zlib_count;
-    out->bcpack = (u64)g_bcpack_count;
-    out->swizzle = (u64)g_swizzle_count;
-    out->pages = (u64)g_page_count;
-    out->scattered = (u64)g_scattered_count;
+    out->requests = (u64)g_request_count.value;
+    out->bytes = (u64)g_request_bytes.value;
+    out->zlib = (u64)g_zlib_count.value;
+    out->bcpack = (u64)g_bcpack_count.value;
+    out->swizzle = (u64)g_swizzle_count.value;
+    out->pages = (u64)g_page_count.value;
+    out->scattered = (u64)g_scattered_count.value;
 }
 
 // What titles get from GetStats. Work in progress, and what only the console's storage stack has (virtual
@@ -267,16 +275,16 @@ static void count_close(u32* current) {
 }
 
 static void count_request(const ConsoleRequest& r) {
-    long n = InterlockedIncrement(&g_request_count);
-    InterlockedAdd64(&g_request_bytes, r.destination_size);
+    long n = InterlockedIncrement(&g_request_count.value);
+    InterlockedAdd64(&g_request_bytes.value, r.destination_size);
     if (r.options & OPT_ZLIB)
-        InterlockedIncrement(&g_zlib_count);
+        InterlockedIncrement(&g_zlib_count.value);
     if ((r.options >> OPT_BCPACK_SHIFT) & OPT_BCPACK_MASK)
-        InterlockedIncrement(&g_bcpack_count);
+        InterlockedIncrement(&g_bcpack_count.value);
     if ((r.options >> OPT_SWIZZLE_SHIFT) & OPT_SWIZZLE_MASK)
-        InterlockedIncrement(&g_swizzle_count);
+        InterlockedIncrement(&g_swizzle_count.value);
     if (r.options & (OPT_DESTINATION_PAGES | OPT_SOURCE_PAGES))
-        InterlockedIncrement(&g_page_count);
+        InterlockedIncrement(&g_page_count.value);
 
     if (n <= DETAILED_REQUEST_LOGS) {
         LOG_I(
@@ -291,8 +299,8 @@ static void count_request(const ConsoleRequest& r) {
         LOG_I(
             "dstorage",
             "%ld requests (%lld MiB): zlib %ld, bcpack %ld, swizzle %ld, physical pages %ld (%ld scattered)",
-            n, g_request_bytes >> 20, g_zlib_count, g_bcpack_count, g_swizzle_count, g_page_count,
-            g_scattered_count);
+            n, g_request_bytes.value >> 20, g_zlib_count.value, g_bcpack_count.value, g_swizzle_count.value,
+            g_page_count.value, g_scattered_count.value);
     }
 }
 
@@ -340,46 +348,71 @@ struct Scatter {
 // taking memory from Windows for each costs a page fault per page and, when it goes back, a flush of every
 // core's address translations. So buffers up to a slot's size come from a block that stays, lowest slot
 // first, so few of its pages are ever touched.
-#define STAGING_SLOT_SIZE KiB(256)
-#define STAGING_SLOTS     64u
+// Tiered lock-free staging pools (lazy-committed on first use per tier):
+// Tier 0: 64 x 256 KiB (16 MiB), Tier 1: 16 x 1 MiB (16 MiB), Tier 2: 4 x 4 MiB (16 MiB).
+// Avoids VirtualAlloc/VirtualFree page faults and TLB shootdowns across typical texture sizes.
+struct StagingTier {
+    u64 slot_size;
+    u32 slots;
+    u8* volatile block;
+    volatile LONG64 used; // bit per slot (slots <= 64)
+};
 
-static u8* volatile g_staging_block;
-static volatile LONG64 g_staging_used; // bit per slot
+static StagingTier g_staging_tiers[3] = {
+    {KiB(256), 64u, nullptr, 0},
+    {MiB(1), 16u, nullptr, 0},
+    {MiB(4), 4u, nullptr, 0},
+};
 
 static u8* staging_alloc(u64 size) {
-    u8* block = g_staging_block;
-    if (!block && size <= STAGING_SLOT_SIZE) {
-        block = (u8*)VirtualAlloc(nullptr, STAGING_SLOT_SIZE * STAGING_SLOTS, MEM_RESERVE | MEM_COMMIT,
-                                  PAGE_READWRITE);
-        if (block) {
-            u8* first =
-                (u8*)InterlockedCompareExchangePointer((void* volatile*)&g_staging_block, block, nullptr);
-            if (first) {
-                VirtualFree(block, 0, MEM_RELEASE);
-                block = first;
+    for (u32 t = 0; t < ARRAY_COUNT(g_staging_tiers); t++) {
+        StagingTier& tier = g_staging_tiers[t];
+        if (size > tier.slot_size)
+            continue;
+        u8* block = tier.block;
+        if (!block) {
+            block = (u8*)VirtualAlloc(nullptr, tier.slot_size * tier.slots, MEM_RESERVE | MEM_COMMIT,
+                                      PAGE_READWRITE);
+            if (block) {
+                u8* first =
+                    (u8*)InterlockedCompareExchangePointer((void* volatile*)&tier.block, block, nullptr);
+                if (first) {
+                    VirtualFree(block, 0, MEM_RELEASE);
+                    block = first;
+                }
             }
         }
-    }
-    if (block && size <= STAGING_SLOT_SIZE) {
-        u64 used = (u64)g_staging_used;
-        unsigned long slot;
-        while (_BitScanForward64(&slot, ~used)) {
-            u64 seen = (u64)InterlockedCompareExchange64(&g_staging_used, (LONG64)(used | 1ull << slot),
-                                                         (LONG64)used);
-            if (seen == used)
-                return block + slot * STAGING_SLOT_SIZE;
-            used = seen;
+        if (block) {
+            const u64 full = tier.slots == 64u ? ~0ull : ((1ull << tier.slots) - 1ull);
+            u64 used = (u64)tier.used;
+            unsigned long slot;
+            while (_BitScanForward64(&slot, (~used) & full)) {
+                u64 seen = (u64)InterlockedCompareExchange64(&tier.used, (LONG64)(used | (1ull << slot)),
+                                                             (LONG64)used);
+                if (seen == used)
+                    return block + slot * tier.slot_size;
+                used = seen;
+            }
         }
     }
     return (u8*)VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 }
 
 static void staging_free(u8* buffer) {
-    u64 offset = (u64)buffer - (u64)g_staging_block;
-    if (g_staging_block && offset < STAGING_SLOT_SIZE * STAGING_SLOTS)
-        InterlockedAnd64(&g_staging_used, ~(LONG64)(1ull << (offset / STAGING_SLOT_SIZE)));
-    else
-        VirtualFree(buffer, 0, MEM_RELEASE);
+    if (!buffer)
+        return;
+    for (u32 t = 0; t < ARRAY_COUNT(g_staging_tiers); t++) {
+        StagingTier& tier = g_staging_tiers[t];
+        u8* block = tier.block;
+        if (!block)
+            continue;
+        u64 offset = (u64)buffer - (u64)block;
+        if (offset < tier.slot_size * tier.slots) {
+            InterlockedAnd64(&tier.used, ~(LONG64)(1ull << (offset / tier.slot_size)));
+            return;
+        }
+    }
+    VirtualFree(buffer, 0, MEM_RELEASE);
 }
 
 static void scatter_free(const Scatter& s) {
@@ -398,12 +431,31 @@ static bool device_fence_is_done(void* ctx, u64 token) {
     return completed != UINT64_MAX && completed >= token;
 }
 
+// Hash-indexed table for single-part scatter requests (key_size == 1) plus a small fallback vector
+// for multi-part large requests (key_size > 1). Avoids O(N) scan and per-insert fence polling.
+#define SCATTER_TOMBSTONE ((const u8*)(uintptr_t)1)
+
 static struct {
-    Scatter* items;
+    // Single-part open-addressing table (key == nullptr: empty, SCATTER_TOMBSTONE: deleted)
+    Scatter* slots;
+    u32 cap;
     u32 count;
-    u32 capacity;
+    u32 used;
+    // Multi-part large-request vector
+    Scatter* multi;
+    u32 multi_count;
+    u32 multi_cap;
+    u32 inserts_since_gc;
+    volatile LONG active_total;
     SRWLOCK lock;
-} g_scatter = {nullptr, 0, 0, SRWLOCK_INIT};
+} g_scatter = {nullptr, 0, 0, 0, nullptr, 0, 0, 0, 0, SRWLOCK_INIT};
+
+static inline u32 scatter_hash(const void* key) {
+    u64 x = (u64)(uintptr_t)key;
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdull;
+    return (u32)(x ^ (x >> 33));
+}
 
 // Copies between a buffer and [offset, offset + size) of the pages; false if a page isn't a frame.
 static bool copy_pages(const ULONG_PTR* pages, u16 offset, u32 size, u8* buffer, bool to_pages) {
@@ -426,45 +478,124 @@ static bool copy_pages(const ULONG_PTR* pages, u16 offset, u32 size, u8* buffer,
     return true;
 }
 
-static void scatter_add(const Scatter& s) {
-    if (s.fence)
-        s.fence->AddRef();
-    InterlockedIncrement(&g_scattered_count);
-    AcquireSRWLockExclusive(&g_scatter.lock);
-    for (u32 i = 0; i < g_scatter.count;) {
-        const Scatter& old = g_scatter.items[i];
+static void scatter_gc_locked() {
+    for (u32 i = 0; i < g_scatter.cap; i++) {
+        Scatter& old = g_scatter.slots[i];
+        if (old.key && old.key != SCATTER_TOMBSTONE && old.fence &&
+            device_fence_is_done(old.fence, old.fence_value)) {
+            scatter_free(old);
+            old.key = SCATTER_TOMBSTONE;
+            g_scatter.count--;
+            InterlockedDecrement(&g_scatter.active_total);
+        }
+    }
+    for (u32 i = 0; i < g_scatter.multi_count;) {
+        const Scatter& old = g_scatter.multi[i];
         if (old.fence && device_fence_is_done(old.fence, old.fence_value)) {
             scatter_free(old);
-            g_scatter.items[i] = g_scatter.items[--g_scatter.count];
+            g_scatter.multi[i] = g_scatter.multi[--g_scatter.multi_count];
+            InterlockedDecrement(&g_scatter.active_total);
         } else {
             i++;
         }
     }
-    if (g_scatter.count == g_scatter.capacity) {
-        u32 capacity = g_scatter.capacity ? g_scatter.capacity * 2 : 64;
-        Scatter* grown = (Scatter*)realloc(g_scatter.items, capacity * sizeof(Scatter));
-        if (!grown)
-            FATAL("out of memory for scattered requests");
-        g_scatter.items = grown;
-        g_scatter.capacity = capacity;
+}
+
+static void scatter_rehash_locked(u32 new_cap) {
+    Scatter* grown = (Scatter*)calloc(new_cap, sizeof(Scatter));
+    if (!grown)
+        FATAL("out of memory for scattered requests");
+    u32 mask = new_cap - 1;
+    for (u32 i = 0; i < g_scatter.cap; i++) {
+        const Scatter& e = g_scatter.slots[i];
+        if (!e.key || e.key == SCATTER_TOMBSTONE)
+            continue;
+        u32 h = scatter_hash(e.key) & mask;
+        while (grown[h].key)
+            h = (h + 1) & mask;
+        grown[h] = e;
     }
-    g_scatter.items[g_scatter.count++] = s;
+    free(g_scatter.slots);
+    g_scatter.slots = grown;
+    g_scatter.cap = new_cap;
+    g_scatter.used = g_scatter.count;
+}
+
+static void scatter_add(const Scatter& s) {
+    if (s.fence)
+        s.fence->AddRef();
+    InterlockedIncrement(&g_scattered_count.value);
+    AcquireSRWLockExclusive(&g_scatter.lock);
+    // Amortized cleanup: poll fences periodically instead of on every insert.
+    if (++g_scatter.inserts_since_gc >= 32 || g_scatter.count >= 256 || g_scatter.multi_count >= 8) {
+        g_scatter.inserts_since_gc = 0;
+        scatter_gc_locked();
+    }
+    if (s.key_size == 1) {
+        if (!g_scatter.cap || (g_scatter.used + 1) * 2 > g_scatter.cap) {
+            u32 target = g_scatter.cap ? g_scatter.cap : 128u;
+            if ((g_scatter.count + 1) * 2 > target)
+                target *= 2u;
+            scatter_rehash_locked(target);
+        }
+        u32 mask = g_scatter.cap - 1;
+        u32 h = scatter_hash(s.key) & mask;
+        while (g_scatter.slots[h].key && g_scatter.slots[h].key != SCATTER_TOMBSTONE)
+            h = (h + 1) & mask;
+        if (!g_scatter.slots[h].key)
+            g_scatter.used++;
+        g_scatter.slots[h] = s;
+        g_scatter.count++;
+    } else {
+        if (g_scatter.multi_count == g_scatter.multi_cap) {
+            u32 capacity = g_scatter.multi_cap ? g_scatter.multi_cap * 2 : 16;
+            Scatter* grown = (Scatter*)realloc(g_scatter.multi, capacity * sizeof(Scatter));
+            if (!grown)
+                FATAL("out of memory for scattered requests");
+            g_scatter.multi = grown;
+            g_scatter.multi_cap = capacity;
+        }
+        g_scatter.multi[g_scatter.multi_count++] = s;
+    }
+    InterlockedIncrement(&g_scatter.active_total);
     ReleaseSRWLockExclusive(&g_scatter.lock);
 }
 
-// The scattered request that the desktop one writing `key` is (a part of), removed from the list; false if
-// there is none, or other parts are still to come.
+// The scattered request that the desktop one writing `key` is (a part of), removed from the table;
+// false if there is none, or other parts are still to come.
 static bool scatter_take(const void* key, Scatter* out) {
+    if (!g_scatter.active_total)
+        return false;
     bool found = false;
     AcquireSRWLockExclusive(&g_scatter.lock);
-    for (u32 i = 0; i < g_scatter.count && !found; i++) {
-        if ((u64)key - (u64)g_scatter.items[i].key >= g_scatter.items[i].key_size)
+    if (g_scatter.count && g_scatter.cap) {
+        u32 mask = g_scatter.cap - 1;
+        u32 h = scatter_hash(key) & mask;
+        while (g_scatter.slots[h].key) {
+            if (g_scatter.slots[h].key == key) {
+                if (--g_scatter.slots[h].parts == 0) {
+                    *out = g_scatter.slots[h];
+                    g_scatter.slots[h].key = SCATTER_TOMBSTONE;
+                    g_scatter.count--;
+                    InterlockedDecrement(&g_scatter.active_total);
+                    found = true;
+                }
+                ReleaseSRWLockExclusive(&g_scatter.lock);
+                return found;
+            }
+            h = (h + 1) & mask;
+        }
+    }
+    for (u32 i = 0; i < g_scatter.multi_count; i++) {
+        if ((u64)key - (u64)g_scatter.multi[i].key >= g_scatter.multi[i].key_size)
             continue;
-        if (--g_scatter.items[i].parts)
+        if (--g_scatter.multi[i].parts)
             break;
-        *out = g_scatter.items[i];
-        g_scatter.items[i] = g_scatter.items[--g_scatter.count];
+        *out = g_scatter.multi[i];
+        g_scatter.multi[i] = g_scatter.multi[--g_scatter.multi_count];
+        InterlockedDecrement(&g_scatter.active_total);
         found = true;
+        break;
     }
     ReleaseSRWLockExclusive(&g_scatter.lock);
     return found;
@@ -1348,12 +1479,14 @@ static HRESULT inflate(libdeflate_decompressor* d, const void* src, u64 src_size
 static u8* scratch_room(Scratch* s, u64 size) {
     if (size <= s->size)
         return s->data;
-    u8* grown = (u8*)realloc(s->data, size);
-    if (!grown)
+    // Scratch buffers are always overwritten from byte 0: allocate without copying stale bytes.
+    u8* fresh = (u8*)malloc(size);
+    if (!fresh)
         return nullptr;
-    s->data = grown;
+    free(s->data);
+    s->data = fresh;
     s->size = size;
-    return grown;
+    return fresh;
 }
 
 // BCPack data inflated first: the request doesn't carry its size here, but packed data is no larger
@@ -1420,12 +1553,46 @@ static HRESULT decode_format(Decoder* d, const DSTORAGE_CUSTOM_DECOMPRESSION_REQ
     return S_OK;
 }
 
-// Decodes a request; a scattered one is spread over its pages, before the request completes.
+// Decodes a request; single-part scattered requests bypass intermediate staging writes for
+// raw copies and swizzled outputs (verified safe with desktop DirectStorage 1.3).
 static HRESULT decode(Decoder* d, const DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST& req) {
     SLUDGE_PIX_CPU("Streaming/DirectStorage decode and scatter");
-    HRESULT hr = decode_format(d, req);
     Scatter s;
-    if (!scatter_take(req.DstBuffer, &s))
+    bool has_scatter = scatter_take(req.DstBuffer, &s);
+    if (has_scatter && s.pages && !s.source) {
+        u8 format = (u8)req.CompressionFormat;
+        if (format == FORMAT_UNSUPPORTED) {
+            scatter_free(s);
+            return E_NOTIMPL;
+        }
+        HRESULT hr = S_OK;
+        if (format == FORMAT_COPY) {
+            if (req.SrcSize != req.DstSize)
+                hr = E_INVALIDARG;
+            else if (!copy_pages(s.pages, s.page_offset, s.size, (u8*)req.SrcBuffer, true))
+                hr = E_INVALIDARG;
+            scatter_free(s);
+            return hr;
+        }
+        if (u32 swizzle = (format & FORMAT_SWIZZLE_MASK) >> FORMAT_SWIZZLE_SHIFT) {
+            DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST plain = req;
+            plain.CompressionFormat = (DSTORAGE_COMPRESSION_FORMAT)(format & ~FORMAT_SWIZZLE_MASK);
+            plain.DstBuffer = scratch_room(&d->unswizzled, req.DstSize);
+            if (!plain.DstBuffer) {
+                scatter_free(s);
+                return E_OUTOFMEMORY;
+            }
+            hr = decode_format(d, plain);
+            if (SUCCEEDED(hr) &&
+                !dstorage_swizzle_to_pages(swizzle, plain.DstBuffer, s.pages, s.page_offset, req.DstSize,
+                                           mem_physical_ptr))
+                hr = E_INVALIDARG;
+            scatter_free(s);
+            return hr;
+        }
+    }
+    HRESULT hr = decode_format(d, req);
+    if (!has_scatter)
         return hr;
     if (s.source) { // a large request's last part
         DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST whole = req;
@@ -1448,37 +1615,51 @@ static HRESULT decode(Decoder* d, const DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST& r
 static struct {
     SRWLOCK lock;
     CONDITION_VARIABLE ready;
-    DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST requests[8];
-    UINT32 width, next, count;
+    DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST requests[12];
+    UINT32 width, lp, next, count;
     bool fetching;
 } g_decode = {SRWLOCK_INIT, CONDITION_VARIABLE_INIT};
 
+static void wake_dstorage() {
+    WakeAllConditionVariable(&g_decode.ready);
+}
+
 static DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST take_request(HANDLE event) {
     AcquireSRWLockExclusive(&g_decode.lock);
-    while (g_decode.next == g_decode.count) {
-        if (g_decode.fetching) {
-            SleepConditionVariableSRW(&g_decode.ready, &g_decode.lock, INFINITE, 0);
+    for (;;) {
+        u32 cap = workload_budget_dstorage_cap(g_decode.lp, workload_active(WORKLOAD_URGENT_COMPILE));
+        if (workload_active(WORKLOAD_DSTORAGE) >= cap) {
+            SleepConditionVariableSRW(&g_decode.ready, &g_decode.lock, 25, 0);
             continue;
         }
-        g_decode.fetching = true;
-        ReleaseSRWLockExclusive(&g_decode.lock);
-        UINT32 count = 0;
-        do {
-            HRESULT hr = g_decompression_queue->GetRequests(g_decode.width, g_decode.requests, &count);
-            if (FAILED(hr))
-                FATAL("cannot fetch DirectStorage requests (0x%08lx)", (unsigned long)hr);
-            if (!count && WaitForSingleObject(event, INFINITE) != WAIT_OBJECT_0)
-                FATAL("cannot wait for DirectStorage requests (%lu)", GetLastError());
-        } while (!count);
-        AcquireSRWLockExclusive(&g_decode.lock);
-        g_decode.fetching = false;
-        g_decode.next = 0;
-        g_decode.count = count;
-        // We take one. Wake peers for the rest and one to watch for the next arrival.
-        for (UINT32 i = 0; i < count; i++)
-            WakeConditionVariable(&g_decode.ready);
+        if (g_decode.next == g_decode.count) {
+            if (g_decode.fetching) {
+                SleepConditionVariableSRW(&g_decode.ready, &g_decode.lock, INFINITE, 0);
+                continue;
+            }
+            g_decode.fetching = true;
+            ReleaseSRWLockExclusive(&g_decode.lock);
+            UINT32 count = 0;
+            do {
+                HRESULT hr = g_decompression_queue->GetRequests(g_decode.width, g_decode.requests, &count);
+                if (FAILED(hr))
+                    FATAL("cannot fetch DirectStorage requests (0x%08lx)", (unsigned long)hr);
+                if (!count && WaitForSingleObject(event, INFINITE) != WAIT_OBJECT_0)
+                    FATAL("cannot wait for DirectStorage requests (%lu)", GetLastError());
+            } while (!count);
+            AcquireSRWLockExclusive(&g_decode.lock);
+            g_decode.fetching = false;
+            g_decode.next = 0;
+            g_decode.count = count;
+            // We take one. Wake peers for the rest and one to watch for the next arrival.
+            for (UINT32 i = 0; i < count; i++)
+                WakeConditionVariable(&g_decode.ready);
+            continue;
+        }
+        break;
     }
     auto request = g_decode.requests[g_decode.next++];
+    workload_enter(WORKLOAD_DSTORAGE);
     ReleaseSRWLockExclusive(&g_decode.lock);
     return request;
 }
@@ -1493,6 +1674,8 @@ static DWORD WINAPI decoder_thread(void*) {
         DSTORAGE_CUSTOM_DECOMPRESSION_RESULT result = {};
         result.Id = request.Id;
         result.Result = decode(&decoder, request);
+        workload_leave(WORKLOAD_DSTORAGE);
+        WakeConditionVariable(&g_decode.ready);
         if (FAILED(result.Result))
             InterlockedIncrement(&g_stats.decompression_errors);
         HRESULT hr = g_decompression_queue->SetRequestResults(1, &result);
@@ -1605,6 +1788,7 @@ static ConsoleFactory g_factory;
 static BOOL CALLBACK init_desktop(PINIT_ONCE, void*, void**) {
     DSTORAGE_CONFIGURATION config = {};
     config.DisableTelemetry = TRUE;
+    config.DisableGpuDecompression = TRUE; // queues pass Device = nullptr (memory destinations only)
     config.NumBuiltInCpuDecompressionThreads = DSTORAGE_DISABLE_BUILTIN_CPU_DECOMPRESSION; // no GDeflate data
     HRESULT hr = DStorageSetConfiguration(&config);
     if (SUCCEEDED(hr))
@@ -1616,14 +1800,15 @@ static BOOL CALLBACK init_desktop(PINIT_ONCE, void*, void**) {
         return FALSE;
     }
 
-    // Keep the existing per-host ceiling on inflaters and retained scratch. Only workers
-    // with requests run, at normal priority: the title may be waiting on their results.
-    u32 threads = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) / 4;
-    if (threads < 2)
-        threads = 2;
+    // Scale decoders up to LP/2 (clamped [2, 12]) when idle; cooperative workload_budget
+    // throttles back to LP/4 while urgent PSO compiles are active.
+    u32 lp = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    u32 threads = workload_budget_dstorage_max_threads(lp);
     if (threads > ARRAY_COUNT(g_decode.requests))
         threads = ARRAY_COUNT(g_decode.requests);
+    g_decode.lp = lp;
     g_decode.width = threads;
+    workload_set_dstorage_wake(wake_dstorage);
     for (u32 i = 0; i < threads; i++) {
         HANDLE t = CreateThread(nullptr, 0, decoder_thread, nullptr, 0, nullptr);
         if (!t)

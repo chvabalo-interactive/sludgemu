@@ -11,3 +11,8 @@
 // mode: 1-4, the console's swizzle modes. size: must be a multiple of the mode's group size.
 // The buffers must not overlap. Returns false for invalid arguments.
 bool dstorage_swizzle(u32 mode, const void* src, void* dst, u64 size);
+
+// Swizzles directly into scattered 64 KiB physical pages (single pass, no intermediate staging copy).
+// `page_ptr(page_id)` maps a page array entry to its host virtual address (or nullptr on invalid page).
+bool dstorage_swizzle_to_pages(u32 mode, const void* src, const u64* pages, u16 page_offset, u64 size,
+                               u8* (*page_ptr)(u64 page_id));
