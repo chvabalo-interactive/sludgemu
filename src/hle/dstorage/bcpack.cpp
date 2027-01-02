@@ -394,6 +394,17 @@ static inline bool lane_take_header_byte(SymbolReader* r, u32 idx) {
     return true;
 }
 
+static inline u32 popcnt32(u32 v) {
+#if defined(__POPCNT__) || defined(__AVX2__)
+    return __popcnt(v);
+#else
+    v -= (v >> 1) & 0x55555555u;
+    v = (v & 0x33333333u) + ((v >> 2) & 0x33333333u);
+    v = (v + (v >> 4)) & 0x0F0F0F0Fu;
+    return (v * 0x01010101u) >> 24;
+#endif
+}
+
 static inline void decode_lane_symbol(SymbolReader* r, u32 idx, u32 x, u32* io_owing) {
     u32 bit = 1u << idx;
     u32 syms_left = r->syms_left[idx] - 1u;
@@ -454,7 +465,7 @@ static bool read_records_loop(SymbolReader* r, u8* records, u64 first, u64 end, 
         u32 used = 0;
         if constexpr (!k_near_end) {
             // Fast path: all wanting lanes owe symbols and fit inside the 8-byte round budget.
-            if (__popcnt(w) <= k_round_bytes && (w & ~owing_mask) == 0u) {
+            if (popcnt32(w) <= k_round_bytes && (w & ~owing_mask) == 0u) {
                 while (w) {
                     unsigned long idx;
                     _BitScanForward(&idx, w);

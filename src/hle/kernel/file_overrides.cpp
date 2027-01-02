@@ -242,21 +242,31 @@ static HMODULE ucrt_module() {
     void* m = g_ucrt_mod;
     if (!m) {
         HMODULE h = GetModuleHandleW(L"ucrtbase.dll");
-        m = h ? (void*)h : k_missing_fn;
+        if (!h)
+            return nullptr; // do not cache negative result before ucrtbase loads
+        m = (void*)h;
         InterlockedCompareExchangePointer(&g_ucrt_mod, m, nullptr);
     }
-    return m == k_missing_fn ? nullptr : (HMODULE)m;
+    return (HMODULE)m;
 }
 
 static void* ucrt_cached(void* volatile* slot, const char* name) {
     void* p = *slot;
     if (!p) {
         HMODULE ucrt = ucrt_module();
-        void* fn = ucrt ? (void*)GetProcAddress(ucrt, name) : nullptr;
+        if (!ucrt)
+            return nullptr;
+        void* fn = (void*)GetProcAddress(ucrt, name);
         p = fn ? fn : k_missing_fn;
         InterlockedCompareExchangePointer(slot, p, nullptr);
     }
     return p == k_missing_fn ? nullptr : p;
+}
+
+static int* ucrt_errno() {
+    static void* volatile s_errno = nullptr;
+    auto fn = (int*(__cdecl*)())ucrt_cached(&s_errno, "_errno");
+    return fn ? fn() : nullptr;
 }
 
 #define UCRT_FN(name)                                                                                        \
@@ -270,7 +280,8 @@ static FILE* __cdecl hk_wfsopen(const wchar_t* path, const wchar_t* mode, int sh
     wchar_t buf[PATH_CAP];
     const wchar_t* p = host_path(path, buf);
     if (wcspbrk(mode, L"wa+") && refuse_package_write(p)) {
-        *((int*(__cdecl*)())UCRT_FN("_errno"))() = EROFS;
+        if (int* e = ucrt_errno())
+            *e = EROFS;
         return nullptr;
     }
     FILE* f = ((Fn)UCRT_FN("_wfsopen"))(p, mode, share);
@@ -283,7 +294,8 @@ static FILE* __cdecl hk_wfopen(const wchar_t* path, const wchar_t* mode) {
     wchar_t buf[PATH_CAP];
     const wchar_t* p = host_path(path, buf);
     if (wcspbrk(mode, L"wa+") && refuse_package_write(p)) {
-        *((int*(__cdecl*)())UCRT_FN("_errno"))() = EROFS;
+        if (int* e = ucrt_errno())
+            *e = EROFS;
         return nullptr;
     }
     FILE* f = ((Fn)UCRT_FN("_wfopen"))(p, mode);
@@ -370,7 +382,8 @@ static int __cdecl hk_wchmod(const wchar_t* path, int mode) {
     wchar_t buf[PATH_CAP];
     const wchar_t* p = host_path(path, buf);
     if (refuse_package_write(p)) {
-        *((int*(__cdecl*)())UCRT_FN("_errno"))() = EROFS;
+        if (int* e = ucrt_errno())
+            *e = EROFS;
         return -1;
     }
     return ((Fn)UCRT_FN("_wchmod"))(p, mode);
@@ -381,7 +394,8 @@ static int __cdecl hk_wutime64(const wchar_t* path, struct __utimbuf64* times) {
     wchar_t buf[PATH_CAP];
     const wchar_t* p = host_path(path, buf);
     if (refuse_package_write(p)) {
-        *((int*(__cdecl*)())UCRT_FN("_errno"))() = EROFS;
+        if (int* e = ucrt_errno())
+            *e = EROFS;
         return -1;
     }
     return ((Fn)UCRT_FN("_wutime64"))(p, times);
@@ -414,7 +428,8 @@ static int __cdecl hk_remove(const char* path) {
     widen_path(wide, path);
     const wchar_t* p = host_path(wide, buf);
     if (refuse_package_write(p)) {
-        *((int*(__cdecl*)())UCRT_FN("_errno"))() = EROFS;
+        if (int* e = ucrt_errno())
+            *e = EROFS;
         return -1;
     }
     return ((Fn)UCRT_FN("_wremove"))(p);
@@ -442,7 +457,8 @@ static int __cdecl hk_wrename(const wchar_t* from, const wchar_t* to) {
     const wchar_t* p_from = host_path(from, from_buf);
     const wchar_t* p_to = host_path(to, to_buf);
     if (refuse_package_write(p_from) || refuse_package_write(p_to)) {
-        *((int*(__cdecl*)())UCRT_FN("_errno"))() = EROFS;
+        if (int* e = ucrt_errno())
+            *e = EROFS;
         return -1;
     }
     return ((Fn)UCRT_FN("_wrename"))(p_from, p_to);
@@ -613,7 +629,10 @@ static void bounce_free(BounceBuf b) {
 static BOOL WINAPI hk_ReadFile(HANDLE file, LPVOID buffer, DWORD size, LPDWORD read,
                                LPOVERLAPPED overlapped) {
     // Fast bypass for untracked host buffers and zero-byte reads: skip NtQueryInformationFile entirely.
-    if (!size || !mem_is_tracked(buffer)) {
+    // Check both start and end addresses (with wraparound guard) so buffers starting just below tracked
+    // memory don't slip past.
+    u64 end_addr = (u64)buffer + size;
+    if (!size || (!mem_is_tracked(buffer) && (end_addr <= (u64)buffer || !mem_is_tracked((const void*)(end_addr - 1))))) {
         BOOL ok = ReadFile(file, buffer, size, read, overlapped);
         DWORD error = GetLastError();
         if (!ok && error != ERROR_IO_PENDING && error != ERROR_HANDLE_EOF) {
@@ -643,8 +662,9 @@ static BOOL WINAPI hk_ReadFile(HANDLE file, LPVOID buffer, DWORD size, LPDWORD r
     BOOL ok = FALSE;
     DWORD error = ERROR_SUCCESS;
     bool done = false;
-    // Fast direct synchronous read when no write-watched pages overlap [buffer, buffer + size).
-    if (is_sync && !overlapped && !mem_write_watched_hint(buffer, size)) {
+    // Fast direct synchronous read only for disk files when no watch/trap/hold protects [buffer, buffer + size).
+    if (is_sync && !overlapped && GetFileType(file) == FILE_TYPE_DISK &&
+        !mem_any_protection_active(buffer, size)) {
         mem_prepare(buffer, size);
         ok = ReadFile(file, buffer, size, read, nullptr);
         error = GetLastError();

@@ -105,23 +105,54 @@ static HeapSnapReaderSlot g_heaps_snap_readers[HEAP_SNAP_READER_SLOTS];
 alignas(64) static volatile long g_heaps_snap_overflow = 0;
 static ThreadSlot g_heap_snap_slot;
 
+static INIT_ONCE g_heap_snap_fls_once = INIT_ONCE_STATIC_INIT;
+static DWORD g_heap_snap_fls = FLS_OUT_OF_INDEXES;
+
+static VOID WINAPI heap_snap_fls_free(PVOID data) {
+    if (!data)
+        return;
+    u32 idx = (u32)(uintptr_t)data - 1u;
+    if (idx < HEAP_SNAP_READER_SLOTS) {
+        HeapSnapReaderSlot& s = g_heaps_snap_readers[idx];
+        if (s.depth == 0)
+            InterlockedExchange(&s.tid, 0);
+    }
+}
+
+static BOOL CALLBACK heap_snap_fls_init(PINIT_ONCE, void*, void**) {
+    g_heap_snap_fls = FlsAlloc(heap_snap_fls_free);
+    if (g_heap_snap_fls == FLS_OUT_OF_INDEXES)
+        g_heap_snap_slot.init();
+    return TRUE;
+}
+
 static inline u32 heap_snap_slot_for_thread() {
-    uptr cached = g_heap_snap_slot.get();
-    if (cached)
+    InitOnceExecuteOnce(&g_heap_snap_fls_once, heap_snap_fls_init, nullptr, nullptr);
+    if (g_heap_snap_fls != FLS_OUT_OF_INDEXES) {
+        if (void* cached = FlsGetValue(g_heap_snap_fls))
+            return (u32)(uintptr_t)cached - 1u;
+    } else if (uptr cached = g_heap_snap_slot.get()) {
         return (u32)(cached - 1);
+    }
     long tid = (long)GetCurrentThreadId();
     u32 start = ((u32)tid * 0x9E3779B1u) >> 24;
     for (u32 n = 0; n < HEAP_SNAP_READER_SLOTS; n++) {
         u32 idx = (start + n) & (HEAP_SNAP_READER_SLOTS - 1);
         long cur = g_heaps_snap_readers[idx].tid;
         if (cur == tid) {
-            g_heap_snap_slot.set((uptr)(idx + 1));
+            if (g_heap_snap_fls != FLS_OUT_OF_INDEXES)
+                FlsSetValue(g_heap_snap_fls, (PVOID)(uintptr_t)(idx + 1u));
+            else
+                g_heap_snap_slot.set((uptr)(idx + 1));
             return idx;
         }
         if (cur == 0) {
             long prev = InterlockedCompareExchange(&g_heaps_snap_readers[idx].tid, tid, 0);
             if (prev == 0 || prev == tid) {
-                g_heap_snap_slot.set((uptr)(idx + 1));
+                if (g_heap_snap_fls != FLS_OUT_OF_INDEXES)
+                    FlsSetValue(g_heap_snap_fls, (PVOID)(uintptr_t)(idx + 1u));
+                else
+                    g_heap_snap_slot.set((uptr)(idx + 1));
                 return idx;
             }
         }

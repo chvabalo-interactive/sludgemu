@@ -67,14 +67,20 @@ u32 workload_enter(WorkloadKind kind) {
     return (u32)InterlockedIncrement(&g_active[kind].value);
 }
 
+static u32 dec_clamped(volatile LONG* counter) {
+    for (;;) {
+        LONG cur = *counter;
+        if (cur <= 0)
+            return 0u;
+        if (InterlockedCompareExchange(counter, cur - 1, cur) == cur)
+            return (u32)(cur - 1);
+    }
+}
+
 u32 workload_leave(WorkloadKind kind) {
     if ((u32)kind >= WORKLOAD_COUNT)
         return 0;
-    LONG left = InterlockedDecrement(&g_active[kind].value);
-    if (left < 0) {
-        InterlockedExchange(&g_active[kind].value, 0);
-        left = 0;
-    }
+    u32 left = dec_clamped(&g_active[kind].value);
     if (kind == WORKLOAD_URGENT_COMPILE) {
         if (left == 0 && g_waiters[WORKLOAD_DSTORAGE].value > 0) {
             if (auto w = g_dstorage_wake)
@@ -113,9 +119,7 @@ void workload_wait_enter(WorkloadKind kind) {
 void workload_wait_leave(WorkloadKind kind) {
     if ((u32)kind >= WORKLOAD_COUNT)
         return;
-    LONG left = InterlockedDecrement(&g_waiters[kind].value);
-    if (left < 0)
-        InterlockedExchange(&g_waiters[kind].value, 0);
+    dec_clamped(&g_waiters[kind].value);
 }
 
 u32 workload_waiters(WorkloadKind kind) {

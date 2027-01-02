@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "common/log.h"
+#include "common/profile.h"
 #include "gpu/address_directory.h"
 #include "shader/translate.h"
 #include "shaders/eager_flush_cs.h"
@@ -553,6 +554,10 @@ bool gpu_eager_record(ID3D12GraphicsCommandList* list, GpuRing* staging) {
         l7->SetComputeRootUnorderedAccessView(ROOT_SNAPSHOTS, g_eager.snapshots_address);
         l7->Dispatch(groups, 1, 1);
         g_eager.stats.merges += syncs;
+        if (prof_enabled()) {
+            prof_counter_add(PROF_CNT_EAGER_MERGES, syncs);
+            prof_counter_add(PROF_CNT_EAGER_BYTES, (u64)groups * 4096u);
+        }
     }
     g_eager.sync_count = 0;
     ReleaseSRWLockExclusive(&g_eager.lock);
@@ -562,7 +567,8 @@ bool gpu_eager_record(ID3D12GraphicsCommandList* list, GpuRing* staging) {
 
 D3D12_BARRIER_SYNC gpu_eager_flush_pre_sync(D3D12_COMMAND_LIST_TYPE list_type) {
     if (list_type == D3D12_COMMAND_LIST_TYPE_DIRECT)
-        return (D3D12_BARRIER_SYNC)(D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY |
+        return (D3D12_BARRIER_SYNC)(D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_RAYTRACING |
+                                    D3D12_BARRIER_SYNC_COPY |
                                     D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW);
     if (list_type == D3D12_COMMAND_LIST_TYPE_COMPUTE)
         return (D3D12_BARRIER_SYNC)(D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_RAYTRACING |
@@ -583,6 +589,8 @@ bool gpu_eager_record_flush(ID3D12GraphicsCommandList7* list, D3D12_COMMAND_LIST
     constexpr u32 part_groups = 4;
     static_assert(16u % part_groups == 0);
     InterlockedIncrement((volatile long*)&g_eager.stats.flushes);
+    if (prof_enabled())
+        prof_counter_add(PROF_CNT_EAGER_FLUSHES, 1);
     SLUDGE_PIX_GPU(list, "Coherence/Eager writeback");
     // Wait for buffer/UAV/copy/clear producers without draining RTV/DSV/Resolve stages.
     global_barrier(list, gpu_eager_flush_pre_sync(list_type),

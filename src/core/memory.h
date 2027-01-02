@@ -529,6 +529,9 @@ void mem_served_reports_taken();
 // Whether a page of [addr, addr + size) may be write-watched: a hint read without locks, right often
 // enough to choose a path by (false for memory nobody watches).
 bool mem_write_watched_hint(const void* addr, u64 size);
+// Whether any write watch, store trap, access watch, or temporary write-hold may protect [addr, addr + size),
+// regardless of whether served stores are enabled.
+bool mem_any_protection_active(const void* addr, u64 size);
 // memmove and memset into memory that may be write-watched: watched pages a served store may reach are
 // written through our own view and reported (MEM_STORE_SERVED); the rest is written as usual.
 void mem_copy_around_watches(void* dst, const void* src, u64 size);

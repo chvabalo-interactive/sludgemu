@@ -14,12 +14,16 @@ static const u8 k_chunks[][5] = {
 static const u64 k_nt_threshold = 8ull << 20; // bypass CPU cache above L3-resident working set
 
 static inline void copy_chunk_nt(u8* dst, const u8* src, u64 bytes) {
+#if defined(__AVX2__)
     for (u64 i = 0; i < bytes; i += 64) {
         __m256i v0 = _mm256_loadu_si256((const __m256i*)(src + i));
         __m256i v1 = _mm256_loadu_si256((const __m256i*)(src + i + 32));
         _mm256_stream_si256((__m256i*)(dst + i), v0);
         _mm256_stream_si256((__m256i*)(dst + i + 32), v1);
     }
+#else
+    memcpy(dst, src, bytes);
+#endif
 }
 
 bool dstorage_swizzle(u32 mode, const void* src, void* dst, u64 size) {

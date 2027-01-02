@@ -444,7 +444,7 @@ u64 list_translate_address(ConsoleCommandList* self, u64 address, u64 size, GpuA
                          (address >> ROOT_VIEW_EPOCH_SHIFT) == ((address + need - 1) >> ROOT_VIEW_EPOCH_SHIFT);
     u64 page_va = ALIGN_DOWN(address, MEM_PAGE_SIZE);
     u32 cur_epoch = 0;
-    bool can_cache = access == GPU_READ && self && self->allocator;
+    bool can_cache = single_bucket && access == GPU_READ && self && self->allocator;
     if (can_cache) {
         cur_epoch = root_view_epoch_read(&g_root_view_epochs, page_va);
         if (self->root_page_gen) {
@@ -454,7 +454,7 @@ u64 list_translate_address(ConsoleCommandList* self, u64 address, u64 size, GpuA
                 u64 off = address - page_va;
                 u64 span = (u64)re.pin_pages << MEM_PAGE_SHIFT;
                 if (need <= span - off) {
-                    if (out_cacheable && single_bucket)
+                    if (out_cacheable)
                         *out_cacheable = true;
                     return re.desktop_page_va + off;
                 }
@@ -1594,6 +1594,18 @@ HRESULT WINAPI list_close(ConsoleCommandList* self) {
                 self->prof_counts[b] = 0;
             }
         }
+        if (self->prof_draws) {
+            prof_counter_add(PROF_CNT_DRAWS, self->prof_draws);
+            self->prof_draws = 0;
+        }
+        if (self->prof_dispatches) {
+            prof_counter_add(PROF_CNT_DISPATCHES, self->prof_dispatches);
+            self->prof_dispatches = 0;
+        }
+        if (self->prof_barriers) {
+            prof_counter_add(PROF_CNT_BARRIERS, self->prof_barriers);
+            self->prof_barriers = 0;
+        }
         u64 dur_us = prof_qpc_to_us(prof_now_qpc() - t0);
         prof_record(PROF_CL_CLOSE, dur_us, 0, dur_us >= 200 ? "d3d12" : nullptr,
                     dur_us >= 200 ? "CLClose" : nullptr);
@@ -1609,6 +1621,9 @@ static HRESULT WINAPI list_reset_x(ConsoleCommandList* self, ConsoleCommandAlloc
     u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
     memset(self->prof_ticks, 0, sizeof(self->prof_ticks));
     memset(self->prof_counts, 0, sizeof(self->prof_counts));
+    self->prof_draws = 0;
+    self->prof_dispatches = 0;
+    self->prof_barriers = 0;
     // Lists are created recording. Titles may reset one straight away, which desktop D3D12 only
     // allows once it's closed.
     if (self->recording)
@@ -1793,6 +1808,7 @@ static void WINAPI list_resource_barrier(ConsoleCommandList* self, UINT count,
     if (t0) {
         self->prof_ticks[CL_PROF_BARRIER] += prof_now_qpc() - t0;
         self->prof_counts[CL_PROF_BARRIER]++;
+        self->prof_barriers += count;
     }
 }
 
@@ -1807,6 +1823,7 @@ static void WINAPI list_resource_barrier_x(ConsoleCommandList* self, UINT count,
     if (t0) {
         self->prof_ticks[CL_PROF_BARRIER] += prof_now_qpc() - t0;
         self->prof_counts[CL_PROF_BARRIER]++;
+        self->prof_barriers += count;
     }
 }
 
@@ -1817,6 +1834,7 @@ static void WINAPI list_barrier(ConsoleCommandList* self, UINT count, const D3D1
     if (t0) {
         self->prof_ticks[CL_PROF_BARRIER] += prof_now_qpc() - t0;
         self->prof_counts[CL_PROF_BARRIER]++;
+        self->prof_barriers += count;
     }
 }
 
@@ -2275,7 +2293,7 @@ void WINAPI list_om_set_render_targets(ConsoleCommandList* self, UINT count,
             }
             return;
         }
-        u32 console_stride = console_descriptor_size(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+        u32 console_stride = slot.heap->stride;
         for (UINT i = 0; i < count; i++) {
             next_rtvs[i].ptr = slot.cpu.ptr + i * slot.desktop_stride;
             DescriptorSlot ith = slot;

@@ -421,6 +421,7 @@ static void pack_open_locked(bool writable) {
         PackIndexRecord* data;
         u32 count, cap;
     } tail = {};
+    bool tail_ok = true;
     while (pos + sizeof(ProgramHeader) <= total) {
         LARGE_INTEGER at;
         at.QuadPart = (LONGLONG)pos;
@@ -434,16 +435,18 @@ static void pack_open_locked(bool writable) {
             pos + sizeof(ProgramHeader) + h.payload_size > total)
             break;
         pack_index_put_locked(h.key, h.code_size, pos, h.payload_size);
-        if (writable && idxf != INVALID_HANDLE_VALUE) {
+        if (writable && idxf != INVALID_HANDLE_VALUE && tail_ok) {
             if (tail.count == tail.cap) {
                 u32 new_cap = tail.cap ? tail.cap * 2 : 256;
                 auto* grown = (PackIndexRecord*)realloc(tail.data, (usize)new_cap * sizeof(PackIndexRecord));
                 if (grown) {
                     tail.data = grown;
                     tail.cap = new_cap;
+                } else {
+                    tail_ok = false;
                 }
             }
-            if (tail.count < tail.cap) {
+            if (tail_ok && tail.count < tail.cap) {
                 PackIndexRecord rec = {h.key, pos, h.code_size, h.payload_size, 0};
                 rec.check = pack_idx_check(rec);
                 tail.data[tail.count++] = rec;

@@ -1615,8 +1615,9 @@ static void physical_free(u64 count, const u64* pfns) {
             g_mem.bound_real--;
             g_mem.chunk_bound_now[real / (u32)MEM_CHUNK_PAGES]--;
             bit_set(g_mem.dirty_bitmap, real);
-            // Coalesce contiguous real-frame runs to batch DiscardVirtualMemory syscalls.
-            if (run_len && real == run_start + run_len) {
+            // Coalesce contiguous real-frame runs within the same section chunk (each chunk is a separate
+            // MapViewOfFile3 VAD, so crossing a chunk boundary makes Windows reject DiscardVirtualMemory).
+            if (run_len && real == run_start + run_len && (real % (u32)MEM_CHUNK_PAGES) != 0) {
                 run_len++;
             } else {
                 if (run_len)

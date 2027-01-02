@@ -127,6 +127,7 @@ struct alignas(64) ProtectStripeLock {
 static ProtectStripeLock g_protect_locks[PROTECT_STRIPES];
 alignas(64) static volatile long g_any_tighten_in_flight = 0;
 alignas(64) static volatile long g_any_relax_in_flight = 0;
+alignas(64) static volatile long g_writes_held_count = 0;
 
 static inline bool any_relax_in_flight() {
     return *(const volatile long*)&g_any_relax_in_flight != 0;
@@ -561,7 +562,13 @@ static void protect_va(const RangeSlot* s, u64 start, u64 end, u32 level) {
     u32 to = level == LEVEL_NONE                       ? PAGE_NOACCESS
              : level == LEVEL_READ && protectable(s) ? read_only(s)
                                                      : writable;
-    note_protected(start, end, to != writable);
+    bool tightening = to != writable;
+    if (tightening) {
+        InterlockedIncrement(&g_any_tighten_in_flight);
+        note_protected(start, end, true);
+    } else {
+        note_protected(start, end, false);
+    }
     DWORD old;
     if (s->info.flags & MEM_RANGE_PLACEHOLDER) {
         u32 page = (u32)((start - (u64)s->info.base) >> MEM_PAGE_SHIFT);
@@ -579,10 +586,14 @@ static void protect_va(const RangeSlot* s, u64 start, u64 end, u32 level) {
             if (va < end && r + 1 < s->region_count)
                 r++;
         }
+        if (tightening)
+            InterlockedDecrement(&g_any_tighten_in_flight);
         return;
     }
     if (s->custom_protect) {
         protect_va_query(s, start, end, to);
+        if (tightening)
+            InterlockedDecrement(&g_any_tighten_in_flight);
         return;
     }
     u64 range_base = (u64)s->info.base;
@@ -596,6 +607,8 @@ static void protect_va(const RangeSlot* s, u64 start, u64 end, u32 level) {
             protect_va_query(s, rva, rva + rlen, to);
         hp = run_hi;
     }
+    if (tightening)
+        InterlockedDecrement(&g_any_tighten_in_flight);
 }
 
 // Address ranges whose protection changed, collected under g_track.lock and applied after releasing
@@ -2116,11 +2129,13 @@ void mem_flush_taken_pages(const void* base, u64 size) {
 // Gives [start, end) of a view just mapped `level` (read-only or no access). (The range's region list
 // catches up after the mapping, so protect_va can't go by it yet.)
 static void protect_new_view(const RangeSlot* s, u64 start, u64 end, u32 level) {
+    InterlockedIncrement(&g_any_tighten_in_flight);
     note_protected(start, end, true);
     DWORD old;
     if (!VirtualProtect((void*)start, end - start, level == LEVEL_NONE ? PAGE_NOACCESS : read_only(s), &old))
         LOG_W_ONCE("memory", "cannot change the protection of %p (+0x%llx) for access tracking (%lu)",
                    (void*)start, end - start, GetLastError());
+    InterlockedDecrement(&g_any_tighten_in_flight);
 }
 
 void tracking_view_mapped(const RangeSlot* s, u32 first_page, u32 count, u32 real) {
@@ -2581,11 +2596,12 @@ static bool page_protected_hint(u64 va) {
     return bits && (bits[bit >> 6] >> (bit & 63) & 1);
 }
 
-bool mem_write_watched_hint(const void* addr, u64 size) {
-    if (!g_serve.client || !size)
-        return false;
-    u64 end = (u64)addr + size;
-    u64 va = (u64)addr & ~(u64)(HOST_PAGE - 1);
+static bool protected_tables_overlap(const void* addr, u64 size) {
+    u64 start = (u64)addr;
+    u64 end = start + size;
+    if (end < start)
+        end = ~0ull;
+    u64 va = start & ~(u64)(HOST_PAGE - 1);
     while (va < end) {
         u64 table = va >> 30;
         if (table >= TRACKING_PROTECTED_TABLES)
@@ -2611,6 +2627,21 @@ bool mem_write_watched_hint(const void* addr, u64 size) {
         }
     }
     return false;
+}
+
+bool mem_write_watched_hint(const void* addr, u64 size) {
+    if (!g_serve.client || !size)
+        return false;
+    return protected_tables_overlap(addr, size);
+}
+
+bool mem_any_protection_active(const void* addr, u64 size) {
+    if (!size)
+        return false;
+    if (*(const volatile long*)&g_any_tighten_in_flight != 0 ||
+        *(const volatile long*)&g_writes_held_count != 0)
+        return true;
+    return protected_tables_overlap(addr, size);
 }
 
 // One page's piece of a copy or fill: through our view if tracking sends it there.
@@ -3336,6 +3367,7 @@ bool mem_with_writes_held(const void* base, u64 size, void (*fn)(void* context),
     AcquireSRWLockExclusive(&g_mem.range_lock);
     // Don't protect a device destination or let a new write enroll during the open.
     AcquireSRWLockShared(&g_device.lock);
+    InterlockedIncrement(&g_writes_held_count);
     bool pending = device_writes_pending_locked(va, end);
     while (!pending && va < end) {
         MEMORY_BASIC_INFORMATION mbi;
@@ -3370,6 +3402,7 @@ bool mem_with_writes_held(const void* base, u64 size, void (*fn)(void* context),
             FATAL("cannot restore write protection at %p after opening a GPU heap (%lu)",
                   (void*)h.start, GetLastError());
     }
+    InterlockedDecrement(&g_writes_held_count);
     ReleaseSRWLockShared(&g_device.lock);
     ReleaseSRWLockExclusive(&g_mem.range_lock);
     return ready;

@@ -666,21 +666,35 @@ static void copy_subpages(u8* dst, const u8* src, u16 mask) {
 }
 
 static bool span_is_zero(const u8* ptr, usize bytes) {
+    usize i = 0;
+#if defined(__AVX2__)
     const __m256i* p = (const __m256i*)ptr;
     const usize vecs = bytes / 32;
     __m256i acc0 = _mm256_setzero_si256();
     __m256i acc1 = _mm256_setzero_si256();
-    usize i = 0;
-    for (; i + 4 <= vecs; i += 4) {
-        acc0 = _mm256_or_si256(acc0, _mm256_or_si256(_mm256_loadu_si256(p + i),
-                                                     _mm256_loadu_si256(p + i + 1)));
-        acc1 = _mm256_or_si256(acc1, _mm256_or_si256(_mm256_loadu_si256(p + i + 2),
-                                                     _mm256_loadu_si256(p + i + 3)));
+    usize v = 0;
+    for (; v + 4 <= vecs; v += 4) {
+        acc0 = _mm256_or_si256(acc0, _mm256_or_si256(_mm256_loadu_si256(p + v),
+                                                     _mm256_loadu_si256(p + v + 1)));
+        acc1 = _mm256_or_si256(acc1, _mm256_or_si256(_mm256_loadu_si256(p + v + 2),
+                                                     _mm256_loadu_si256(p + v + 3)));
     }
-    for (; i < vecs; i++)
-        acc0 = _mm256_or_si256(acc0, _mm256_loadu_si256(p + i));
+    for (; v < vecs; v++)
+        acc0 = _mm256_or_si256(acc0, _mm256_loadu_si256(p + v));
     __m256i acc = _mm256_or_si256(acc0, acc1);
-    return _mm256_testz_si256(acc, acc) != 0;
+    if (!_mm256_testz_si256(acc, acc))
+        return false;
+    i = vecs * 32;
+#endif
+    u64 tail = 0;
+    for (; i + 8 <= bytes; i += 8) {
+        u64 w;
+        memcpy(&w, ptr + i, 8);
+        tail |= w;
+    }
+    for (; i < bytes; i++)
+        tail |= ptr[i];
+    return tail == 0;
 }
 
 static bool readback_is_zero(u16 mask) {
@@ -3818,6 +3832,7 @@ static void flush_locked() {
         prof_record(PROF_PT_REC_DIFF, prof_qpc_to_us(diff_ticks), s_runs.count);
         prof_record(PROF_PT_REC_ALLOC, prof_qpc_to_us(alloc_ticks), total_bytes);
         prof_record(PROF_PT_REC_COPY, prof_qpc_to_us(copy_ticks), total_bytes);
+        prof_counter_add(PROF_CNT_UPLOAD_BYTES, total_bytes);
         u64 rec_total = pt_t2 - rec_t0;
         u64 rec_excl = rec_total > (begin_ticks + exec_ticks) ? rec_total - (begin_ticks + exec_ticks) : 0;
         prof_record(PROF_PT_RECORD_UNITS, prof_qpc_to_us(rec_excl), 0, "gpu", "PTRecordUnits");
@@ -4736,6 +4751,8 @@ static void on_taken(const void* addr) {
         give_mask = u->taken_4k ? u->taken_4k : 0xFFFFu; // every page taken goes back
         u8* cur_host = downloaded ? host_page(u, key, false) : nullptr;
         if (cur_host) {
+            if (prof_enabled())
+                prof_counter_add(PROF_CNT_READBACK_BYTES, (u64)pt_mask_parts(taken_mask) * 4096u);
             merge_copied_back((volatile LONG*)cur_host, s_download_before, (const u32*)g_pt.readback_mapped,
                               taken_mask);
             snapshot_copied_back(u, snapshot_mask);

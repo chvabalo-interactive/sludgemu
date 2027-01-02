@@ -309,8 +309,7 @@ static BOOL WINAPI hk_QueryPerformanceCounter(LARGE_INTEGER* out) {
         FlushProcessWriteBuffers();
         QueryPerformanceCounter(&raw);
         s64 cur_val = raw.QuadPart - g_qpc_offset;
-        if (cur_val > g_qpc_last_returned)
-            g_qpc_last_returned = cur_val;
+        bump_monotonic_qpc(cur_val);
         g_qpc_freeze_start = raw.QuadPart;
         g_qpc_frozen = 1;
         InterlockedIncrement64(&g_qpc_seq); // even
@@ -407,8 +406,7 @@ static ULONGLONG WINAPI hk_GetTickCount64() {
         FlushProcessWriteBuffers();
         raw = GetTickCount64();
         u64 cur_val = raw > g_tick_offset ? raw - g_tick_offset : 0;
-        if ((s64)cur_val > g_tick_last_returned)
-            g_tick_last_returned = (LONG64)cur_val;
+        bump_monotonic_tick(cur_val);
         g_tick_freeze_start = raw;
         g_tick_frozen = 1;
         InterlockedIncrement64(&g_tick_seq);

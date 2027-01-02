@@ -159,7 +159,9 @@ static u32 g_lp = 4;
 static INIT_ONCE g_adaptive_once = INIT_ONCE_STATIC_INIT;
 
 static void wake_compile() {
+    AcquireSRWLockExclusive(&g_lock);
     WakeAllConditionVariable(&g_changed);
+    ReleaseSRWLockExclusive(&g_lock);
 }
 
 struct ActiveSample {
@@ -545,8 +547,10 @@ void pipeline_compile_end(u64 reserve, u32 driver_ms, bool learn) {
     g_ended++;
     ReleaseSRWLockExclusive(&g_lock);
     prof_union_leave(PROF_UNION_DRIVER_COMPILE);
-    WakeAllConditionVariable(&g_changed);
     workload_leave(prio == COMPILE_AHEAD ? WORKLOAD_AHEAD_COMPILE : WORKLOAD_URGENT_COMPILE);
+    AcquireSRWLockExclusive(&g_lock);
+    WakeAllConditionVariable(&g_changed);
+    ReleaseSRWLockExclusive(&g_lock);
     report();
 }
 

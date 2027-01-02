@@ -271,8 +271,8 @@ inline void pt_pin_cache_insert(u32 hash[PT_PIN_HASH_SLOTS], u64 page_base, u32 
 inline void pt_pin_cache_insert_span(u32 hash[PT_PIN_HASH_SLOTS], u64 page_base, u64 page_bytes,
                                      u32 one_based_idx) {
     u64 pages = (page_bytes + PT_PAGE_SIZE - 1) >> PT_PAGE_SHIFT;
-    if (pages > 128u)
-        pages = 128u;
+    if (pages > 32u)
+        pages = 32u;
     for (u64 p = 0; p < pages; p++)
         pt_pin_cache_insert(hash, page_base + (p << PT_PAGE_SHIFT), one_based_idx);
 }
