@@ -105,7 +105,6 @@ set(SLUDGE_RUNTIME_SOURCES
     hle/winrt/user.cpp
     hle/winrt/input.cpp
     hle/winrt/network.cpp
-    hle/winrt/package.cpp
     hle/winrt/application_data.cpp
     hle/winrt/chat.cpp
     hle/winrt/smart_glass.cpp
@@ -271,7 +270,6 @@ set(SLUDGE_RUNTIME_SOURCES
     hle/xgameruntime/xbl_http.cpp
     hle/xgameruntime/game_save_store.h
     hle/xgameruntime/user.h
-    hle/xgameruntime/store.cpp
     hle/xgameruntime/services.cpp
     hle/xgameruntime/text_entry.h
     hle/xgameruntime/text_entry.cpp

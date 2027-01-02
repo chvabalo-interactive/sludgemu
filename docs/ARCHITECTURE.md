@@ -119,7 +119,8 @@ console texture layout library (`xg_xs.dll`) and resource sizes.
 ## File system
 
 On console the package is mounted at `G:\`. File-system overrides and DirectStorage translate
-those paths to the package directory (`core/vfs`); other paths reach the title from runtime APIs
+those paths to the package directory (`core/vfs`), and `G:\<StoreId>` to the add-on package with that
+store id, which may be beside the title's; other paths reach the title from runtime APIs
 and are host paths already.
 
 ## Game Runtime

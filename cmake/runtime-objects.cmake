@@ -90,7 +90,9 @@ set(unit_runtime_sources
     hle/xgameruntime/title_storage.cpp
     hle/xgameruntime/message_dialog.cpp
     hle/xgameruntime/networking.cpp
+    hle/winrt/package.cpp
     hle/xgameruntime/package.cpp
+    hle/xgameruntime/store.cpp
     hle/xgameruntime/launcher_profile.cpp
     hle/xgameruntime/game_save.cpp
     hle/xgameruntime/game_save_store.cpp

@@ -94,6 +94,28 @@ shortcuts (`F11`, `F12`, `Alt+Enter` and the overlay keys).
 Titles of the first Xbox One system get the keyboard through their window;
 mouse input isn't available to them yet.
 
+## DLC
+
+Put each unpacked add-on package in a folder of its own, either beside the title's
+package folder or directly inside it:
+
+```
+Games\
+  Title\            the package you launch
+    MicrosoftGame.Config
+  Title Add-on\
+    MicrosoftGame.Config
+    ...
+```
+
+An add-on's `MicrosoftGame.Config` must have a `StoreId` of its own and name the title
+it is for: the title's `StoreId` in `AllowedProducts`, or its package name in
+`DesktopRegistration/MainPackageDependency`. Other folders are ignored. The title sees
+installed add-ons as licensed, offline too, and finds their files under `G:\<StoreId>`.
+
+With `--log-level=debug` the log names each add-on found at startup and each folder
+passed over.
+
 ## Xbox sign-in
 
 For a release ZIP use **Accounts → Sign in with Microsoft**, then **Connect Xbox**

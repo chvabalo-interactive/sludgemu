@@ -140,6 +140,7 @@ static int title_process(const wchar_t* path) {
     log_init(log_path, LOG_LEVEL_INFO);
     if (!title_resolve(path, &g_title, error, ARRAY_COUNT(error)))
         return 1;
+    title_find_add_ons();
     host_timer_init();
     crash_install(dump_path);
     cpu_compat_init();
@@ -263,6 +264,7 @@ int runtime_run(const LaunchConfig& opt, LaunchReport observer) {
     LOG_I("main", "title executable: %s", narrow);
     str_to_narrow(narrow, sizeof(narrow), title.display_name);
     LOG_I("main", "title: %s (title id %s)", narrow, title.title_id[0] ? title.title_id : "unknown");
+    title_find_add_ons();
 
     report(LaunchPhase::Initializing);
     if (opt.account == LaunchAccount::Native || opt.account == LaunchAccount::Linked) {

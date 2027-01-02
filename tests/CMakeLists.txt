@@ -65,6 +65,7 @@ add_executable(sludgemu_tests
     pixel_link_test.cpp
     game_save_test.cpp
     title_test.cpp
+    add_ons_test.cpp
     render_scale_profile_test.cpp
     local_datagram_test.cpp
     profile_test.cpp

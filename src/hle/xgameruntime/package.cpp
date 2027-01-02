@@ -9,6 +9,8 @@
 #include "common/log.h"
 #include "common/str.h"
 #include "core/title.h"
+#include "core/vfs.h"
+#include "hle/xgameruntime/async.h"
 
 namespace {
 
@@ -190,47 +192,116 @@ static HRESULT WINAPI XPackageFindChunkAvailability(RuntimeSelf, const char* pac
     return S_OK;
 }
 
+// Returns whether the title wants more.
+static bool report_package(const TitleInfo& package, const char* id, u32 kind, u32 index, u32 count,
+                           void* context, PackageEnumerationCallback callback) {
+    char display_utf8[512] = {};
+    if (package.display_name[0])
+        WideCharToMultiByte(CP_UTF8, 0, package.display_name, -1, display_utf8, (int)sizeof(display_utf8),
+                            nullptr, nullptr);
+
+    PackageDetails details = {};
+    details.package_identifier = id;
+    details.version.major = package.version_major;
+    details.version.minor = package.version_minor;
+    details.version.build = package.version_build;
+    details.version.revision = package.version_revision;
+    details.kind = kind;
+    details.display_name = display_utf8;
+    details.description = package.description[0] ? package.description : display_utf8;
+    details.publisher = package.publisher_display_name;
+    details.store_id = package.store_id;
+    details.installing = false;
+    details.index = index;
+    details.count = count;
+    details.age_restricted = false;
+    details.title_id = package.title_id[0] ? package.title_id : g_title.title_id;
+    return callback(context, &details);
+}
+
 static HRESULT WINAPI XPackageEnumeratePackages(RuntimeSelf, u32 kind, u32 scope, void* context,
                                                 PackageEnumerationCallback callback) {
     (void)scope;
     if (!callback)
         return E_INVALIDARG;
-    if (kind != PACKAGE_KIND_GAME)
-        return S_OK;
-
-    char id[33];
-    current_package_id(id, sizeof(id));
-    char display_utf8[512] = {};
-    if (g_title.display_name[0])
-        WideCharToMultiByte(CP_UTF8, 0, g_title.display_name, -1, display_utf8, (int)sizeof(display_utf8),
-                            nullptr, nullptr);
-
-    PackageDetails details = {};
-    details.package_identifier = id;
-    details.version.major = g_title.version_major;
-    details.version.minor = g_title.version_minor;
-    details.version.build = g_title.version_build;
-    details.version.revision = g_title.version_revision;
-    details.kind = PACKAGE_KIND_GAME;
-    details.display_name = display_utf8;
-    details.description = g_title.description[0] ? g_title.description : display_utf8;
-    details.publisher = g_title.publisher_display_name;
-    details.store_id = g_title.store_id;
-    details.installing = false;
-    details.index = 0;
-    details.count = 1;
-    details.age_restricted = false;
-    details.title_id = g_title.title_id;
-
-    callback(context, &details);
+    if (kind == PACKAGE_KIND_GAME) {
+        char id[33];
+        current_package_id(id, sizeof(id));
+        report_package(g_title, id, kind, 0, 1, context, callback);
+    } else if (kind == PACKAGE_KIND_CONTENT) {
+        for (u32 i = 0; i < g_add_ons.count; i++)
+            if (!report_package(g_add_ons[i], g_add_ons[i].store_id, kind, i, g_add_ons.count, context,
+                                callback))
+                break;
+    }
     return S_OK;
 }
 
 static HRESULT WINAPI XPackageGetPackageKind(RuntimeSelf, const char* package_identifier, u32* kind) {
     if (!package_identifier || !kind)
         return E_INVALIDARG;
-    *kind = PACKAGE_KIND_GAME;
+    *kind = title_add_on(package_identifier) ? PACKAGE_KIND_CONTENT : PACKAGE_KIND_GAME;
     return S_OK;
+}
+
+static const char k_mount_identity[] = "XPackageMountWithUiAsync";
+
+// An add-on is always mounted, so its entry in g_add_ons is the mount handle.
+static HRESULT CALLBACK mount_provider(XAsyncOp op, const XAsyncProviderData* data) {
+    switch (op) {
+    case XASYNC_OP_BEGIN:
+        return XAsyncSchedule(nullptr, data->async, 0);
+    case XASYNC_OP_DO_WORK:
+        XAsyncComplete(nullptr, data->async, S_OK, sizeof(void*));
+        return S_OK;
+    case XASYNC_OP_GET_RESULT:
+        *(void**)data->buffer = data->context;
+        return S_OK;
+    default:
+        return S_OK;
+    }
+}
+
+static HRESULT WINAPI XPackageMountWithUiAsync(RuntimeSelf, const char* package_identifier,
+                                               XAsyncBlock* async) {
+    if (!package_identifier || !async)
+        return E_INVALIDARG;
+    const TitleInfo* add_on = title_add_on(package_identifier);
+    if (!add_on) {
+        LOG_W("xgr", "XPackageMountWithUiAsync: no add-on %s", package_identifier);
+        return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+    }
+    return XAsyncBegin(nullptr, async, (void*)add_on, k_mount_identity, k_mount_identity, mount_provider);
+}
+
+static HRESULT WINAPI XPackageMountWithUiResult(RuntimeSelf, XAsyncBlock* async, void** mount) {
+    if (!mount)
+        return E_INVALIDARG;
+    return XAsyncGetResult(nullptr, async, k_mount_identity, sizeof(void*), mount, nullptr);
+}
+
+static HRESULT WINAPI XPackageGetMountPathSize(RuntimeSelf, const TitleInfo* mount, usize* path_size) {
+    if (!mount || !path_size)
+        return E_INVALIDARG;
+    char path[MAX_PATH];
+    vfs_add_on_path(*mount, path, sizeof(path));
+    *path_size = strlen(path) + 1;
+    return S_OK;
+}
+
+static HRESULT WINAPI XPackageGetMountPath(RuntimeSelf, const TitleInfo* mount, usize path_size, char* path) {
+    usize need;
+    HRESULT hr = XPackageGetMountPathSize(nullptr, mount, &need);
+    if (FAILED(hr) || !path)
+        return E_INVALIDARG;
+    if (path_size < need)
+        return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+    vfs_add_on_path(*mount, path, path_size);
+    return S_OK;
+}
+
+static void WINAPI XPackageCloseMountHandle(RuntimeSelf, const TitleInfo* mount) {
+    (void)mount;
 }
 
 } // namespace
@@ -276,16 +347,16 @@ static const RuntimeMethod k_XPackage_methods[] = {
     {18, "XPackageEstimateDownloadSize", nullptr},
     {19, "XPackageUninstallChunks", nullptr},
     {22, "XPackageUnregisterPackageInstalled", nullptr},
-    {24, "XPackageGetMountPathSize", nullptr},
-    {25, "XPackageGetMountPath", nullptr},
-    {26, "XPackageCloseMountHandle", nullptr},
+    {24, "XPackageGetMountPathSize", (void*)&XPackageGetMountPathSize},
+    {25, "XPackageGetMountPath", (void*)&XPackageGetMountPath},
+    {26, "XPackageCloseMountHandle", (void*)&XPackageCloseMountHandle},
     {27, "XPackageGetIdentifier", nullptr},
     {30, "XPackageGetWriteStats", nullptr},
     {32, "XPackageUninstallUWPInstance", nullptr},
     {33, "XPackageEnumerateFeatures", nullptr},
     {34, "XPackageUninstallPackage", nullptr},
-    {37, "XPackageMountWithUiAsync", nullptr},
-    {38, "XPackageMountWithUiResult", nullptr},
+    {37, "XPackageMountWithUiAsync", (void*)&XPackageMountWithUiAsync},
+    {38, "XPackageMountWithUiResult", (void*)&XPackageMountWithUiResult},
     {39, "XPackageEnumeratePackages", (void*)&XPackageEnumeratePackages},
     {40, "XPackageRegisterPackageInstalled", nullptr},
     {41, "XPackageGetPackageKind", (void*)&XPackageGetPackageKind},

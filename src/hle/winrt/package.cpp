@@ -8,6 +8,7 @@
 
 #include "common/str.h"
 #include "core/title.h"
+#include "core/vfs.h"
 
 #include <appmodel.h>
 #include <windows.applicationmodel.h>
@@ -15,6 +16,29 @@
 using namespace ABI::Windows::ApplicationModel;
 
 typedef __FIVectorView_1_Windows__CApplicationModel__CPackage PackageList;
+
+// A name the system derives from a package's identity.
+template <u32 N>
+static HRESULT make_name(const TitleInfo& package, LONG(WINAPI* make)(const PACKAGE_ID*, UINT32*, PWSTR),
+                         wchar_t (&name)[N]) {
+    wchar_t text[ARRAY_COUNT(package.package_name)];
+    wchar_t publisher[ARRAY_COUNT(package.package_publisher)];
+    wchar_t resource[ARRAY_COUNT(package.resource_id)];
+    str_to_wide(text, ARRAY_COUNT(text), package.package_name);
+    str_to_wide(publisher, ARRAY_COUNT(publisher), package.package_publisher);
+    str_to_wide(resource, ARRAY_COUNT(resource), package.resource_id);
+    PACKAGE_ID id = {};
+    id.processorArchitecture = PROCESSOR_ARCHITECTURE_AMD64;
+    id.version.Major = package.version_major;
+    id.version.Minor = package.version_minor;
+    id.version.Build = package.version_build;
+    id.version.Revision = package.version_revision;
+    id.name = text;
+    id.publisher = publisher;
+    id.resourceId = resource;
+    UINT32 length = N;
+    return HRESULT_FROM_WIN32(make(&id, &length, name));
+}
 
 struct TitlePackageId : WinRtObject<IPackageId> {
     TitlePackageId() : WinRtObject(L"Windows.ApplicationModel.PackageId") {}
@@ -40,41 +64,19 @@ struct TitlePackageId : WinRtObject<IPackageId> {
     }
     HRESULT STDMETHODCALLTYPE get_PublisherId(HSTRING* value) override {
         wchar_t name[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1];
-        HRESULT hr = make_name(PackageFamilyNameFromId, name);
+        HRESULT hr = make_name(g_title, PackageFamilyNameFromId, name);
         const wchar_t* id = SUCCEEDED(hr) ? wcsrchr(name, L'_') + 1 : nullptr; // ends the family name
         return id ? WindowsCreateString(id, (UINT32)wcslen(id), value) : hr;
     }
     HRESULT STDMETHODCALLTYPE get_FullName(HSTRING* value) override {
         wchar_t name[PACKAGE_FULL_NAME_MAX_LENGTH + 1];
-        HRESULT hr = make_name(PackageFullNameFromId, name);
+        HRESULT hr = make_name(g_title, PackageFullNameFromId, name);
         return SUCCEEDED(hr) ? WindowsCreateString(name, (UINT32)wcslen(name), value) : hr;
     }
     HRESULT STDMETHODCALLTYPE get_FamilyName(HSTRING* value) override {
         wchar_t name[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1];
-        HRESULT hr = make_name(PackageFamilyNameFromId, name);
+        HRESULT hr = make_name(g_title, PackageFamilyNameFromId, name);
         return SUCCEEDED(hr) ? WindowsCreateString(name, (UINT32)wcslen(name), value) : hr;
-    }
-
-    // A name the system derives from the title's identity.
-    template <u32 N>
-    static HRESULT make_name(LONG(WINAPI* make)(const PACKAGE_ID*, UINT32*, PWSTR), wchar_t (&name)[N]) {
-        wchar_t text[ARRAY_COUNT(g_title.package_name)];
-        wchar_t publisher[ARRAY_COUNT(g_title.package_publisher)];
-        wchar_t resource[ARRAY_COUNT(g_title.resource_id)];
-        str_to_wide(text, ARRAY_COUNT(text), g_title.package_name);
-        str_to_wide(publisher, ARRAY_COUNT(publisher), g_title.package_publisher);
-        str_to_wide(resource, ARRAY_COUNT(resource), g_title.resource_id);
-        PACKAGE_ID id = {};
-        id.processorArchitecture = PROCESSOR_ARCHITECTURE_AMD64;
-        id.version.Major = g_title.version_major;
-        id.version.Minor = g_title.version_minor;
-        id.version.Build = g_title.version_build;
-        id.version.Revision = g_title.version_revision;
-        id.name = text;
-        id.publisher = publisher;
-        id.resourceId = resource;
-        UINT32 length = N;
-        return HRESULT_FROM_WIN32(make(&id, &length, name));
     }
 };
 
@@ -230,12 +232,119 @@ ContentManagerInterface : public IInspectable {
 static const IID k_iid_content_list = {
     0xa4bc9ce8, 0xd7a3, 0x5781, {0x8d, 0xb4, 0xd2, 0x72, 0x07, 0x57, 0xa8, 0x72}};
 
+MIDL_INTERFACE("696996e9-f0f6-4497-a05e-514d915b7d05")
+ContentPackageInterface : public IInspectable {
+    virtual HRESULT STDMETHODCALLTYPE get_TitleId(HSTRING * value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_ContentId(HSTRING * value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_ProductId(HSTRING * value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_PackageFullName(HSTRING * value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_MountPath(HSTRING * value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_IsMounted(boolean * value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_ContentType(u32 * value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_DisplayName(HSTRING * value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_Description(HSTRING * value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_Publisher(HSTRING * value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_Version(HSTRING * value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE Mount(HSTRING * path) = 0;
+    virtual HRESULT STDMETHODCALLTYPE Unmount() = 0;
+    virtual HRESULT STDMETHODCALLTYPE CheckLicense(boolean * trial, boolean * licensed) = 0;
+    WINRT_EVENT_SLOTS(LicenseTerminated);
+};
+
+// An add-on package. Its files are always there, so mounting only tells where.
+struct ContentPackage : WinRtObject<ContentPackageInterface> {
+    const TitleInfo& m_info;
+    bool m_mounted = false;
+    ContentPackage(const TitleInfo& info)
+        : WinRtObject(L"Windows.Xbox.Management.Deployment.DownloadableContentPackage",
+                      __uuidof(ContentPackageInterface)),
+          m_info(info) {}
+    HRESULT STDMETHODCALLTYPE get_TitleId(HSTRING* value) override {
+        // NOTE: assumed to be the base title's, in decimal as XboxLiveConfiguration's.
+        char text[16];
+        snprintf(text, sizeof(text), "%lu", strtoul(g_title.title_id, nullptr, 16));
+        return winrt_string(text, value);
+    }
+    // NOTE: the console has GUIDs from the packed file here. A folder doesn't have them, so both are the
+    // store id.
+    HRESULT STDMETHODCALLTYPE get_ContentId(HSTRING* value) override {
+        return winrt_string(m_info.store_id, value);
+    }
+    HRESULT STDMETHODCALLTYPE get_ProductId(HSTRING* value) override {
+        return winrt_string(m_info.store_id, value);
+    }
+    HRESULT STDMETHODCALLTYPE get_PackageFullName(HSTRING* value) override {
+        wchar_t name[PACKAGE_FULL_NAME_MAX_LENGTH + 1];
+        HRESULT hr = make_name(m_info, PackageFullNameFromId, name);
+        return SUCCEEDED(hr) ? WindowsCreateString(name, (UINT32)wcslen(name), value) : hr;
+    }
+    HRESULT STDMETHODCALLTYPE get_MountPath(HSTRING* value) override {
+        char path[MAX_PATH] = {};
+        if (m_mounted)
+            vfs_add_on_path(m_info, path, sizeof(path));
+        return winrt_string(path, value);
+    }
+    HRESULT STDMETHODCALLTYPE get_IsMounted(boolean* value) override {
+        *value = m_mounted;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE get_ContentType(u32* value) override {
+        *value = 0; // NOTE: what its values mean isn't known
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE get_DisplayName(HSTRING* value) override {
+        return WindowsCreateString(m_info.display_name, (UINT32)wcslen(m_info.display_name), value);
+    }
+    HRESULT STDMETHODCALLTYPE get_Description(HSTRING* value) override {
+        return winrt_string(m_info.description, value);
+    }
+    HRESULT STDMETHODCALLTYPE get_Publisher(HSTRING* value) override {
+        return winrt_string(m_info.publisher_display_name, value);
+    }
+    HRESULT STDMETHODCALLTYPE get_Version(HSTRING* value) override {
+        char text[32];
+        snprintf(text, sizeof(text), "%u.%u.%u.%u", m_info.version_major, m_info.version_minor,
+                 m_info.version_build, m_info.version_revision);
+        return winrt_string(text, value);
+    }
+    HRESULT STDMETHODCALLTYPE Mount(HSTRING* path) override {
+        m_mounted = true;
+        return get_MountPath(path);
+    }
+    HRESULT STDMETHODCALLTYPE Unmount() override {
+        m_mounted = false;
+        return S_OK;
+    }
+    // NOTE: the first value is taken to tell a trial license; the console's type information has no name.
+    HRESULT STDMETHODCALLTYPE CheckLicense(boolean* trial, boolean* licensed) override {
+        *trial = false;
+        *licensed = true;
+        return S_OK;
+    }
+    WINRT_EVENT(LicenseTerminated)
+};
+
+enum InstalledPackagesFilter : s32 {
+    ALL_RELATED_PACKAGES = 0,
+    CURRENT_TITLE_ONLY = 1,
+    RELATED_TITLES_ONLY = 2,
+    ALL_DOWNLOADABLE_CONTENT_ONLY = 3,
+};
+
 struct ContentManager : WinRtObject<ContentManagerInterface> {
     ContentManager()
         : WinRtObject(L"Windows.Xbox.Management.Deployment.DownloadableContentPackageManager",
                       __uuidof(ContentManagerInterface)) {}
-    HRESULT STDMETHODCALLTYPE FindPackages(s32, WinRtListInterface** packages) override {
-        *packages = new WinRtList(nullptr, k_iid_content_list);
+    // NOTE: the filter goes by whose packages to list, not by whether they are installed. All add-ons known
+    // here are the current title's, so only the one for other titles leaves them out.
+    HRESULT STDMETHODCALLTYPE FindPackages(s32 filter, WinRtListInterface** packages) override {
+        WinRtList* list = new WinRtList(nullptr, k_iid_content_list);
+        for (u32 i = 0; i < g_add_ons.count && filter != RELATED_TITLES_ONLY; i++) {
+            ContentPackage* package = new ContentPackage(g_add_ons[i]);
+            list->m_items.push_back(package);
+            package->Release();
+        }
+        *packages = list;
         return S_OK;
     }
     WINRT_EVENT(DownloadableContentPackageInstallCompleted)
