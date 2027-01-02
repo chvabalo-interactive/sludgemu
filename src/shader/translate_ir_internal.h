@@ -164,10 +164,13 @@ struct IrTranslator {
     // The program's ends jump to the exit block rather than return where they are: graphics stages that
     // store their outputs there, and mesh shaders with a capped loop (see emit_capped).
     bool ends_at_exit;
-    // Deferred directory-miss recording (see directory_miss / ti_flush_directory_miss): holds the first
-    // non-zero missed page per lane, flushed once at shader exit or discard instead of emitting hundreds
-    // of guarded UAV stores inline.
-    IrVar deferred_miss_page;
+    // Deferred directory-miss recording (see directory_miss / ti_flush_directory_miss): holds up to two
+    // distinct in-bounds missed pages per sub-lane (handles straddling dual-page misses and split waves)
+    // plus an out-of-bounds (>= 1 TiB) flag, flushed once at shader exit or discard via atomic CAS so an
+    // unmapped/OOB page never starves a valid unrouted page and concurrent stores never race.
+    IrVar deferred_miss_first[2];
+    IrVar deferred_miss_last[2];
+    IrVar deferred_miss_oob;
     bool deferred_miss_used;
 
     // Lifted ray queries (translate_ir_rt.cpp): the desktop ray query object of each query and half.
@@ -571,8 +574,10 @@ IrVal ti_directory_misses(IrTranslator& x);
 // lane's read counts (notes a page the directory lacks). Opens guards of its own: call outside one.
 // translate_ir_memory.cpp
 void ti_directory_load(IrTranslator& x, IrVal lo, IrVal hi, u32 dwords, IrVal record, IrVal* out);
-// Flushes deferred_miss_page (if any directory miss was recorded) before exit or discard.
-void ti_flush_directory_miss(IrTranslator& x, IrVal extra_cond);
+// Flushes deferred directory-miss records (if any directory miss was recorded) before exit or discard.
+// When `clear_after` is true, clears the deferred variables after flushing so a subsequent exit block
+// does not emit a duplicate flush on the same lane.
+void ti_flush_directory_miss(IrTranslator& x, IrVal extra_cond, bool clear_after = false);
 // A view in the resource heap at slot `index` with the shape `shape` (its class, kind and formats; the
 // binding fields are unused; `offset` slots on: SHADER_READ_VIEW_OFFSET for a buffer's read-only view), or a
 // sampler in the sampler heap.

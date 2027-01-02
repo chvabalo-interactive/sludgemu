@@ -1537,6 +1537,7 @@ static void start_body(IrTranslator& x, u32 b) {
     x.lds_written = x.lds_written_at[b] != 0;
     x.lazy_count = 0;
     x.lazy_vgpr_ok = false;
+    x.each_lane = false;
 }
 
 // Instructions [first, end), carrying the incoming register tags through the range.
@@ -1841,7 +1842,7 @@ static void emit_capped(IrTranslator& x) {
     emit_note_loop_cap(x, ir_var_read(m, x.capped_site), ir_var_read(m, x.capped_info), cmp,
                        x.capped_compares);
     if (x.t.info->stage == SHADER_PIXEL) {
-        ti_flush_directory_miss(x, IR_NONE);
+        ti_flush_directory_miss(x, IR_NONE, true);
         x.dx(DXOP_Discard, IR_VOID, x.kbool(true));
     }
     ir_br(m, exit_block(x));
@@ -3958,10 +3959,20 @@ static bool build(IrTranslator& x) {
     // converge at a single exit block.
     x.ends_at_exit = x.store_outputs || (capped && t.info->stage == SHADER_MESH) || program_has_flat_ops(p);
     if (x.ends_at_exit) {
-        x.deferred_miss_page = ir_var(m, IR_I32);
-        ir_var_write(m, x.deferred_miss_page, x.k(0));
+        for (u32 h = 0; h < 2; h++) {
+            x.deferred_miss_first[h] = ir_var(m, IR_I32);
+            ir_var_write(m, x.deferred_miss_first[h], x.k(0));
+            x.deferred_miss_last[h] = ir_var(m, IR_I32);
+            ir_var_write(m, x.deferred_miss_last[h], x.k(0));
+        }
+        x.deferred_miss_oob = ir_var(m, IR_I1);
+        ir_var_write(m, x.deferred_miss_oob, x.kbool(false));
     } else {
-        x.deferred_miss_page = IR_NONE;
+        for (u32 h = 0; h < 2; h++) {
+            x.deferred_miss_first[h] = IR_NONE;
+            x.deferred_miss_last[h] = IR_NONE;
+        }
+        x.deferred_miss_oob = IR_NONE;
     }
     x.deferred_miss_used = false;
     // Loop counters start at 0 here too, so that no path reads one unwritten (a loop at the first block is

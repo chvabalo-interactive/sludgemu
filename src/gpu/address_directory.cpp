@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "common/log.h"
+#include "common/profile.h"
 #include "core/memory.h"
 #include "gpu/page_tables.h"
 #include "gpu/shader_programs.h"
@@ -40,12 +41,14 @@ static_assert(GRANULE_DWORD + SHADER_DIRECTORY_GRANULES + 1 <= HEADER_DWORDS, "t
 #define REPORT_SLOTS       4
 #define REPORT_SLOT_BYTES  1024
 #define REPORT_INTERVAL_MS 1000
+#define REPORT_BURST_MS    50
 
 static_assert(SHADER_MISS_RECORD_BYTES <= REPORT_SLOT_BYTES, "a copy of the miss record fits a slot");
 static_assert(SHADER_MISS_RECORD_BYTES <= SHADER_EAGER_OFFSET, "the miss record ends before the eager units' part");
 // Translated programs bound heap slots to view 0 of the directory, the null view (SHADER_HEAP_NULL_SLOT).
 static_assert(GPU_DIRECTORY_VIEW_BASE == SHADER_HEAP_NULL_SLOT, "the heap's null slot is directory view 0");
-static constexpr u32 FIRST_BUFFER_VIEW = SHADER_NULL_RAW_UAV + 1 - GPU_DIRECTORY_VIEW_BASE;
+static constexpr u32 KNOWN_UNMAPPED_VIEW = SHADER_NULL_RAW_UAV + 1 - GPU_DIRECTORY_VIEW_BASE;
+static constexpr u32 FIRST_BUFFER_VIEW = KNOWN_UNMAPPED_VIEW + 1;
 static_assert(FIRST_BUFFER_VIEW < GPU_DIRECTORY_FIRST_STRUCTURE_VIEW);
 static_assert(GPU_DIRECTORY_VIEWS <= SHADER_DIRECTORY_DESCRIPTORS,
               "the descriptor shadow's entry names no view");
@@ -122,7 +125,11 @@ static struct {
     volatile s64 next_report;
     volatile long next_slot;
     volatile long reported_tags[MAX_REPORTED_PROGRAMS]; // code tags, 0 where free
+    volatile long known_unmapped_count;
+    volatile LONG64 mapping_gen;
 } g_dir = {SRWLOCK_INIT};
+
+static void on_mapping_changed(const MemChange* changes, u32 count);
 
 static ID3D12Resource* create_buffer(D3D12_HEAP_TYPE type, u64 size, D3D12_RESOURCE_FLAGS flags,
                                      const char* name) {
@@ -182,13 +189,15 @@ void gpu_directory_init() {
     mem_audit_register_range(zeros, REPORT_SLOT_BYTES, MEM_AUDIT_STAGING_RING);
     g_dir.views_cpu = g_dir.views_heap->GetCPUDescriptorHandleForHeapStart().ptr;
     g_dir.stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-    // View 0, the null view: reads through it return zeros.
+    // View 0, the null view, and KNOWN_UNMAPPED_VIEW (a permanent null raw SRV for pages confirmed
+    // unmapped so they stop re-missing and starving valid unrouted pages): reads through both return zeros.
     D3D12_SHADER_RESOURCE_VIEW_DESC d = {};
     d.Format = DXGI_FORMAT_R32_TYPELESS;
     d.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
     d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     d.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
     device->CreateShaderResourceView(nullptr, &d, {g_dir.views_cpu});
+    device->CreateShaderResourceView(nullptr, &d, {g_dir.views_cpu + (u64)KNOWN_UNMAPPED_VIEW * g_dir.stride});
     // The null structure, and the structure views until they hold one: rays through them miss. Devices
     // without ray tracing can't make such views; no program traces rays there.
     D3D12_FEATURE_DATA_D3D12_OPTIONS5 o5 = {};
@@ -206,6 +215,7 @@ void gpu_directory_init() {
     for (u32 e = 0; e < SHADER_RT_TABLE_ENTRIES; e++)
         g_dir.header[SHADER_RT_TABLE_OFFSET / 4 + e * 2 + 1] = SHADER_RT_EMPTY_VIEW;
     g_dir.views[0].used = true;
+    g_dir.views[KNOWN_UNMAPPED_VIEW].used = true;
     g_dir.views_high = FIRST_BUFFER_VIEW;
     g_dir.block_count = 1; // block 0: zeros
     g_dir.header[0] = GPU_DIRECTORY_VIEW_BASE;
@@ -215,6 +225,7 @@ void gpu_directory_init() {
     g_dir.directory_va = directory->GetGPUVirtualAddress();
     g_dir.misses_va = g_dir.misses->GetGPUVirtualAddress();
     g_dir.directory = directory; // published last
+    mem_add_mapping_listener(on_mapping_changed);
 }
 
 u64 gpu_directory_address() {
@@ -281,6 +292,7 @@ void gpu_directory_add_heap(ID3D12DescriptorHeap* heap) {
         g_dir.heaps[g_dir.heap_count++] = heap;
         // Every slot ever used: free slots keep their last view, which work submitted before may still read.
         copy_view(heap, 0);
+        copy_view(heap, KNOWN_UNMAPPED_VIEW);
         for (u32 i = FIRST_BUFFER_VIEW; i < g_dir.views_high; i++)
             copy_view(heap, i);
         for (u32 v = GPU_DIRECTORY_FIRST_STRUCTURE_VIEW; v <= SHADER_RT_EMPTY_VIEW && g_dir.structure_views; v++)
@@ -289,7 +301,7 @@ void gpu_directory_add_heap(ID3D12DescriptorHeap* heap) {
         // Its view slots get null views: an unwritten descriptor isn't safe to read through.
         u64 at = heap->GetCPUDescriptorHandleForHeapStart().ptr + (u64)GPU_DIRECTORY_VIEW_BASE * g_dir.stride;
         copy_view(heap, 0);
-        for (u32 i = FIRST_BUFFER_VIEW; i < GPU_DIRECTORY_VIEWS; i++)
+        for (u32 i = KNOWN_UNMAPPED_VIEW; i < GPU_DIRECTORY_VIEWS; i++)
             gpu_device()->CopyDescriptorsSimple(1, {at + (u64)i * g_dir.stride}, {g_dir.views_cpu},
                                                 D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         LOG_E("gpu",
@@ -354,7 +366,7 @@ static u32 view_of(ID3D12Resource* buffer, u32 part) {
 
 // An entry stops naming view `slot`. Directory lock held.
 static void release_view(u32 slot) {
-    if (slot == 0 || slot >= GPU_DIRECTORY_VIEWS) // the null view, the descriptor shadow
+    if (slot == 0 || slot == KNOWN_UNMAPPED_VIEW || slot >= GPU_DIRECTORY_VIEWS) // null views, descriptor shadow
         return;
     View& v = g_dir.views[slot];
     if (!v.buffer || --v.users)
@@ -396,6 +408,11 @@ static void put_entry(u64 page, u32 entry, u32 view) {
         u32 at = (u32)(page % BLOCK_ENTRIES);
         u32& e = g_dir.blocks[block][at];
         if (e != entry) {
+            constexpr u32 k_unmapped_entry = KNOWN_UNMAPPED_VIEW << 16;
+            if (e == k_unmapped_entry)
+                InterlockedDecrement(&g_dir.known_unmapped_count);
+            if (entry == k_unmapped_entry)
+                InterlockedIncrement(&g_dir.known_unmapped_count);
             if (view)
                 g_dir.views[view].users++;
             release_view(e >> 16);
@@ -701,8 +718,43 @@ static void buffer_barrier(ID3D12GraphicsCommandList7* list, ID3D12Resource* buf
 // Hands the pages the copies of the miss record noted to the page tables, and clears the copies. Each copy
 // holds the pages noted between two clears of the record; one the GPU hasn't made yet holds nothing new
 // (cleared after the last look), and a page lost to a copy landing while it is read misses again later.
-static void route_misses() {
+static void on_mapping_changed(const MemChange* changes, u32 count) {
+    InterlockedIncrement64(&g_dir.mapping_gen);
+    if (!g_dir.directory || !g_dir.known_unmapped_count)
+        return;
+    constexpr u32 k_unmapped_entry = KNOWN_UNMAPPED_VIEW << 16;
+    AcquireSRWLockExclusive(&g_dir.lock);
+    for (u32 i = 0; i < count && g_dir.known_unmapped_count; i++) {
+        u64 start = (u64)changes[i].base;
+        u64 end = start + changes[i].size;
+        if (end < start)
+            end = ~0ull;
+        u64 first_page = start >> SHADER_DIRECTORY_PAGE_SHIFT;
+        u64 last_page = (end + ((1ull << SHADER_DIRECTORY_PAGE_SHIFT) - 1)) >> SHADER_DIRECTORY_PAGE_SHIFT;
+        for (u64 page = first_page; page < last_page;) {
+            u64 granule = page >> (SHADER_DIRECTORY_GRANULE_SHIFT - SHADER_DIRECTORY_PAGE_SHIFT);
+            if (granule >= SHADER_DIRECTORY_GRANULES)
+                break;
+            u32 block = g_dir.header[GRANULE_DWORD + granule];
+            u64 granule_end = (granule + 1) << (SHADER_DIRECTORY_GRANULE_SHIFT - SHADER_DIRECTORY_PAGE_SHIFT);
+            u64 stop = last_page < granule_end ? last_page : granule_end;
+            if (block) {
+                for (u64 p = page; p < stop; p++) {
+                    u32 at = (u32)(p % BLOCK_ENTRIES);
+                    if (g_dir.blocks[block][at] == k_unmapped_entry)
+                        put_entry(p, 0, 0);
+                }
+            }
+            page = stop;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_dir.lock);
+}
+
+static bool route_misses() {
+    u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
     u32 pages = 0;
+    u32 routed = 0;
     for (u32 s = 0; s < REPORT_SLOTS; s++) {
         volatile u32* copy = g_dir.copies + s * (REPORT_SLOT_BYTES / 4);
         for (u32 i = 0; i < SHADER_DIRECTORY_MISS_SLOTS; i++) {
@@ -721,16 +773,41 @@ static void route_misses() {
                 "translated programs read title memory the address directory had no entry for (first at "
                 "0x%llx): zeros this time, routed for later work",
                 address);
-            if (!gpu_page_tables_route(address))
+            LONG64 gen = InterlockedCompareExchange64(&g_dir.mapping_gen, 0, 0);
+            if (!gpu_page_tables_route(address)) {
+                u64 granule = page >> (SHADER_DIRECTORY_GRANULE_SHIFT - SHADER_DIRECTORY_PAGE_SHIFT);
+                if (granule < SHADER_DIRECTORY_GRANULES) {
+                    AcquireSRWLockExclusive(&g_dir.lock);
+                    u32 block = g_dir.header[GRANULE_DWORD + granule];
+                    u32 at = (u32)(page % BLOCK_ENTRIES);
+                    if (!descriptor_page(page) &&
+                        (block ? g_dir.blocks[block][at] == 0 : g_dir.block_count < MAX_BLOCKS / 2)) {
+                        put_entry(page, KNOWN_UNMAPPED_VIEW << 16, 0);
+                        // Dekker check: if a remap raced with route_misses, clear immediately so
+                        // the newly mapped page is not stranded behind KNOWN_UNMAPPED_VIEW.
+                        if (InterlockedCompareExchange64(&g_dir.mapping_gen, 0, 0) != gen)
+                            put_entry(page, 0, 0);
+                    }
+                    ReleaseSRWLockExclusive(&g_dir.lock);
+                }
                 LOG_W_ONCE(
                     "gpu",
                     "translated programs read title GPU memory nothing is mapped at (0x%llx): it reads "
                     "as zeros",
                     address);
+            } else {
+                routed++;
+            }
         }
     }
     if (pages)
         LOG_D("gpu", "address directory: %u pages missed since the last look", pages);
+    if (t0 && pages) {
+        prof_record(PROF_DIR_ROUTE, prof_qpc_to_us(prof_now_qpc() - t0), pages);
+        prof_counter_add(PROF_CNT_DIR_MISSES, pages);
+        prof_counter_add(PROF_CNT_DIR_ROUTED, routed);
+    }
+    return pages > 0;
 }
 
 // Whether program tag `tag` is reported for the first time (noted, if there is room to remember it).
@@ -850,7 +927,14 @@ void gpu_directory_report(ID3D12GraphicsCommandList7* list, bool force) {
     if (!force &&
         (now < due || InterlockedCompareExchange64(&g_dir.next_report, now + REPORT_INTERVAL_MS, due) != due))
         return;
-    route_misses(); // from copies recorded before
+    if (route_misses()) { // from copies recorded before: burst poll while pages are actively missing
+        s64 burst_due = now + REPORT_BURST_MS;
+        for (;;) {
+            s64 cur = g_dir.next_report;
+            if (cur <= burst_due || InterlockedCompareExchange64(&g_dir.next_report, burst_due, cur) == cur)
+                break;
+        }
+    }
     report_write_misses();
     report_loop_caps();
     u32 slot = (u32)InterlockedIncrement(&g_dir.next_slot) % REPORT_SLOTS;

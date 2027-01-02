@@ -437,9 +437,10 @@ static IrVal region_kind_is_uav(IrTranslator& x, u32 reg, u32 block) {
 
 // Opens the branch on the slot's kind (`is_uav`): the current block is the read-write arm after it. The
 // arms annotate one handle (made here, where it dominates both; ir_optimize merges theirs into it).
-static void open_view_branch(IrTranslator& x, u32 reg, IrVal is_uav, IrBlock* read_only, IrBlock* join) {
+static void open_view_branch(IrTranslator& x, u32 reg, IrVal is_uav, bool each_lane, IrBlock* read_only,
+                             IrBlock* join) {
     IrVal slot = descriptor_slot(x, reg);
-    x.dx(DXOP_CreateHandleFromHeap, IR_VOID, slot, x.kbool(false), x.kbool(x.each_lane));
+    x.dx(DXOP_CreateHandleFromHeap, IR_VOID, slot, x.kbool(false), x.kbool(each_lane));
     IrBlock read_write = ir_block(x.m);
     *read_only = ir_block(x.m);
     *join = ir_block(x.m);
@@ -480,7 +481,7 @@ static bool view_next(IrTranslator& x, ViewPass& v) {
     }
     if (branch) {
         if (v.pass == 0)
-            open_view_branch(x, v.reg, shadow_kind_is_uav(x, v.reg), &v.read_only_arm, &v.join);
+            open_view_branch(x, v.reg, shadow_kind_is_uav(x, v.reg), x.each_lane, &v.read_only_arm, &v.join);
         else
             ir_set_block(x.m, v.read_only_arm);
     }
@@ -609,7 +610,7 @@ static u32 run_end(Translator& t, u32 first, u32 block_end, u32 reg, RunContinue
     for (u32 i = first; i < block_end; i++) {
         const RdnaInst& in = insts[i];
         if (i > first) {
-            if (continues(t, in, reg, written))
+            if (in.each_lane == insts[first].each_lane && continues(t, in, reg, written))
                 end = i + 1;
             else if (!emits_nothing(in))
                 break;
@@ -1054,6 +1055,7 @@ static u32 collect_readonly_region(Translator& t, u32 first, u32 block_end, u32 
             break;
         bool cand = false;
         if (is_readonly_image_load(in) && !mask_has_conflict(m, unpulled) &&
+            in.each_lane == insts[first].each_lane &&
             image_takes_element(image_form(in.op)) == image_takes_element(image_form(insts[first].op))) {
             t.tags = pulled_tags;
             cand = continues(t, in, reg, 0);
@@ -1233,7 +1235,8 @@ static void emit_element_run(IrTranslator& x, u32 reg, const u32* list, u32 coun
     if (buffers && pred)
         x.land(pred, x.ne(slot, x.k(SHADER_HEAP_NULL_SLOT)));
     else
-        x.dx(DXOP_CreateHandleFromHeap, IR_VOID, slot, x.kbool(false), x.kbool(x.each_lane));
+        x.dx(DXOP_CreateHandleFromHeap, IR_VOID, slot, x.kbool(false),
+             x.kbool(t.program.insts[list[0]].each_lane));
     // Arms: float, integer, and for typed buffers 3-channel floats (SHADOW_ELEMENT_FLOAT3).
     IrVar tail[4];
     const bool share = t.info->stage == SHADER_COMPUTE && !x.flat && !x.view_forced && !x.single_store_eager_tail &&
@@ -1443,13 +1446,14 @@ bool ti_emit_view_region(IrTranslator& x, u32 first, u32 block_end, u32 block_fi
     lazy.begin(x, list, count, true);
 
     IrVal is_uav = region_kind_is_uav(x, reg, t.program.block_of[first]);
+    const bool region_each_lane = t.program.insts[list[0]].each_lane;
     if (elements) {
         // Branch directly on the two uniform predicates instead of materializing
         // a switch key from them. Keep one join for all four typed accesses.
         IrVal element = shadow_element(x, reg);
         IrVal is_float = x.eq(element, x.k(SHADOW_ELEMENT_FLOAT));
         IrVal slot = descriptor_slot(x, reg);
-        x.dx(DXOP_CreateHandleFromHeap, IR_VOID, slot, x.kbool(false), x.kbool(x.each_lane));
+        x.dx(DXOP_CreateHandleFromHeap, IR_VOID, slot, x.kbool(false), x.kbool(region_each_lane));
         IrBlock views[2] = {ir_block(x.m), ir_block(x.m)};
         IrBlock arms[4] = {ir_block(x.m), ir_block(x.m), ir_block(x.m), ir_block(x.m)};
         IrBlock join = ir_block(x.m);
@@ -1484,7 +1488,7 @@ bool ti_emit_view_region(IrTranslator& x, u32 first, u32 block_end, u32 block_fi
         return true;
     }
     IrBlock read_only, join;
-    open_view_branch(x, reg, is_uav, &read_only, &join);
+    open_view_branch(x, reg, is_uav, region_each_lane, &read_only, &join);
     x.view_forced = true;
     for (u32 pass = 0; pass < 2 && !t.failed; pass++) {
         if (pass == 1) {
@@ -1783,46 +1787,73 @@ static IrVal directory_entry(IrTranslator& x, IrVal lo, IrVal hi) {
     return ti_directory_dword(x, at);
 }
 
+static void emit_miss_cas(IrTranslator& x, IrVal cond, IrVal page) {
+    ti_begin_guard(x, cond);
+    IrVal handle = ti_directory_misses(x);
+    IrVal slot = x.lshri(x.mul(page, x.k(SHADER_DIRECTORY_MISS_HASH)), 32 - SHADER_DIRECTORY_MISS_SLOT_BITS);
+    IrVal args[6] = {handle, x.shli(slot, 2), undef_i(x), undef_i(x), x.k(0), page};
+    ir_dxop(x.m, DXOP_AtomicCompareExchange, IR_I32, args, 6);
+    ti_end_guard(x);
+}
+
 // Where `cond` holds: notes the page of (lo, hi) in the miss record, in its slot.
-// Defers into a per-lane variable flushed once at shader exit/discard so shaders with hundreds of
-// directory reads do not emit hundreds of guarded UAV store diamonds (which severely bloat driver
-// compile time and IR size). Guard page != 0 so null-page reads never overwrite slot 0.
+// Defers into per-sub-lane first/last in-bounds pages plus an OOB flag, flushed once at shader exit/discard
+// via atomic CAS so shaders with hundreds of directory reads avoid hundreds of guarded UAV store diamonds
+// while preserving straddling dual-page misses, split-wave misses, and never letting OOB/unmapped pages
+// starve valid unrouted pages. Guard page != 0 so null-page reads never overwrite slot 0.
 static void directory_miss(IrTranslator& x, IrVal cond, IrVal lo, IrVal hi) {
     // (In a predicated block, only where it runs: elsewhere its registers hold no address of the program's.)
     IrVal pred = ir_write_predicate(x.m);
     if (pred != IR_NONE)
         cond = x.land(cond, pred);
-    IrVal page = x.sel(x.icmp(IR_ICMP_ULT, hi, x.k(SHADER_DIRECTORY_GRANULES / 2)),
-                       x.bor(x.shli(hi, 16), x.lshri(lo, 16)), x.k(0xFFFFFFFFu));
-    if (x.deferred_miss_page != IR_NONE) {
-        IrVal prev = ir_var_read(x.m, x.deferred_miss_page);
-        IrVal take = x.land(cond, x.eq(prev, x.k(0)));
-        ir_var_write(x.m, x.deferred_miss_page, x.sel(take, page, prev));
+    IrVal in_bounds = x.icmp(IR_ICMP_ULT, hi, x.k(SHADER_DIRECTORY_GRANULES / 2));
+    IrVal page = x.bor(x.shli(hi, 16), x.lshri(lo, 16));
+    if (x.deferred_miss_first[0] != IR_NONE) {
+        u32 h = x.t.half < 2 ? x.t.half : 0;
+        IrVal valid_miss = x.land(x.land(cond, in_bounds), x.ne(page, x.k(0)));
+        IrVal prev_first = ir_var_read(x.m, x.deferred_miss_first[h]);
+        IrVal take_first = x.land(valid_miss, x.eq(prev_first, x.k(0)));
+        ir_var_write(x.m, x.deferred_miss_first[h], x.sel(take_first, page, prev_first));
+        IrVal prev_last = ir_var_read(x.m, x.deferred_miss_last[h]);
+        IrVal take_last = x.land(valid_miss, x.land(x.ne(prev_first, x.k(0)), x.ne(page, prev_first)));
+        ir_var_write(x.m, x.deferred_miss_last[h], x.sel(take_last, page, prev_last));
+        IrVal prev_oob = ir_var_read(x.m, x.deferred_miss_oob);
+        ir_var_write(x.m, x.deferred_miss_oob, x.lor(prev_oob, x.land(cond, x.lnot(in_bounds))));
         x.deferred_miss_used = true;
         return;
     }
-    cond = x.land(cond, x.ne(page, x.k(0)));
-    ti_begin_guard(x, cond);
-    IrVal handle = ti_directory_misses(x);
-    IrVal slot = x.lshri(x.mul(page, x.k(SHADER_DIRECTORY_MISS_HASH)), 32 - SHADER_DIRECTORY_MISS_SLOT_BITS);
-    IrVal values[4] = {page, IR_NONE, IR_NONE, IR_NONE};
-    ti_raw_store(x, handle, x.shli(slot, 2), values, 1);
-    ti_end_guard(x);
+    IrVal full_page = x.sel(in_bounds, page, x.k(0xFFFFFFFFu));
+    emit_miss_cas(x, x.land(cond, x.ne(full_page, x.k(0))), full_page);
 }
 
-void ti_flush_directory_miss(IrTranslator& x, IrVal extra_cond) {
-    if (!x.deferred_miss_used || x.deferred_miss_page == IR_NONE)
+void ti_flush_directory_miss(IrTranslator& x, IrVal extra_cond, bool clear_after) {
+    if (!x.deferred_miss_used || x.deferred_miss_first[0] == IR_NONE)
         return;
-    IrVal page = ir_var_read(x.m, x.deferred_miss_page);
-    IrVal cond = x.ne(page, x.k(0));
-    if (extra_cond != IR_NONE)
-        cond = x.land(cond, extra_cond);
-    ti_begin_guard(x, cond);
-    IrVal handle = ti_directory_misses(x);
-    IrVal slot = x.lshri(x.mul(page, x.k(SHADER_DIRECTORY_MISS_HASH)), 32 - SHADER_DIRECTORY_MISS_SLOT_BITS);
-    IrVal values[4] = {page, IR_NONE, IR_NONE, IR_NONE};
-    ti_raw_store(x, handle, x.shli(slot, 2), values, 1);
-    ti_end_guard(x);
+    u32 halves = x.t.lanes == 2 ? 2 : 1;
+    for (u32 h = 0; h < halves; h++) {
+        IrVal first = ir_var_read(x.m, x.deferred_miss_first[h]);
+        IrVal cond = x.ne(first, x.k(0));
+        if (extra_cond != IR_NONE)
+            cond = x.land(cond, extra_cond);
+        emit_miss_cas(x, cond, first);
+        IrVal last = ir_var_read(x.m, x.deferred_miss_last[h]);
+        IrVal last_cond = x.ne(last, x.k(0));
+        if (extra_cond != IR_NONE)
+            last_cond = x.land(last_cond, extra_cond);
+        emit_miss_cas(x, last_cond, last);
+        if (clear_after) {
+            ir_var_write(x.m, x.deferred_miss_first[h],
+                         extra_cond != IR_NONE ? x.sel(extra_cond, x.k(0), first) : x.k(0));
+            ir_var_write(x.m, x.deferred_miss_last[h],
+                         extra_cond != IR_NONE ? x.sel(extra_cond, x.k(0), last) : x.k(0));
+        }
+    }
+    IrVal oob = ir_var_read(x.m, x.deferred_miss_oob);
+    IrVal oob_cond = extra_cond != IR_NONE ? x.land(oob, extra_cond) : oob;
+    emit_miss_cas(x, oob_cond, x.k(0xFFFFFFFFu));
+    if (clear_after)
+        ir_var_write(x.m, x.deferred_miss_oob,
+                     extra_cond != IR_NONE ? x.sel(extra_cond, x.kbool(false), oob) : x.kbool(false));
 }
 
 static IrVal directory_offset(IrTranslator& x, IrVal entry, IrVal address) {
