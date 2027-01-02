@@ -2537,6 +2537,15 @@ static F32Range f32_range_add(const F32Range& a, const F32Range& b) {
     bool never_nan = a.never_nan && b.never_nan && !opp_inf;
     double lo = (a.lo == -INFINITY || b.lo == -INFINITY) ? -INFINITY : f32_widen_lo(a.lo + b.lo);
     double hi = (a.hi == INFINITY || b.hi == INFINITY) ? INFINITY : f32_widen_hi(a.hi + b.hi);
+    // IEEE-754 addition is monotone: adding >= 0 never lowers the result, adding <= 0 never raises it.
+    if (a.lo >= 0.0 && lo < b.lo)
+        lo = b.lo;
+    if (b.lo >= 0.0 && lo < a.lo)
+        lo = a.lo;
+    if (a.hi <= 0.0 && hi > b.hi)
+        hi = b.hi;
+    if (b.hi <= 0.0 && hi > a.hi)
+        hi = a.hi;
     bool nonneg = (a.nonneg && b.nonneg) || lo >= k_f32_min_normal;
     bool hides_nz = nonneg || hi <= -k_f32_min_normal;
     return {lo, hi, never_nan, nonneg, hides_nz};
@@ -2626,6 +2635,7 @@ static F32Range i32_as_f32_range(const IrModule* m, IrVal v, u32 depth, F32Range
     F32RangeCache::Entry& slot = cache.entries[v & 63u];
     if (slot.v == v && slot.depth >= depth)
         return slot.r;
+    slot = {v, (u8)depth, f32_range_unknown()};
     const IrVal* args = &m->operands.data[in->args];
     F32Range r = f32_range_unknown();
     if (in->opcode == IR_OP_CAST && in->sub == IR_BITCAST && ir_type(m, args[0]) == IR_F32)
@@ -2672,6 +2682,7 @@ static F32Range f32_range(const IrModule* m, IrVal v, u32 depth, F32RangeCache& 
     F32RangeCache::Entry& slot = cache.entries[v & 63u];
     if (slot.v == v && slot.depth >= depth)
         return slot.r;
+    slot = {v, (u8)depth, f32_range_unknown()};
     const IrVal* args = &m->operands.data[in->args];
     F32Range r = f32_range_unknown();
     switch (in->opcode) {
@@ -2960,7 +2971,7 @@ static F32Range f32_range(const IrModule* m, IrVal v, u32 depth, F32RangeCache& 
     default:
         break;
     }
-    slot = {v, (u8)depth, r};
+    cache.entries[v & 63u] = {v, (u8)depth, r};
     return r;
 }
 
@@ -2992,6 +3003,11 @@ bool ir_f32_hides_neg_zero(const IrModule* m, IrVal v) {
     return ir_f32_range(m, v, 8).hides_nz;
 }
 
+bool ir_f32_finite_ge_one(const IrModule* m, IrVal v) {
+    F32Range r = ir_f32_range(m, v, 8);
+    return r.never_nan && f32_range_is_finite(r) && (r.lo >= 1.0 || r.hi <= -1.0);
+}
+
 struct F32AnalysisCache {
     F32RangeCache range;
     struct PropEntry {
@@ -3019,6 +3035,12 @@ static u32 i32_as_f32_props(const IrModule* m, IrVal v, u32 depth, F32AnalysisCa
         return f32_props(m, args[0], depth - 1, cache);
     if (in->opcode == IR_OP_SELECT)
         return i32_as_f32_props(m, args[1], depth - 1, cache) & i32_as_f32_props(m, args[2], depth - 1, cache);
+    if (in->opcode == IR_OP_PHI && in->arg_count > 0 && in->arg_count <= 8) {
+        u32 p = i32_as_f32_props(m, args[0], depth - 1, cache);
+        for (u32 i = 1; i < in->arg_count && p; i++)
+            p &= i32_as_f32_props(m, args[i], depth - 1, cache);
+        return p;
+    }
     return 0;
 }
 
@@ -3045,6 +3067,14 @@ static u32 f32_props_core(const IrModule* m, IrVal v, u32 depth, F32AnalysisCach
         return 0;
     case IR_OP_SELECT:
         return f32_props(m, args[1], depth - 1, cache) & f32_props(m, args[2], depth - 1, cache);
+    case IR_OP_PHI:
+        if (in->arg_count > 0 && in->arg_count <= 8) {
+            u32 p = f32_props(m, args[0], depth - 1, cache);
+            for (u32 i = 1; i < in->arg_count && p; i++)
+                p &= f32_props(m, args[i], depth - 1, cache);
+            return p;
+        }
+        return 0;
     case IR_OP_BINOP: {
         IrVal a0 = resolve(m, args[0]), a1 = resolve(m, args[1]);
         if (in->sub == IR_FMUL) {
@@ -3067,8 +3097,14 @@ static u32 f32_props_core(const IrModule* m, IrVal v, u32 depth, F32AnalysisCach
             if (is_bounded_f32(m, a0) && is_bounded_f32(m, a1))
                 r |= IR_F32_NEVER_INF;
             if ((is_int_to_f32(m, a0) && is_sub_unit_nz_f32_const(m, a1)) ||
-                (is_int_to_f32(m, a1) && is_sub_unit_nz_f32_const(m, a0)))
+                (is_int_to_f32(m, a1) && is_sub_unit_nz_f32_const(m, a0))) {
                 r |= IR_F32_NEVER_ZERO;
+                IrVal kc = is_int_to_f32(m, a0) ? a1 : a0;
+                u32 kmag = (u32)const_bits(m, kc) & 0x7FFFFFFFu;
+                // |int + k| >= min(|k|, 1 - |k|) >= 2^-24 >> 2^-126 for normal k in [2^-126, 1 - 2^-24].
+                if (kmag >= 0x00800000u && kmag <= 0x3F7FFFFFu)
+                    r |= IR_F32_NORMAL_NZ | k_fin | IR_F32_NEVER_NEG_ZERO;
+            }
             return r;
         }
         if (in->sub == IR_FSUB) {
@@ -3211,6 +3247,8 @@ static u32 f32_props(const IrModule* m, IrVal v, u32 depth, F32AnalysisCache& ca
     F32AnalysisCache::PropEntry& slot = cache.props[v & 63u];
     if (slot.v == v && slot.depth >= depth)
         return slot.props;
+    // Seed with conservative 0 before recursing so PHI cycles terminate soundly.
+    slot = {v, (u8)depth, 0};
     // Populate cache.range top-down first so recursive f32_props children hit at >= needed depth.
     F32Range rng = f32_range(m, v, depth + 2, cache.range);
     u32 r = f32_props_core(m, v, depth, cache);
@@ -3222,7 +3260,7 @@ static u32 f32_props(const IrModule* m, IrVal v, u32 depth, F32AnalysisCache& ca
         r |= IR_F32_NONNEG | IR_F32_NEVER_NEG_ZERO;
     if (f32_range_is_normal_nz(rng))
         r |= IR_F32_NORMAL_NZ | IR_F32_NEVER_ZERO | IR_F32_NEVER_NEG_ZERO | IR_F32_NEVER_NAN | IR_F32_NEVER_INF;
-    slot = {v, (u8)depth, r};
+    cache.props[v & 63u] = {v, (u8)depth, r};
     return r;
 }
 
@@ -3906,6 +3944,17 @@ static bool f32_abs_bits_of(const IrModule* m, IrVal v, u32* min_bits, u32* max_
     const Inst* in = def_of(m, v);
     if (!in)
         return false;
+    if (in->opcode == IR_OP_CAST && in->sub == IR_BITCAST) {
+        IrVal fv = resolve(m, m->operands.data[in->args]);
+        if (ir_type(m, fv) == IR_F32) {
+            F32Range r = ir_f32_range(m, fv, 8);
+            if (r.nonneg && f32_abs_bits_range(r, min_bits, max_bits)) {
+                if (out_f)
+                    *out_f = fv;
+                return true;
+            }
+        }
+    }
     if (in->opcode == IR_OP_BINOP && in->sub == IR_AND) {
         IrVal lhs = resolve(m, m->operands.data[in->args]);
         IrVal rhs = resolve(m, m->operands.data[in->args + 1]);
@@ -4000,6 +4049,21 @@ static bool is_f16_rne_add_pattern(const IrModule* m, IrVal r_val, IrVal* out_a,
 
 static IrVal simplify_dxop(IrModule* m, u32 opcode, IrType overload, const IrVal* args, u32 count,
                            bool create) {
+    // Exact constant folding for LegacyF16ToF32: normals, +-0, and +-Inf. Leave subnormals and NaNs
+    // to the GPU so host/device denormal mode and NaN payload behavior remain exact.
+    if (opcode == DXOP_LegacyF16ToF32 && count == 1 && is_const(m, args[0])) {
+        u32 h = (u32)const_bits(m, args[0]) & 0xFFFFu;
+        u32 exp = (h >> 10) & 0x1Fu;
+        u32 mant = h & 0x3FFu;
+        u32 sign = (h & 0x8000u) << 16;
+        if (exp > 0 && exp < 31)
+            return get_const(m, IR_F32, sign | ((exp + 112u) << 23) | (mant << 13));
+        if (exp == 0 && mant == 0)
+            return get_const(m, IR_F32, sign);
+        if (exp == 31 && mant == 0)
+            return get_const(m, IR_F32, sign | 0x7F800000u);
+        return IR_NONE;
+    }
     if ((opcode == DXOP_FMad || opcode == DXOP_Fma) && count == 3 && m->fast_math &&
         (overload == IR_F32 || overload == IR_F64)) {
         // Fast math: a product with a zero factor is zero (no NaNs or infinities, no signed zeros).
@@ -7396,6 +7460,103 @@ static void drop_unseen_zero_signs(IrModule* m) {
                     m->operands[in.args] = tz_a;
                 else if (fb_fin)
                     m->operands[in.args] = tz_b;
+            }
+        }
+    }
+    // Unwrap sign-only mul_legacy selects and `fadd(arith, +0.0)` inside -0.0-oblivious consumers even
+    // when another use still observes the sign of zero, removing the select/fadd from the consumer's chain.
+    auto unwrap_sign_only = [&](IrVal v) -> IrVal {
+        v = resolve(m, v);
+        const Inst* d = def_of(m, v);
+        if (!d || d->type != IR_F32)
+            return IR_NONE;
+        if (d->opcode == IR_OP_BINOP && d->sub == IR_FADD) {
+            IrVal a0 = resolve(m, m->operands[d->args]);
+            IrVal a1 = resolve(m, m->operands[d->args + 1]);
+            if (is_const(m, a1) && const_bits(m, a1) == 0 && is_f32_arith(a0))
+                return a0;
+            if (is_const(m, a0) && const_bits(m, a0) == 0 && is_f32_arith(a1))
+                return a1;
+            return IR_NONE;
+        }
+        if (d->opcode != IR_OP_SELECT)
+            return IR_NONE;
+        IrVal arm1 = resolve(m, m->operands[d->args + 1]);
+        if (!is_const(m, arm1) || (const_bits(m, arm1) & 0x7FFFFFFFu))
+            return IR_NONE;
+        IrVal arm2 = resolve(m, m->operands[d->args + 2]);
+        const Inst* prod = def_of(m, arm2);
+        if (!prod || prod->opcode != IR_OP_BINOP || prod->sub != IR_FMUL)
+            return IR_NONE;
+        IrVal fa = resolve(m, m->operands[prod->args]);
+        IrVal fb = resolve(m, m->operands[prod->args + 1]);
+        IrVal cond = resolve(m, m->operands[d->args]);
+        const Inst* cd = def_of(m, cond);
+        bool matches = false;
+        if (cd && cd->opcode == IR_OP_BINOP && cd->sub == IR_OR) {
+            IrVal c0 = resolve(m, m->operands[cd->args]);
+            IrVal c1 = resolve(m, m->operands[cd->args + 1]);
+            matches = (tests_zero(c0, fa) && tests_zero(c1, fb)) ||
+                      (tests_zero(c0, fb) && tests_zero(c1, fa));
+        } else {
+            matches = tests_zero(cond, fa) || tests_zero(cond, fb);
+        }
+        if (!matches)
+            return IR_NONE;
+        u32 pa = f32_props(m, fa, 6, cache), pb = f32_props(m, fb, 6, cache);
+        if (((pa & k_fin) == k_fin && (pb & k_fin) == k_fin) || (pa & IR_F32_NORMAL_NZ) ||
+            (pb & IR_F32_NORMAL_NZ))
+            return arm2;
+        return IR_NONE;
+    };
+    for (u32 b = 0; b < m->blocks.count; b++) {
+        const Array<u32>& body = m->blocks[b].body;
+        for (u32 i = 0; i < body.count; i++) {
+            Inst& in = m->insts[body[i]];
+            if (in.flags & INST_DEAD)
+                continue;
+            if (in.opcode == IR_OP_FCMP && in.arg_count == 2 && ir_type(m, m->operands[in.args]) == IR_F32) {
+                for (u32 a = 0; a < 2; a++)
+                    if (IrVal inner = unwrap_sign_only(m->operands[in.args + a]))
+                        m->operands[in.args + a] = inner;
+            } else if (in.opcode == IR_OP_BINOP && in.type == IR_F32 && in.sub == IR_FADD) {
+                IrVal a0 = m->operands[in.args], a1 = m->operands[in.args + 1];
+                if (hides(a1)) {
+                    if (IrVal inner = unwrap_sign_only(a0))
+                        m->operands[in.args] = inner;
+                }
+                if (hides(a0)) {
+                    if (IrVal inner = unwrap_sign_only(a1))
+                        m->operands[in.args + 1] = inner;
+                }
+            } else if (in.opcode == IR_OP_BINOP && in.type == IR_F32 && in.sub == IR_FSUB) {
+                IrVal a0 = m->operands[in.args], a1 = m->operands[in.args + 1];
+                if (hides_sub_lhs(a1)) {
+                    if (IrVal inner = unwrap_sign_only(a0))
+                        m->operands[in.args] = inner;
+                }
+                if (hides(a0)) {
+                    if (IrVal inner = unwrap_sign_only(a1))
+                        m->operands[in.args + 1] = inner;
+                }
+            } else if (in.opcode == IR_OP_DXOP && in.type == IR_F32 && in.aux == DXOP_FAbs &&
+                       in.arg_count == 2) {
+                if (IrVal inner = unwrap_sign_only(m->operands[in.args + 1]))
+                    m->operands[in.args + 1] = inner;
+            } else if (in.opcode == IR_OP_DXOP && in.type == IR_F32 &&
+                       (in.aux == DXOP_FMad || in.aux == DXOP_Fma) && in.arg_count == 4) {
+                IrVal c = m->operands[in.args + 3];
+                if (hides(c)) {
+                    IrVal m0 = m->operands[in.args + 1], m1 = m->operands[in.args + 2];
+                    if ((f32_props(m, m1, 6, cache) & k_fin) == k_fin) {
+                        if (IrVal inner = unwrap_sign_only(m0))
+                            m->operands[in.args + 1] = inner;
+                    }
+                    if ((f32_props(m, m0, 6, cache) & k_fin) == k_fin) {
+                        if (IrVal inner = unwrap_sign_only(m1))
+                            m->operands[in.args + 2] = inner;
+                    }
+                }
             }
         }
     }

@@ -4157,6 +4157,70 @@ static void test_phase2_ir_opts() {
             // And the remaining negative-case select still compares `raw` against 0.0.
             CHECK(count_op(IR_OP_FCMP) == 1u || count_dxop(DXOP_FMin) == 1u);
         }
+
+        // (h) Phase 5: exact LegacyF16ToF32 constant folding, int+0.5 NORMAL_NZ, finite |v|>=1,
+        //     and sign-only mul_legacy unwrapping in -0.0-oblivious consumers.
+        {
+            begin(m);
+            IrVal h_zero = i32c(0x0000u), h_nzero = i32c(0x8000u);
+            IrVal h_one = i32c(0x3C00u), h_ninf = i32c(0xFC00u);
+            IrVal h_sub = i32c(0x0001u), h_nan = i32c(0x7E01u);
+            u64 bits = 0;
+            CHECK(ir_const_value(m, ir_dxop(m, DXOP_LegacyF16ToF32, IR_VOID, &h_zero, 1), &bits) &&
+                  bits == 0x00000000u);
+            CHECK(ir_const_value(m, ir_dxop(m, DXOP_LegacyF16ToF32, IR_VOID, &h_nzero, 1), &bits) &&
+                  bits == 0x80000000u);
+            CHECK(ir_const_value(m, ir_dxop(m, DXOP_LegacyF16ToF32, IR_VOID, &h_one, 1), &bits) &&
+                  bits == 0x3F800000u);
+            CHECK(ir_const_value(m, ir_dxop(m, DXOP_LegacyF16ToF32, IR_VOID, &h_ninf, 1), &bits) &&
+                  bits == 0xFF800000u);
+            // Subnormal and NaN must remain runtime ops.
+            CHECK(!ir_const_value(m, ir_dxop(m, DXOP_LegacyF16ToF32, IR_VOID, &h_sub, 1), &bits));
+            CHECK(!ir_const_value(m, ir_dxop(m, DXOP_LegacyF16ToF32, IR_VOID, &h_nan, 1), &bits));
+
+            // sitofp(x) + 0.5f is always finite and |v| >= 0.5f >= 2^-126 (IR_F32_NORMAL_NZ).
+            IrArray lds = ir_array(m, IR_ARRAY_GROUPSHARED, 8);
+            IrVal si = ir_cast(m, IR_SITOFP, IR_F32, ir_load(m, lds, i32c(0)));
+            IrVal half_shifted = ir_binop(m, IR_FADD, si, ir_const_f32(m, 0x3F000000u));
+            CHECK((ir_f32_props(m, half_shifted) & IR_F32_NORMAL_NZ) != 0);
+            // u + 1.0f is always finite with |v| >= 1.0f.
+            IrVal ui = ir_cast(m, IR_UITOFP, IR_F32, ir_load(m, lds, i32c(1)));
+            IrVal ge_one = ir_binop(m, IR_FADD, ui, ir_const_f32(m, 0x3F800000u));
+            CHECK(ir_f32_finite_ge_one(m, ge_one));
+            CHECK(!ir_f32_finite_ge_one(m, half_shifted));
+
+            // Sign-only mul_legacy select used by BOTH a raw store (observes -0.0, keeps select alive)
+            // and a -0.0-oblivious fmad(..., finite_k, 1.0) (unwraps straight to fmul).
+            IrVal z = ir_const_f32(m, 0u);
+            IrVal raw_f = ir_cast(m, IR_BITCAST, IR_F32, ir_load(m, lds, i32c(2)));
+            IrVal prod = ir_binop(m, IR_FMUL, raw_f, half_shifted);
+            IrVal c = ir_binop(m, IR_OR, ir_fcmp(m, IR_FCMP_OEQ, raw_f, z),
+                               ir_fcmp(m, IR_FCMP_OEQ, half_shifted, z));
+            IrVal ml = ir_select(m, c, z, prod);
+            ir_store(m, lds, i32c(3), ir_cast(m, IR_BITCAST, IR_I32, ml)); // keeps select alive
+            IrVal fmad_args[3] = {ml, ir_const_f32(m, 0x40000000u), ir_const_f32(m, 0x3F800000u)};
+            IrVal mad = ir_dxop(m, DXOP_FMad, IR_F32, fmad_args, 3);
+            ir_store(m, lds, i32c(4), ir_cast(m, IR_BITCAST, IR_I32, mad));
+            ir_ret(m);
+            ir_optimize(m);
+            CHECK(!ir_error(m));
+            // Verify FMad's first operand was unwrapped from `ml` (select) directly to an fmul.
+            bool unwrapped = false;
+            for (u32 bi = 0; bi < ir_block_count(m); bi++)
+                for (u32 ii = 0; ii < ir_inst_count(m, bi); ii++) {
+                    IrInstView iv = ir_inst(m, bi, ii);
+                    if (iv.opcode == IR_OP_DXOP && iv.aux == DXOP_FMad && iv.arg_count == 4) {
+                        IrVal arg0 = iv.args[1];
+                        for (u32 b2 = 0; b2 < ir_block_count(m); b2++)
+                            for (u32 i2 = 0; i2 < ir_inst_count(m, b2); i2++) {
+                                IrInstView dv = ir_inst(m, b2, i2);
+                                if (dv.value == arg0 && dv.opcode == IR_OP_BINOP && dv.sub == IR_FMUL)
+                                    unwrapped = true;
+                            }
+                    }
+                }
+            CHECK(unwrapped);
+        }
     }
 
     ir_set_wave_lanes(m, 0);

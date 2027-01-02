@@ -218,6 +218,8 @@ u32 ir_f32_props(const IrModule* m, IrVal v);
 // True when `v` is neither -0.0 nor a negative subnormal (which flushes to -0.0 under FTZ), so
 // (+0.0) + v === (-0.0) + v in every float mode. Independent of zero-sign selects dropped by ir_optimize.
 bool ir_f32_hides_neg_zero(const IrModule* m, IrVal v);
+// True when `v` is proven finite (never NaN, never Inf) and |v| >= 1.0f under every float mode.
+bool ir_f32_finite_ge_one(const IrModule* m, IrVal v);
 // Returns operand `arg_index` (0-based after the dx.op opcode constant) if `v` is a call to `dxop_aux`.
 IrVal ir_dxop_arg(const IrModule* m, IrVal v, u32 dxop_aux, u32 arg_index);
 // Examine a float select, including an i32 register select bitcast to f32.

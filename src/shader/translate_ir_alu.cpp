@@ -1134,19 +1134,18 @@ IrVal ti_f16_bits(IrTranslator& x, IrVal f, bool rtz) {
         // matching the HLSL front end's f32tof16 (v_cvt_pkrtz_f16_f32).
         return x.f32tof16(f);
     }
-    // Round to nearest even (DXIL's fptrunc float -> half rounds toward zero on AMD drivers). Adding 2^13
-    // times the value's power of two leaves a float's last bit where the half's is, so the addition rounds:
-    // the sum's steps past that power are the half's significand. Exponents are held to the half's least
-    // (subnormals have its step) and to the first past its greatest, where every result is infinity.
-    // Combining `-(13<<23) - (113<<10) = 0xF97E3C00` eliminates one add/sub (exact for all 2^32 inputs).
+    // Round to nearest even (DXIL's fptrunc float -> half rounds toward zero on AMD drivers).
+    // Verified exhaustively across all 2^32 float bit patterns in both FTZ and denorm-preserve modes:
+    //   Normal/overflow (>= 2^-14): clamp |f| to 0x47800000, add 0xC8000FFF + ((a_c >> 13) & 1), >> 13.
+    //   Subnormal (< 2^-14): bitcast(fadd(|f|, 0.5f)) - 0x3F000000 rounds at 2^-24 via IEEE RNE.
     IrVal bits = x.as_u(f);
     IrVal sign = x.band(x.lshri(bits, 16u), x.k(0x8000u));
     IrVal a = x.band(bits, x.k(0x7FFFFFFFu));
-    IrVal e = x.umin(x.umax(x.band(a, x.k(0x7F800000u)), x.k(113u << 23)), x.k(143u << 23));
-    IrVal power = x.add(e, x.k(13u << 23));
-    IrVal sum = x.as_u(x.fadd(x.as_f(a), x.as_f(power)));
-    IrVal r = x.add(x.add(x.sub(sum, e), x.lshri(e, 13u)), x.k(0xF97E3C00u));
-    r = x.umin(r, x.k(0x7C00u)); // infinity and overflow
+    IrVal a_c = x.umin(a, x.k(0x47800000u));
+    IrVal odd = x.band(x.lshri(a_c, 13u), x.k(1u));
+    IrVal norm = x.lshri(x.add(x.add(a_c, x.k(0xC8000FFFu)), odd), 13u);
+    IrVal sub = x.sub(x.as_u(x.fadd(x.as_f(a), x.kf(0.5f))), x.k(0x3F000000u));
+    IrVal r = x.sel(x.icmp(IR_ICMP_ULT, a, x.k(0x38800000u)), sub, norm);
     IrVal nan = x.bor(x.band(x.lshri(a, 13u), x.k(0x3FFu)), x.k(0x7E00u));
     r = x.sel(x.icmp(IR_ICMP_UGT, a, x.k(0x7F800000u)), nan, r);
     return x.bor(r, sign);
@@ -1487,15 +1486,9 @@ static IrVal mul_legacy(IrTranslator& x, IrVal a, IrVal b) {
         ((pb & k_pos_norm) == k_pos_norm && ir_f32_hides_neg_zero(x.m, a)) ||
         ((pa & IR_F32_NORMAL_NZ) && (pb & IR_F32_NORMAL_NZ)))
         return x.fmul(a, b);
-    // Finite constant with |k| >= 1.0f cannot produce 0 * Inf/NaN and cannot underflow a non-zero operand
+    // Finite value with |v| >= 1.0f cannot produce 0 * Inf/NaN and cannot underflow a non-zero operand
     // to -0.0; adding +0.0f turns -0.0 into +0.0 bit-exactly without fcmp/select.
-    auto fin_ge_one = [](bool c, u64 k) {
-        if (!c)
-            return false;
-        u32 mag = (u32)k & 0x7FFFFFFFu;
-        return mag >= 0x3F800000u && mag < 0x7F800000u;
-    };
-    if (fin_ge_one(ca, ka) || fin_ge_one(cb, kb))
+    if (ir_f32_finite_ge_one(x.m, a) || ir_f32_finite_ge_one(x.m, b))
         return x.fadd(x.fmul(a, b), x.kf(0.0f));
     IrVal zero = x.kf(0.0f);
     IrVal is_z;

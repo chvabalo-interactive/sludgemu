@@ -851,7 +851,7 @@ static void test_memory(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out,
     CHECK(count(dump, "br i1") == 1);
     CHECK(count(dump, "textureStore.i32") == 2 && count(dump, "textureStore.f32") == 2);
     CHECK(count(dump, "i32 undef, i32 1000, i32 0, i32 0, i32 0, i8 15)") == 1);
-    CHECK(count(dump, "ashr i32") == 2 && count(dump, "legacyF16ToF32") == 2);
+    CHECK(count(dump, "ashr i32") == 2 && count(dump, "legacyF16ToF32") == 1);
     CHECK(count(dump, "fptoui") == 0 && count(dump, "fptosi") == 0);
     // Loads from integer views give the texels' bits; only the float views' convert (to bits, to halves).
     // Nothing writes through the slot, so the run of loads switches across the 4 (view kind x element type)
@@ -2537,6 +2537,102 @@ void test_shader_translate_ir() {
     };
     CHECK(translate_with(ir, k_ps_cmp_wqm, sizeof(k_ps_cmp_wqm), pixel64, false, &desc, &out, &dump));
     CHECK(count(dump, "quadOp") >= 2);
+
+    // Interleaved read-only image loads from two heap descriptors coalesce into 2 view regions (not 4),
+    // while RAW hazards, stores, and EXEC writes block reordering across them.
+    {
+        ShaderInfo wave32 = memory_info(32);
+        static const u32 k_interleaved_loads[] = {
+            0xbe8c0302,             // s_mov_b32 s12, s2
+            0xbe8d0380,             // s_mov_b32 s13, 0
+            0xf40c0606, 0xfa000000, // s_load_dwordx8 s[24:31], s[12:13], 0x0  (desc A)
+            0xf40c0406, 0xfa000020, // s_load_dwordx8 s[16:23], s[12:13], 0x20 (desc B)
+            0x7e020280,             // v_mov_b32_e32 v1, 0
+            0xbf8cc07f,             // s_waitcnt lgkmcnt(0)
+            0xf0001108, 0x00060500, // image_load v5, v[0:1], s[24:31] dmask:0x1 dim:2D unorm (A)
+            0xf0001108, 0x00040600, // image_load v6, v[0:1], s[16:23] dmask:0x1 dim:2D unorm (B)
+            0xf0001108, 0x00060700, // image_load v7, v[0:1], s[24:31] dmask:0x1 dim:2D unorm (A)
+            0xf0001108, 0x00040800, // image_load v8, v[0:1], s[16:23] dmask:0x1 dim:2D unorm (B)
+            0x34040082,             // v_lshlrev_b32_e32 v2, 2, v0
+            0xbf8c3f70,             // s_waitcnt vmcnt(0)
+            0xe0701000, 0x80000502, // buffer_store_dword v5, v2, s[0:3], 0 offen
+            0xe0701100, 0x80000602, // buffer_store_dword v6, v2, s[0:3], 0 offen offset:256
+            0xe0701200, 0x80000702, // buffer_store_dword v7, v2, s[0:3], 0 offen offset:512
+            0xe0701300, 0x80000802, // buffer_store_dword v8, v2, s[0:3], 0 offen offset:768
+            END,
+        };
+        CHECK(translate_with(ir, k_interleaved_loads, sizeof(k_interleaved_loads), wave32, false, &desc,
+                             &out, &dump));
+        // Each coalesced 4-way view region emits 3 conditional branches and 1 {4098, 1033} RW float4 arm.
+        CHECK(count(dump, "br i1") == 6 &&
+              count(dump, "ResourceProperties { i32 4098, i32 1033 }") == 2);
+
+        // RAW hazard on coord v1 stops coalescing v7 into the first desc-A region (so 3 regions => 9 br i1).
+        static const u32 k_raw_hazard_loads[] = {
+            0xbe8c0302,             // s_mov_b32 s12, s2
+            0xbe8d0380,             // s_mov_b32 s13, 0
+            0xf40c0606, 0xfa000000, // s_load_dwordx8 s[24:31], s[12:13], 0x0  (desc A)
+            0xf40c0406, 0xfa000020, // s_load_dwordx8 s[16:23], s[12:13], 0x20 (desc B)
+            0x7e020280,             // v_mov_b32_e32 v1, 0
+            0xbf8cc07f,             // s_waitcnt lgkmcnt(0)
+            0xf0001108, 0x00060500, // image_load v5, v[0:1], s[24:31] dmask:0x1 dim:2D unorm (A)
+            0xf0001108, 0x00040600, // image_load v6, v[0:1], s[16:23] dmask:0x1 dim:2D unorm (B)
+            0x4a020081,             // v_add_nc_u32_e32 v1, 1, v0 (overwrites coord v1!)
+            0xf0001108, 0x00060700, // image_load v7, v[0:1], s[24:31] dmask:0x1 dim:2D unorm (A, after v1!)
+            0x34040082,             // v_lshlrev_b32_e32 v2, 2, v0
+            0xbf8c3f70,             // s_waitcnt vmcnt(0)
+            0xe0701000, 0x80000502, // buffer_store_dword v5, v2, s[0:3], 0 offen
+            0xe0701100, 0x80000602, // buffer_store_dword v6, v2, s[0:3], 0 offen offset:256
+            0xe0701200, 0x80000702, // buffer_store_dword v7, v2, s[0:3], 0 offen offset:512
+            END,
+        };
+        CHECK(translate_with(ir, k_raw_hazard_loads, sizeof(k_raw_hazard_loads), wave32, false, &desc,
+                             &out, &dump));
+        CHECK(count(dump, "br i1") == 9 &&
+              count(dump, "ResourceProperties { i32 4098, i32 1033 }") == 3);
+
+        // Intervening store is a hard barrier: v7 cannot be pulled across it into the first region.
+        static const u32 k_store_barrier_loads[] = {
+            0xbe8c0302,             // s_mov_b32 s12, s2
+            0xbe8d0380,             // s_mov_b32 s13, 0
+            0xf40c0606, 0xfa000000, // s_load_dwordx8 s[24:31], s[12:13], 0x0  (desc A)
+            0x7e020280,             // v_mov_b32_e32 v1, 0
+            0x34040082,             // v_lshlrev_b32_e32 v2, 2, v0
+            0xbf8cc07f,             // s_waitcnt lgkmcnt(0)
+            0xf0001108, 0x00060500, // image_load v5, v[0:1], s[24:31] dmask:0x1 dim:2D unorm (A)
+            0xe0701000, 0x80000502, // buffer_store_dword v5, v2, s[0:3], 0 offen (barrier!)
+            0xf0001108, 0x00060700, // image_load v7, v[0:1], s[24:31] dmask:0x1 dim:2D unorm (A)
+            0xbf8c3f70,             // s_waitcnt vmcnt(0)
+            0xe0701100, 0x80000702, // buffer_store_dword v7, v2, s[0:3], 0 offen offset:256
+            END,
+        };
+        CHECK(translate_with(ir, k_store_barrier_loads, sizeof(k_store_barrier_loads), wave32, false, &desc,
+                             &out, &dump));
+        CHECK(count(dump, "br i1") == 6 &&
+              count(dump, "ResourceProperties { i32 4098, i32 1033 }") == 2);
+
+        // Intervening EXEC write is a hard barrier: v7 cannot be pulled across it.
+        static const u32 k_exec_barrier_loads[] = {
+            0xbe8c0302,             // s_mov_b32 s12, s2
+            0xbe8d0380,             // s_mov_b32 s13, 0
+            0xf40c0606, 0xfa000000, // s_load_dwordx8 s[24:31], s[12:13], 0x0  (desc A)
+            0x7e020280,             // v_mov_b32_e32 v1, 0
+            0x34040082,             // v_lshlrev_b32_e32 v2, 2, v0
+            0xbf8cc07f,             // s_waitcnt lgkmcnt(0)
+            0xf0001108, 0x00060500, // image_load v5, v[0:1], s[24:31] dmask:0x1 dim:2D unorm (A)
+            0xbefe0391,             // s_mov_b32 exec_lo, 17 (barrier!)
+            0xf0001108, 0x00060700, // image_load v7, v[0:1], s[24:31] dmask:0x1 dim:2D unorm (A)
+            0xbefe04c1,             // s_mov_b64 exec, -1
+            0xbf8c3f70,             // s_waitcnt vmcnt(0)
+            0xe0701000, 0x80000502, // buffer_store_dword v5, v2, s[0:3], 0 offen
+            0xe0701100, 0x80000702, // buffer_store_dword v7, v2, s[0:3], 0 offen offset:256
+            END,
+        };
+        CHECK(translate_with(ir, k_exec_barrier_loads, sizeof(k_exec_barrier_loads), wave32, false, &desc,
+                             &out, &dump));
+        CHECK(count(dump, "br i1") >= 6 &&
+              count(dump, "ResourceProperties { i32 4098, i32 1033 }") == 2);
+    }
 
     // Compute, vertex and pixel programs so far: mesh programs take the HLSL path.
     ShaderInfo info = wave64_info();
