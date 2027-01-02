@@ -4,6 +4,7 @@
 #include <windows.h>
 
 #include "common/profile.h"
+#include "gpu/shader_programs.h"
 #include "test.h"
 
 void test_profile() {
@@ -42,6 +43,30 @@ void test_profile() {
     prof_record(PROF_PSO_ADMISSION, 800, 0xBEEFull, "wait", "PipelineAdmission");
     prof_record(PROF_PSO_ISOLATED_WALL, 4000, 0xBEEFull, "pso", "IsolatedComputeWall");
     prof_record(PROF_PSO_ISOLATED_DRIVER, 3000, 0xBEEFull);
+
+    // TSC microtimer: monotonic and within 10% of QPC over a 50 ms sleep.
+    u64 q0 = prof_now_qpc();
+    u64 t0 = prof_tsc_begin();
+    u64 t_mid = prof_tsc_end();
+    Sleep(50);
+    u64 t1 = prof_tsc_end();
+    u64 q1 = prof_now_qpc();
+    u64 tsc_us = prof_tsc_to_us(t1 - t0);
+    u64 qpc_us = prof_qpc_to_us(q1 - q0);
+    CHECK(t_mid >= t0 && t1 > t_mid);
+    CHECK(tsc_us >= qpc_us * 9 / 10 && tsc_us <= qpc_us * 11 / 10);
+
+    // Wall-clock union: overlapping enters measure wall time less than cumulative sum.
+    prof_union_enter(PROF_UNION_SHADER_BUSY);
+    Sleep(20);
+    prof_union_enter(PROF_UNION_SHADER_BUSY);
+    Sleep(20);
+    prof_union_leave(PROF_UNION_SHADER_BUSY);
+    Sleep(20);
+    prof_union_leave(PROF_UNION_SHADER_BUSY);
+    u64 wall_us = prof_union_total_us(PROF_UNION_SHADER_BUSY);
+    CHECK(wall_us >= 45000 && wall_us < 2000000);
+
     prof_frame_presented();
     Sleep(2);
     prof_frame_presented();
@@ -67,4 +92,34 @@ void test_profile() {
     }
     DeleteFileW(trace_path);
     printf("profile: thread activity scopes, stage timings, frame percentiles and Chrome Trace JSON ok\n");
+
+    // Micro-benchmark: shader_translation_stall_active() fast path must stay cheap on hosted CI too.
+    const u32 iters = 1000000;
+    volatile bool sink = false;
+    u64 f0 = prof_now_qpc();
+    for (u32 i = 0; i < iters; i++)
+        sink ^= shader_translation_stall_active();
+    u64 f1 = prof_now_qpc();
+    double idle_ns = (double)prof_qpc_to_us(f1 - f0) * 1000.0 / (double)iters;
+
+    u8 dummy = 0;
+    shader_hold_begin(&dummy);
+    u64 s0 = prof_now_qpc();
+    for (u32 i = 0; i < iters; i++)
+        sink ^= shader_translation_stall_active();
+    u64 s1 = prof_now_qpc();
+    shader_hold_end(&dummy);
+    double stall_ns = (double)prof_qpc_to_us(s1 - s0) * 1000.0 / (double)iters;
+    (void)sink;
+    printf("stall fast path: idle=%.2f ns/call, active=%.2f ns/call\n", idle_ns, stall_ns);
+    CHECK(idle_ns < 1000.0);
+    CHECK(stall_ns < 1000.0);
+
+    // Tombstone clearing: cycling far more than STALL_TABLE_CAP items must leave the table clean.
+    u8 ids[64] = {};
+    for (u32 i = 0; i < 5000; i++) {
+        shader_hold_begin(&ids[i % 64]);
+        shader_hold_end(&ids[i % 64]);
+    }
+    CHECK(!shader_stall_present());
 }
