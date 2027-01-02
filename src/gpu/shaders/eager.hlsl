@@ -8,9 +8,10 @@
 // title memory, through a window (at 2 * slot + 1). The passes reach them through the heap directly, so
 // one dispatch serves every slot.
 //
-// cs_flush: each group takes a stripe of live slots' summaries, then visits only the dirty slots. For
-// each 4 KiB the summary names it takes the bits and copies the dwords they name from the tile to title
-// memory and the slot's snapshot (u2).
+// cs_flush: each group owns a stripe of live slots (group.x + lane * p.a) and a slice of each slot's
+// 16 x 4 KiB parts (group.y, p.b groups per slot). It atomically claims its parts of any dirty slot's
+// summary with InterlockedAnd, then cooperatively streams changed dwords in 1 KiB chunks (64 threads)
+// from the tile to title memory and the slot's snapshot (u2).
 // cs_sync (one group per selected 4 KiB, not a serial loop per slot): the slot's snapshot
 // holds what the tile and title memory last agreed on. A dword of title memory that differs from it was
 // written by the CPU since: it goes to the tile. A dword of the tile that differs from it was written by GPU
@@ -38,8 +39,8 @@
 #endif
 
 struct Params {
-    uint a; // cs_mark: address, low half; cs_flush: group count (stride between slots)
-    uint b; // cs_mark: high half
+    uint a; // cs_mark: address, low half; cs_flush: X group count (stride between slots)
+    uint b; // cs_mark: high half; cs_flush: Y group count (part stripes per slot, divisor of 16)
     uint c; // cs_mark: bytes
 };
 
@@ -59,57 +60,62 @@ groupshared uint g_active;
 groupshared uint g_word_mask;
 groupshared uint g_summaries[32];
 
-void flush_slot(uint lane, uint slot, uint summary) {
+void flush_slot_64(uint t, uint slot, uint summary) {
     RWByteAddressBuffer tile = ResourceDescriptorHeap[slot * 2];
     RWByteAddressBuffer mem = ResourceDescriptorHeap[slot * 2 + 1];
-    uint q = lane >> 3;
-    uint shift = (lane & 7) * 4;
+    uint q = t >> 3;        // 0..7: which of the 8 bitmap words in a 1024-byte chunk
+    uint shift = (t & 7) * 4;
     while (summary != 0) {
         uint part = firstbitlow(summary); // 4 KiB of the page
         summary &= summary - 1;
-        uint word = 0;
-        uint bit_addr = EAGER_BITS + slot * EAGER_SLOT_BITS + (part * 32 + lane) * 4;
-        if (eager.Load(bit_addr) != 0)
-            eager.InterlockedExchange(bit_addr, 0, word);
-
         uint word_mask;
         if (WaveGetLaneCount() >= 32) {
-            word_mask = WaveActiveBallot(word != 0).x;
-        } else {
-            if (lane == 0)
-                g_word_mask = 0;
-            g_words[lane] = word;
+            if (t < 32) {
+                uint word = 0;
+                uint bit_addr = EAGER_BITS + slot * EAGER_SLOT_BITS + (part * 32 + t) * 4;
+                if (eager.Load(bit_addr) != 0)
+                    eager.InterlockedExchange(bit_addr, 0, word);
+                g_words[t] = word;
+                uint wm = WaveActiveBallot(word != 0).x;
+                if (t == 0)
+                    g_word_mask = wm;
+            }
             GroupMemoryBarrierWithGroupSync();
-            if (word != 0)
-                InterlockedOr(g_word_mask, 1u << lane);
+            word_mask = g_word_mask;
+        } else {
+            if (t == 0)
+                g_word_mask = 0;
+            GroupMemoryBarrierWithGroupSync();
+            if (t < 32) {
+                uint word = 0;
+                uint bit_addr = EAGER_BITS + slot * EAGER_SLOT_BITS + (part * 32 + t) * 4;
+                if (eager.Load(bit_addr) != 0)
+                    eager.InterlockedExchange(bit_addr, 0, word);
+                g_words[t] = word;
+                if (word != 0)
+                    InterlockedOr(g_word_mask, 1u << t);
+            }
             GroupMemoryBarrierWithGroupSync();
             word_mask = g_word_mask;
         }
 
-        // Visit only non-empty 512-byte chunks (4 bitmap words = 32 uint4s = 1 per thread).
-        // Active lanes stream contiguous 512-byte bursts while clean chunks are skipped via ctz.
+        // Visit only non-empty 1024-byte chunks (8 bitmap words = 64 uint4s = 1 per thread).
+        // Active lanes stream contiguous 1 KiB bursts while clean chunks are skipped via ctz.
         if (word_mask != 0) {
             uint m = word_mask;
             m |= m >> 1;
             m |= m >> 2;
-            uint chunks = m & 0x11111111u;
+            m |= m >> 4;
+            uint chunks = m & 0x01010101u;
+            uint part_at = part * 4096 + t * 16;
+            uint snap_base = slot * SNAPSHOT_BYTES;
             while (chunks != 0) {
-                uint j = firstbitlow(chunks) >> 2;
+                uint j = firstbitlow(chunks) >> 3; // 0..3
                 chunks &= chunks - 1;
-                uint base = j * 4;
-                uint w;
-                if (WaveGetLaneCount() >= 32) {
-                    uint w0 = WaveReadLaneAt(word, base + 0);
-                    uint w1 = WaveReadLaneAt(word, base + 1);
-                    uint w2 = WaveReadLaneAt(word, base + 2);
-                    uint w3 = WaveReadLaneAt(word, base + 3);
-                    w = q < 2 ? (q == 0 ? w0 : w1) : (q == 2 ? w2 : w3);
-                } else {
-                    w = g_words[base + q];
-                }
+                uint w = g_words[j * 8 + q];
                 uint bits = (w >> shift) & 15;
-                uint at = part * 4096 + j * 512 + lane * 16;
-                uint snap = slot * SNAPSHOT_BYTES + at;
+                uint at = part_at + j * 1024;
+                uint snap = snap_base + at;
                 // Dwords the GPU wrote with the value title memory and the tile last agreed on (the snapshot) are
                 // left alone: title memory holds that value already, or a newer one the CPU wrote, which wins as
                 // in cs_sync. GPU work often writes the same values again, and stores to title memory are the
@@ -134,48 +140,77 @@ void flush_slot(uint lane, uint slot, uint summary) {
                 }
             }
         }
-        if (WaveGetLaneCount() < 32)
-            GroupMemoryBarrierWithGroupSync(); // keep g_words/g_word_mask intact before the next part
+        // Keep g_words/g_word_mask intact across waves before the next part overwrites them.
+        if (summary != 0)
+            GroupMemoryBarrierWithGroupSync();
     }
 }
 
 [RootSignature(PASS_SIGNATURE)]
-[numthreads(32, 1, 1)]
+[numthreads(64, 1, 1)]
 void cs_flush(uint t : SV_GroupIndex, uint3 group : SV_GroupID) {
     uint high = list.Load(EAGER_SLOTS * 4);
     if (group.x >= high)
         return;
-    // When a wave covers all 32 threads, index by WaveGetLaneIndex() so ballot bits and
-    // WaveReadLaneAt match unconditionally without groupshared memory or barriers.
-    uint lane = WaveGetLaneCount() >= 32 ? WaveGetLaneIndex() : t;
-    uint slot = group.x + lane * p.a;
-    uint summary = 0;
-    if (slot < high && list.Load(slot * 4) != 0) {
-        uint sum_addr = EAGER_SUMMARY + slot * 4;
-        if (eager.Load(sum_addr) != 0)
-            eager.InterlockedExchange(sum_addr, 0, summary);
-    }
+    // Partition each slot's 16 x 4 KiB parts across group.y so a few dirty 64 KiB slots still
+    // fan out across multiple CUs and hide DRAM latency.
+    uint part_groups = max(p.b, 1u);
+    uint parts_per_y = 16u / part_groups;
+    uint part_mask = parts_per_y >= 16u ? 0xFFFFu : (((1u << parts_per_y) - 1u) << (group.y * parts_per_y));
     // Distribute consecutive dirty slots across groups. No global append buffer or reset:
-    // each live summary is claimed exactly once per dispatch, even on replay.
+    // each live summary part bit is claimed atomically once per dispatch, even on replay.
+    uint active;
     if (WaveGetLaneCount() >= 32) {
-        for (uint active = WaveActiveBallot(summary != 0).x; active != 0; active &= active - 1) {
-            uint bit = firstbitlow(active);
-            uint s_summary = WaveReadLaneAt(summary, bit);
-            flush_slot(lane, group.x + bit * p.a, s_summary);
+        if (t < 32) {
+            uint slot = group.x + t * p.a;
+            uint summary = 0;
+            if (slot < high && list.Load(slot * 4) != 0) {
+                uint sum_addr = EAGER_SUMMARY + slot * 4;
+                if ((eager.Load(sum_addr) & part_mask) != 0) {
+                    uint old_sum = 0;
+                    eager.InterlockedAnd(sum_addr, ~part_mask, old_sum);
+                    summary = old_sum & part_mask;
+                }
+            }
+            if (summary != 0)
+                g_summaries[t] = summary;
+            uint act = WaveActiveBallot(summary != 0).x;
+            if (t == 0)
+                g_active = act;
         }
+        GroupMemoryBarrierWithGroupSync();
+        active = g_active;
     } else {
-        if (lane == 0)
+        if (t == 0)
             g_active = 0;
         GroupMemoryBarrierWithGroupSync();
-        if (summary != 0) {
-            g_summaries[lane] = summary;
-            InterlockedOr(g_active, 1u << lane);
+        if (t < 32) {
+            uint slot = group.x + t * p.a;
+            uint summary = 0;
+            if (slot < high && list.Load(slot * 4) != 0) {
+                uint sum_addr = EAGER_SUMMARY + slot * 4;
+                if ((eager.Load(sum_addr) & part_mask) != 0) {
+                    uint old_sum = 0;
+                    eager.InterlockedAnd(sum_addr, ~part_mask, old_sum);
+                    summary = old_sum & part_mask;
+                }
+            }
+            if (summary != 0) {
+                g_summaries[t] = summary;
+                InterlockedOr(g_active, 1u << t);
+            }
         }
         GroupMemoryBarrierWithGroupSync();
-        for (uint active = g_active; active != 0; active &= active - 1) {
-            uint bit = firstbitlow(active);
-            flush_slot(lane, group.x + bit * p.a, g_summaries[bit]);
-        }
+        active = g_active;
+    }
+    if (active == 0)
+        return;
+    for (; active != 0; active &= active - 1) {
+        uint bit = firstbitlow(active);
+        flush_slot_64(t, group.x + bit * p.a, g_summaries[bit]);
+        // Keep g_summaries/g_words intact before looping into another dirty slot in this group.
+        if ((active & (active - 1)) != 0)
+            GroupMemoryBarrierWithGroupSync();
     }
 }
 

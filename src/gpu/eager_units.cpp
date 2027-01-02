@@ -574,11 +574,14 @@ D3D12_BARRIER_SYNC gpu_eager_flush_pre_sync(D3D12_COMMAND_LIST_TYPE list_type) {
 bool gpu_eager_record_flush(ID3D12GraphicsCommandList7* list, D3D12_COMMAND_LIST_TYPE list_type) {
     if (!g_eager.ready)
         return false;
-    // cs_flush takes 32 slot summaries per group, one bit each in its local work mask.
-    // Always dispatch all LIVE_SLOTS/32 groups so slots promoted on the page-table queue while
+    // cs_flush checks 32 slot summaries per X group and partitions each slot's 16 x 4 KiB parts
+    // across `part_groups` Y groups (4 parts per group) so even a few dirty pages fan out across CUs.
+    // Always dispatch all LIVE_SLOTS/32 X groups so slots promoted on the page-table queue while
     // earlier work on this queue is still in flight are never missed; idle groups exit on the GPU.
     static_assert(LIVE_SLOTS % 32 == 0);
     constexpr u32 groups = LIVE_SLOTS / 32;
+    constexpr u32 part_groups = 4;
+    static_assert(16u % part_groups == 0);
     InterlockedIncrement((volatile long*)&g_eager.stats.flushes);
     SLUDGE_PIX_GPU(list, "Coherence/Eager writeback");
     // Wait for buffer/UAV/copy/clear producers without draining RTV/DSV/Resolve stages.
@@ -592,8 +595,9 @@ bool gpu_eager_record_flush(ID3D12GraphicsCommandList7* list, D3D12_COMMAND_LIST
     list->SetComputeRootShaderResourceView(ROOT_LIST, g_eager.info->GetGPUVirtualAddress());
     list->SetComputeRootUnorderedAccessView(ROOT_EAGER, g_eager.eager_address);
     list->SetComputeRootUnorderedAccessView(ROOT_SNAPSHOTS, g_eager.snapshots_address);
-    list->SetComputeRoot32BitConstant(0, groups, 0);
-    list->Dispatch(groups, 1, 1);
+    u32 constants[2] = {groups, part_groups};
+    list->SetComputeRoot32BitConstants(0, 2, constants, 0);
+    list->Dispatch(groups, part_groups, 1);
     // Title memory written before what follows (the fence value write, then the signal).
     global_barrier(list, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
                    D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON);
