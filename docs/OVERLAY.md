@@ -148,7 +148,13 @@ follow the saved preference and allow in-game switching.
   The last evaluation shows the mode actually used, which depends on the game's render size.
 - FSR applies at the next launch, when the game asks FidelityFX for a render size or
   scale ratio. Automatic preserves the game's request. Games that choose their own
-  dimensions are unaffected.
+  dimensions are normally unaffected.
+
+When a valid local render-scale compatibility profile matches the launched
+build, the selected upscaling mode overrides the title's internal 3D render
+scale at the next launch. Automatic keeps the title's default scale, and window
+resolution remains independent. See [COMPAT_PROFILES.md](COMPAT_PROFILES.md) for
+the profile format and safety checks.
 
 Pipeline warm-up, GPU diagnostics and frame logging take effect at the next launch.
 Explicit launch flags take precedence without rewriting the saved preferences.

@@ -196,7 +196,9 @@ Set these before starting `sludgemu-cli.exe` (PowerShell: `$env:NAME = "value"`)
 | `SLUDGE_OVERLAY=1` | Show the in-game overlay from the first frame; see [OVERLAY.md](OVERLAY.md). Any value not starting with `0` enables it |
 | `SLUDGE_PROFILE=1` | Enable profiling, as `--profile` |
 | `SLUDGE_PROFILE_PATH=PATH` | Profile trace path, as `--profile=PATH` |
-| `SLUDGE_SHADER_CACHE=0` | Disable the persistent shader disk cache |
+| `SLUDGE_SHADER_CACHE=0` | Disable the persistent shader disk cache (translated programs are not reused, there is no pipeline book or warm-up, DXIL stays resident in memory, large compute shaders cannot use isolated helpers, and pixel shader code stays resident for per-pixel quad-mask variants) |
+| `SLUDGE_PSO_ADAPTIVE_RESERVE=0` | Disable adaptive per-class pipeline compile memory reserve estimation and keep the static size-based reserves |
+| `SLUDGE_RENDER_SCALE_PROFILE=PATH` | Load an optional local render-scale compatibility profile JSON from `PATH` instead of the default per-title `compat\render_scale.json` (see [COMPAT_PROFILES.md](COMPAT_PROFILES.md)) |
 | `SLUDGE_SHADER_BACKEND=dxil` \| `hlsl` | Shader backend (default `dxil`; `hlsl` sends every program through DXC; unknown values warn and use DXIL) |
 | `SLUDGE_DXIL_VALIDATE=1` | Validate every DXIL program with `dxil.dll` when present |
 | `SLUDGE_SHADER_DUMP=DIR` | Dump raw shader code and inputs (`.bin`, `.info`) plus translated HLSL (`.hlsl`) or the DXIL container (`.dxil`) there; retranslate offline with `shader_tool` |
