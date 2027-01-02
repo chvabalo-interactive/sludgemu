@@ -67,10 +67,47 @@ void test_profile() {
     u64 wall_us = prof_union_total_us(PROF_UNION_SHADER_BUSY);
     CHECK(wall_us >= 45000 && wall_us < 2000000);
 
+    prof_counter_add(PROF_CNT_DRAWS, 42);
+    prof_counter_add(PROF_CNT_DISPATCHES, 7);
+    prof_counter_add(PROF_CNT_EAGER_BYTES, 16384);
+    CHECK(prof_counter_get(PROF_CNT_DRAWS) >= 42);
+    CHECK(prof_counter_get(PROF_CNT_DISPATCHES) >= 7);
+    CHECK(prof_counter_get(PROF_CNT_EAGER_BYTES) >= 16384);
+    CHECK(prof_counter_get(PROF_COUNTER_COUNT) == 0);
+
     prof_frame_presented();
     Sleep(2);
     prof_frame_presented();
     prof_dump_summary("unit_test");
+
+    wchar_t summary_path[MAX_PATH];
+    wchar_t* slash = wcsrchr(trace_path, L'\\');
+    if (slash) {
+        size_t dlen = (size_t)(slash - trace_path);
+        wcsncpy(summary_path, trace_path, dlen);
+        summary_path[dlen] = 0;
+        wcscat(summary_path, L"\\sludgemu_summary.json");
+    } else {
+        wcscpy(summary_path, L"sludgemu_summary.json");
+    }
+    HANDLE sf = CreateFileW(summary_path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    CHECK(sf != INVALID_HANDLE_VALUE);
+    if (sf != INVALID_HANDLE_VALUE) {
+        DWORD sz = GetFileSize(sf, nullptr), rd = 0;
+        char* buf = (char*)calloc(1, (usize)sz + 1);
+        CHECK(buf && sz > 0 && ReadFile(sf, buf, sz, &rd, nullptr) && rd == sz);
+        if (buf) {
+            CHECK(strstr(buf, "\"schema_version\": 1") != nullptr);
+            CHECK(strstr(buf, "\"peak_private_mib\"") != nullptr);
+            CHECK(strstr(buf, "\"draws\": 42") != nullptr);
+            CHECK(strstr(buf, "\"dispatches\": 7") != nullptr);
+            CHECK(strstr(buf, "\"eager_bytes\": 16384") != nullptr);
+            CHECK(strstr(buf, "\"dir_route\"") == nullptr || strstr(buf, "\"stats\"") != nullptr);
+            free(buf);
+        }
+        CloseHandle(sf);
+    }
+    DeleteFileW(summary_path);
 
     HANDLE f = CreateFileW(trace_path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
     CHECK(f != INVALID_HANDLE_VALUE);

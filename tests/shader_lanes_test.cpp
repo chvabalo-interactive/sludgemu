@@ -4222,6 +4222,75 @@ static bool test_eager_store_gpu(GpuBench& b, bool mapped) {
     return ok;
 }
 
+// Audit regression: deferred directory-miss tracking must not let an OOB (>= 1 TiB) miss starve
+// subsequent valid in-bounds misses, and must record both pages of a straddling access via CAS.
+static constexpr u32 dir_miss_slot_of(u32 page) {
+    return (u32)((page * SHADER_DIRECTORY_MISS_HASH) >> (32 - SHADER_DIRECTORY_MISS_SLOT_BITS));
+}
+
+static bool test_deferred_directory_miss_gpu(GpuBench& b) {
+    constexpr u32 page_a = 0x10123u;
+    constexpr u32 page_b = 0x10124u;
+    constexpr u32 page_oob = 0xFFFFFFFFu;
+    static_assert(dir_miss_slot_of(page_a) != dir_miss_slot_of(page_b) &&
+                      dir_miss_slot_of(page_a) != dir_miss_slot_of(page_oob) &&
+                      dir_miss_slot_of(page_b) != dir_miss_slot_of(page_oob),
+                  "test pages must map to distinct miss-record slots");
+    static const u32 code[] = {
+        0xbefe0381,                              // s_mov_b32 exec_lo, 1
+        0x7e080280,                              // v_mov_b32 v4, 0
+        0x7e0a02ff, 0x00000200,                  // v_mov_b32 v5, 0x200 (2 TiB, OOB)
+        0xdc308000, 0x067d0004,                  // global_load_dword v6, v[4:5], off
+        0x7e1002ff, ((page_a & 0xFFFFu) << 16) | 0xFFFCu, // v_mov_b32 v8, straddling page_a..page_b
+        0x7e120281,                              // v_mov_b32 v9, 1 (0x1_0123_FFFC)
+        0xdc348000, 0x0a7d0008,                  // global_load_dwordx2 v[10:11], v[8:9], off
+        0xbf8c3f70,                              // s_waitcnt vmcnt(0)
+        0xbf810000,                              // s_endpgm
+    };
+    D3D12_RANGE none = {0, 0};
+    u32* p = nullptr;
+    ID3D12Resource* seed = make_buffer(b.device, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE,
+                                       D3D12_RESOURCE_STATE_GENERIC_READ, SHADER_MISS_BUFFER_BYTES);
+    if (!seed || FAILED(seed->Map(0, &none, (void**)&p))) {
+        release(seed);
+        return false;
+    }
+    memset(p, 0, SHADER_MISS_BUFFER_BYTES);
+    seed->Unmap(0, nullptr);
+    b.allocator->Reset();
+    b.list->Reset(b.allocator, nullptr);
+    b.list->CopyResource(b.misses, seed);
+    bool seeded = bench_finish(b);
+    release(seed);
+    if (!seeded)
+        return false;
+
+    ShaderInfo info = compute_info(32, 0);
+    info.wave_size = 32;
+    u32 out[OUTPUT_BYTES / 4];
+    if (run_dxil(b, "deferred dir miss", code, sizeof(code), info, false, false, out) != 1)
+        return false;
+
+    constexpr u32 miss_bytes = SHADER_DIRECTORY_MISS_SLOTS * sizeof(u32);
+    static_assert(miss_bytes <= OUTPUT_BYTES);
+    b.allocator->Reset();
+    b.list->Reset(b.allocator, nullptr);
+    b.list->CopyBufferRegion(b.readback, 0, b.misses, 0, miss_bytes);
+    D3D12_RANGE range = {0, miss_bytes};
+    if (!bench_finish(b) || FAILED(b.readback->Map(0, &range, (void**)&p)))
+        return false;
+    u32 got_a = p[dir_miss_slot_of(page_a)];
+    u32 got_b = p[dir_miss_slot_of(page_b)];
+    u32 got_oob = p[dir_miss_slot_of(page_oob)];
+    b.readback->Unmap(0, nullptr);
+    bool ok = (got_a == page_a && got_b == page_b && got_oob == page_oob);
+    if (!ok)
+        printf("FAIL shader lanes: deferred dir miss got a=0x%x (exp 0x%x) b=0x%x (exp 0x%x) "
+               "oob=0x%x (exp 0x%x)\n",
+               got_a, page_a, got_b, page_b, got_oob, page_oob);
+    return ok;
+}
+
 // Each four-lane group converts the same value into all four bytes of a distinct packed source.
 static const struct {
     u32 bits;
@@ -4681,6 +4750,7 @@ void test_shader_lanes() {
     // The eager fixture seeds the miss buffer and a private heap view. Run it last.
     CHECK(test_eager_store_gpu(b, false));
     CHECK(test_eager_store_gpu(b, true));
+    CHECK(test_deferred_directory_miss_gpu(b));
 
     const DxilTally& t = g_tally;
     printf("shader lanes: %u programs run on the GPU (waves of %u-%u lanes); DXIL path: %u run, %u match, "

@@ -1178,6 +1178,21 @@ static void test_page_diff_avx2_parity() {
         b[i] = 0xDEADBEEFu ^ i;
     check_case(0xFFFFu);
     check_case(0xA5A5u);
+    // 5. Exhaustive 8-bit mask parity (all 256 patterns, repeated across 8-dword boundaries and shifted).
+    memset(b, 0, n * sizeof(u32));
+    for (u32 m0 = 0; m0 < 256; m0++) {
+        for (u32 k = 0; k < 8; k++)
+            b[k] = (m0 & (1u << k)) ? (0x1000u + k) : 0u;
+        for (u32 k = 0; k < 8; k++)
+            b[8 + k] = ((m0 ^ 0xFFu) & (1u << k)) ? (0x2000u + k) : 0u;
+        for (u32 k = 0; k < 8; k++)
+            b[16 + k] = (k >= 5) ? (0x3000u + k) : 0u;
+        for (u32 k = 0; k < 8; k++)
+            b[24 + k] = 0x4000u + k;
+        for (u32 k = 0; k < 8; k++)
+            b[32 + k] = (m0 & (1u << k)) ? (0x5000u + k) : 0u;
+        check_case(0x0001u);
+    }
     free(a);
     free(b);
 }

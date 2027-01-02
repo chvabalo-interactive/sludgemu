@@ -4,6 +4,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <windows.h>
 
 #include "core/workload_budget.h"
 #include "gpu/shader_schedule.h"
@@ -468,10 +469,39 @@ static void test_workload_budget() {
     CHECK(workload_waiters(WORKLOAD_BG_SHADER) == 0);
 }
 
+static DWORD WINAPI workload_underflow_worker(LPVOID) {
+    for (u32 i = 0; i < 4000; i++) {
+        workload_enter(WORKLOAD_AHEAD_COMPILE);
+        workload_leave(WORKLOAD_AHEAD_COMPILE);
+        workload_leave(WORKLOAD_AHEAD_COMPILE); // deliberate extra leave exercises CAS zero clamp
+        workload_wait_enter(WORKLOAD_AHEAD_COMPILE);
+        workload_wait_leave(WORKLOAD_AHEAD_COMPILE);
+        workload_wait_leave(WORKLOAD_AHEAD_COMPILE);
+    }
+    return 0;
+}
+
+static void test_workload_budget_concurrent_clamp() {
+    HANDLE threads[8] = {};
+    for (u32 i = 0; i < ARRAY_COUNT(threads); i++) {
+        threads[i] = CreateThread(nullptr, 0, workload_underflow_worker, nullptr, 0, nullptr);
+        CHECK(threads[i] != nullptr);
+    }
+    WaitForMultipleObjects(ARRAY_COUNT(threads), threads, TRUE, INFINITE);
+    for (u32 i = 0; i < ARRAY_COUNT(threads); i++)
+        CloseHandle(threads[i]);
+    CHECK(workload_active(WORKLOAD_AHEAD_COMPILE) == 0);
+    CHECK(workload_waiters(WORKLOAD_AHEAD_COMPILE) == 0);
+    // Single enter/leave after heavy underflow stress must behave accurately.
+    CHECK(workload_enter(WORKLOAD_AHEAD_COMPILE) == 1);
+    CHECK(workload_leave(WORKLOAD_AHEAD_COMPILE) == 0);
+}
+
 void test_shader_schedule() {
     test_schedule_for_machine();
     test_pipeline_compile_pool();
     test_workload_budget();
+    test_workload_budget_concurrent_clamp();
     test_compile_admission();
     test_job_heap_order();
     test_pick();

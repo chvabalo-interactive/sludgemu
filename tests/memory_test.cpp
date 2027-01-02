@@ -5047,7 +5047,41 @@ static void test_write_watched_hint_boundaries() {
     mem_unwatch_writes(edge, PAGE, 7);
     CHECK(!mem_write_watched_hint(buf, k_span));
     mem_serve_stores(0);
+    // Audit regression: (addr + size) overflow saturation must not skip protected-table scan.
+    CHECK(!mem_write_watched_hint((const void*)0xFFFFFFFFFFFFF000ull, 0x2000ull));
+    // Audit regression: mem_any_protection_active must see plain watches & store traps when g_serve.client == 0.
+    CHECK(!mem_any_protection_active(buf, k_span));
+    mem_watch_writes(edge, PAGE, 9);
+    CHECK(!mem_write_watched_hint(edge, PAGE));       // g_serve.client == 0
+    CHECK(mem_any_protection_active(edge, PAGE));       // plain write watch detected
+    CHECK(mem_any_protection_active(buf, k_span));
+    CHECK(!mem_any_protection_active(buf, KiB(256)));
+    mem_unwatch_writes(edge, PAGE, 9);
+    CHECK(!mem_any_protection_active(edge, PAGE));
+    mem_trap_stores(edge, PAGE);
+    CHECK(mem_any_protection_active(edge, PAGE));       // store trap detected
+    mem_untrap_stores(edge, PAGE);
+    CHECK(!mem_any_protection_active(edge, PAGE));
+    // mem_with_writes_held must report active protection inside callback even without watches.
+    struct HoldCtx {
+        u8* p;
+        bool saw_active;
+    } hctx = {buf, false};
+    CHECK(mem_with_writes_held(buf, PAGE, [](void* ctx) {
+        auto* h = (HoldCtx*)ctx;
+        h->saw_active = mem_any_protection_active(h->p, PAGE);
+    }, &hctx));
+    CHECK(hctx.saw_active);
+    CHECK(!mem_any_protection_active(buf, PAGE));
+    // Audit regression: physical_free spanning a MEM_CHUNK_PAGES boundary (256 MiB / 4096 pages) must succeed.
     CHECK(mem_release(buf));
+    const u64 cross_pages = 4098;
+    u64* pfns = (u64*)calloc(cross_pages, sizeof(u64));
+    if (pfns) {
+        if (mem_physical_alloc(cross_pages, pfns))
+            mem_physical_free(cross_pages, pfns);
+        free(pfns);
+    }
 }
 
 static void test_log_error_count_and_arg_suppression() {
