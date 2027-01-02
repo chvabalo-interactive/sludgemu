@@ -551,6 +551,111 @@ void test_shader_cache_ownership() {
         shader_cache_close();
         remove_tree(compat_root);
     }
+
+    // Verify programs.idx sidecar crash-safety and self-healing:
+    // (1) missing programs.idx (upgrade of existing pack),
+    // (2) truncated programs.idx tail,
+    // (3) corrupt mid-file programs.idx record,
+    // (4) external replacement of programs.pack (anchor mismatch -> full rebuild).
+    {
+        wchar_t idx_root[MAX_PATH], idx_path[MAX_PATH], pack_path[MAX_PATH];
+        _snwprintf(idx_root, MAX_PATH, L"%s_idx", root);
+        remove_tree(idx_root);
+        CHECK(shader_cache_open(idx_root, 0x888ull));
+        ShaderBinary bins[4] = {};
+        for (u32 i = 0; i < 4; i++) {
+            make_binary(&bins[i], 10 + i);
+            CHECK(shader_cache_store(0xF000ull + i, 256 + i, bins[i]));
+        }
+        _snwprintf(idx_path, MAX_PATH, L"%sprograms.idx", shader_cache_folder());
+        _snwprintf(pack_path, MAX_PATH, L"%sprograms.pack", shader_cache_folder());
+        shader_cache_close();
+
+        // Normal reopen via programs.idx
+        CHECK(shader_cache_open(idx_root, 0x888ull));
+        for (u32 i = 0; i < 4; i++)
+            CHECK(load_matches(0xF000ull + i, 256 + i, bins[i]));
+        shader_cache_close();
+
+        // (1) Missing programs.idx: must rebuild seamlessly from programs.pack
+        CHECK(DeleteFileW(idx_path));
+        CHECK(shader_cache_open(idx_root, 0x888ull));
+        for (u32 i = 0; i < 4; i++)
+            CHECK(load_matches(0xF000ull + i, 256 + i, bins[i]));
+        shader_cache_close();
+        CHECK(GetFileAttributesW(idx_path) != INVALID_FILE_ATTRIBUTES);
+
+        // (2) Truncated programs.idx (cut 40 bytes off end -> drops >=1 record, healed by tail scan)
+        {
+            HANDLE f = CreateFileW(idx_path, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+            CHECK(f != INVALID_HANDLE_VALUE);
+            if (f != INVALID_HANDLE_VALUE) {
+                LARGE_INTEGER sz = {};
+                CHECK(GetFileSizeEx(f, &sz) && sz.QuadPart > 48);
+                sz.QuadPart -= 40;
+                CHECK(SetFilePointerEx(f, sz, nullptr, FILE_BEGIN) && SetEndOfFile(f));
+                CloseHandle(f);
+            }
+        }
+        CHECK(shader_cache_open(idx_root, 0x888ull));
+        for (u32 i = 0; i < 4; i++)
+            CHECK(load_matches(0xF000ull + i, 256 + i, bins[i]));
+        shader_cache_close();
+
+        // (3) Corrupt mid-file record in programs.idx (record #2 offset flipped)
+        {
+            HANDLE f = CreateFileW(idx_path, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+            CHECK(f != INVALID_HANDLE_VALUE);
+            if (f != INVALID_HANDLE_VALUE) {
+                LARGE_INTEGER at = {};
+                at.QuadPart = 16 + 32 * 2 + 8;
+                u8 b = 0;
+                DWORD n = 0;
+                CHECK(SetFilePointerEx(f, at, nullptr, FILE_BEGIN) && ReadFile(f, &b, 1, &n, nullptr) && n == 1);
+                b ^= 0xFF;
+                CHECK(SetFilePointerEx(f, at, nullptr, FILE_BEGIN) && WriteFile(f, &b, 1, &n, nullptr) && n == 1);
+                CloseHandle(f);
+            }
+        }
+        CHECK(shader_cache_open(idx_root, 0x888ull));
+        for (u32 i = 0; i < 4; i++)
+            CHECK(load_matches(0xF000ull + i, 256 + i, bins[i]));
+        shader_cache_close();
+
+        // (4) Anchor mismatch: swap programs.pack with a different 4-record pack while keeping old programs.idx
+        wchar_t alt_root[MAX_PATH], alt_pack[MAX_PATH];
+        _snwprintf(alt_root, MAX_PATH, L"%s_idx_alt", root);
+        remove_tree(alt_root);
+        CHECK(shader_cache_open(alt_root, 0x888ull));
+        ShaderBinary alt_bins[4] = {};
+        for (u32 i = 0; i < 4; i++) {
+            make_binary(&alt_bins[i], 50 + i);
+            CHECK(shader_cache_store(0xE100ull + i, 512 + i, alt_bins[i]));
+        }
+        _snwprintf(alt_pack, MAX_PATH, L"%sprograms.pack", shader_cache_folder());
+        shader_cache_close();
+        CHECK(CopyFileW(alt_pack, pack_path, FALSE));
+        CHECK(shader_cache_open(idx_root, 0x888ull));
+        for (u32 i = 0; i < 4; i++) {
+            CHECK(load_matches(0xE100ull + i, 512 + i, alt_bins[i]));
+            ShaderBinary miss = {};
+            CHECK(!shader_cache_load(0xF000ull + i, 256 + i, &miss));
+        }
+        shader_cache_close();
+
+        // (5) Read-only reopen after replacement must also see alt_bins cleanly.
+        CHECK(shader_cache_open(idx_root, 0x888ull, false));
+        for (u32 i = 0; i < 4; i++)
+            CHECK(load_matches(0xE100ull + i, 512 + i, alt_bins[i]));
+        shader_cache_close();
+
+        for (u32 i = 0; i < 4; i++) {
+            shader_binary_free(&bins[i]);
+            shader_binary_free(&alt_bins[i]);
+        }
+        remove_tree(alt_root);
+        remove_tree(idx_root);
+    }
 }
 
 

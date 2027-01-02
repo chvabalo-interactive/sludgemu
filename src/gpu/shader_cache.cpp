@@ -18,9 +18,29 @@
 #define FAILED_FORMAT  1u
 #define FAILED_FILE    L"failed.log"
 #define PACK_FILE      L"programs.pack"
+#define PACK_INDEX_FILE L"programs.idx"
+#define PACK_INDEX_MAGIC 0x49434c53u // "SLCI"
+#define PACK_INDEX_FORMAT 1u
 
 // Nothing translated comes near this; a larger file is damaged.
 #define PROGRAM_MAX_FILE (64u << 20)
+
+struct PackIndexHeader {
+    u32 magic;
+    u32 format;
+    u64 generation;
+};
+
+struct PackIndexRecord {
+    u64 key;
+    u64 offset;
+    u32 code_size;
+    u32 payload_size;
+    u64 check; // hash of first 24 bytes seeded with generation
+};
+
+static_assert(sizeof(PackIndexHeader) == 16, "pack index header layout");
+static_assert(sizeof(PackIndexRecord) == 32, "pack index record layout");
 
 struct ProgramHeader {
     u32 magic;
@@ -82,6 +102,7 @@ static struct {
     u32 failed_cap;           // power of two
     u32 failed_count;
     HANDLE pack_file;         // INVALID_HANDLE_VALUE when unavailable
+    HANDLE pack_idx_file;     // persistent append-only sidecar index (programs.idx)
     HANDLE pack_read_file;    // overlapped read-only handle: concurrent indexed reads, no seek/lock
     u64 pack_write_pos;
     bool pack_writable;
@@ -95,8 +116,8 @@ static struct {
     u32 io_event_capacity;
     SRWLOCK io_event_lock;
 } g_cache = {false, 0, {}, {}, INVALID_HANDLE_VALUE, SRWLOCK_INIT, INVALID_HANDLE_VALUE, SRWLOCK_INIT,
-             nullptr, 0, 0, INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE, 0, false, SRWLOCK_INIT,
-             nullptr, 0, 0, 0, nullptr, 0, 0, SRWLOCK_INIT};
+             nullptr, 0, 0, INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE, 0, false,
+             SRWLOCK_INIT, nullptr, 0, 0, 0, nullptr, 0, 0, SRWLOCK_INIT};
 
 static u64 hash_bytes(const void* data, usize size, u64 h) {
     const u8* p = (const u8*)data;
@@ -276,9 +297,32 @@ static bool pack_index_get_locked(u64 key, u32 code_size, u64* offset, u32* payl
     return false;
 }
 
+static u64 pack_idx_check(const PackIndexRecord& r) {
+    return hash_bytes(&r, offsetof(PackIndexRecord, check), HASH_BASIS ^ g_cache.generation);
+}
+
+static bool pack_verify_anchor(HANDLE pack_f, const PackIndexRecord& rec) {
+    LARGE_INTEGER at;
+    at.QuadPart = (LONGLONG)rec.offset;
+    ProgramHeader h = {};
+    DWORD read = 0;
+    return SetFilePointerEx(pack_f, at, nullptr, FILE_BEGIN) && ReadFile(pack_f, &h, sizeof(h), &read, nullptr) &&
+           read == sizeof(h) && h.magic == PROGRAM_MAGIC && h.format == PROGRAM_FORMAT &&
+           h.generation == g_cache.generation && h.key == rec.key && h.code_size == rec.code_size &&
+           h.payload_size == rec.payload_size;
+}
+
+static void pack_index_clear_locked() {
+    free(g_cache.pack_slots);
+    g_cache.pack_slots = nullptr;
+    g_cache.pack_cap = 0;
+    g_cache.pack_count = 0;
+}
+
 static void pack_open_locked(bool writable) {
-    wchar_t ppath[MAX_PATH];
+    wchar_t ppath[MAX_PATH], ipath[MAX_PATH];
     _snwprintf(ppath, MAX_PATH, L"%s%s", g_cache.folder, PACK_FILE);
+    _snwprintf(ipath, MAX_PATH, L"%s%s", g_cache.folder, PACK_INDEX_FILE);
     HANDLE f = writable
                    ? CreateFileW(ppath, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                  nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr)
@@ -294,6 +338,89 @@ static void pack_open_locked(bool writable) {
         return;
     u64 total = (u64)file_size.QuadPart;
     u64 pos = 0;
+    u64 idx_valid_end = 0;
+    bool idx_valid_header = false;
+    bool idx_dirty = false;
+    u32 idx_count = 0;
+
+    // 1. Fast path: load crash-safe sidecar index (programs.idx) sequentially in 64 KiB chunks.
+    HANDLE idxf = writable
+                      ? CreateFileW(ipath, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                    nullptr, OPEN_ALWAYS, FILE_FLAG_SEQUENTIAL_SCAN, nullptr)
+                      : CreateFileW(ipath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                    OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (idxf != INVALID_HANDLE_VALUE && total > 0) {
+        PackIndexHeader ih = {};
+        DWORD read = 0;
+        if (ReadFile(idxf, &ih, sizeof(ih), &read, nullptr) && read == sizeof(ih) &&
+            ih.magic == PACK_INDEX_MAGIC && ih.format == PACK_INDEX_FORMAT &&
+            ih.generation == g_cache.generation) {
+            idx_valid_header = true;
+            idx_valid_end = sizeof(ih);
+            PackIndexRecord first_rec = {}, last_rec = {};
+            PackIndexRecord batch[2048]; // 64 KiB sequential chunk
+            bool more = true;
+            while (more) {
+                if (!ReadFile(idxf, batch, sizeof(batch), &read, nullptr) || read == 0)
+                    break;
+                u32 n = read / sizeof(PackIndexRecord);
+                more = (read == sizeof(batch));
+                for (u32 i = 0; i < n; i++) {
+                    const PackIndexRecord& r = batch[i];
+                    if (r.offset != pos || r.payload_size <= PAYLOAD_FIXED_BYTES ||
+                        r.payload_size > PROGRAM_MAX_FILE - sizeof(ProgramHeader) ||
+                        pos + sizeof(ProgramHeader) + r.payload_size > total ||
+                        r.check != pack_idx_check(r)) {
+                        more = false;
+                        idx_dirty = true;
+                        break;
+                    }
+                    if (idx_count == 0)
+                        first_rec = r;
+                    last_rec = r;
+                    pack_index_put_locked(r.key, r.code_size, r.offset, r.payload_size);
+                    pos += sizeof(ProgramHeader) + (u64)r.payload_size;
+                    idx_valid_end += sizeof(PackIndexRecord);
+                    idx_count++;
+                }
+                if (n * sizeof(PackIndexRecord) != read) {
+                    more = false;
+                    idx_dirty = true;
+                }
+            }
+            // Anchor check: verify first and last indexed ProgramHeader match programs.pack.
+            if (idx_count > 0 && (!pack_verify_anchor(f, first_rec) ||
+                                  (idx_count > 1 && !pack_verify_anchor(f, last_rec)))) {
+                pack_index_clear_locked();
+                pos = 0;
+                idx_count = 0;
+                idx_valid_end = sizeof(PackIndexHeader);
+                idx_dirty = true;
+            }
+        } else {
+            idx_dirty = true;
+        }
+    } else if (idxf != INVALID_HANDLE_VALUE) {
+        PackIndexHeader ih = {};
+        DWORD read = 0;
+        if (ReadFile(idxf, &ih, sizeof(ih), &read, nullptr) && read == sizeof(ih) &&
+            ih.magic == PACK_INDEX_MAGIC && ih.format == PACK_INDEX_FORMAT &&
+            ih.generation == g_cache.generation) {
+            idx_valid_header = true;
+            idx_valid_end = sizeof(ih);
+            LARGE_INTEGER isz = {};
+            if (GetFileSizeEx(idxf, &isz) && (u64)isz.QuadPart != sizeof(ih))
+                idx_dirty = true;
+        } else {
+            idx_dirty = true;
+        }
+    }
+
+    // 2. Incremental tail scan for any records appended past programs.idx (or full scan on upgrade).
+    struct TailList {
+        PackIndexRecord* data;
+        u32 count, cap;
+    } tail = {};
     while (pos + sizeof(ProgramHeader) <= total) {
         LARGE_INTEGER at;
         at.QuadPart = (LONGLONG)pos;
@@ -307,22 +434,67 @@ static void pack_open_locked(bool writable) {
             pos + sizeof(ProgramHeader) + h.payload_size > total)
             break;
         pack_index_put_locked(h.key, h.code_size, pos, h.payload_size);
+        if (writable && idxf != INVALID_HANDLE_VALUE) {
+            if (tail.count == tail.cap) {
+                u32 new_cap = tail.cap ? tail.cap * 2 : 256;
+                auto* grown = (PackIndexRecord*)realloc(tail.data, (usize)new_cap * sizeof(PackIndexRecord));
+                if (grown) {
+                    tail.data = grown;
+                    tail.cap = new_cap;
+                }
+            }
+            if (tail.count < tail.cap) {
+                PackIndexRecord rec = {h.key, pos, h.code_size, h.payload_size, 0};
+                rec.check = pack_idx_check(rec);
+                tail.data[tail.count++] = rec;
+            }
+        }
         pos += sizeof(ProgramHeader) + (u64)h.payload_size;
     }
+
     if (writable && pos != total) {
         LARGE_INTEGER end;
         end.QuadPart = (LONGLONG)pos;
         SetFilePointerEx(f, end, nullptr, FILE_BEGIN);
         SetEndOfFile(f);
     }
+
+    // 3. Synchronize writable programs.idx handle (truncate any torn tail and append missing records).
+    if (writable && idxf != INVALID_HANDLE_VALUE) {
+        bool ok = true;
+        if (!idx_valid_header) {
+            PackIndexHeader fresh = {PACK_INDEX_MAGIC, PACK_INDEX_FORMAT, g_cache.generation};
+            LARGE_INTEGER z = {};
+            DWORD wr = 0;
+            ok = SetFilePointerEx(idxf, z, nullptr, FILE_BEGIN) &&
+                 WriteFile(idxf, &fresh, sizeof(fresh), &wr, nullptr) && wr == sizeof(fresh);
+            idx_valid_end = sizeof(fresh);
+            idx_dirty = true;
+        }
+        if (ok && (idx_dirty || tail.count)) {
+            LARGE_INTEGER end;
+            end.QuadPart = (LONGLONG)idx_valid_end;
+            ok = SetFilePointerEx(idxf, end, nullptr, FILE_BEGIN) && SetEndOfFile(idxf);
+            if (ok && tail.count) {
+                DWORD bytes = tail.count * sizeof(PackIndexRecord);
+                DWORD wr = 0;
+                ok = WriteFile(idxf, tail.data, bytes, &wr, nullptr) && wr == bytes;
+            }
+        }
+        if (ok) {
+            g_cache.pack_idx_file = idxf;
+        } else {
+            CloseHandle(idxf);
+            g_cache.pack_idx_file = INVALID_HANDLE_VALUE;
+        }
+    } else if (idxf != INVALID_HANDLE_VALUE) {
+        CloseHandle(idxf);
+    }
+    free(tail.data);
+
     g_cache.pack_write_pos = pos;
     g_cache.pack_read_file = CreateFileW(ppath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                                          OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
-    // No mapping of the pack is kept: a whole-file view would stay live for the process's life and
-    // its touched pages could persist as resident file-backed pages (not pinned — Windows may trim
-    // them under pressure), while loads are one indexed pread each (the index above is built the
-    // same way). Programs loaded this way own a copy of their DXIL, shared across identical
-    // payloads by the interning in shader_programs.
 }
 
 // Manual-reset completion events pooled for the cache's lifetime (created on demand, all closed
@@ -383,6 +555,9 @@ static void pack_close_locked() {
     if (g_cache.pack_read_file != INVALID_HANDLE_VALUE)
         CloseHandle(g_cache.pack_read_file);
     g_cache.pack_read_file = INVALID_HANDLE_VALUE;
+    if (g_cache.pack_idx_file != INVALID_HANDLE_VALUE)
+        CloseHandle(g_cache.pack_idx_file);
+    g_cache.pack_idx_file = INVALID_HANDLE_VALUE;
     if (g_cache.pack_file != INVALID_HANDLE_VALUE)
         CloseHandle(g_cache.pack_file);
     g_cache.pack_file = INVALID_HANDLE_VALUE;
@@ -636,6 +811,18 @@ static bool pack_append_bytes(u64 key, u32 code_size, u32 payload_size, const u8
             written == (DWORD)total_bytes) {
             u64 off = g_cache.pack_write_pos;
             g_cache.pack_write_pos += total_bytes;
+            if (g_cache.pack_idx_file != INVALID_HANDLE_VALUE) {
+                PackIndexRecord rec = {key, off, code_size, payload_size, 0};
+                rec.check = pack_idx_check(rec);
+                LARGE_INTEGER z = {};
+                DWORD iwr = 0;
+                if (!SetFilePointerEx(g_cache.pack_idx_file, z, nullptr, FILE_END) ||
+                    !WriteFile(g_cache.pack_idx_file, &rec, sizeof(rec), &iwr, nullptr) ||
+                    iwr != sizeof(rec)) {
+                    CloseHandle(g_cache.pack_idx_file);
+                    g_cache.pack_idx_file = INVALID_HANDLE_VALUE;
+                }
+            }
             // A written record that couldn't be indexed isn't reloadable this run.
             // Let the caller try the individual-file fallback before dropping ownership.
             ok = pack_index_put_locked(key, code_size, off, payload_size);

@@ -784,7 +784,10 @@ static BOOL CALLBACK create_device(PINIT_ONCE, void*, void**) {
     // root signature: pipelines then compile as they did in the warm-up's helpers (gpu/static_samplers.h).
     static_samplers_open(g_device, shader_cache_root(), true);
     pipeline_store_open(driver_fingerprint_locked());
-    pipeline_store_start_writer(shader_programs_schedule().background);
+    u32 writer_depth = shader_programs_schedule().background * 8u;
+    if (writer_depth < 64u)
+        writer_depth = 64u;
+    pipeline_store_start_writer(writer_depth);
     usize present_size = 0;
     const void* present = presenter_root_signature(&present_size);
     static_samplers_note_signature(present, present_size);

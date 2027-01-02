@@ -248,7 +248,8 @@ static int compare_known(const void* a, const void* b) {
 // The store's most recent use: the latest last write time of any entry (any layout), 0 for none.
 static u64 newest_entry(const wchar_t* pattern) {
     WIN32_FIND_DATAW fd;
-    HANDLE find = FindFirstFileW(pattern, &fd);
+    HANDLE find = FindFirstFileExW(pattern, FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr,
+                                   FIND_FIRST_EX_LARGE_FETCH);
     if (find == INVALID_HANDLE_VALUE)
         return 0;
     u64 newest = 0, key, tag;
@@ -262,29 +263,48 @@ static u64 newest_entry(const wchar_t* pattern) {
     return newest;
 }
 
-// Lists this build's entries not past `max_age_days` into g_store.known.
+// Lists this build's entries not past `max_age_days` into g_store.known in a single directory pass.
 static bool list_entries(u32 max_age_days) {
     wchar_t pattern[MAX_PATH];
     _snwprintf(pattern, MAX_PATH, L"%s*.code", g_store.folder);
     pattern[MAX_PATH - 1] = 0;
-    u64 cutoff = code_store_cutoff(newest_entry(pattern), max_age_days);
-    u64 refresh_before = now_filetime() - TOUCH_AFTER_SECONDS * FILETIME_SECOND;
     WIN32_FIND_DATAW fd;
-    HANDLE find = FindFirstFileW(pattern, &fd);
+    HANDLE find = FindFirstFileExW(pattern, FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr,
+                                   FIND_FIRST_EX_LARGE_FETCH);
     if (find == INVALID_HANDLE_VALUE)
         return GetLastError() == ERROR_FILE_NOT_FOUND; // an empty store
-    u64 key, tag;
+
+    struct PendingEntry {
+        u64 key;
+        u64 written;
+    };
+    Array<PendingEntry> candidates = {};
+    u64 newest = 0, key = 0, tag = 0;
     do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+            continue;
         u64 written = filetime_u64(fd.ftLastWriteTime);
-        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
-            !code_entry_parse_name(fd.cFileName, &key, &tag) || tag != g_store.tag || written < cutoff)
-            continue; // past its age: left to the prune job (any layout)
-        g_store.known.push({key, written < refresh_before ? 1u : 0u, 0});
+        if (!code_entry_parse_name(fd.cFileName, &key, &tag))
+            continue;
+        if (written > newest)
+            newest = written; // tracks last write time of ANY layout, matching newest_entry()
+        if (tag == g_store.tag)
+            candidates.push({key, written});
     } while (FindNextFileW(find, &fd));
     DWORD error = GetLastError();
     FindClose(find);
-    if (error != ERROR_NO_MORE_FILES)
+    if (error != ERROR_NO_MORE_FILES) {
+        candidates.release();
         return false;
+    }
+
+    u64 cutoff = code_store_cutoff(newest, max_age_days);
+    u64 refresh_before = now_filetime() - TOUCH_AFTER_SECONDS * FILETIME_SECOND;
+    for (u32 i = 0; i < candidates.count; i++) {
+        if (candidates[i].written >= cutoff)
+            g_store.known.push({candidates[i].key, candidates[i].written < refresh_before ? 1u : 0u, 0});
+    }
+    candidates.release();
     if (g_store.known.count)
         qsort(g_store.known.data, g_store.known.count, sizeof(KnownEntry), compare_known);
     return true;

@@ -421,19 +421,34 @@ void pipeline_store_open(u64 driver) {
     pattern[MAX_PATH - 1] = 0;
     AcquireSRWLockExclusive(&g_store.lock);
     g_store.driver = driver;
-    h = FindFirstFileW(pattern, &f);
+    h = FindFirstFileExW(pattern, FindExInfoBasic, &f, FindExSearchNameMatch, nullptr,
+                         FIND_FIRST_EX_LARGE_FETCH);
     if (h != INVALID_HANDLE_VALUE) {
         do {
             if (f.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
                 continue;
-            wchar_t* end = nullptr;
-            u64 key = wcstoull(f.cFileName, &end, 16);
-            if (end == f.cFileName + 16 && !wcscmp(end, L".pso") && key) {
+            const wchar_t* name = f.cFileName;
+            u64 key = 0;
+            bool ok_hex = true;
+            for (u32 j = 0; j < 16; j++) {
+                wchar_t c = name[j];
+                if (c >= L'0' && c <= L'9')
+                    key = (key << 4) | (u64)(c - L'0');
+                else if (c >= L'a' && c <= L'f')
+                    key = (key << 4) | (u64)(c - L'a' + 10);
+                else if (c >= L'A' && c <= L'F')
+                    key = (key << 4) | (u64)(c - L'A' + 10);
+                else {
+                    ok_hex = false;
+                    break;
+                }
+            }
+            if (ok_hex && !wcscmp(name + 16, L".pso") && key) {
                 keys_add(key);
                 g_store.bytes += ((u64)f.nFileSizeHigh << 32) | f.nFileSizeLow;
-            } else if (wcsstr(f.cFileName, L".tmp")) {
+            } else if (wcsstr(name, L".tmp")) {
                 wchar_t path[MAX_PATH];
-                _snwprintf(path, MAX_PATH, L"%s%s", g_store.folder, f.cFileName);
+                _snwprintf(path, MAX_PATH, L"%s%s", g_store.folder, name);
                 path[MAX_PATH - 1] = 0;
                 DeleteFileW(path);
             }
@@ -1091,7 +1106,7 @@ static struct {
     SRWLOCK lock;
     CONDITION_VARIABLE ready;
     HANDLE thread;
-    PendingWrite entries[SHADER_MAX_WORKERS];
+    PendingWrite entries[128];
     u32 head, count, limit;
     bool stopping;
     u32 skipped;
@@ -1161,8 +1176,10 @@ void pipeline_store_start_writer(u32 background) {
     w.thread = CreateThread(nullptr, 0, store_writer, nullptr, 0, nullptr);
     if (!w.thread)
         LOG_W("gpu", "pipeline cache writer unavailable (%lu); runtime cache is read-only", GetLastError());
-    else
+    else {
+        SetThreadPriority(w.thread, THREAD_PRIORITY_BELOW_NORMAL);
         SetThreadDescription(w.thread, L"sludgemu pipeline cache writer");
+    }
 }
 
 static void drain_writer() {

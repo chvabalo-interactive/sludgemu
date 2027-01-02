@@ -395,10 +395,59 @@ static void test_graphics_entries() {
     RemoveDirectoryW(root);
 }
 
+// Verify single-pass directory enumeration preserves newest-entry cutoff across mixed layout tags.
+static void test_mixed_tag_cutoff() {
+    wchar_t temp[MAX_PATH], root[MAX_PATH], folder[MAX_PATH];
+    GetTempPathW(MAX_PATH, temp);
+    _snwprintf(root, MAX_PATH, L"%ssludgemu_code_tag_test_%lu\\", temp, GetCurrentProcessId());
+    _snwprintf(folder, MAX_PATH, L"%scode", root);
+    remove_tree(folder);
+    RemoveDirectoryW(root);
+    CHECK(CreateDirectoryW(root, nullptr));
+    CHECK(code_store_open(root, 30));
+
+    ShaderInfo info = {};
+    info.stage = SHADER_COMPUTE;
+    u8 code[64];
+    make_code(code, sizeof(code), 9);
+    CHECK(code_store_put(0x7001, code, sizeof(code), info) == CODE_PUT_WRITTEN);
+    code_store_close();
+
+    // Place a valid-named entry from a DIFFERENT tag with a timestamp 40 days in the future.
+    wchar_t other_path[MAX_PATH];
+    _snwprintf(other_path, MAX_PATH, L"%s\\%016llx.%016llx.code", folder, 0x7002ull,
+               (unsigned long long)(code_store_tag() ^ 0x1234ull));
+    HANDLE f = CreateFileW(other_path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    CHECK(f != INVALID_HANDLE_VALUE);
+    if (f != INVALID_HANDLE_VALUE) {
+        FILETIME ft;
+        GetSystemTimeAsFileTime(&ft);
+        ULARGE_INTEGER u = {{ft.dwLowDateTime, ft.dwHighDateTime}};
+        u.QuadPart += 40ull * 24ull * 3600ull * 10000000ull;
+        ft.dwLowDateTime = u.LowPart;
+        ft.dwHighDateTime = u.HighPart;
+        SetFileTime(f, nullptr, nullptr, &ft);
+        CloseHandle(f);
+    }
+
+    // 0x7001 is now 40 days older than newest (0x7002 of another tag), so max_age_days=30 excludes it!
+    CHECK(code_store_open(root, 30));
+    CHECK(!code_store_has(0x7001));
+    code_store_close();
+    // With max_age_days=60, 0x7001 must still be visible.
+    CHECK(code_store_open(root, 60));
+    CHECK(code_store_has(0x7001));
+    code_store_close();
+
+    remove_tree(folder);
+    RemoveDirectoryW(root);
+}
+
 void test_code_store() {
     test_entries();
     test_added_fields();
     test_names();
     test_files();
     test_graphics_entries();
+    test_mixed_tag_cutoff();
 }
