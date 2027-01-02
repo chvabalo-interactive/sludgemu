@@ -32,6 +32,8 @@ static const wchar_t* host_path(const wchar_t* path, wchar_t* buf) {
 
 // Logs an access without disturbing the error the title is about to read.
 static void log_access(const char* fn, const wchar_t* path, bool ok) {
+    if (!log_enabled(ok ? LOG_LEVEL_DEBUG : LOG_LEVEL_INFO))
+        return;
     DWORD error = GetLastError();
     if (ok)
         LOG_D("file", "%s(%ls)", fn, path);
@@ -41,12 +43,46 @@ static void log_access(const char* fn, const wchar_t* path, bool ok) {
 }
 
 static bool in_package(const wchar_t* path) {
+    if (!path || !*path)
+        return false;
+    static volatile long s_dir_seq = 0;
+    static wchar_t s_cached_dir[PATH_CAP];
+    static usize s_cached_dir_len = 0;
+    usize dir = 0;
+    // Fast check against cached trimmed g_title.dir length (safe if tests mutate g_title.dir).
+    long seq1 = s_dir_seq;
+    if (!(seq1 & 1)) {
+        usize clen = s_cached_dir_len;
+        if (clen && g_title.dir[0] == s_cached_dir[0] &&
+            memcmp(g_title.dir, s_cached_dir, clen * sizeof(wchar_t)) == 0 &&
+            (g_title.dir[clen] == 0 || g_title.dir[clen] == L'\\' || g_title.dir[clen] == L'/')) {
+            usize tail = clen;
+            while (g_title.dir[tail] == L'\\' || g_title.dir[tail] == L'/')
+                tail++;
+            if (g_title.dir[tail] == 0) {
+                _ReadWriteBarrier();
+                if (s_dir_seq == seq1)
+                    dir = clen;
+            }
+        }
+    }
+    if (!dir) {
+        usize raw = wcslen(g_title.dir);
+        while (raw && (g_title.dir[raw - 1] == L'\\' || g_title.dir[raw - 1] == L'/'))
+            raw--;
+        if (!raw)
+            return false;
+        dir = raw;
+        if (raw < PATH_CAP && !(seq1 & 1) && InterlockedCompareExchange(&s_dir_seq, seq1 + 1, seq1) == seq1) {
+            memcpy(s_cached_dir, g_title.dir, raw * sizeof(wchar_t));
+            s_cached_dir[raw] = 0;
+            s_cached_dir_len = raw;
+            InterlockedIncrement(&s_dir_seq);
+        }
+    }
     wchar_t full[PATH_CAP];
-    usize dir = wcslen(g_title.dir);
-    while (dir && (g_title.dir[dir - 1] == L'\\' || g_title.dir[dir - 1] == L'/'))
-        dir--;
-    DWORD length = path && *path ? GetFullPathNameW(path, PATH_CAP, full, nullptr) : 0;
-    return dir && length >= dir && length < PATH_CAP && _wcsnicmp(full, g_title.dir, dir) == 0 &&
+    DWORD length = GetFullPathNameW(path, PATH_CAP, full, nullptr);
+    return length >= dir && length < PATH_CAP && _wcsnicmp(full, g_title.dir, dir) == 0 &&
            (full[dir] == L'\\' || full[dir] == 0);
 }
 
@@ -198,20 +234,46 @@ static BOOL WINAPI hk_GetDiskFreeSpaceW(LPCWSTR path, LPDWORD sectors, LPDWORD b
 
 // The title's C runtime is the host's ucrtbase.dll, while sludgemu links its own: files are opened
 // through the title's, so the FILE handed back is one its other stdio functions know.
-static void* ucrt_fn(const char* name) {
-    HMODULE ucrt = GetModuleHandleW(L"ucrtbase.dll");
-    return ucrt ? (void*)GetProcAddress(ucrt, name) : nullptr;
+// Sentinel for resolved-missing exports so failed GetProcAddress calls are never retried.
+static void* const k_missing_fn = (void*)(uintptr_t)1;
+static void* volatile g_ucrt_mod = nullptr;
+
+static HMODULE ucrt_module() {
+    void* m = g_ucrt_mod;
+    if (!m) {
+        HMODULE h = GetModuleHandleW(L"ucrtbase.dll");
+        m = h ? (void*)h : k_missing_fn;
+        InterlockedCompareExchangePointer(&g_ucrt_mod, m, nullptr);
+    }
+    return m == k_missing_fn ? nullptr : (HMODULE)m;
 }
+
+static void* ucrt_cached(void* volatile* slot, const char* name) {
+    void* p = *slot;
+    if (!p) {
+        HMODULE ucrt = ucrt_module();
+        void* fn = ucrt ? (void*)GetProcAddress(ucrt, name) : nullptr;
+        p = fn ? fn : k_missing_fn;
+        InterlockedCompareExchangePointer(slot, p, nullptr);
+    }
+    return p == k_missing_fn ? nullptr : p;
+}
+
+#define UCRT_FN(name)                                                                                        \
+    ([]() -> void* {                                                                                         \
+        static void* volatile s_fn = nullptr;                                                                \
+        return ucrt_cached(&s_fn, name);                                                                     \
+    }())
 
 static FILE* __cdecl hk_wfsopen(const wchar_t* path, const wchar_t* mode, int share) {
     typedef FILE*(__cdecl * Fn)(const wchar_t*, const wchar_t*, int);
     wchar_t buf[PATH_CAP];
     const wchar_t* p = host_path(path, buf);
     if (wcspbrk(mode, L"wa+") && refuse_package_write(p)) {
-        *((int*(__cdecl*)())ucrt_fn("_errno"))() = EROFS;
+        *((int*(__cdecl*)())UCRT_FN("_errno"))() = EROFS;
         return nullptr;
     }
-    FILE* f = ((Fn)ucrt_fn("_wfsopen"))(p, mode, share);
+    FILE* f = ((Fn)UCRT_FN("_wfsopen"))(p, mode, share);
     log_access("_wfsopen", p, f != nullptr);
     return f;
 }
@@ -221,10 +283,10 @@ static FILE* __cdecl hk_wfopen(const wchar_t* path, const wchar_t* mode) {
     wchar_t buf[PATH_CAP];
     const wchar_t* p = host_path(path, buf);
     if (wcspbrk(mode, L"wa+") && refuse_package_write(p)) {
-        *((int*(__cdecl*)())ucrt_fn("_errno"))() = EROFS;
+        *((int*(__cdecl*)())UCRT_FN("_errno"))() = EROFS;
         return nullptr;
     }
-    FILE* f = ((Fn)ucrt_fn("_wfopen"))(p, mode);
+    FILE* f = ((Fn)UCRT_FN("_wfopen"))(p, mode);
     log_access("_wfopen", p, f != nullptr);
     return f;
 }
@@ -244,7 +306,7 @@ static errno_t __cdecl hk_wfopen_s(FILE** file, const wchar_t* path, const wchar
         *file = nullptr;
         return EROFS;
     }
-    errno_t e = ((Fn)ucrt_fn("_wfopen_s"))(file, p, mode);
+    errno_t e = ((Fn)UCRT_FN("_wfopen_s"))(file, p, mode);
     log_access("_wfopen_s", p, e == 0);
     return e;
 }
@@ -259,17 +321,27 @@ static errno_t __cdecl hk_fopen_s(FILE** file, const char* path, const char* mod
 // What C++ file streams open their files with: std::_Fiopen of the title's C++ runtime.
 #define FIOPEN_NARROW "?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z"
 #define FIOPEN_WIDE   "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z"
+static void* volatile g_fiopen_wide_fn = nullptr;
+
 static FILE* __cdecl hk_Fiopen_wide(const wchar_t* path, int mode, int share) {
     typedef FILE*(__cdecl * Fn)(const wchar_t*, int, int);
-    HMODULE runtime = GetModuleHandleW(L"msvcp110.dll"); // only titles bring this one
-    if (!runtime)
-        runtime = GetModuleHandleW(L"msvcp140.dll");
+    void* fn = g_fiopen_wide_fn;
+    if (!fn) {
+        HMODULE runtime = GetModuleHandleW(L"msvcp110.dll"); // only titles bring this one
+        if (!runtime)
+            runtime = GetModuleHandleW(L"msvcp140.dll");
+        void* resolved = runtime ? (void*)GetProcAddress(runtime, FIOPEN_WIDE) : nullptr;
+        if (resolved) {
+            InterlockedCompareExchangePointer(&g_fiopen_wide_fn, resolved, nullptr);
+            fn = resolved;
+        }
+    }
     wchar_t buf[PATH_CAP];
     const wchar_t* p = host_path(path, buf);
     const int k_write = 0x02 | 0x08 | 0x10; // std::ios_base's out, app and trunc
     if ((mode & k_write) && refuse_package_write(p))
         return nullptr;
-    FILE* f = ((Fn)GetProcAddress(runtime, FIOPEN_WIDE))(p, mode, share);
+    FILE* f = fn ? ((Fn)fn)(p, mode, share) : nullptr;
     log_access("_Fiopen", p, f != nullptr);
     return f;
 }
@@ -283,14 +355,14 @@ static FILE* __cdecl hk_Fiopen_narrow(const char* path, int mode, int share) {
 static int __cdecl hk_wstat64(const wchar_t* path, struct _stat64* st) {
     typedef int(__cdecl * Fn)(const wchar_t*, struct _stat64*);
     wchar_t buf[PATH_CAP];
-    return ((Fn)ucrt_fn("_wstat64"))(host_path(path, buf), st);
+    return ((Fn)UCRT_FN("_wstat64"))(host_path(path, buf), st);
 }
 
 static int __cdecl hk_stat64i32(const char* path, struct _stat64i32* st) {
     typedef int(__cdecl * Fn)(const wchar_t*, struct _stat64i32*);
     wchar_t wide[PATH_CAP], buf[PATH_CAP];
     widen_path(wide, path);
-    return ((Fn)ucrt_fn("_wstat64i32"))(host_path(wide, buf), st);
+    return ((Fn)UCRT_FN("_wstat64i32"))(host_path(wide, buf), st);
 }
 
 static int __cdecl hk_wchmod(const wchar_t* path, int mode) {
@@ -298,10 +370,10 @@ static int __cdecl hk_wchmod(const wchar_t* path, int mode) {
     wchar_t buf[PATH_CAP];
     const wchar_t* p = host_path(path, buf);
     if (refuse_package_write(p)) {
-        *((int*(__cdecl*)())ucrt_fn("_errno"))() = EROFS;
+        *((int*(__cdecl*)())UCRT_FN("_errno"))() = EROFS;
         return -1;
     }
-    return ((Fn)ucrt_fn("_wchmod"))(p, mode);
+    return ((Fn)UCRT_FN("_wchmod"))(p, mode);
 }
 
 static int __cdecl hk_wutime64(const wchar_t* path, struct __utimbuf64* times) {
@@ -309,10 +381,10 @@ static int __cdecl hk_wutime64(const wchar_t* path, struct __utimbuf64* times) {
     wchar_t buf[PATH_CAP];
     const wchar_t* p = host_path(path, buf);
     if (refuse_package_write(p)) {
-        *((int*(__cdecl*)())ucrt_fn("_errno"))() = EROFS;
+        *((int*(__cdecl*)())UCRT_FN("_errno"))() = EROFS;
         return -1;
     }
-    return ((Fn)ucrt_fn("_wutime64"))(p, times);
+    return ((Fn)UCRT_FN("_wutime64"))(p, times);
 }
 
 static BOOL WINAPI hk_CreateDirectoryW(LPCWSTR path, LPSECURITY_ATTRIBUTES sa) {
@@ -342,10 +414,10 @@ static int __cdecl hk_remove(const char* path) {
     widen_path(wide, path);
     const wchar_t* p = host_path(wide, buf);
     if (refuse_package_write(p)) {
-        *((int*(__cdecl*)())ucrt_fn("_errno"))() = EROFS;
+        *((int*(__cdecl*)())UCRT_FN("_errno"))() = EROFS;
         return -1;
     }
-    return ((Fn)ucrt_fn("_wremove"))(p);
+    return ((Fn)UCRT_FN("_wremove"))(p);
 }
 
 static BOOL WINAPI hk_SetFileAttributesW(LPCWSTR path, DWORD attributes) {
@@ -370,10 +442,10 @@ static int __cdecl hk_wrename(const wchar_t* from, const wchar_t* to) {
     const wchar_t* p_from = host_path(from, from_buf);
     const wchar_t* p_to = host_path(to, to_buf);
     if (refuse_package_write(p_from) || refuse_package_write(p_to)) {
-        *((int*(__cdecl*)())ucrt_fn("_errno"))() = EROFS;
+        *((int*(__cdecl*)())UCRT_FN("_errno"))() = EROFS;
         return -1;
     }
-    return ((Fn)ucrt_fn("_wrename"))(p_from, p_to);
+    return ((Fn)UCRT_FN("_wrename"))(p_from, p_to);
 }
 
 static int __cdecl hk_rename(const char* from, const char* to) {
@@ -483,21 +555,112 @@ static ULONG file_mode_flags(HANDLE file) {
 // which the kernel's writes fail on rather than fault: reads that complete right away go through a
 // buffer of ours and are copied in, faulting as usual. Asynchronous reads complete later, so their
 // memory is unprotected instead.
+// Lock-free tiered page-aligned bounce pool for synchronous reads into write-watched title buffers
+// or unaligned unbuffered retries (avoids VirtualAlloc/VirtualFree kernel churn per read).
+struct BounceTier {
+    usize slot_bytes;
+    u32 count;
+    alignas(64) volatile long in_use;
+    void* volatile slots[4];
+};
+static BounceTier g_bounce_tiers[3] = {
+    {64u << 10, 4, 0, {}},
+    {256u << 10, 2, 0, {}},
+    {1u << 20, 2, 0, {}},
+};
+
+struct BounceBuf {
+    void* ptr;
+    s8 tier; // -1 if individually VirtualAlloc'd
+    u8 slot;
+};
+
+static BounceBuf bounce_alloc(usize bytes) {
+    for (u32 t = 0; t < ARRAY_COUNT(g_bounce_tiers); t++) {
+        BounceTier& tier = g_bounce_tiers[t];
+        if (bytes > tier.slot_bytes)
+            continue;
+        for (u32 s = 0; s < tier.count; s++) {
+            if (!InterlockedBitTestAndSet(&tier.in_use, (LONG)s)) {
+                void* p = tier.slots[s];
+                if (!p) {
+                    void* mem = VirtualAlloc(nullptr, tier.slot_bytes, MEM_RESERVE | MEM_COMMIT,
+                                             PAGE_READWRITE);
+                    if (!mem) {
+                        InterlockedBitTestAndReset(&tier.in_use, (LONG)s);
+                        break;
+                    }
+                    p = mem;
+                    InterlockedExchangePointer(&tier.slots[s], p);
+                }
+                return {p, (s8)t, (u8)s};
+            }
+        }
+    }
+    return {VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE), -1, 0};
+}
+
+static void bounce_free(BounceBuf b) {
+    if (!b.ptr)
+        return;
+    if (b.tier >= 0) {
+        InterlockedBitTestAndReset(&g_bounce_tiers[b.tier].in_use, (LONG)b.slot);
+        return;
+    }
+    VirtualFree(b.ptr, 0, MEM_RELEASE);
+}
+
 static BOOL WINAPI hk_ReadFile(HANDLE file, LPVOID buffer, DWORD size, LPDWORD read,
                                LPOVERLAPPED overlapped) {
-    ULONG mode = file_mode_flags(file);
-    bool is_sync = !overlapped || (mode & k_file_synchronous_io) != 0;
+    // Fast bypass for untracked host buffers and zero-byte reads: skip NtQueryInformationFile entirely.
+    if (!size || !mem_is_tracked(buffer)) {
+        BOOL ok = ReadFile(file, buffer, size, read, overlapped);
+        DWORD error = GetLastError();
+        if (!ok && error != ERROR_IO_PENDING && error != ERROR_HANDLE_EOF) {
+            if (InterlockedIncrement(&g_read_fail_logged) <= 16) {
+                ULONG mode = file_mode_flags(file);
+                wchar_t path_buf[PATH_CAP] = {};
+                DWORD path_len = GetFinalPathNameByHandleW(file, path_buf, PATH_CAP, FILE_NAME_NORMALIZED);
+                if (!path_len || path_len >= PATH_CAP)
+                    path_buf[0] = 0;
+                u64 off = overlapped ? (((u64)overlapped->OffsetHigh << 32) | overlapped->Offset) : 0;
+                LOG_W("file", "ReadFile(%p, %u bytes into %p%s, off=0x%llx, mode=0x%lx, path=%ls) failed (%lu)",
+                      file, size, buffer, overlapped ? ", overlapped" : "", off, mode, path_buf, error);
+            }
+            SetLastError(error);
+        }
+        return ok;
+    }
+
+    ULONG mode = 0;
+    bool mode_known = false;
+    bool is_sync = !overlapped;
+    if (overlapped) {
+        mode = file_mode_flags(file);
+        mode_known = true;
+        is_sync = (mode & k_file_synchronous_io) != 0;
+    }
     BOOL ok = FALSE;
+    DWORD error = ERROR_SUCCESS;
     bool done = false;
-    if (size && mem_is_tracked(buffer) && is_sync) {
+    // Fast direct synchronous read when no write-watched pages overlap [buffer, buffer + size).
+    if (is_sync && !overlapped && !mem_write_watched_hint(buffer, size)) {
+        mem_prepare(buffer, size);
+        ok = ReadFile(file, buffer, size, read, nullptr);
+        error = GetLastError();
+        if (ok || (error != ERROR_NOACCESS && error != ERROR_INVALID_USER_BUFFER))
+            done = true;
+    }
+    if (!done && is_sync) {
         // Page aligned, as unbuffered reads need sector-aligned buffers.
-        void* bounce = VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-        if (bounce) {
+        BounceBuf bounce = bounce_alloc(size);
+        if (bounce.ptr) {
             DWORD got = 0;
-            ok = ReadFile(file, bounce, size, &got, overlapped); // the offset, if any, comes along
-            DWORD error = GetLastError();
-            memcpy(buffer, bounce, got);
-            VirtualFree(bounce, 0, MEM_RELEASE);
+            ok = ReadFile(file, bounce.ptr, size, &got, overlapped); // the offset, if any, comes along
+            error = GetLastError();
+            if (got)
+                memcpy(buffer, bounce.ptr, got);
+            bounce_free(bounce);
             if (read)
                 *read = got;
             SetLastError(error);
@@ -508,67 +671,74 @@ static BOOL WINAPI hk_ReadFile(HANDLE file, LPVOID buffer, DWORD size, LPDWORD r
         mem_end_write_watches(buffer, size);
         mem_prepare(buffer, size);
         ok = ReadFile(file, buffer, size, read, overlapped);
+        error = GetLastError();
     }
-    DWORD error = GetLastError();
-    if (!ok && error == ERROR_INVALID_PARAMETER && size && size <= (64u << 20) &&
-        (mode & k_file_no_intermediate_buffering) && is_sync) {
-        u64 offset = 0;
-        bool have_offset = false;
-        if (overlapped) {
-            offset = ((u64)overlapped->OffsetHigh << 32) | overlapped->Offset;
-            have_offset = true;
-        } else {
-            LARGE_INTEGER zero = {};
-            LARGE_INTEGER cur = {};
-            if (SetFilePointerEx(file, zero, &cur, FILE_CURRENT)) {
-                offset = (u64)cur.QuadPart;
-                have_offset = true;
-            }
+    if (!ok && error == ERROR_INVALID_PARAMETER && size <= (64u << 20) && is_sync) {
+        if (!mode_known) {
+            mode = file_mode_flags(file);
+            mode_known = true;
         }
-        if (have_offset) {
-            u64 aligned_offset = offset & ~4095ull;
-            u32 lead = (u32)(offset - aligned_offset);
-            usize aligned_size = ((usize)lead + size + 4095u) & ~4095u;
-            void* bounce = VirtualAlloc(nullptr, aligned_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-            if (bounce) {
-                OVERLAPPED ov = {};
-                ov.Offset = (DWORD)aligned_offset;
-                ov.OffsetHigh = (DWORD)(aligned_offset >> 32);
-                DWORD got = 0;
-                BOOL rok = ReadFile(file, bounce, (DWORD)aligned_size, &got, &ov);
-                DWORD rerr = GetLastError();
-                if (rok || (rerr == ERROR_HANDLE_EOF && got > lead)) {
-                    DWORD copied = got > lead ? (got - lead < size ? got - lead : size) : 0;
-                    memcpy(buffer, (const u8*)bounce + lead, copied);
-                    if (!overlapped) {
-                        LARGE_INTEGER next = {};
-                        next.QuadPart = (LONGLONG)(offset + copied);
-                        SetFilePointerEx(file, next, nullptr, FILE_BEGIN);
-                    } else {
-                        overlapped->Internal = 0;
-                        overlapped->InternalHigh = copied;
-                        if (overlapped->hEvent)
-                            SetEvent(overlapped->hEvent);
-                    }
-                    if (read)
-                        *read = copied;
-                    ok = TRUE;
-                    error = ERROR_SUCCESS;
-                    if (InterlockedIncrement(&g_read_bounced_logged) <= 8)
-                        LOG_I("file",
-                              "ReadFile(%p, %u bytes at 0x%llx into %p): bounced unaligned unbuffered read "
-                              "(%u bytes)",
-                              file, size, offset, buffer, copied);
-                } else {
-                    error = rerr;
+        if (mode & k_file_no_intermediate_buffering) {
+            u64 offset = 0;
+            bool have_offset = false;
+            if (overlapped) {
+                offset = ((u64)overlapped->OffsetHigh << 32) | overlapped->Offset;
+                have_offset = true;
+            } else {
+                LARGE_INTEGER zero = {};
+                LARGE_INTEGER cur = {};
+                if (SetFilePointerEx(file, zero, &cur, FILE_CURRENT)) {
+                    offset = (u64)cur.QuadPart;
+                    have_offset = true;
                 }
-                VirtualFree(bounce, 0, MEM_RELEASE);
-                SetLastError(error);
+            }
+            if (have_offset) {
+                u64 aligned_offset = offset & ~4095ull;
+                u32 lead = (u32)(offset - aligned_offset);
+                usize aligned_size = ((usize)lead + size + 4095u) & ~4095u;
+                BounceBuf bounce = bounce_alloc(aligned_size);
+                if (bounce.ptr) {
+                    OVERLAPPED ov = {};
+                    ov.Offset = (DWORD)aligned_offset;
+                    ov.OffsetHigh = (DWORD)(aligned_offset >> 32);
+                    DWORD got = 0;
+                    BOOL rok = ReadFile(file, bounce.ptr, (DWORD)aligned_size, &got, &ov);
+                    DWORD rerr = GetLastError();
+                    if (rok || (rerr == ERROR_HANDLE_EOF && got > lead)) {
+                        DWORD copied = got > lead ? (got - lead < size ? got - lead : size) : 0;
+                        memcpy(buffer, (const u8*)bounce.ptr + lead, copied);
+                        if (!overlapped) {
+                            LARGE_INTEGER next = {};
+                            next.QuadPart = (LONGLONG)(offset + copied);
+                            SetFilePointerEx(file, next, nullptr, FILE_BEGIN);
+                        } else {
+                            overlapped->Internal = 0;
+                            overlapped->InternalHigh = copied;
+                            if (overlapped->hEvent)
+                                SetEvent(overlapped->hEvent);
+                        }
+                        if (read)
+                            *read = copied;
+                        ok = TRUE;
+                        error = ERROR_SUCCESS;
+                        if (InterlockedIncrement(&g_read_bounced_logged) <= 8)
+                            LOG_I("file",
+                                  "ReadFile(%p, %u bytes at 0x%llx into %p): bounced unaligned unbuffered "
+                                  "read (%u bytes)",
+                                  file, size, offset, buffer, copied);
+                    } else {
+                        error = rerr;
+                    }
+                    bounce_free(bounce);
+                    SetLastError(error);
+                }
             }
         }
     }
     if (!ok && error != ERROR_IO_PENDING && error != ERROR_HANDLE_EOF) {
         if (InterlockedIncrement(&g_read_fail_logged) <= 16) {
+            if (!mode_known)
+                mode = file_mode_flags(file);
             wchar_t path_buf[PATH_CAP] = {};
             DWORD path_len = GetFinalPathNameByHandleW(file, path_buf, PATH_CAP, FILE_NAME_NORMALIZED);
             if (!path_len || path_len >= PATH_CAP)
