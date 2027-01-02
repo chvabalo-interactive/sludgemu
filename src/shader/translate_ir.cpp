@@ -3187,6 +3187,32 @@ static void finish_lookups(IrTranslator& x, const u32* rpo, FlatBlock* f, FlatRe
         auto member = [&](u32 k) {
             return pending[k].live && (k == j || (head.slot && pending[k].slot));
         };
+        // Emit the shared lookup once when all siblings share the same EXEC mask, so guarded
+        // lookups don't rely on GVN across separate blocks to deduplicate them.
+        bool share_once = members > 1 && head.slot;
+        IrVal shared_exec_lo = IR_NONE, shared_exec_hi = IR_NONE;
+        if (share_once) {
+            for (u32 k = j; k < count; ++k) {
+                if (!member(k))
+                    continue;
+                u32 row = pending[k].place - f[pending[k].place].region;
+                IrVal elo = IR_NONE, ehi = IR_NONE;
+                for (u32 n = 0; n < run.regs.count; ++n) {
+                    if (run.regs[n].var == x.sgpr_var[SRC_EXEC_LO])
+                        elo = run.regs[n].values[row];
+                    else if (!x.t.wave32 && run.regs[n].var == x.sgpr_var[SRC_EXEC_HI])
+                        ehi = run.regs[n].values[row];
+                }
+                if (k == j) {
+                    shared_exec_lo = elo;
+                    shared_exec_hi = ehi;
+                } else if (elo != shared_exec_lo || ehi != shared_exec_hi) {
+                    share_once = false;
+                    break;
+                }
+            }
+        }
+        IrVal shared_result = IR_NONE;
         for (u32 k = j; k < count && !x.t.failed; ++k) {
             if (!member(k))
                 continue;
@@ -3194,14 +3220,20 @@ static void finish_lookups(IrTranslator& x, const u32* rpo, FlatBlock* f, FlatRe
             u32 i = q.place, b = rpo[i], row = i - f[i].region, a = f[i].lookup - 1;
             restore(b, row, a);
             ir_begin_writes(x.m, active);
-            if (head.slot) {
-                x.lookup_slot = slot;
-                x.lookup_index = index;
-                ir_var_write(x.m, x.vgpr_var[p.insts[a].dst[0].reg][0], old);
+            if (share_once && shared_result != IR_NONE) {
+                ir_var_write(x.m, x.vgpr_var[p.insts[a].dst[0].reg][0], shared_result);
+            } else {
+                if (head.slot) {
+                    x.lookup_slot = slot;
+                    x.lookup_index = index;
+                    ir_var_write(x.m, x.vgpr_var[p.insts[a].dst[0].reg][0], old);
+                }
+                emit_range(x, a, a + 1);
+                x.lookup_slot = IR_NONE;
+                x.lookup_index = IR_NONE;
+                if (share_once)
+                    shared_result = ir_var_read(x.m, x.vgpr_var[p.insts[a].dst[0].reg][0]);
             }
-            emit_range(x, a, a + 1);
-            x.lookup_slot = IR_NONE;
-            x.lookup_index = IR_NONE;
             if (members == 1) {
                 // No sibling to share this load: keep the original suspension path.
                 ir_begin_writes(x.m, q.live);

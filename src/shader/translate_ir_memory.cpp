@@ -629,10 +629,35 @@ static u32 run_end(Translator& t, u32 first, u32 block_end, u32 reg, RunContinue
 static void emit_branchless_load(IrTranslator& x, u32 i, IrVal element) {
     Translator& t = x.t;
     const RdnaInst& in = t.program.insts[i];
+    IrVal pred = ir_write_predicate(x.m);
+    u64 pk = 0;
+    bool guard = false;
+    if (pred != IR_NONE && ir_const_value(x.m, pred, &pk)) {
+        if (!pk)
+            return;
+        pred = IR_NONE;
+    } else if (pred != IR_NONE) {
+        guard = true;
+    }
     IrVal is_float = x.eq(element, x.k(SHADOW_ELEMENT_FLOAT));
     IrVal is_float3 = x.eq(element, x.k(SHADOW_ELEMENT_FLOAT3));
     IrVal conds[3] = {is_float, x.lnot(x.lor(is_float, is_float3)), is_float3};
     IrVal values[3][TI_MAX_CAPTURE];
+    IrVar guarded_vals[TI_MAX_CAPTURE];
+    IrBlock pre_blk = ir_current_block(x.m), load_blk = IR_NO_BLOCK, join_blk = IR_NO_BLOCK;
+    if (guard) {
+        for (u32 k = 0; k < TI_MAX_CAPTURE; k++) {
+            guarded_vals[k] = ir_var(x.m, IR_I32);
+            ir_var_write(x.m, guarded_vals[k], x.k(0));
+        }
+        load_blk = ir_block(x.m);
+        join_blk = ir_block(x.m);
+        ir_cbr(x.m, pred, load_blk, join_blk);
+        ir_seal(x.m, load_blk);
+        ir_set_block(x.m, load_blk);
+        // Inside load_blk `pred` holds, so handles don't bake per-site reachability and can hoist.
+        ir_begin_writes(x.m, IR_NONE);
+    }
     x.element_tags = t.tags;
     x.element_forced = true;
     x.capturing = true;
@@ -649,6 +674,21 @@ static void emit_branchless_load(IrTranslator& x, u32 i, IrVal element) {
     x.view_cond = IR_NONE;
     x.element_float3 = false;
     x.element_forced = false;
+    if (guard) {
+        for (u32 k = 0; k < x.capture_count && !t.failed; k++)
+            ir_var_write(x.m, guarded_vals[k],
+                         x.sel(is_float, values[0][k], x.sel(is_float3, values[2][k], values[1][k])));
+        ir_br(x.m, join_blk);
+        ir_seal(x.m, join_blk);
+        ir_set_block(x.m, join_blk);
+        // load_blk has no discard/ret/wave ops, so the exact same active lanes reconverge at join_blk.
+        if (x.wave_cache_block == pre_blk)
+            x.wave_cache_block = join_blk;
+        ir_begin_writes(x.m, pred);
+        for (u32 k = 0; k < x.capture_count && !t.failed; k++)
+            ti_write_vgpr(x, in, x.capture_reg[k], ir_var_read(x.m, guarded_vals[k]));
+        return;
+    }
     // (Every arm writes the instruction's destination, the same registers in the same order.)
     for (u32 k = 0; k < x.capture_count && !t.failed; k++)
         ti_write_vgpr(x, in, x.capture_reg[k],
