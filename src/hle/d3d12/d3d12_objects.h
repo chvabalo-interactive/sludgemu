@@ -566,6 +566,9 @@ struct ConsoleCommandList {
 
     u64 prof_ticks[CL_PROF_COUNT];
     u32 prof_counts[CL_PROF_COUNT];
+    u32 prof_draws;
+    u32 prof_dispatches;
+    u32 prof_barriers;
     struct TableSeen {
         ConsoleDescriptorHeap* heap;
         u32 first;

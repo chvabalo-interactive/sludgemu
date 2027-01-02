@@ -301,6 +301,7 @@ static void WINAPI list_draw_instanced(ConsoleCommandList* self, UINT vertices, 
         if (t0) {
             self->prof_ticks[CL_PROF_DRAW_CALL] += prof_now_qpc() - t0;
             self->prof_counts[CL_PROF_DRAW_CALL]++;
+            self->prof_draws++;
         }
     }
 }
@@ -317,6 +318,7 @@ static void WINAPI list_draw_indexed_instanced(ConsoleCommandList* self, UINT in
         if (t0) {
             self->prof_ticks[CL_PROF_DRAW_CALL] += prof_now_qpc() - t0;
             self->prof_counts[CL_PROF_DRAW_CALL]++;
+            self->prof_draws++;
         }
     }
 }
@@ -348,6 +350,7 @@ static void WINAPI list_draw_indexed_x(ConsoleCommandList* self, UINT64 index_bu
     if (t0) {
         self->prof_ticks[CL_PROF_DRAW_CALL] += prof_now_qpc() - t0;
         self->prof_counts[CL_PROF_DRAW_CALL]++;
+        self->prof_draws++;
     }
 }
 
@@ -364,6 +367,7 @@ static void WINAPI list_dispatch(ConsoleCommandList* self, UINT x, UINT y, UINT 
         if (t0) {
             self->prof_ticks[CL_PROF_DRAW_CALL] += prof_now_qpc() - t0;
             self->prof_counts[CL_PROF_DRAW_CALL]++;
+            self->prof_dispatches++;
         }
         break;
     }
@@ -412,6 +416,7 @@ static void WINAPI list_dispatch_mesh(ConsoleCommandList* self, UINT x, UINT y, 
         if (dt0) {
             self->prof_ticks[CL_PROF_DRAW_CALL] += prof_now_qpc() - dt0;
             self->prof_counts[CL_PROF_DRAW_CALL]++;
+            self->prof_dispatches++;
         }
         return;
     }
@@ -435,6 +440,7 @@ static void WINAPI list_dispatch_mesh(ConsoleCommandList* self, UINT x, UINT y, 
     if (dt0) {
         self->prof_ticks[CL_PROF_DRAW_CALL] += prof_now_qpc() - dt0;
         self->prof_counts[CL_PROF_DRAW_CALL]++;
+        self->prof_dispatches++;
     }
 }
 

@@ -229,6 +229,7 @@ static HRESULT WINAPI fence_set_event_on_completion(ConsoleFence* self, UINT64 v
         ProfActivityGuard act("fence_wait", value);
         u64 t0 = prof_now_qpc();
         HRESULT hr = self->desktop->SetEventOnCompletion(value, event);
+        prof_counter_add(PROF_CNT_FENCE_WAITS, 1);
         prof_record(PROF_FENCE_WAIT, prof_qpc_to_us(prof_now_qpc() - t0), value, "sync", "FenceWait");
         return hr;
     }

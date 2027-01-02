@@ -450,8 +450,48 @@ static const char* const k_stat_names[PROF_STAT_COUNT] = {
     "veh_access_fault",
     "worker_os_wait",
     "worker_sleep",
+    "dir_route",
+    "dstorage_decode",
 };
 static_assert(ARRAY_COUNT(k_stat_names) == PROF_STAT_COUNT, "k_stat_names must match ProfStat");
+
+struct alignas(64) CounterBucket {
+    volatile LONG64 value;
+};
+
+static CounterBucket g_counters[PROF_COUNTER_COUNT];
+
+static const char* const k_counter_names[PROF_COUNTER_COUNT] = {
+    "draws",
+    "dispatches",
+    "barriers",
+    "queue_submits",
+    "fence_waits",
+    "eager_flushes",
+    "eager_merges",
+    "eager_bytes",
+    "dir_misses",
+    "dir_routed",
+    "dstorage_reqs",
+    "dstorage_bytes",
+    "upload_bytes",
+    "readback_bytes",
+    "gpu_queue_us",
+};
+static_assert(ARRAY_COUNT(k_counter_names) == PROF_COUNTER_COUNT,
+              "k_counter_names must match ProfCounter");
+
+void prof_counter_add(ProfCounter counter, u64 delta) {
+    if (counter >= PROF_COUNTER_COUNT || !delta)
+        return;
+    InterlockedAdd64(&g_counters[counter].value, (LONG64)delta);
+}
+
+u64 prof_counter_get(ProfCounter counter) {
+    if (counter >= PROF_COUNTER_COUNT)
+        return 0;
+    return (u64)InterlockedCompareExchange64(&g_counters[counter].value, 0, 0);
+}
 
 #define PROF_TRACE_CAP 65536 // power of two
 
@@ -882,14 +922,92 @@ static void write_trace_json() {
     MoveFileExW(tmp, g_trace_path, MOVEFILE_REPLACE_EXISTING);
 }
 
+static void write_summary_json(const char* reason, u64 priv_mib, u64 peak_priv_mib, u64 ws_mib,
+                               u64 peak_ws_mib, u64 avail_phys_mib, u64 page_faults, bool has_frames,
+                               f64 p50, f64 p95, f64 p99, f64 max_ms, f64 fps, u32 fn, LONG64 sh_hit,
+                               LONG64 sh_miss, LONG64 pso_store, LONG64 pso_cold) {
+    if (!g_prof_enabled || !g_trace_path[0])
+        return;
+    wchar_t dir[MAX_PATH], summary_path[MAX_PATH], tmp[MAX_PATH];
+    path_dir_w(dir, MAX_PATH, g_trace_path);
+    _snwprintf(summary_path, MAX_PATH, L"%s\\sludgemu_summary.json", dir);
+    summary_path[MAX_PATH - 1] = 0;
+    _snwprintf(tmp, MAX_PATH, L"%s.tmp", summary_path);
+    tmp[MAX_PATH - 1] = 0;
+    FILE* f = _wfopen(tmp, L"wb");
+    if (!f)
+        return;
+    DWORD lp = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    fprintf(f, "{\n");
+    fprintf(f, "  \"schema_version\": 1,\n");
+    fprintf(f, "  \"reason\": ");
+    write_json_escaped(f, reason ? reason : "manual");
+    fprintf(f, ",\n");
+    fprintf(f, "  \"logical_processors\": %lu,\n", (unsigned long)lp);
+    fprintf(f,
+            "  \"frames\": {\"samples\": %u, \"total\": %llu, \"fps\": %.2f, \"p50_ms\": %.3f, "
+            "\"p95_ms\": %.3f, \"p99_ms\": %.3f, \"max_ms\": %.3f},\n",
+            has_frames ? fn : 0u, (unsigned long long)g_frame_total, has_frames ? fps : 0.0,
+            has_frames ? p50 : 0.0, has_frames ? p95 : 0.0, has_frames ? p99 : 0.0,
+            has_frames ? max_ms : 0.0);
+    fprintf(f,
+            "  \"memory\": {\"private_mib\": %llu, \"peak_private_mib\": %llu, \"working_set_mib\": %llu, "
+            "\"peak_working_set_mib\": %llu, \"avail_phys_mib\": %llu, \"page_faults\": %llu},\n",
+            (unsigned long long)priv_mib, (unsigned long long)peak_priv_mib, (unsigned long long)ws_mib,
+            (unsigned long long)peak_ws_mib, (unsigned long long)avail_phys_mib,
+            (unsigned long long)page_faults);
+    const char* sc_state = g_shader_cache_state < 0 ? "off" : g_shader_cache_state > 0 ? "on" : "unknown";
+    f64 sh_rate = (sh_hit + sh_miss) > 0 ? 100.0 * (f64)sh_hit / (f64)(sh_hit + sh_miss) : 0.0;
+    f64 pso_rate = (pso_store + pso_cold) > 0 ? 100.0 * (f64)pso_store / (f64)(pso_store + pso_cold) : 0.0;
+    fprintf(f,
+            "  \"shader_cache\": {\"state\": \"%s\", \"hits\": %lld, \"misses\": %lld, "
+            "\"hit_rate_pct\": %.2f},\n",
+            sc_state, (long long)sh_hit, (long long)sh_miss, sh_rate);
+    fprintf(f, "  \"pso_store\": {\"hits\": %lld, \"cold\": %lld, \"hit_rate_pct\": %.2f},\n",
+            (long long)pso_store, (long long)pso_cold, pso_rate);
+    fprintf(f, "  \"unions\": {");
+    bool first = true;
+    for (u32 i = 0; i < PROF_UNION_COUNT; i++) {
+        u64 w = prof_union_total_us((ProfUnion)i);
+        if (!first)
+            fprintf(f, ", ");
+        first = false;
+        fprintf(f, "\"%s\": %llu", k_union_names[i], (unsigned long long)w);
+    }
+    fprintf(f, "},\n");
+    fprintf(f, "  \"stats\": {\n");
+    first = true;
+    for (u32 i = 0; i < PROF_STAT_COUNT; i++) {
+        LONG64 c = g_stats[i].count;
+        if (!c)
+            continue;
+        if (!first)
+            fprintf(f, ",\n");
+        first = false;
+        fprintf(f, "    \"%s\": {\"count\": %lld, \"total_us\": %lld, \"max_us\": %lld}", k_stat_names[i],
+                (long long)c, (long long)g_stats[i].total_us, (long long)g_stats[i].max_us);
+    }
+    fprintf(f, "\n  },\n");
+    fprintf(f, "  \"counters\": {\n");
+    for (u32 i = 0; i < PROF_COUNTER_COUNT; i++) {
+        u64 v = prof_counter_get((ProfCounter)i);
+        fprintf(f, "    \"%s\": %llu%s\n", k_counter_names[i], (unsigned long long)v,
+                i + 1 < PROF_COUNTER_COUNT ? "," : "");
+    }
+    fprintf(f, "  }\n}\n");
+    fclose(f);
+    MoveFileExW(tmp, summary_path, MOVEFILE_REPLACE_EXISTING);
+}
+
 void prof_dump_summary(const char* reason) {
     ensure_bootstrapped();
     AcquireSRWLockExclusive(&g_dump_lock);
-    PROCESS_MEMORY_COUNTERS m = {};
+    PROCESS_MEMORY_COUNTERS_EX m = {};
     m.cb = sizeof(m);
-    u64 priv_mib = 0, ws_mib = 0, peak_ws_mib = 0, page_faults = 0;
-    if (K32GetProcessMemoryInfo(GetCurrentProcess(), &m, sizeof(m))) {
-        priv_mib = m.PagefileUsage >> 20;
+    u64 priv_mib = 0, peak_priv_mib = 0, ws_mib = 0, peak_ws_mib = 0, page_faults = 0;
+    if (K32GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&m, sizeof(m))) {
+        priv_mib = m.PrivateUsage >> 20;
+        peak_priv_mib = m.PeakPagefileUsage >> 20;
         ws_mib = m.WorkingSetSize >> 20;
         peak_ws_mib = m.PeakWorkingSetSize >> 20;
         page_faults = m.PageFaultCount;
@@ -900,14 +1018,15 @@ void prof_dump_summary(const char* reason) {
     if (GlobalMemoryStatusEx(&ms))
         avail_phys_mib = ms.ullAvailPhys >> 20;
     LOG_I("prof",
-          "==== profiler summary (%s) | private %llu MiB, working set %llu MiB (peak %llu MiB), avail_phys %llu MiB, page_faults %llu ====",
-          reason ? reason : "manual", (unsigned long long)priv_mib, (unsigned long long)ws_mib,
-          (unsigned long long)peak_ws_mib, (unsigned long long)avail_phys_mib,
+          "==== profiler summary (%s) | private %llu MiB (peak %llu MiB), working set %llu MiB (peak %llu MiB), avail_phys %llu MiB, page_faults %llu ====",
+          reason ? reason : "manual", (unsigned long long)priv_mib, (unsigned long long)peak_priv_mib,
+          (unsigned long long)ws_mib, (unsigned long long)peak_ws_mib, (unsigned long long)avail_phys_mib,
           (unsigned long long)page_faults);
 
     f64 p50 = 0, p95 = 0, p99 = 0, max_ms = 0, fps = 0;
     u32 fn = 0;
-    if (compute_frame_percentiles(&p50, &p95, &p99, &max_ms, &fps, &fn))
+    bool has_frames = compute_frame_percentiles(&p50, &p95, &p99, &max_ms, &fps, &fn);
+    if (has_frames)
         LOG_I("prof", "  frames (%u window, %llu total): %.1f fps, p50=%.1f ms, p95=%.1f ms, p99=%.1f ms, max=%.1f ms",
               fn, (unsigned long long)g_frame_total, fps, p50, p95, p99, max_ms);
 
@@ -1018,6 +1137,13 @@ void prof_dump_summary(const char* reason) {
             LOG_I("prof", "  view_create/copy by thread: %s", buf);
         }
     }
+    for (u32 i = 0; i < PROF_COUNTER_COUNT; i++) {
+        u64 v = prof_counter_get((ProfCounter)i);
+        if (v)
+            LOG_I("prof", "  counter %-18s %llu", k_counter_names[i], (unsigned long long)v);
+    }
+    write_summary_json(reason, priv_mib, peak_priv_mib, ws_mib, peak_ws_mib, avail_phys_mib, page_faults,
+                       has_frames, p50, p95, p99, max_ms, fps, fn, sh_hit, sh_miss, pso_store, pso_cold);
     write_trace_json();
     LOG_I("prof", "==== end profiler summary ====");
     ReleaseSRWLockExclusive(&g_dump_lock);

@@ -1330,9 +1330,11 @@ static void run_group(QueueCall* calls, u32 count) {
         }
         console_release(q);
     }
-    if (t0)
+    if (t0) {
+        prof_counter_add(PROF_CNT_QUEUE_SUBMITS, 1);
         prof_record(PROF_EXECUTE_LISTS, prof_qpc_to_us(prof_now_qpc() - t0), lists, "d3d12",
                     "ExecuteCommandLists");
+    }
 }
 
 static void hold_fence_call(ConsoleCommandQueue* self, QueueCallKind kind, ConsoleFence* fence, u64 value) {

@@ -18,6 +18,7 @@
 #include <libdeflate.h>
 
 #include "common/log.h"
+#include "common/profile.h"
 #include "gpu/pix_events.h"
 #include "core/memory.h"
 #include "core/vfs.h"
@@ -1621,7 +1622,9 @@ static struct {
 } g_decode = {SRWLOCK_INIT, CONDITION_VARIABLE_INIT};
 
 static void wake_dstorage() {
+    AcquireSRWLockExclusive(&g_decode.lock);
     WakeAllConditionVariable(&g_decode.ready);
+    ReleaseSRWLockExclusive(&g_decode.lock);
 }
 
 static DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST take_request(HANDLE event) {
@@ -1677,9 +1680,17 @@ static DWORD WINAPI decoder_thread(void*) {
         auto request = take_request(event);
         DSTORAGE_CUSTOM_DECOMPRESSION_RESULT result = {};
         result.Id = request.Id;
+        u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
         result.Result = decode(&decoder, request);
+        if (t0) {
+            prof_record(PROF_DSTORAGE_DECODE, prof_qpc_to_us(prof_now_qpc() - t0), request.DstSize);
+            prof_counter_add(PROF_CNT_DSTORAGE_REQS, 1);
+            prof_counter_add(PROF_CNT_DSTORAGE_BYTES, request.DstSize);
+        }
         workload_leave(WORKLOAD_DSTORAGE);
+        AcquireSRWLockExclusive(&g_decode.lock);
         WakeConditionVariable(&g_decode.ready);
+        ReleaseSRWLockExclusive(&g_decode.lock);
         if (FAILED(result.Result))
             InterlockedIncrement(&g_stats.decompression_errors);
         HRESULT hr = g_decompression_queue->SetRequestResults(1, &result);

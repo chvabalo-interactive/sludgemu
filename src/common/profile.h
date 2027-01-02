@@ -112,8 +112,34 @@ enum ProfStat : u32 {
     PROF_VEH_ACCESS_FAULT,
     PROF_WORKER_OS_WAIT,
     PROF_WORKER_SLEEP,
+    PROF_DIR_ROUTE,
+    PROF_DSTORAGE_DECODE,
     PROF_STAT_COUNT,
 };
+
+// Low-overhead, cache-line-padded aggregate counters for opt-in gameplay captures.
+// Callers must gate increments on `if (prof_enabled())` and batch per command-list/submission.
+enum ProfCounter : u32 {
+    PROF_CNT_DRAWS,
+    PROF_CNT_DISPATCHES,
+    PROF_CNT_BARRIERS,
+    PROF_CNT_QUEUE_SUBMITS,
+    PROF_CNT_FENCE_WAITS,
+    PROF_CNT_EAGER_FLUSHES,
+    PROF_CNT_EAGER_MERGES,
+    PROF_CNT_EAGER_BYTES,
+    PROF_CNT_DIR_MISSES,
+    PROF_CNT_DIR_ROUTED,
+    PROF_CNT_DSTORAGE_REQS,
+    PROF_CNT_DSTORAGE_BYTES,
+    PROF_CNT_UPLOAD_BYTES,
+    PROF_CNT_READBACK_BYTES,
+    PROF_CNT_GPU_QUEUE_US,
+    PROF_COUNTER_COUNT,
+};
+
+void prof_counter_add(ProfCounter counter, u64 delta);
+u64 prof_counter_get(ProfCounter counter);
 
 // Initializes the profiler. Also honors SLUDGE_PROFILE=1 and SLUDGE_PROFILE_PATH=<path>.
 // When enabled and `trace_path` is null/empty, defaults to `sludgemu_profile.json` beside the log.

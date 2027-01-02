@@ -4820,8 +4820,10 @@ static void CALLBACK stage_single(PTP_CALLBACK_INSTANCE, void*, PTP_WORK) {
         return;
     u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
     u64 bytes = stage_part(s_recording.parts[0]);
-    if (t0)
+    if (t0) {
         prof_record(PROF_TS_REC_COPY, prof_qpc_to_us(prof_now_qpc() - t0), bytes);
+        prof_counter_add(PROF_CNT_UPLOAD_BYTES, bytes);
+    }
 }
 
 // Detiles a part's swizzled loads into the scratch ring.
@@ -4915,8 +4917,10 @@ static void CALLBACK record_parts(PTP_CALLBACK_INSTANCE, void*, PTP_WORK) {
         if (FAILED(hr))
             InterlockedExchange(&s_recording.closed, hr);
         if (t0) {
-            if (!s_recording.stage_async)
+            if (!s_recording.stage_async) {
                 prof_record(PROF_TS_REC_COPY, prof_qpc_to_us(t1 - t0), bytes);
+                prof_counter_add(PROF_CNT_UPLOAD_BYTES, bytes);
+            }
             prof_record(PROF_TS_REC_CMD, prof_qpc_to_us(prof_now_qpc() - t1), part.end - part.first);
         }
     }
