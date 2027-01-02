@@ -3195,6 +3195,15 @@ static void finish_lookups(IrTranslator& x, const u32* rpo, FlatBlock* f, FlatRe
             for (u32 k = j; k < count; ++k) {
                 if (!member(k))
                     continue;
+                u32 a = f[pending[k].place].lookup - 1;
+                const RdnaInst& kin = p.insts[a];
+                const RdnaOperand& so = kin.src[2];
+                bool no_soffset = (so.kind == OPND_SPECIAL && so.reg == SRC_NULL) ||
+                                  (so.kind == OPND_INLINE && so.reg == SRC_ZERO);
+                if (kin.mem.offset || !no_soffset) {
+                    share_once = false;
+                    break;
+                }
                 u32 row = pending[k].place - f[pending[k].place].region;
                 IrVal elo = IR_NONE, ehi = IR_NONE;
                 for (u32 n = 0; n < run.regs.count; ++n) {

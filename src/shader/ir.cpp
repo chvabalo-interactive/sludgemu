@@ -18,6 +18,7 @@
 
 #include "common/array.h"
 #include "common/log.h"
+#include "shader/dxil/dxil_shader.h"
 #include "shader/dxil_ops.h"
 #include "shader/text.h"
 
@@ -1562,19 +1563,21 @@ static KnownBits known_bits(const IrModule* m, IrVal v, u32 depth) {
         return {~(u32)type_mask(ir_type(m, args[0])), 0};
     if (in->opcode == IR_OP_SELECT) {
         KnownBits a = known_bits(m, args[1], depth - 1), b = known_bits(m, args[2], depth - 1);
-        // select(x != 0, FirstbitLo/Hi(x), B): when x != 0, bit position is in [0, 31].
+        // select(x != 0, FirstbitLo/Hi(x), B): when x != 0, bit position is in [0, bitwidth(x) - 1].
         const Inst* cond = def_of(m, resolve(m, args[0]));
         if (cond && cond->opcode == IR_OP_ICMP && (cond->sub == IR_ICMP_NE || cond->sub == IR_ICMP_EQ) &&
             is_const(m, m->operands[cond->args + 1]) && const_bits(m, m->operands[cond->args + 1]) == 0) {
             IrVal x = resolve(m, m->operands[cond->args]);
+            IrType xt = ir_type(m, x);
             const Inst* arm = def_of(m, resolve(m, args[cond->sub == IR_ICMP_NE ? 1 : 2]));
             if (arm && arm->opcode == IR_OP_DXOP &&
                 (arm->aux == DXOP_FirstbitLo || arm->aux == DXOP_FirstbitHi) &&
                 resolve(m, m->operands[arm->args + 1]) == x) {
+                u32 hi_zero = xt == IR_I64 ? 0xFFFFFFC0u : xt == IR_I16 ? 0xFFFFFFF0u : 0xFFFFFFE0u;
                 if (cond->sub == IR_ICMP_NE)
-                    a.zero |= 0xFFFFFFE0u;
+                    a.zero |= hi_zero;
                 else
-                    b.zero |= 0xFFFFFFE0u;
+                    b.zero |= hi_zero;
             }
         }
         return {a.zero & b.zero, a.one & b.one};
@@ -2446,6 +2449,9 @@ static double f32_widen_lo(double x) {
         return v >= k_f32_min_normal ? v : 0.0;
     }
     if (x < 0.0) {
+        // Subnormal 1-ULP rounding in denorm-preserve mode (2^-149) exceeds x * k_f32_widen_eps.
+        if (x > -k_f32_min_normal)
+            return -k_f32_min_normal * (1.0 + k_f32_widen_eps);
         double v = x * (1.0 + k_f32_widen_eps);
         return v > -3.3e38 ? v : -INFINITY;
     }
@@ -2654,16 +2660,36 @@ static F32Range f32_range(const IrModule* m, IrVal v, u32 depth, F32RangeCache& 
     switch (in->opcode) {
     case IR_OP_CAST:
         if (in->sub == IR_UITOFP) {
-            KnownBits kb = known_bits(m, args[0], 4);
-            u32 max_u = ~kb.zero;
-            u32 min_u = kb.one;
-            r = {(double)(float)min_u, (double)(float)max_u, true, true, true};
+            IrType st = ir_type(m, args[0]);
+            if (st == IR_I32) {
+                KnownBits kb = known_bits(m, args[0], 4);
+                r = {(double)(float)kb.one, (double)(float)(~kb.zero), true, true, true};
+            } else if (st == IR_I16) {
+                r = {0.0, 65535.0, true, true, true};
+            } else if (st == IR_I8) {
+                r = {0.0, 255.0, true, true, true};
+            } else if (st == IR_I1) {
+                r = {0.0, 1.0, true, true, true};
+            } else if (st == IR_I64) {
+                r = {0.0, 18446744073709551616.0, true, true, true}; // 2^64 (exact float(UINT64_MAX))
+            }
         } else if (in->sub == IR_SITOFP) {
-            KnownBits kb = known_bits(m, args[0], 4);
-            if ((kb.zero & 0x80000000u) != 0)
-                r = {(double)(float)(s32)kb.one, (double)(float)(s32)(~kb.zero), true, true, true};
-            else
-                r = {-2147483648.0, 2147483648.0, true, false, true}; // integers never convert to -0.0 or subnormals
+            IrType st = ir_type(m, args[0]);
+            if (st == IR_I32) {
+                KnownBits kb = known_bits(m, args[0], 4);
+                if ((kb.zero & 0x80000000u) != 0)
+                    r = {(double)(float)(s32)kb.one, (double)(float)(s32)(~kb.zero), true, true, true};
+                else
+                    r = {-2147483648.0, 2147483648.0, true, false, true}; // integers never convert to -0.0 or subnormals
+            } else if (st == IR_I16) {
+                r = {-32768.0, 32767.0, true, false, true};
+            } else if (st == IR_I8) {
+                r = {-128.0, 127.0, true, false, true};
+            } else if (st == IR_I1) {
+                r = {-1.0, 0.0, true, false, true};
+            } else if (st == IR_I64) {
+                r = {-9223372036854775808.0, 9223372036854775808.0, true, false, true}; // +-2^63
+            }
         } else if (in->sub == IR_BITCAST)
             r = i32_as_f32_range(m, args[0], depth - 1, cache);
         break;
@@ -2814,9 +2840,9 @@ static F32Range f32_range(const IrModule* m, IrVal v, u32 depth, F32RangeCache& 
                 double lo = isfinite(a.hi) ? f32_widen_lo(1.0 / sqrt(a.hi)) : 0.0;
                 double hi = f32_widen_hi(1.0 / sqrt(a.lo));
                 r = {lo, hi, a.never_nan, true, true};
-            } else if (a.lo >= 0.0) {
+            } else if (a.nonneg && a.lo >= 0.0) {
                 double lo = (isfinite(a.hi) && a.hi > 0.0) ? f32_widen_lo(1.0 / sqrt(a.hi)) : 0.0;
-                r = {lo, INFINITY, a.never_nan, a.nonneg, true};
+                r = {lo, INFINITY, a.never_nan, true, true};
             } else {
                 r = {-INFINITY, INFINITY, false, false, true};
             }
@@ -2824,8 +2850,11 @@ static F32Range f32_range(const IrModule* m, IrVal v, u32 depth, F32RangeCache& 
         }
         case DXOP_Exp: {
             F32Range a = f32_range(m, args[1], depth - 1, cache);
-            double lo = a.lo > -126.0 ? (a.lo < 127.0 ? f32_widen_lo(exp2(a.lo)) : INFINITY) : 0.0;
-            double hi = a.hi < 127.0 ? f32_widen_hi(exp2(a.hi)) : INFINITY;
+            double lo = a.lo <= -126.0  ? 0.0
+                        : a.lo < 127.9  ? f32_widen_lo(exp2(a.lo))
+                        : a.lo >= 128.5 ? INFINITY
+                                        : 3.0e38;
+            double hi = a.hi < 127.9 ? f32_widen_hi(exp2(a.hi)) : INFINITY;
             r = {lo, hi, a.never_nan, true, true};
             break;
         }
@@ -2859,7 +2888,21 @@ static F32Range f32_range(const IrModule* m, IrVal v, u32 depth, F32RangeCache& 
     return r;
 }
 
+static bool is_f32_analyzable(const Inst* in) {
+    if (!in)
+        return false;
+    return in->opcode == IR_OP_CAST || in->opcode == IR_OP_SELECT || in->opcode == IR_OP_PHI ||
+           in->opcode == IR_OP_BINOP || in->opcode == IR_OP_DXOP;
+}
+
 static F32Range ir_f32_range(const IrModule* m, IrVal v, u32 depth = 8) {
+    v = resolve(m, v);
+    if (ir_type(m, v) != IR_F32)
+        return f32_range_unknown();
+    if (is_const(m, v))
+        return f32_range_const((u32)const_bits(m, v));
+    if (!depth || !is_f32_analyzable(def_of(m, v)))
+        return f32_range_unknown();
     F32RangeCache cache;
     return f32_range(m, v, depth, cache);
 }
@@ -2868,9 +2911,20 @@ bool ir_f32_hides_neg_zero(const IrModule* m, IrVal v) {
     return ir_f32_range(m, v, 8).hides_nz;
 }
 
-static u32 f32_props(const IrModule* m, IrVal v, u32 depth);
+struct F32AnalysisCache {
+    F32RangeCache range;
+    struct PropEntry {
+        IrVal v;
+        u8 depth;
+        u32 props;
+    };
+    PropEntry props[64];
+    F32AnalysisCache() { memset(props, 0, sizeof(props)); }
+};
 
-static u32 i32_as_f32_props(const IrModule* m, IrVal v, u32 depth) {
+static u32 f32_props(const IrModule* m, IrVal v, u32 depth, F32AnalysisCache& cache);
+
+static u32 i32_as_f32_props(const IrModule* m, IrVal v, u32 depth, F32AnalysisCache& cache) {
     v = resolve(m, v);
     if (ir_type(m, v) != IR_I32)
         return 0;
@@ -2881,13 +2935,13 @@ static u32 i32_as_f32_props(const IrModule* m, IrVal v, u32 depth) {
         return 0;
     const IrVal* args = &m->operands.data[in->args];
     if (in->opcode == IR_OP_CAST && in->sub == IR_BITCAST && ir_type(m, args[0]) == IR_F32)
-        return f32_props(m, args[0], depth - 1);
+        return f32_props(m, args[0], depth - 1, cache);
     if (in->opcode == IR_OP_SELECT)
-        return i32_as_f32_props(m, args[1], depth - 1) & i32_as_f32_props(m, args[2], depth - 1);
+        return i32_as_f32_props(m, args[1], depth - 1, cache) & i32_as_f32_props(m, args[2], depth - 1, cache);
     return 0;
 }
 
-static u32 f32_props_core(const IrModule* m, IrVal v, u32 depth) {
+static u32 f32_props_core(const IrModule* m, IrVal v, u32 depth, F32AnalysisCache& cache) {
     constexpr u32 k_fin = IR_F32_NEVER_NAN | IR_F32_NEVER_INF;
     constexpr u32 k_pos_fin = IR_F32_NONNEG | IR_F32_NEVER_ZERO | k_fin;
     v = resolve(m, v);
@@ -2906,19 +2960,19 @@ static u32 f32_props_core(const IrModule* m, IrVal v, u32 depth) {
         if (in->sub == IR_SITOFP)
             return k_fin | IR_F32_NEVER_NEG_ZERO;
         if (in->sub == IR_BITCAST)
-            return i32_as_f32_props(m, args[0], depth - 1);
+            return i32_as_f32_props(m, args[0], depth - 1, cache);
         return 0;
     case IR_OP_SELECT:
-        return f32_props(m, args[1], depth - 1) & f32_props(m, args[2], depth - 1);
+        return f32_props(m, args[1], depth - 1, cache) & f32_props(m, args[2], depth - 1, cache);
     case IR_OP_BINOP: {
         IrVal a0 = resolve(m, args[0]), a1 = resolve(m, args[1]);
         if (in->sub == IR_FMUL) {
-            u32 p0 = f32_props(m, a0, depth - 1);
-            u32 p1 = (a0 == a1) ? p0 : f32_props(m, a1, depth - 1);
+            u32 p0 = f32_props(m, a0, depth - 1, cache);
+            u32 p1 = (a0 == a1) ? p0 : f32_props(m, a1, depth - 1, cache);
             return f32_mul_props(m, a0, a1, p0, p1);
         }
         if (in->sub == IR_FADD) {
-            u32 p0 = f32_props(m, a0, depth - 1), p1 = f32_props(m, a1, depth - 1);
+            u32 p0 = f32_props(m, a0, depth - 1, cache), p1 = f32_props(m, a1, depth - 1, cache);
             u32 r = 0;
             if ((p0 | p1) & IR_F32_NEVER_NEG_ZERO)
                 r |= IR_F32_NEVER_NEG_ZERO;
@@ -2938,8 +2992,8 @@ static u32 f32_props_core(const IrModule* m, IrVal v, u32 depth) {
         }
         if (in->sub == IR_FSUB) {
             if (is_const(m, a0) && const_bits(m, a0) == 0x80000000ull)
-                return f32_props(m, a1, depth - 1) & (k_fin | IR_F32_NEVER_ZERO);
-            u32 p0 = f32_props(m, a0, depth - 1), p1 = f32_props(m, a1, depth - 1);
+                return f32_props(m, a1, depth - 1, cache) & (k_fin | IR_F32_NEVER_ZERO);
+            u32 p0 = f32_props(m, a0, depth - 1, cache), p1 = f32_props(m, a1, depth - 1, cache);
             u32 r = 0;
             if ((p0 & IR_F32_NEVER_NEG_ZERO) || (p1 & IR_F32_NEVER_ZERO))
                 r |= IR_F32_NEVER_NEG_ZERO;
@@ -2950,7 +3004,7 @@ static u32 f32_props_core(const IrModule* m, IrVal v, u32 depth) {
             return r;
         }
         if (in->sub == IR_FDIV) {
-            u32 p0 = f32_props(m, a0, depth - 1), p1 = f32_props(m, a1, depth - 1);
+            u32 p0 = f32_props(m, a0, depth - 1, cache), p1 = f32_props(m, a1, depth - 1, cache);
             if ((p0 & k_pos_fin) == k_pos_fin &&
                 (p1 & (IR_F32_NONNEG | IR_F32_NEVER_NAN)) == (IR_F32_NONNEG | IR_F32_NEVER_NAN)) {
                 u32 r = IR_F32_NONNEG | IR_F32_NEVER_NEG_ZERO;
@@ -2975,22 +3029,22 @@ static u32 f32_props_core(const IrModule* m, IrVal v, u32 depth) {
             return k_fin | IR_F32_NONNEG | IR_F32_NEVER_NEG_ZERO;
         case DXOP_FAbs:
             return IR_F32_NONNEG | IR_F32_NEVER_NEG_ZERO |
-                   (f32_props(m, args[1], depth - 1) & (k_fin | IR_F32_NEVER_ZERO));
+                   (f32_props(m, args[1], depth - 1, cache) & (k_fin | IR_F32_NEVER_ZERO));
         case DXOP_Exp: {
-            u32 p = f32_props(m, args[1], depth - 1);
+            u32 p = f32_props(m, args[1], depth - 1, cache);
             return IR_F32_NONNEG | IR_F32_NEVER_NEG_ZERO | (p & IR_F32_NEVER_NAN);
         }
         case DXOP_Frc: {
-            u32 p = f32_props(m, args[1], depth - 1);
+            u32 p = f32_props(m, args[1], depth - 1, cache);
             return (p & k_fin) == k_fin ? (k_fin | IR_F32_NONNEG | IR_F32_NEVER_NEG_ZERO) : 0;
         }
         case DXOP_Sin:
         case DXOP_Cos: {
-            u32 p = f32_props(m, args[1], depth - 1);
+            u32 p = f32_props(m, args[1], depth - 1, cache);
             return (p & k_fin) == k_fin ? k_fin : 0;
         }
         case DXOP_Rsqrt: {
-            u32 p = f32_props(m, args[1], depth - 1);
+            u32 p = f32_props(m, args[1], depth - 1, cache);
             if (!(p & IR_F32_NONNEG))
                 return 0;
             u32 r = IR_F32_NONNEG | IR_F32_NEVER_NEG_ZERO | (p & IR_F32_NEVER_NAN);
@@ -3001,14 +3055,14 @@ static u32 f32_props_core(const IrModule* m, IrVal v, u32 depth) {
             return r;
         }
         case DXOP_Sqrt: {
-            u32 p = f32_props(m, args[1], depth - 1);
+            u32 p = f32_props(m, args[1], depth - 1, cache);
             if (!(p & IR_F32_NONNEG))
                 return 0;
             return IR_F32_NONNEG | IR_F32_NEVER_NEG_ZERO | (p & k_fin);
         }
         case DXOP_FMin:
         case DXOP_FMax: {
-            u32 p0 = f32_props(m, args[1], depth - 1), p1 = f32_props(m, args[2], depth - 1);
+            u32 p0 = f32_props(m, args[1], depth - 1, cache), p1 = f32_props(m, args[2], depth - 1, cache);
             u32 r =
                 (p0 & p1) & (IR_F32_NONNEG | IR_F32_NEVER_NEG_ZERO | IR_F32_NEVER_ZERO | IR_F32_NEVER_INF);
             if ((p0 | p1) & IR_F32_NEVER_NAN)
@@ -3027,10 +3081,10 @@ static u32 f32_props_core(const IrModule* m, IrVal v, u32 depth) {
         case DXOP_FMad:
         case DXOP_Fma: {
             IrVal a0 = resolve(m, args[1]), a1 = resolve(m, args[2]), a2 = resolve(m, args[3]);
-            u32 p0 = f32_props(m, a0, depth - 1);
-            u32 p1 = (a0 == a1) ? p0 : f32_props(m, a1, depth - 1);
+            u32 p0 = f32_props(m, a0, depth - 1, cache);
+            u32 p1 = (a0 == a1) ? p0 : f32_props(m, a1, depth - 1, cache);
             u32 pm = f32_mul_props(m, a0, a1, p0, p1);
-            u32 p2 = f32_props(m, a2, depth - 1);
+            u32 p2 = f32_props(m, a2, depth - 1, cache);
             u32 r = 0;
             if ((pm | p2) & IR_F32_NEVER_NEG_ZERO)
                 r |= IR_F32_NEVER_NEG_ZERO;
@@ -3051,7 +3105,7 @@ static u32 f32_props_core(const IrModule* m, IrVal v, u32 depth) {
         case DXOP_Round_ni:
         case DXOP_Round_pi:
         case DXOP_Round_z: {
-            u32 p = f32_props(m, args[1], depth - 1);
+            u32 p = f32_props(m, args[1], depth - 1, cache);
             u32 r = p & (k_fin | IR_F32_NONNEG);
             if (r & IR_F32_NONNEG)
                 r |= IR_F32_NEVER_NEG_ZERO;
@@ -3065,9 +3119,20 @@ static u32 f32_props_core(const IrModule* m, IrVal v, u32 depth) {
     }
 }
 
-static u32 f32_props(const IrModule* m, IrVal v, u32 depth) {
-    u32 r = f32_props_core(m, v, depth);
-    F32Range rng = ir_f32_range(m, v, depth + 2);
+static u32 f32_props(const IrModule* m, IrVal v, u32 depth, F32AnalysisCache& cache) {
+    v = resolve(m, v);
+    if (ir_type(m, v) != IR_F32)
+        return 0;
+    if (is_const(m, v))
+        return f32_const_props((u32)const_bits(m, v));
+    if (!depth || !is_f32_analyzable(def_of(m, v)))
+        return 0;
+    F32AnalysisCache::PropEntry& slot = cache.props[v & 63u];
+    if (slot.v == v && slot.depth >= depth)
+        return slot.props;
+    // Populate cache.range top-down first so recursive f32_props children hit at >= needed depth.
+    F32Range rng = f32_range(m, v, depth + 2, cache.range);
+    u32 r = f32_props_core(m, v, depth, cache);
     if (rng.never_nan)
         r |= IR_F32_NEVER_NAN;
     if (f32_range_is_finite(rng))
@@ -3076,6 +3141,7 @@ static u32 f32_props(const IrModule* m, IrVal v, u32 depth) {
         r |= IR_F32_NONNEG | IR_F32_NEVER_NEG_ZERO;
     if (f32_range_is_normal_nz(rng))
         r |= IR_F32_NORMAL_NZ | IR_F32_NEVER_ZERO | IR_F32_NEVER_NEG_ZERO | IR_F32_NEVER_NAN | IR_F32_NEVER_INF;
+    slot = {v, (u8)depth, r};
     return r;
 }
 
@@ -3097,7 +3163,15 @@ bool ir_f32_select_bits(const IrModule* m, IrVal v, IrVal* condition, IrVal* yes
 }
 
 u32 ir_f32_props(const IrModule* m, IrVal v) {
-    return f32_props(m, v, 6);
+    v = resolve(m, v);
+    if (ir_type(m, v) != IR_F32)
+        return 0;
+    if (is_const(m, v))
+        return f32_const_props((u32)const_bits(m, v));
+    if (!is_f32_analyzable(def_of(m, v)))
+        return 0;
+    F32AnalysisCache cache;
+    return f32_props(m, v, 6, cache);
 }
 
 static IrVal simplify_icmp(IrModule* m, IrPred pred, IrVal a, IrVal b, bool create) {
@@ -3227,7 +3301,9 @@ static IrVal simplify_fcmp(IrModule* m, IrPred pred, IrVal a, IrVal b) {
             p = swap_pred(pred);
         }
         f64 k;
-        if (float_value(t, const_bits(m, cst), &k) && !isnan(k) && !isinf(k)) {
+        // Skip subnormal constants `0 < |k| < 2^-126`, which flush to 0.0 under FTZ.
+        if (float_value(t, const_bits(m, cst), &k) && !isnan(k) && !isinf(k) &&
+            (k == 0.0 || fabs(k) >= k_f32_min_normal)) {
             F32Range r = ir_f32_range(m, var, 6);
             switch (p) {
             case IR_FCMP_OGE:
@@ -4840,11 +4916,34 @@ static IrVal first_lane_source(const IrModule* m, const Inst& in, u32 epoch) {
 static bool is_lane_local_inst(const Inst& in) {
     if (in.opcode != IR_OP_DXOP)
         return true;
-    if (in.aux >= DXOP_DerivCoarseX && in.aux <= DXOP_DerivFineY)
+    switch (in.aux) {
+    case DXOP_DerivCoarseX:
+    case DXOP_DerivCoarseY:
+    case DXOP_DerivFineX:
+    case DXOP_DerivFineY:
+    case DXOP_Sample:
+    case DXOP_SampleBias:
+    case DXOP_SampleCmp:
+    case DXOP_SampleCmpBias:
+    case DXOP_CalculateLOD:
+    case DXOP_WriteSamplerFeedback:
+    case DXOP_WriteSamplerFeedbackBias:
         return false;
+    default:
+        break;
+    }
     const DxilOpInfo* op = dxil_op_info(in.aux);
     return op && strncmp(op->op_class, "wave", 4) != 0 && strncmp(op->op_class, "quad", 4) != 0 &&
            strncmp(op->op_class, "eval", 4) != 0;
+}
+
+static bool dxop_kills_lanes(u32 aux) {
+    return aux == DXOP_Discard || aux == DXOP_IgnoreHit || aux == DXOP_AcceptHitAndEndSearch;
+}
+
+static bool dxop_breaks_wave_epoch(u32 aux) {
+    return dxop_kills_lanes(aux) || aux == DXOP_Barrier || aux == DXOP_BarrierByMemoryType ||
+           aux == DXOP_BarrierByMemoryHandle;
 }
 
 static void number_values(IrModule* m, const u8* roots = nullptr) {
@@ -4867,7 +4966,7 @@ static void number_values(IrModule* m, const u8* roots = nullptr) {
         const auto& body = m->blocks[blk].body;
         for (u32 k = 0; k < body.count; k++) {
             const Inst& inst = m->insts[body[k]];
-            if (!(inst.flags & INST_DEAD) && inst.opcode == IR_OP_DXOP && inst.aux == DXOP_Discard)
+            if (!(inst.flags & INST_DEAD) && inst.opcode == IR_OP_DXOP && dxop_kills_lanes(inst.aux))
                 return true;
         }
         return false;
@@ -4876,8 +4975,7 @@ static void number_values(IrModule* m, const u8* roots = nullptr) {
         const auto& body = m->blocks[blk].body;
         for (u32 k = 0; k < body.count; k++) {
             const Inst& inst = m->insts[body[k]];
-            if (!(inst.flags & INST_DEAD) && inst.opcode == IR_OP_DXOP &&
-                (inst.aux == DXOP_Discard || inst.aux == DXOP_Barrier))
+            if (!(inst.flags & INST_DEAD) && inst.opcode == IR_OP_DXOP && dxop_breaks_wave_epoch(inst.aux))
                 return false;
         }
         return true;
@@ -4906,12 +5004,26 @@ static void number_values(IrModule* m, const u8* roots = nullptr) {
         if (in->opcode == IR_OP_DXOP) {
             if (in->aux == DXOP_GroupId)
                 return true;
+            if (in->aux == DXOP_AnnotateHandle)
+                return self(self, args[1], ref_group, loop_hdr, hdr_phi_mask, depth - 1);
+            if (in->aux == DXOP_CreateHandleFromBinding)
+                return is_const(m, args[3]) && !const_bits(m, args[3]) &&
+                       self(self, args[2], ref_group, loop_hdr, hdr_phi_mask, depth - 1);
+            if (in->aux == DXOP_CreateHandleFromHeap)
+                return is_const(m, args[3]) && !const_bits(m, args[3]) &&
+                       self(self, args[1], ref_group, loop_hdr, hdr_phi_mask, depth - 1);
+            if (in->aux == DXOP_CreateHandle)
+                return is_const(m, args[4]) && !const_bits(m, args[4]) &&
+                       self(self, args[3], ref_group, loop_hdr, hdr_phi_mask, depth - 1);
             if (in->aux == DXOP_CBufferLoadLegacy)
-                return is_const(m, args[2]);
+                return self(self, args[1], ref_group, loop_hdr, hdr_phi_mask, depth - 1) &&
+                       self(self, args[2], ref_group, loop_hdr, hdr_phi_mask, depth - 1);
+            if (in->aux == DXOP_WaveReadLaneAt)
+                return ref_group != 0 && lane_group[in->block] == ref_group &&
+                       self(self, args[2], ref_group, loop_hdr, hdr_phi_mask, depth - 1);
             if (in->aux == DXOP_WaveAnyTrue || in->aux == DXOP_WaveAllTrue ||
                 in->aux == DXOP_WaveActiveBallot || in->aux == DXOP_WaveActiveBit ||
-                in->aux == DXOP_WaveActiveOp || in->aux == DXOP_WaveReadLaneFirst ||
-                in->aux == DXOP_WaveReadLaneAt)
+                in->aux == DXOP_WaveActiveOp || in->aux == DXOP_WaveReadLaneFirst)
                 return ref_group != 0 && lane_group[in->block] == ref_group;
             return false;
         }
@@ -4928,7 +5040,6 @@ static void number_values(IrModule* m, const u8* roots = nullptr) {
         IrVal cond;
         bool value;
         u32 post_end;
-        u32 lane_group;
     };
     DomFact dom_facts[32];
     u32 dom_fact_count = 0;
@@ -4978,7 +5089,8 @@ static void number_values(IrModule* m, const u8* roots = nullptr) {
                     }
                 } else if (back0 != back1) {
                     // Single-entry, single-latch natural loop: preserves active lanes iff no discard
-                    // inside the loop and every exit edge is controlled by a wave-uniform branch.
+                    // inside the loop and every exit decision (including any branch inside the loop
+                    // choosing between reaching an exit block and avoiding it) is wave-uniform.
                     IrBlock pre = back0 ? p1 : p0;
                     IrBlock latch = back0 ? p0 : p1;
                     u32 pre_group = lane_group[pre];
@@ -4996,7 +5108,7 @@ static void number_values(IrModule* m, const u8* roots = nullptr) {
                         loop_mark[b] = 1;
                         loop_blocks.push(b);
                         if (latch != b) {
-                            loop_mark[latch] = 1;
+                            loop_mark[latch] = 2;
                             loop_blocks.push(latch);
                         }
                         for (u32 q = 1; q < loop_blocks.count && ok; q++) {
@@ -5013,7 +5125,7 @@ static void number_values(IrModule* m, const u8* roots = nullptr) {
                                         ok = false;
                                         break;
                                     }
-                                    loop_mark[pred] = 1;
+                                    loop_mark[pred] = (u8)(loop_blocks.count + 1);
                                     loop_blocks.push(pred);
                                 }
                             }
@@ -5049,6 +5161,7 @@ static void number_values(IrModule* m, const u8* roots = nullptr) {
                                     }
                                 }
                             }
+                            u64 exit_blocks = 0;
                             for (u32 q = 0; q < loop_blocks.count && ok; q++) {
                                 const Inst& lt = terminator_of(m, loop_blocks[q]);
                                 if (lt.opcode == IR_OP_BR) {
@@ -5057,12 +5170,78 @@ static void number_values(IrModule* m, const u8* roots = nullptr) {
                                 } else if (lt.opcode == IR_OP_CBR) {
                                     bool in0 = loop_mark[m->operands[lt.blocks]] != 0;
                                     bool in1 = loop_mark[m->operands[lt.blocks + 1]] != 0;
-                                    if ((!in0 || !in1) &&
+                                    if (!in0 || !in1) {
+                                        exit_blocks |= 1ull << q;
+                                        if (!is_wave_uniform(is_wave_uniform, m->operands[lt.args], pre_group, b,
+                                                             phi_mask, 8))
+                                            ok = false;
+                                    }
+                                } else {
+                                    ok = false;
+                                }
+                            }
+                            // For every exiting block `e`, any CBR inside the loop that can send some
+                            // lanes toward `e` while letting other lanes bypass `e` (reaching `b` or
+                            // exiting elsewhere) must itself be wave-uniform.
+                            for (u32 e_idx = 0; e_idx < loop_blocks.count && ok; e_idx++) {
+                                if (!(exit_blocks & (1ull << e_idx)))
+                                    continue;
+                                IrBlock e_blk = loop_blocks[e_idx];
+                                u64 reach = 1ull << e_idx;
+                                bool grow = true;
+                                while (grow) {
+                                    grow = false;
+                                    for (u32 q = 0; q < loop_blocks.count; q++) {
+                                        if (reach & (1ull << q))
+                                            continue;
+                                        const Inst& lt = terminator_of(m, loop_blocks[q]);
+                                        for (u32 s = 0; s < lt.block_count; s++) {
+                                            IrBlock succ = m->operands[lt.blocks + s];
+                                            if (succ != b && loop_mark[succ] &&
+                                                (reach & (1ull << (loop_mark[succ] - 1)))) {
+                                                reach |= 1ull << q;
+                                                grow = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                u64 avoid = 0;
+                                grow = true;
+                                while (grow) {
+                                    grow = false;
+                                    for (u32 q = 0; q < loop_blocks.count; q++) {
+                                        if (q == e_idx || (avoid & (1ull << q)))
+                                            continue;
+                                        const Inst& lt = terminator_of(m, loop_blocks[q]);
+                                        for (u32 s = 0; s < lt.block_count; s++) {
+                                            IrBlock succ = m->operands[lt.blocks + s];
+                                            if (succ == b || !loop_mark[succ] ||
+                                                (succ != e_blk && (avoid & (1ull << (loop_mark[succ] - 1))))) {
+                                                avoid |= 1ull << q;
+                                                grow = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                for (u32 q = 0; q < loop_blocks.count && ok; q++) {
+                                    if (q == e_idx)
+                                        continue;
+                                    const Inst& lt = terminator_of(m, loop_blocks[q]);
+                                    if (lt.opcode != IR_OP_CBR)
+                                        continue;
+                                    IrBlock t0 = m->operands[lt.blocks], t1 = m->operands[lt.blocks + 1];
+                                    bool r0 = t0 != b && loop_mark[t0] && (reach & (1ull << (loop_mark[t0] - 1)));
+                                    bool r1 = t1 != b && loop_mark[t1] && (reach & (1ull << (loop_mark[t1] - 1)));
+                                    bool a0 = t0 == b || !loop_mark[t0] ||
+                                              (t0 != e_blk && (avoid & (1ull << (loop_mark[t0] - 1))));
+                                    bool a1 = t1 == b || !loop_mark[t1] ||
+                                              (t1 != e_blk && (avoid & (1ull << (loop_mark[t1] - 1))));
+                                    if (((r0 && a1) || (r1 && a0)) &&
                                         !is_wave_uniform(is_wave_uniform, m->operands[lt.args], pre_group, b,
                                                          phi_mask, 8))
                                         ok = false;
-                                } else {
-                                    ok = false;
                                 }
                             }
                         }
@@ -5086,8 +5265,7 @@ static void number_values(IrModule* m, const u8* roots = nullptr) {
                 if (term.opcode == IR_OP_CBR && m->operands[term.blocks] != m->operands[term.blocks + 1]) {
                     IrVal cond = resolve(m, m->operands[term.args]);
                     if (!is_const(m, cond))
-                        dom_facts[dom_fact_count++] = {cond, m->operands[term.blocks] == b, d.post[b],
-                                                       cur_lane_group};
+                        dom_facts[dom_fact_count++] = {cond, m->operands[term.blocks] == b, d.post[b]};
                 }
             }
         }
@@ -5167,9 +5345,9 @@ static void number_values(IrModule* m, const u8* roots = nullptr) {
                 }
                 NumberKind kind = number_kind(*in);
                 if (kind == NUMBER_NEVER) {
-                    if (in->opcode == IR_OP_DXOP && (in->aux == DXOP_Discard || in->aux == DXOP_Barrier))
+                    if (in->opcode == IR_OP_DXOP && dxop_breaks_wave_epoch(in->aux))
                         cur_wave_epoch = ++m->epoch;
-                    if (in->opcode == IR_OP_DXOP && in->aux == DXOP_Discard)
+                    if (in->opcode == IR_OP_DXOP && dxop_kills_lanes(in->aux))
                         cur_lane_group = 0;
                     if (has_side_effects(*in))
                         epoch = ++m->epoch;
@@ -5212,11 +5390,12 @@ static void number_values(IrModule* m, const u8* roots = nullptr) {
                                     bool lane_active = false;
                                     for (u32 f = dom_fact_count; f-- > 0;) {
                                         const DomFact& df = dom_facts[f];
-                                        if (!df.value || df.lane_group != cur_lane_group)
+                                        if (!df.value)
                                             continue;
                                         const Inst* wat = def_of(m, df.cond);
                                         u32 pk = ~0u;
                                         if (wat && wat->opcode == IR_OP_DXOP && wat->aux == DXOP_WaveAnyTrue &&
+                                            lane_group[wat->block] == cur_lane_group &&
                                             single_lane_pred(m, m->operands[wat->args + 1], &pk, 6) &&
                                             pk == lane_k) {
                                             lane_active = true;
@@ -6548,9 +6727,10 @@ static void drop_unseen_zero_signs(IrModule* m) {
             return tests_zero(m->operands[d->args], v) || tests_zero(m->operands[d->args + 1], v);
         return tests_zero(c, v);
     };
+    F32AnalysisCache cache;
     // Whether `v` hides the sign of a zero added to it (never -0.0 and never -subnormal under FTZ,
     // and invariant under every rewrite below because F32Range unions select arms conservatively).
-    auto hides = [&](IrVal v) { return ir_f32_hides_neg_zero(m, v); };
+    auto hides = [&](IrVal v) { return f32_range(m, v, 8, cache.range).hides_nz; };
     // Whether `(+-0.0) - v` hides the sign of zero on the LHS: `v` is never +0.0 and never +subnormal.
     auto hides_sub_lhs = [&](IrVal v) {
         v = resolve(m, v);
@@ -6560,7 +6740,7 @@ static void drop_unseen_zero_signs(IrModule* m) {
             u32 bits = (u32)const_bits(m, v);
             return (bits >> 31) != 0 || (bits & 0x7F800000u) != 0;
         }
-        F32Range rng = ir_f32_range(m, v, 8);
+        F32Range rng = f32_range(m, v, 8, cache.range);
         return rng.lo >= k_f32_min_normal || rng.hi <= -k_f32_min_normal;
     };
     for (u32 b = 0; b < m->blocks.count; b++) {
@@ -6618,27 +6798,40 @@ static void drop_unseen_zero_signs(IrModule* m) {
                 use = seen;
             else if (in.opcode == IR_OP_DXOP &&
                      (in.aux == DXOP_FAbs || in.aux == DXOP_Exp || in.aux == DXOP_Log || in.aux == DXOP_Cos ||
-                      in.aux == DXOP_Frc || in.aux == DXOP_Sample || in.aux == DXOP_SampleBias ||
-                      in.aux == DXOP_SampleLevel || in.aux == DXOP_SampleGrad || in.aux == DXOP_SampleCmp ||
-                      in.aux == DXOP_SampleCmpLevelZero || in.aux == DXOP_TextureGather ||
-                      in.aux == DXOP_TextureGatherCmp))
+                      in.aux == DXOP_Frc))
                 use = 0;
+            else if (in.opcode == IR_OP_DXOP && a > 2 &&
+                     (in.aux == DXOP_Sample || in.aux == DXOP_SampleBias || in.aux == DXOP_SampleLevel ||
+                      in.aux == DXOP_SampleGrad || in.aux == DXOP_SampleCmp ||
+                      in.aux == DXOP_SampleCmpLevelZero || in.aux == DXOP_TextureGather ||
+                      in.aux == DXOP_TextureGatherCmp)) {
+                // Cubemap face selection at (0, 0, +-0) observes the sign bit of zero; non-cube
+                // texture addressing and compare operations treat -0.0 and +0.0 identically.
+                const Inst* hd = in.arg_count >= 2 ? def_of(m, resolve(m, args[1])) : nullptr;
+                u32 props[2] = {};
+                if (hd && hd->opcode == IR_OP_DXOP && hd->aux == DXOP_AnnotateHandle && hd->arg_count == 3 &&
+                    ir_const_fields(m, m->operands[hd->args + 2], props, 2) == 2) {
+                    u32 kind = props[0] & 0xFFu;
+                    if (kind != DXIL_KIND_TEXTURECUBE && kind != DXIL_KIND_TEXTURECUBEARRAY)
+                        use = 0;
+                }
+            }
             else if (in.opcode == IR_OP_DXOP && (in.aux == DXOP_FMad || in.aux == DXOP_Fma)) {
                 IrVal m0 = resolve(m, args[1]), m1 = resolve(m, args[2]);
                 if (a == 1 || a == 2)
                     use = (m0 == m1 || hides(args[3])) ? 0 : seen;
                 else if (a == 3) {
-                    F32Range ra = ir_f32_range(m, m0, 8);
-                    F32Range rb = (m0 == m1) ? ra : ir_f32_range(m, m1, 8);
+                    F32Range ra = f32_range(m, m0, 8, cache.range);
+                    F32Range rb = (m0 == m1) ? ra : f32_range(m, m1, 8, cache.range);
                     use = f32_range_mul(ra, rb, m0 == m1).hides_nz ? 0 : seen;
                 } else
                     use = seen;
             }
             else if (in.opcode == IR_OP_DXOP && in.aux == DXOP_FMax) {
-                F32Range other = a >= 1 && a <= 2 ? ir_f32_range(m, args[3 - a], 8) : f32_range_unknown();
+                F32Range other = a >= 1 && a <= 2 ? f32_range(m, args[3 - a], 8, cache.range) : f32_range_unknown();
                 use = (other.never_nan && other.lo >= k_f32_min_normal) ? 0 : seen;
             } else if (in.opcode == IR_OP_DXOP && in.aux == DXOP_FMin) {
-                F32Range other = a >= 1 && a <= 2 ? ir_f32_range(m, args[3 - a], 8) : f32_range_unknown();
+                F32Range other = a >= 1 && a <= 2 ? f32_range(m, args[3 - a], 8, cache.range) : f32_range_unknown();
                 use = (other.never_nan && other.hi <= -k_f32_min_normal) ? 0 : seen;
             } else if (in.opcode == IR_OP_DXOP &&
                        (in.aux == DXOP_Saturate || in.aux == DXOP_Sqrt || in.aux == DXOP_Sin ||
@@ -6719,7 +6912,7 @@ static void drop_unseen_zero_signs(IrModule* m) {
                     continue;
             } else if (!tests_zero(cond, fa) && !tests_zero(cond, fb))
                 continue;
-            u32 pa = ir_f32_props(m, fa), pb = ir_f32_props(m, fb);
+            u32 pa = f32_props(m, fa, 6, cache), pb = f32_props(m, fb, 6, cache);
             bool fa_fin = (pa & k_fin) == k_fin;
             bool fb_fin = (pb & k_fin) == k_fin;
             bool fa_nnz = (pa & IR_F32_NORMAL_NZ) != 0;
