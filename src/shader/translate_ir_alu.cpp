@@ -537,11 +537,12 @@ static bool emit_scalar_op(IrTranslator& x, const RdnaInst& in) {
         // Reduce each row and then combine the two rows. Both shuffles execute in the
         // original quad, with the same four input lanes as X | Y | diagonal | self.
         auto quad_any = [&](IrVal mask) {
-            // Every launched host quad has at least one non-helper lane at entry (D3D rule).
-            // entry_live_exec is the entry-time SSA value of sel(IsHelperLane(), 0, ~0), so
-            // quad_any(entry_live_exec) is true in every executing lane regardless of later
-            // discards or helper_lane_waves.
-            if (x.entry_live_exec != IR_NONE && mask == x.entry_live_exec)
+            // Every launched host quad has at least one non-helper lane at entry (D3D rule), so
+            // quad_any(entry_live_exec) is true in every executing lane — but ONLY when helper lanes
+            // participate in wave ops (SM 6.7 helper_lane_waves). On SM 6.6, folding entry_live_exec
+            // to ~0 drops the QuadOp WQM trigger and makes inactive helper lanes look active to
+            // DPP/WaveReadLaneAt source-active checks.
+            if (x.entry_live_exec != IR_NONE && mask == x.entry_live_exec && t.target->helper_lane_waves)
                 return x.mask_of(x.kbool(true));
             IrVal q = x.bool32(x.nonzero(mask));
             IrVal row = x.bor(q, x.dx(DXOP_QuadOp, IR_I32, q, x.k(0)));

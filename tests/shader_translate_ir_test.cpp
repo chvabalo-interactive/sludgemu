@@ -2504,12 +2504,14 @@ void test_shader_translate_ir() {
         tgt.helper_lane_waves = helpers != 0;
         CHECK(translate_with(ir, k_ps_entry_wqm64, sizeof(k_ps_entry_wqm64), pixel64, false, &desc, &out,
                              &dump, false, tgt));
-        CHECK(count(dump, "quadOp") == 0);
-        CHECK(count(dump, "isHelperLane") == 0);
+        // Entry-live WQM folding is sound only with SM 6.7 helper_lane_waves; on SM 6.6, folding
+        // strips the QuadOp WQM trigger and breaks helper-lane DPP/WaveReadLaneAt checks.
+        CHECK(helpers ? count(dump, "quadOp") == 0 : count(dump, "quadOp") >= 1);
+        CHECK(helpers ? count(dump, "isHelperLane") == 0 : count(dump, "isHelperLane") >= 1);
         CHECK(translate_with(ir, k_ps_entry_wqm32, sizeof(k_ps_entry_wqm32), pixel, false, &desc, &out,
                              &dump, false, tgt));
-        CHECK(count(dump, "quadOp") == 0);
-        CHECK(count(dump, "isHelperLane") == 0);
+        CHECK(helpers ? count(dump, "quadOp") == 0 : count(dump, "quadOp") >= 1);
+        CHECK(helpers ? count(dump, "isHelperLane") == 0 : count(dump, "isHelperLane") >= 1);
     }
     // Pixel lane analysis soundness: pixel shaders have wave_threads == 0, so whole_waves must be
     // false (START_VERSION, never ALL_VERSION), keeping helper-lane values before s_wqm intact.
