@@ -8342,6 +8342,9 @@ void ir_optimize(IrModule* m) {
     drop_unseen_zero_signs(m);
     compact_legacy_mul_guards(m);
     remove_trivial_phis(m); // a pruned select can leave phis of one value: AMD's compiler crashes on some
+    compute_dominators(m, m->dom);
+    if (simplify_cfg(m))
+        remove_trivial_phis(m);
     sweep_and_compact(m);
     coalesce_float_choices(m);
     // Dominators of the final layout, for readers (ir_dominates).

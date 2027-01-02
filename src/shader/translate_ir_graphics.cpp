@@ -1069,7 +1069,9 @@ bool ti_emit_export(IrTranslator& x, const RdnaInst& in) {
     // Lanes without EXEC at the last export are killed when it carries the valid mask.
     if (e.done && e.valid_mask) {
         t.out->ps_discards = true;
-        x.dx(DXOP_Discard, IR_VOID, x.lnot(ti_exec_cond(x)));
+        IrVal killed = x.lnot(ti_exec_cond(x));
+        ti_flush_directory_miss(x, killed);
+        x.dx(DXOP_Discard, IR_VOID, killed);
     }
     if (target < 8) {
         // A pipeline whose register is all zeros exports to no target; programs described without it (tests,

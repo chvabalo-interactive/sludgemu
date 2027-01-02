@@ -37,7 +37,7 @@ struct GepCacheEntry {
     IrBlock block;
 };
 
-#define GEP_CACHE_SIZE 256
+#define GEP_CACHE_SIZE 1024
 
 struct DxilLowering {
     DxilModule* module;
@@ -565,7 +565,7 @@ static DxilValue element_pointer(DxilLowering* l, const IrModule* ir, u32 array,
         return DXIL_NO_VALUE;
     }
     DxilValue element = operand(l, index);
-    GepCacheEntry& e = l->gep_cache[(element * 7 + array) & (GEP_CACHE_SIZE - 1)];
+    GepCacheEntry& e = l->gep_cache[((array * 2654435761u) ^ (element * 40503u)) & (GEP_CACHE_SIZE - 1)];
     if (e.array == array && e.index == element && ir_dominates(ir, e.block, l->block))
         return e.pointer;
     DxilValue indices[2] = {l->zero, element};

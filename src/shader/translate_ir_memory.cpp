@@ -439,7 +439,7 @@ static IrVal region_kind_is_uav(IrTranslator& x, u32 reg, u32 block) {
 // arms annotate one handle (made here, where it dominates both; ir_optimize merges theirs into it).
 static void open_view_branch(IrTranslator& x, u32 reg, IrVal is_uav, IrBlock* read_only, IrBlock* join) {
     IrVal slot = descriptor_slot(x, reg);
-    x.dx(DXOP_CreateHandleFromHeap, IR_VOID, slot, x.kbool(false), x.kbool(false));
+    x.dx(DXOP_CreateHandleFromHeap, IR_VOID, slot, x.kbool(false), x.kbool(x.each_lane));
     IrBlock read_write = ir_block(x.m);
     *read_only = ir_block(x.m);
     *join = ir_block(x.m);
@@ -1233,7 +1233,7 @@ static void emit_element_run(IrTranslator& x, u32 reg, const u32* list, u32 coun
     if (buffers && pred)
         x.land(pred, x.ne(slot, x.k(SHADER_HEAP_NULL_SLOT)));
     else
-        x.dx(DXOP_CreateHandleFromHeap, IR_VOID, slot, x.kbool(false), x.kbool(false));
+        x.dx(DXOP_CreateHandleFromHeap, IR_VOID, slot, x.kbool(false), x.kbool(x.each_lane));
     // Arms: float, integer, and for typed buffers 3-channel floats (SHADOW_ELEMENT_FLOAT3).
     IrVar tail[4];
     const bool share = t.info->stage == SHADER_COMPUTE && !x.flat && !x.view_forced && !x.single_store_eager_tail &&
@@ -1449,7 +1449,7 @@ bool ti_emit_view_region(IrTranslator& x, u32 first, u32 block_end, u32 block_fi
         IrVal element = shadow_element(x, reg);
         IrVal is_float = x.eq(element, x.k(SHADOW_ELEMENT_FLOAT));
         IrVal slot = descriptor_slot(x, reg);
-        x.dx(DXOP_CreateHandleFromHeap, IR_VOID, slot, x.kbool(false), x.kbool(false));
+        x.dx(DXOP_CreateHandleFromHeap, IR_VOID, slot, x.kbool(false), x.kbool(x.each_lane));
         IrBlock views[2] = {ir_block(x.m), ir_block(x.m)};
         IrBlock arms[4] = {ir_block(x.m), ir_block(x.m), ir_block(x.m), ir_block(x.m)};
         IrBlock join = ir_block(x.m);
@@ -1783,20 +1783,45 @@ static IrVal directory_entry(IrTranslator& x, IrVal lo, IrVal hi) {
     return ti_directory_dword(x, at);
 }
 
-// Where `cond` holds: notes the page of (lo, hi) in the miss record, in its slot if that is empty.
+// Where `cond` holds: notes the page of (lo, hi) in the miss record, in its slot.
+// Defers into a per-lane variable flushed once at shader exit/discard so shaders with hundreds of
+// directory reads do not emit hundreds of guarded UAV store diamonds (which severely bloat driver
+// compile time and IR size). Guard page != 0 so null-page reads never overwrite slot 0.
 static void directory_miss(IrTranslator& x, IrVal cond, IrVal lo, IrVal hi) {
     // (In a predicated block, only where it runs: elsewhere its registers hold no address of the program's.)
     IrVal pred = ir_write_predicate(x.m);
     if (pred != IR_NONE)
         cond = x.land(cond, pred);
-    ti_begin_guard(x, cond);
-    IrVal handle = ti_directory_misses(x);
-    IrVal undef = ir_undef(x.m, IR_I32);
     IrVal page = x.sel(x.icmp(IR_ICMP_ULT, hi, x.k(SHADER_DIRECTORY_GRANULES / 2)),
                        x.bor(x.shli(hi, 16), x.lshri(lo, 16)), x.k(0xFFFFFFFFu));
+    if (x.deferred_miss_page != IR_NONE) {
+        IrVal prev = ir_var_read(x.m, x.deferred_miss_page);
+        IrVal take = x.land(cond, x.eq(prev, x.k(0)));
+        ir_var_write(x.m, x.deferred_miss_page, x.sel(take, page, prev));
+        x.deferred_miss_used = true;
+        return;
+    }
+    cond = x.land(cond, x.ne(page, x.k(0)));
+    ti_begin_guard(x, cond);
+    IrVal handle = ti_directory_misses(x);
     IrVal slot = x.lshri(x.mul(page, x.k(SHADER_DIRECTORY_MISS_HASH)), 32 - SHADER_DIRECTORY_MISS_SLOT_BITS);
-    IrVal args[6] = {handle, x.shli(slot, 2), undef, undef, x.k(0), page};
-    ir_dxop(x.m, DXOP_AtomicCompareExchange, IR_I32, args, 6);
+    IrVal values[4] = {page, IR_NONE, IR_NONE, IR_NONE};
+    ti_raw_store(x, handle, x.shli(slot, 2), values, 1);
+    ti_end_guard(x);
+}
+
+void ti_flush_directory_miss(IrTranslator& x, IrVal extra_cond) {
+    if (!x.deferred_miss_used || x.deferred_miss_page == IR_NONE)
+        return;
+    IrVal page = ir_var_read(x.m, x.deferred_miss_page);
+    IrVal cond = x.ne(page, x.k(0));
+    if (extra_cond != IR_NONE)
+        cond = x.land(cond, extra_cond);
+    ti_begin_guard(x, cond);
+    IrVal handle = ti_directory_misses(x);
+    IrVal slot = x.lshri(x.mul(page, x.k(SHADER_DIRECTORY_MISS_HASH)), 32 - SHADER_DIRECTORY_MISS_SLOT_BITS);
+    IrVal values[4] = {page, IR_NONE, IR_NONE, IR_NONE};
+    ti_raw_store(x, handle, x.shli(slot, 2), values, 1);
     ti_end_guard(x);
 }
 
@@ -2447,7 +2472,7 @@ static bool emit_heap_buffer_atomic(IrTranslator& x, const RdnaInst& in, u32 rsr
     IrVal key = x.band(kind, x.k(SHADER_SHADOW_BUFFER_R32 |
                                 (SHADER_SHADOW_ELEMENT_MASK << SHADER_SHADOW_ELEMENT_SHIFT)));
     IrVal slot = descriptor_slot(x, rsrc);
-    x.dx(DXOP_CreateHandleFromHeap, IR_VOID, slot, x.kbool(false), x.kbool(false));
+    x.dx(DXOP_CreateHandleFromHeap, IR_VOID, slot, x.kbool(false), x.kbool(x.each_lane));
     bool guarded = begin_exec_guard(x);
     IrBlock typed[2] = {ir_block(m), ir_block(m)}, raw = ir_block(m), join = ir_block(m);
     u32 cases[2] = {SHADER_SHADOW_BUFFER_R32 | (SHADOW_ELEMENT_UINT << SHADER_SHADOW_ELEMENT_SHIFT),
@@ -2513,7 +2538,8 @@ static bool emit_heap_buffer_access(IrTranslator& x, const RdnaInst& in, bool re
                                                        : ELEMENT_ARM_FLOAT);
             return true;
         }
-        x.dx(DXOP_CreateHandleFromHeap, IR_VOID, descriptor_slot(x, rsrc), x.kbool(false), x.kbool(false));
+        x.dx(DXOP_CreateHandleFromHeap, IR_VOID, descriptor_slot(x, rsrc), x.kbool(false),
+             x.kbool(x.each_lane));
         // Lazy VGPR writes stay out of the arms (as in emit_element_run): one arm's would stand for the
         // others' at the join, where it doesn't dominate.
         ti_flush_lazy_vgprs(x);

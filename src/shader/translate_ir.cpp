@@ -1620,13 +1620,20 @@ static bool join_conversions(IrTranslator& x, s32 next, bool emitting) {
     return any;
 }
 
-// The program's end as a jump target. Where the outputs are stored there (graphics stages), it is filled
-// once every block that jumps to it is (build).
+static bool program_has_flat_ops(const Program& p) {
+    for (u32 i = 0; i < p.count; i++)
+        if (p.insts[i].enc == ENC_FLAT || p.insts[i].enc == ENC_GLOBAL)
+            return true;
+    return false;
+}
+
+// The program's end as a jump target. Where outputs or deferred directory misses are flushed there,
+// it is filled once every block that jumps to it is (build).
 static IrBlock exit_block(IrTranslator& x) {
     if (x.exit_block == IR_NO_BLOCK) {
         IrBlock current = ir_current_block(x.m);
         x.exit_block = ir_block(x.m);
-        if (!x.store_outputs) {
+        if (!x.ends_at_exit) {
             ir_set_block(x.m, x.exit_block);
             ir_ret(x.m);
             ir_set_block(x.m, current);
@@ -1833,8 +1840,10 @@ static void emit_capped(IrTranslator& x) {
     };
     emit_note_loop_cap(x, ir_var_read(m, x.capped_site), ir_var_read(m, x.capped_info), cmp,
                        x.capped_compares);
-    if (x.t.info->stage == SHADER_PIXEL)
+    if (x.t.info->stage == SHADER_PIXEL) {
+        ti_flush_directory_miss(x, IR_NONE);
         x.dx(DXOP_Discard, IR_VOID, x.kbool(true));
+    }
     ir_br(m, exit_block(x));
 }
 
@@ -3944,9 +3953,17 @@ static bool build(IrTranslator& x) {
         ir_var_write(m, x.float_mode, x.k(x.float_mode_init));
     emit_prologue(x);
     ti_rt_prologue(x);
-    // (The prologue decides store_outputs.) Mesh shaders whose waves may leave a loop at its cap end in one
-    // place, which that way out reaches too (see emit_capped).
-    x.ends_at_exit = x.store_outputs || (capped && t.info->stage == SHADER_MESH);
+    // (The prologue decides store_outputs.) Programs that store outputs, mesh shaders with capped loops,
+    // and programs with flat/global memory ops (which can defer directory miss recording to one exit flush)
+    // converge at a single exit block.
+    x.ends_at_exit = x.store_outputs || (capped && t.info->stage == SHADER_MESH) || program_has_flat_ops(p);
+    if (x.ends_at_exit) {
+        x.deferred_miss_page = ir_var(m, IR_I32);
+        ir_var_write(m, x.deferred_miss_page, x.k(0));
+    } else {
+        x.deferred_miss_page = IR_NONE;
+    }
+    x.deferred_miss_used = false;
     // Loop counters start at 0 here too, so that no path reads one unwritten (a loop at the first block is
     // entered from here).
     for (u32 i = 0; i < reached; i++)
@@ -4023,11 +4040,13 @@ static bool build(IrTranslator& x) {
         emit_capped(x);
     if (t.failed || (!t.exact && !ti_graphics_finish(x)))
         return false;
-    if (x.store_outputs && x.exit_block != IR_NO_BLOCK) {
-        // Every jump to the end is in: the outputs as they are there.
+    if (x.ends_at_exit && x.exit_block != IR_NO_BLOCK) {
+        // Every jump to the end is in: flush outputs (if any) and any deferred directory miss record.
         ir_seal(m, x.exit_block);
         ir_set_block(m, x.exit_block);
-        ti_graphics_exit(x);
+        if (x.store_outputs)
+            ti_graphics_exit(x);
+        ti_flush_directory_miss(x, IR_NONE);
         ir_ret(m);
     }
     // Blocks whose expected edges didn't all come (jumps on known conditions) are complete now.

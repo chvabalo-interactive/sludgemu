@@ -164,6 +164,11 @@ struct IrTranslator {
     // The program's ends jump to the exit block rather than return where they are: graphics stages that
     // store their outputs there, and mesh shaders with a capped loop (see emit_capped).
     bool ends_at_exit;
+    // Deferred directory-miss recording (see directory_miss / ti_flush_directory_miss): holds the first
+    // non-zero missed page per lane, flushed once at shader exit or discard instead of emitting hundreds
+    // of guarded UAV stores inline.
+    IrVar deferred_miss_page;
+    bool deferred_miss_used;
 
     // Lifted ray queries (translate_ir_rt.cpp): the desktop ray query object of each query and half.
     IrVal rt_query[RT_MAX_QUERIES][2];
@@ -566,6 +571,8 @@ IrVal ti_directory_misses(IrTranslator& x);
 // lane's read counts (notes a page the directory lacks). Opens guards of its own: call outside one.
 // translate_ir_memory.cpp
 void ti_directory_load(IrTranslator& x, IrVal lo, IrVal hi, u32 dwords, IrVal record, IrVal* out);
+// Flushes deferred_miss_page (if any directory miss was recorded) before exit or discard.
+void ti_flush_directory_miss(IrTranslator& x, IrVal extra_cond);
 // A view in the resource heap at slot `index` with the shape `shape` (its class, kind and formats; the
 // binding fields are unused; `offset` slots on: SHADER_READ_VIEW_OFFSET for a buffer's read-only view), or a
 // sampler in the sampler heap.
