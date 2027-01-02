@@ -28,6 +28,7 @@ struct ShaderBinary {
     u32 element_format[SHADER_MAX_VERTEX_ELEMENTS];
     u32 ps_target_mask;
     bool ps_writes_depth;
+    bool writes_memory; // see TranslatedShader::writes_memory (true for legacy cache records)
     u32 sampler_count; // inline samplers: static samplers in the pipeline's root signature
     InlineSampler samplers[SHADER_MAX_INLINE_SAMPLERS];
     u16 table_reach[SHADER_MAX_ROOT_PARAMETERS]; // see TranslatedShader

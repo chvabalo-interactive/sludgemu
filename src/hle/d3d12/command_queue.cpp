@@ -1082,7 +1082,10 @@ static void execute_lists(ConsoleCommandQueue* self, UINT count, ListRecording* 
             if (seg.closed && !seg.empty) {
                 b.owners[b.count] = list;
                 b.lists[b.count++] = seg.list;
-                self->eager_dirty = !seg.eager_flushed;
+                if (seg.eager_flushed)
+                    self->eager_dirty = false;
+                else if (seg.eager_written)
+                    self->eager_dirty = true;
             }
             if (s + 1 == list->segment_count)
                 break;
@@ -1277,7 +1280,7 @@ static void write_fence_value(ConsoleCommandQueue* self, ConsoleFence* fence, u6
     // flush (e.g., after write_bottom_of_pipe or an earlier signal), there is nothing to flush.
     bool flushed = false;
     if (self->type != D3D12_COMMAND_LIST_TYPE_COPY && self->eager_dirty)
-        flushed = gpu_eager_record_flush(list);
+        flushed = gpu_eager_record_flush(list, self->type);
     D3D12_WRITEBUFFERIMMEDIATE_PARAMETER params[2] = {{fence->value_desktop, (u32)value},
                                                       {fence->value_desktop + 4, (u32)(value >> 32)}};
     D3D12_WRITEBUFFERIMMEDIATE_MODE modes[2] = {D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT,

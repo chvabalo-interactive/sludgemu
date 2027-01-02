@@ -560,7 +560,18 @@ bool gpu_eager_record(ID3D12GraphicsCommandList* list, GpuRing* staging) {
     return true;
 }
 
-bool gpu_eager_record_flush(ID3D12GraphicsCommandList7* list) {
+D3D12_BARRIER_SYNC gpu_eager_flush_pre_sync(D3D12_COMMAND_LIST_TYPE list_type) {
+    if (list_type == D3D12_COMMAND_LIST_TYPE_DIRECT)
+        return (D3D12_BARRIER_SYNC)(D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY |
+                                    D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW);
+    if (list_type == D3D12_COMMAND_LIST_TYPE_COMPUTE)
+        return (D3D12_BARRIER_SYNC)(D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_RAYTRACING |
+                                    D3D12_BARRIER_SYNC_COPY |
+                                    D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW);
+    return D3D12_BARRIER_SYNC_ALL;
+}
+
+bool gpu_eager_record_flush(ID3D12GraphicsCommandList7* list, D3D12_COMMAND_LIST_TYPE list_type) {
     if (!g_eager.ready)
         return false;
     // cs_flush takes 32 slot summaries per group, one bit each in its local work mask.
@@ -570,8 +581,8 @@ bool gpu_eager_record_flush(ID3D12GraphicsCommandList7* list) {
     constexpr u32 groups = LIVE_SLOTS / 32;
     InterlockedIncrement((volatile long*)&g_eager.stats.flushes);
     SLUDGE_PIX_GPU(list, "Coherence/Eager writeback");
-    // The queue's earlier work, whatever it wrote: done before the bits and tiles are read.
-    global_barrier(list, D3D12_BARRIER_SYNC_ALL,
+    // Wait for buffer/UAV/copy/clear producers without draining RTV/DSV/Resolve stages.
+    global_barrier(list, gpu_eager_flush_pre_sync(list_type),
                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_COPY_DEST,
                    D3D12_BARRIER_SYNC_COMPUTE_SHADING,
                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_SHADER_RESOURCE);
@@ -590,24 +601,92 @@ bool gpu_eager_record_flush(ID3D12GraphicsCommandList7* list) {
 }
 
 // Keep the existing cutoff for untracked writes. Each cs_mark thread owns one bitmap word.
-#define MARK_MAX_BYTES   ((u64)65535 * 1024)
+#define MARK_MAX_BYTES   GPU_EAGER_MARK_MAX_BYTES
 #define MARK_GROUP_WORDS 64u
 
-bool gpu_eager_record_mark(ID3D12GraphicsCommandList7* list, u64 address, u64 bytes) {
-    if (!g_eager.ready || !bytes || bytes > MARK_MAX_BYTES)
+bool gpu_eager_coalesce_mark(EagerMarkRange* ranges, u32* count, u32 capacity, u64 address, u64 bytes) {
+    if (!bytes || bytes > MARK_MAX_BYTES || address > UINT64_MAX - bytes)
         return false;
+    u64 start = address;
+    u64 end = address + bytes;
+    // Absorb every overlapping or adjacent existing range that fits within MARK_MAX_BYTES,
+    // repeating until fixpoint so a bridging range collapses all connected spans into one slot.
+    u32 target = ~0u;
+    bool progress = true;
+    while (progress) {
+        progress = false;
+        u32 n = *count;
+        for (u32 i = 0; i < n; i++) {
+            if (i == target)
+                continue;
+            u64 rs = ranges[i].address;
+            u64 re = rs + ranges[i].bytes;
+            if (re < start || end < rs)
+                continue;
+            u64 ns = rs < start ? rs : start;
+            u64 ne = re > end ? re : end;
+            if (ne - ns > MARK_MAX_BYTES)
+                continue;
+            start = ns;
+            end = ne;
+            if (target == ~0u) {
+                target = i;
+            } else {
+                // Remove slot i by swapping with the last slot.
+                u32 last = --(*count);
+                if (i != last) {
+                    ranges[i] = ranges[last];
+                    if (target == last)
+                        target = i;
+                }
+                i--;
+                n = last;
+            }
+            progress = true;
+        }
+    }
+    if (target != ~0u) {
+        ranges[target] = {start, end - start};
+        return true;
+    }
+    if (*count >= capacity)
+        return false;
+    ranges[(*count)++] = {start, end - start};
+    return true;
+}
+
+bool gpu_eager_record_mark_batch(ID3D12GraphicsCommandList7* list, D3D12_BARRIER_SYNC producer_sync,
+                                 D3D12_BARRIER_ACCESS producer_access, const EagerMarkRange* ranges,
+                                 u32 count) {
+    if (!g_eager.ready || !count)
+        return false;
+    for (u32 i = 0; i < count; i++) {
+        if (!ranges[i].bytes || ranges[i].bytes > MARK_MAX_BYTES)
+            return false;
+    }
     SLUDGE_PIX_GPU(list, "Coherence/Mark writes");
-    // After the write: a flush on another queue that takes the bits finds what they name written.
-    global_barrier(list, D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COPY_DEST | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                   D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
+    // After the writes: a flush on another queue that takes the bits finds what they name written.
+    global_barrier(list, producer_sync, producer_access, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                   D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
     list->SetComputeRootSignature(g_eager.mark_signature);
     list->SetPipelineState(g_eager.mark);
-    u32 constants[3] = {(u32)address, (u32)(address >> 32), (u32)bytes};
-    list->SetComputeRoot32BitConstants(MARK_PARAMS, 3, constants, 0);
     list->SetComputeRootUnorderedAccessView(MARK_EAGER, g_eager.eager_address);
-    u64 words = ((address & 127) + bytes + 127) / 128;
-    list->Dispatch((u32)((words + MARK_GROUP_WORDS - 1) / MARK_GROUP_WORDS), 1, 1);
+    for (u32 i = 0; i < count; i++) {
+        u64 address = ranges[i].address;
+        u64 bytes = ranges[i].bytes;
+        u32 constants[3] = {(u32)address, (u32)(address >> 32), (u32)bytes};
+        list->SetComputeRoot32BitConstants(MARK_PARAMS, 3, constants, 0);
+        u64 words = ((address & 127) + bytes + 127) / 128;
+        list->Dispatch((u32)((words + MARK_GROUP_WORDS - 1) / MARK_GROUP_WORDS), 1, 1);
+    }
     return true;
+}
+
+bool gpu_eager_record_mark(ID3D12GraphicsCommandList7* list, u64 address, u64 bytes) {
+    EagerMarkRange range = {address, bytes};
+    return gpu_eager_record_mark_batch(
+        list, D3D12_BARRIER_SYNC_ALL,
+        D3D12_BARRIER_ACCESS_COPY_DEST | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, &range, 1);
 }
 
 void gpu_eager_stats(EagerStats* out) {

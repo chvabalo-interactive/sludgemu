@@ -2752,6 +2752,40 @@ static void run_partial_reach(ID3D12Device* device, ID3D12CommandQueue* queue, u
         readback->Release();
         return;
     }
+    // Verify pure eager-mark range coalescing and narrowed flush pre-sync masks.
+    {
+        EagerMarkRange ranges[4] = {};
+        u32 n = 0;
+        CHECK(gpu_eager_coalesce_mark(ranges, &n, 4, 0x1000, 0x100) && n == 1);
+        CHECK(gpu_eager_coalesce_mark(ranges, &n, 4, 0x1100, 0x100) && n == 1 && ranges[0].address == 0x1000 &&
+              ranges[0].bytes == 0x200); // adjacent
+        CHECK(gpu_eager_coalesce_mark(ranges, &n, 4, 0x1080, 0x200) && n == 1 && ranges[0].address == 0x1000 &&
+              ranges[0].bytes == 0x280); // overlap extend
+        CHECK(gpu_eager_coalesce_mark(ranges, &n, 4, 0x1400, 0x100) && n == 2);
+        CHECK(gpu_eager_coalesce_mark(ranges, &n, 4, 0x1280, 0x180) && n == 1 && ranges[0].address == 0x1000 &&
+              ranges[0].bytes == 0x500); // bridge 2->1
+        CHECK(gpu_eager_coalesce_mark(ranges, &n, 4, 0x2000, 0x100) && n == 2);
+        CHECK(gpu_eager_coalesce_mark(ranges, &n, 4, 0x3000, 0x100) && n == 3);
+        CHECK(gpu_eager_coalesce_mark(ranges, &n, 4, 0x4000, 0x100) && n == 4);
+        CHECK(!gpu_eager_coalesce_mark(ranges, &n, 4, 0x5000, 0x100) && n == 4); // full
+        CHECK(!gpu_eager_coalesce_mark(ranges, &n, 4, UINT64_MAX - 8, 16));       // overflow
+        CHECK(!gpu_eager_coalesce_mark(ranges, &n, 4, 0x5000, GPU_EAGER_MARK_MAX_BYTES + 1));
+        D3D12_BARRIER_SYNC d_sync = gpu_eager_flush_pre_sync(D3D12_COMMAND_LIST_TYPE_DIRECT);
+        CHECK((d_sync & (D3D12_BARRIER_SYNC_RENDER_TARGET | D3D12_BARRIER_SYNC_DEPTH_STENCIL |
+                         D3D12_BARRIER_SYNC_RESOLVE)) == 0);
+        CHECK((d_sync & (D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY |
+                         D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW)) ==
+              (D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY |
+               D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW));
+        D3D12_BARRIER_SYNC c_sync = gpu_eager_flush_pre_sync(D3D12_COMMAND_LIST_TYPE_COMPUTE);
+        CHECK((c_sync & (D3D12_BARRIER_SYNC_VERTEX_SHADING | D3D12_BARRIER_SYNC_PIXEL_SHADING |
+                         D3D12_BARRIER_SYNC_RENDER_TARGET | D3D12_BARRIER_SYNC_DEPTH_STENCIL |
+                         D3D12_BARRIER_SYNC_RESOLVE | D3D12_BARRIER_SYNC_ALL_SHADING)) == 0);
+        CHECK((c_sync & (D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_COPY |
+                         D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW)) ==
+              (D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_COPY |
+               D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW));
+    }
     // Record before promotion. Replaying this list must find the current slot, not the set of slots
     // live at recording time. The marked pair straddles a bitmap word; its neighbours stay untouched.
     Recorder replay = {};
@@ -2759,10 +2793,14 @@ static void run_partial_reach(ID3D12Device* device, ID3D12CommandQueue* queue, u
     if (!make_recorder(device, &replay) || FAILED(replay.list->QueryInterface(IID_PPV_ARGS(&flush))))
         FATAL("cannot record eager replay");
     CHECK(SUCCEEDED(flush->Reset(replay.allocator, nullptr)));
-    CHECK(gpu_eager_record_mark(flush, (u64)wpage + 2 * PART + 124, 8));
     // Unaligned endpoints include their dwords, with a complete bitmap word between them.
-    CHECK(gpu_eager_record_mark(flush, (u64)wpage + 2 * PART + 255, 130));
-    CHECK(gpu_eager_record_flush(flush));
+    const EagerMarkRange batch[2] = {
+        {(u64)wpage + 2 * PART + 124, 8},
+        {(u64)wpage + 2 * PART + 255, 130},
+    };
+    CHECK(gpu_eager_record_mark_batch(flush, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_DEST, batch,
+                                      2));
+    CHECK(gpu_eager_record_flush(flush, D3D12_COMMAND_LIST_TYPE_DIRECT));
     CHECK(SUCCEEDED(flush->Close()));
     flush->Release();
 
@@ -2810,6 +2848,39 @@ static void run_partial_reach(ID3D12Device* device, ID3D12CommandQueue* queue, u
         CHECK(span[-1] == left && span[34] == right);
     }
     free_recorder(&replay);
+    // Also validate COMPUTE list narrowed pre-sync barrier and flush through D3D12.
+    {
+        ID3D12CommandAllocator* c_alloc = nullptr;
+        ID3D12GraphicsCommandList7* c_list = nullptr;
+        ID3D12CommandQueue* c_queue = nullptr;
+        D3D12_COMMAND_QUEUE_DESC cqd = {D3D12_COMMAND_LIST_TYPE_COMPUTE};
+        CHECK(SUCCEEDED(device->CreateCommandQueue(&cqd, IID_PPV_ARGS(&c_queue))));
+        CHECK(SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE, IID_PPV_ARGS(&c_alloc))));
+        CHECK(SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, c_alloc, nullptr,
+                                                  IID_PPV_ARGS(&c_list))));
+        const EagerMarkRange c_range = {(u64)wpage + 2 * PART + 124, 8};
+        CHECK(gpu_eager_record_mark_batch(c_list, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_DEST,
+                                          &c_range, 1));
+        CHECK(gpu_eager_record_flush(c_list, D3D12_COMMAND_LIST_TYPE_COMPUTE));
+        CHECK(SUCCEEDED(c_list->Close()));
+        ID3D12Fence* c_fence = nullptr;
+        CHECK(SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&c_fence))));
+        HANDLE c_ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        gpu_fill(device, allocator, list, queue, slot, w, wpage_offset, 2 * PART + 120, 0xCAFEBABEu, 16);
+        ID3D12CommandList* c_lists[] = {c_list};
+        c_queue->ExecuteCommandLists(1, c_lists);
+        CHECK(SUCCEEDED(c_queue->Signal(c_fence, 1)));
+        if (c_fence->GetCompletedValue() < 1) {
+            CHECK(SUCCEEDED(c_fence->SetEventOnCompletion(1, c_ev)));
+            WaitForSingleObject(c_ev, 5000);
+        }
+        CHECK(pair[0] == 0xCAFEBABEu && pair[1] == 0xCAFEBABEu);
+        CloseHandle(c_ev);
+        c_fence->Release();
+        c_list->Release();
+        c_alloc->Release();
+        c_queue->Release();
+    }
 
     // Part 9's tile now holds bytes title memory and the snapshot don't (as a tile may outside its reach). A
     // view adds part 9: it is filled from title memory, which keeps what the CPU wrote there.

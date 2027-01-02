@@ -297,7 +297,11 @@ bool target_readback_record(ConsoleCommandList* list, const TargetWriteback* ite
     groups[1].pGlobalBarriers = &g;
     desktop->Barrier(2, groups);
     for (u32 i = 0; i < n; i++) {
-        list_note_written_at(list, rs[i]->gpu_address, rs[i]->readback->extent_end);
+        list_note_written_at_sync(
+            list, rs[i]->gpu_address, rs[i]->readback->extent_end,
+            (D3D12_BARRIER_SYNC)(D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_COPY),
+            (D3D12_BARRIER_ACCESS)(D3D12_BARRIER_ACCESS_UNORDERED_ACCESS |
+                                    D3D12_BARRIER_ACCESS_COPY_DEST));
         if (!to[i].permanent && to[i].buffer)
             to[i].buffer->Release(); // lease consumed; the escaped baseline keeps the window mapped
     }

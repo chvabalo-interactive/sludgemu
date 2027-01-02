@@ -862,7 +862,11 @@ static bool prepare_build(BvhBuilder* self, ConsoleCommandList* list,
             d.Inputs.InstanceDescs = copy;
             *pass_ran = true;
             if (instance_nodes == nodes)
-                list_note_written_at(list, b.DestAccelerationStructureData, nodes_bytes);
+                list_note_written_at_sync(
+                    list, b.DestAccelerationStructureData, nodes_bytes,
+                    (D3D12_BARRIER_SYNC)(D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_COPY),
+                    (D3D12_BARRIER_ACCESS)(D3D12_BARRIER_ACCESS_UNORDERED_ACCESS |
+                                            D3D12_BARRIER_ACCESS_COPY_DEST));
         }
     }
     out->address = b.DestAccelerationStructureData;
@@ -968,6 +972,7 @@ static void record_builds(BvhBuilder* self, ConsoleCommandList* list, u32 count,
                           usize stride, bool rehydrate, const u64* sources) {
     if (!count)
         return;
+    list_flush_eager_marks(list);
     bool can_build = self->device && list->recording && list->type != D3D12_COMMAND_LIST_TYPE_COPY;
     PreparedBuild* builds = can_build ? (PreparedBuild*)malloc(count * sizeof(PreparedBuild)) : nullptr;
     if (!builds) {
@@ -1038,6 +1043,7 @@ static void record_builds(BvhBuilder* self, ConsoleCommandList* list, u32 count,
             SLUDGE_PIX_GPU(list->desktop.list, "RT/Build %s", builds[i].top ? "TLAS" : "BLAS");
             list->desktop->BuildRaytracingAccelerationStructure(&builds[i].desc, size.DestBuffer ? 1 : 0,
                                                                 size.DestBuffer ? &size : nullptr);
+            list_mark_eager_dirty(list);
         }
         if (!builds[i].top)
             note_structure(list, builds[i].address, builds[i].desc.DestAccelerationStructureData,
@@ -1090,10 +1096,12 @@ static void bvh_copy(BvhBuilder* self, ConsoleCommandList* list, u64 dest, u64 s
         return;
     }
     list_end_indirect_batch(list);
+    list_flush_eager_marks(list);
     barrier_before(list);
     {
         SLUDGE_PIX_GPU(list->desktop.list, "RT/Copy %s", top ? "TLAS" : "BLAS");
         list->desktop->CopyRaytracingAccelerationStructure(location, from, mode);
+        list_mark_eager_dirty(list);
     }
     // The stand-in nodes go along: a top-level structure's in the title memory both have, a bottom-level
     // one's from memory of their own to memory of their own.
@@ -1108,7 +1116,11 @@ static void bvh_copy(BvhBuilder* self, ConsoleCommandList* list, u64 dest, u64 s
     }
     if (nodes_bytes && rt_nodes_copy_record(list->desktop, nodes_from, nodes_to, nodes_bytes)) {
         if (top)
-            list_note_written_at(list, dest, nodes_bytes);
+            list_note_written_at_sync(
+                list, dest, nodes_bytes,
+                (D3D12_BARRIER_SYNC)(D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_COPY),
+                (D3D12_BARRIER_ACCESS)(D3D12_BARRIER_ACCESS_UNORDERED_ACCESS |
+                                        D3D12_BARRIER_ACCESS_COPY_DEST));
         list_restore_state(list);
     }
     barrier_after(list);

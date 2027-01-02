@@ -3796,6 +3796,8 @@ u32 loop_cap_info(const Translator& t, u32 cap) {
 void translate_memory_summary(Translator& t) {
     find_slot_uses(t);
     find_memory_ordering(t);
+    if (t.out)
+        t.out->writes_memory = t.writes_memory;
 }
 
 bool translate_prepare(Translator& t, const void* code, u32 size, const ShaderInfo& info,

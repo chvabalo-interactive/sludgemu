@@ -617,7 +617,8 @@ static bool decode_program_owned(u8* file, usize file_size, u64 key, u32 code_si
     b.dxil = (void*)c.at;
     b.dxil_owner = file;
     b.dxil_size = dxil_size;
-    b.ps_writes_depth = writes_depth != 0;
+    b.ps_writes_depth = (writes_depth & 1u) != 0;
+    b.writes_memory = (writes_depth & 2u) ? (writes_depth & 4u) != 0 : true;
     b.empty_acceleration_structure = empty_structure != 0;
     *out = b;
     return true;
@@ -656,7 +657,7 @@ bool shader_cache_store(u64 key, u32 code_size, const ShaderBinary& b) {
     put_u32(&c, (u32)b.dxil_size);
     put_u32(&c, b.vertex_element_mask);
     put_u32(&c, b.ps_target_mask);
-    put_u32(&c, b.ps_writes_depth ? 1u : 0u);
+    put_u32(&c, (b.ps_writes_depth ? 1u : 0u) | 2u | (b.writes_memory ? 4u : 0u));
     put_u32(&c, b.sampler_count);
     put_u32(&c, b.vs_param_mask);
     put_u32(&c, b.empty_acceleration_structure ? 1u : 0u);

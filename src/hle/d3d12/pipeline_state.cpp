@@ -1164,6 +1164,22 @@ static bool desktop_signature_exists(const ConsolePipelineState* pso) {
     return pso->translated && pso->root_signature && pso->root_signature->desktop;
 }
 
+bool console_pipeline_writes_memory(const ConsolePipelineState* pso, bool quad_mask) {
+    if (!pso || !pso->translated)
+        return true;
+    for (u32 i = 0; i < PIPELINE_PROGRAMS; i++) {
+        ShaderProgram* const* slot =
+            (i == 1 && quad_mask) ? &pso->quad_program : &pso->programs[i];
+        const ShaderProgram* prog = *(ShaderProgram* const volatile*)slot;
+        _ReadBarrier();
+        if (!prog)
+            continue;
+        if (prog->state != PROGRAM_READY || prog->binary.writes_memory)
+            return true;
+    }
+    return false;
+}
+
 void console_pipeline_report_skip(ConsolePipelineState* pso, bool graphics) {
     const char* what = graphics ? "draws" : "dispatches";
     if (!pso) {

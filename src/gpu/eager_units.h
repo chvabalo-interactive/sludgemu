@@ -74,7 +74,28 @@ bool gpu_eager_record(ID3D12GraphicsCommandList* list, GpuRing* staging);
 // dword of every eager unit, from its tile to title memory. Slots made eager after recording (including
 // while earlier GPU work on this queue is still in flight) are flushed too: the pass reads the live high
 // watermark on the GPU and exits early when idle. Returns whether it recorded anything.
-bool gpu_eager_record_flush(ID3D12GraphicsCommandList7* list);
+D3D12_BARRIER_SYNC gpu_eager_flush_pre_sync(D3D12_COMMAND_LIST_TYPE list_type);
+bool gpu_eager_record_flush(ID3D12GraphicsCommandList7* list,
+                            D3D12_COMMAND_LIST_TYPE list_type = D3D12_COMMAND_LIST_TYPE_DIRECT);
+
+// Coalesced byte range queued for cs_mark.
+struct EagerMarkRange {
+    u64 address;
+    u64 bytes;
+};
+
+// Maximum byte span of a single cs_mark dispatch.
+#define GPU_EAGER_MARK_MAX_BYTES ((u64)65535 * 1024)
+
+// Inserts [address, address + bytes) into `ranges[0..*count-1]`, coalescing overlapping or adjacent
+// ranges (including bridging multiple existing ranges) up to GPU_EAGER_MARK_MAX_BYTES. Returns false
+// when the range cannot fit without overflowing `capacity` (caller should flush first).
+bool gpu_eager_coalesce_mark(EagerMarkRange* ranges, u32* count, u32 capacity, u64 address, u64 bytes);
+
+// Records a batch of cs_mark dispatches behind a single barrier and pipeline bind.
+bool gpu_eager_record_mark_batch(ID3D12GraphicsCommandList7* list, D3D12_BARRIER_SYNC producer_sync,
+                                 D3D12_BARRIER_ACCESS producer_access, const EagerMarkRange* ranges,
+                                 u32 count);
 
 // Records on `list` (direct or compute, unpredicated, nothing bound the caller needs afterwards) a pass
 // noting the dwords of [address, address + bytes) of title memory, written by the work recorded just

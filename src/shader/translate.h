@@ -565,6 +565,7 @@ struct TranslatedShader {
     u32 ps_mixed_mask;       // pixel shaders: attributes declared flat, interpolated in the shader
     u32 ps_target_mask;      // pixel shaders: render targets written
     bool ps_writes_depth;
+    bool writes_memory; // shader performs buffer/image stores or atomics (conservative true if unknown)
     bool ps_discards;
     bool uses_int64_atomics; // 64-bit atomics on typed views of the descriptor heap (an optional feature)
     // Vertex shaders: the desktop input format of each element read (raw fetches read dwords).

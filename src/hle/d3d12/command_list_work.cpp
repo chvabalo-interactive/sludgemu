@@ -132,6 +132,7 @@ static bool bind_pipeline(ConsoleCommandList* self, bool graphics, ID3D12Pipelin
 // when the work doesn't fit the pipeline (`mesh`: a mesh dispatch, which needs a mesh pipeline; draws
 // need a vertex pipeline).
 static bool prepare(ConsoleCommandList* self, bool graphics, bool mesh = false) {
+    list_flush_eager_marks(self);
     ListState& s = self->state;
     u32 g = graphics ? 0 : 1;
     if (s.pipeline && s.resolved_pipeline[g] == s.pipeline) {
@@ -209,6 +210,7 @@ enum DispatchPrepared {
 // dispatch instead: when its pipeline isn't made yet, `*deferred` gets the dispatch's state.
 static DispatchPrepared prepare_dispatch(ConsoleCommandList* self, DeferredDispatch** deferred) {
     *deferred = nullptr;
+    list_flush_eager_marks(self);
     ListState& s = self->state;
     if (s.pipeline && s.resolved_pipeline[1] == s.pipeline) {
         return bind_pipeline(self, false, s.resolved_desktop[1], s.resolved_signature[1])
@@ -291,6 +293,9 @@ static void WINAPI list_draw_instanced(ConsoleCommandList* self, UINT vertices, 
         PIX_PASS("Draw");
         u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
         self->desktop->DrawInstanced(vertices, instances, first_vertex, first_instance);
+        if (console_pipeline_writes_memory(self->state.pipeline, self->state.resolved_quad_mask) ||
+            self->state.stream_output_mask)
+            list_mark_eager_dirty(self);
         if (t0) {
             self->prof_ticks[CL_PROF_DRAW_CALL] += prof_now_qpc() - t0;
             self->prof_counts[CL_PROF_DRAW_CALL]++;
@@ -305,6 +310,9 @@ static void WINAPI list_draw_indexed_instanced(ConsoleCommandList* self, UINT in
         PIX_PASS("Draw indexed");
         u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
         self->desktop->DrawIndexedInstanced(indices, instances, first_index, base_vertex, first_instance);
+        if (console_pipeline_writes_memory(self->state.pipeline, self->state.resolved_quad_mask) ||
+            self->state.stream_output_mask)
+            list_mark_eager_dirty(self);
         if (t0) {
             self->prof_ticks[CL_PROF_DRAW_CALL] += prof_now_qpc() - t0;
             self->prof_counts[CL_PROF_DRAW_CALL]++;
@@ -327,6 +335,9 @@ static void WINAPI list_draw_indexed_x(ConsoleCommandList* self, UINT64 index_bu
     PIX_PASS("Draw indexed X");
     u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
     self->desktop->DrawIndexedInstanced(indices, 1, first_index, 0, 0);
+    if (console_pipeline_writes_memory(self->state.pipeline, self->state.resolved_quad_mask) ||
+        self->state.stream_output_mask)
+        list_mark_eager_dirty(self);
     if (t0) {
         self->prof_ticks[CL_PROF_DRAW_CALL] += prof_now_qpc() - t0;
         self->prof_counts[CL_PROF_DRAW_CALL]++;
@@ -346,6 +357,8 @@ static void WINAPI list_dispatch(ConsoleCommandList* self, UINT x, UINT y, UINT 
         PIX_PASS("Compute");
         u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
         self->desktop->Dispatch(x, y, z);
+        if (console_pipeline_writes_memory(self->state.pipeline, false))
+            list_mark_eager_dirty(self);
         if (t0) {
             self->prof_ticks[CL_PROF_DRAW_CALL] += prof_now_qpc() - t0;
             self->prof_counts[CL_PROF_DRAW_CALL]++;
@@ -392,6 +405,9 @@ static void WINAPI list_dispatch_mesh(ConsoleCommandList* self, UINT x, UINT y, 
     u64 dt0 = prof_enabled() ? prof_now_qpc() : 0;
     if (x <= SHADER_MESH_GROUP_ROW) {
         l->DispatchMesh(x, 1, 1);
+        if (console_pipeline_writes_memory(self->state.pipeline, self->state.resolved_quad_mask) ||
+            self->state.stream_output_mask)
+            list_mark_eager_dirty(self);
         if (dt0) {
             self->prof_ticks[CL_PROF_DRAW_CALL] += prof_now_qpc() - dt0;
             self->prof_counts[CL_PROF_DRAW_CALL]++;
@@ -413,6 +429,9 @@ static void WINAPI list_dispatch_mesh(ConsoleCommandList* self, UINT x, UINT y, 
         l->DispatchMesh(rest, 1, 1);
     }
     l->SetGraphicsRoot32BitConstant(0, 0, 0);
+    if (console_pipeline_writes_memory(self->state.pipeline, self->state.resolved_quad_mask) ||
+        self->state.stream_output_mask)
+        list_mark_eager_dirty(self);
     if (dt0) {
         self->prof_ticks[CL_PROF_DRAW_CALL] += prof_now_qpc() - dt0;
         self->prof_counts[CL_PROF_DRAW_CALL]++;
@@ -540,6 +559,11 @@ static void WINAPI list_execute_indirect(ConsoleCommandList* self, void* signatu
             u64 dt0 = prof_enabled() ? prof_now_qpc() : 0;
             self->desktop->ExecuteIndirect(sig->desktop, max_count, args, args_off, count,
                                            count ? count_off : 0);
+            if (!graphics ? console_pipeline_writes_memory(self->state.pipeline, false)
+                          : (console_pipeline_writes_memory(self->state.pipeline,
+                                                            self->state.resolved_quad_mask) ||
+                             self->state.stream_output_mask))
+                list_mark_eager_dirty(self);
             if (dt0) {
                 self->prof_ticks[CL_PROF_DRAW_CALL] += prof_now_qpc() - dt0;
                 self->prof_counts[CL_PROF_DRAW_CALL]++;
@@ -585,6 +609,11 @@ static void WINAPI list_execute_indirect(ConsoleCommandList* self, void* signatu
         PIX_PASS("Indirect");
         u64 dt0 = prof_enabled() ? prof_now_qpc() : 0;
         self->desktop->ExecuteIndirect(sig->desktop, max_count, args, args_off, count, count ? count_off : 0);
+        if (!graphics ? console_pipeline_writes_memory(self->state.pipeline, false)
+                      : (console_pipeline_writes_memory(self->state.pipeline,
+                                                        self->state.resolved_quad_mask) ||
+                         self->state.stream_output_mask))
+            list_mark_eager_dirty(self);
         if (dt0) {
             self->prof_ticks[CL_PROF_DRAW_CALL] += prof_now_qpc() - dt0;
             self->prof_counts[CL_PROF_DRAW_CALL]++;
@@ -662,6 +691,10 @@ static void WINAPI list_execute_indirect(ConsoleCommandList* self, void* signatu
     u64 dt0 = prof_enabled() ? prof_now_qpc() : 0;
     self->desktop->ExecuteIndirect(sig->desktop, max_count, c.destination, c.offset, checked_count,
                                    count ? count_at : 0);
+    if (!graphics ? console_pipeline_writes_memory(self->state.pipeline, false)
+                  : (console_pipeline_writes_memory(self->state.pipeline, self->state.resolved_quad_mask) ||
+                     self->state.stream_output_mask))
+        list_mark_eager_dirty(self);
     if (dt0) {
         self->prof_ticks[CL_PROF_DRAW_CALL] += prof_now_qpc() - dt0;
         self->prof_counts[CL_PROF_DRAW_CALL]++;
@@ -921,6 +954,7 @@ void WINAPI list_copy_resource(ConsoleCommandList* self, void* dst, void* src) {
     // Buffers share desktop buffers, so only their own bytes are copied.
     if (dr->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
         self->desktop->CopyBufferRegion(d, dst_base, s, src_base, dr->desc.Width);
+        list_mark_eager_dirty(self);
     } else {
         target_tiles_touch((const ConsoleResource*)src);
         target_tiles_touch((const ConsoleResource*)dst);
@@ -1143,11 +1177,15 @@ static void WINAPI list_clear_uav_uint(ConsoleCommandList* self, D3D12_GPU_DESCR
                                        UINT count, const D3D12_RECT* rects) {
     ClBucketScope prof_scope(self, CL_PROF_OTHER_CMD);
     list_end_indirect_batch(self);
+    list_flush_eager_marks(self);
     D3D12_GPU_DESCRIPTOR_HANDLE g;
     D3D12_CPU_DESCRIPTOR_HANDLE c;
     ID3D12Resource* r;
-    if (uav_clear_args(self, gpu, cpu, resource, &g, &c, &r))
+    if (uav_clear_args(self, gpu, cpu, resource, &g, &c, &r)) {
         self->desktop->ClearUnorderedAccessViewUint(g, c, r, values, count, rects);
+        if (resource && ((const ConsoleResource*)resource)->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+            list_mark_eager_dirty(self);
+    }
 }
 
 static void WINAPI list_clear_uav_float(ConsoleCommandList* self, D3D12_GPU_DESCRIPTOR_HANDLE gpu,
@@ -1155,11 +1193,15 @@ static void WINAPI list_clear_uav_float(ConsoleCommandList* self, D3D12_GPU_DESC
                                         const FLOAT values[4], UINT count, const D3D12_RECT* rects) {
     ClBucketScope prof_scope(self, CL_PROF_OTHER_CMD);
     list_end_indirect_batch(self);
+    list_flush_eager_marks(self);
     D3D12_GPU_DESCRIPTOR_HANDLE g;
     D3D12_CPU_DESCRIPTOR_HANDLE c;
     ID3D12Resource* r;
-    if (uav_clear_args(self, gpu, cpu, resource, &g, &c, &r))
+    if (uav_clear_args(self, gpu, cpu, resource, &g, &c, &r)) {
         self->desktop->ClearUnorderedAccessViewFloat(g, c, r, values, count, rects);
+        if (resource && ((const ConsoleResource*)resource)->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+            list_mark_eager_dirty(self);
+    }
 }
 
 // Discarding is a hint. Buffers share desktop buffers, so only textures pass it on.
@@ -1191,6 +1233,7 @@ static void write_values(ConsoleCommandList* self, u64 address, const u32* value
                          D3D12_WRITEBUFFERIMMEDIATE_MODE mode) {
     ClBucketScope prof_scope(self, CL_PROF_OTHER_CMD);
     list_end_indirect_batch(self);
+    list_flush_eager_marks(self);
     D3D12_WRITEBUFFERIMMEDIATE_PARAMETER params[128];
     D3D12_WRITEBUFFERIMMEDIATE_MODE modes[128];
     GpuAddress a;
@@ -1228,9 +1271,8 @@ static void write_values(ConsoleCommandList* self, u64 address, const u32* value
             modes[n++] = mode;
         }
     }
-    bool was_eager_dirty = self->desktop.eager_dirty;
+    // WriteBufferImmediate writes directly to coherent window memory and does not dirty eager units.
     self->desktop->WriteBufferImmediate(n, params, modes);
-    self->desktop.eager_dirty = was_eager_dirty;
     if (!a.permanent && a.buffer)
         a.buffer->Release(); // lease consumed; the escaped baseline keeps the window mapped
 }
@@ -1252,20 +1294,92 @@ static void forget_compute_bindings(ConsoleCommandList* self) {
 // A copy or resolve just recorded wrote `bytes` at `at` in buffer `console_resource` (a range taken with
 // list_buffer_range): the dwords go into eager units' bits as translated stores' do (gpu/eager_units.h),
 // predicated as the write was.
-void list_note_written_at(ConsoleCommandList* self, u64 address, u64 bytes) {
-    if (self->type == D3D12_COMMAND_LIST_TYPE_BUNDLE || self->type == D3D12_COMMAND_LIST_TYPE_COPY ||
-        !gpu_eager_record_mark(self->desktop, address, bytes)) {
-        gpu_page_tables_note_untracked(address, bytes);
+void list_flush_eager_marks(ConsoleCommandList* self) {
+    u32 count = self->pending_mark_count;
+    if (!count)
+        return;
+    EagerMarkRange ranges[ARRAY_COUNT(self->pending_marks)];
+    memcpy(ranges, self->pending_marks, count * sizeof(EagerMarkRange));
+    D3D12_BARRIER_SYNC sync = self->pending_mark_sync;
+    D3D12_BARRIER_ACCESS access = self->pending_mark_access;
+    self->pending_mark_count = 0;
+    self->pending_mark_sync = D3D12_BARRIER_SYNC_NONE;
+    self->pending_mark_access = D3D12_BARRIER_ACCESS_COMMON;
+    if (self->type == D3D12_COMMAND_LIST_TYPE_COMPUTE && sync != D3D12_BARRIER_SYNC_ALL) {
+        const u32 compute_syncs = D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_RAYTRACING |
+                                  D3D12_BARRIER_SYNC_COPY | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT |
+                                  D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW |
+                                  D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE |
+                                  D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE |
+                                  D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO;
+        u32 masked = (u32)sync & compute_syncs;
+        sync = masked ? (D3D12_BARRIER_SYNC)masked : D3D12_BARRIER_SYNC_ALL;
+    }
+    if (!gpu_eager_record_mark_batch(self->desktop, sync, access, ranges, count)) {
+        for (u32 i = 0; i < count; i++)
+            gpu_page_tables_note_untracked(ranges[i].address, ranges[i].bytes);
         return;
     }
     forget_compute_bindings(self);
+    list_mark_eager_dirty(self);
 }
 
-void list_note_written(ConsoleCommandList* self, void* console_resource, u64 at, u64 bytes) {
+void list_note_written_at_sync(ConsoleCommandList* self, u64 address, u64 bytes,
+                               D3D12_BARRIER_SYNC producer_sync, D3D12_BARRIER_ACCESS producer_access) {
+    if (!bytes)
+        return;
+    if (self->type == D3D12_COMMAND_LIST_TYPE_BUNDLE || self->type == D3D12_COMMAND_LIST_TYPE_COPY ||
+        !gpu_eager_available() || bytes > GPU_EAGER_MARK_MAX_BYTES || address > UINT64_MAX - bytes) {
+        gpu_page_tables_note_untracked(address, bytes);
+        return;
+    }
+    bool first = self->pending_mark_count == 0;
+    if (!gpu_eager_coalesce_mark(self->pending_marks, &self->pending_mark_count,
+                                 ARRAY_COUNT(self->pending_marks), address, bytes)) {
+        list_flush_eager_marks(self);
+        first = true;
+        if (!gpu_eager_coalesce_mark(self->pending_marks, &self->pending_mark_count,
+                                     ARRAY_COUNT(self->pending_marks), address, bytes)) {
+            gpu_page_tables_note_untracked(address, bytes);
+            return;
+        }
+    }
+    if (first) {
+        self->pending_mark_sync = producer_sync;
+        self->pending_mark_access = producer_access;
+    } else {
+        if (self->pending_mark_sync == D3D12_BARRIER_SYNC_ALL || producer_sync == D3D12_BARRIER_SYNC_ALL)
+            self->pending_mark_sync = D3D12_BARRIER_SYNC_ALL;
+        else
+            self->pending_mark_sync = (D3D12_BARRIER_SYNC)((u32)self->pending_mark_sync | (u32)producer_sync);
+        if (self->pending_mark_access == D3D12_BARRIER_ACCESS_COMMON ||
+            producer_access == D3D12_BARRIER_ACCESS_COMMON)
+            self->pending_mark_access = D3D12_BARRIER_ACCESS_COMMON;
+        else
+            self->pending_mark_access =
+                (D3D12_BARRIER_ACCESS)((u32)self->pending_mark_access | (u32)producer_access);
+    }
+    list_mark_eager_dirty(self);
+}
+
+void list_note_written_at(ConsoleCommandList* self, u64 address, u64 bytes) {
+    list_note_written_at_sync(self, address, bytes, D3D12_BARRIER_SYNC_COPY,
+                              D3D12_BARRIER_ACCESS_COPY_DEST);
+}
+
+void list_note_written_sync(ConsoleCommandList* self, void* console_resource, u64 at, u64 bytes,
+                            D3D12_BARRIER_SYNC producer_sync, D3D12_BARRIER_ACCESS producer_access) {
     ConsoleResource* r = (ConsoleResource*)console_resource;
     if (!r || r->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || at >= r->desc.Width || !bytes)
         return;
-    list_note_written_at(self, r->gpu_address + at, bytes < r->desc.Width - at ? bytes : r->desc.Width - at);
+    list_note_written_at_sync(self, r->gpu_address + at,
+                              bytes < r->desc.Width - at ? bytes : r->desc.Width - at, producer_sync,
+                              producer_access);
+}
+
+void list_note_written(ConsoleCommandList* self, void* console_resource, u64 at, u64 bytes) {
+    list_note_written_sync(self, console_resource, at, bytes, D3D12_BARRIER_SYNC_COPY,
+                           D3D12_BARRIER_ACCESS_COPY_DEST);
 }
 
 // What GPU work wrote in eager units reaches title memory before a bottom-of-pipe write lets the title
@@ -1273,13 +1387,14 @@ void list_note_written(ConsoleCommandList* self, void* console_resource, u64 at,
 // (again) after some are made eager. The pass sets a descriptor heap, root signature and pipeline of its
 // own; the list's state is set again for the title's work after it. It runs unpredicated.
 static void flush_eager_units(ConsoleCommandList* self) {
+    list_flush_eager_marks(self);
     if (self->type == D3D12_COMMAND_LIST_TYPE_BUNDLE || self->type == D3D12_COMMAND_LIST_TYPE_COPY ||
         !gpu_eager_available())
         return;
     ListState& s = self->state;
     if (s.predication)
         self->desktop->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
-    bool recorded = gpu_eager_record_flush(self->desktop);
+    bool recorded = gpu_eager_record_flush(self->desktop, self->type);
     if (s.predication)
         self->desktop->SetPredication(s.predication, s.predication_offset, s.predication_op);
     if (recorded) {
@@ -1291,6 +1406,7 @@ static void flush_eager_units(ConsoleCommandList* self) {
 
 static void write_bottom_of_pipe(ConsoleCommandList* self, u64 dst, u64 value, u32 words) {
     list_end_indirect_batch(self);
+    list_flush_eager_marks(self);
     // With nothing recorded since the last signal, what it flushed is all there is.
     bool signal_only = !self->desktop.used && self->work->segment_count > 1 &&
                        self->work->segments[self->work->segment_count - 2].sync == LIST_SYNC_SIGNAL;
@@ -1312,6 +1428,7 @@ static void write_bottom_of_pipe(ConsoleCommandList* self, u64 dst, u64 value, u
 // through the page tables and, as other value writes, through a window for the CPU. False (logged
 // once) where it can't be recorded: the caller writes the immediate value instead.
 static bool write_timestamp(ConsoleCommandList* self, u64 dst, bool system) {
+    list_flush_eager_marks(self);
     if (self->type == D3D12_COMMAND_LIST_TYPE_BUNDLE) {
         LOG_W_ONCE("d3d12", "timestamp write in a bundle (desktop bundles have no queries); it writes 0");
         return false;
@@ -1425,6 +1542,7 @@ static void WINAPI list_write_buffer_immediate(ConsoleCommandList* self, UINT co
 
 static void fill(ConsoleCommandList* self, u64 dst, u64 size, const u32* pattern, u32 pattern_words) {
     list_end_indirect_batch(self);
+    list_flush_eager_marks(self);
     u32 values[FILL_IMMEDIATE_BYTES / 4];
     if (size % 4 || dst % 4) {
         LOG_W_ONCE("d3d12", "memory fill of %llu bytes at 0x%llx isn't dword aligned; skipped", size, dst);
@@ -1562,13 +1680,16 @@ static void WINAPI list_resolve_query_data(ConsoleCommandList* self, ConsoleQuer
         }
         i = run_end;
     }
-    list_note_written(self, dst, dst_offset, bytes);
+    list_note_written_sync(
+        self, dst, dst_offset, bytes, D3D12_BARRIER_SYNC_ALL,
+        (D3D12_BARRIER_ACCESS)(D3D12_BARRIER_ACCESS_COPY_DEST | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS));
     report_counts();
 }
 
 static void WINAPI list_set_predication(ConsoleCommandList* self, void* buffer, UINT64 offset,
                                         D3D12_PREDICATION_OP op) {
     list_end_indirect_batch(self);
+    list_flush_eager_marks(self);
     ListState& st = self->state;
     u64 pred_off = 0;
     st.predication = list_buffer_range(self, buffer, offset, 8, GPU_READ, &pred_off);

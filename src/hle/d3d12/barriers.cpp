@@ -750,10 +750,29 @@ static void add_uav_barrier(BarrierBatch* b, const D3D12_RESOURCE_UAV_BARRIER& u
     }
     if (r && r->target)
         target_tiles_touch(r);
+    if (r && r->sync_tracks && !r->loses_uav) {
+        ID3D12Resource* desktop = texture_desktop(r);
+        if (desktop) {
+            if (b->texture_count == BARRIER_BATCH_TEXTURE)
+                flush(b);
+            D3D12_BARRIER_SYNC sync = console_barrier_uav_sync(b->self->type);
+            b->textures[b->texture_count++] = {sync,
+                                               sync,
+                                               D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                                               D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                                               D3D12_BARRIER_LAYOUT_COMMON,
+                                               D3D12_BARRIER_LAYOUT_COMMON,
+                                               desktop,
+                                               {0xFFFFFFFFu, 0, 0, 0, 0, 0},
+                                               D3D12_TEXTURE_BARRIER_FLAG_NONE};
+            return;
+        }
+    }
     b->uav_global = true;
 }
 
 void console_record_resource_barriers(ConsoleCommandList* self, u32 count, const D3D12_RESOURCE_BARRIER* barriers) {
+    list_flush_eager_marks(self);
     BarrierBatch b;
     b.self = self;
     b.buffer_count = 0;
@@ -875,6 +894,7 @@ static void record_zeroing_discard(ConsoleCommandList* self, EnhancedBarrierBatc
 }
 
 void console_record_barrier_groups(ConsoleCommandList* self, u32 count, const D3D12_BARRIER_GROUP* groups) {
+    list_flush_eager_marks(self);
     EnhancedBarrierBatch eb;
     eb.gn = eb.bn = eb.tn = 0;
     eb.buf_reads_win_mask = 0;

@@ -37,6 +37,7 @@ bool shader_build_binary(const TranslatedShader& t, const void* dxil, usize size
     memcpy(out->element_format, t.element_format, sizeof(out->element_format));
     out->ps_target_mask = t.ps_target_mask;
     out->ps_writes_depth = t.ps_writes_depth;
+    out->writes_memory = t.writes_memory;
     out->sampler_count = t.sampler_count;
     memcpy(out->samplers, t.samplers, sizeof(out->samplers));
     memcpy(out->table_reach, t.table_reach, sizeof(out->table_reach));

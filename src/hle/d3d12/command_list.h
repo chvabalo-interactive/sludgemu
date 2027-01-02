@@ -48,12 +48,26 @@ ID3D12Resource* list_resource(void* console_resource, u64* offset, GpuAccess acc
 // Records a strong reference on the current segment (deduped); cowardly no-op without a live segment.
 void list_segment_note_ref(ConsoleCommandList* self, IUnknown* object);
 
+// Marks the current desktop list segment as having recorded work that may write buffer/eager memory.
+inline void list_mark_eager_dirty(ConsoleCommandList* list) {
+    list->desktop.eager_dirty = true;
+    list->eager_flushed_since_work = false;
+}
+
+// Emits any coalesced cs_mark ranges pending on `self` before barriers, shader work, predication
+// changes, segment closes, or eager flushes.
+void list_flush_eager_marks(ConsoleCommandList* self);
+
 // A copy or resolve just recorded wrote `bytes` at `at` in buffer `console_resource`: noted for eager
 // units (gpu/eager_units.h).
 void list_note_written(ConsoleCommandList* self, void* console_resource, u64 at, u64 bytes);
+void list_note_written_sync(ConsoleCommandList* self, void* console_resource, u64 at, u64 bytes,
+                            D3D12_BARRIER_SYNC producer_sync, D3D12_BARRIER_ACCESS producer_access);
 // The same for `bytes` of title memory at title GPU address `address`, written by a pass of our own
-// recorded just before. The list's compute bindings are set again for the title's next work.
+// recorded just before. The list's compute bindings are set again for the title's next work when emitted.
 void list_note_written_at(ConsoleCommandList* self, u64 address, u64 bytes);
+void list_note_written_at_sync(ConsoleCommandList* self, u64 address, u64 bytes,
+                               D3D12_BARRIER_SYNC producer_sync, D3D12_BARRIER_ACCESS producer_access);
 // GPU writes through a buffer range: noted by the caller with list_note_written after recording them.
 ID3D12Resource* list_buffer_range(ConsoleCommandList* self, void* console_resource, u64 at, u64 size,
                                   GpuAccess access, u64* out_offset, u64* out_gpu_va = nullptr);

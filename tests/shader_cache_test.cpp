@@ -20,6 +20,7 @@ static void make_binary(ShaderBinary* b, u32 seed) {
     b->element_format[3] = 41;
     b->ps_target_mask = 0x3;
     b->ps_writes_depth = true;
+    b->writes_memory = (seed & 1) == 0;
     b->sampler_count = 2;
     b->samplers[1].filter = 0x55;
     b->samplers[1].max_lod = 13.5f;
@@ -34,6 +35,7 @@ static bool same(const ShaderBinary& a, const ShaderBinary& b) {
            a.vertex_element_mask == b.vertex_element_mask &&
            memcmp(a.element_format, b.element_format, sizeof(a.element_format)) == 0 &&
            a.ps_target_mask == b.ps_target_mask && a.ps_writes_depth == b.ps_writes_depth &&
+           a.writes_memory == b.writes_memory &&
            a.sampler_count == b.sampler_count && memcmp(a.samplers, b.samplers, sizeof(a.samplers)) == 0 &&
            memcmp(a.table_reach, b.table_reach, sizeof(a.table_reach)) == 0 &&
            a.vs_param_mask == b.vs_param_mask &&
@@ -485,6 +487,70 @@ void test_shader_cache_ownership() {
     }
     shader_cache_close();
     remove_tree(root);
+
+    // Verify writes_memory round-trip (both true and false) and legacy record compatibility
+    // (bit 1 cleared in the packed writes_depth u32 defaults conservatively to writes_memory = true).
+    {
+        wchar_t compat_root[MAX_PATH];
+        _snwprintf(compat_root, MAX_PATH, L"%s_wm", root);
+        remove_tree(compat_root);
+        CHECK(shader_cache_open(compat_root, 0x777ull));
+        ShaderBinary wm_false = {}, wm_true = {};
+        make_binary(&wm_false, 1); // seed 1 -> writes_memory = false
+        make_binary(&wm_true, 2);  // seed 2 -> writes_memory = true
+        CHECK(!wm_false.writes_memory && wm_true.writes_memory);
+        CHECK(shader_cache_store(0xE001ull, 128, wm_false));
+        CHECK(shader_cache_store(0xE002ull, 128, wm_true));
+        CHECK(load_matches(0xE001ull, 128, wm_false));
+        CHECK(load_matches(0xE002ull, 128, wm_true));
+        wchar_t pack_path[MAX_PATH];
+        _snwprintf(pack_path, MAX_PATH, L"%sprograms.pack", shader_cache_folder());
+        shader_cache_close();
+        // Rewrite the first record's writes_depth word from (1|2|0)=3 to legacy 1 (ps_writes_depth=true,
+        // writes_memory unknown -> must default to true) and recompute FNV-1a payload checksum.
+        HANDLE f = CreateFileW(pack_path, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        CHECK(f != INVALID_HANDLE_VALUE);
+        if (f != INVALID_HANDLE_VALUE) {
+            u8 hdr[40]; // magic(4)+format(4)+generation(8)+key(8)+code_size(4)+payload_size(4)+checksum(8)
+            DWORD got_n = 0;
+            CHECK(ReadFile(f, hdr, sizeof(hdr), &got_n, nullptr) && got_n == sizeof(hdr));
+            u32 payload_size = 0;
+            memcpy(&payload_size, hdr + 28, 4);
+            u8* payload = (u8*)malloc(payload_size);
+            CHECK(payload != nullptr);
+            if (payload) {
+                CHECK(ReadFile(f, payload, payload_size, &got_n, nullptr) && got_n == payload_size);
+                // Payload layout: dxil_size(0), vertex_element_mask(4), ps_target_mask(8), writes_depth(12).
+                u32 flags = 0;
+                memcpy(&flags, payload + 12, 4);
+                CHECK(flags == 3u); // ps_writes_depth=1, known=2, writes_memory=0
+                flags = 1u;         // legacy: ps_writes_depth=1, known=0
+                memcpy(payload + 12, &flags, 4);
+                u64 h = 0xcbf29ce484222325ull;
+                for (u32 i = 0; i < payload_size; i++) {
+                    h ^= payload[i];
+                    h *= 0x100000001b3ull;
+                }
+                memcpy(hdr + 32, &h, 8);
+                LARGE_INTEGER zero = {};
+                CHECK(SetFilePointerEx(f, zero, nullptr, FILE_BEGIN));
+                CHECK(WriteFile(f, hdr, sizeof(hdr), &got_n, nullptr) && got_n == sizeof(hdr));
+                CHECK(WriteFile(f, payload, payload_size, &got_n, nullptr) && got_n == payload_size);
+                free(payload);
+            }
+            CloseHandle(f);
+        }
+        CHECK(shader_cache_open(compat_root, 0x777ull));
+        ShaderBinary legacy_got = {};
+        CHECK(shader_cache_load(0xE001ull, 128, &legacy_got));
+        CHECK(legacy_got.ps_writes_depth);
+        CHECK(legacy_got.writes_memory); // legacy record must default conservatively to true
+        shader_binary_free(&legacy_got);
+        shader_binary_free(&wm_false);
+        shader_binary_free(&wm_true);
+        shader_cache_close();
+        remove_tree(compat_root);
+    }
 }
 
 

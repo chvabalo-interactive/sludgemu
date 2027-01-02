@@ -1379,8 +1379,10 @@ static void release_segment_refs(ListRecording* work, bool free_arrays = false) 
 // Closes the part being recorded. A part that doesn't close holds an invalid command: it is left out of
 // submissions (see ListSegment::closed), logged with what desktop D3D12 said.
 static void close_segment(ConsoleCommandList* self) {
+    list_flush_eager_marks(self);
     ListSegment& seg = self->work->segments[self->work->segment_count - 1];
     seg.empty = !self->desktop.used;
+    seg.eager_written = self->desktop.eager_dirty;
     seg.eager_flushed = self->eager_flushed_since_work && !self->desktop.eager_dirty;
     if (!seg.empty && self->type != D3D12_COMMAND_LIST_TYPE_COPY &&
         self->type != D3D12_COMMAND_LIST_TYPE_BUNDLE)
@@ -1417,8 +1419,9 @@ static bool split(ConsoleCommandList* self, const ListSegment& between) {
     }
     apply_state(self);
     self->desktop.used = false; // state alone does nothing
+    bool carry_flushed = seg.closed && seg.eager_flushed && between.sync != LIST_SYNC_DEFERRED;
     self->desktop.eager_dirty = false;
-    self->eager_flushed_since_work = false;
+    self->eager_flushed_since_work = carry_flushed;
     return true;
 }
 
@@ -1715,6 +1718,11 @@ static HRESULT WINAPI list_reset_x(ConsoleCommandList* self, ConsoleCommandAlloc
     list_end_indirect_batch(self); // its table was in the last recording's allocator memory
     self->build_scratch.clear();
     self->allocator = allocator;
+    self->desktop.eager_dirty = false;
+    self->eager_flushed_since_work = false;
+    self->pending_mark_count = 0;
+    self->pending_mark_sync = D3D12_BARRIER_SYNC_NONE;
+    self->pending_mark_access = D3D12_BARRIER_ACCESS_COMMON;
     HRESULT hr = begin_segment(self, 0);
     self->recording = SUCCEEDED(hr);
     if (self->recording)
@@ -1731,6 +1739,7 @@ HRESULT WINAPI list_reset(ConsoleCommandList* self, ConsoleCommandAllocator* all
 
 static void WINAPI list_clear_state(ConsoleCommandList* self, void* pso) {
     list_end_indirect_batch(self); // predication goes too
+    list_flush_eager_marks(self);
     self->desktop->ClearState(nullptr);
     reset_list_state(&self->state);
     self->state.pipeline = (ConsolePipelineState*)pso;
@@ -2260,6 +2269,7 @@ static void WINAPI list_execute_bundle(ConsoleCommandList* self, ConsoleCommandL
     LOG_W_ONCE("d3d12", "ExecuteBundle: bundles don't inherit root arguments from the calling list, nor pass "
                         "their state back to it");
     list_end_indirect_batch(self); // its work may write memory
+    list_flush_eager_marks(self);
     // The parent segment retains the actual immutable bundle recording and every window backing
     // its baked addresses, across independent parents, backlog and later replay.
     bundle->work->segments[0].captured = true;
@@ -2278,6 +2288,8 @@ static void WINAPI list_execute_bundle(ConsoleCommandList* self, ConsoleCommandL
     if (bundle->state.heaps[0] || bundle->state.heaps[1])
         bind_heaps(self, bundle->state.heaps);
     self->desktop->ExecuteBundle(bundle->work->segments[0].list);
+    if (bundle->work->segments[0].eager_written)
+        list_mark_eager_dirty(self);
     // Its descriptor tables are mirrored again when this list is submitted.
     self->has_bundle_tables |= bundle->work->table_count != 0;
     for (u32 t = 0; t < bundle->work->table_count; t++) {

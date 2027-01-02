@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <d3d12.h>
 
+#include "gpu/eager_units.h"
 #include "gpu/gpu_ring.h"
 #include "gpu/graphics_pipeline.h"
 #include "gpu/gpu_window.h"
@@ -367,7 +368,6 @@ struct RecordingList {
 
     operator ID3D12GraphicsCommandList8*() {
         used = true;
-        eager_dirty = true;
         return list;
     }
     ID3D12GraphicsCommandList8* operator->() { return *this; }
@@ -384,6 +384,7 @@ struct ListSegment {
     bool closed;
     bool empty;         // nothing but state recorded: left out of submissions
     bool signal_only;   // follows a signal and only writes the value of its own: both go after one submission
+    bool eager_written; // recorded GPU work that may write buffer/eager memory
     bool eager_flushed; // ended with an eager flush and no subsequent GPU work in this segment
     // Strong references keeping baked desktop addresses valid until this segment's recording is
     // reset/destroyed: private window buffers whose VAs were encoded into the segment (root
@@ -496,6 +497,11 @@ struct ConsoleCommandList {
     ID3D12Device13* device;
     bool recording;
     bool eager_flushed_since_work; // flush_eager_units ran with no dirty work recorded since
+    // Coalesced cs_mark ranges pending emission before the next barrier, shader work, or close.
+    EagerMarkRange pending_marks[16];
+    u32 pending_mark_count;
+    D3D12_BARRIER_SYNC pending_mark_sync;
+    D3D12_BARRIER_ACCESS pending_mark_access;
     u32 skipped_draws; // draws and dispatches skipped: their pipeline can't be made, or wasn't in time
     // Queries begun and not ended: a desktop list can't be split inside one (it wouldn't close), so
     // dispatches wait for their pipeline there rather than be deferred.
@@ -1304,6 +1310,9 @@ bool console_pipeline_quad_mask_usable(ConsolePipelineState* pso);
 // Recording threads wait for the exact programs and output variant. Null means unavailable, not pending.
 ID3D12PipelineState* console_pipeline_desktop(ConsolePipelineState* pso, const PipelineOutputs* outputs,
                                               ID3D12RootSignature** signature);
+// Whether any program of `pso` (for `quad_mask` when drawing) may write GPU memory.
+// Returns true conservatively if the pipeline is untranslated or any program is not yet ready.
+bool console_pipeline_writes_memory(const ConsolePipelineState* pso, bool quad_mask);
 // Logs, once per pipeline, why draws with it are skipped.
 void console_pipeline_report_skip(ConsolePipelineState* pso, bool graphics);
 
