@@ -1122,6 +1122,12 @@ static void vfloat(IrTranslator& x, const RdnaInst& in, IrVal value) {
 }
 
 IrVal ti_f16_bits(IrTranslator& x, IrVal f, bool rtz) {
+    // Roundtrip cancellation: f32 -> f16 of a widened f16 returns the original bits (quietening NaN).
+    if (IrVal h_src = ir_dxop_arg(x.m, f, DXOP_LegacyF16ToF32, 0)) {
+        IrVal h = x.band(h_src, x.k(0xFFFFu));
+        IrVal mag = x.band(h, x.k(0x7FFFu));
+        return x.sel(x.icmp(IR_ICMP_UGT, mag, x.k(0x7C00u)), x.bor(h, x.k(0x0200u)), h);
+    }
     if (rtz) {
         // dx.op.legacyF32ToF16 converts f32 -> f16 bits (low 16 bits of i32) with round-toward-zero,
         // matching the HLSL front end's f32tof16 (v_cvt_pkrtz_f16_f32).
@@ -1131,13 +1137,14 @@ IrVal ti_f16_bits(IrTranslator& x, IrVal f, bool rtz) {
     // times the value's power of two leaves a float's last bit where the half's is, so the addition rounds:
     // the sum's steps past that power are the half's significand. Exponents are held to the half's least
     // (subnormals have its step) and to the first past its greatest, where every result is infinity.
+    // Combining `-(13<<23) - (113<<10) = 0xF97E3C00` eliminates one add/sub (exact for all 2^32 inputs).
     IrVal bits = x.as_u(f);
     IrVal sign = x.band(x.lshri(bits, 16u), x.k(0x8000u));
     IrVal a = x.band(bits, x.k(0x7FFFFFFFu));
     IrVal e = x.umin(x.umax(x.band(a, x.k(0x7F800000u)), x.k(113u << 23)), x.k(143u << 23));
     IrVal power = x.add(e, x.k(13u << 23));
-    IrVal significand = x.sub(x.as_u(x.fadd(x.as_f(a), x.as_f(power))), power);
-    IrVal r = x.add(significand, x.sub(x.lshri(e, 13u), x.k(113u << 10)));
+    IrVal sum = x.as_u(x.fadd(x.as_f(a), x.as_f(power)));
+    IrVal r = x.add(x.add(x.sub(sum, e), x.lshri(e, 13u)), x.k(0xF97E3C00u));
     r = x.umin(r, x.k(0x7C00u)); // infinity and overflow
     IrVal nan = x.bor(x.band(x.lshri(a, 13u), x.k(0x3FFu)), x.k(0x7E00u));
     r = x.sel(x.icmp(IR_ICMP_UGT, a, x.k(0x7F800000u)), nan, r);
@@ -1213,6 +1220,27 @@ static void vwrite_half(IrTranslator& x, const RdnaInst& in, IrVal bits) {
 static void vhalf16(IrTranslator& x, const RdnaInst& in, IrVal value) {
     IrVal v = in.clamp ? x.dx(DXOP_Saturate, IR_F16, value) : value;
     vwrite_half(x, in, f16_to_u32_lo(x, v));
+}
+
+static IrVal min_max16(IrTranslator& x, bool max, IrVal a, IrVal b) {
+    IrVal r = x.dx(max ? DXOP_FMax : DXOP_FMin, IR_F16, a, b);
+    if (a == b)
+        return r;
+    IrVal ia = ir_cast(x.m, IR_BITCAST, IR_I16, a);
+    IrVal ib = ir_cast(x.m, IR_BITCAST, IR_I16, b);
+    IrVal z16 = ir_const_i16(x.m, 0);
+    IrVal zeros = x.eq(ir_binop(x.m, IR_AND, ir_binop(x.m, IR_OR, ia, ib), ir_const_i16(x.m, 0x7FFFu)), z16);
+    IrVal pick = ir_binop(x.m, max ? IR_AND : IR_OR, ia, ib);
+    return x.sel(zeros, ir_cast(x.m, IR_BITCAST, IR_F16, pick), r);
+}
+
+static IrVal med3_f16(IrTranslator& x, IrVal a, IrVal b, IrVal c) {
+    IrVal lo = x.dx(DXOP_FMin, IR_F16, a, b);
+    IrVal hi = x.dx(DXOP_FMax, IR_F16, a, b);
+    IrVal median = x.dx(DXOP_FMax, IR_F16, lo, x.dx(DXOP_FMin, IR_F16, hi, c));
+    IrVal nan = x.lor(x.lor(ir_fcmp(x.m, IR_FCMP_UNO, a, a), ir_fcmp(x.m, IR_FCMP_UNO, b, b)),
+                      ir_fcmp(x.m, IR_FCMP_UNO, c, c));
+    return x.sel(nan, x.dx(DXOP_FMin, IR_F16, lo, c), median);
 }
 
 // A 16-bit float result: low half, or the high half with op_sel bit 3; the other half is kept. The output
@@ -2778,10 +2806,16 @@ static bool emit_vector(IrTranslator& x, const RdnaInst& in) {
         return true;
     }
     case OP_V_MAX_F16:
-        vhalf(x, in, min_max(x, true, h(x, in, 0), h(x, in, 1)));
+        if (native_f16_rne(x) && !in.omod)
+            vhalf16(x, in, min_max16(x, true, h16(x, in, 0), h16(x, in, 1)));
+        else
+            vhalf(x, in, min_max(x, true, h(x, in, 0), h(x, in, 1)));
         return true;
     case OP_V_MIN_F16:
-        vhalf(x, in, min_max(x, false, h(x, in, 0), h(x, in, 1)));
+        if (native_f16_rne(x) && !in.omod)
+            vhalf16(x, in, min_max16(x, false, h16(x, in, 0), h16(x, in, 1)));
+        else
+            vhalf(x, in, min_max(x, false, h(x, in, 0), h(x, in, 1)));
         return true;
     case OP_V_FMA_F16:
     case OP_V_FMAC_F16: {
@@ -2845,35 +2879,62 @@ static bool emit_vector(IrTranslator& x, const RdnaInst& in) {
         vwrite(x, in, norm_f16(x, h_bits(x, in, 0), in.op == OP_V_CVT_NORM_I16_F16));
         return true;
     case OP_V_RCP_F16:
-        vhalf(x, in, x.fdiv(x.kf(1.0f), h(x, in, 0)));
+        if (native_f16_rne(x) && !in.omod)
+            vhalf16(x, in, ir_binop(x.m, IR_FDIV, ir_const_f16(x.m, 0x3C00u), h16(x, in, 0)));
+        else
+            vhalf(x, in, x.fdiv(x.kf(1.0f), h(x, in, 0)));
         return true;
     case OP_V_SQRT_F16:
-        vhalf(x, in, x.funary(DXOP_Sqrt, h(x, in, 0)));
+        if (native_f16_rne(x) && !in.omod)
+            vhalf16(x, in, x.dx(DXOP_Sqrt, IR_F16, h16(x, in, 0)));
+        else
+            vhalf(x, in, x.funary(DXOP_Sqrt, h(x, in, 0)));
         return true;
     case OP_V_RSQ_F16:
-        vhalf(x, in, x.funary(DXOP_Rsqrt, h(x, in, 0)));
+        if (native_f16_rne(x) && !in.omod)
+            vhalf16(x, in, x.dx(DXOP_Rsqrt, IR_F16, h16(x, in, 0)));
+        else
+            vhalf(x, in, x.funary(DXOP_Rsqrt, h(x, in, 0)));
         return true;
     case OP_V_EXP_F16:
-        vhalf(x, in, x.funary(DXOP_Exp, h(x, in, 0)));
+        if (native_f16_rne(x) && !in.omod)
+            vhalf16(x, in, x.dx(DXOP_Exp, IR_F16, h16(x, in, 0)));
+        else
+            vhalf(x, in, x.funary(DXOP_Exp, h(x, in, 0)));
         return true;
     case OP_V_LOG_F16:
-        vhalf(x, in, x.funary(DXOP_Log, h(x, in, 0)));
+        if (native_f16_rne(x) && !in.omod)
+            vhalf16(x, in, x.dx(DXOP_Log, IR_F16, h16(x, in, 0)));
+        else
+            vhalf(x, in, x.funary(DXOP_Log, h(x, in, 0)));
         return true;
     case OP_V_FRACT_F16:
         // The f32 result is rounded to a half: the largest half under 1.0 is 1 - 2^-11.
         vhalf(x, in, fract(x, h(x, in, 0), 1.0f - 1.0f / 4096.0f, 1.0f - 1.0f / 2048.0f));
         return true;
     case OP_V_FLOOR_F16:
-        vhalf(x, in, x.funary(DXOP_Round_ni, h(x, in, 0)));
+        if (native_f16_rne(x) && !in.omod)
+            vhalf16(x, in, x.dx(DXOP_Round_ni, IR_F16, h16(x, in, 0)));
+        else
+            vhalf(x, in, x.funary(DXOP_Round_ni, h(x, in, 0)));
         return true;
     case OP_V_CEIL_F16:
-        vhalf(x, in, x.funary(DXOP_Round_pi, h(x, in, 0)));
+        if (native_f16_rne(x) && !in.omod)
+            vhalf16(x, in, x.dx(DXOP_Round_pi, IR_F16, h16(x, in, 0)));
+        else
+            vhalf(x, in, x.funary(DXOP_Round_pi, h(x, in, 0)));
         return true;
     case OP_V_TRUNC_F16:
-        vhalf(x, in, x.funary(DXOP_Round_z, h(x, in, 0)));
+        if (native_f16_rne(x) && !in.omod)
+            vhalf16(x, in, x.dx(DXOP_Round_z, IR_F16, h16(x, in, 0)));
+        else
+            vhalf(x, in, x.funary(DXOP_Round_z, h(x, in, 0)));
         return true;
     case OP_V_RNDNE_F16:
-        vhalf(x, in, x.funary(DXOP_Round_ne, h(x, in, 0)));
+        if (native_f16_rne(x) && !in.omod)
+            vhalf16(x, in, x.dx(DXOP_Round_ne, IR_F16, h16(x, in, 0)));
+        else
+            vhalf(x, in, x.funary(DXOP_Round_ne, h(x, in, 0)));
         return true;
     case OP_V_SIN_F16:
         vhalf(x, in, sin_rev(x, DXOP_Sin, h(x, in, 0)));
@@ -2882,13 +2943,26 @@ static bool emit_vector(IrTranslator& x, const RdnaInst& in) {
         vhalf(x, in, sin_rev(x, DXOP_Cos, h(x, in, 0)));
         return true;
     case OP_V_MIN3_F16:
-        vhalf(x, in, x.fmin(x.fmin(h(x, in, 0), h(x, in, 1)), h(x, in, 2)));
+        if (native_f16_rne(x) && !in.omod) {
+            IrVal a = h16(x, in, 0), b = h16(x, in, 1), c = h16(x, in, 2);
+            vhalf16(x, in, x.dx(DXOP_FMin, IR_F16, x.dx(DXOP_FMin, IR_F16, a, b), c));
+        } else {
+            vhalf(x, in, x.fmin(x.fmin(h(x, in, 0), h(x, in, 1)), h(x, in, 2)));
+        }
         return true;
     case OP_V_MAX3_F16:
-        vhalf(x, in, x.fmax(x.fmax(h(x, in, 0), h(x, in, 1)), h(x, in, 2)));
+        if (native_f16_rne(x) && !in.omod) {
+            IrVal a = h16(x, in, 0), b = h16(x, in, 1), c = h16(x, in, 2);
+            vhalf16(x, in, x.dx(DXOP_FMax, IR_F16, x.dx(DXOP_FMax, IR_F16, a, b), c));
+        } else {
+            vhalf(x, in, x.fmax(x.fmax(h(x, in, 0), h(x, in, 1)), h(x, in, 2)));
+        }
         return true;
     case OP_V_MED3_F16:
-        vhalf(x, in, med3_f32(x, h(x, in, 0), h(x, in, 1), h(x, in, 2)));
+        if (native_f16_rne(x) && !in.omod)
+            vhalf16(x, in, med3_f16(x, h16(x, in, 0), h16(x, in, 1), h16(x, in, 2)));
+        else
+            vhalf(x, in, med3_f32(x, h(x, in, 0), h(x, in, 1), h(x, in, 2)));
         return true;
     case OP_V_MIN3_I16:
     case OP_V_MAX3_I16:
