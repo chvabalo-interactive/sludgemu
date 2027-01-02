@@ -221,6 +221,38 @@ void test_graphics_pipeline() {
     }
     // A rectangle list pipeline without its geometry shader can't be described.
     CHECK(!graphics_pipeline_describe(fixed, outputs(true), false, signature, vs, &ps, nullptr, title));
+
+    // Ignored D3D12 fixed-state fields must canonicalize identically to avoid duplicate PSO permutations.
+    {
+        PipelineFixedState a = fixed, b = fixed;
+        a.blend.IndependentBlendEnable = FALSE;
+        b.blend.IndependentBlendEnable = FALSE;
+        a.blend.RenderTarget[0].BlendEnable = FALSE;
+        b.blend.RenderTarget[0].BlendEnable = FALSE;
+        a.blend.RenderTarget[0].SrcBlend = D3D12_BLEND_SRC_COLOR;
+        b.blend.RenderTarget[0].SrcBlend = D3D12_BLEND_DEST_ALPHA;
+        a.blend.RenderTarget[0].LogicOpEnable = FALSE;
+        b.blend.RenderTarget[0].LogicOpEnable = FALSE;
+        a.blend.RenderTarget[0].LogicOp = D3D12_LOGIC_OP_XOR;
+        b.blend.RenderTarget[0].LogicOp = D3D12_LOGIC_OP_NAND;
+        a.blend.RenderTarget[3].RenderTargetWriteMask = 0x1;
+        b.blend.RenderTarget[3].RenderTargetWriteMask = 0xE;
+        a.depth_stencil.DepthEnable = FALSE;
+        b.depth_stencil.DepthEnable = FALSE;
+        a.depth_stencil.DepthFunc = D3D12_COMPARISON_FUNC_GREATER;
+        b.depth_stencil.DepthFunc = D3D12_COMPARISON_FUNC_NEVER;
+        a.depth_stencil.StencilEnable = FALSE;
+        b.depth_stencil.StencilEnable = FALSE;
+        a.depth_stencil.StencilReadMask = 0x12;
+        b.depth_stencil.StencilReadMask = 0xEE;
+        PipelineFixedState na, nb;
+        pipeline_fixed_normalize(a, &na);
+        pipeline_fixed_normalize(b, &nb);
+        CHECK(memcmp(&na, &nb, sizeof(na)) == 0);
+        CHECK(pipeline_fixed_hash(na, 0xcbf29ce484222325ull) ==
+              pipeline_fixed_hash(nb, 0xcbf29ce484222325ull));
+    }
+
     free(title);
     free(helper);
     graphics_pipeline_init(nullptr);

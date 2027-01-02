@@ -35,15 +35,25 @@ void graphics_pipeline_init(ID3D12Device* device) {
 // --- fixed state, field by field ---------------------------------------------------------------------
 
 static void copy_target(const D3D12_RENDER_TARGET_BLEND_DESC& in, D3D12_RENDER_TARGET_BLEND_DESC* out) {
-    out->BlendEnable = in.BlendEnable;
-    out->LogicOpEnable = in.LogicOpEnable;
-    out->SrcBlend = in.SrcBlend;
-    out->DestBlend = in.DestBlend;
-    out->BlendOp = in.BlendOp;
-    out->SrcBlendAlpha = in.SrcBlendAlpha;
-    out->DestBlendAlpha = in.DestBlendAlpha;
-    out->BlendOpAlpha = in.BlendOpAlpha;
-    out->LogicOp = in.LogicOp;
+    out->BlendEnable = in.BlendEnable != FALSE;
+    out->LogicOpEnable = in.LogicOpEnable != FALSE;
+    if (out->BlendEnable) {
+        out->SrcBlend = in.SrcBlend;
+        out->DestBlend = in.DestBlend;
+        out->BlendOp = in.BlendOp;
+        out->SrcBlendAlpha = in.SrcBlendAlpha;
+        out->DestBlendAlpha = in.DestBlendAlpha;
+        out->BlendOpAlpha = in.BlendOpAlpha;
+    } else {
+        // Canonical neutral factors (ignored by D3D12 when BlendEnable is FALSE, and always valid).
+        out->SrcBlend = D3D12_BLEND_ONE;
+        out->DestBlend = D3D12_BLEND_ZERO;
+        out->BlendOp = D3D12_BLEND_OP_ADD;
+        out->SrcBlendAlpha = D3D12_BLEND_ONE;
+        out->DestBlendAlpha = D3D12_BLEND_ZERO;
+        out->BlendOpAlpha = D3D12_BLEND_OP_ADD;
+    }
+    out->LogicOp = out->LogicOpEnable ? in.LogicOp : D3D12_LOGIC_OP_NOOP;
     out->RenderTargetWriteMask = in.RenderTargetWriteMask;
 }
 
@@ -56,33 +66,65 @@ static void copy_stencil_face(const D3D12_DEPTH_STENCILOP_DESC& in, D3D12_DEPTH_
 
 void pipeline_fixed_normalize(const PipelineFixedState& in, PipelineFixedState* out) {
     memset(out, 0, sizeof(*out));
-    out->blend.AlphaToCoverageEnable = in.blend.AlphaToCoverageEnable;
-    out->blend.IndependentBlendEnable = in.blend.IndependentBlendEnable;
-    for (u32 i = 0; i < 8; i++)
+    out->blend.AlphaToCoverageEnable = in.blend.AlphaToCoverageEnable != FALSE;
+    out->blend.IndependentBlendEnable = in.blend.IndependentBlendEnable != FALSE;
+    u32 rt_count = out->blend.IndependentBlendEnable ? 8u : 1u;
+    for (u32 i = 0; i < rt_count; i++)
         copy_target(in.blend.RenderTarget[i], &out->blend.RenderTarget[i]);
+    if (!out->blend.IndependentBlendEnable) {
+        // Ignored by D3D12 when IndependentBlendEnable is FALSE; keep valid neutral state
+        // (do not propagate LogicOpEnable=TRUE from RenderTarget[0] onto RT1..7).
+        const D3D12_RENDER_TARGET_BLEND_DESC neutral = {
+            FALSE,
+            FALSE,
+            D3D12_BLEND_ONE,
+            D3D12_BLEND_ZERO,
+            D3D12_BLEND_OP_ADD,
+            D3D12_BLEND_ONE,
+            D3D12_BLEND_ZERO,
+            D3D12_BLEND_OP_ADD,
+            D3D12_LOGIC_OP_NOOP,
+            D3D12_COLOR_WRITE_ENABLE_ALL,
+        };
+        for (u32 i = 1; i < 8; i++)
+            out->blend.RenderTarget[i] = neutral;
+    }
     const D3D12_RASTERIZER_DESC& r = in.rasterizer;
     D3D12_RASTERIZER_DESC& ro = out->rasterizer;
     ro.FillMode = r.FillMode;
     ro.CullMode = r.CullMode;
-    ro.FrontCounterClockwise = r.FrontCounterClockwise;
+    ro.FrontCounterClockwise = r.FrontCounterClockwise != FALSE;
     ro.DepthBias = r.DepthBias;
     ro.DepthBiasClamp = r.DepthBiasClamp;
     ro.SlopeScaledDepthBias = r.SlopeScaledDepthBias;
-    ro.DepthClipEnable = r.DepthClipEnable;
-    ro.MultisampleEnable = r.MultisampleEnable;
-    ro.AntialiasedLineEnable = r.AntialiasedLineEnable;
+    ro.DepthClipEnable = r.DepthClipEnable != FALSE;
+    ro.MultisampleEnable = r.MultisampleEnable != FALSE;
+    ro.AntialiasedLineEnable = r.AntialiasedLineEnable != FALSE;
     ro.ForcedSampleCount = r.ForcedSampleCount;
     ro.ConservativeRaster = r.ConservativeRaster;
     const D3D12_DEPTH_STENCIL_DESC& d = in.depth_stencil;
     D3D12_DEPTH_STENCIL_DESC& dout = out->depth_stencil;
-    dout.DepthEnable = d.DepthEnable;
-    dout.DepthWriteMask = d.DepthWriteMask;
-    dout.DepthFunc = d.DepthFunc;
-    dout.StencilEnable = d.StencilEnable;
-    dout.StencilReadMask = d.StencilReadMask;
-    dout.StencilWriteMask = d.StencilWriteMask;
-    copy_stencil_face(d.FrontFace, &dout.FrontFace);
-    copy_stencil_face(d.BackFace, &dout.BackFace);
+    dout.DepthEnable = d.DepthEnable != FALSE;
+    if (dout.DepthEnable) {
+        dout.DepthWriteMask = d.DepthWriteMask;
+        dout.DepthFunc = d.DepthFunc;
+    } else {
+        dout.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        dout.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+    }
+    dout.StencilEnable = d.StencilEnable != FALSE;
+    if (dout.StencilEnable) {
+        dout.StencilReadMask = d.StencilReadMask;
+        dout.StencilWriteMask = d.StencilWriteMask;
+        copy_stencil_face(d.FrontFace, &dout.FrontFace);
+        copy_stencil_face(d.BackFace, &dout.BackFace);
+    } else {
+        dout.StencilReadMask = 0;
+        dout.StencilWriteMask = 0;
+        dout.FrontFace = {D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP,
+                          D3D12_COMPARISON_FUNC_ALWAYS};
+        dout.BackFace = dout.FrontFace;
+    }
     out->sample_mask = in.sample_mask;
     out->topology_type = in.topology_type;
     out->strip_cut = in.strip_cut;
