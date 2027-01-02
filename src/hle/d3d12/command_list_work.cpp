@@ -330,7 +330,13 @@ static void WINAPI list_draw_indexed_x(ConsoleCommandList* self, UINT64 index_bu
     view.SizeInBytes = (first_index + indices) * index_size;
     view.BufferLocation = list_translate_address(self, index_buffer, view.SizeInBytes, GPU_READ);
     view.Format = format;
-    self->desktop->IASetIndexBuffer(&view);
+    if (!self->state.has_index_buffer || self->state.index_buffer.BufferLocation != view.BufferLocation ||
+        self->state.index_buffer.SizeInBytes != view.SizeInBytes ||
+        self->state.index_buffer.Format != view.Format) {
+        self->desktop->IASetIndexBuffer(&view);
+        self->state.has_index_buffer = true;
+        self->state.index_buffer = view;
+    }
     emit_pipeline_marker(self, self->desktop, "GFXX", self->state.pipeline, indices, 1, 0, false);
     PIX_PASS("Draw indexed X");
     u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
@@ -342,11 +348,6 @@ static void WINAPI list_draw_indexed_x(ConsoleCommandList* self, UINT64 index_bu
         self->prof_ticks[CL_PROF_DRAW_CALL] += prof_now_qpc() - t0;
         self->prof_counts[CL_PROF_DRAW_CALL]++;
     }
-    // DrawIndexedX leaves the bound index buffer undefined (titles set one again before other indexed
-    // draws): the draw's stays bound, and the list state names it, so that a split list binds the same
-    // one and the indexed indirect record check limits records to the buffer desktop reads.
-    self->state.has_index_buffer = true;
-    self->state.index_buffer = view;
 }
 
 static void WINAPI list_dispatch(ConsoleCommandList* self, UINT x, UINT y, UINT z) {

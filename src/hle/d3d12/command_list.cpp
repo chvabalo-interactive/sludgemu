@@ -2023,17 +2023,32 @@ static void WINAPI list_ia_set_primitive_topology(ConsoleCommandList* self,
     self->desktop->IASetPrimitiveTopology(desktop_topology(topology));
 }
 
+static bool index_view_equal(const D3D12_INDEX_BUFFER_VIEW& a, const D3D12_INDEX_BUFFER_VIEW& b) {
+    return a.BufferLocation == b.BufferLocation && a.SizeInBytes == b.SizeInBytes && a.Format == b.Format;
+}
+
+static bool vertex_view_equal(const D3D12_VERTEX_BUFFER_VIEW& a, const D3D12_VERTEX_BUFFER_VIEW& b) {
+    return a.BufferLocation == b.BufferLocation && a.SizeInBytes == b.SizeInBytes &&
+           a.StrideInBytes == b.StrideInBytes;
+}
+
 static void WINAPI list_ia_set_index_buffer(ConsoleCommandList* self, const D3D12_INDEX_BUFFER_VIEW* view) {
     u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
     ListState& s = self->state;
-    s.has_index_buffer = view != nullptr;
     if (!view) {
-        self->desktop->IASetIndexBuffer(nullptr);
+        if (s.has_index_buffer) {
+            s.has_index_buffer = false;
+            self->desktop->IASetIndexBuffer(nullptr);
+        }
     } else {
-        s.index_buffer = *view;
-        s.index_buffer.BufferLocation =
+        D3D12_INDEX_BUFFER_VIEW next = *view;
+        next.BufferLocation =
             list_translate_address(self, view->BufferLocation, view->SizeInBytes, GPU_READ);
-        self->desktop->IASetIndexBuffer(&s.index_buffer);
+        if (!s.has_index_buffer || !index_view_equal(s.index_buffer, next)) {
+            s.has_index_buffer = true;
+            s.index_buffer = next;
+            self->desktop->IASetIndexBuffer(&s.index_buffer);
+        }
     }
     if (t0) {
         self->prof_ticks[CL_PROF_ROOT_ADDR] += prof_now_qpc() - t0;
@@ -2044,23 +2059,39 @@ static void WINAPI list_ia_set_index_buffer(ConsoleCommandList* self, const D3D1
 static void WINAPI list_ia_set_vertex_buffers(ConsoleCommandList* self, UINT start, UINT count,
                                               const D3D12_VERTEX_BUFFER_VIEW* views) {
     ListState& s = self->state;
-    if (start >= ARRAY_COUNT(s.vertex_buffers))
+    if (start >= ARRAY_COUNT(s.vertex_buffers) || !count)
         return;
     u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
     if (count > ARRAY_COUNT(s.vertex_buffers) - start)
         count = ARRAY_COUNT(s.vertex_buffers) - start;
-    for (UINT i = 0; i < count; i++) {
-        D3D12_VERTEX_BUFFER_VIEW& v = s.vertex_buffers[start + i];
-        if (views) {
-            v = views[i];
-            v.BufferLocation = list_translate_address(self, v.BufferLocation, v.SizeInBytes, GPU_READ);
-            s.vertex_buffer_mask |= 1u << (start + i);
-        } else {
-            v = {};
-            s.vertex_buffer_mask &= ~(1u << (start + i));
+    if (!views) {
+        u32 mask = (count == 32 ? ~0u : ((1u << count) - 1u)) << start;
+        if (s.vertex_buffer_mask & mask) {
+            for (UINT i = 0; i < count; i++) {
+                s.vertex_buffers[start + i] = {};
+                s.vertex_buffer_mask &= ~(1u << (start + i));
+            }
+            self->desktop->IASetVertexBuffers(start, count, nullptr);
         }
+    } else {
+        UINT first_dirty = count, last_dirty = 0;
+        for (UINT i = 0; i < count; i++) {
+            D3D12_VERTEX_BUFFER_VIEW next = views[i];
+            next.BufferLocation = list_translate_address(self, next.BufferLocation, next.SizeInBytes, GPU_READ);
+            u32 slot = start + i;
+            u32 bit = 1u << slot;
+            if (!(s.vertex_buffer_mask & bit) || !vertex_view_equal(s.vertex_buffers[slot], next)) {
+                s.vertex_buffers[slot] = next;
+                s.vertex_buffer_mask |= bit;
+                if (i < first_dirty)
+                    first_dirty = i;
+                last_dirty = i;
+            }
+        }
+        if (first_dirty < count)
+            self->desktop->IASetVertexBuffers(start + first_dirty, last_dirty - first_dirty + 1,
+                                              &s.vertex_buffers[start + first_dirty]);
     }
-    self->desktop->IASetVertexBuffers(start, count, views ? &s.vertex_buffers[start] : nullptr);
     if (t0) {
         self->prof_ticks[CL_PROF_ROOT_ADDR] += prof_now_qpc() - t0;
         self->prof_counts[CL_PROF_ROOT_ADDR]++;
@@ -2136,7 +2167,7 @@ void WINAPI list_om_set_render_targets(ConsoleCommandList* self, UINT count,
         count = ARRAY_COUNT(s.render_targets);
     // Console descriptors are 1:1 with desktop ones, so a range stays a range; each target is
     // kept on its own for reapplying.
-    D3D12_CPU_DESCRIPTOR_HANDLE first;
+    D3D12_CPU_DESCRIPTOR_HANDLE next_rtvs[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT];
     if (count && single_range) {
         DescriptorSlot slot;
         if (!console_descriptor_slots(targets[0].ptr, count, &slot)) {
@@ -2146,12 +2177,11 @@ void WINAPI list_om_set_render_targets(ConsoleCommandList* self, UINT count,
             }
             return;
         }
-        first = slot.cpu;
         for (UINT i = 0; i < count; i++)
-            s.render_targets[i].ptr = first.ptr + i * slot.desktop_stride;
+            next_rtvs[i].ptr = slot.cpu.ptr + i * slot.desktop_stride;
     } else {
         for (UINT i = 0; i < count; i++)
-            if (!list_cpu_descriptor(targets[i].ptr, 1, &s.render_targets[i])) {
+            if (!list_cpu_descriptor(targets[i].ptr, 1, &next_rtvs[i])) {
                 if (t0) {
                     self->prof_ticks[CL_PROF_OTHER_CMD] += prof_now_qpc() - t0;
                     self->prof_counts[CL_PROF_OTHER_CMD]++;
@@ -2159,37 +2189,52 @@ void WINAPI list_om_set_render_targets(ConsoleCommandList* self, UINT count,
                 return;
             }
     }
-    s.has_depth = depth && list_cpu_descriptor(depth->ptr, 1, &s.depth);
-    s.render_target_count = count;
-    s.has_targets = true;
-    s.resolved_pipeline[0] = nullptr;
+    D3D12_CPU_DESCRIPTOR_HANDLE next_depth = {};
+    bool next_has_depth = depth && list_cpu_descriptor(depth->ptr, 1, &next_depth);
     // Output formats for the desktop pipelines draws need, and the target textures draws write (noted
     // with the next draw).
-    PipelineOutputs& o = s.outputs;
-    memset(&o, 0, sizeof(o));
-    o.render_target_count = (u8)count;
-    o.sample_count = 1;
+    PipelineOutputs next_outputs;
+    memset(&next_outputs, 0, sizeof(next_outputs));
+    next_outputs.render_target_count = (u8)count;
+    next_outputs.sample_count = 1;
     for (UINT i = 0; i < count; i++) {
         u64 handle = single_range ? targets[0].ptr + i * CONSOLE_DESCRIPTOR_SIZE_RTV : targets[i].ptr;
         TargetViewInfo info;
         if (view_target_info(handle, &info)) {
             if (info.target)
                 target_tiles_touch_id(info.target);
-            o.render_target_formats[i] = (u8)info.format;
-            o.sample_count = (u8)info.samples;
+            next_outputs.render_target_formats[i] = (u8)info.format;
+            next_outputs.sample_count = (u8)info.samples;
         }
     }
-    if (s.has_depth) {
+    if (next_has_depth) {
         TargetViewInfo info;
         if (view_target_info(depth->ptr, &info)) {
             if (info.target)
                 target_tiles_touch_id(info.target);
-            o.depth_format = (u8)info.format;
-            o.sample_count = (u8)info.samples;
+            next_outputs.depth_format = (u8)info.format;
+            next_outputs.sample_count = (u8)info.samples;
         }
     }
-    self->desktop->OMSetRenderTargets(count, count ? s.render_targets : nullptr, FALSE,
-                                      s.has_depth ? &s.depth : nullptr);
+    bool outputs_same = s.has_targets && memcmp(&s.outputs, &next_outputs, sizeof(PipelineOutputs)) == 0;
+    bool handles_same =
+        outputs_same && s.render_target_count == count && s.has_depth == next_has_depth &&
+        (!count || memcmp(s.render_targets, next_rtvs, count * sizeof(next_rtvs[0])) == 0) &&
+        (!next_has_depth || s.depth.ptr == next_depth.ptr);
+    if (!outputs_same) {
+        s.outputs = next_outputs;
+        s.resolved_pipeline[0] = nullptr;
+    }
+    if (!handles_same) {
+        if (count)
+            memcpy(s.render_targets, next_rtvs, count * sizeof(next_rtvs[0]));
+        s.depth = next_depth;
+        s.has_depth = next_has_depth;
+        s.render_target_count = count;
+        s.has_targets = true;
+        self->desktop->OMSetRenderTargets(count, count ? s.render_targets : nullptr, FALSE,
+                                          s.has_depth ? &s.depth : nullptr);
+    }
     if (t0) {
         self->prof_ticks[CL_PROF_OTHER_CMD] += prof_now_qpc() - t0;
         self->prof_counts[CL_PROF_OTHER_CMD]++;
