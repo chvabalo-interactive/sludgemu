@@ -1,5 +1,6 @@
 #pragma once
 
+#include <intrin.h>
 #include <windows.h>
 
 #include "common/types.h"
@@ -12,10 +13,14 @@
 enum ProfStat : u32 {
     PROF_CONTAINER_PARSE,
     PROF_SHADER_CACHE_HIT,
+    PROF_SHADER_CACHE_LOOKUP,
     PROF_SHADER_IR_LIFT,
+    PROF_SHADER_IR_BUILD,
+    PROF_SHADER_IR_OPT,
     PROF_SHADER_DXIL_LOWER,
     PROF_SHADER_HLSL_TRANS,
     PROF_SHADER_DXC_COMPILE,
+    PROF_SHADER_QUEUE_WAIT,
     PROF_PSO_COMPUTE_STORE,
     PROF_PSO_COMPUTE_COLD,
     PROF_PSO_GRAPHICS_STORE,
@@ -23,6 +28,10 @@ enum ProfStat : u32 {
     PROF_PSO_MESH_STORE,
     PROF_PSO_MESH_COLD,
     PROF_PSO_ADMISSION,
+    PROF_PSO_ADMISSION_AHEAD,
+    PROF_PSO_ADMISSION_WANTED,
+    PROF_PSO_ADMISSION_HELD,
+    PROF_PSO_QUEUE_WAIT,
     PROF_PSO_ISOLATED_WALL,
     PROF_PSO_ISOLATED_DRIVER,
     PROF_PSO_DRIVER_BLOB,
@@ -30,6 +39,7 @@ enum ProfStat : u32 {
     PROF_PSO_DRIVER_COLD,
     PROF_WAIT_PROGRAM,
     PROF_WAIT_PIPELINE,
+    PROF_PIPELINE_HOLD,
     PROF_QUEUE_HOLD,
     PROF_PRESENT,
     PROF_PLACED_RESOURCE,
@@ -117,6 +127,52 @@ inline bool prof_enabled() {
 
 u64 prof_now_qpc();
 u64 prof_qpc_to_us(u64 ticks);
+
+// Serialized invariant-TSC microtimer for short same-thread scopes (IR build/opt, DXIL lowering, cache
+// lookup). Falls back to QPC ticks when invariant TSC is unavailable. Keep QPC for wall-clock deadlines
+// and cross-thread timing.
+extern volatile long g_prof_tsc_invariant; // 0: uninitialized, 1: invariant, -1: fallback to QPC
+bool prof_tsc_invariant();
+inline u64 prof_tsc_begin() {
+    long inv = g_prof_tsc_invariant;
+    if (inv == 0)
+        inv = prof_tsc_invariant() ? 1 : -1;
+    if (inv < 0)
+        return prof_now_qpc();
+    _mm_lfence();
+    u64 t = __rdtsc();
+    _mm_lfence();
+    return t;
+}
+inline u64 prof_tsc_end() {
+    long inv = g_prof_tsc_invariant;
+    if (inv == 0)
+        inv = prof_tsc_invariant() ? 1 : -1;
+    if (inv < 0)
+        return prof_now_qpc();
+    unsigned int aux = 0;
+    u64 t = __rdtscp(&aux);
+    _mm_lfence();
+    return t;
+}
+u64 prof_tsc_to_us(u64 ticks);
+
+// Wall-clock union timers: track elapsed wall time while one or more threads occupy a region, so
+// summaries can distinguish cumulative worker time from wall-clock time.
+enum ProfUnion : u32 {
+    PROF_UNION_TITLE_BLOCKED,
+    PROF_UNION_GPU_HELD,
+    PROF_UNION_ANY_STALL,
+    PROF_UNION_SHADER_BUSY,
+    PROF_UNION_DRIVER_COMPILE,
+    PROF_UNION_COUNT,
+};
+void prof_union_enter(ProfUnion id);
+void prof_union_leave(ProfUnion id);
+u64 prof_union_total_us(ProfUnion id);
+
+// Records whether the persistent shader cache is enabled (shown in profiler summaries).
+void prof_note_shader_cache(bool on);
 
 // Thread name registry (always active for crash/hang-detect dumps).
 void prof_set_thread_name(DWORD tid, const char* name);

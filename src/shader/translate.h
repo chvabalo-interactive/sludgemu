@@ -594,6 +594,10 @@ struct TranslatedShader {
     // position export it makes, so a drop means the register value doesn't match the program: worth a
     // warning.
     u8 dropped_position_exports;
+    // Serialized invariant-TSC ticks spent building the IR and running ir_optimize (0 when unavailable).
+    // Convert with prof_tsc_to_us().
+    u64 ir_build_ticks;
+    u64 ir_opt_ticks;
     char error[160]; // why translation failed
 };
 
