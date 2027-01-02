@@ -443,21 +443,29 @@ static void test_workload_budget() {
         CHECK(workload_budget_ahead_allowed(lp, 0, 0, lp));
         CHECK(workload_budget_bg_shader_allowed(lp, 0, lp, lp));
     }
-    // Specific 16-LP (7840HS) expectations: 8 idle decoders, 4 under urgent PSO pressure.
+    // Specific 16-LP (7840HS) expectations: 8 idle decoders, smooth step down under urgent PSO pressure.
     CHECK(workload_budget_dstorage_max_threads(16) == 8);
     CHECK(workload_budget_dstorage_cap(16, 0) == 8);
-    CHECK(workload_budget_dstorage_cap(16, 1) == 4);
+    CHECK(workload_budget_dstorage_cap(16, 1) == 6);
+    CHECK(workload_budget_dstorage_cap(16, 2) == 4);
     CHECK(workload_budget_ahead_allowed(16, 1, 0, 4));
+    CHECK(workload_budget_ahead_allowed(16, 1, 0, 14)); // full LP budget when urgent == 0
     CHECK(!workload_budget_ahead_allowed(16, 2, 4, 8));
     CHECK(!workload_budget_bg_shader_allowed(16, 2, 4, 8));
     CHECK(workload_budget_bg_shader_allowed(16, 0, 4, 8));
-    // Active counter sanity (enter/leave clamp at 0).
+    // Active & waiter counter sanity (enter/leave clamp at 0).
     CHECK(workload_active(WORKLOAD_DSTORAGE) == 0);
     CHECK(workload_enter(WORKLOAD_DSTORAGE) == 1);
     CHECK(workload_active(WORKLOAD_DSTORAGE) == 1);
     CHECK(workload_leave(WORKLOAD_DSTORAGE) == 0);
     CHECK(workload_leave(WORKLOAD_DSTORAGE) == 0);
     CHECK(workload_active(WORKLOAD_DSTORAGE) == 0);
+    CHECK(workload_waiters(WORKLOAD_BG_SHADER) == 0);
+    workload_wait_enter(WORKLOAD_BG_SHADER);
+    CHECK(workload_waiters(WORKLOAD_BG_SHADER) == 1);
+    workload_wait_leave(WORKLOAD_BG_SHADER);
+    workload_wait_leave(WORKLOAD_BG_SHADER);
+    CHECK(workload_waiters(WORKLOAD_BG_SHADER) == 0);
 }
 
 void test_shader_schedule() {

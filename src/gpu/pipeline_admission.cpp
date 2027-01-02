@@ -440,7 +440,16 @@ void pipeline_compile_begin(u64 reserve, u32 (*priority)(void* context, u64* ran
             InterlockedIncrement(&g_deferred);
             continue; // counted as waiting before it sleeps
         }
-        SleepConditionVariableSRW(&g_changed, &g_lock, RECHECK_MS, 0);
+        if (!budget_ok) {
+            workload_wait_enter(WORKLOAD_AHEAD_COMPILE);
+            if (!workload_budget_ahead_allowed(g_lp, g_running_by_class[COMPILE_AHEAD],
+                                               workload_active(WORKLOAD_URGENT_COMPILE),
+                                               workload_active(WORKLOAD_DSTORAGE)))
+                SleepConditionVariableSRW(&g_changed, &g_lock, RECHECK_MS, 0);
+            workload_wait_leave(WORKLOAD_AHEAD_COMPILE);
+        } else {
+            SleepConditionVariableSRW(&g_changed, &g_lock, RECHECK_MS, 0);
+        }
     }
     if (waited) {
         if (g_waiting_by_class[counted_cls])

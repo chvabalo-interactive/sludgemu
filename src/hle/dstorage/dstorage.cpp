@@ -1629,7 +1629,11 @@ static DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST take_request(HANDLE event) {
     for (;;) {
         u32 cap = workload_budget_dstorage_cap(g_decode.lp, workload_active(WORKLOAD_URGENT_COMPILE));
         if (workload_active(WORKLOAD_DSTORAGE) >= cap) {
-            SleepConditionVariableSRW(&g_decode.ready, &g_decode.lock, 25, 0);
+            workload_wait_enter(WORKLOAD_DSTORAGE);
+            u32 cap2 = workload_budget_dstorage_cap(g_decode.lp, workload_active(WORKLOAD_URGENT_COMPILE));
+            if (workload_active(WORKLOAD_DSTORAGE) >= cap2)
+                SleepConditionVariableSRW(&g_decode.ready, &g_decode.lock, 25, 0);
+            workload_wait_leave(WORKLOAD_DSTORAGE);
             continue;
         }
         if (g_decode.next == g_decode.count) {

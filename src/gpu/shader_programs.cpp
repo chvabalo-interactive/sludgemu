@@ -1610,7 +1610,16 @@ static DWORD WINAPI worker_main(void* param) {
                 if (rem_ms < wait_ms)
                     wait_ms = rem_ms;
             }
-            SleepConditionVariableSRW(&g_job_ready, &g_job_lock, wait_ms, 0);
+            if (bg_throttled) {
+                workload_wait_enter(WORKLOAD_BG_SHADER);
+                if (!workload_budget_bg_shader_allowed(g_lp, g_bg_active,
+                                                       workload_active(WORKLOAD_URGENT_COMPILE),
+                                                       workload_active(WORKLOAD_DSTORAGE)))
+                    SleepConditionVariableSRW(&g_job_ready, &g_job_lock, wait_ms, 0);
+                workload_wait_leave(WORKLOAD_BG_SHADER);
+            } else {
+                SleepConditionVariableSRW(&g_job_ready, &g_job_lock, wait_ms, 0);
+            }
         }
         bool entered_busy = g_active++ == 0;
         // Queuing wakes one thread, and the end of a job brings back only the thread that ran it: one

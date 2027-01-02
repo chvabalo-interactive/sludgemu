@@ -8,6 +8,7 @@ struct alignas(64) PaddedCounter {
 };
 
 static PaddedCounter g_active[WORKLOAD_COUNT];
+static PaddedCounter g_waiters[WORKLOAD_COUNT];
 
 static void (*volatile g_dstorage_wake)() = nullptr;
 static void (*volatile g_compile_wake)() = nullptr;
@@ -32,12 +33,13 @@ u32 workload_budget_dstorage_cap(u32 logical_processors, u32 urgent_compiles) {
     u32 max_t = workload_budget_dstorage_max_threads(lp);
     if (!urgent_compiles)
         return max_t;
-    u32 throttled = lp / 4u;
-    if (throttled < 2u)
-        throttled = 2u;
-    if (throttled > max_t)
-        throttled = max_t;
-    return throttled;
+    // Smooth step down: leave most decoders running under a single urgent compile; throttle harder at >= 2.
+    u32 cap = urgent_compiles == 1u ? ((max_t * 3u + 2u) / 4u) : (lp / 4u);
+    if (cap < 2u)
+        cap = 2u;
+    if (cap > max_t)
+        cap = max_t;
+    return cap;
 }
 
 bool workload_budget_ahead_allowed(u32 logical_processors, u32 running_ahead, u32 urgent_compiles,
@@ -45,7 +47,8 @@ bool workload_budget_ahead_allowed(u32 logical_processors, u32 running_ahead, u3
     u32 lp = normalize_lp(logical_processors);
     if (running_ahead == 0u && urgent_compiles == 0u)
         return true; // guarantee forward progress whenever no urgent compile is running
-    u32 budget = lp > 4u ? lp - 2u : 2u;
+    // Full LP budget when no urgent compile is waiting; reserve 2 cores for urgent responsiveness otherwise.
+    u32 budget = urgent_compiles ? (lp > 4u ? lp - 2u : 2u) : lp;
     return dstorage_active + urgent_compiles + running_ahead < budget;
 }
 
@@ -54,7 +57,7 @@ bool workload_budget_bg_shader_allowed(u32 logical_processors, u32 running_bg, u
     u32 lp = normalize_lp(logical_processors);
     if (running_bg == 0u)
         return true; // always allow at least one background translation to prevent starvation
-    u32 budget = lp > 4u ? lp - 2u : 2u;
+    u32 budget = urgent_compiles ? (lp > 4u ? lp - 2u : 2u) : lp;
     return dstorage_active + urgent_compiles + running_bg < budget;
 }
 
@@ -72,20 +75,54 @@ u32 workload_leave(WorkloadKind kind) {
         InterlockedExchange(&g_active[kind].value, 0);
         left = 0;
     }
-    if (kind == WORKLOAD_URGENT_COMPILE && left == 0) {
-        if (auto w = g_dstorage_wake)
-            w();
-        if (auto w = g_compile_wake)
-            w();
-        if (auto w = g_shader_wake)
-            w();
+    if (kind == WORKLOAD_URGENT_COMPILE) {
+        if (left == 0 && g_waiters[WORKLOAD_DSTORAGE].value > 0) {
+            if (auto w = g_dstorage_wake)
+                w();
+        } else if (g_waiters[WORKLOAD_DSTORAGE].value > 0 && left == 1) {
+            if (auto w = g_dstorage_wake)
+                w(); // smooth cap stepped up from >=2 to 1
+        }
+        if (g_waiters[WORKLOAD_AHEAD_COMPILE].value > 0) {
+            if (auto w = g_compile_wake)
+                w();
+        }
+        if (g_waiters[WORKLOAD_BG_SHADER].value > 0) {
+            if (auto w = g_shader_wake)
+                w();
+        }
     } else if (kind == WORKLOAD_DSTORAGE) {
-        if (auto w = g_compile_wake)
-            w();
-        if (auto w = g_shader_wake)
-            w();
+        if (g_waiters[WORKLOAD_AHEAD_COMPILE].value > 0) {
+            if (auto w = g_compile_wake)
+                w();
+        }
+        if (g_waiters[WORKLOAD_BG_SHADER].value > 0) {
+            if (auto w = g_shader_wake)
+                w();
+        }
     }
     return (u32)left;
+}
+
+void workload_wait_enter(WorkloadKind kind) {
+    if ((u32)kind >= WORKLOAD_COUNT)
+        return;
+    InterlockedIncrement(&g_waiters[kind].value);
+}
+
+void workload_wait_leave(WorkloadKind kind) {
+    if ((u32)kind >= WORKLOAD_COUNT)
+        return;
+    LONG left = InterlockedDecrement(&g_waiters[kind].value);
+    if (left < 0)
+        InterlockedExchange(&g_waiters[kind].value, 0);
+}
+
+u32 workload_waiters(WorkloadKind kind) {
+    if ((u32)kind >= WORKLOAD_COUNT)
+        return 0;
+    LONG v = g_waiters[kind].value;
+    return v > 0 ? (u32)v : 0u;
 }
 
 u32 workload_active(WorkloadKind kind) {

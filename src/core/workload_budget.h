@@ -28,6 +28,12 @@ u32 workload_enter(WorkloadKind kind);
 u32 workload_leave(WorkloadKind kind);
 u32 workload_active(WorkloadKind kind);
 
+// Waiter tracking so workload_leave only invokes wake callbacks when workers are actually sleeping.
+// Callers must increment before re-checking the budget condition (Dekker ordering with workload_leave).
+void workload_wait_enter(WorkloadKind kind);
+void workload_wait_leave(WorkloadKind kind);
+u32 workload_waiters(WorkloadKind kind);
+
 // Optional wake callbacks invoked when urgent or streaming pressure drops, so deferred workers
 // resume promptly without polling sleeps.
 void workload_set_dstorage_wake(void (*wake)());
