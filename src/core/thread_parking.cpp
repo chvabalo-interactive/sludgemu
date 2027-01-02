@@ -28,6 +28,7 @@ static BOOL CALLBACK init_self_slot(PINIT_ONCE, void*, void**) {
 }
 
 void thread_parking_enable(SetPriorityFn set) {
+    InitOnceExecuteOnce(&g_slot_once, init_self_slot, nullptr, nullptr);
     InterlockedExchangePointer((void* volatile*)&g_set, (void*)set);
 }
 
@@ -110,7 +111,6 @@ bool thread_parked_priority(HANDLE thread, LONG* priority) {
 }
 
 static ParkedThread* find_self_thread() {
-    InitOnceExecuteOnce(&g_slot_once, init_self_slot, nullptr, nullptr);
     if (ParkedThread* cached = (ParkedThread*)g_self_slot.get())
         return cached;
     ParkedThread* t = find_thread(GetCurrentThreadId());

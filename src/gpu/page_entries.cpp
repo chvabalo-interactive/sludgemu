@@ -139,7 +139,16 @@ static inline u32 diff_range_scalar(const u32* now, const u32* before, u32 i, u3
     return n;
 }
 
+static inline u32 emit_run(PageRun* runs, u32 n, u32 first, u32 end) {
+    if (n && runs[n - 1].first + runs[n - 1].count == first)
+        runs[n - 1].count += end - first;
+    else
+        runs[n++] = {first, end - first};
+    return n;
+}
+
 // AVX2 dword-exact diff over [start, end) where (end - start) is a multiple of 8 (all 4K/64K spans).
+// Uses carry-add bit-twiddling instead of a branching per-bit state machine for run extraction.
 static inline u32 diff_range_avx2(const u32* now, const u32* before, u32 start, u32 end, PageRun* runs,
                                   u32 n) {
     u32 i = start;
@@ -149,68 +158,60 @@ static inline u32 diff_range_avx2(const u32* now, const u32* before, u32 start, 
         __m256i a = _mm256_loadu_si256((const __m256i*)(now + i));
         __m256i b = _mm256_loadu_si256((const __m256i*)(before + i));
         __m256i eq = _mm256_cmpeq_epi32(a, b);
-        u32 diff_mask = (~(u32)_mm256_movemask_ps(_mm256_castsi256_ps(eq))) & 0xFFu;
-        if (!diff_mask) {
+        u32 m = (~(u32)_mm256_movemask_ps(_mm256_castsi256_ps(eq))) & 0xFFu;
+        if (!m) {
             if (in_run) {
-                if (n && runs[n - 1].first + runs[n - 1].count == run_first)
-                    runs[n - 1].count += i - run_first;
-                else
-                    runs[n++] = {run_first, i - run_first};
+                n = emit_run(runs, n, run_first, i);
                 in_run = false;
             }
             continue;
         }
-        if (diff_mask == 0xFFu) {
+        if (m == 0xFFu) {
             if (!in_run) {
                 run_first = i;
                 in_run = true;
             }
             continue;
         }
-        u32 pos = 0;
-        while (pos < 8) {
-            if (in_run) {
-                // Advance while contiguous differing bits continue from `pos`.
-                u32 tail = (diff_mask >> pos);
-                if (tail & 1u) {
-                    u32 eq_tail = (~tail) | (1u << (8u - pos));
-                    unsigned long len = 0;
-                    _BitScanForward(&len, eq_tail);
-                    pos += len;
-                    if (pos == 8)
-                        break;
-                }
-                u32 run_end = i + pos;
-                if (n && runs[n - 1].first + runs[n - 1].count == run_first)
-                    runs[n - 1].count += run_end - run_first;
-                else
-                    runs[n++] = {run_first, run_end - run_first};
-                in_run = false;
+        if (in_run) {
+            if (m & 1u) {
+                unsigned long e = 0;
+                _BitScanForward(&e, ~m);
+                m &= m + 1u;
+                n = emit_run(runs, n, run_first, i + e);
             } else {
-                u32 tail = diff_mask >> pos;
-                if (!tail)
-                    break;
-                unsigned long off = 0;
-                _BitScanForward(&off, tail);
-                pos += off;
-                run_first = i + pos;
-                in_run = true;
+                n = emit_run(runs, n, run_first, i);
             }
+            in_run = false;
+        }
+        while (m) {
+            unsigned long s = 0;
+            _BitScanForward(&s, m);
+            u32 hi = m + (1u << s);
+            unsigned long e = 0;
+            _BitScanForward(&e, hi);
+            m &= hi;
+            if (e == 8u) {
+                run_first = i + s;
+                in_run = true;
+                break;
+            }
+            n = emit_run(runs, n, i + s, i + e);
         }
     }
-    if (in_run) {
-        if (n && runs[n - 1].first + runs[n - 1].count == run_first)
-            runs[n - 1].count += i - run_first;
-        else
-            runs[n++] = {run_first, i - run_first};
-    }
+    if (in_run)
+        n = emit_run(runs, n, run_first, i);
     return i < end ? diff_range_scalar(now, before, i, end, runs, n) : n;
 }
 
 u32 page_diff(const u32* now, const u32* before, PageRun* runs) {
+#if defined(__AVX2__)
+    return diff_range_avx2(now, before, 0, PT_PAGE_DWORDS, runs, 0);
+#else
     if (g_pe_avx2)
         return diff_range_avx2(now, before, 0, PT_PAGE_DWORDS, runs, 0);
     return diff_range_scalar(now, before, 0, PT_PAGE_DWORDS, runs, 0);
+#endif
 }
 
 u32 page_diff_masked(const u32* now, const u32* before, u16 mask_4k, PageRun* runs, u16 whole_4k) {
@@ -225,14 +226,15 @@ u32 page_diff_masked(const u32* now, const u32* before, u16 mask_4k, PageRun* ru
         u32 i = hp * dwords_per_4k;
         u32 end = i + dwords_per_4k;
         if (whole_4k & (1u << hp)) {
-            if (n && runs[n - 1].first + runs[n - 1].count == i)
-                runs[n - 1].count += dwords_per_4k;
-            else
-                runs[n++] = {i, dwords_per_4k};
+            n = emit_run(runs, n, i, end);
             continue;
         }
+#if defined(__AVX2__)
+        n = diff_range_avx2(now, before, i, end, runs, n);
+#else
         n = g_pe_avx2 ? diff_range_avx2(now, before, i, end, runs, n)
                       : diff_range_scalar(now, before, i, end, runs, n);
+#endif
     }
     return n;
 }

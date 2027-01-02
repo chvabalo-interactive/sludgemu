@@ -395,7 +395,9 @@ static void reserve_compile(u64 cost) {
 }
 
 static void wake_shader() {
+    AcquireSRWLockExclusive(&g_job_lock);
     WakeAllConditionVariable(&g_job_ready);
+    ReleaseSRWLockExclusive(&g_job_lock);
 }
 
 // A worker's next job, PICK_NOTHING to sleep. Under g_job_lock.
@@ -2156,11 +2158,22 @@ static u64 program_key(const void* code, u32 code_size, const ShaderInfo& info) 
                       hash_bytes(code, code_size, 0xcbf29ce484222325ull));
 }
 
-static ShaderProgram* get_program(const void* code, u32 code_size, const ShaderInfo& info, bool by_title) {
+static ShaderProgram* get_program_with_key(const void* code, u32 code_size, const ShaderInfo& info, u64 key,
+                                           bool by_title) {
     if (!g_ready)
         return nullptr;
-    u64 key = program_key(code, code_size, info);
     u32 slot = (u32)key & (PROGRAM_TABLE_SIZE - 1);
+    AcquireSRWLockShared(&g_program_lock);
+    for (u32 s = slot; g_programs[s]; s = (s + 1) & (PROGRAM_TABLE_SIZE - 1)) {
+        if (g_programs[s]->key == key) {
+            ShaderProgram* found = g_programs[s];
+            ReleaseSRWLockShared(&g_program_lock);
+            if (by_title && !found->store_noted)
+                note_title_use(found);
+            return found;
+        }
+    }
+    ReleaseSRWLockShared(&g_program_lock);
     AcquireSRWLockExclusive(&g_program_lock);
     while (g_programs[slot]) {
         if (g_programs[slot]->key == key) {
@@ -2223,17 +2236,21 @@ static ShaderProgram* get_program(const void* code, u32 code_size, const ShaderI
 }
 
 ShaderProgram* shader_program_get(const void* code, u32 code_size, const ShaderInfo& info) {
+    if (!g_ready)
+        return nullptr;
+    u64 key = program_key(code, code_size, info);
     // Compute programs whose pipeline went past the warm-up helpers' commit cap with their branches on this
     // driver are built flat, as the warm-up made their pipelines.
-    if (info.stage == SHADER_COMPUTE && !info.cs_flat &&
-        warm_log_is_flat(program_key(code, code_size, info))) {
+    if (info.stage == SHADER_COMPUTE && !info.cs_flat && warm_log_is_flat(key)) {
         ShaderInfo flat = info;
         flat.cs_flat = 1;
-        return get_program(code, code_size, flat, true);
+        return get_program_with_key(code, code_size, flat, program_key(code, code_size, flat), true);
     }
-    return get_program(code, code_size, info, true);
+    return get_program_with_key(code, code_size, info, key, true);
 }
 
 ShaderProgram* shader_program_get_stored(const void* code, u32 code_size, const ShaderInfo& info) {
-    return get_program(code, code_size, info, false);
+    if (!g_ready)
+        return nullptr;
+    return get_program_with_key(code, code_size, info, program_key(code, code_size, info), false);
 }

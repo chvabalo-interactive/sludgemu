@@ -1657,6 +1657,104 @@ static bool fold_cast(IrCastOp op, IrType from, IrType to, u64 x, u64* out);
 
 // Evaluates pure integer/boolean expression `v` to a constant assuming `cond == val`, collapsing any
 // `select(cond, A, B)` to its active arm. Never touches memory, wave/quad ops, or loop PHIs.
+struct EvalCondMemo {
+    IrVal v;
+    u8 depth;
+    u8 ok;
+    u64 val;
+};
+
+static bool eval_under_cond_memo(const IrModule* m, IrVal v, IrVal cond, bool val, u32 depth, u64* out,
+                                 EvalCondMemo* memo, u32* valid_mask) {
+    v = resolve(m, v);
+    if (v == cond) {
+        *out = val ? 1u : 0u;
+        return true;
+    }
+    if (is_const(m, v)) {
+        if (!is_int(ir_type(m, v)))
+            return false;
+        *out = const_bits(m, v);
+        return true;
+    }
+    const Inst* in = def_of(m, v);
+    if (!in || !depth || !is_int(in->type))
+        return false;
+    u32 idx = 0;
+    EvalCondMemo* slot = nullptr;
+    if (memo) {
+        idx = (v * 2654435761u) >> 27;
+        u32 bit = 1u << idx;
+        if ((*valid_mask & bit) && memo[idx].v == v && memo[idx].depth >= depth) {
+            if (memo[idx].ok) {
+                *out = memo[idx].val;
+                return true;
+            }
+            return false;
+        }
+        slot = &memo[idx];
+    }
+    const IrVal* args = m->operands.data + in->args;
+    bool ok = false;
+    u64 res = 0;
+    if (in->opcode == IR_OP_SELECT) {
+        IrVal sc = resolve(m, args[0]);
+        bool sv = false;
+        u64 sc_val = 0;
+        if (predicate_fact(m, cond, val, sc, &sv, 3))
+            ok = eval_under_cond_memo(m, args[sv ? 1 : 2], cond, val, depth - 1, &res, memo, valid_mask);
+        else if (eval_under_cond_memo(m, sc, cond, val, depth - 1, &sc_val, memo, valid_mask))
+            ok = eval_under_cond_memo(m, args[sc_val ? 1 : 2], cond, val, depth - 1, &res, memo, valid_mask);
+    } else if (in->opcode == IR_OP_BINOP) {
+        u64 a = 0, b = 0;
+        bool ha = eval_under_cond_memo(m, args[0], cond, val, depth - 1, &a, memo, valid_mask);
+        if (in->type == IR_I1 && ha) {
+            if (in->sub == IR_AND && !a) {
+                res = 0;
+                ok = true;
+            } else if (in->sub == IR_OR && a) {
+                res = 1;
+                ok = true;
+            }
+        }
+        if (!ok && (ha || in->type == IR_I1)) {
+            bool hb = eval_under_cond_memo(m, args[1], cond, val, depth - 1, &b, memo, valid_mask);
+            if (in->type == IR_I1 && hb) {
+                if (in->sub == IR_AND && !b) {
+                    res = 0;
+                    ok = true;
+                } else if (in->sub == IR_OR && b) {
+                    res = 1;
+                    ok = true;
+                }
+            }
+            if (!ok && ha && hb)
+                ok = fold_int_binop((IrBinOp)in->sub, in->type, a, b, &res);
+        }
+    } else if (in->opcode == IR_OP_ICMP) {
+        u64 a = 0, b = 0;
+        if (eval_under_cond_memo(m, args[0], cond, val, depth - 1, &a, memo, valid_mask) &&
+            eval_under_cond_memo(m, args[1], cond, val, depth - 1, &b, memo, valid_mask)) {
+            res = eval_icmp((IrPred)in->sub, ir_type(m, args[0]), a, b) ? 1u : 0u;
+            ok = true;
+        }
+    } else if (in->opcode == IR_OP_CAST && is_int(ir_type(m, args[0]))) {
+        u64 a = 0;
+        if (eval_under_cond_memo(m, args[0], cond, val, depth - 1, &a, memo, valid_mask))
+            ok = fold_cast((IrCastOp)in->sub, ir_type(m, args[0]), in->type, a, &res);
+    }
+    if (slot) {
+        slot->v = v;
+        slot->depth = (u8)depth;
+        slot->ok = ok ? 1 : 0;
+        slot->val = res;
+        *valid_mask |= (1u << idx);
+    }
+    if (ok)
+        *out = res;
+    return ok;
+}
+
 static bool eval_under_cond(const IrModule* m, IrVal v, IrVal cond, bool val, u32 depth, u64* out) {
     v = resolve(m, v);
     if (v == cond) {
@@ -1672,57 +1770,12 @@ static bool eval_under_cond(const IrModule* m, IrVal v, IrVal cond, bool val, u3
     const Inst* in = def_of(m, v);
     if (!in || !depth || !is_int(in->type))
         return false;
-    const IrVal* args = m->operands.data + in->args;
-    if (in->opcode == IR_OP_SELECT) {
-        IrVal sc = resolve(m, args[0]);
-        bool sv = false;
-        u64 sc_val = 0;
-        if (predicate_fact(m, cond, val, sc, &sv, 3))
-            return eval_under_cond(m, args[sv ? 1 : 2], cond, val, depth - 1, out);
-        if (eval_under_cond(m, sc, cond, val, depth - 1, &sc_val))
-            return eval_under_cond(m, args[sc_val ? 1 : 2], cond, val, depth - 1, out);
-        return false;
+    if (depth >= 4) {
+        EvalCondMemo memo[32];
+        u32 valid_mask = 0;
+        return eval_under_cond_memo(m, v, cond, val, depth, out, memo, &valid_mask);
     }
-    if (in->opcode == IR_OP_BINOP) {
-        u64 a = 0, b = 0;
-        bool ha = eval_under_cond(m, args[0], cond, val, depth - 1, &a);
-        if (in->type == IR_I1 && ha) {
-            if (in->sub == IR_AND && !a) {
-                *out = 0;
-                return true;
-            }
-            if (in->sub == IR_OR && a) {
-                *out = 1;
-                return true;
-            }
-        }
-        bool hb = eval_under_cond(m, args[1], cond, val, depth - 1, &b);
-        if (in->type == IR_I1 && hb) {
-            if (in->sub == IR_AND && !b) {
-                *out = 0;
-                return true;
-            }
-            if (in->sub == IR_OR && b) {
-                *out = 1;
-                return true;
-            }
-        }
-        return ha && hb && fold_int_binop((IrBinOp)in->sub, in->type, a, b, out);
-    }
-    if (in->opcode == IR_OP_ICMP) {
-        u64 a = 0, b = 0;
-        if (!eval_under_cond(m, args[0], cond, val, depth - 1, &a) ||
-            !eval_under_cond(m, args[1], cond, val, depth - 1, &b))
-            return false;
-        *out = eval_icmp((IrPred)in->sub, ir_type(m, args[0]), a, b) ? 1u : 0u;
-        return true;
-    }
-    if (in->opcode == IR_OP_CAST && is_int(ir_type(m, args[0]))) {
-        u64 a = 0;
-        return eval_under_cond(m, args[0], cond, val, depth - 1, &a) &&
-               fold_cast((IrCastOp)in->sub, ir_type(m, args[0]), in->type, a, out);
-    }
-    return false;
+    return eval_under_cond_memo(m, v, cond, val, depth, out, nullptr, nullptr);
 }
 
 // Prove address alignment without trusting loop PHIs or unknown producer masks.
@@ -7520,23 +7573,21 @@ static void drop_unseen_zero_signs(IrModule* m) {
                     if (IrVal inner = unwrap_sign_only(m->operands[in.args + a]))
                         m->operands[in.args + a] = inner;
             } else if (in.opcode == IR_OP_BINOP && in.type == IR_F32 && in.sub == IR_FADD) {
-                IrVal a0 = m->operands[in.args], a1 = m->operands[in.args + 1];
-                if (hides(a1)) {
-                    if (IrVal inner = unwrap_sign_only(a0))
+                if (hides(m->operands[in.args + 1])) {
+                    if (IrVal inner = unwrap_sign_only(m->operands[in.args]))
                         m->operands[in.args] = inner;
                 }
-                if (hides(a0)) {
-                    if (IrVal inner = unwrap_sign_only(a1))
+                if (hides(m->operands[in.args])) {
+                    if (IrVal inner = unwrap_sign_only(m->operands[in.args + 1]))
                         m->operands[in.args + 1] = inner;
                 }
             } else if (in.opcode == IR_OP_BINOP && in.type == IR_F32 && in.sub == IR_FSUB) {
-                IrVal a0 = m->operands[in.args], a1 = m->operands[in.args + 1];
-                if (hides_sub_lhs(a1)) {
-                    if (IrVal inner = unwrap_sign_only(a0))
+                if (hides_sub_lhs(m->operands[in.args + 1])) {
+                    if (IrVal inner = unwrap_sign_only(m->operands[in.args]))
                         m->operands[in.args] = inner;
                 }
-                if (hides(a0)) {
-                    if (IrVal inner = unwrap_sign_only(a1))
+                if (hides(m->operands[in.args])) {
+                    if (IrVal inner = unwrap_sign_only(m->operands[in.args + 1]))
                         m->operands[in.args + 1] = inner;
                 }
             } else if (in.opcode == IR_OP_DXOP && in.type == IR_F32 && in.aux == DXOP_FAbs &&

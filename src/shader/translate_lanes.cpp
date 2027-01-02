@@ -673,6 +673,7 @@ struct LaneAnalysis {
     u32* chain_before; // per instruction: its snapshots before and after it
     u32* chain_after;
     u32 (*live)[256]; // per block: liveness where it starts
+    u32 vgpr_limit;   // 1 + highest VGPR index referenced (<= 256)
 };
 
 // What ray tracing programs keep of the analysis (see exec_nesting_inside).
@@ -722,8 +723,9 @@ static void live_transfer(Translator& t, const LaneAnalysis& a, u32 i, u32* live
     const RdnaInst& in = t.program.insts[i];
     const ExecChain& before = a.chains[a.chain_before[i]];
     const ExecChain& after = a.chains[a.chain_after[i]];
+    const u32 limit = a.vgpr_limit;
     if (leaves_the_program(in)) {
-        for (u32 r = 0; r < 256; r++)
+        for (u32 r = 0; r < limit; r++)
             live[r] = ANY_LANE;
         return;
     }
@@ -736,7 +738,7 @@ static void live_transfer(Translator& t, const LaneAnalysis& a, u32 i, u32* live
         u32 widened = narrowed && chain_has(before, parent) ? parent : ANY_LANE;
         u32 last = NO_VERSION;
         bool retained = false;
-        for (u32 r = 0; r < 256; r++) {
+        for (u32 r = 0; r < limit; r++) {
             u32 v = live[r];
             if (v == DEAD || v == ANY_LANE)
                 continue;
@@ -982,27 +984,62 @@ static void live_out(const Translator& t, const LaneAnalysis& a, u32 b, u32* liv
     const Program& p = t.program;
     const Block& blk = p.blocks[b];
     const ExecChain& c = a.chains[a.chain_after[blk.end - 1]];
-    bool any_next = false;
-    for (u32 r = 0; r < 256; r++)
-        live[r] = DEAD;
-    for (u32 k = 0; k < 2; k++) {
-        s32 n = blk.next[k];
-        if (n < 0 || !a.reached[n])
-            continue;
-        any_next = true;
-        for (u32 r = 0; r < 256; r++)
-            live[r] = live_join(live[r], live_on_edge(a.live[n][r], (u32)n, c), c);
+    const u32 limit = a.vgpr_limit;
+    s32 n0 = blk.next[0], n1 = blk.next[1];
+    bool r0 = n0 >= 0 && a.reached[n0];
+    bool r1 = n1 >= 0 && a.reached[n1] && n1 != n0;
+    if (r0 && !r1) {
+        const u32* src = a.live[n0];
+        for (u32 r = 0; r < limit; r++)
+            live[r] = live_on_edge(src[r], (u32)n0, c);
+        return;
+    }
+    if (r1 && !r0) {
+        const u32* src = a.live[n1];
+        for (u32 r = 0; r < limit; r++)
+            live[r] = live_on_edge(src[r], (u32)n1, c);
+        return;
+    }
+    if (r0 && r1) {
+        const u32* s0 = a.live[n0];
+        const u32* s1 = a.live[n1];
+        for (u32 r = 0; r < limit; r++) {
+            u32 v = live_on_edge(s0[r], (u32)n0, c);
+            live[r] = live_join(v, live_on_edge(s1[r], (u32)n1, c), c);
+        }
+        return;
     }
     RdnaOp last = p.insts[blk.end - 1].op;
     bool ends = last == OP_S_ENDPGM || last == OP_S_ENDPGM_SAVED || last == OP_S_ENDPGM_ORDERED_PS_DONE;
-    if (!any_next && !ends)
-        for (u32 r = 0; r < 256; r++)
-            live[r] = ANY_LANE; // runs off somewhere the analysis can't see
+    u32 fill = ends ? DEAD : ANY_LANE;
+    for (u32 r = 0; r < limit; r++)
+        live[r] = fill;
+}
+
+static u32 compute_vgpr_limit(const Translator& t) {
+    const Program& p = t.program;
+    u32 limit = 0;
+    auto bump = [&](u32 r) {
+        if (r + 1u > limit)
+            limit = r + 1u;
+    };
+    for (u32 i = 0; i < p.count && limit < 256u; i++) {
+        const RdnaInst& in = p.insts[i];
+        VectorWrite write = vector_write(t, in);
+        vector_reads(in, write, bump);
+        if (in.dst[0].kind == OPND_VGPR && (write == WRITE_REPLACE || write == WRITE_KEEP)) {
+            u32 count = in.dst[0].count ? in.dst[0].count : 1u;
+            for (u32 k = 0; k < count; k++)
+                bump((in.dst[0].reg + k) & 255u);
+        }
+    }
+    return limit;
 }
 
 static bool backward(Translator& t, LaneAnalysis& a) {
     const Program& p = t.program;
-    u32 live[256];
+    const usize live_bytes = (usize)a.vgpr_limit * sizeof(u32);
+    u32 live[256] = {};
     // a.live[b] already holds the last computed transfer result; when both
     // exact successor versions agree, neither re-joining their live sets nor
     // copying a second cache of this result can change it. The forward EXEC
@@ -1037,8 +1074,8 @@ static bool backward(Translator& t, LaneAnalysis& a) {
                 i--;
                 live_transfer(t, a, i, live, false);
             }
-            if (memcmp(live, a.live[b], sizeof(live)) != 0) {
-                memcpy(a.live[b], live, sizeof(live));
+            if (live_bytes && memcmp(live, a.live[b], live_bytes) != 0) {
+                memcpy(a.live[b], live, live_bytes);
                 if (cache_ok)
                     live_ver[b]++;
                 changed = true;
@@ -1128,6 +1165,7 @@ bool analyze_lane_writes(Translator& t) {
     a.chain_before = (u32*)calloc(p.count, sizeof(u32));
     a.chain_after = (u32*)calloc(p.count, sizeof(u32));
     a.live = (u32(*)[256])calloc(p.block_count, sizeof(u32[256]));
+    a.vgpr_limit = compute_vgpr_limit(t);
     // Out of memory, or an analysis that doesn't settle: every write keeps its guard.
     bool ok = a.exit && a.entry && a.reached && a.chains && a.chain_before && a.chain_after && a.live &&
               find_predecessors(p, a) && forward(t, a) && backward(t, a);
