@@ -5027,6 +5027,49 @@ void test_frame_pacing();
 void test_clzero();
 void test_tls_donor();
 
+static void test_write_watched_hint_boundaries() {
+    MemAddressLimits limits = {};
+    const u64 k_span = MiB(1); // crosses multiple 256 KiB (64-page * 4 KiB) bitmap words
+    u8* buf = (u8*)mem_alloc_virtual(nullptr, k_span, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, limits,
+                                     MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS, 0);
+    CHECK(buf != nullptr);
+    if (!buf)
+        return;
+    mem_serve_stores(7);
+    CHECK(!mem_write_watched_hint(buf, k_span));
+    // Watch a single page at the 256 KiB word boundary (page 64).
+    u8* edge = buf + KiB(256);
+    mem_watch_writes(edge, PAGE, 7);
+    CHECK(mem_write_watched_hint(edge, PAGE));
+    CHECK(mem_write_watched_hint(buf, KiB(256) + PAGE)); // straddling range hits watched word
+    CHECK(!mem_write_watched_hint(buf, KiB(256)));       // strictly before watched word
+    CHECK(!mem_write_watched_hint(edge + PAGE, KiB(256)));
+    mem_unwatch_writes(edge, PAGE, 7);
+    CHECK(!mem_write_watched_hint(buf, k_span));
+    mem_serve_stores(0);
+    CHECK(mem_release(buf));
+}
+
+static void test_log_error_count_and_arg_suppression() {
+    log_set_level(LOG_LEVEL_ERROR);
+    u32 before = log_error_count();
+    volatile long side_effects = 0;
+    auto bump = [&]() -> int {
+        InterlockedIncrement(&side_effects);
+        return 42;
+    };
+    LOG_T("test", "filtered trace %d", bump());
+    LOG_D("test", "filtered debug %d", bump());
+    LOG_I("test", "filtered info %d", bump());
+    LOG_W("test", "filtered warn %d", bump());
+    CHECK(side_effects == 0);
+    // LOG_E remains unguarded: even if filtered above ERROR, log_error_count() must still increment.
+    log_set_level((LogLevel)(LOG_LEVEL_ERROR + 1));
+    LOG_E("test", "counted error while filtered");
+    CHECK(log_error_count() == before + 1);
+    log_set_level(LOG_LEVEL_WARN);
+}
+
 static void run_test(const char* name, void (*test)()) {
     LARGE_INTEGER start, end, frequency;
     QueryPerformanceFrequency(&frequency);
@@ -5186,6 +5229,8 @@ int main(int argc, char** argv) {
     RUN_TEST(test_frame_pacing);
     RUN_TEST(test_clzero);
     RUN_TEST(test_tls_donor);
+    RUN_TEST(test_write_watched_hint_boundaries);
+    RUN_TEST(test_log_error_count_and_arg_suppression);
     printf("%s (%d failures)\n", g_failures ? "FAILED" : "passed", g_failures);
     return g_failures;
 }

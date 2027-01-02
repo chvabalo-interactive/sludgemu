@@ -1,4 +1,5 @@
 #include "core/thread_parking.h"
+#include "common/thread_slot.h"
 
 // What a thread is held by.
 enum : LONG {
@@ -8,7 +9,7 @@ enum : LONG {
     DELAYED,   // not yet: it parks itself at the end of its ParkingDelay
 };
 
-struct ParkedThread {
+struct alignas(64) ParkedThread {
     volatile LONG id;
     volatile LONG state;
     volatile LONG delays;
@@ -18,6 +19,13 @@ struct ParkedThread {
 // By thread id, never removed: a thread that ended was running, so one that gets its id starts right.
 static ParkedThread g_threads[4096];
 static SetPriorityFn g_set;
+static ThreadSlot g_self_slot;
+static INIT_ONCE g_slot_once = INIT_ONCE_STATIC_INIT;
+
+static BOOL CALLBACK init_self_slot(PINIT_ONCE, void*, void**) {
+    g_self_slot.init();
+    return TRUE;
+}
 
 void thread_parking_enable(SetPriorityFn set) {
     InterlockedExchangePointer((void* volatile*)&g_set, (void*)set);
@@ -101,7 +109,17 @@ bool thread_parked_priority(HANDLE thread, LONG* priority) {
     return *priority && *priority <= PARKED_PRIORITY;
 }
 
-ParkingDelay::ParkingDelay() : m_thread(g_set ? find_thread(GetCurrentThreadId()) : nullptr) {
+static ParkedThread* find_self_thread() {
+    InitOnceExecuteOnce(&g_slot_once, init_self_slot, nullptr, nullptr);
+    if (ParkedThread* cached = (ParkedThread*)g_self_slot.get())
+        return cached;
+    ParkedThread* t = find_thread(GetCurrentThreadId());
+    if (t)
+        g_self_slot.set((uptr)t);
+    return t;
+}
+
+ParkingDelay::ParkingDelay() : m_thread(g_set ? find_self_thread() : nullptr) {
     if (!m_thread)
         return;
     InterlockedIncrement(&m_thread->delays);

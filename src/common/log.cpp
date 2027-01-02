@@ -4,13 +4,14 @@
 #include <stdarg.h>
 #include <stdio.h>
 
+volatile long g_log_min_level = LOG_LEVEL_INFO;
+
 namespace {
 
 struct LogState {
     HANDLE file = INVALID_HANDLE_VALUE;
     HANDLE console = INVALID_HANDLE_VALUE;
     bool console_vt = false;
-    LogLevel min_level = LOG_LEVEL_INFO;
     SRWLOCK lock = SRWLOCK_INIT;
     LARGE_INTEGER qpc_start = {};
     LARGE_INTEGER qpc_freq = {};
@@ -45,7 +46,7 @@ void ensure_console() {
 void log_init(const wchar_t* file_path, LogLevel min_level) {
     ensure_timer();
     ensure_console();
-    g_log.min_level = min_level;
+    g_log_min_level = min_level;
     if (file_path) {
         g_log.file = CreateFileW(file_path, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
                                  FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -70,11 +71,11 @@ void log_flush() {
 }
 
 void log_set_level(LogLevel min_level) {
-    g_log.min_level = min_level;
+    g_log_min_level = min_level;
 }
 
 bool log_enabled(LogLevel level) {
-    return level >= g_log.min_level;
+    return level >= (LogLevel)g_log_min_level;
 }
 
 bool log_once_flag(volatile long* flag) {
@@ -90,7 +91,7 @@ u32 log_error_count() {
 static void log_vprintf(LogLevel level, const char* channel, const char* fmt, va_list args) {
     if (level >= LOG_LEVEL_ERROR)
         InterlockedIncrement(&g_error_count);
-    if (level < g_log.min_level)
+    if (level < (LogLevel)g_log_min_level)
         return;
     ensure_timer();
     ensure_console();
@@ -116,9 +117,18 @@ static void log_vprintf(LogLevel level, const char* channel, const char* fmt, va
     if (g_log.console != INVALID_HANDLE_VALUE && g_log.console) {
         if (g_log.console_vt) {
             const char* color = k_level_colors[level];
-            WriteFile(g_log.console, color, (DWORD)strlen(color), &written, nullptr);
-            WriteFile(g_log.console, line, (DWORD)len - 1, &written, nullptr);
-            WriteFile(g_log.console, "\x1b[0m\n", 5, &written, nullptr);
+            usize clen = strlen(color);
+            char vt_buf[4096 + 32];
+            if (clen + len + 4 <= sizeof(vt_buf)) {
+                memcpy(vt_buf, color, clen);
+                memcpy(vt_buf + clen, line, len - 1);
+                memcpy(vt_buf + clen + len - 1, "\x1b[0m\n", 5);
+                WriteFile(g_log.console, vt_buf, (DWORD)(clen + len + 4), &written, nullptr);
+            } else {
+                WriteFile(g_log.console, color, (DWORD)clen, &written, nullptr);
+                WriteFile(g_log.console, line, (DWORD)len - 1, &written, nullptr);
+                WriteFile(g_log.console, "\x1b[0m\n", 5, &written, nullptr);
+            }
         } else {
             WriteFile(g_log.console, line, (DWORD)len, &written, nullptr);
         }

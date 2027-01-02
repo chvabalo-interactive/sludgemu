@@ -238,12 +238,14 @@ static void WINAPI hk_RaiseFailFastException(PEXCEPTION_RECORD er, PCONTEXT ctx,
 static bool title_clock_stalled() {
     return shader_translation_stall_active() || (g_pix_capture.calls && g_pix_capture.stalled(GetTickCount64()));
 }
-static SRWLOCK g_qpc_lock = SRWLOCK_INIT;
+alignas(64) static SRWLOCK g_qpc_lock = SRWLOCK_INIT;
+static volatile LONG64 g_qpc_seq = 0; // even = stable, odd = updating
 static s64 g_qpc_offset = 0;
 static s64 g_qpc_freeze_start = 0;
-static volatile LONG64 g_qpc_last_returned = 0;
+static s64 g_qpc_floor = 0;
 static volatile long g_qpc_frozen = 0;
 static volatile long g_qpc_ever_dilated = 0;
+alignas(64) static volatile LONG64 g_qpc_last_returned = 0;
 
 static s64 bump_monotonic_qpc(s64 candidate) {
     for (;;) {
@@ -271,43 +273,59 @@ static BOOL WINAPI hk_QueryPerformanceCounter(LARGE_INTEGER* out) {
         out->QuadPart = raw.QuadPart;
         return TRUE;
     }
-    // Steady-state shared-lock fast path for both normal (1x) and dilated (1/16x) modes so
-    // hot QPC spin loops never contend on an exclusive lock and always make forward progress.
-    if ((!stalled && !g_qpc_frozen) || (stalled && g_qpc_frozen)) {
-        AcquireSRWLockShared(&g_qpc_lock);
-        if (!stalled && !g_qpc_frozen) {
-            s64 val = raw.QuadPart - g_qpc_offset;
-            ReleaseSRWLockShared(&g_qpc_lock);
+    // Seqlock lock-free/CAS-free steady-state fast path after unfreeze (zero cache-line contention
+    // across threads); frozen/transitioning paths still enforce strict global monotonicity via CAS.
+    for (;;) {
+        LONG64 s1 = g_qpc_seq;
+        if (s1 & 1) {
+            _mm_pause();
+            continue;
+        }
+        s64 off = g_qpc_offset;
+        s64 fstart = g_qpc_freeze_start;
+        s64 flr = g_qpc_floor;
+        long frz = g_qpc_frozen;
+        _ReadWriteBarrier();
+        if (g_qpc_seq != s1)
+            continue;
+        if (!stalled && !frz) {
+            s64 val = raw.QuadPart - off;
+            out->QuadPart = val >= flr ? val : flr;
+            return TRUE;
+        }
+        if (stalled && frz) {
+            s64 elapsed = raw.QuadPart > fstart ? (raw.QuadPart - fstart) : 0;
+            s64 val = (fstart - off) + (elapsed >> 4);
             out->QuadPart = bump_monotonic_qpc(val);
             return TRUE;
         }
-        if (stalled && g_qpc_frozen) {
-            s64 elapsed = raw.QuadPart > g_qpc_freeze_start ? (raw.QuadPart - g_qpc_freeze_start) : 0;
-            s64 val = (g_qpc_freeze_start - g_qpc_offset) + (elapsed >> 4);
-            ReleaseSRWLockShared(&g_qpc_lock);
-            out->QuadPart = bump_monotonic_qpc(val);
-            return TRUE;
-        }
-        ReleaseSRWLockShared(&g_qpc_lock);
+        break;
     }
     AcquireSRWLockExclusive(&g_qpc_lock);
     if (stalled && !g_qpc_frozen) {
-        if (!g_qpc_ever_dilated) {
+        InterlockedIncrement64(&g_qpc_seq); // odd: writers updating
+        if (!g_qpc_ever_dilated)
             InterlockedExchange(&g_qpc_ever_dilated, 1);
-            // Re-read raw QPC after publishing g_qpc_ever_dilated so freeze_start >= any value returned
-            // by a concurrent lock-free caller that read QPC before observing the flag.
-            QueryPerformanceCounter(&raw);
-            if (raw.QuadPart > g_qpc_last_returned)
-                g_qpc_last_returned = raw.QuadPart;
-        }
+        FlushProcessWriteBuffers();
+        QueryPerformanceCounter(&raw);
+        s64 cur_val = raw.QuadPart - g_qpc_offset;
+        if (cur_val > g_qpc_last_returned)
+            g_qpc_last_returned = cur_val;
         g_qpc_freeze_start = raw.QuadPart;
         g_qpc_frozen = 1;
+        InterlockedIncrement64(&g_qpc_seq); // even
     } else if (!stalled && g_qpc_frozen) {
+        InterlockedIncrement64(&g_qpc_seq); // odd
         s64 elapsed = raw.QuadPart > g_qpc_freeze_start ? (raw.QuadPart - g_qpc_freeze_start) : 0;
         s64 discounted = elapsed - (elapsed >> 4);
         if (discounted > 0)
             g_qpc_offset += discounted;
+        s64 fval = (g_qpc_freeze_start - (g_qpc_offset - (discounted > 0 ? discounted : 0))) + (elapsed >> 4);
+        s64 floor_val = bump_monotonic_qpc(fval);
+        if (floor_val > g_qpc_floor)
+            g_qpc_floor = floor_val;
         g_qpc_frozen = 0;
+        InterlockedIncrement64(&g_qpc_seq); // even
         LARGE_INTEGER freq;
         if (QueryPerformanceFrequency(&freq) && freq.QuadPart) {
             s64 disc_ms = discounted * 1000 / freq.QuadPart;
@@ -323,20 +341,24 @@ static BOOL WINAPI hk_QueryPerformanceCounter(LARGE_INTEGER* out) {
     if (g_qpc_frozen) {
         s64 elapsed = raw.QuadPart > g_qpc_freeze_start ? (raw.QuadPart - g_qpc_freeze_start) : 0;
         val = (g_qpc_freeze_start - g_qpc_offset) + (elapsed >> 4);
+        val = bump_monotonic_qpc(val);
     } else {
-        val = raw.QuadPart - g_qpc_offset;
+        s64 cval = raw.QuadPart - g_qpc_offset;
+        val = cval >= g_qpc_floor ? cval : g_qpc_floor;
     }
     ReleaseSRWLockExclusive(&g_qpc_lock);
-    out->QuadPart = bump_monotonic_qpc(val);
+    out->QuadPart = val;
     return TRUE;
 }
 
-static SRWLOCK g_tick_lock = SRWLOCK_INIT;
+alignas(64) static SRWLOCK g_tick_lock = SRWLOCK_INIT;
+static volatile LONG64 g_tick_seq = 0;
 static u64 g_tick_offset = 0;
 static u64 g_tick_freeze_start = 0;
-static volatile LONG64 g_tick_last_returned = 0;
+static u64 g_tick_floor = 0;
 static volatile long g_tick_frozen = 0;
 static volatile long g_tick_ever_dilated = 0;
+alignas(64) static volatile LONG64 g_tick_last_returned = 0;
 
 static u64 bump_monotonic_tick(u64 candidate) {
     for (;;) {
@@ -353,45 +375,64 @@ static ULONGLONG WINAPI hk_GetTickCount64() {
     bool stalled = title_clock_stalled();
     if (!stalled && !*(const volatile long*)&g_tick_ever_dilated)
         return raw;
-    if ((!stalled && !g_tick_frozen) || (stalled && g_tick_frozen)) {
-        AcquireSRWLockShared(&g_tick_lock);
-        if (!stalled && !g_tick_frozen) {
-            u64 val = raw > g_tick_offset ? raw - g_tick_offset : 0;
-            ReleaseSRWLockShared(&g_tick_lock);
-            return bump_monotonic_tick(val);
+    for (;;) {
+        LONG64 s1 = g_tick_seq;
+        if (s1 & 1) {
+            _mm_pause();
+            continue;
         }
-        if (stalled && g_tick_frozen) {
-            u64 elapsed = raw > g_tick_freeze_start ? raw - g_tick_freeze_start : 0;
-            u64 base = g_tick_freeze_start > g_tick_offset ? g_tick_freeze_start - g_tick_offset : 0;
-            u64 val = base + (elapsed >> 4);
-            ReleaseSRWLockShared(&g_tick_lock);
-            return bump_monotonic_tick(val);
+        u64 off = g_tick_offset;
+        u64 fstart = g_tick_freeze_start;
+        u64 flr = g_tick_floor;
+        long frz = g_tick_frozen;
+        _ReadWriteBarrier();
+        if (g_tick_seq != s1)
+            continue;
+        if (!stalled && !frz) {
+            u64 val = raw > off ? raw - off : 0;
+            return val >= flr ? val : flr;
         }
-        ReleaseSRWLockShared(&g_tick_lock);
+        if (stalled && frz) {
+            u64 elapsed = raw > fstart ? (raw - fstart) : 0;
+            u64 base = fstart > off ? fstart - off : 0;
+            return bump_monotonic_tick(base + (elapsed >> 4));
+        }
+        break;
     }
     AcquireSRWLockExclusive(&g_tick_lock);
     if (stalled && !g_tick_frozen) {
-        if (!g_tick_ever_dilated) {
+        InterlockedIncrement64(&g_tick_seq);
+        if (!g_tick_ever_dilated)
             InterlockedExchange(&g_tick_ever_dilated, 1);
-            raw = GetTickCount64();
-            if ((s64)raw > g_tick_last_returned)
-                g_tick_last_returned = (LONG64)raw;
-        }
+        FlushProcessWriteBuffers();
+        raw = GetTickCount64();
+        u64 cur_val = raw > g_tick_offset ? raw - g_tick_offset : 0;
+        if ((s64)cur_val > g_tick_last_returned)
+            g_tick_last_returned = (LONG64)cur_val;
         g_tick_freeze_start = raw;
         g_tick_frozen = 1;
+        InterlockedIncrement64(&g_tick_seq);
     } else if (!stalled && g_tick_frozen) {
-        u64 elapsed = raw > g_tick_freeze_start ? raw - g_tick_freeze_start : 0;
+        InterlockedIncrement64(&g_tick_seq);
+        u64 old_off = g_tick_offset;
+        u64 elapsed = raw > g_tick_freeze_start ? (raw - g_tick_freeze_start) : 0;
         u64 discounted = elapsed - (elapsed >> 4);
+        u64 base = g_tick_freeze_start > old_off ? g_tick_freeze_start - old_off : 0;
+        u64 floor_val = bump_monotonic_tick(base + (elapsed >> 4));
+        if (floor_val > g_tick_floor)
+            g_tick_floor = floor_val;
         g_tick_offset += discounted;
         g_tick_frozen = 0;
+        InterlockedIncrement64(&g_tick_seq);
     }
     u64 val;
     if (g_tick_frozen) {
-        u64 elapsed = raw > g_tick_freeze_start ? raw - g_tick_freeze_start : 0;
+        u64 elapsed = raw > g_tick_freeze_start ? (raw - g_tick_freeze_start) : 0;
         u64 base = g_tick_freeze_start > g_tick_offset ? g_tick_freeze_start - g_tick_offset : 0;
-        val = base + (elapsed >> 4);
+        val = bump_monotonic_tick(base + (elapsed >> 4));
     } else {
-        val = raw > g_tick_offset ? raw - g_tick_offset : 0;
+        u64 cval = raw > g_tick_offset ? raw - g_tick_offset : 0;
+        val = cval >= g_tick_floor ? cval : g_tick_floor;
     }
     ReleaseSRWLockExclusive(&g_tick_lock);
     return bump_monotonic_tick(val);

@@ -65,6 +65,7 @@ struct TaskPort {
     TaskEntry* head;
     TaskEntry* tail;
     volatile long ready_seq; // bumped on every enqueue; XTaskQueueDispatch waits on it
+    volatile long waiters;   // threads currently waiting in XTaskQueueDispatch
     bool draining;           // serialized mode: a thread-pool callback is draining the port
     // Kept by port: a monitor hears of every callback on its queue's ports, also those submitted
     // through composite queues that share them.
@@ -216,10 +217,46 @@ static void finish_active(TaskQueue* q) {
         WakeByAddressAll((void*)&q->active);
 }
 
+#define TASK_ENTRY_POOL_MAX 256u
+static SRWLOCK g_entry_pool_lock = SRWLOCK_INIT;
+static TaskEntry* g_entry_pool;
+static u32 g_entry_pool_count;
+
+static TaskEntry* entry_alloc() {
+    AcquireSRWLockExclusive(&g_entry_pool_lock);
+    TaskEntry* e = g_entry_pool;
+    if (e) {
+        g_entry_pool = e->next;
+        g_entry_pool_count--;
+    }
+    ReleaseSRWLockExclusive(&g_entry_pool_lock);
+    if (e) {
+        e->next = nullptr;
+        e->due = 0;
+        return e;
+    }
+    return (TaskEntry*)calloc(1, sizeof(TaskEntry));
+}
+
+static void entry_free(TaskEntry* e) {
+    AcquireSRWLockExclusive(&g_entry_pool_lock);
+    if (g_entry_pool_count < TASK_ENTRY_POOL_MAX) {
+        e->next = g_entry_pool;
+        g_entry_pool = e;
+        g_entry_pool_count++;
+        ReleaseSRWLockExclusive(&g_entry_pool_lock);
+        return;
+    }
+    ReleaseSRWLockExclusive(&g_entry_pool_lock);
+    free(e);
+}
+
 static void run_entry(TaskEntry* e, bool canceled) {
     TaskQueue* q = e->owner;
-    e->callback(e->context, canceled);
-    free(e);
+    TaskCallback* cb = e->callback;
+    void* ctx = e->context;
+    entry_free(e);
+    cb(ctx, canceled);
     finish_active(q);
     queue_release(q);
 }
@@ -326,8 +363,10 @@ static void schedule_entry(TaskEntry* e) {
         p->draining = true;
         start_drain = true;
     }
+    bool wake = p->waiters > 0;
     ReleaseSRWLockExclusive(&p->lock);
-    WakeByAddressAll((void*)&p->ready_seq);
+    if (wake)
+        WakeByAddressAll((void*)&p->ready_seq);
 
     if (p->mode == TASK_DISPATCH_THREAD_POOL)
         submit_to_pool(p, pool_run_one);
@@ -460,7 +499,7 @@ HRESULT task_queue_submit(TaskQueue* q, TaskPortId port, u32 delay_ms, void* con
         return E_ABORT;
     }
 
-    TaskEntry* e = (TaskEntry*)calloc(1, sizeof(TaskEntry));
+    TaskEntry* e = entry_alloc();
     e->callback = callback;
     e->context = context;
     e->owner = q;
@@ -704,7 +743,10 @@ static bool WINAPI XTaskQueueDispatch(RuntimeSelf, TaskQueue* q, u32 port, u32 t
                 return false;
             wait_ms = (DWORD)(timeout_ms - elapsed);
         }
-        WaitOnAddress(&p->ready_seq, &seq, sizeof(seq), wait_ms);
+        InterlockedIncrement(&p->waiters);
+        if (p->ready_seq == seq)
+            WaitOnAddress(&p->ready_seq, &seq, sizeof(seq), wait_ms);
+        InterlockedDecrement(&p->waiters);
     }
 }
 

@@ -421,4 +421,24 @@ void test_task_queue() {
     CloseHandle(ready);
     CloseHandle(manual);
     CloseHandle(automatic);
+
+    // Entry free-list pool reuse & overflow: submit > 256 items across waves and verify exact delivery.
+    TaskQueue* pq = nullptr;
+    CHECK(xtask_queue<FnQueueCreate>(12)(nullptr, TASK_DISPATCH_MANUAL, TASK_DISPATCH_MANUAL, &pq) == S_OK);
+    LONG ran = 0;
+    for (int wave = 0; wave < 2; wave++) {
+        for (int i = 0; i < 320; i++) {
+            CHECK(task_queue_submit(pq, TASK_PORT_WORK, 0, &ran, [](void* ctx, bool canceled) {
+                if (!canceled)
+                    InterlockedIncrement((LONG*)ctx);
+            }) == S_OK);
+        }
+        int drained = 0;
+        while (dispatch(nullptr, pq, TASK_PORT_WORK, 0))
+            drained++;
+        CHECK(drained == 320);
+    }
+    CHECK(ran == 640);
+    CHECK(xtask_queue<Terminate>(22)(nullptr, pq, true, nullptr, nullptr) == S_OK);
+    task_queue_release(pq);
 }

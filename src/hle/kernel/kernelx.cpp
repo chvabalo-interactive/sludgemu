@@ -49,7 +49,13 @@ static BOOL WINAPI kx_VirtualFree(LPVOID base, SIZE_T size, DWORD type) {
         return FALSE;
     }
     typedef BOOL(WINAPI * Fn)(LPVOID, SIZE_T, DWORD);
-    return ((Fn)hle_find_host_override("VirtualFree"))(base, size, type);
+    static void* volatile s_vf = nullptr;
+    Fn fn = (Fn)s_vf;
+    if (!fn) {
+        fn = (Fn)hle_find_host_override("VirtualFree");
+        InterlockedCompareExchangePointer(&s_vf, (void*)fn, nullptr);
+    }
+    return fn(base, size, type);
 }
 
 static BOOL WINAPI AllocateTitlePhysicalPages(HANDLE process, DWORD type, PULONG_PTR count,

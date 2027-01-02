@@ -22,12 +22,32 @@ void log_flush();
 void log_set_level(LogLevel min_level);
 bool log_enabled(LogLevel level);
 
+extern volatile long g_log_min_level;
+
 void log_printf(LogLevel level, const char* channel, const char* fmt, ...);
 
-#define LOG_T(ch, ...) log_printf(LOG_LEVEL_TRACE, ch, __VA_ARGS__)
-#define LOG_D(ch, ...) log_printf(LOG_LEVEL_DEBUG, ch, __VA_ARGS__)
-#define LOG_I(ch, ...) log_printf(LOG_LEVEL_INFO, ch, __VA_ARGS__)
-#define LOG_W(ch, ...) log_printf(LOG_LEVEL_WARN, ch, __VA_ARGS__)
+// Guard LOG_T..LOG_W inline before evaluating arguments; keep LOG_E unguarded so log_error_count()
+// remains exact even when filtered.
+#define LOG_T(ch, ...)                                                                                       \
+    do {                                                                                                     \
+        if ((LogLevel)g_log_min_level <= LOG_LEVEL_TRACE)                                                    \
+            log_printf(LOG_LEVEL_TRACE, ch, __VA_ARGS__);                                                    \
+    } while (0)
+#define LOG_D(ch, ...)                                                                                       \
+    do {                                                                                                     \
+        if ((LogLevel)g_log_min_level <= LOG_LEVEL_DEBUG)                                                    \
+            log_printf(LOG_LEVEL_DEBUG, ch, __VA_ARGS__);                                                    \
+    } while (0)
+#define LOG_I(ch, ...)                                                                                       \
+    do {                                                                                                     \
+        if ((LogLevel)g_log_min_level <= LOG_LEVEL_INFO)                                                     \
+            log_printf(LOG_LEVEL_INFO, ch, __VA_ARGS__);                                                     \
+    } while (0)
+#define LOG_W(ch, ...)                                                                                       \
+    do {                                                                                                     \
+        if ((LogLevel)g_log_min_level <= LOG_LEVEL_WARN)                                                     \
+            log_printf(LOG_LEVEL_WARN, ch, __VA_ARGS__);                                                     \
+    } while (0)
 #define LOG_E(ch, ...) log_printf(LOG_LEVEL_ERROR, ch, __VA_ARGS__)
 
 // Called by a fatal error after its message is logged and before the process ends: for a report that
