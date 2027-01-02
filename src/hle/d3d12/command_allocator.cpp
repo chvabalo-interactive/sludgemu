@@ -585,7 +585,7 @@ void console_allocator_add_pt_pin(ConsoleCommandAllocator* allocator, u64 page_b
         allocator->pt_pin_capacity = capacity;
     }
     allocator->pt_pins[allocator->pt_pin_count++] = {page_base, page_bytes};
-    pt_pin_cache_insert(allocator->pt_pin_hash, page_base, allocator->pt_pin_count);
+    pt_pin_cache_insert_span(allocator->pt_pin_hash, page_base, page_bytes, allocator->pt_pin_count);
 }
 
 void console_allocator_release_pt_pins(ConsoleCommandAllocator* allocator) {

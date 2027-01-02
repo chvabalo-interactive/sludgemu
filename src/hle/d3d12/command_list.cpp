@@ -368,13 +368,13 @@ static void list_bundle_note_pt_pin(ConsoleCommandList* self, u64 page_base, u64
 }
 
 bool list_translate_gpu(ConsoleCommandList* self, u64 address, u64 size, GpuAccess access, GpuAddress* out,
-                        bool escape_window, bool reads_window, bool bounded) {
+                        bool escape_window, bool reads_window, bool bounded, bool* out_was_pt) {
     u64 need = size ? size : 1;
     ConsoleCommandAllocator* alloc = self ? self->allocator : nullptr;
     if (!alloc) {
         // Defensive fallback without an allocator: keep sticky route pin.
-        return gpu_translate(address, need, access, out, nullptr, escape_window, reads_window, false, nullptr,
-                             true, bounded);
+        return gpu_translate(address, need, access, out, out_was_pt, escape_window, reads_window, false,
+                             nullptr, true, bounded);
     }
     bool already = console_allocator_has_pt_pin(alloc, address, need);
     bool was_pt = false;
@@ -382,6 +382,8 @@ bool list_translate_gpu(ConsoleCommandList* self, u64 address, u64 size, GpuAcce
     if (!gpu_translate(address, need, access, out, &was_pt, escape_window, reads_window, !already, &pt_pinned,
                        false, bounded))
         return false;
+    if (out_was_pt)
+        *out_was_pt = was_pt;
     if (pt_pinned) {
         u64 page_base = ALIGN_DOWN(address, MEM_PAGE_SIZE);
         u64 page_bytes = ALIGN_UP(address + need, MEM_PAGE_SIZE) - page_base;
@@ -416,45 +418,69 @@ static inline u32 root_page_slot(u64 page_idx) {
 // Entries hand out addresses in their pages without translating again (list_translate_address, root_address),
 // so they hold only pages kept current whole: a page a bounded translation left partial must go through
 // gpu_translate, which widens it for an unbounded access (gpu_page_tables_kept_whole).
-static void store_root_page_cache(ConsoleCommandList* self, u64 page_va, u64 desktop_page_va, u32 epoch,
+static bool store_root_page_cache(ConsoleCommandList* self, u64 page_va, u64 desktop_page_va, u32 epoch,
                                   u32 pin_pages, u8 flags) {
     if (!self || !pin_pages || pin_pages > 0xFFFFu ||
         root_view_epoch_read(&g_root_view_epochs, page_va) != epoch ||
         !gpu_page_tables_kept_whole(page_va, (u64)pin_pages << MEM_PAGE_SHIFT))
-        return;
+        return false;
     if (!self->root_page_gen)
         self->root_page_gen = 1;
     ConsoleCommandList::RootPageEntry& e = self->root_page_cache[root_page_slot(page_va >> MEM_PAGE_SHIFT)];
     // Replaced whole, never merged: the pages an entry covers are the ones pinned for its own flags,
     // so flags of another view must not be added to a span pinned without them.
     e = {page_va, desktop_page_va, epoch, self->root_page_gen, (u16)pin_pages, flags, 0};
+    return true;
 }
 
-// Index and vertex buffer views: title GPU addresses become desktop ones. Address 0 stays 0. The desktop
-// bounds the view to `size` bytes, so the translation is bounded: partial pages go to the page tables'
-// bounded path, while the root page cache only ever holds pages kept current whole (root_address stores
-// unbounded translations, see store_root_page_cache).
-u64 list_translate_address(ConsoleCommandList* self, u64 address, u64 size, GpuAccess access) {
+u64 list_translate_address(ConsoleCommandList* self, u64 address, u64 size, GpuAccess access,
+                           bool* out_cacheable) {
+    if (out_cacheable)
+        *out_cacheable = false;
     if (!address)
         return 0;
     u64 need = size ? size : 1;
-    if (access == GPU_READ && self && self->allocator && self->root_page_gen) {
-        u64 page_va = ALIGN_DOWN(address, MEM_PAGE_SIZE);
-        u32 cur_epoch = root_view_epoch_read(&g_root_view_epochs, page_va);
-        const ConsoleCommandList::RootPageEntry& re =
-            self->root_page_cache[root_page_slot(page_va >> MEM_PAGE_SHIFT)];
-        if (re.list_gen == self->root_page_gen && re.page_va == page_va && re.epoch == cur_epoch) {
-            u64 off = address - page_va;
-            u64 span = (u64)re.pin_pages << MEM_PAGE_SHIFT;
-            if (need <= span - off)
-                return re.desktop_page_va + off;
+    bool single_bucket = address + need >= address &&
+                         (address >> ROOT_VIEW_EPOCH_SHIFT) == ((address + need - 1) >> ROOT_VIEW_EPOCH_SHIFT);
+    u64 page_va = ALIGN_DOWN(address, MEM_PAGE_SIZE);
+    u32 cur_epoch = 0;
+    bool can_cache = access == GPU_READ && self && self->allocator;
+    if (can_cache) {
+        cur_epoch = root_view_epoch_read(&g_root_view_epochs, page_va);
+        if (self->root_page_gen) {
+            const ConsoleCommandList::RootPageEntry& re =
+                self->root_page_cache[root_page_slot(page_va >> MEM_PAGE_SHIFT)];
+            if (re.list_gen == self->root_page_gen && re.page_va == page_va && re.epoch == cur_epoch) {
+                u64 off = address - page_va;
+                u64 span = (u64)re.pin_pages << MEM_PAGE_SHIFT;
+                if (need <= span - off) {
+                    if (out_cacheable && single_bucket)
+                        *out_cacheable = true;
+                    return re.desktop_page_va + off;
+                }
+            }
         }
     }
     u64 out = 0;
     if (list_window_address(self, address, size, &out))
         return out;
-    if (!list_translate_gpu_address(self, address, need, access, &out, true))
+    GpuAddress a;
+    bool was_pt = false;
+    if (!list_translate_gpu(self, address, need, access, &a, true, false, true, &was_pt)) {
         LOG_W_ONCE("d3d12", "GPU address 0x%llx is outside GPU-visible memory", address);
+        return 0;
+    }
+    out = a.desktop_address;
+    if (can_cache && was_pt) {
+        u64 page_end = ALIGN_UP(address + need, MEM_PAGE_SIZE);
+        u64 pin_pages = (page_end - page_va) >> MEM_PAGE_SHIFT;
+        if (pin_pages && pin_pages <= 0xFFFFu &&
+            store_root_page_cache(self, page_va, out - (address - page_va), cur_epoch, (u32)pin_pages, 0) &&
+            out_cacheable && single_bucket)
+            *out_cacheable = true;
+    }
+    if (!a.permanent && a.buffer)
+        a.buffer->Release();
     return out;
 }
 
@@ -498,7 +524,10 @@ void console_root_views_changed(u64 address, u64 size) {
     root_view_epoch_bump_range(&g_root_view_epochs, address, size);
 }
 
-static u64 root_address(ConsoleCommandList* self, u64 address, u64 reach, GpuAccess access) {
+static u64 root_address(ConsoleCommandList* self, u64 address, u64 reach, GpuAccess access,
+                        bool* out_cacheable = nullptr) {
+    if (out_cacheable)
+        *out_cacheable = false;
     GpuAddress a;
     if (!address)
         return 0;
@@ -521,8 +550,11 @@ static u64 root_address(ConsoleCommandList* self, u64 address, u64 reach, GpuAcc
         if (self->root_page_gen) {
             const ConsoleCommandList::RootPageEntry& re = self->root_page_cache[root_page_slot(page_idx)];
             if (re.list_gen == self->root_page_gen && re.page_va == page_va && re.epoch == cur_epoch &&
-                (re.flags & rp_flags) == rp_flags)
+                (re.flags & rp_flags) == rp_flags) {
+                if (out_cacheable)
+                    *out_cacheable = true;
                 return re.desktop_page_va + (address - page_va);
+            }
         }
         if (page_idx < (1ull << ROOT_VIEW_PAGE_BITS)) {
             u64 epoch = (u64)cur_epoch & ((1ull << ROOT_VIEW_EPOCH_BITS) - 1);
@@ -544,8 +576,10 @@ static u64 root_address(ConsoleCommandList* self, u64 address, u64 reach, GpuAcc
                             if (was_pt) {
                                 if (self->type == D3D12_COMMAND_LIST_TYPE_BUNDLE)
                                     list_bundle_note_pt_pin(self, page_va, pin_bytes);
-                                store_root_page_cache(self, page_va, a.desktop_address - (address - page_va),
-                                                      cur_epoch, pin_pages, rp_flags);
+                                if (store_root_page_cache(self, page_va, a.desktop_address - (address - page_va),
+                                                          cur_epoch, pin_pages, rp_flags) &&
+                                    out_cacheable)
+                                    *out_cacheable = true;
                             }
                             u64 result = a.desktop_address;
                             if (!a.permanent && a.buffer)
@@ -556,8 +590,10 @@ static u64 root_address(ConsoleCommandList* self, u64 address, u64 reach, GpuAcc
                         console_allocator_add_pt_pin(alloc, page_va, pin_bytes);
                         if (self->type == D3D12_COMMAND_LIST_TYPE_BUNDLE)
                             list_bundle_note_pt_pin(self, page_va, pin_bytes);
-                        store_root_page_cache(self, page_va, a.desktop_address, cur_epoch, pin_pages,
-                                              rp_flags);
+                        if (store_root_page_cache(self, page_va, a.desktop_address, cur_epoch, pin_pages,
+                                                  rp_flags) &&
+                            out_cacheable)
+                            *out_cacheable = true;
                         return a.desktop_address + (address - page_va);
                     }
                 }
@@ -595,8 +631,10 @@ static u64 root_address(ConsoleCommandList* self, u64 address, u64 reach, GpuAcc
     }
     if (reach > 1 && access != GPU_WRITE && was_pt && pin_bytes && pin_base == page_va) {
         u64 pin_pages = pin_bytes >> MEM_PAGE_SHIFT;
-        store_root_page_cache(self, page_va, a.desktop_address - (address - page_va), cur_epoch,
-                              (u32)pin_pages, rp_flags);
+        if (store_root_page_cache(self, page_va, a.desktop_address - (address - page_va), cur_epoch,
+                                  (u32)pin_pages, rp_flags) &&
+            out_cacheable)
+            *out_cacheable = true;
         if (cached && pin_pages < (1ull << ROOT_VIEW_PAGES_BITS) &&
             gpu_page_tables_kept_whole(page_va, pin_bytes)) {
             u64 updated = 0;
@@ -1861,6 +1899,7 @@ static void set_root_signature(ConsoleCommandList* self, bool graphics, ConsoleR
     if (args.signature != signature) {
         memset(args.kind, ROOT_ARG_NONE, sizeof(args.kind));
         args.signature = signature;
+        self->state.root_va_valid_mask[g] = 0;
         self->state.emitted_user_data[g].valid = false;
         self->state.user_data_dirty[g] = true;
     } else if (!self->state.emitted_user_data[g].valid) {
@@ -1890,6 +1929,7 @@ static bool record_root_arg(ConsoleCommandList* self, bool graphics, UINT index,
     args->value[index] = value;
     args->heap[index] = heap;
     u32 g = graphics ? 0 : 1;
+    self->state.root_va_valid_mask[g] &= ~(1ull << index);
     self->state.root_dirty_mask[g] |= 1ull << index;
     self->state.user_data_dirty[g] = true;
     return true;
@@ -1908,6 +1948,7 @@ static bool record_root_constants(ConsoleCommandList* self, bool graphics, UINT 
         memcmp(&args->constants[start], values, count * sizeof(u32)) == 0)
         return true;
     u32 g = graphics ? 0 : 1;
+    self->state.root_va_valid_mask[g] &= ~(1ull << index);
     self->state.root_dirty_mask[g] |= 1ull << index;
     self->state.user_data_dirty[g] = true;
     memcpy(&args->constants[start], values, count * sizeof(u32));
@@ -1951,44 +1992,58 @@ static void WINAPI list_set_graphics_root_32bit_constants(ConsoleCommandList* se
     record_root_constants(self, true, index, count, values, offset);
 }
 
-static void WINAPI list_set_compute_root_cbv(ConsoleCommandList* self, UINT index, UINT64 address) {
+static inline void set_root_va_read(ConsoleCommandList* self, bool graphics, UINT index, UINT64 address,
+                                    RootArgKind kind, u64 reach) {
     u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
-    u64 a = root_address(self, address, ROOT_CBV_REACH, GPU_READ);
-    record_root_arg(self, false, index, ROOT_ARG_CBV, a);
+    u32 g = graphics ? 0 : 1;
+    if (address && index < ROOT_MAX_PARAMETERS && self->allocator) {
+        u32 epoch = root_view_epoch_read(&g_root_view_epochs, ALIGN_DOWN(address, MEM_PAGE_SIZE));
+        u64 bit = 1ull << index;
+        if ((self->state.root_va_valid_mask[g] & bit) && self->state.root_va_cache[g][index].va == address &&
+            self->state.root_va_cache[g][index].epoch == epoch &&
+            self->state.root_va_cache[g][index].kind == (u8)kind) {
+            if (t0) {
+                self->prof_ticks[CL_PROF_ROOT_ADDR] += prof_now_qpc() - t0;
+                self->prof_counts[CL_PROF_ROOT_ADDR]++;
+            }
+            return;
+        }
+        bool cacheable = false;
+        u64 a = root_address(self, address, reach, GPU_READ, &cacheable);
+        record_root_arg(self, graphics, index, kind, a);
+        if (a && cacheable &&
+            ((address >> ROOT_VIEW_EPOCH_SHIFT) == ((address + reach - 1) >> ROOT_VIEW_EPOCH_SHIFT))) {
+            self->state.root_va_cache[g][index] = {address, epoch, (u8)kind, {}};
+            self->state.root_va_valid_mask[g] |= bit;
+        }
+        if (t0) {
+            self->prof_ticks[CL_PROF_ROOT_ADDR] += prof_now_qpc() - t0;
+            self->prof_counts[CL_PROF_ROOT_ADDR]++;
+        }
+        return;
+    }
+    u64 a = root_address(self, address, reach, GPU_READ);
+    record_root_arg(self, graphics, index, kind, a);
     if (t0) {
         self->prof_ticks[CL_PROF_ROOT_ADDR] += prof_now_qpc() - t0;
         self->prof_counts[CL_PROF_ROOT_ADDR]++;
     }
+}
+
+static void WINAPI list_set_compute_root_cbv(ConsoleCommandList* self, UINT index, UINT64 address) {
+    set_root_va_read(self, false, index, address, ROOT_ARG_CBV, ROOT_CBV_REACH);
 }
 
 static void WINAPI list_set_graphics_root_cbv(ConsoleCommandList* self, UINT index, UINT64 address) {
-    u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
-    u64 a = root_address(self, address, ROOT_CBV_REACH, GPU_READ);
-    record_root_arg(self, true, index, ROOT_ARG_CBV, a);
-    if (t0) {
-        self->prof_ticks[CL_PROF_ROOT_ADDR] += prof_now_qpc() - t0;
-        self->prof_counts[CL_PROF_ROOT_ADDR]++;
-    }
+    set_root_va_read(self, true, index, address, ROOT_ARG_CBV, ROOT_CBV_REACH);
 }
 
 static void WINAPI list_set_compute_root_srv(ConsoleCommandList* self, UINT index, UINT64 address) {
-    u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
-    u64 a = root_address(self, address, ROOT_VIEW_REACH, GPU_READ);
-    record_root_arg(self, false, index, ROOT_ARG_SRV, a);
-    if (t0) {
-        self->prof_ticks[CL_PROF_ROOT_ADDR] += prof_now_qpc() - t0;
-        self->prof_counts[CL_PROF_ROOT_ADDR]++;
-    }
+    set_root_va_read(self, false, index, address, ROOT_ARG_SRV, ROOT_VIEW_REACH);
 }
 
 static void WINAPI list_set_graphics_root_srv(ConsoleCommandList* self, UINT index, UINT64 address) {
-    u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
-    u64 a = root_address(self, address, ROOT_VIEW_REACH, GPU_READ);
-    record_root_arg(self, true, index, ROOT_ARG_SRV, a);
-    if (t0) {
-        self->prof_ticks[CL_PROF_ROOT_ADDR] += prof_now_qpc() - t0;
-        self->prof_counts[CL_PROF_ROOT_ADDR]++;
-    }
+    set_root_va_read(self, true, index, address, ROOT_ARG_SRV, ROOT_VIEW_REACH);
 }
 
 static void WINAPI list_set_compute_root_uav(ConsoleCommandList* self, UINT index, UINT64 address) {
@@ -2036,19 +2091,39 @@ static void WINAPI list_ia_set_index_buffer(ConsoleCommandList* self, const D3D1
     u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
     ListState& s = self->state;
     if (!view) {
+        s.has_ib_console = false;
         if (s.has_index_buffer) {
             s.has_index_buffer = false;
             self->desktop->IASetIndexBuffer(nullptr);
         }
     } else {
+        u32 epoch = (view->BufferLocation && self->allocator)
+                        ? root_view_epoch_read(&g_root_view_epochs,
+                                               ALIGN_DOWN(view->BufferLocation, MEM_PAGE_SIZE))
+                        : 0;
+        if (s.has_ib_console && s.has_index_buffer && s.ib_console_va == view->BufferLocation &&
+            s.ib_console_size == view->SizeInBytes && s.ib_console_format == view->Format &&
+            s.ib_console_epoch == epoch) {
+            if (t0) {
+                self->prof_ticks[CL_PROF_ROOT_ADDR] += prof_now_qpc() - t0;
+                self->prof_counts[CL_PROF_ROOT_ADDR]++;
+            }
+            return;
+        }
         D3D12_INDEX_BUFFER_VIEW next = *view;
+        bool cacheable = false;
         next.BufferLocation =
-            list_translate_address(self, view->BufferLocation, view->SizeInBytes, GPU_READ);
+            list_translate_address(self, view->BufferLocation, view->SizeInBytes, GPU_READ, &cacheable);
         if (!s.has_index_buffer || !index_view_equal(s.index_buffer, next)) {
             s.has_index_buffer = true;
             s.index_buffer = next;
             self->desktop->IASetIndexBuffer(&s.index_buffer);
         }
+        s.has_ib_console = cacheable;
+        s.ib_console_va = view->BufferLocation;
+        s.ib_console_size = view->SizeInBytes;
+        s.ib_console_format = view->Format;
+        s.ib_console_epoch = epoch;
     }
     if (t0) {
         self->prof_ticks[CL_PROF_ROOT_ADDR] += prof_now_qpc() - t0;
@@ -2066,6 +2141,7 @@ static void WINAPI list_ia_set_vertex_buffers(ConsoleCommandList* self, UINT sta
         count = ARRAY_COUNT(s.vertex_buffers) - start;
     if (!views) {
         u32 mask = (count == 32 ? ~0u : ((1u << count) - 1u)) << start;
+        s.vb_console_mask &= ~mask;
         if (s.vertex_buffer_mask & mask) {
             for (UINT i = 0; i < count; i++) {
                 s.vertex_buffers[start + i] = {};
@@ -2076,16 +2152,34 @@ static void WINAPI list_ia_set_vertex_buffers(ConsoleCommandList* self, UINT sta
     } else {
         UINT first_dirty = count, last_dirty = 0;
         for (UINT i = 0; i < count; i++) {
-            D3D12_VERTEX_BUFFER_VIEW next = views[i];
-            next.BufferLocation = list_translate_address(self, next.BufferLocation, next.SizeInBytes, GPU_READ);
+            const D3D12_VERTEX_BUFFER_VIEW& raw = views[i];
             u32 slot = start + i;
             u32 bit = 1u << slot;
+            u32 epoch = (raw.BufferLocation && self->allocator)
+                            ? root_view_epoch_read(&g_root_view_epochs,
+                                                   ALIGN_DOWN(raw.BufferLocation, MEM_PAGE_SIZE))
+                            : 0;
+            if ((s.vb_console_mask & bit) && (s.vertex_buffer_mask & bit) &&
+                s.vb_console[slot].va == raw.BufferLocation &&
+                s.vb_console[slot].size == raw.SizeInBytes &&
+                s.vb_console[slot].stride == raw.StrideInBytes && s.vb_console[slot].epoch == epoch)
+                continue;
+            D3D12_VERTEX_BUFFER_VIEW next = raw;
+            bool cacheable = false;
+            next.BufferLocation =
+                list_translate_address(self, next.BufferLocation, next.SizeInBytes, GPU_READ, &cacheable);
             if (!(s.vertex_buffer_mask & bit) || !vertex_view_equal(s.vertex_buffers[slot], next)) {
                 s.vertex_buffers[slot] = next;
                 s.vertex_buffer_mask |= bit;
                 if (i < first_dirty)
                     first_dirty = i;
                 last_dirty = i;
+            }
+            if (cacheable) {
+                s.vb_console[slot] = {raw.BufferLocation, raw.SizeInBytes, raw.StrideInBytes, epoch};
+                s.vb_console_mask |= bit;
+            } else {
+                s.vb_console_mask &= ~bit;
             }
         }
         if (first_dirty < count)
@@ -2168,6 +2262,10 @@ void WINAPI list_om_set_render_targets(ConsoleCommandList* self, UINT count,
     // Console descriptors are 1:1 with desktop ones, so a range stays a range; each target is
     // kept on its own for reapplying.
     D3D12_CPU_DESCRIPTOR_HANDLE next_rtvs[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT];
+    PipelineOutputs next_outputs;
+    memset(&next_outputs, 0, sizeof(next_outputs));
+    next_outputs.render_target_count = (u8)count;
+    next_outputs.sample_count = 1;
     if (count && single_range) {
         DescriptorSlot slot;
         if (!console_descriptor_slots(targets[0].ptr, count, &slot)) {
@@ -2177,43 +2275,53 @@ void WINAPI list_om_set_render_targets(ConsoleCommandList* self, UINT count,
             }
             return;
         }
-        for (UINT i = 0; i < count; i++)
+        u32 console_stride = console_descriptor_size(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+        for (UINT i = 0; i < count; i++) {
             next_rtvs[i].ptr = slot.cpu.ptr + i * slot.desktop_stride;
+            DescriptorSlot ith = slot;
+            ith.console = (u8*)slot.console + (usize)i * console_stride;
+            TargetViewInfo info;
+            if (view_target_info_from_slot(ith, &info)) {
+                if (info.target)
+                    target_tiles_touch_id(info.target);
+                next_outputs.render_target_formats[i] = (u8)info.format;
+                next_outputs.sample_count = (u8)info.samples;
+            }
+        }
     } else {
-        for (UINT i = 0; i < count; i++)
-            if (!list_cpu_descriptor(targets[i].ptr, 1, &next_rtvs[i])) {
+        for (UINT i = 0; i < count; i++) {
+            DescriptorSlot slot;
+            if (!console_descriptor_slots(targets[i].ptr, 1, &slot)) {
                 if (t0) {
                     self->prof_ticks[CL_PROF_OTHER_CMD] += prof_now_qpc() - t0;
                     self->prof_counts[CL_PROF_OTHER_CMD]++;
                 }
                 return;
             }
-    }
-    D3D12_CPU_DESCRIPTOR_HANDLE next_depth = {};
-    bool next_has_depth = depth && list_cpu_descriptor(depth->ptr, 1, &next_depth);
-    // Output formats for the desktop pipelines draws need, and the target textures draws write (noted
-    // with the next draw).
-    PipelineOutputs next_outputs;
-    memset(&next_outputs, 0, sizeof(next_outputs));
-    next_outputs.render_target_count = (u8)count;
-    next_outputs.sample_count = 1;
-    for (UINT i = 0; i < count; i++) {
-        u64 handle = single_range ? targets[0].ptr + i * CONSOLE_DESCRIPTOR_SIZE_RTV : targets[i].ptr;
-        TargetViewInfo info;
-        if (view_target_info(handle, &info)) {
-            if (info.target)
-                target_tiles_touch_id(info.target);
-            next_outputs.render_target_formats[i] = (u8)info.format;
-            next_outputs.sample_count = (u8)info.samples;
+            next_rtvs[i] = slot.cpu;
+            TargetViewInfo info;
+            if (view_target_info_from_slot(slot, &info)) {
+                if (info.target)
+                    target_tiles_touch_id(info.target);
+                next_outputs.render_target_formats[i] = (u8)info.format;
+                next_outputs.sample_count = (u8)info.samples;
+            }
         }
     }
-    if (next_has_depth) {
-        TargetViewInfo info;
-        if (view_target_info(depth->ptr, &info)) {
-            if (info.target)
-                target_tiles_touch_id(info.target);
-            next_outputs.depth_format = (u8)info.format;
-            next_outputs.sample_count = (u8)info.samples;
+    D3D12_CPU_DESCRIPTOR_HANDLE next_depth = {};
+    bool next_has_depth = false;
+    if (depth) {
+        DescriptorSlot dslot;
+        if (console_descriptor_slots(depth->ptr, 1, &dslot)) {
+            next_depth = dslot.cpu;
+            next_has_depth = true;
+            TargetViewInfo info;
+            if (view_target_info_from_slot(dslot, &info)) {
+                if (info.target)
+                    target_tiles_touch_id(info.target);
+                next_outputs.depth_format = (u8)info.format;
+                next_outputs.sample_count = (u8)info.samples;
+            }
         }
     }
     bool outputs_same = s.has_targets && memcmp(&s.outputs, &next_outputs, sizeof(PipelineOutputs)) == 0;
@@ -2261,12 +2369,12 @@ static void WINAPI list_begin_render_pass(ConsoleCommandList* self, UINT count,
     self->state.in_render_pass = true;
     bool resolves = false;
     for (UINT i = 0; i < count; i++) {
-        D3D12_CPU_DESCRIPTOR_HANDLE d;
+        DescriptorSlot slot;
         if (targets[i].BeginningAccess.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR &&
-            list_cpu_descriptor(targets[i].cpuDescriptor.ptr, 1, &d)) {
-            view_target_touch(targets[i].cpuDescriptor.ptr);
-            self->desktop->ClearRenderTargetView(d, targets[i].BeginningAccess.Clear.ClearValue.Color, 0,
-                                                 nullptr);
+            console_descriptor_slots(targets[i].cpuDescriptor.ptr, 1, &slot)) {
+            view_target_touch_slot(slot);
+            self->desktop->ClearRenderTargetView(slot.cpu, targets[i].BeginningAccess.Clear.ClearValue.Color,
+                                                 0, nullptr);
         }
         resolves |= targets[i].EndingAccess.Type == D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_RESOLVE;
     }
@@ -2276,11 +2384,12 @@ static void WINAPI list_begin_render_pass(ConsoleCommandList* self, UINT count,
             clear |= D3D12_CLEAR_FLAG_DEPTH;
         if (depth->StencilBeginningAccess.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR)
             clear |= D3D12_CLEAR_FLAG_STENCIL;
-        D3D12_CPU_DESCRIPTOR_HANDLE d;
-        if (clear && list_cpu_descriptor(depth->cpuDescriptor.ptr, 1, &d)) {
-            view_target_touch(depth->cpuDescriptor.ptr);
+        DescriptorSlot slot;
+        if (clear && console_descriptor_slots(depth->cpuDescriptor.ptr, 1, &slot)) {
+            view_target_touch_slot(slot);
             self->desktop->ClearDepthStencilView(
-                d, (D3D12_CLEAR_FLAGS)clear, depth->DepthBeginningAccess.Clear.ClearValue.DepthStencil.Depth,
+                slot.cpu, (D3D12_CLEAR_FLAGS)clear,
+                depth->DepthBeginningAccess.Clear.ClearValue.DepthStencil.Depth,
                 depth->StencilBeginningAccess.Clear.ClearValue.DepthStencil.Stencil, 0, nullptr);
         }
         resolves |= depth->DepthEndingAccess.Type == D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_RESOLVE ||

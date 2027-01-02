@@ -1,6 +1,7 @@
 #include "gpu/address_directory.h"
 #include "gpu/pix_events.h"
 
+#include <intrin.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -87,6 +88,8 @@ static struct {
     SRWLOCK lock;
     ID3D12Resource* directory;
     ID3D12Resource* misses;
+    u64 directory_va;
+    u64 misses_va;
     ID3D12Resource* misses_zeros; // what clears the miss record
     ID3D12Resource* readback;
     u32* copies;                      // the readback's slots, mapped
@@ -209,11 +212,13 @@ void gpu_directory_init() {
     g_dir.header_dirty = true;
     g_dir.bottom_dirty = ~0ull >> (64 - BOTTOM_CHUNKS); // the buffer starts out undefined
     g_dir.pending = true;
+    g_dir.directory_va = directory->GetGPUVirtualAddress();
+    g_dir.misses_va = g_dir.misses->GetGPUVirtualAddress();
     g_dir.directory = directory; // published last
 }
 
 u64 gpu_directory_address() {
-    return g_dir.directory ? g_dir.directory->GetGPUVirtualAddress() : 0;
+    return g_dir.directory ? g_dir.directory_va : 0;
 }
 
 ID3D12Resource* gpu_directory_misses_buffer() {
@@ -221,7 +226,7 @@ ID3D12Resource* gpu_directory_misses_buffer() {
 }
 
 u64 gpu_directory_misses_address() {
-    return g_dir.directory ? g_dir.misses->GetGPUVirtualAddress() : 0;
+    return g_dir.directory ? g_dir.misses_va : 0;
 }
 
 // Writes view `slot` into heap `heap`. Directory lock held.
@@ -616,11 +621,13 @@ bool gpu_directory_record(ID3D12GraphicsCommandList* list, GpuRing* staging) {
         return false;
     AcquireSRWLockExclusive(&g_dir.lock);
     u64 bytes = g_dir.header_dirty ? SHADER_DIRECTORY_BLOCKS_OFFSET : 0;
-    for (u32 b = 1; b < g_dir.block_count; b++)
-        for (u32 c = 0; c < BLOCK_CHUNKS; c++)
-            bytes += (g_dir.dirty[b] >> c & 1) ? CHUNK_ENTRIES * 4 : 0;
-    for (u32 c = 0; c < BOTTOM_CHUNKS; c++)
-        bytes += (g_dir.bottom_dirty >> c & 1) ? BOTTOM_CHUNK_DWORDS * 4 : 0;
+    for (u32 b = 1; b < g_dir.block_count; b++) {
+        u32 dm = g_dir.dirty[b];
+        if (dm)
+            bytes += (u64)__popcnt(dm) * (CHUNK_ENTRIES * 4);
+    }
+    if (g_dir.bottom_dirty)
+        bytes += (u64)__popcnt64(g_dir.bottom_dirty) * (BOTTOM_CHUNK_DWORDS * 4);
     u64 at = 0;
     bool recorded = bytes && gpu_ring_alloc(staging, bytes, 256, &at);
     if (recorded) {
@@ -642,9 +649,13 @@ bool gpu_directory_record(ID3D12GraphicsCommandList* list, GpuRing* staging) {
             at += SHADER_DIRECTORY_BLOCKS_OFFSET;
         }
         for (u32 b = 1; b < g_dir.block_count; b++) {
-            for (u32 c = 0; c < BLOCK_CHUNKS; c++) {
-                if (!(g_dir.dirty[b] >> c & 1))
-                    continue;
+            u32 dm = g_dir.dirty[b];
+            if (!dm)
+                continue;
+            while (dm) {
+                unsigned long c = 0;
+                _BitScanForward(&c, dm);
+                dm &= dm - 1;
                 memcpy(staging->mapped + at, &g_dir.blocks[b][c * CHUNK_ENTRIES], CHUNK_ENTRIES * 4);
                 list->CopyBufferRegion(g_dir.directory,
                                        SHADER_DIRECTORY_BLOCKS_OFFSET +
@@ -654,9 +665,11 @@ bool gpu_directory_record(ID3D12GraphicsCommandList* list, GpuRing* staging) {
             }
             g_dir.dirty[b] = 0;
         }
-        for (u32 c = 0; c < BOTTOM_CHUNKS; c++) {
-            if (!(g_dir.bottom_dirty >> c & 1))
-                continue;
+        u64 bdm = g_dir.bottom_dirty;
+        while (bdm) {
+            unsigned long c = 0;
+            _BitScanForward64(&c, bdm);
+            bdm &= bdm - 1;
             memcpy(staging->mapped + at, &g_dir.bottom[c * BOTTOM_CHUNK_DWORDS], BOTTOM_CHUNK_DWORDS * 4);
             list->CopyBufferRegion(g_dir.directory, BOTTOM_OFFSET + (u64)c * BOTTOM_CHUNK_DWORDS * 4,
                                    staging->buffer, at, BOTTOM_CHUNK_DWORDS * 4);

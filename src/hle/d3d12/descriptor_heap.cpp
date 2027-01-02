@@ -10,6 +10,7 @@
 
 #include "common/log.h"
 #include "common/profile.h"
+#include "common/thread_slot.h"
 #include "core/memory.h"
 #include "gpu/address_directory.h"
 #include "gpu/formats.h"
@@ -91,27 +92,38 @@ static struct {
 struct alignas(64) HeapSnapReaderSlot {
     volatile long tid;   // 0: unclaimed, else GetCurrentThreadId()
     volatile long depth; // > 0 while owning thread reads g_heaps_snap
-    u64 last_seq;        // ABA-safe HeapSnapshot::seq for 1-entry MRU heap cache
-    u64 last_base;
-    u64 last_end;
-    ConsoleDescriptorHeap* last_heap;
+    u64 last_seq;        // ABA-safe HeapSnapshot::seq for 4-entry MRU heap cache
+    u32 mru_next;
+    struct {
+        u64 base;
+        u64 end;
+        ConsoleDescriptorHeap* heap;
+    } mru[4];
 };
 alignas(64) static const HeapSnapshot* volatile g_heaps_snap = nullptr;
 static HeapSnapReaderSlot g_heaps_snap_readers[HEAP_SNAP_READER_SLOTS];
 alignas(64) static volatile long g_heaps_snap_overflow = 0;
+static ThreadSlot g_heap_snap_slot;
 
 static inline u32 heap_snap_slot_for_thread() {
+    uptr cached = g_heap_snap_slot.get();
+    if (cached)
+        return (u32)(cached - 1);
     long tid = (long)GetCurrentThreadId();
     u32 start = ((u32)tid * 0x9E3779B1u) >> 24;
     for (u32 n = 0; n < HEAP_SNAP_READER_SLOTS; n++) {
         u32 idx = (start + n) & (HEAP_SNAP_READER_SLOTS - 1);
         long cur = g_heaps_snap_readers[idx].tid;
-        if (cur == tid)
+        if (cur == tid) {
+            g_heap_snap_slot.set((uptr)(idx + 1));
             return idx;
+        }
         if (cur == 0) {
             long prev = InterlockedCompareExchange(&g_heaps_snap_readers[idx].tid, tid, 0);
-            if (prev == 0 || prev == tid)
+            if (prev == 0 || prev == tid) {
+                g_heap_snap_slot.set((uptr)(idx + 1));
                 return idx;
+            }
         }
     }
     return HEAP_SNAP_OVERFLOW;
@@ -1101,17 +1113,24 @@ ConsoleDescriptorHeap* console_descriptor_heap(u64 handle) {
     if (snap) {
         if (rslot != HEAP_SNAP_OVERFLOW) {
             HeapSnapReaderSlot& s = g_heaps_snap_readers[rslot];
-            if (s.last_seq == snap->seq && handle >= s.last_base && handle < s.last_end) {
-                heap = s.last_heap;
-                heap_snap_leave(rslot);
-                return heap;
+            if (s.last_seq == snap->seq) {
+                for (u32 k = 0; k < 4; k++) {
+                    if (handle >= s.mru[k].base && handle < s.mru[k].end) {
+                        heap = s.mru[k].heap;
+                        heap_snap_leave(rslot);
+                        return heap;
+                    }
+                }
+            } else {
+                memset(s.mru, 0, sizeof(s.mru));
+                s.last_seq = snap->seq;
+                s.mru_next = 0;
             }
             const HeapEntry* e = snapshot_entry_holding(snap, handle);
             if (e) {
-                s.last_seq = snap->seq;
-                s.last_base = e->base;
-                s.last_end = e->end;
-                s.last_heap = e->heap;
+                u32 w = s.mru_next & 3u;
+                s.mru[w] = {e->base, e->end, e->heap};
+                s.mru_next = (w + 1u) & 3u;
                 heap = e->heap;
             }
         } else {
@@ -4699,6 +4718,7 @@ static const ConsoleEntry k_descriptor_heap_impl[] = {
 };
 
 void console_descriptor_heap_init() {
+    g_heap_snap_slot.init();
     console_mirror_ahead_init();
     g_descriptor_heap_table = console_build_table(
         "ID3D12DescriptorHeap", k_descriptor_heap_entries, ARRAY_COUNT(k_descriptor_heap_entries),

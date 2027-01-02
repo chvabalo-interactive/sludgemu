@@ -1086,14 +1086,112 @@ static void test_eager_gpu_va() {
     CHECK(pt_eager_gpu_va(tile, unmapped, 2) == 0);
 }
 
+static void test_pt_pin_cache_interior_pages() {
+    PtPinSpan spans[2] = {
+        {0x10000000ull, 16ull * PT_PAGE_SIZE}, // 1 MiB span
+        {0x20000000ull, 4ull * PT_PAGE_SIZE},
+    };
+    u32 hash[PT_PIN_HASH_SLOTS] = {};
+    pt_pin_cache_insert_span(hash, spans[0].base, spans[0].bytes, 1);
+    pt_pin_cache_insert_span(hash, spans[1].base, spans[1].bytes, 2);
+    // Every interior 64 KiB page of span 0 must hit in O(1) without falling back.
+    for (u32 p = 0; p < 16; p++)
+        CHECK(pt_pin_cache_contains(spans, 2, hash, spans[0].base + (u64)p * PT_PAGE_SIZE, 64));
+    // Straddling across the end of span 0 must miss.
+    CHECK(!pt_pin_cache_contains(spans, 2, hash, spans[0].base + 15ull * PT_PAGE_SIZE, PT_PAGE_SIZE * 2));
+    // Page just outside span 0 must miss.
+    CHECK(!pt_pin_cache_contains(spans, 2, hash, spans[0].base + 16ull * PT_PAGE_SIZE, 64));
+    // Span 1 interior pages hit.
+    for (u32 p = 0; p < 4; p++)
+        CHECK(pt_pin_cache_contains(spans, 2, hash, spans[1].base + (u64)p * PT_PAGE_SIZE, 4096));
+}
+
+static void test_page_diff_avx2_parity() {
+    u32* a = (u32*)calloc(PT_PAGE_SIZE / 4, 4);
+    u32* b = (u32*)calloc(PT_PAGE_SIZE / 4, 4);
+    CHECK(a && b);
+    if (!a || !b) {
+        free(a);
+        free(b);
+        return;
+    }
+    const u32 n = PT_PAGE_SIZE / 4;
+    // Reference scalar run collector.
+    auto check_case = [&](u16 mask) {
+        PageRun got[PT_PAGE_MAX_RUNS], ref[PT_PAGE_MAX_RUNS];
+        u32 ng = mask == 0xFFFFu ? page_diff(a, b, got) : page_diff_masked(a, b, mask, got);
+        u32 nr = 0;
+        bool overflow = false;
+        for (u32 sub = 0; sub < 16; sub++) {
+            if (!(mask & (1u << sub)))
+                continue;
+            u32 start = sub * (n / 16), end = start + (n / 16);
+            u32 i = start;
+            while (i < end) {
+                while (i < end && a[i] == b[i])
+                    i++;
+                if (i >= end)
+                    break;
+                u32 rs = i;
+                while (i < end && a[i] != b[i])
+                    i++;
+                if (nr && ref[nr - 1].first + ref[nr - 1].count == rs) {
+                    ref[nr - 1].count += i - rs;
+                } else if (nr < PT_PAGE_MAX_RUNS) {
+                    ref[nr++] = {rs, i - rs};
+                } else {
+                    overflow = true;
+                    break;
+                }
+            }
+            if (overflow)
+                break;
+        }
+        if (overflow) {
+            CHECK(ng == 1 && got[0].first == 0 && got[0].count == n);
+        } else {
+            CHECK(ng == nr);
+            for (u32 k = 0; k < ng && k < nr; k++)
+                CHECK(got[k].first == ref[k].first && got[k].count == ref[k].count);
+        }
+    };
+    // 1. Clean page.
+    check_case(0xFFFFu);
+    check_case(0x0F0Fu);
+    // 2. Single dirty dword at sub-page edges and middle (including 32-byte AVX2 lane edges).
+    static const u32 k_edges[] = {0u, 7u, 8u, 15u, 16u, 1023u, 1024u, 8191u, 16383u};
+    for (u32 k = 0; k < ARRAY_COUNT(k_edges); k++) {
+        u32 idx = k_edges[k];
+        b[idx] = 0x12345678u;
+        check_case(0xFFFFu);
+        check_case((u16)(1u << (idx / (n / 16))));
+        check_case(0x5555u);
+        b[idx] = 0;
+    }
+    // 3. Alternating 50% dirty (exercises overflow path & exact run merging).
+    for (u32 i = 0; i < n; i += 2)
+        b[i] = i + 1;
+    check_case(0xFFFFu);
+    check_case(0x0003u);
+    // 4. All dirty.
+    for (u32 i = 0; i < n; i++)
+        b[i] = 0xDEADBEEFu ^ i;
+    check_case(0xFFFFu);
+    check_case(0xA5A5u);
+    free(a);
+    free(b);
+}
+
 void test_page_entries() {
     test_copyback_source();
     test_handoff_gate();
     test_page_diff();
+    test_page_diff_avx2_parity();
     test_entry_encoding();
     test_route_pin_and_clear_to_zero();
     test_view_ref_walk_and_same_span();
     test_pt_pin_cache_and_segment_bounds();
+    test_pt_pin_cache_interior_pages();
     test_pt_pin_batch();
     test_pt_subpage_mask_4k();
     test_mask_runs();

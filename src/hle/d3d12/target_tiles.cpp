@@ -121,13 +121,58 @@ struct TileOwner {
 };
 static TileOwner s_owners[GPU_TILE_MAX_HEAPS * GPU_TILE_HEAP_TILES];
 
-// Lock-free fast-path bitsets of activated and SRV-checked target IDs.
-#define ACTIVE_ID_BITS 16384u
-static volatile long g_active_ids[ACTIVE_ID_BITS / 32];
-static volatile long g_srv_checked_ids[ACTIVE_ID_BITS / 32];
-// The single bit naming `id` in its bitset word.
-static long active_id_bit(u32 id) {
-    return (long)(1u << (id % 32));
+// Two-level lock-free bitsets of activated and SRV-checked target IDs (256 * 16,384 = 4M IDs).
+// Chunk 0 is static; higher chunks are lazily allocated on first set via CAS (never freed).
+#define ACTIVE_ID_CHUNK_BITS   16384u
+#define ACTIVE_ID_CHUNK_WORDS  (ACTIVE_ID_CHUNK_BITS / 32u)
+#define ACTIVE_ID_CHUNKS       256u
+#define ACTIVE_ID_MAX          (ACTIVE_ID_CHUNK_BITS * ACTIVE_ID_CHUNKS)
+static volatile long g_active_chunk0[ACTIVE_ID_CHUNK_WORDS];
+static volatile long g_srv_checked_chunk0[ACTIVE_ID_CHUNK_WORDS];
+static volatile long* volatile g_active_chunks[ACTIVE_ID_CHUNKS] = {g_active_chunk0};
+static volatile long* volatile g_srv_checked_chunks[ACTIVE_ID_CHUNKS] = {g_srv_checked_chunk0};
+
+static inline long active_id_bit(u32 id) {
+    return (long)(1u << (id & 31u));
+}
+
+static volatile long* id_bitset_get_or_alloc(volatile long* volatile* chunks, u32 id) {
+    if (id >= ACTIVE_ID_MAX)
+        return nullptr;
+    u32 c = id / ACTIVE_ID_CHUNK_BITS;
+    volatile long* p = chunks[c];
+    if (p)
+        return p;
+    volatile long* fresh = (volatile long*)calloc(ACTIVE_ID_CHUNK_WORDS, sizeof(long));
+    if (!fresh)
+        return nullptr;
+    void* prev = InterlockedCompareExchangePointer((void* volatile*)&chunks[c], (void*)fresh, nullptr);
+    if (prev) {
+        free((void*)fresh);
+        return (volatile long*)prev;
+    }
+    return fresh;
+}
+
+static inline bool id_bitset_test(volatile long* volatile* chunks, u32 id) {
+    if (id >= ACTIVE_ID_MAX)
+        return false;
+    volatile long* p = chunks[id / ACTIVE_ID_CHUNK_BITS];
+    return p && (p[(id & (ACTIVE_ID_CHUNK_BITS - 1u)) >> 5] & active_id_bit(id)) != 0;
+}
+
+static inline void id_bitset_set(volatile long* volatile* chunks, u32 id) {
+    volatile long* p = id_bitset_get_or_alloc(chunks, id);
+    if (p)
+        InterlockedOr(&p[(id & (ACTIVE_ID_CHUNK_BITS - 1u)) >> 5], active_id_bit(id));
+}
+
+static inline void id_bitset_clear(volatile long* volatile* chunks, u32 id) {
+    if (id >= ACTIVE_ID_MAX)
+        return;
+    volatile long* p = chunks[id / ACTIVE_ID_CHUNK_BITS];
+    if (p)
+        InterlockedAnd(&p[(id & (ACTIVE_ID_CHUNK_BITS - 1u)) >> 5], ~active_id_bit(id));
 }
 
 // --- tiles -------------------------------------------------------------------------------------------
@@ -725,8 +770,7 @@ static void activate_one_locked(TargetTexture* t) {
     // id bitset must already be guaranteed a later target_tiles_submit resolves this texture (it
     // reads the stale count without the lock first). Interlocked ops are not reordered.
     InterlockedExchange(&t->active, 1);
-    if (ACTIVE_ID_BITS > t->id)
-        InterlockedOr(&g_active_ids[t->id / 32], active_id_bit(t->id));
+    id_bitset_set(g_active_chunks, t->id);
 }
 
 static void activate_locked(TargetTexture* t) {
@@ -830,7 +874,7 @@ static TargetTexture* find_live(u32 id);
 void target_tiles_touch_id(u32 id) {
     if (!id)
         return;
-    if (id < ACTIVE_ID_BITS && (g_active_ids[id / 32] & active_id_bit(id)))
+    if (id_bitset_test(g_active_chunks, id))
         return;
     AcquireSRWLockExclusive(&g_targets.lock);
     TargetTexture* t = find_live(id);
@@ -842,7 +886,7 @@ void target_tiles_touch_id(u32 id) {
 void target_tiles_touch_srv_id(u32 id) {
     if (!id)
         return;
-    if (id < ACTIVE_ID_BITS && ((g_active_ids[id / 32] | g_srv_checked_ids[id / 32]) & active_id_bit(id)))
+    if (id_bitset_test(g_active_chunks, id) || id_bitset_test(g_srv_checked_chunks, id))
         return;
     AcquireSRWLockExclusive(&g_targets.lock);
     TargetTexture* t = find_live(id);
@@ -853,8 +897,7 @@ void target_tiles_touch_srv_id(u32 id) {
             // Publish `srv_checked` before the lock-free id bit (InterlockedOr is a full barrier)
             // so any later on_mapping_changed sees srv_checked and re-checks newly mapped frames.
             t->srv_checked = true;
-            if (ACTIVE_ID_BITS > t->id)
-                InterlockedOr(&g_srv_checked_ids[t->id / 32], active_id_bit(t->id));
+            id_bitset_set(g_srv_checked_chunks, t->id);
         }
     }
     ReleaseSRWLockExclusive(&g_targets.lock);
@@ -885,11 +928,8 @@ static void remove_texture(TargetTexture* t) {
     }
     if (t->active)
         g_targets.active_count--;
-    if (ACTIVE_ID_BITS > t->id) {
-        long mask = ~active_id_bit(t->id);
-        InterlockedAnd(&g_active_ids[t->id / 32], mask);
-        InterlockedAnd(&g_srv_checked_ids[t->id / 32], mask);
-    }
+    id_bitset_clear(g_active_chunks, t->id);
+    id_bitset_clear(g_srv_checked_chunks, t->id);
     if (t->stale) {
         t->stale = false;
         InterlockedDecrement(&g_targets.stale);

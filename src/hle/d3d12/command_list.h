@@ -29,14 +29,16 @@ bool list_cpu_descriptor(u64 handle, u32 count, D3D12_CPU_DESCRIPTOR_HANDLE* out
 
 // Translates a title GPU address range to a desktop GPU virtual address using the list's window span cache,
 // for views the desktop bounds to exactly that range (index and vertex buffers).
-u64 list_translate_address(ConsoleCommandList* list, u64 address, u64 size, GpuAccess access);
+u64 list_translate_address(ConsoleCommandList* list, u64 address, u64 size, GpuAccess access,
+                           bool* out_cacheable = nullptr);
 
 // Translates [address, address + size) for a command list recording, acquiring an allocator-owned
 // page-table pin when served by page tables (falling back to sticky route_pin only without an allocator).
 // `bounded`: the desktop work recorded with the result reaches that range and nothing more of its pages
 // (see gpu_translate).
 bool list_translate_gpu(ConsoleCommandList* self, u64 address, u64 size, GpuAccess access, GpuAddress* out,
-                        bool escape_window, bool reads_window = false, bool bounded = false);
+                        bool escape_window, bool reads_window = false, bool bounded = false,
+                        bool* out_was_pt = nullptr);
 bool list_translate_gpu_address(ConsoleCommandList* self, u64 address, u64 size, GpuAccess access,
                                 u64* desktop_address, bool bounded = false);
 

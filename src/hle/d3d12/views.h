@@ -14,9 +14,11 @@ struct TargetViewInfo {
     u32 target;
 };
 bool view_target_info(u64 console_handle, TargetViewInfo* out);
+bool view_target_info_from_slot(const DescriptorSlot& slot, TargetViewInfo* out);
 // Before a clear of the render target or depth view in a console slot: its target texture is in use
 // (target_tiles_touch).
 void view_target_touch(u64 console_handle);
+void view_target_touch_slot(const DescriptorSlot& slot);
 // Records a clear of all of `desktop`, the texture of `r`, to zero. It is in the render target layout.
 void record_zero_target(ConsoleCommandList* list, const ConsoleResource* r, ID3D12Resource* desktop);
 

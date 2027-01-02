@@ -190,6 +190,8 @@ static bool prepare(ConsoleCommandList* self, bool graphics, bool mesh = false) 
     s.resolved_signature[g] = signature;
     if (graphics)
         s.resolved_quad_mask = outputs.quad_mask != 0;
+    s.resolved_writes_memory[g] =
+        console_pipeline_writes_memory(s.pipeline, graphics && outputs.quad_mask != 0);
     return bind_pipeline(self, graphics, desktop, signature);
 }
 
@@ -230,6 +232,7 @@ static DispatchPrepared prepare_dispatch(ConsoleCommandList* self, DeferredDispa
         s.resolved_pipeline[1] = s.pipeline;
         s.resolved_desktop[1] = r.desktop;
         s.resolved_signature[1] = r.signature;
+        s.resolved_writes_memory[1] = console_pipeline_writes_memory(s.pipeline, false);
         return bind_pipeline(self, false, r.desktop, r.signature) ? DISPATCH_NOW : DISPATCH_SKIPPED;
     }
     if (a == PIPELINE_BUILDING) {
@@ -293,8 +296,7 @@ static void WINAPI list_draw_instanced(ConsoleCommandList* self, UINT vertices, 
         PIX_PASS("Draw");
         u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
         self->desktop->DrawInstanced(vertices, instances, first_vertex, first_instance);
-        if (console_pipeline_writes_memory(self->state.pipeline, self->state.resolved_quad_mask) ||
-            self->state.stream_output_mask)
+        if (self->state.resolved_writes_memory[0] || self->state.stream_output_mask)
             list_mark_eager_dirty(self);
         if (t0) {
             self->prof_ticks[CL_PROF_DRAW_CALL] += prof_now_qpc() - t0;
@@ -310,8 +312,7 @@ static void WINAPI list_draw_indexed_instanced(ConsoleCommandList* self, UINT in
         PIX_PASS("Draw indexed");
         u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
         self->desktop->DrawIndexedInstanced(indices, instances, first_index, base_vertex, first_instance);
-        if (console_pipeline_writes_memory(self->state.pipeline, self->state.resolved_quad_mask) ||
-            self->state.stream_output_mask)
+        if (self->state.resolved_writes_memory[0] || self->state.stream_output_mask)
             list_mark_eager_dirty(self);
         if (t0) {
             self->prof_ticks[CL_PROF_DRAW_CALL] += prof_now_qpc() - t0;
@@ -335,14 +336,14 @@ static void WINAPI list_draw_indexed_x(ConsoleCommandList* self, UINT64 index_bu
         self->state.index_buffer.Format != view.Format) {
         self->desktop->IASetIndexBuffer(&view);
         self->state.has_index_buffer = true;
+        self->state.has_ib_console = false;
         self->state.index_buffer = view;
     }
     emit_pipeline_marker(self, self->desktop, "GFXX", self->state.pipeline, indices, 1, 0, false);
     PIX_PASS("Draw indexed X");
     u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
     self->desktop->DrawIndexedInstanced(indices, 1, first_index, 0, 0);
-    if (console_pipeline_writes_memory(self->state.pipeline, self->state.resolved_quad_mask) ||
-        self->state.stream_output_mask)
+    if (self->state.resolved_writes_memory[0] || self->state.stream_output_mask)
         list_mark_eager_dirty(self);
     if (t0) {
         self->prof_ticks[CL_PROF_DRAW_CALL] += prof_now_qpc() - t0;
@@ -358,7 +359,7 @@ static void WINAPI list_dispatch(ConsoleCommandList* self, UINT x, UINT y, UINT 
         PIX_PASS("Compute");
         u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
         self->desktop->Dispatch(x, y, z);
-        if (console_pipeline_writes_memory(self->state.pipeline, false))
+        if (self->state.resolved_writes_memory[1])
             list_mark_eager_dirty(self);
         if (t0) {
             self->prof_ticks[CL_PROF_DRAW_CALL] += prof_now_qpc() - t0;
@@ -406,8 +407,7 @@ static void WINAPI list_dispatch_mesh(ConsoleCommandList* self, UINT x, UINT y, 
     u64 dt0 = prof_enabled() ? prof_now_qpc() : 0;
     if (x <= SHADER_MESH_GROUP_ROW) {
         l->DispatchMesh(x, 1, 1);
-        if (console_pipeline_writes_memory(self->state.pipeline, self->state.resolved_quad_mask) ||
-            self->state.stream_output_mask)
+        if (self->state.resolved_writes_memory[0] || self->state.stream_output_mask)
             list_mark_eager_dirty(self);
         if (dt0) {
             self->prof_ticks[CL_PROF_DRAW_CALL] += prof_now_qpc() - dt0;
@@ -430,8 +430,7 @@ static void WINAPI list_dispatch_mesh(ConsoleCommandList* self, UINT x, UINT y, 
         l->DispatchMesh(rest, 1, 1);
     }
     l->SetGraphicsRoot32BitConstant(0, 0, 0);
-    if (console_pipeline_writes_memory(self->state.pipeline, self->state.resolved_quad_mask) ||
-        self->state.stream_output_mask)
+    if (self->state.resolved_writes_memory[0] || self->state.stream_output_mask)
         list_mark_eager_dirty(self);
     if (dt0) {
         self->prof_ticks[CL_PROF_DRAW_CALL] += prof_now_qpc() - dt0;
@@ -560,10 +559,8 @@ static void WINAPI list_execute_indirect(ConsoleCommandList* self, void* signatu
             u64 dt0 = prof_enabled() ? prof_now_qpc() : 0;
             self->desktop->ExecuteIndirect(sig->desktop, max_count, args, args_off, count,
                                            count ? count_off : 0);
-            if (!graphics ? console_pipeline_writes_memory(self->state.pipeline, false)
-                          : (console_pipeline_writes_memory(self->state.pipeline,
-                                                            self->state.resolved_quad_mask) ||
-                             self->state.stream_output_mask))
+            if (!graphics ? self->state.resolved_writes_memory[1]
+                          : (self->state.resolved_writes_memory[0] || self->state.stream_output_mask))
                 list_mark_eager_dirty(self);
             if (dt0) {
                 self->prof_ticks[CL_PROF_DRAW_CALL] += prof_now_qpc() - dt0;
@@ -610,10 +607,8 @@ static void WINAPI list_execute_indirect(ConsoleCommandList* self, void* signatu
         PIX_PASS("Indirect");
         u64 dt0 = prof_enabled() ? prof_now_qpc() : 0;
         self->desktop->ExecuteIndirect(sig->desktop, max_count, args, args_off, count, count ? count_off : 0);
-        if (!graphics ? console_pipeline_writes_memory(self->state.pipeline, false)
-                      : (console_pipeline_writes_memory(self->state.pipeline,
-                                                        self->state.resolved_quad_mask) ||
-                         self->state.stream_output_mask))
+        if (!graphics ? self->state.resolved_writes_memory[1]
+                      : (self->state.resolved_writes_memory[0] || self->state.stream_output_mask))
             list_mark_eager_dirty(self);
         if (dt0) {
             self->prof_ticks[CL_PROF_DRAW_CALL] += prof_now_qpc() - dt0;
@@ -692,9 +687,8 @@ static void WINAPI list_execute_indirect(ConsoleCommandList* self, void* signatu
     u64 dt0 = prof_enabled() ? prof_now_qpc() : 0;
     self->desktop->ExecuteIndirect(sig->desktop, max_count, c.destination, c.offset, checked_count,
                                    count ? count_at : 0);
-    if (!graphics ? console_pipeline_writes_memory(self->state.pipeline, false)
-                  : (console_pipeline_writes_memory(self->state.pipeline, self->state.resolved_quad_mask) ||
-                     self->state.stream_output_mask))
+    if (!graphics ? self->state.resolved_writes_memory[1]
+                  : (self->state.resolved_writes_memory[0] || self->state.stream_output_mask))
         list_mark_eager_dirty(self);
     if (dt0) {
         self->prof_ticks[CL_PROF_DRAW_CALL] += prof_now_qpc() - dt0;
@@ -1138,20 +1132,20 @@ void WINAPI list_clear_depth_stencil_view(ConsoleCommandList* self, D3D12_CPU_DE
     D3D12_CLEAR_FLAGS desktop_flags = console_clear_flags((u32)flags);
     if (!desktop_flags)
         return;
-    D3D12_CPU_DESCRIPTOR_HANDLE d;
-    if (list_cpu_descriptor(view.ptr, 1, &d)) {
-        view_target_touch(view.ptr);
-        self->desktop->ClearDepthStencilView(d, desktop_flags, depth, stencil, count, rects);
+    DescriptorSlot slot;
+    if (console_descriptor_slots(view.ptr, 1, &slot)) {
+        view_target_touch_slot(slot);
+        self->desktop->ClearDepthStencilView(slot.cpu, desktop_flags, depth, stencil, count, rects);
     }
 }
 
 void WINAPI list_clear_render_target_view(ConsoleCommandList* self, D3D12_CPU_DESCRIPTOR_HANDLE view,
                                           const FLOAT color[4], UINT count, const D3D12_RECT* rects) {
     ClBucketScope prof_scope(self, CL_PROF_OTHER_CMD);
-    D3D12_CPU_DESCRIPTOR_HANDLE d;
-    if (list_cpu_descriptor(view.ptr, 1, &d)) {
-        view_target_touch(view.ptr);
-        self->desktop->ClearRenderTargetView(d, color, count, rects);
+    DescriptorSlot slot;
+    if (console_descriptor_slots(view.ptr, 1, &slot)) {
+        view_target_touch_slot(slot);
+        self->desktop->ClearRenderTargetView(slot.cpu, color, count, rects);
     }
 }
 

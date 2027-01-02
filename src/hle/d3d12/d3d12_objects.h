@@ -297,6 +297,7 @@ struct ListState {
     const ConsolePipelineState* resolved_pipeline[2]; // 0: graphics, 1: compute: cached ready desktop PSO
     ID3D12PipelineState* resolved_desktop[2];
     ID3D12RootSignature* resolved_signature[2];
+    bool resolved_writes_memory[2]; // cached console_pipeline_writes_memory for resolved_pipeline
     ConsolePipelineState* pipeline;          // set by the title (not referenced: the title keeps it alive)
     ID3D12PipelineState* bound;              // the desktop pipeline set on the desktop list
     ID3D12RootSignature* bound_signature[2]; // graphics, compute: set on the desktop list
@@ -304,8 +305,27 @@ struct ListState {
     D3D12_PRIMITIVE_TOPOLOGY topology;
     u32 vertex_buffer_mask;
     D3D12_VERTEX_BUFFER_VIEW vertex_buffers[D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT];
+    struct VbConsoleCache {
+        u64 va;
+        u32 size;
+        u32 stride;
+        u32 epoch;
+    } vb_console[D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT];
+    u32 vb_console_mask;
     bool has_index_buffer;
     D3D12_INDEX_BUFFER_VIEW index_buffer;
+    u64 ib_console_va;
+    u32 ib_console_size;
+    u32 ib_console_epoch;
+    DXGI_FORMAT ib_console_format;
+    bool has_ib_console;
+    struct RootVaCache {
+        u64 va;
+        u32 epoch;
+        u8 kind;
+        u8 pad[3];
+    } root_va_cache[2][ROOT_MAX_PARAMETERS];
+    u64 root_va_valid_mask[2];
     u32 viewport_count;
     D3D12_VIEWPORT viewports[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
     u32 scissor_count;

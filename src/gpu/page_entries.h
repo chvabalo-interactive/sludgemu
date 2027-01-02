@@ -259,9 +259,22 @@ inline bool pt_pin_cache_contains(const PtPinSpan* spans, u32 count, const u32 h
 
 inline void pt_pin_cache_insert(u32 hash[PT_PIN_HASH_SLOTS], u64 page_base, u32 one_based_idx) {
     u32 base_slot = pt_pin_hash_bucket(page_base) * PT_PIN_HASH_WAYS;
+    for (u32 w = 0; w < PT_PIN_HASH_WAYS; w++) {
+        if (hash[base_slot + w] == one_based_idx)
+            return;
+    }
     for (u32 w = PT_PIN_HASH_WAYS - 1; w > 0; w--)
         hash[base_slot + w] = hash[base_slot + w - 1];
     hash[base_slot] = one_based_idx;
+}
+
+inline void pt_pin_cache_insert_span(u32 hash[PT_PIN_HASH_SLOTS], u64 page_base, u64 page_bytes,
+                                     u32 one_based_idx) {
+    u64 pages = (page_bytes + PT_PAGE_SIZE - 1) >> PT_PAGE_SHIFT;
+    if (pages > 128u)
+        pages = 128u;
+    for (u64 p = 0; p < pages; p++)
+        pt_pin_cache_insert(hash, page_base + (p << PT_PAGE_SHIFT), one_based_idx);
 }
 
 // Canonicalizes a valid single-segment range [address, address + bytes) to its inclusive

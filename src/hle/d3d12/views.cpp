@@ -150,10 +150,8 @@ static void finish_target_write(const DescriptorSlot& slot, DXGI_FORMAT format, 
     console_descriptor_publish(slot, 1);
 }
 
-bool view_target_info(u64 console_handle, TargetViewInfo* out) {
-    DescriptorSlot slot;
-    if (!console_descriptor_slots(console_handle, 1, &slot) ||
-        (slot.type != D3D12_DESCRIPTOR_HEAP_TYPE_RTV && slot.type != D3D12_DESCRIPTOR_HEAP_TYPE_DSV))
+bool view_target_info_from_slot(const DescriptorSlot& slot, TargetViewInfo* out) {
+    if (slot.type != D3D12_DESCRIPTOR_HEAP_TYPE_RTV && slot.type != D3D12_DESCRIPTOR_HEAP_TYPE_DSV)
         return false;
     TargetMarker marker;
     memcpy(&marker, slot.console, sizeof(marker));
@@ -163,6 +161,19 @@ bool view_target_info(u64 console_handle, TargetViewInfo* out) {
     out->samples = marker.samples;
     out->target = marker.target;
     return true;
+}
+
+bool view_target_info(u64 console_handle, TargetViewInfo* out) {
+    DescriptorSlot slot;
+    if (!console_descriptor_slots(console_handle, 1, &slot))
+        return false;
+    return view_target_info_from_slot(slot, out);
+}
+
+void view_target_touch_slot(const DescriptorSlot& slot) {
+    TargetViewInfo info;
+    if (view_target_info_from_slot(slot, &info) && info.target)
+        target_tiles_touch_id(info.target);
 }
 
 void view_target_touch(u64 console_handle) {
