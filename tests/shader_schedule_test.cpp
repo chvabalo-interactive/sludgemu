@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "core/workload_budget.h"
 #include "gpu/shader_schedule.h"
 #include "test.h"
 
@@ -429,9 +430,40 @@ static void test_pipeline_compile_pool() {
     }
 }
 
+static void test_workload_budget() {
+    const u32 lps[] = {4, 8, 16, 32};
+    for (u32 i = 0; i < 4; i++) {
+        u32 lp = lps[i];
+        u32 max_t = workload_budget_dstorage_max_threads(lp);
+        u32 cap_urg = workload_budget_dstorage_cap(lp, 1);
+        CHECK(max_t >= 2 && max_t <= 12);
+        CHECK(workload_budget_dstorage_cap(lp, 0) == max_t);
+        CHECK(cap_urg >= 2 && cap_urg <= max_t);
+        // Zero-starvation: forward progress always allowed when idle.
+        CHECK(workload_budget_ahead_allowed(lp, 0, 0, lp));
+        CHECK(workload_budget_bg_shader_allowed(lp, 0, lp, lp));
+    }
+    // Specific 16-LP (7840HS) expectations: 8 idle decoders, 4 under urgent PSO pressure.
+    CHECK(workload_budget_dstorage_max_threads(16) == 8);
+    CHECK(workload_budget_dstorage_cap(16, 0) == 8);
+    CHECK(workload_budget_dstorage_cap(16, 1) == 4);
+    CHECK(workload_budget_ahead_allowed(16, 1, 0, 4));
+    CHECK(!workload_budget_ahead_allowed(16, 2, 4, 8));
+    CHECK(!workload_budget_bg_shader_allowed(16, 2, 4, 8));
+    CHECK(workload_budget_bg_shader_allowed(16, 0, 4, 8));
+    // Active counter sanity (enter/leave clamp at 0).
+    CHECK(workload_active(WORKLOAD_DSTORAGE) == 0);
+    CHECK(workload_enter(WORKLOAD_DSTORAGE) == 1);
+    CHECK(workload_active(WORKLOAD_DSTORAGE) == 1);
+    CHECK(workload_leave(WORKLOAD_DSTORAGE) == 0);
+    CHECK(workload_leave(WORKLOAD_DSTORAGE) == 0);
+    CHECK(workload_active(WORKLOAD_DSTORAGE) == 0);
+}
+
 void test_shader_schedule() {
     test_schedule_for_machine();
     test_pipeline_compile_pool();
+    test_workload_budget();
     test_compile_admission();
     test_job_heap_order();
     test_pick();

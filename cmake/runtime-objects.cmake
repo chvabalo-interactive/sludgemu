@@ -39,6 +39,7 @@ set(unit_runtime_sources
     core/thread_parking.cpp
     core/title.cpp
     core/vfs.cpp
+    core/workload_budget.cpp
     hle/kernel/file_overrides.cpp
     core/store_patch.cpp
     gpu/overlay_telemetry.cpp

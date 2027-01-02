@@ -7,6 +7,7 @@
 
 #include "common/log.h"
 #include "common/profile.h"
+#include "core/workload_budget.h"
 #include "gpu/shader_programs.h"
 
 #define RECHECK_MS         250   // a deferred compile looks at memory again this often, whatever ends
@@ -154,7 +155,12 @@ static u64 waiting_wanted_oldest_locked() {
 // Adaptive reserve learning state (under g_lock).
 static PipelineReserveEstimator g_estimator;
 static bool g_adaptive_enabled = true;
+static u32 g_lp = 4;
 static INIT_ONCE g_adaptive_once = INIT_ONCE_STATIC_INIT;
+
+static void wake_compile() {
+    WakeAllConditionVariable(&g_changed);
+}
 
 struct ActiveSample {
     DWORD tid;
@@ -189,6 +195,9 @@ static BOOL CALLBACK init_adaptive(PINIT_ONCE, void*, void**) {
     char env[16] = {};
     if (GetEnvironmentVariableA("SLUDGE_PSO_ADAPTIVE_RESERVE", env, sizeof(env)) && env[0] == '0')
         g_adaptive_enabled = false;
+    DWORD lp = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    g_lp = lp ? (u32)lp : 4u;
+    workload_set_compile_wake(wake_compile);
     return TRUE;
 }
 
@@ -346,6 +355,9 @@ bool pipeline_compile_try_background(u64 reserve) {
     InitOnceExecuteOnce(&g_adaptive_once, init_adaptive, nullptr, nullptr);
     AcquireSRWLockExclusive(&g_lock);
     bool fits = !g_wanted_waiting &&
+                workload_budget_ahead_allowed(g_lp, g_running_by_class[COMPILE_AHEAD],
+                                              workload_active(WORKLOAD_URGENT_COMPILE),
+                                              workload_active(WORKLOAD_DSTORAGE)) &&
                 pipeline_compile_fits(available_memory(true), g_reserved, reserve, COMPILE_AHEAD);
     if (fits) {
         g_running++;
@@ -358,6 +370,7 @@ bool pipeline_compile_try_background(u64 reserve) {
     }
     ReleaseSRWLockExclusive(&g_lock);
     if (fits) {
+        workload_enter(WORKLOAD_AHEAD_COMPILE);
         prof_union_enter(PROF_UNION_DRIVER_COMPILE);
         if (g_held_tls != TLS_OUT_OF_INDEXES)
             TlsSetValue(g_held_tls, (void*)(uintptr_t)((u64)COMPILE_AHEAD << PRIO_SHIFT));
@@ -412,7 +425,12 @@ void pipeline_compile_begin(u64 reserve, u32 (*priority)(void* context, u64* ran
         }
         u32 others = g_wanted_waiting - (counted ? 1 : 0);
         u64 available = available_memory(true);
-        if (pipeline_compile_admissible(available, g_running, g_reserved, reserve, now, rank, others,
+        bool budget_ok = now != COMPILE_AHEAD ||
+                         workload_budget_ahead_allowed(g_lp, g_running_by_class[COMPILE_AHEAD],
+                                                       workload_active(WORKLOAD_URGENT_COMPILE),
+                                                       workload_active(WORKLOAD_DSTORAGE));
+        if (budget_ok &&
+            pipeline_compile_admissible(available, g_running, g_reserved, reserve, now, rank, others,
                                         oldest_held(), g_past_memory, shader_stall_present())) {
             past = g_running != 0 && !pipeline_compile_fits(available, g_reserved, reserve, now);
             break;
@@ -456,7 +474,7 @@ void pipeline_compile_begin(u64 reserve, u32 (*priority)(void* context, u64* ran
         }
     }
     ReleaseSRWLockExclusive(&g_lock);
-
+    workload_enter(now == COMPILE_AHEAD ? WORKLOAD_AHEAD_COMPILE : WORKLOAD_URGENT_COMPILE);
     if (first_running)
         WakeConditionVariable(&g_sampler_cv);
     if (act)
@@ -519,6 +537,7 @@ void pipeline_compile_end(u64 reserve, u32 driver_ms, bool learn) {
     ReleaseSRWLockExclusive(&g_lock);
     prof_union_leave(PROF_UNION_DRIVER_COMPILE);
     WakeAllConditionVariable(&g_changed);
+    workload_leave(prio == COMPILE_AHEAD ? WORKLOAD_AHEAD_COMPILE : WORKLOAD_URGENT_COMPILE);
     report();
 }
 

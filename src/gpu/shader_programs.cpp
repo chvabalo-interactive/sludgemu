@@ -11,6 +11,7 @@
 #include "common/log.h"
 #include "common/profile.h"
 #include "core/memory.h"
+#include "core/workload_budget.h"
 #include "generated/shader_translator_hash.h"
 #include "gpu/code_store.h"
 #include "gpu/pipeline_book.h"
@@ -58,8 +59,8 @@ static bool ring_pop(JobRing* r, ShaderJob* job) {
 }
 
 // Each worker has its own compiler (DXC compiler objects are not thread safe) and its own IR module and
-// DXIL lowering, reused from program to program.
-struct Worker {
+// DXIL lowering, reused from program to program. Cache-line aligned to avoid false sharing on lock/ticket.
+struct alignas(64) Worker {
     IDxcCompiler3* compiler;
     IrModule* ir;
     IrShaderDesc* ir_desc; // the DXIL description of the program in `ir`
@@ -89,6 +90,8 @@ static Worker g_workers[SHADER_MAX_WORKERS];
 static ShaderSchedule g_schedule;
 static u32 g_worker_count;
 static u32 g_active;            // workers running a job (under g_job_lock)
+static u32 g_bg_active;         // workers running a PICK_QUEUED background job (under g_job_lock)
+static u32 g_lp = 4;
 static u64 g_compile_in_flight; // the estimated memory of the compiles running (under g_job_lock)
 static volatile LONG64 g_ir_released_bytes; // IR pool capacity released at worker idle transitions
 static bool g_ready;
@@ -391,8 +394,12 @@ static void reserve_compile(u64 cost) {
         g_stats.compile_peak = g_compile_in_flight;
 }
 
+static void wake_shader() {
+    WakeAllConditionVariable(&g_job_ready);
+}
+
 // A worker's next job, PICK_NOTHING to sleep. Under g_job_lock.
-static ShaderPick take_job(ShaderJob* job) {
+static ShaderPick take_job(ShaderJob* job, bool* bg_throttled) {
     drop_taken_compiles();
     ShaderPick pick = shader_pick(queue_state());
     switch (pick) {
@@ -403,7 +410,15 @@ static ShaderPick take_job(ShaderJob* job) {
             job->program->urgent_queued = false;
         break;
     case PICK_QUEUED:
+        if (!workload_budget_bg_shader_allowed(g_lp, g_bg_active,
+                                               workload_active(WORKLOAD_URGENT_COMPILE),
+                                               workload_active(WORKLOAD_DSTORAGE))) {
+            if (bg_throttled)
+                *bg_throttled = true;
+            return PICK_NOTHING;
+        }
         ring_pop(&g_queued, job);
+        g_bg_active++;
         break;
     case PICK_COMPILE:
         shader_job_heap_pop(&g_compiles, job);
@@ -1559,9 +1574,10 @@ static DWORD WINAPI worker_main(void* param) {
         ShaderJob job;
         AcquireSRWLockExclusive(&g_job_lock);
         ShaderPick pick;
+        bool bg_throttled = false;
         // Compiles waiting for memory are looked at again now and then: commit other processes and
         // the title give back wakes no one.
-        while ((pick = take_job(&job)) == PICK_NOTHING) {
+        while ((bg_throttled = false, (pick = take_job(&job, &bg_throttled)) == PICK_NOTHING)) {
             if (w.ir_populated) {
                 // This worker is about to sleep (or keep waiting out a compiles backlog). Let go of
                 // its IR pools, used only by this thread inside jobs. Unlocked before the release,
@@ -1577,6 +1593,8 @@ static DWORD WINAPI worker_main(void* param) {
                 continue;
             }
             DWORD wait_ms = g_compiles.count ? 500 : INFINITE;
+            if (bg_throttled && wait_ms > 25)
+                wait_ms = 25;
             if (w.index == 0) {
                 u64 now_ms = GetTickCount64();
                 if (!now_ms)
@@ -1597,8 +1615,15 @@ static DWORD WINAPI worker_main(void* param) {
         bool entered_busy = g_active++ == 0;
         // Queuing wakes one thread, and the end of a job brings back only the thread that ran it: one
         // that finds more work than its own wakes the next.
-        bool more = shader_pick(queue_state()) != PICK_NOTHING;
+        ShaderPick next_pick = shader_pick(queue_state());
+        bool more = next_pick != PICK_NOTHING &&
+                    (next_pick != PICK_QUEUED ||
+                     workload_budget_bg_shader_allowed(g_lp, g_bg_active,
+                                                       workload_active(WORKLOAD_URGENT_COMPILE),
+                                                       workload_active(WORKLOAD_DSTORAGE)));
         ReleaseSRWLockExclusive(&g_job_lock);
+        if (pick == PICK_QUEUED)
+            workload_enter(WORKLOAD_BG_SHADER);
         if (entered_busy)
             prof_union_enter(PROF_UNION_SHADER_BUSY);
         if (more)
@@ -1613,7 +1638,11 @@ static DWORD WINAPI worker_main(void* param) {
             job.run(job.context);
         end_job(w);
 
+        if (pick == PICK_QUEUED)
+            workload_leave(WORKLOAD_BG_SHADER);
         AcquireSRWLockExclusive(&g_job_lock);
+        if (pick == PICK_QUEUED && g_bg_active)
+            g_bg_active--;
         bool left_busy = --g_active == 0;
         drop_taken_compiles();
         bool drained = !g_active && queues_empty();
@@ -1997,9 +2026,10 @@ bool shader_programs_init(ID3D12Device* device, const ShaderTarget& target, cons
     QueryPerformanceFrequency(&g_clock_frequency);
     QueryPerformanceCounter(&g_clock_start);
     shader_wait_budget_init(&g_wait_budget, 0);
+    g_lp = count_logical_processors();
+    workload_set_shader_wake(wake_shader);
     MEMORYSTATUSEX memory = {sizeof(memory)};
-    g_schedule =
-        shader_schedule_for(count_logical_processors(), GlobalMemoryStatusEx(&memory) ? memory.ullTotalPhys : 0);
+    g_schedule = shader_schedule_for(g_lp, GlobalMemoryStatusEx(&memory) ? memory.ullTotalPhys : 0);
     // Compilers first: a pool without them would leave waits for programs hanging.
     u32 threads = g_schedule.workers;
     for (u32 i = 0; i < threads; i++) {
