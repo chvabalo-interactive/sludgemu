@@ -82,9 +82,10 @@ enum PipelineReserveClass : u32 {
     PIPELINE_CLASS_GFX_LARGE = 3, // graphics/mesh >= 128 KiB DXIL
     PIPELINE_CLASS_COUNT = 4,
 };
-#define PIPELINE_RESERVE_RING      64u
-#define PIPELINE_RESERVE_WARMUP    8u
-#define PIPELINE_RESERVE_MIN       MiB(64)
+#define PIPELINE_RESERVE_RING            64u
+#define PIPELINE_RESERVE_WARMUP          4u
+#define PIPELINE_RESERVE_MAX_SAMPLE_CONC 4u
+#define PIPELINE_RESERVE_MIN             MiB(64)
 
 struct PipelineReserveEstimator {
     u64 samples[PIPELINE_CLASS_COUNT][PIPELINE_RESERVE_RING];
@@ -94,8 +95,10 @@ struct PipelineReserveEstimator {
 
 // Returns PIPELINE_CLASS_COUNT for unlearned classes (compute >= 128 KiB DXIL).
 u32 pipeline_reserve_class(bool compute, u64 dxil_bytes);
-bool pipeline_reserve_sample_usable(u32 max_concurrent, u32 samples, u64 begin, u64 peak);
+bool pipeline_reserve_sample_usable(u32 max_concurrent, u32 samples, u64 begin, u64 peak,
+                                    u32 ended_during = 0);
 void pipeline_reserve_observe(PipelineReserveEstimator* e, u32 cls, u64 peak_delta_bytes);
+void pipeline_reserve_reset(PipelineReserveEstimator* e);
 u64 pipeline_reserve_estimate(const PipelineReserveEstimator* e, bool compute, u64 dxil_bytes);
 
 // Process-wide adaptive reserve (honors SLUDGE_PSO_ADAPTIVE_RESERVE=0).
@@ -110,7 +113,8 @@ bool pipeline_compile_try_background(u64 reserve);
 void pipeline_compile_begin(u64 reserve, u32 (*priority)(void* context, u64* rank), void* context,
                             u32 cls = PIPELINE_CLASS_COUNT);
 // The compile counted by pipeline_compile_begin with `reserve` ended. `driver_ms`: measured driver time.
-void pipeline_compile_end(u64 reserve, u32 driver_ms = 0);
+// `learn`: false for cached hits, failed compiles, or early exits so they do not skew adaptive reserves.
+void pipeline_compile_end(u64 reserve, u32 driver_ms = 0, bool learn = true);
 
 // After the driver refused a compile with E_OUTOFMEMORY (not counted as running any more): waits a short
 // delay, then until another compile ends or memory frees up, a few seconds at most. `final`: no retry

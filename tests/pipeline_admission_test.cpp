@@ -86,9 +86,9 @@ void test_pipeline_admission() {
     CHECK(pipeline_reserve_class(false, KiB(16)) == PIPELINE_CLASS_GFX_SMALL);
     CHECK(pipeline_reserve_class(false, KiB(64)) == PIPELINE_CLASS_GFX_MED);
     CHECK(pipeline_reserve_class(false, KiB(256)) == PIPELINE_CLASS_GFX_LARGE);
-    for (u32 i = 0; i < 7; i++)
+    for (u32 i = 0; i < 3; i++)
         pipeline_reserve_observe(&est, PIPELINE_CLASS_GFX_MED, MiB(20));
-    // Still below warmup (8).
+    // Still below warmup (4).
     CHECK(pipeline_reserve_estimate(&est, false, KiB(64)) == pipeline_compile_reserve(false, KiB(64)));
     pipeline_reserve_observe(&est, PIPELINE_CLASS_GFX_MED, MiB(20));
     // 20 * 1.25 + 32 = 57 MiB -> clamped up to 64 MiB minimum.
@@ -99,11 +99,22 @@ void test_pipeline_admission() {
     CHECK(pipeline_reserve_estimate(&est, true, KiB(32)) == MiB(157));
     // Large compute stays pinned at 1 GiB.
     CHECK(pipeline_reserve_estimate(&est, true, KiB(128)) == PIPELINE_COMPILE_RESERVE);
-    // Reserve sample usability requires isolated run, >=3 samples, and non-decreasing peak.
-    CHECK(pipeline_reserve_sample_usable(1, 3, MiB(100), MiB(120)));
-    CHECK(!pipeline_reserve_sample_usable(1, 2, MiB(100), MiB(120)));
-    CHECK(!pipeline_reserve_sample_usable(2, 5, MiB(100), MiB(120)));
+    // Reset reverts learned classes back to the conservative fallback.
+    pipeline_reserve_reset(&est);
+    CHECK(pipeline_reserve_estimate(&est, true, KiB(32)) == PIPELINE_COMPILE_RESERVE);
+    CHECK(pipeline_reserve_estimate(&est, false, KiB(64)) == pipeline_compile_reserve(false, KiB(64)));
+    // Reserve sample usability: isolated runs accept >=2 samples (or 1 if peak rose); concurrent runs up
+    // to PIPELINE_RESERVE_MAX_SAMPLE_CONC accept >=2 samples only when no other compile ended during them.
+    CHECK(pipeline_reserve_sample_usable(1, 2, MiB(100), MiB(120)));
+    CHECK(pipeline_reserve_sample_usable(1, 1, MiB(100), MiB(120)));
+    CHECK(!pipeline_reserve_sample_usable(1, 1, MiB(100), MiB(100)));
+    CHECK(!pipeline_reserve_sample_usable(1, 0, MiB(100), MiB(120)));
     CHECK(!pipeline_reserve_sample_usable(1, 5, MiB(120), MiB(100)));
+    CHECK(pipeline_reserve_sample_usable(2, 2, MiB(100), MiB(120), 0));
+    CHECK(pipeline_reserve_sample_usable(4, 2, MiB(100), MiB(120), 0));
+    CHECK(!pipeline_reserve_sample_usable(4, 1, MiB(100), MiB(120), 0));
+    CHECK(!pipeline_reserve_sample_usable(2, 5, MiB(100), MiB(120), 1));
+    CHECK(!pipeline_reserve_sample_usable(5, 5, MiB(100), MiB(120), 0));
 
     // The gate: begin and end balance, and a lone compile is never held back.
     pipeline_compile_begin(reserve, nullptr, nullptr);

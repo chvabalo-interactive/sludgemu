@@ -407,8 +407,31 @@ static void test_stall_verdict() {
     CHECK(shader_stall_verdict(c) == STALL_PRODUCTIVE);
 }
 
+static void test_pipeline_compile_pool() {
+    // 780M (16T / 24 GiB UMA): 8 threads, 6 background, 2 reserved for urgent work.
+    PipelineCompilePool p = pipeline_compile_pool_for(16, GiB(24), true);
+    CHECK(p.threads == 8 && p.max_ahead == 6);
+    p = pipeline_compile_pool_for(16, GiB(16), true);
+    CHECK(p.threads == 8 && p.max_ahead == 4);
+    p = pipeline_compile_pool_for(8, GiB(16), true);
+    CHECK(p.threads == 4 && p.max_ahead == 2);
+    p = pipeline_compile_pool_for(24, GiB(32), true);
+    CHECK(p.threads == 10 && p.max_ahead == 8);
+    p = pipeline_compile_pool_for(16, GiB(32), false);
+    CHECK(p.threads == 12 && p.max_ahead == 6);
+    p = pipeline_compile_pool_for(20, GiB(32), false);
+    CHECK(p.threads == 15 && p.max_ahead == 8);
+    for (u32 n = 0; n <= 128; n++) {
+        for (int uma = 0; uma < 2; uma++) {
+            p = pipeline_compile_pool_for(n, GiB(16), uma != 0);
+            CHECK(p.threads >= 4 && p.max_ahead >= 1 && p.max_ahead + 2 <= p.threads);
+        }
+    }
+}
+
 void test_shader_schedule() {
     test_schedule_for_machine();
+    test_pipeline_compile_pool();
     test_compile_admission();
     test_job_heap_order();
     test_pick();

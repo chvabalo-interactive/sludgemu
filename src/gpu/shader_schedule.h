@@ -29,6 +29,14 @@ struct ShaderSchedule {
 
 ShaderSchedule shader_schedule_for(u32 logical_processors, u64 physical_memory);
 
+// Dedicated cold driver pipeline compiler pool sizing, keeping two threads reserved for urgent work.
+struct PipelineCompilePool {
+    u32 threads;
+    u32 max_ahead;
+};
+
+PipelineCompilePool pipeline_compile_pool_for(u32 logical_processors, u64 physical_memory, bool uma);
+
 // The memory a compile of `hlsl_bytes` of HLSL is estimated to take at most.
 u64 shader_compile_cost(u64 hlsl_bytes);
 

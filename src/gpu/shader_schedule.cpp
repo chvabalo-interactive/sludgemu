@@ -32,6 +32,32 @@ ShaderSchedule shader_schedule_for(u32 logical_processors, u64 physical_memory) 
     return s;
 }
 
+PipelineCompilePool pipeline_compile_pool_for(u32 logical_processors, u64 physical_memory, bool uma) {
+    u32 lp = logical_processors ? logical_processors : 4u;
+    if (uma) {
+        u32 half = lp / 2u;
+        u32 cap = physical_memory >= GiB(32) ? 10u : 8u;
+        u32 threads = half < 4u ? 4u : (half > cap ? cap : half);
+        u32 ahead = threads - 2u;
+        if (physical_memory && physical_memory <= GiB(8) && ahead > 2u)
+            ahead = 2u;
+        else if (physical_memory && physical_memory <= GiB(16) && ahead > 4u)
+            ahead = 4u;
+        return {threads, ahead < 1u ? 1u : ahead};
+    }
+    ShaderSchedule s = shader_schedule_for(logical_processors, physical_memory);
+    u32 threads = s.workers < 4u ? 4u : s.workers;
+    u32 ahead = s.background;
+    if (physical_memory >= GiB(16) && lp >= 8u) {
+        u32 half_ahead = lp / 2u > 2u ? lp / 2u - 2u : 1u;
+        if (half_ahead > ahead)
+            ahead = half_ahead;
+    }
+    if (ahead > threads - 2u)
+        ahead = threads - 2u;
+    return {threads, ahead < 1u ? 1u : ahead};
+}
+
 // --- compile admission -------------------------------------------------------------------------------
 
 // Measured with DXC at -O3 (peak private bytes against HLSL size): from about 100 to 250 bytes per byte

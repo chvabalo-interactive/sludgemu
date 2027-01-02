@@ -1,6 +1,7 @@
 #include "gpu/pipeline_admission.h"
 
 #include <stdlib.h>
+#include <string.h>
 #include <windows.h>
 #include <psapi.h>
 
@@ -12,7 +13,7 @@
 #define OOM_RETRY_DELAY_MS 1000  // a refused compile waits at least this long before its next attempt
 #define OOM_RETRY_MAX_MS   10000 // and at most this long for memory to free up
 #define REPORT_INTERVAL_MS 10000
-#define SAMPLE_INTERVAL_MS 20
+#define SAMPLE_INTERVAL_MS 10
 
 u64 pipeline_compile_reserve(bool compute, u64 dxil_bytes) {
     u64 reserve = dxil_bytes * KiB(3);
@@ -29,8 +30,20 @@ u32 pipeline_reserve_class(bool compute, u64 dxil_bytes) {
     return PIPELINE_CLASS_GFX_LARGE;
 }
 
-bool pipeline_reserve_sample_usable(u32 max_concurrent, u32 samples, u64 begin, u64 peak) {
-    return samples >= 3 && max_concurrent == 1 && peak >= begin;
+bool pipeline_reserve_sample_usable(u32 max_concurrent, u32 samples, u64 begin, u64 peak,
+                                    u32 ended_during) {
+    if (peak < begin)
+        return false;
+    if (max_concurrent == 1)
+        return samples >= 2 || (samples >= 1 && peak > begin);
+    if (max_concurrent >= 2 && max_concurrent <= PIPELINE_RESERVE_MAX_SAMPLE_CONC)
+        return ended_during == 0 && samples >= 2;
+    return false;
+}
+
+void pipeline_reserve_reset(PipelineReserveEstimator* e) {
+    if (e)
+        memset(e, 0, sizeof(*e));
 }
 
 void pipeline_reserve_observe(PipelineReserveEstimator* e, u32 cls, u64 peak_delta_bytes) {
@@ -151,6 +164,7 @@ struct ActiveSample {
     u64 peak_priv;
     u32 max_concurrent;
     u32 samples;
+    u32 ended_during;
 };
 static ActiveSample g_samples[MAX_HELD_RUNNING];
 static u32 g_sample_count;
@@ -430,7 +444,7 @@ void pipeline_compile_begin(u64 reserve, u32 (*priority)(void* context, u64* ran
     if (g_adaptive_enabled && cls < PIPELINE_CLASS_COUNT && g_sample_count < MAX_HELD_RUNNING) {
         ensure_sampler_locked();
         u64 begin_priv = read_private_usage();
-        g_samples[g_sample_count++] = {tid, cls, begin_priv != 0, begin_priv, begin_priv, g_running, 0};
+        g_samples[g_sample_count++] = {tid, cls, begin_priv != 0, begin_priv, begin_priv, g_running, 0, 0};
         for (u32 i = 0; i + 1 < g_sample_count; i++) {
             if (g_running > g_samples[i].max_concurrent)
                 g_samples[i].max_concurrent = g_running;
@@ -462,7 +476,7 @@ void pipeline_compile_begin(u64 reserve, u32 (*priority)(void* context, u64* ran
     }
 }
 
-void pipeline_compile_end(u64 reserve, u32 driver_ms) {
+void pipeline_compile_end(u64 reserve, u32 driver_ms, bool learn) {
     u64 noted = g_held_tls != TLS_OUT_OF_INDEXES ? (u64)(uintptr_t)TlsGetValue(g_held_tls) : 0;
     u64 held = noted & RANK_MASK;
     u32 prio = (u32)((noted & PRIO_MASK) >> PRIO_SHIFT);
@@ -490,11 +504,15 @@ void pipeline_compile_end(u64 reserve, u32 driver_ms) {
             g_samples[i] = g_samples[--g_sample_count];
             if (end_priv > s.peak_priv)
                 s.peak_priv = end_priv;
-            if (s.learnable && pipeline_reserve_sample_usable(s.max_concurrent, s.samples, s.begin_priv, s.peak_priv))
+            if (learn && s.learnable &&
+                pipeline_reserve_sample_usable(s.max_concurrent, s.samples, s.begin_priv, s.peak_priv,
+                                               s.ended_during))
                 pipeline_reserve_observe(&g_estimator, s.cls, s.peak_priv - s.begin_priv);
             break;
         }
     }
+    for (u32 i = 0; i < g_sample_count; i++)
+        g_samples[i].ended_during++;
     g_window_completed++;
     g_window_driver_ms += driver_ms;
     g_ended++;
@@ -505,6 +523,9 @@ void pipeline_compile_end(u64 reserve, u32 driver_ms) {
 }
 
 void pipeline_compile_out_of_memory(bool final) {
+    AcquireSRWLockExclusive(&g_lock);
+    pipeline_reserve_reset(&g_estimator);
+    ReleaseSRWLockExclusive(&g_lock);
     InterlockedIncrement(final ? &g_oom_failed : &g_oom_retries);
     report();
 }

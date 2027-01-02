@@ -1766,7 +1766,7 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
                                iso_status == WARM_LOST || iso_status == WARM_FAILED ||
                                iso_status == WARM_BAD_SIGNATURE)) {
                 if (admitted)
-                    pipeline_compile_end(reserve);
+                    pipeline_compile_end(reserve, 0, false);
                 u64 what[2] = {shader_cache_generation(), gpu_driver_fingerprint()};
                 u64 fingerprint = book_hash(what, sizeof(what));
                 // Past the cap with its branches: built flat, as the warm-up does (flat_entry).
@@ -1798,7 +1798,7 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
                 return nullptr;
             } else if (ran && iso_status == WARM_LATER) {
                 if (admitted)
-                    pipeline_compile_end(reserve);
+                    pipeline_compile_end(reserve, 0, false);
                 LOG_W("d3d12",
                       "isolated compile of compute pipeline %016llx (program %016llx, %u KiB DXIL) %s; "
                       "skipping for now",
@@ -1807,7 +1807,7 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
                 return nullptr;
             } else if (pso->programs[0]->binary.dxil_size >= ISOLATED_COMPUTE_HARD_MAX) {
                 if (admitted)
-                    pipeline_compile_end(reserve);
+                    pipeline_compile_end(reserve, 0, false);
                 LOG_W("d3d12",
                       "refusing in-process compile of %u KiB compute pipeline %016llx (program %016llx): "
                       "isolated helper %s",
@@ -1837,7 +1837,7 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
         }
         if (hr == PIPELINE_E_CACHE_MISS) {
             if (admitted)
-                pipeline_compile_end(reserve);
+                pipeline_compile_end(reserve, 0, false);
             // The digest was only a hint: the file may have changed, failed its checksum, or been
             // refused by the driver. Take the cold path once, with admission and isolation.
             if (helper_made) {
@@ -1895,7 +1895,7 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
         else if (desktop && serialized && !v->guessed)
             note_graphics_pipeline(pso, v->outputs, serialized, driver_ms);
         if (admitted)
-            pipeline_compile_end(reserve, driver_ms);
+            pipeline_compile_end(reserve, driver_ms, desktop != nullptr && origin == PIPELINE_COMPILED);
         if (desktop || hr != E_OUTOFMEMORY || FAILED(g_device->GetDeviceRemovedReason()))
             return desktop;
         if (v->guessed && !v->wanted) {
@@ -2254,9 +2254,18 @@ static void cold_compile_init() {
     if (g_cold.started)
         return;
     // Limit only the speculative lane; memory admission still applies independently.
-    ShaderSchedule schedule = shader_programs_schedule();
-    u32 threads = schedule.workers < 4 ? 4 : schedule.workers;
-    g_cold.max_ahead = schedule.background;
+    u32 lp = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    if (!lp) {
+        SYSTEM_INFO si = {};
+        GetSystemInfo(&si);
+        lp = si.dwNumberOfProcessors;
+    }
+    MEMORYSTATUSEX mem = {sizeof(mem)};
+    u64 total_phys = GlobalMemoryStatusEx(&mem) ? mem.ullTotalPhys : 0;
+    bool uma = gpu_uma();
+    PipelineCompilePool pool = pipeline_compile_pool_for(lp, total_phys, uma);
+    u32 threads = pool.threads;
+    g_cold.max_ahead = pool.max_ahead;
     g_cold.replay_count = pipeline_replay_remaining();
     u32 made = 0;
     for (u32 i = 0; i < threads; i++) {
@@ -2273,8 +2282,8 @@ static void cold_compile_init() {
     }
     if (made) {
         g_cold.started = true;
-        LOG_I("d3d12", "cold pipeline compilers: %u threads (at most %u for background builds)", made,
-              g_cold.max_ahead);
+        LOG_I("d3d12", "cold pipeline compilers: %u threads (at most %u for background builds, %s)", made,
+              g_cold.max_ahead, uma ? "UMA" : "discrete");
     }
 }
 
