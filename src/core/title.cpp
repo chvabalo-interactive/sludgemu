@@ -93,7 +93,10 @@ static bool read_identity(IXmlReader* xml, TitleInfo* out) {
     return true;
 }
 
-static bool read_config(IStream* file, TitleInfo* out, const wchar_t* selected) {
+// `base`: with an add-on's config, the title to look for among those it is for; `for_base` tells if it's
+// there.
+static bool read_config(IStream* file, TitleInfo* out, const wchar_t* selected,
+                        const TitleInfo* base = nullptr, bool* for_base = nullptr) {
     STATSTG stat = {};
     ComPtr<IXmlReader> xml;
     if (FAILED(file->Stat(&stat, STATFLAG_NONAME)) || stat.cbSize.QuadPart >= MiB(4) ||
@@ -104,7 +107,7 @@ static bool read_config(IStream* file, TitleInfo* out, const wchar_t* selected) 
 
     char display[1024] = {}, override_name[1024] = {};
     bool identity = false, title = false, msa = false, store = false;
-    enum { Other, Executables, Storage, Machine } parent = Other;
+    enum { Other, Executables, Storage, Machine, Products, Registration } parent = Other;
     XmlNodeType type;
     HRESULT hr;
     while ((hr = xml->Read(&type)) == S_OK) {
@@ -157,6 +160,10 @@ static bool read_config(IStream* file, TitleInfo* out, const wchar_t* selected) 
                 parent = Storage;
             } else if (!wcscmp(name, L"VirtualMachine")) {
                 parent = Machine;
+            } else if (!wcscmp(name, L"AllowedProducts")) {
+                parent = Products;
+            } else if (!wcscmp(name, L"DesktopRegistration")) {
+                parent = Registration;
             }
         }
         if (depth == 2 && parent == Executables && !wcscmp(name, L"Executable") && !out->exe_path[0]) {
@@ -189,6 +196,17 @@ static bool read_config(IStream* file, TitleInfo* out, const wchar_t* selected) 
             if (!scalar(xml.Get(), mode))
                 return false;
             advanced = !_stricmp(mode, "Advanced");
+        } else if (depth == 2 && base && parent == Products && !wcscmp(name, L"AllowedProduct")) {
+            char id[sizeof(base->store_id)] = {};
+            if (!scalar(xml.Get(), id))
+                return false;
+            *for_base |= id[0] && !_stricmp(id, base->store_id);
+        } else if (depth == 2 && base && parent == Registration && !wcscmp(name, L"MainPackageDependency")) {
+            // Names the package instead: all there is for titles from before store ids.
+            char package[sizeof(base->package_name)] = {};
+            if (!attribute(xml.Get(), L"Name", package))
+                return false;
+            *for_base |= package[0] && !_stricmp(package, base->package_name);
         }
     }
     char (&name)[sizeof(display)] = override_name[0] ? override_name : display;
@@ -304,6 +322,57 @@ bool title_resolve(const wchar_t* path, TitleInfo* out, wchar_t* error, usize er
     if (!out->display_name[0])
         str_copy_w(out->display_name, ARRAY_COUNT(out->display_name), path_file_name_w(out->exe_path));
     return true;
+}
+
+Array<TitleInfo> g_add_ons;
+
+const TitleInfo* title_add_on(const char* store_id) {
+    for (u32 i = 0; i < g_add_ons.count; i++)
+        if (!_stricmp(g_add_ons[i].store_id, store_id))
+            return &g_add_ons[i];
+    return nullptr;
+}
+
+static void find_add_ons_in(const wchar_t* dir) {
+    wchar_t path[MAX_PATH];
+    WIN32_FIND_DATAW entry;
+    if (_snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%s\\*", dir) < 0)
+        return;
+    HANDLE find = FindFirstFileW(path, &entry);
+    if (find == INVALID_HANDLE_VALUE)
+        return;
+    do {
+        if (!(entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || !wcscmp(entry.cFileName, L".") ||
+            !wcscmp(entry.cFileName, L".."))
+            continue;
+        TitleInfo info = {};
+        ComPtr<IStream> file;
+        if (_snwprintf_s(info.dir, MAX_PATH, _TRUNCATE, L"%s\\%s", dir, entry.cFileName) < 0 ||
+            _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%s\\MicrosoftGame.Config", info.dir) < 0 ||
+            FAILED(SHCreateStreamOnFileEx(path, STGM_READ | STGM_SHARE_DENY_WRITE, 0, FALSE, nullptr, &file)))
+            continue;
+        bool for_title = false;
+        if (!read_config(file.Get(), &info, nullptr, &g_title, &for_title) || !for_title ||
+            !info.store_id[0]) {
+            LOG_D("title", "not an add-on of this title: %ls", info.dir);
+        } else if (title_add_on(info.store_id)) {
+            LOG_D("title", "add-on %s is there twice, ignored: %ls", info.store_id, info.dir);
+        } else {
+            LOG_D("title", "add-on %s (%s %u.%u.%u.%u): %ls", info.store_id, info.package_name,
+                  info.version_major, info.version_minor, info.version_build, info.version_revision,
+                  info.dir);
+            g_add_ons.push(info);
+        }
+    } while (FindNextFileW(find, &entry));
+    FindClose(find);
+}
+
+void title_find_add_ons() {
+    g_add_ons.clear();
+    find_add_ons_in(g_title.dir);
+    wchar_t parent[MAX_PATH];
+    path_dir_w(parent, MAX_PATH, g_title.dir);
+    find_add_ons_in(parent);
 }
 
 bool title_data_dir(const wchar_t* name, wchar_t* out, usize cap) {

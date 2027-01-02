@@ -40,14 +40,23 @@ static void log_access(const char* fn, const wchar_t* path, bool ok) {
     SetLastError(error);
 }
 
+static bool in_dir(const wchar_t* full, usize length, const wchar_t* root) {
+    usize dir = wcslen(root);
+    while (dir && (root[dir - 1] == L'\\' || root[dir - 1] == L'/'))
+        dir--;
+    return dir && length >= dir && _wcsnicmp(full, root, dir) == 0 && (full[dir] == L'\\' || full[dir] == 0);
+}
+
+// Whether `path` is in the title's package or one of its add-ons'.
 static bool in_package(const wchar_t* path) {
     wchar_t full[PATH_CAP];
-    usize dir = wcslen(g_title.dir);
-    while (dir && (g_title.dir[dir - 1] == L'\\' || g_title.dir[dir - 1] == L'/'))
-        dir--;
     DWORD length = path && *path ? GetFullPathNameW(path, PATH_CAP, full, nullptr) : 0;
-    return dir && length >= dir && length < PATH_CAP && _wcsnicmp(full, g_title.dir, dir) == 0 &&
-           (full[dir] == L'\\' || full[dir] == 0);
+    if (!length || length >= PATH_CAP)
+        return false;
+    for (u32 i = 0; i < g_add_ons.count; i++)
+        if (in_dir(full, length, g_add_ons[i].dir))
+            return true;
+    return in_dir(full, length, g_title.dir);
 }
 
 // Whether `path` would be changed or made in the package, which is mounted read-only on the console: the

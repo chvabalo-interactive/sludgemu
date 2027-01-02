@@ -2,6 +2,7 @@
 
 #include <windows.h>
 
+#include "common/array.h"
 #include "common/types.h"
 
 // What we know about the title being launched, mostly from its MicrosoftGame.Config.
@@ -38,6 +39,15 @@ extern TitleInfo g_title;
 // `path` may be the package directory (executable picked from MicrosoftGame.Config) or the
 // executable itself.
 bool title_resolve(const wchar_t* path, TitleInfo* out, wchar_t* error, usize error_cap);
+
+// The title's add-on packages (downloadable content), set at startup and constant from then on: folders in
+// the title's or beside it whose MicrosoftGame.Config has a StoreId and names the title as its base. Their
+// executable fields are empty.
+extern Array<TitleInfo> g_add_ons;
+void title_find_add_ons();
+
+// The add-on with this store id, which is also its package identifier. nullptr: not installed.
+const TitleInfo* title_add_on(const char* store_id);
 
 // Host directory for per-title user data (%LOCALAPPDATA%\sludgemu\<title id>\<name>), created on
 // demand. Written with a trailing backslash. Returns false if it can't be created.

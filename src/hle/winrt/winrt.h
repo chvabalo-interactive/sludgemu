@@ -7,6 +7,8 @@
 #include <wrl/client.h>
 #include <wrl/event.h>
 
+#include <vector>
+
 #include "common/log.h"
 #include "common/types.h"
 
@@ -146,15 +148,11 @@ struct WinRtListInterface : public IInspectable {
     virtual HRESULT STDMETHODCALLTYPE GetMany(u32 start, u32 capacity, IInspectable** items, u32* count) = 0;
 };
 struct WinRtList : WinRtObject<WinRtListInterface> {
-    IInspectable* m_item; // nullptr: the list is empty
-    WinRtList(IInspectable* item, REFIID iid)
-        : WinRtObject(L"Windows.Foundation.Collections.IVectorView", iid), m_item(item) {
+    std::vector<Microsoft::WRL::ComPtr<IInspectable>> m_items;
+    WinRtList(IInspectable* item, REFIID iid) // nullptr: the list is empty
+        : WinRtObject(L"Windows.Foundation.Collections.IVectorView", iid) {
         if (item)
-            item->AddRef();
-    }
-    ~WinRtList() override {
-        if (m_item)
-            m_item->Release();
+            m_items.push_back(item);
     }
     HRESULT STDMETHODCALLTYPE GetAt(u32 index, IInspectable** item) override {
         u32 count;
@@ -162,20 +160,21 @@ struct WinRtList : WinRtObject<WinRtListInterface> {
         return count ? S_OK : E_BOUNDS;
     }
     HRESULT STDMETHODCALLTYPE get_Size(u32* size) override {
-        *size = m_item ? 1 : 0;
+        *size = (u32)m_items.size();
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE IndexOf(IInspectable* item, u32* index, boolean* found) override {
-        *index = 0;
-        *found = item && item == m_item;
+        u32 i = 0;
+        while (i < m_items.size() && m_items[i].Get() != item)
+            i++;
+        *found = i < m_items.size();
+        *index = *found ? i : 0;
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE GetMany(u32 start, u32 capacity, IInspectable** items, u32* count) override {
-        *count = m_item && start == 0 && capacity ? 1 : 0;
-        if (*count) {
-            m_item->AddRef();
-            items[0] = m_item;
-        }
+        *count = 0;
+        for (usize i = start; i < m_items.size() && *count < capacity; i++)
+            m_items[i].CopyTo(&items[(*count)++]);
         return S_OK;
     }
 };
