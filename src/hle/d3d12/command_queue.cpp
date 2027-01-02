@@ -1276,11 +1276,8 @@ static void write_fence_value(ConsoleCommandQueue* self, ConsoleFence* fence, u6
     // (gpu/eager_units.h). Copy queues run no translated programs, and if no work ran since the last
     // flush (e.g., after write_bottom_of_pipe or an earlier signal), there is nothing to flush.
     bool flushed = false;
-    if (self->type != D3D12_COMMAND_LIST_TYPE_COPY && self->eager_dirty) {
-        // When work is held back in the backlog, slots could become eager before that work runs.
-        gpu_eager_record_flush(list, self->backlog.count != 0);
-        flushed = true;
-    }
+    if (self->type != D3D12_COMMAND_LIST_TYPE_COPY && self->eager_dirty)
+        flushed = gpu_eager_record_flush(list);
     D3D12_WRITEBUFFERIMMEDIATE_PARAMETER params[2] = {{fence->value_desktop, (u32)value},
                                                       {fence->value_desktop + 4, (u32)(value >> 32)}};
     D3D12_WRITEBUFFERIMMEDIATE_MODE modes[2] = {D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT,

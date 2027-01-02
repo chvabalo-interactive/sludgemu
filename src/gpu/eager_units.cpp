@@ -86,7 +86,6 @@ static struct {
     u64 snapshots_address;
     Slot slots[LIVE_SLOTS];
     u32 high; // slots below it are live or retiring
-    volatile long active_high; // mirror of `high` for lock-free one-shot flush dispatch sizing
     volatile long live;
     bool stopped; // gpu_eager_stop
     bool info_dirty;
@@ -222,7 +221,6 @@ static void retire_slots() {
     while (g_eager.high > 0 && !g_eager.slots[g_eager.high - 1].page &&
            !g_eager.slots[g_eager.high - 1].retiring)
         g_eager.high--;
-    InterlockedExchange(&g_eager.active_high, (long)g_eager.high);
 }
 
 // Writes view `index` of the heap: a raw view of the page at `offset` in `buffer`. Lock held.
@@ -268,10 +266,8 @@ u32 gpu_eager_add(u64 page, ID3D12Resource* tile, u64 tile_offset, ID3D12Resourc
             hold->Release();
         return 0;
     }
-    if (s == g_eager.high) {
+    if (s == g_eager.high)
         g_eager.high++;
-        InterlockedExchange(&g_eager.active_high, (long)g_eager.high);
-    }
     Slot& slot = g_eager.slots[s];
     slot = {};
     slot.page = page;
@@ -564,19 +560,14 @@ bool gpu_eager_record(ID3D12GraphicsCommandList* list, GpuRing* staging) {
     return true;
 }
 
-bool gpu_eager_record_flush(ID3D12GraphicsCommandList7* list, bool replayable) {
+bool gpu_eager_record_flush(ID3D12GraphicsCommandList7* list) {
     if (!g_eager.ready)
         return false;
     // cs_flush takes 32 slot summaries per group, one bit each in its local work mask.
+    // Always dispatch all LIVE_SLOTS/32 groups so slots promoted on the page-table queue while
+    // earlier work on this queue is still in flight are never missed; idle groups exit on the GPU.
     static_assert(LIVE_SLOTS % 32 == 0);
-    constexpr u32 max_groups = LIVE_SLOTS / 32;
-    u32 groups = max_groups;
-    if (!replayable) {
-        u32 high = (u32)InterlockedCompareExchange(&g_eager.active_high, 0, 0);
-        if (!high)
-            return false;
-        groups = high < max_groups ? high : max_groups;
-    }
+    constexpr u32 groups = LIVE_SLOTS / 32;
     InterlockedIncrement((volatile long*)&g_eager.stats.flushes);
     SLUDGE_PIX_GPU(list, "Coherence/Eager writeback");
     // The queue's earlier work, whatever it wrote: done before the bits and tiles are read.

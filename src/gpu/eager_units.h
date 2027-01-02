@@ -71,11 +71,10 @@ bool gpu_eager_record(ID3D12GraphicsCommandList* list, GpuRing* staging);
 
 // Records the flush pass on `list` (a direct or compute list, unpredicated, with nothing bound that the
 // caller needs afterwards: the pass sets its own descriptor heap, root signature and pipeline): every noted
-// dword of every eager unit, from its tile to title memory. When `replayable` is true, slots made eager
-// after recording are flushed too (the pass reads the live high watermark on the GPU); when false (a
-// one-shot queue submission whose earlier work is already handed), skips the pass entirely when no slot is
-// active and scales the dispatch to the current slot high watermark. Returns whether it recorded anything.
-bool gpu_eager_record_flush(ID3D12GraphicsCommandList7* list, bool replayable = true);
+// dword of every eager unit, from its tile to title memory. Slots made eager after recording (including
+// while earlier GPU work on this queue is still in flight) are flushed too: the pass reads the live high
+// watermark on the GPU and exits early when idle. Returns whether it recorded anything.
+bool gpu_eager_record_flush(ID3D12GraphicsCommandList7* list);
 
 // Records on `list` (direct or compute, unpredicated, nothing bound the caller needs afterwards) a pass
 // noting the dwords of [address, address + bytes) of title memory, written by the work recorded just

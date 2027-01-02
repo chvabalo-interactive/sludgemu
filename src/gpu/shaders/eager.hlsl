@@ -56,6 +56,7 @@ RWByteAddressBuffer snapshots : register(u2); // SNAPSHOT_BYTES per slot
 
 groupshared uint g_words[32];
 groupshared uint g_active;
+groupshared uint g_word_mask;
 groupshared uint g_summaries[32];
 
 void flush_slot(uint lane, uint slot, uint summary) {
@@ -76,24 +77,24 @@ void flush_slot(uint lane, uint slot, uint summary) {
             word_mask = WaveActiveBallot(word != 0).x;
         } else {
             if (lane == 0)
-                g_active = 0;
+                g_word_mask = 0;
             g_words[lane] = word;
             GroupMemoryBarrierWithGroupSync();
             if (word != 0)
-                InterlockedOr(g_active, 1u << lane);
+                InterlockedOr(g_word_mask, 1u << lane);
             GroupMemoryBarrierWithGroupSync();
-            word_mask = g_active;
+            word_mask = g_word_mask;
         }
 
         // Visit only non-empty 512-byte chunks (4 bitmap words = 32 uint4s = 1 per thread).
         // Active lanes stream contiguous 512-byte bursts while clean chunks are skipped via ctz.
         if (word_mask != 0) {
-            uint chunks = 0;
-            [unroll] for (uint c = 0; c < 8; c++)
-                if (((word_mask >> (c * 4)) & 0xFu) != 0)
-                    chunks |= 1u << c;
+            uint m = word_mask;
+            m |= m >> 1;
+            m |= m >> 2;
+            uint chunks = m & 0x11111111u;
             while (chunks != 0) {
-                uint j = firstbitlow(chunks);
+                uint j = firstbitlow(chunks) >> 2;
                 chunks &= chunks - 1;
                 uint base = j * 4;
                 uint w;
@@ -134,7 +135,7 @@ void flush_slot(uint lane, uint slot, uint summary) {
             }
         }
         if (WaveGetLaneCount() < 32)
-            GroupMemoryBarrierWithGroupSync(); // keep g_words/g_active intact before the next part
+            GroupMemoryBarrierWithGroupSync(); // keep g_words/g_word_mask intact before the next part
     }
 }
 

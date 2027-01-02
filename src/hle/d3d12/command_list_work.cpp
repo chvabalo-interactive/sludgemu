@@ -1279,7 +1279,7 @@ static void flush_eager_units(ConsoleCommandList* self) {
     ListState& s = self->state;
     if (s.predication)
         self->desktop->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
-    bool recorded = gpu_eager_record_flush(self->desktop, true);
+    bool recorded = gpu_eager_record_flush(self->desktop);
     if (s.predication)
         self->desktop->SetPredication(s.predication, s.predication_offset, s.predication_op);
     if (recorded) {
@@ -1290,6 +1290,7 @@ static void flush_eager_units(ConsoleCommandList* self) {
 }
 
 static void write_bottom_of_pipe(ConsoleCommandList* self, u64 dst, u64 value, u32 words) {
+    list_end_indirect_batch(self);
     // With nothing recorded since the last signal, what it flushed is all there is.
     bool signal_only = !self->desktop.used && self->work->segment_count > 1 &&
                        self->work->segments[self->work->segment_count - 2].sync == LIST_SYNC_SIGNAL;

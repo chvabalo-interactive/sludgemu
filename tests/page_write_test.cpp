@@ -386,10 +386,11 @@ static void test_eager_flush_gpu(Gpu& g) {
                 p_mem[idx] = 0x20000000u ^ (s << 16) ^ d; // CPU-visible baseline
             }
         }
-        p_info[0] = 1;  // live dirty (partial + full across chunks & parts)
+        p_info[0] = 1;  // live dirty (group 0, lane 0: partial + full across chunks & parts)
         p_info[1] = 1;  // live clean
         p_info[2] = 1;  // live dirty but tile == snapshot (must not overwrite CPU mem)
         p_info[5] = 0;  // dead slot with stale summary bit (must stay untouched)
+        p_info[6] = 1;  // second live dirty slot in SAME group 0 (lane 1: multi-slot group loop)
         p_info[37] = 1; // live strided slot (group 1, lane 6)
 
         // Slot 0: partial write (dwords 0 & 2 marked; 0 changed, 2 unchanged; 1 & 3 unmarked),
@@ -410,6 +411,16 @@ static void test_eager_flush_gpu(Gpu& g) {
         // Slot 5 (dead): marked, tile differs, must be skipped completely.
         p_tiles[5 * k_page_dwords + 4] = 0xDEAD0005u;
         mark_dword(5, 4);
+        // Slot 6 (same group 0 as slot 0, lane 1): exercises multi-slot loop and non-zero chunk nibbles
+        // across chunks 1, 3, and 7 (dwords 128..131, 388, 1020..1023).
+        for (u32 k = 0; k < 4; k++) {
+            p_tiles[6 * k_page_dwords + 128 + k] = 0x66010000u + k;
+            mark_dword(6, 128 + k);
+            p_tiles[6 * k_page_dwords + 1020 + k] = 0x66070000u + k;
+            mark_dword(6, 1020 + k);
+        }
+        p_tiles[6 * k_page_dwords + 388] = 0x66030388u;
+        mark_dword(6, 388);
         // Slot 37 (lane 6): partial (dwords 0 & 3) and full uint4 in chunk 4 (dwords 512..515).
         p_tiles[37 * k_page_dwords + 0] = 0xDDDD0000u;
         p_tiles[37 * k_page_dwords + 3] = 0xDDDD0003u;
@@ -424,23 +435,26 @@ static void test_eager_flush_gpu(Gpu& g) {
         run_flush(true, 0);
         CHECK(memcmp(p_mem_rb, p_mem, k_tile_bytes) == 0);
         CHECK(*(u32*)(p_eager_rb + SHADER_EAGER_SUMMARY_OFFSET + 0 * 4u) != 0);
+        CHECK(*(u32*)(p_eager_rb + SHADER_EAGER_SUMMARY_OFFSET + 6 * 4u) != 0);
         CHECK(*(u32*)(p_eager_rb + SHADER_EAGER_SUMMARY_OFFSET + 37 * 4u) != 0);
 
-        // Phase 2: live_high == 38 flushes slots 0, 2, 37; leaves clean slot 1 and dead slot 5 intact.
+        // Phase 2: live_high == 38 flushes slots 0, 2, 6, 37; leaves clean slot 1 and dead slot 5 intact.
         run_flush(false, 38);
         auto check_eq = [](u32 s, u32 d, u32 got, u32 exp, u32& wrong) {
             if (got != exp && wrong++ < 8)
                 printf("FAIL eager flush: slot %u dword %u got 0x%08x expected 0x%08x\n", s, d, got, exp);
         };
         u32 wrong = 0;
-        // Build expected mem and snap for slots 0, 1, 2, 5, 37.
-        static const u32 k_checked[] = {0, 1, 2, 5, 37};
+        // Build expected mem and snap for slots 0, 1, 2, 5, 6, 37.
+        static const u32 k_checked[] = {0, 1, 2, 5, 6, 37};
         for (u32 s : k_checked) {
             for (u32 d = 0; d < k_page_dwords; d++) {
                 u32 idx = s * k_page_dwords + d;
                 bool expect_flushed = false;
                 if (s == 0)
                     expect_flushed = (d == 0) || (d >= 1020 && d <= 1023) || (d >= 16380 && d <= 16383);
+                else if (s == 6)
+                    expect_flushed = (d >= 128 && d <= 131) || (d == 388) || (d >= 1020 && d <= 1023);
                 else if (s == 37)
                     expect_flushed = (d == 0) || (d == 3) || (d >= 512 && d <= 515);
                 u32 exp_mem = expect_flushed ? p_tiles[idx] : p_mem[idx];
@@ -450,15 +464,16 @@ static void test_eager_flush_gpu(Gpu& g) {
             }
         }
         CHECK(wrong == 0);
-        // Summaries cleared for flushed live slots (0, 2, 37), preserved for dead slot 5.
+        // Summaries cleared for flushed live slots (0, 2, 6, 37), preserved for dead slot 5.
         CHECK(*(u32*)(p_eager_rb + SHADER_EAGER_SUMMARY_OFFSET + 0 * 4u) == 0);
         CHECK(*(u32*)(p_eager_rb + SHADER_EAGER_SUMMARY_OFFSET + 1 * 4u) == 0);
         CHECK(*(u32*)(p_eager_rb + SHADER_EAGER_SUMMARY_OFFSET + 2 * 4u) == 0);
         CHECK(*(u32*)(p_eager_rb + SHADER_EAGER_SUMMARY_OFFSET + 5 * 4u) != 0);
+        CHECK(*(u32*)(p_eager_rb + SHADER_EAGER_SUMMARY_OFFSET + 6 * 4u) == 0);
         CHECK(*(u32*)(p_eager_rb + SHADER_EAGER_SUMMARY_OFFSET + 37 * 4u) == 0);
-        // EAGER_BITS cleared for slots 0, 2, 37.
+        // EAGER_BITS cleared for slots 0, 2, 6, 37.
         u32 leftover_bits = 0;
-        static const u32 k_flushed[] = {0u, 2u, 37u};
+        static const u32 k_flushed[] = {0u, 2u, 6u, 37u};
         for (u32 s : k_flushed) {
             const u32* bp = (const u32*)(p_eager_rb + SHADER_EAGER_BITS_OFFSET +
                                          s * SHADER_EAGER_SLOT_BITS_BYTES);
