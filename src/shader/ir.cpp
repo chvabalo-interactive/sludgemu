@@ -35,6 +35,7 @@ enum NumberKind : u8 {
     NUMBER_NEVER,  // side effects and terminators
     NUMBER_PURE,   // always
     NUMBER_MEMORY, // when no side effect lies between them (same block)
+    NUMBER_WAVE,   // pure wave query (same active lanes, no intervening discard/barrier)
     NUMBER_PHI,    // in the same block
 };
 
@@ -396,6 +397,9 @@ static NumberKind number_kind(const Inst& in) {
         // speculatable: a descriptor may only be valid inside its guard.
         if ((in.flags & INST_INVARIANT) || in.aux == DXOP_GetDimensions)
             return NUMBER_PURE;
+        if (in.aux == DXOP_WaveAnyTrue || in.aux == DXOP_WaveAllTrue || in.aux == DXOP_WaveActiveBallot ||
+            in.aux == DXOP_WaveActiveBit || in.aux == DXOP_WaveReadLaneFirst || in.aux == DXOP_WaveReadLaneAt)
+            return NUMBER_WAVE;
         const DxilOpInfo* op = dxil_op_info(in.aux);
         IrOpAttr attr = op ? dxil_op_ir_attr(op) : IR_OP_SIDE_EFFECTS;
         return attr == IR_OP_READNONE ? NUMBER_PURE : attr == IR_OP_READONLY ? NUMBER_MEMORY : NUMBER_NEVER;
@@ -920,7 +924,7 @@ static u32 inst_hash(const IrModule* m, const Inst& in, const u32* args, NumberK
             k;
     for (u32 i = 0; i < in.arg_count; i++)
         h = (h ^ args[i]) * k;
-    if (kind == NUMBER_MEMORY)
+    if (kind == NUMBER_MEMORY || kind == NUMBER_WAVE)
         h = (h ^ ((u64)in.epoch << 32)) * k;
     // Per block while building; ir_optimize compares pure values across dominating blocks.
     if (!m->numbering_scoped || kind == NUMBER_PHI)
@@ -940,7 +944,7 @@ static bool inst_same_content(const IrModule* m, const Inst& a, const Inst& b, c
     if (a.arg_count && memcmp(m->operands.data + a.args, args, a.arg_count * sizeof(u32)))
         return false;
     NumberKind kind = number_kind(a);
-    if (kind == NUMBER_MEMORY && a.epoch != b.epoch)
+    if ((kind == NUMBER_MEMORY || kind == NUMBER_WAVE) && a.epoch != b.epoch)
         return false;
     if ((!m->numbering_scoped || kind == NUMBER_PHI) && a.block != b.block)
         return false;
@@ -993,7 +997,7 @@ static IrVal emit_numbered(IrModule* m, IrOpcode op, IrType type, u8 sub, u32 au
                .block = m->current, .aux = aux, .arg_count = count};
     Block& b = m->blocks[m->current];
     NumberKind kind = number_kind(in);
-    if (kind == NUMBER_NEVER) {
+    if (kind == NUMBER_NEVER || kind == NUMBER_WAVE) {
         if (has_side_effects(in))
             b.epoch = ++m->epoch;
         return place_inst(m, append_inst(m, in, args));
@@ -1438,8 +1442,93 @@ struct KnownBits {
     u32 zero, one;
 };
 
+static KnownBits known_bits(const IrModule* m, IrVal v, u32 depth);
+
+// True if `(v & mask) == WaveGetLaneIndex()` for every lane.
+static bool is_lane_mod(const IrModule* m, IrVal v, u32 mask, u32 depth) {
+    v = resolve(m, v);
+    if (ir_type(m, v) != IR_I32 || !depth)
+        return false;
+    const Inst* in = def_of(m, v);
+    if (!in)
+        return false;
+    if (in->opcode == IR_OP_DXOP && in->aux == DXOP_WaveGetLaneIndex)
+        return true;
+    if (in->opcode == IR_OP_BINOP) {
+        IrVal a0 = resolve(m, m->operands[in->args]);
+        IrVal a1 = resolve(m, m->operands[in->args + 1]);
+        if (in->sub == IR_ADD || in->sub == IR_OR || in->sub == IR_XOR) {
+            if (is_lane_mod(m, a0, mask, depth - 1) && (known_bits(m, a1, 3).zero & mask) == mask)
+                return true;
+            if (is_lane_mod(m, a1, mask, depth - 1) && (known_bits(m, a0, 3).zero & mask) == mask)
+                return true;
+        } else if (in->sub == IR_AND) {
+            if (is_lane_mod(m, a0, mask, depth - 1) && (known_bits(m, a1, 3).one & mask) == mask)
+                return true;
+            if (is_lane_mod(m, a1, mask, depth - 1) && (known_bits(m, a0, 3).one & mask) == mask)
+                return true;
+        }
+    }
+    return false;
+}
+
+// True if `pred` can only evaluate to `true` on at most one lane `*lane_out` in [0, m->lanes).
+static bool single_lane_pred(const IrModule* m, IrVal pred, u32* lane_out, u32 depth) {
+    if (!m->lanes || (m->lanes & (m->lanes - 1u)) != 0 || !depth)
+        return false;
+    pred = resolve(m, pred);
+    const Inst* in = def_of(m, pred);
+    if (!in)
+        return false;
+    const IrVal* args = m->operands.data + in->args;
+    u32 mask = m->lanes - 1u;
+    if (in->opcode == IR_OP_BINOP && in->sub == IR_AND && in->type == IR_I1)
+        return single_lane_pred(m, args[0], lane_out, depth - 1) ||
+               single_lane_pred(m, args[1], lane_out, depth - 1);
+    if (in->opcode == IR_OP_ICMP && in->sub == IR_ICMP_EQ && ir_type(m, args[0]) == IR_I32) {
+        IrVal a0 = resolve(m, args[0]), a1 = resolve(m, args[1]);
+        if (is_const(m, a1) && is_lane_mod(m, a0, mask, 4)) {
+            *lane_out = (u32)const_bits(m, a1) & mask;
+            return true;
+        }
+        if (is_const(m, a0) && is_lane_mod(m, a1, mask, 4)) {
+            *lane_out = (u32)const_bits(m, a0) & mask;
+            return true;
+        }
+    }
+    if (in->opcode == IR_OP_ICMP && in->sub == IR_ICMP_NE && ir_type(m, args[0]) == IR_I32) {
+        IrVal a0 = resolve(m, args[0]), a1 = resolve(m, args[1]);
+        IrVal var = IR_NONE;
+        if (is_const(m, a1) && const_bits(m, a1) == 0)
+            var = a0;
+        else if (is_const(m, a0) && const_bits(m, a0) == 0)
+            var = a1;
+        const Inst* vd = var ? def_of(m, var) : nullptr;
+        auto select_zero_false_cond = [&](IrVal s) -> IrVal {
+            const Inst* sd = def_of(m, resolve(m, s));
+            if (sd && sd->opcode == IR_OP_SELECT && is_const(m, m->operands[sd->args + 2]) &&
+                const_bits(m, m->operands[sd->args + 2]) == 0)
+                return resolve(m, m->operands[sd->args]);
+            return IR_NONE;
+        };
+        if (vd) {
+            if (IrVal c = select_zero_false_cond(var))
+                return single_lane_pred(m, c, lane_out, depth - 1);
+            if (vd->opcode == IR_OP_BINOP && vd->sub == IR_AND) {
+                for (u32 s = 0; s < 2; s++)
+                    if (IrVal c = select_zero_false_cond(m->operands[vd->args + s]))
+                        if (single_lane_pred(m, c, lane_out, depth - 1))
+                            return true;
+            }
+        }
+    }
+    return false;
+}
+
 static KnownBits known_bits(const IrModule* m, IrVal v, u32 depth) {
     v = resolve(m, v);
+    if (ir_type(m, v) != IR_I32)
+        return {};
     if (is_const(m, v)) {
         u32 k = (u32)const_bits(m, v);
         return {~k, k};
@@ -1448,10 +1537,46 @@ static KnownBits known_bits(const IrModule* m, IrVal v, u32 depth) {
     if (!in || !depth)
         return {};
     const IrVal* args = m->operands.data + in->args;
+    if (in->opcode == IR_OP_DXOP && in->aux == DXOP_WaveGetLaneIndex && m->lanes &&
+        (m->lanes & (m->lanes - 1)) == 0)
+        return {~(m->lanes - 1u), 0};
+    if (in->opcode == IR_OP_EXTRACT) {
+        const Inst* agg = def_of(m, resolve(m, args[0]));
+        if (agg && agg->opcode == IR_OP_DXOP && agg->aux == DXOP_WaveActiveBallot) {
+            u32 idx = in->aux;
+            if (m->lanes && idx * 32u >= m->lanes)
+                return {0xFFFFFFFFu, 0};
+            IrVal pred = resolve(m, m->operands[agg->args + 1]);
+            if (is_const(m, pred) && const_bits(m, pred) == 0)
+                return {0xFFFFFFFFu, 0};
+            u32 lane_k = 0;
+            if (single_lane_pred(m, pred, &lane_k, 6)) {
+                if (lane_k / 32u != idx)
+                    return {0xFFFFFFFFu, 0};
+                return {~(1u << (lane_k & 31u)), 0};
+            }
+        }
+        return {};
+    }
     if (in->opcode == IR_OP_CAST && in->sub == IR_ZEXT)
         return {~(u32)type_mask(ir_type(m, args[0])), 0};
     if (in->opcode == IR_OP_SELECT) {
         KnownBits a = known_bits(m, args[1], depth - 1), b = known_bits(m, args[2], depth - 1);
+        // select(x != 0, FirstbitLo/Hi(x), B): when x != 0, bit position is in [0, 31].
+        const Inst* cond = def_of(m, resolve(m, args[0]));
+        if (cond && cond->opcode == IR_OP_ICMP && (cond->sub == IR_ICMP_NE || cond->sub == IR_ICMP_EQ) &&
+            is_const(m, m->operands[cond->args + 1]) && const_bits(m, m->operands[cond->args + 1]) == 0) {
+            IrVal x = resolve(m, m->operands[cond->args]);
+            const Inst* arm = def_of(m, resolve(m, args[cond->sub == IR_ICMP_NE ? 1 : 2]));
+            if (arm && arm->opcode == IR_OP_DXOP &&
+                (arm->aux == DXOP_FirstbitLo || arm->aux == DXOP_FirstbitHi) &&
+                resolve(m, m->operands[arm->args + 1]) == x) {
+                if (cond->sub == IR_ICMP_NE)
+                    a.zero |= 0xFFFFFFE0u;
+                else
+                    b.zero |= 0xFFFFFFE0u;
+            }
+        }
         return {a.zero & b.zero, a.one & b.one};
     }
     if (in->opcode != IR_OP_BINOP)
@@ -1464,6 +1589,52 @@ static KnownBits known_bits(const IrModule* m, IrVal v, u32 depth) {
             return {a.zero & b.zero, a.one | b.one};
         return {(a.zero & b.zero) | (a.one & b.one), (a.zero & b.one) | (a.one & b.zero)};
     }
+    if (in->sub == IR_ADD || in->sub == IR_SUB) {
+        KnownBits a = known_bits(m, args[0], depth - 1), b = known_bits(m, args[1], depth - 1);
+        if (in->sub == IR_ADD) {
+            u32 min_a = a.one, max_a = ~a.zero;
+            u32 min_b = b.one, max_b = ~b.zero;
+            u32 min_sum = min_a + min_b;
+            u32 max_sum = max_a + max_b;
+            u32 min_carry = min_sum ^ min_a ^ min_b;
+            u32 max_carry = max_sum ^ max_a ^ max_b;
+            u32 known = (a.zero | a.one) & (b.zero | b.one) & ~(min_carry ^ max_carry);
+            return {known & ~min_sum, known & min_sum};
+        }
+        // a - b = a + (~b) + 1
+        u32 min_a = a.one, max_a = ~a.zero;
+        u32 min_nb = b.zero, max_nb = ~b.one;
+        u32 min_diff = min_a + min_nb + 1u;
+        u32 max_diff = max_a + max_nb + 1u;
+        u32 min_carry = min_diff ^ min_a ^ min_nb;
+        u32 max_carry = max_diff ^ max_a ^ max_nb;
+        u32 known = (a.zero | a.one) & (b.zero | b.one) & ~(min_carry ^ max_carry);
+        return {known & ~min_diff, known & min_diff};
+    }
+    if (in->sub == IR_MUL) {
+        IrVal a0 = resolve(m, args[0]), a1 = resolve(m, args[1]);
+        if (is_const(m, a1)) {
+            u32 k = (u32)const_bits(m, a1);
+            if (k && (k & (k - 1u)) == 0) {
+                u32 shift = 0;
+                while (((k >> shift) & 1u) == 0)
+                    shift++;
+                KnownBits a = known_bits(m, a0, depth - 1);
+                return {~(~a.zero << shift), a.one << shift};
+            }
+        }
+        KnownBits a = known_bits(m, a0, depth - 1), b = known_bits(m, a1, depth - 1);
+        auto trail_zeros = [](u32 z) {
+            u32 n = 0;
+            while (n < 32 && ((z >> n) & 1u))
+                n++;
+            return n;
+        };
+        u32 tz = trail_zeros(a.zero) + trail_zeros(b.zero);
+        if (tz >= 32)
+            return {0xFFFFFFFFu, 0};
+        return {tz ? ((1u << tz) - 1u) : 0u, (a.one & b.one & 1u)};
+    }
     if ((in->sub == IR_SHL || in->sub == IR_LSHR) && is_const(m, args[1])) {
         u32 shift = (u32)const_bits(m, args[1]);
         if (shift < 32) {
@@ -1474,6 +1645,79 @@ static KnownBits known_bits(const IrModule* m, IrVal v, u32 depth) {
         }
     }
     return {};
+}
+
+static bool predicate_fact(const IrModule* m, IrVal known, bool value, IrVal query, bool* result, u32 depth);
+static bool fold_cast(IrCastOp op, IrType from, IrType to, u64 x, u64* out);
+
+// Evaluates pure integer/boolean expression `v` to a constant assuming `cond == val`, collapsing any
+// `select(cond, A, B)` to its active arm. Never touches memory, wave/quad ops, or loop PHIs.
+static bool eval_under_cond(const IrModule* m, IrVal v, IrVal cond, bool val, u32 depth, u64* out) {
+    v = resolve(m, v);
+    if (v == cond) {
+        *out = val ? 1u : 0u;
+        return true;
+    }
+    if (is_const(m, v)) {
+        if (!is_int(ir_type(m, v)))
+            return false;
+        *out = const_bits(m, v);
+        return true;
+    }
+    const Inst* in = def_of(m, v);
+    if (!in || !depth || !is_int(in->type))
+        return false;
+    const IrVal* args = m->operands.data + in->args;
+    if (in->opcode == IR_OP_SELECT) {
+        IrVal sc = resolve(m, args[0]);
+        bool sv = false;
+        u64 sc_val = 0;
+        if (predicate_fact(m, cond, val, sc, &sv, 3))
+            return eval_under_cond(m, args[sv ? 1 : 2], cond, val, depth - 1, out);
+        if (eval_under_cond(m, sc, cond, val, depth - 1, &sc_val))
+            return eval_under_cond(m, args[sc_val ? 1 : 2], cond, val, depth - 1, out);
+        return false;
+    }
+    if (in->opcode == IR_OP_BINOP) {
+        u64 a = 0, b = 0;
+        bool ha = eval_under_cond(m, args[0], cond, val, depth - 1, &a);
+        if (in->type == IR_I1 && ha) {
+            if (in->sub == IR_AND && !a) {
+                *out = 0;
+                return true;
+            }
+            if (in->sub == IR_OR && a) {
+                *out = 1;
+                return true;
+            }
+        }
+        bool hb = eval_under_cond(m, args[1], cond, val, depth - 1, &b);
+        if (in->type == IR_I1 && hb) {
+            if (in->sub == IR_AND && !b) {
+                *out = 0;
+                return true;
+            }
+            if (in->sub == IR_OR && b) {
+                *out = 1;
+                return true;
+            }
+        }
+        return ha && hb && fold_int_binop((IrBinOp)in->sub, in->type, a, b, out);
+    }
+    if (in->opcode == IR_OP_ICMP) {
+        u64 a = 0, b = 0;
+        if (!eval_under_cond(m, args[0], cond, val, depth - 1, &a) ||
+            !eval_under_cond(m, args[1], cond, val, depth - 1, &b))
+            return false;
+        *out = eval_icmp((IrPred)in->sub, ir_type(m, args[0]), a, b) ? 1u : 0u;
+        return true;
+    }
+    if (in->opcode == IR_OP_CAST && is_int(ir_type(m, args[0]))) {
+        u64 a = 0;
+        return eval_under_cond(m, args[0], cond, val, depth - 1, &a) &&
+               fold_cast((IrCastOp)in->sub, ir_type(m, args[0]), in->type, a, out);
+    }
+    return false;
 }
 
 // Prove address alignment without trusting loop PHIs or unknown producer masks.
@@ -1757,6 +2001,34 @@ static IrVal simplify_binop(IrModule* m, IrBinOp op, IrVal a, IrVal b, bool crea
                 (m->operands[inner->args] == x || m->operands[inner->args + 1] == x))
                 return inner->sub == op ? y : x;
         }
+        // Boolean guard folding: `and(c, expr)` where `expr` evaluates to a constant under `c == true`
+        // (e.g. an LDS bounds check whose address comes from `select(c, const_base, old)`), and
+        // `and(a, !(x & y))` where `a` implies `x` (else-branch `s_andn2` of nested EXEC masks).
+        if (t == IR_I1) {
+            bool assume = op == IR_AND;
+            for (u32 side = 0; side < 2; side++) {
+                IrVal x = side ? b : a, y = side ? a : b;
+                u64 res = 0;
+                if (eval_under_cond(m, y, x, assume, 6, &res)) {
+                    if (op == IR_AND)
+                        return res ? x : ir_const_bool(m, false);
+                    return res ? ir_const_bool(m, true) : x;
+                }
+                if (create) {
+                    IrVal neg = negated_operand(m, y);
+                    const Inst* inner = neg ? def_of(m, neg) : nullptr;
+                    if (inner && inner->opcode == IR_OP_BINOP && inner->sub == op) {
+                        IrVal u0 = resolve(m, m->operands[inner->args]);
+                        IrVal u1 = resolve(m, m->operands[inner->args + 1]);
+                        bool k = false;
+                        if (predicate_fact(m, x, assume, u0, &k, 3) && k == assume)
+                            return ir_binop(m, op, x, make_not(m, u1, true));
+                        if (predicate_fact(m, x, assume, u1, &k, 3) && k == assume)
+                            return ir_binop(m, op, x, make_not(m, u0, true));
+                    }
+                }
+            }
+        }
     }
     if (!ca && !cb && (op == IR_AND || op == IR_OR || op == IR_XOR)) {
         // EXEC reconvergence often joins two complementary masks. This identity holds for
@@ -1787,13 +2059,21 @@ static IrVal simplify_binop(IrModule* m, IrBinOp op, IrVal a, IrVal b, bool crea
         }
         IrVal c2;
         u64 k3, k4;
-        if (constant_arms(m, b, &c2, &k3, &k4) && c2 == c && fold_int_binop(op, t, k1, k3, &r1) &&
-            fold_int_binop(op, t, k2, k4, &r2)) {
-            if (r1 == r2)
-                return get_const(m, t, r1);
-            if (create)
-                return build_select(m, c, get_const(m, t, r1), get_const(m, t, r2));
-            return IR_NONE;
+        if (constant_arms(m, b, &c2, &k3, &k4)) {
+            if (c2 == c && fold_int_binop(op, t, k1, k3, &r1) && fold_int_binop(op, t, k2, k4, &r2)) {
+                if (r1 == r2)
+                    return get_const(m, t, r1);
+                if (create)
+                    return build_select(m, c, get_const(m, t, r1), get_const(m, t, r2));
+                return IR_NONE;
+            }
+            if ((op == IR_AND || op == IR_OR) && k1 == ones && k2 == 0 && k3 == ones && k4 == 0) {
+                bool v = false;
+                if (predicate_fact(m, c2, true, c, &v, 3) && v)
+                    return op == IR_AND ? b : a;
+                if (predicate_fact(m, c, true, c2, &v, 3) && v)
+                    return op == IR_AND ? a : b;
+            }
         }
     }
     if (create && t != IR_I1 && (op == IR_AND || op == IR_OR || op == IR_XOR)) {
@@ -2104,6 +2384,8 @@ static u32 f32_const_props(u32 bits) {
             p |= IR_F32_NONNEG | IR_F32_NEVER_NEG_ZERO;
         if ((bits & 0x7FFFFFFFu) != 0)
             p |= IR_F32_NEVER_ZERO | IR_F32_NEVER_NEG_ZERO;
+        if (exp != 0)
+            p |= IR_F32_NORMAL_NZ;
         return p;
     }
     if (mant == 0)
@@ -2126,6 +2408,466 @@ static u32 f32_mul_props(const IrModule* m, IrVal a0, IrVal a1, u32 p0, u32 p1) 
     return r;
 }
 
+// Conservative [lo, hi] interval + sign/NaN analysis for f32 values. Models both FTZ and denorm-preserve
+// modes (subnormals widen toward 0, and `nonneg`/`hides_nz` never trust negative subnormals or selects that
+// drop_unseen_zero_signs may rewrite).
+struct F32Range {
+    double lo;
+    double hi;
+    bool never_nan;
+    bool nonneg;   // sign bit 0 whenever non-NaN (never negative, never -0.0, never -subnormal)
+    bool hides_nz; // never -0.0 and never -subnormal under any float mode
+};
+
+static constexpr double k_f32_min_normal = 1.17549435082228750797e-38; // 2^-126
+static constexpr double k_f32_safe_max = 3.0e38;                       // well below FLT_MAX (~3.4028e38)
+static constexpr double k_f32_widen_eps = 1.0 / (double)(1u << 20);    // ~9.54e-7 (> 8 ULP of f32)
+
+static F32Range f32_range_unknown() {
+    return {-INFINITY, INFINITY, false, false, false};
+}
+
+static bool f32_range_is_finite(const F32Range& r) {
+    return r.lo > -k_f32_safe_max && r.hi < k_f32_safe_max;
+}
+
+static bool f32_range_is_normal_nz(const F32Range& r) {
+    return r.never_nan && ((r.lo >= k_f32_min_normal && r.hi < k_f32_safe_max) ||
+                           (r.hi <= -k_f32_min_normal && r.lo > -k_f32_safe_max));
+}
+
+static double f32_widen_lo(double x) {
+    if (isnan(x) || x <= -3.3e38)
+        return -INFINITY;
+    if (x == INFINITY)
+        return INFINITY;
+    if (x > 0.0) {
+        double v = x * (1.0 - k_f32_widen_eps);
+        return v >= k_f32_min_normal ? v : 0.0;
+    }
+    if (x < 0.0) {
+        double v = x * (1.0 + k_f32_widen_eps);
+        return v > -3.3e38 ? v : -INFINITY;
+    }
+    return 0.0;
+}
+
+static double f32_widen_hi(double x) {
+    return -f32_widen_lo(-x);
+}
+
+static F32Range f32_range_const(u32 bits) {
+    u32 exp = (bits >> 23) & 0xFFu;
+    u32 mant = bits & 0x7FFFFFu;
+    bool sign = (bits >> 31) != 0;
+    if (exp == 0xFFu) {
+        if (mant == 0) {
+            double inf = sign ? -INFINITY : INFINITY;
+            return {inf, inf, true, !sign, true};
+        }
+        return {-INFINITY, INFINITY, false, false, true}; // NaN hides -0.0
+    }
+    f32 f;
+    memcpy(&f, &bits, 4);
+    double d = (double)f;
+    if (exp == 0) {
+        if (mant == 0)
+            return {0.0, 0.0, true, !sign, !sign};
+        // Subnormal: may flush to signed zero under FTZ or stay exact under denorm-preserve.
+        return sign ? F32Range{d, 0.0, true, false, false} : F32Range{0.0, d, true, true, true};
+    }
+    return {d, d, true, !sign, true};
+}
+
+static F32Range f32_range_union(const F32Range& a, const F32Range& b) {
+    double lo = a.lo < b.lo ? a.lo : b.lo;
+    double hi = a.hi > b.hi ? a.hi : b.hi;
+    bool nonneg = (a.nonneg && b.nonneg) || lo >= k_f32_min_normal;
+    bool hides_nz = (a.hides_nz && b.hides_nz) || nonneg || hi <= -k_f32_min_normal;
+    return {lo, hi, a.never_nan && b.never_nan, nonneg, hides_nz};
+}
+
+static F32Range f32_range_fabs(const F32Range& x) {
+    double lo, hi;
+    if (x.lo >= 0.0) {
+        lo = x.lo;
+        hi = x.hi;
+    } else if (x.hi <= 0.0) {
+        lo = -x.hi;
+        hi = -x.lo;
+    } else {
+        lo = 0.0;
+        hi = (-x.lo > x.hi) ? -x.lo : x.hi;
+    }
+    return {lo, hi, x.never_nan, true, true};
+}
+
+static F32Range f32_range_neg(const F32Range& x) {
+    double lo = -x.hi, hi = -x.lo;
+    bool nonneg = lo >= k_f32_min_normal;
+    bool hides_nz = nonneg || hi <= -k_f32_min_normal;
+    return {lo, hi, x.never_nan, nonneg, hides_nz};
+}
+
+static F32Range f32_range_add(const F32Range& a, const F32Range& b) {
+    bool opp_inf = (a.lo == -INFINITY && b.hi == INFINITY) || (a.hi == INFINITY && b.lo == -INFINITY);
+    bool never_nan = a.never_nan && b.never_nan && !opp_inf;
+    double lo = (a.lo == -INFINITY || b.lo == -INFINITY) ? -INFINITY : f32_widen_lo(a.lo + b.lo);
+    double hi = (a.hi == INFINITY || b.hi == INFINITY) ? INFINITY : f32_widen_hi(a.hi + b.hi);
+    bool nonneg = (a.nonneg && b.nonneg) || lo >= k_f32_min_normal;
+    bool hides_nz = nonneg || hi <= -k_f32_min_normal;
+    return {lo, hi, never_nan, nonneg, hides_nz};
+}
+
+static F32Range f32_range_sub(const F32Range& a, const F32Range& b, bool same) {
+    if (same) {
+        if (a.never_nan && isfinite(a.lo) && isfinite(a.hi))
+            return {0.0, 0.0, true, true, true};
+        return {0.0, 0.0, false, true, true};
+    }
+    bool opp_inf = (a.lo == -INFINITY && b.lo == -INFINITY) || (a.hi == INFINITY && b.hi == INFINITY);
+    bool never_nan = a.never_nan && b.never_nan && !opp_inf;
+    double lo = (a.lo == -INFINITY || b.hi == INFINITY) ? -INFINITY : f32_widen_lo(a.lo - b.hi);
+    double hi = (a.hi == INFINITY || b.lo == -INFINITY) ? INFINITY : f32_widen_hi(a.hi - b.lo);
+    // In IEEE RNE, a - b >= +0.0 whenever finite a >= b and not (-0.0) - (+0.0).
+    bool exact_nonneg = isfinite(a.lo) && isfinite(b.hi) && a.lo >= b.hi && (a.lo > 0.0 || a.nonneg);
+    if (exact_nonneg && lo < 0.0)
+        lo = 0.0;
+    bool nonneg = exact_nonneg || lo >= k_f32_min_normal;
+    bool hides_nz = nonneg || hi <= -k_f32_min_normal;
+    return {lo, hi, never_nan, nonneg, hides_nz};
+}
+
+static F32Range f32_range_mul(const F32Range& a, const F32Range& b, bool same) {
+    if (same) {
+        double min_abs, max_abs;
+        if (a.lo >= 0.0) {
+            min_abs = a.lo;
+            max_abs = a.hi;
+        } else if (a.hi <= 0.0) {
+            min_abs = -a.hi;
+            max_abs = -a.lo;
+        } else {
+            min_abs = 0.0;
+            max_abs = (-a.lo > a.hi) ? -a.lo : a.hi;
+        }
+        double lo = min_abs == 0.0 ? 0.0 : (isfinite(min_abs) ? f32_widen_lo(min_abs * min_abs) : INFINITY);
+        double hi = max_abs < 1.8e19 ? f32_widen_hi(max_abs * max_abs) : INFINITY;
+        return {lo, hi, a.never_nan, true, true};
+    }
+    if (isfinite(a.lo) && isfinite(a.hi) && isfinite(b.lo) && isfinite(b.hi)) {
+        double p0 = a.lo * b.lo, p1 = a.lo * b.hi, p2 = a.hi * b.lo, p3 = a.hi * b.hi;
+        double mn = p0 < p1 ? p0 : p1;
+        double mn2 = p2 < p3 ? p2 : p3;
+        double mx = p0 > p1 ? p0 : p1;
+        double mx2 = p2 > p3 ? p2 : p3;
+        double lo = f32_widen_lo(mn < mn2 ? mn : mn2);
+        double hi = f32_widen_hi(mx > mx2 ? mx : mx2);
+        bool nonneg = (a.nonneg && b.nonneg) || lo >= k_f32_min_normal;
+        bool hides_nz = nonneg || hi <= -k_f32_min_normal;
+        return {lo, hi, a.never_nan && b.never_nan, nonneg, hides_nz};
+    }
+    bool a_nz = a.lo >= k_f32_min_normal || a.hi <= -k_f32_min_normal;
+    bool b_nz = b.lo >= k_f32_min_normal || b.hi <= -k_f32_min_normal;
+    bool a_inf = !isfinite(a.lo) || !isfinite(a.hi);
+    bool b_inf = !isfinite(b.lo) || !isfinite(b.hi);
+    bool never_nan = a.never_nan && b.never_nan && (!a_inf || b_nz) && (!b_inf || a_nz);
+    if (a.nonneg && b.nonneg) {
+        double lo = (a.lo >= k_f32_min_normal && b.lo >= k_f32_min_normal) ? f32_widen_lo(a.lo * b.lo) : 0.0;
+        return {lo, INFINITY, never_nan, true, true};
+    }
+    return {-INFINITY, INFINITY, never_nan, false, false};
+}
+
+struct F32RangeCache {
+    struct Entry {
+        IrVal v;
+        u8 depth;
+        F32Range r;
+    };
+    Entry entries[64];
+    F32RangeCache() { memset(entries, 0, sizeof(entries)); }
+};
+
+static F32Range f32_range(const IrModule* m, IrVal v, u32 depth, F32RangeCache& cache);
+
+static F32Range i32_as_f32_range(const IrModule* m, IrVal v, u32 depth, F32RangeCache& cache) {
+    v = resolve(m, v);
+    if (ir_type(m, v) != IR_I32)
+        return f32_range_unknown();
+    if (is_const(m, v))
+        return f32_range_const((u32)const_bits(m, v));
+    const Inst* in = def_of(m, v);
+    if (!in || depth == 0)
+        return f32_range_unknown();
+    F32RangeCache::Entry& slot = cache.entries[v & 63u];
+    if (slot.v == v && slot.depth >= depth)
+        return slot.r;
+    const IrVal* args = &m->operands.data[in->args];
+    F32Range r = f32_range_unknown();
+    if (in->opcode == IR_OP_CAST && in->sub == IR_BITCAST && ir_type(m, args[0]) == IR_F32)
+        r = f32_range(m, args[0], depth - 1, cache);
+    else if (in->opcode == IR_OP_SELECT)
+        r = f32_range_union(i32_as_f32_range(m, args[1], depth - 1, cache),
+                            i32_as_f32_range(m, args[2], depth - 1, cache));
+    else if (in->opcode == IR_OP_PHI && in->arg_count > 0 && in->arg_count <= 8) {
+        r = i32_as_f32_range(m, args[0], depth - 1, cache);
+        for (u32 i = 1; i < in->arg_count; i++)
+            r = f32_range_union(r, i32_as_f32_range(m, args[i], depth - 1, cache));
+    } else if (in->opcode == IR_OP_BINOP) {
+        IrVal a0 = resolve(m, args[0]), a1 = resolve(m, args[1]);
+        if (in->sub == IR_AND) {
+            if (is_const(m, a1) && (u32)const_bits(m, a1) == 0x7FFFFFFFu)
+                r = f32_range_fabs(i32_as_f32_range(m, a0, depth - 1, cache));
+            else if (is_const(m, a0) && (u32)const_bits(m, a0) == 0x7FFFFFFFu)
+                r = f32_range_fabs(i32_as_f32_range(m, a1, depth - 1, cache));
+        } else if (in->sub == IR_XOR) {
+            if (is_const(m, a1) && (u32)const_bits(m, a1) == 0x80000000u)
+                r = f32_range_neg(i32_as_f32_range(m, a0, depth - 1, cache));
+            else if (is_const(m, a0) && (u32)const_bits(m, a0) == 0x80000000u)
+                r = f32_range_neg(i32_as_f32_range(m, a1, depth - 1, cache));
+        } else if (in->sub == IR_OR) {
+            if (is_const(m, a1) && (u32)const_bits(m, a1) == 0x80000000u)
+                r = f32_range_neg(f32_range_fabs(i32_as_f32_range(m, a0, depth - 1, cache)));
+            else if (is_const(m, a0) && (u32)const_bits(m, a0) == 0x80000000u)
+                r = f32_range_neg(f32_range_fabs(i32_as_f32_range(m, a1, depth - 1, cache)));
+        }
+    }
+    slot = {v, (u8)depth, r};
+    return r;
+}
+
+static F32Range f32_range(const IrModule* m, IrVal v, u32 depth, F32RangeCache& cache) {
+    v = resolve(m, v);
+    if (ir_type(m, v) != IR_F32)
+        return f32_range_unknown();
+    if (is_const(m, v))
+        return f32_range_const((u32)const_bits(m, v));
+    const Inst* in = def_of(m, v);
+    if (!in || depth == 0)
+        return f32_range_unknown();
+    F32RangeCache::Entry& slot = cache.entries[v & 63u];
+    if (slot.v == v && slot.depth >= depth)
+        return slot.r;
+    const IrVal* args = &m->operands.data[in->args];
+    F32Range r = f32_range_unknown();
+    switch (in->opcode) {
+    case IR_OP_CAST:
+        if (in->sub == IR_UITOFP) {
+            KnownBits kb = known_bits(m, args[0], 4);
+            u32 max_u = ~kb.zero;
+            u32 min_u = kb.one;
+            r = {(double)(float)min_u, (double)(float)max_u, true, true, true};
+        } else if (in->sub == IR_SITOFP) {
+            KnownBits kb = known_bits(m, args[0], 4);
+            if ((kb.zero & 0x80000000u) != 0)
+                r = {(double)(float)(s32)kb.one, (double)(float)(s32)(~kb.zero), true, true, true};
+            else
+                r = {-2147483648.0, 2147483648.0, true, false, true}; // integers never convert to -0.0 or subnormals
+        } else if (in->sub == IR_BITCAST)
+            r = i32_as_f32_range(m, args[0], depth - 1, cache);
+        break;
+    case IR_OP_SELECT:
+        r = f32_range_union(f32_range(m, args[1], depth - 1, cache), f32_range(m, args[2], depth - 1, cache));
+        break;
+    case IR_OP_PHI:
+        if (in->arg_count > 0 && in->arg_count <= 8) {
+            r = f32_range(m, args[0], depth - 1, cache);
+            for (u32 i = 1; i < in->arg_count; i++)
+                r = f32_range_union(r, f32_range(m, args[i], depth - 1, cache));
+        }
+        break;
+    case IR_OP_BINOP: {
+        IrVal a0 = resolve(m, args[0]), a1 = resolve(m, args[1]);
+        if (in->sub == IR_FSUB && is_const(m, a0) && const_bits(m, a0) == 0x80000000ull) {
+            r = f32_range_neg(f32_range(m, a1, depth - 1, cache));
+            break;
+        }
+        F32Range ra = f32_range(m, a0, depth - 1, cache);
+        F32Range rb = (a0 == a1) ? ra : f32_range(m, a1, depth - 1, cache);
+        if (in->sub == IR_FADD)
+            r = f32_range_add(ra, rb);
+        else if (in->sub == IR_FSUB)
+            r = f32_range_sub(ra, rb, a0 == a1);
+        else if (in->sub == IR_FMUL)
+            r = f32_range_mul(ra, rb, a0 == a1);
+        else if (in->sub == IR_FDIV) {
+            if (isfinite(ra.lo) && isfinite(ra.hi) && rb.never_nan) {
+                if (rb.lo >= k_f32_min_normal) {
+                    double lo, hi;
+                    if (isfinite(rb.hi)) {
+                        double q0 = ra.lo / rb.lo, q1 = ra.lo / rb.hi, q2 = ra.hi / rb.lo, q3 = ra.hi / rb.hi;
+                        double mn = (q0 < q1 ? q0 : q1), mn2 = (q2 < q3 ? q2 : q3);
+                        double mx = (q0 > q1 ? q0 : q1), mx2 = (q2 > q3 ? q2 : q3);
+                        lo = f32_widen_lo(mn < mn2 ? mn : mn2);
+                        hi = f32_widen_hi(mx > mx2 ? mx : mx2);
+                    } else {
+                        double q0 = ra.lo / rb.lo, q1 = ra.hi / rb.lo;
+                        double mn = q0 < q1 ? q0 : q1;
+                        double mx = q0 > q1 ? q0 : q1;
+                        lo = f32_widen_lo(mn < 0.0 ? mn : 0.0);
+                        hi = f32_widen_hi(mx > 0.0 ? mx : 0.0);
+                    }
+                    bool nonneg = ra.nonneg || lo >= k_f32_min_normal;
+                    r = {lo, hi, ra.never_nan, nonneg, nonneg || hi <= -k_f32_min_normal};
+                } else if (rb.hi <= -k_f32_min_normal) {
+                    double lo, hi;
+                    if (isfinite(rb.lo)) {
+                        double q0 = ra.lo / rb.lo, q1 = ra.lo / rb.hi, q2 = ra.hi / rb.lo, q3 = ra.hi / rb.hi;
+                        double mn = (q0 < q1 ? q0 : q1), mn2 = (q2 < q3 ? q2 : q3);
+                        double mx = (q0 > q1 ? q0 : q1), mx2 = (q2 > q3 ? q2 : q3);
+                        lo = f32_widen_lo(mn < mn2 ? mn : mn2);
+                        hi = f32_widen_hi(mx > mx2 ? mx : mx2);
+                    } else {
+                        double q0 = ra.lo / rb.hi, q1 = ra.hi / rb.hi;
+                        double mn = q0 < q1 ? q0 : q1;
+                        double mx = q0 > q1 ? q0 : q1;
+                        lo = f32_widen_lo(mn < 0.0 ? mn : 0.0);
+                        hi = f32_widen_hi(mx > 0.0 ? mx : 0.0);
+                    }
+                    bool nonneg = lo >= k_f32_min_normal;
+                    r = {lo, hi, ra.never_nan, nonneg, nonneg || hi <= -k_f32_min_normal};
+                }
+            }
+        }
+        break;
+    }
+    case IR_OP_DXOP:
+        switch (in->aux) {
+        case DXOP_Saturate: {
+            F32Range a = f32_range(m, args[1], depth - 1, cache);
+            // Keep `nonneg`/`hides_nz` conservative unless input is already nonneg (in case a backend
+            // preserves -0.0 through saturate); bounds [0, 1] and never_nan always hold.
+            r = {0.0, 1.0, true, a.nonneg, a.nonneg};
+            break;
+        }
+        case DXOP_Sin:
+        case DXOP_Cos: {
+            F32Range a = f32_range(m, args[1], depth - 1, cache);
+            r = {-1.0, 1.0, a.never_nan && f32_range_is_finite(a), false, false};
+            break;
+        }
+        case DXOP_Frc: {
+            F32Range a = f32_range(m, args[1], depth - 1, cache);
+            r = {0.0, 1.0, a.never_nan && f32_range_is_finite(a), true, true};
+            break;
+        }
+        case DXOP_FAbs:
+            r = f32_range_fabs(f32_range(m, args[1], depth - 1, cache));
+            break;
+        case DXOP_FMin:
+        case DXOP_FMax: {
+            F32Range a = f32_range(m, args[1], depth - 1, cache);
+            F32Range b = f32_range(m, args[2], depth - 1, cache);
+            bool never_nan = a.never_nan || b.never_nan;
+            double lo, hi;
+            if (in->aux == DXOP_FMin) {
+                lo = a.lo < b.lo ? a.lo : b.lo;
+                if (a.never_nan && b.never_nan)
+                    hi = a.hi < b.hi ? a.hi : b.hi;
+                else if (a.never_nan)
+                    hi = a.hi;
+                else if (b.never_nan)
+                    hi = b.hi;
+                else
+                    hi = a.hi > b.hi ? a.hi : b.hi;
+            } else {
+                hi = a.hi > b.hi ? a.hi : b.hi;
+                if (a.never_nan && b.never_nan)
+                    lo = a.lo > b.lo ? a.lo : b.lo;
+                else if (a.never_nan)
+                    lo = a.lo;
+                else if (b.never_nan)
+                    lo = b.lo;
+                else
+                    lo = a.lo < b.lo ? a.lo : b.lo;
+            }
+            bool nonneg = (a.nonneg && b.nonneg) || lo >= k_f32_min_normal;
+            bool hides_nz = (a.hides_nz && b.hides_nz) || nonneg || hi <= -k_f32_min_normal;
+            r = {lo, hi, never_nan, nonneg, hides_nz};
+            break;
+        }
+        case DXOP_FMad:
+        case DXOP_Fma: {
+            IrVal a0 = resolve(m, args[1]), a1 = resolve(m, args[2]), a2 = resolve(m, args[3]);
+            F32Range ra = f32_range(m, a0, depth - 1, cache);
+            F32Range rb = (a0 == a1) ? ra : f32_range(m, a1, depth - 1, cache);
+            F32Range rc = f32_range(m, a2, depth - 1, cache);
+            r = f32_range_add(f32_range_mul(ra, rb, a0 == a1), rc);
+            break;
+        }
+        case DXOP_Sqrt: {
+            F32Range a = f32_range(m, args[1], depth - 1, cache);
+            if (a.lo >= 0.0) {
+                double lo = a.lo == 0.0 ? 0.0 : (isfinite(a.lo) ? f32_widen_lo(sqrt(a.lo)) : INFINITY);
+                double hi = isfinite(a.hi) ? f32_widen_hi(sqrt(a.hi)) : INFINITY;
+                bool nonneg = a.nonneg || lo >= k_f32_min_normal;
+                r = {lo, hi, a.never_nan, nonneg, nonneg};
+            }
+            break;
+        }
+        case DXOP_Rsqrt: {
+            // rsqrt never produces -0.0 or a negative subnormal for any input (-0 -> -Inf, <0 -> NaN,
+            // +finite -> >= ~5.4e-20, +Inf -> +0.0).
+            F32Range a = f32_range(m, args[1], depth - 1, cache);
+            if (a.lo >= k_f32_min_normal) {
+                double lo = isfinite(a.hi) ? f32_widen_lo(1.0 / sqrt(a.hi)) : 0.0;
+                double hi = f32_widen_hi(1.0 / sqrt(a.lo));
+                r = {lo, hi, a.never_nan, true, true};
+            } else if (a.lo >= 0.0) {
+                double lo = (isfinite(a.hi) && a.hi > 0.0) ? f32_widen_lo(1.0 / sqrt(a.hi)) : 0.0;
+                r = {lo, INFINITY, a.never_nan, a.nonneg, true};
+            } else {
+                r = {-INFINITY, INFINITY, false, false, true};
+            }
+            break;
+        }
+        case DXOP_Exp: {
+            F32Range a = f32_range(m, args[1], depth - 1, cache);
+            double lo = a.lo > -126.0 ? (a.lo < 127.0 ? f32_widen_lo(exp2(a.lo)) : INFINITY) : 0.0;
+            double hi = a.hi < 127.0 ? f32_widen_hi(exp2(a.hi)) : INFINITY;
+            r = {lo, hi, a.never_nan, true, true};
+            break;
+        }
+        case DXOP_Round_ne:
+        case DXOP_Round_ni:
+        case DXOP_Round_pi:
+        case DXOP_Round_z: {
+            F32Range a = f32_range(m, args[1], depth - 1, cache);
+            double lo = -INFINITY, hi = INFINITY;
+            if (isfinite(a.lo))
+                lo = in->aux == DXOP_Round_pi ? ceil(a.lo)
+                     : in->aux == DXOP_Round_z ? trunc(a.lo)
+                                               : floor(a.lo);
+            if (isfinite(a.hi))
+                hi = in->aux == DXOP_Round_ni ? floor(a.hi)
+                     : in->aux == DXOP_Round_z ? trunc(a.hi)
+                                               : ceil(a.hi);
+            bool nonneg = a.nonneg || lo >= 1.0;
+            bool hides_nz = nonneg || hi <= -1.0;
+            r = {lo, hi, a.never_nan, nonneg, hides_nz};
+            break;
+        }
+        default:
+            break;
+        }
+        break;
+    default:
+        break;
+    }
+    slot = {v, (u8)depth, r};
+    return r;
+}
+
+static F32Range ir_f32_range(const IrModule* m, IrVal v, u32 depth = 8) {
+    F32RangeCache cache;
+    return f32_range(m, v, depth, cache);
+}
+
+bool ir_f32_hides_neg_zero(const IrModule* m, IrVal v) {
+    return ir_f32_range(m, v, 8).hides_nz;
+}
+
 static u32 f32_props(const IrModule* m, IrVal v, u32 depth);
 
 static u32 i32_as_f32_props(const IrModule* m, IrVal v, u32 depth) {
@@ -2145,7 +2887,7 @@ static u32 i32_as_f32_props(const IrModule* m, IrVal v, u32 depth) {
     return 0;
 }
 
-static u32 f32_props(const IrModule* m, IrVal v, u32 depth) {
+static u32 f32_props_core(const IrModule* m, IrVal v, u32 depth) {
     constexpr u32 k_fin = IR_F32_NEVER_NAN | IR_F32_NEVER_INF;
     constexpr u32 k_pos_fin = IR_F32_NONNEG | IR_F32_NEVER_ZERO | k_fin;
     v = resolve(m, v);
@@ -2323,6 +3065,20 @@ static u32 f32_props(const IrModule* m, IrVal v, u32 depth) {
     }
 }
 
+static u32 f32_props(const IrModule* m, IrVal v, u32 depth) {
+    u32 r = f32_props_core(m, v, depth);
+    F32Range rng = ir_f32_range(m, v, depth + 2);
+    if (rng.never_nan)
+        r |= IR_F32_NEVER_NAN;
+    if (f32_range_is_finite(rng))
+        r |= IR_F32_NEVER_INF;
+    if (rng.nonneg)
+        r |= IR_F32_NONNEG | IR_F32_NEVER_NEG_ZERO;
+    if (f32_range_is_normal_nz(rng))
+        r |= IR_F32_NORMAL_NZ | IR_F32_NEVER_ZERO | IR_F32_NEVER_NEG_ZERO | IR_F32_NEVER_NAN | IR_F32_NEVER_INF;
+    return r;
+}
+
 bool ir_f32_select_bits(const IrModule* m, IrVal v, IrVal* condition, IrVal* yes, IrVal* no) {
     v = resolve(m, v);
     if (ir_type(m, v) != IR_F32) return false;
@@ -2382,7 +3138,7 @@ static IrVal simplify_icmp(IrModule* m, IrPred pred, IrVal a, IrVal b, bool crea
             return ir_const_bool(m, false);
     }
     if (t == IR_I32 && (pred == IR_ICMP_EQ || pred == IR_ICMP_NE)) {
-        KnownBits bits = known_bits(m, a, 4);
+        KnownBits bits = known_bits(m, a, 6);
         if ((bits.zero & k) || (bits.one & ~k))
             return ir_const_bool(m, pred == IR_ICMP_NE);
     }
@@ -2461,6 +3217,88 @@ static IrVal simplify_fcmp(IrModule* m, IrPred pred, IrVal a, IrVal b) {
     // Ordered or not, of values that are never NaN.
     if ((pred == IR_FCMP_ORD || pred == IR_FCMP_UNO) && never_nan(m, a, 4) && never_nan(m, b, 4))
         return ir_const_bool(m, pred == IR_FCMP_ORD);
+    // Interval bounds against a finite constant (F32Range widens subnormals to 0, sound in FTZ and denorm).
+    if (t == IR_F32 && (is_const(m, a) || is_const(m, b))) {
+        IrVal var = a, cst = b;
+        IrPred p = pred;
+        if (is_const(m, a)) {
+            var = b;
+            cst = a;
+            p = swap_pred(pred);
+        }
+        f64 k;
+        if (float_value(t, const_bits(m, cst), &k) && !isnan(k) && !isinf(k)) {
+            F32Range r = ir_f32_range(m, var, 6);
+            switch (p) {
+            case IR_FCMP_OGE:
+                if (r.hi < k)
+                    return ir_const_bool(m, false);
+                if (r.never_nan && r.lo >= k)
+                    return ir_const_bool(m, true);
+                break;
+            case IR_FCMP_OGT:
+                if (r.hi <= k)
+                    return ir_const_bool(m, false);
+                if (r.never_nan && r.lo > k)
+                    return ir_const_bool(m, true);
+                break;
+            case IR_FCMP_OLE:
+                if (r.lo > k)
+                    return ir_const_bool(m, false);
+                if (r.never_nan && r.hi <= k)
+                    return ir_const_bool(m, true);
+                break;
+            case IR_FCMP_OLT:
+                if (r.lo >= k)
+                    return ir_const_bool(m, false);
+                if (r.never_nan && r.hi < k)
+                    return ir_const_bool(m, true);
+                break;
+            case IR_FCMP_OEQ:
+                if (r.hi < k || r.lo > k)
+                    return ir_const_bool(m, false);
+                break;
+            case IR_FCMP_ONE:
+                if (r.never_nan && (r.hi < k || r.lo > k))
+                    return ir_const_bool(m, true);
+                break;
+            case IR_FCMP_UGE:
+                if (r.lo >= k)
+                    return ir_const_bool(m, true);
+                if (r.never_nan && r.hi < k)
+                    return ir_const_bool(m, false);
+                break;
+            case IR_FCMP_UGT:
+                if (r.lo > k)
+                    return ir_const_bool(m, true);
+                if (r.never_nan && r.hi <= k)
+                    return ir_const_bool(m, false);
+                break;
+            case IR_FCMP_ULE:
+                if (r.hi <= k)
+                    return ir_const_bool(m, true);
+                if (r.never_nan && r.lo > k)
+                    return ir_const_bool(m, false);
+                break;
+            case IR_FCMP_ULT:
+                if (r.hi < k)
+                    return ir_const_bool(m, true);
+                if (r.never_nan && r.lo >= k)
+                    return ir_const_bool(m, false);
+                break;
+            case IR_FCMP_UEQ:
+                if (r.never_nan && (r.hi < k || r.lo > k))
+                    return ir_const_bool(m, false);
+                break;
+            case IR_FCMP_UNE:
+                if (r.hi < k || r.lo > k)
+                    return ir_const_bool(m, true);
+                break;
+            default:
+                break;
+            }
+        }
+    }
     return IR_NONE;
 }
 
@@ -2474,6 +3312,15 @@ static bool predicate_fact(const IrModule* m, IrVal known, bool value, IrVal que
     }
     if (!depth)
         return false;
+    if (IrVal nk = negated_operand(m, known))
+        return predicate_fact(m, nk, !value, query, result, depth - 1);
+    if (IrVal nq = negated_operand(m, query)) {
+        bool inner = false;
+        if (predicate_fact(m, known, value, nq, &inner, depth - 1)) {
+            *result = !inner;
+            return true;
+        }
+    }
     const Inst* a = def_of(m, known);
     const Inst* q = def_of(m, query);
     if (!a)
@@ -2530,6 +3377,29 @@ static IrVal simplify_select(IrModule* m, IrVal c, IrVal* t, IrVal* f, bool crea
         *f = ir_const_bool(m, false);
     if (*t == *f)
         return *t;
+    // select(x != 0, FirstbitLo(x), B): when only a single bit of x can be set, FirstbitLo(x) is constant.
+    if (ir_type(m, *t) == IR_I32) {
+        const Inst* ci = def_of(m, resolve(m, c));
+        if (ci && ci->opcode == IR_OP_ICMP && (ci->sub == IR_ICMP_NE || ci->sub == IR_ICMP_EQ) &&
+            ir_type(m, m->operands[ci->args]) == IR_I32 &&
+            is_const(m, m->operands[ci->args + 1]) && const_bits(m, m->operands[ci->args + 1]) == 0) {
+            IrVal x = resolve(m, m->operands[ci->args]);
+            IrVal* nz_arm = ci->sub == IR_ICMP_NE ? t : f;
+            const Inst* fb = def_of(m, resolve(m, *nz_arm));
+            if (fb && fb->opcode == IR_OP_DXOP && fb->aux == DXOP_FirstbitLo &&
+                resolve(m, m->operands[fb->args + 1]) == x) {
+                u32 possible = ~known_bits(m, x, 4).zero;
+                if (possible && (possible & (possible - 1u)) == 0) {
+                    u32 bit = 0;
+                    while (((possible >> bit) & 1u) == 0)
+                        bit++;
+                    *nz_arm = ir_const_i32(m, bit);
+                    if (*t == *f)
+                        return *t;
+                }
+            }
+        }
+    }
     if (is_undef(m, *t))
         return *f;
     if (is_undef(m, *f))
@@ -2761,11 +3631,20 @@ static IrVal simplify_cast(IrModule* m, IrCastOp op, IrType to, IrVal v, bool cr
 }
 
 static IrVal simplify_extract(IrModule* m, IrVal agg, u32 index, IrType field) {
+    agg = resolve(m, agg);
     const Value& v = m->values[agg];
     if (v.kind == IR_VALUE_UNDEF)
         return ir_undef(m, field);
     if (v.kind == IR_VALUE_CONST && v.field_count)
         return get_const(m, field, m->operands[(u32)v.bits + index]);
+    const Inst* d = def_of(m, agg);
+    if (d && d->opcode == IR_OP_DXOP && d->aux == DXOP_WaveActiveBallot) {
+        IrVal pred = resolve(m, m->operands[d->args + 1]);
+        u32 lane_k = 0;
+        if ((is_const(m, pred) && const_bits(m, pred) == 0) || (m->lanes && index * 32u >= m->lanes) ||
+            (single_lane_pred(m, pred, &lane_k, 6) && lane_k / 32u != index))
+            return get_const(m, field, 0);
+    }
     return IR_NONE;
 }
 
@@ -3067,6 +3946,57 @@ static IrVal build_select(IrModule* m, IrVal c, IrVal t, IrVal f) {
     }
     IrVal args[3] = {c, t, f};
     return emit_numbered(m, IR_OP_SELECT, ir_type(m, t), 0, 0, IR_VOID, args, 3);
+}
+
+static IrVal simplify_under_rec(IrModule* m, IrVal v, IrVal fact, bool val, u32 depth) {
+    v = resolve(m, v);
+    if (ir_type(m, v) != IR_I1 || is_const(m, v))
+        return v;
+    bool known = false;
+    if (predicate_fact(m, fact, val, v, &known, 4))
+        return ir_const_bool(m, known);
+    if (!depth)
+        return v;
+    u64 ev = 0;
+    if (eval_under_cond(m, v, fact, val, depth < 4 ? depth : 4, &ev))
+        return ir_const_bool(m, ev != 0);
+    const Inst* in = def_of(m, v);
+    if (!in)
+        return v;
+    const IrVal* args = m->operands.data + in->args;
+    if (in->opcode == IR_OP_BINOP && (in->sub == IR_AND || in->sub == IR_OR || in->sub == IR_XOR)) {
+        IrVal a0 = args[0], a1 = args[1];
+        IrBinOp op = (IrBinOp)in->sub;
+        IrVal s0 = simplify_under_rec(m, a0, fact, val, depth - 1);
+        if (op == IR_AND && is_const(m, s0) && !const_bits(m, s0))
+            return s0;
+        if (op == IR_OR && is_const(m, s0) && const_bits(m, s0))
+            return s0;
+        IrVal s1 = simplify_under_rec(m, a1, fact, val, depth - 1);
+        if (s0 == resolve(m, a0) && s1 == resolve(m, a1))
+            return v;
+        return ir_binop(m, op, s0, s1);
+    }
+    if (in->opcode == IR_OP_SELECT) {
+        IrVal sc0 = args[0], st0 = args[1], sf0 = args[2];
+        IrVal sc = simplify_under_rec(m, sc0, fact, val, depth - 1);
+        if (is_const(m, sc))
+            return simplify_under_rec(m, const_bits(m, sc) ? st0 : sf0, fact, val, depth - 1);
+        IrVal st = simplify_under_rec(m, st0, fact, val, depth - 1);
+        IrVal sf = simplify_under_rec(m, sf0, fact, val, depth - 1);
+        if (sc == resolve(m, sc0) && st == resolve(m, st0) && sf == resolve(m, sf0))
+            return v;
+        return ir_select(m, sc, st, sf);
+    }
+    return v;
+}
+
+IrVal ir_simplify_under(IrModule* m, IrVal v, IrVal fact, bool val) {
+    v = resolve_compress(m, v);
+    fact = resolve_compress(m, fact);
+    if (ir_type(m, v) != IR_I1 || ir_type(m, fact) != IR_I1 || is_const(m, fact))
+        return v;
+    return simplify_under_rec(m, v, fact, val, 6);
 }
 
 IrVal ir_select(IrModule* m, IrVal cond, IrVal if_true, IrVal if_false) {
@@ -3907,13 +4837,106 @@ static IrVal first_lane_source(const IrModule* m, const Inst& in, u32 epoch) {
 // first (the builder already folded the others with the same operands). With `roots` (a flag per block),
 // only the dominator subtrees of the flagged blocks are numbered: after numbering the whole program, moving
 // instructions into those blocks makes new equalities only there.
+static bool is_lane_local_inst(const Inst& in) {
+    if (in.opcode != IR_OP_DXOP)
+        return true;
+    if (in.aux >= DXOP_DerivCoarseX && in.aux <= DXOP_DerivFineY)
+        return false;
+    const DxilOpInfo* op = dxil_op_info(in.aux);
+    return op && strncmp(op->op_class, "wave", 4) != 0 && strncmp(op->op_class, "quad", 4) != 0 &&
+           strncmp(op->op_class, "eval", 4) != 0;
+}
+
 static void number_values(IrModule* m, const u8* roots = nullptr) {
     Dominators& d = m->dom;
     m->numbering_scoped = true;
     table_clear(m->numbered);
+    Array<u32> wave_epochs{};
+    wave_epochs.resize_zeroed(m->blocks.count);
+    Array<u32> lane_group{};
+    Array<u64> uniform_phi_mask{};
+    Array<u8> loop_mark{};
+    Array<IrBlock> loop_blocks{};
+    if (!roots) {
+        lane_group.resize_zeroed(m->blocks.count);
+        uniform_phi_mask.resize_zeroed(m->blocks.count);
+        loop_mark.resize_zeroed(m->blocks.count);
+    }
+    u32 next_lane_group = 0;
+    auto block_has_discard = [&](IrBlock blk) {
+        const auto& body = m->blocks[blk].body;
+        for (u32 k = 0; k < body.count; k++) {
+            const Inst& inst = m->insts[body[k]];
+            if (!(inst.flags & INST_DEAD) && inst.opcode == IR_OP_DXOP && inst.aux == DXOP_Discard)
+                return true;
+        }
+        return false;
+    };
+    auto block_preserves_lanes = [&](IrBlock blk) {
+        const auto& body = m->blocks[blk].body;
+        for (u32 k = 0; k < body.count; k++) {
+            const Inst& inst = m->insts[body[k]];
+            if (!(inst.flags & INST_DEAD) && inst.opcode == IR_OP_DXOP &&
+                (inst.aux == DXOP_Discard || inst.aux == DXOP_Barrier))
+                return false;
+        }
+        return true;
+    };
+    auto is_wave_uniform = [&](auto&& self, IrVal v, u32 ref_group, IrBlock loop_hdr, u64 hdr_phi_mask,
+                               u32 depth) -> bool {
+        v = resolve(m, v);
+        if (is_const(m, v))
+            return true;
+        if (!depth)
+            return false;
+        const Inst* in = def_of(m, v);
+        if (!in)
+            return false;
+        const IrVal* args = m->operands.data + in->args;
+        if (in->opcode == IR_OP_PHI) {
+            u64 mask = in->block == loop_hdr ? hdr_phi_mask : uniform_phi_mask[in->block];
+            if (!mask)
+                return false;
+            const auto& phis = m->blocks[in->block].phis;
+            for (u32 k = 0; k < phis.count && k < 64; k++)
+                if (m->insts[phis[k]].value == v)
+                    return (mask & (1ull << k)) != 0;
+            return false;
+        }
+        if (in->opcode == IR_OP_DXOP) {
+            if (in->aux == DXOP_GroupId)
+                return true;
+            if (in->aux == DXOP_CBufferLoadLegacy)
+                return is_const(m, args[2]);
+            if (in->aux == DXOP_WaveAnyTrue || in->aux == DXOP_WaveAllTrue ||
+                in->aux == DXOP_WaveActiveBallot || in->aux == DXOP_WaveActiveBit ||
+                in->aux == DXOP_WaveActiveOp || in->aux == DXOP_WaveReadLaneFirst ||
+                in->aux == DXOP_WaveReadLaneAt)
+                return ref_group != 0 && lane_group[in->block] == ref_group;
+            return false;
+        }
+        if (in->opcode == IR_OP_BINOP || in->opcode == IR_OP_ICMP || in->opcode == IR_OP_FCMP ||
+            in->opcode == IR_OP_SELECT || in->opcode == IR_OP_CAST || in->opcode == IR_OP_EXTRACT) {
+            for (u32 a = 0; a < in->arg_count; a++)
+                if (!self(self, args[a], ref_group, loop_hdr, hdr_phi_mask, depth - 1))
+                    return false;
+            return true;
+        }
+        return false;
+    };
+    struct DomFact {
+        IrVal cond;
+        bool value;
+        u32 post_end;
+        u32 lane_group;
+    };
+    DomFact dom_facts[32];
+    u32 dom_fact_count = 0;
     u32 subtree_end = 0; // the post order number of the root whose subtree the walk is in, 0: none
     for (u32 o = 0; o < d.preorder.count; o++) {
         IrBlock b = d.preorder[o];
+        while (dom_fact_count && d.post[b] > dom_facts[dom_fact_count - 1].post_end)
+            dom_fact_count--;
         if (roots) {
             // A subtree is contiguous in preorder and its blocks' post order numbers are below its root's.
             if (subtree_end && d.post[b] > subtree_end)
@@ -3923,8 +4946,179 @@ static void number_values(IrModule* m, const u8* roots = nullptr) {
             if (!subtree_end)
                 continue;
         }
+        u32 cur_lane_group = 0;
+        if (!roots) {
+            const Block& bb = m->blocks[b];
+            if (b == 0) {
+                cur_lane_group = ++next_lane_group;
+            } else if (bb.pred_count == 1) {
+                IrBlock p = m->operands[bb.preds];
+                if (p != b && lane_group[p]) {
+                    const Inst& term = terminator_of(m, p);
+                    if (term.opcode == IR_OP_BR ||
+                        (term.opcode == IR_OP_CBR &&
+                         is_wave_uniform(is_wave_uniform, term.args ? m->operands[term.args] : IR_NONE,
+                                         lane_group[p], IR_NO_BLOCK, 0, 8)))
+                        cur_lane_group = lane_group[p];
+                }
+            } else if (bb.pred_count == 2) {
+                IrBlock p0 = m->operands[bb.preds], p1 = m->operands[bb.preds + 1];
+                IrBlock dom = d.idom[b];
+                bool back0 = dominates(d, b, p0), back1 = dominates(d, b, p1);
+                if (!back0 && !back1) {
+                    if (dom != IR_NO_BLOCK && lane_group[dom] && terminator_of(m, dom).opcode == IR_OP_CBR) {
+                        auto simple_arm = [&](IrBlock arm) {
+                            return arm != dom && arm != b && m->blocks[arm].pred_count == 1 &&
+                                   m->operands[m->blocks[arm].preds] == dom &&
+                                   terminator_of(m, arm).opcode == IR_OP_BR && !block_has_discard(arm);
+                        };
+                        if ((p0 == dom && simple_arm(p1)) || (p1 == dom && simple_arm(p0)) ||
+                            (p0 != p1 && simple_arm(p0) && simple_arm(p1)))
+                            cur_lane_group = lane_group[dom];
+                    }
+                } else if (back0 != back1) {
+                    // Single-entry, single-latch natural loop: preserves active lanes iff no discard
+                    // inside the loop and every exit edge is controlled by a wave-uniform branch.
+                    IrBlock pre = back0 ? p1 : p0;
+                    IrBlock latch = back0 ? p0 : p1;
+                    u32 pre_group = lane_group[pre];
+                    bool pre_uniform = false;
+                    if (pre == dom && pre_group) {
+                        const Inst& pt = terminator_of(m, pre);
+                        pre_uniform = pt.opcode == IR_OP_BR ||
+                                      (pt.opcode == IR_OP_CBR &&
+                                       is_wave_uniform(is_wave_uniform, m->operands[pt.args], pre_group,
+                                                       IR_NO_BLOCK, 0, 8));
+                    }
+                    if (pre_uniform) {
+                        loop_blocks.clear();
+                        bool ok = true;
+                        loop_mark[b] = 1;
+                        loop_blocks.push(b);
+                        if (latch != b) {
+                            loop_mark[latch] = 1;
+                            loop_blocks.push(latch);
+                        }
+                        for (u32 q = 1; q < loop_blocks.count && ok; q++) {
+                            IrBlock cur = loop_blocks[q];
+                            const Block& cb = m->blocks[cur];
+                            for (u32 pi = 0; pi < cb.pred_count; pi++) {
+                                IrBlock pred = m->operands[cb.preds + pi];
+                                if (!dominates(d, b, pred)) {
+                                    ok = false;
+                                    break;
+                                }
+                                if (!loop_mark[pred]) {
+                                    if (loop_blocks.count >= 64) {
+                                        ok = false;
+                                        break;
+                                    }
+                                    loop_mark[pred] = 1;
+                                    loop_blocks.push(pred);
+                                }
+                            }
+                        }
+                        for (u32 q = 0; q < loop_blocks.count && ok; q++)
+                            if (block_has_discard(loop_blocks[q]))
+                                ok = false;
+                        u64 phi_mask = 0;
+                        if (ok) {
+                            u32 nphis = bb.phis.count < 64 ? bb.phis.count : 64;
+                            for (u32 k = 0; k < nphis; k++)
+                                phi_mask |= 1ull << k;
+                            bool reduced = true;
+                            while (reduced && phi_mask) {
+                                reduced = false;
+                                for (u32 k = 0; k < nphis; k++) {
+                                    if (!(phi_mask & (1ull << k)))
+                                        continue;
+                                    const Inst& phi = m->insts[bb.phis[k]];
+                                    bool u = true;
+                                    for (u32 a = 0; a < phi.arg_count; a++) {
+                                        IrBlock pb = m->operands[phi.blocks + a];
+                                        u64 allow = pb == pre ? 0 : phi_mask;
+                                        if (!is_wave_uniform(is_wave_uniform, m->operands[phi.args + a],
+                                                             pre_group, b, allow, 8)) {
+                                            u = false;
+                                            break;
+                                        }
+                                    }
+                                    if (!u) {
+                                        phi_mask &= ~(1ull << k);
+                                        reduced = true;
+                                    }
+                                }
+                            }
+                            for (u32 q = 0; q < loop_blocks.count && ok; q++) {
+                                const Inst& lt = terminator_of(m, loop_blocks[q]);
+                                if (lt.opcode == IR_OP_BR) {
+                                    if (!loop_mark[m->operands[lt.blocks]])
+                                        ok = false;
+                                } else if (lt.opcode == IR_OP_CBR) {
+                                    bool in0 = loop_mark[m->operands[lt.blocks]] != 0;
+                                    bool in1 = loop_mark[m->operands[lt.blocks + 1]] != 0;
+                                    if ((!in0 || !in1) &&
+                                        !is_wave_uniform(is_wave_uniform, m->operands[lt.args], pre_group, b,
+                                                         phi_mask, 8))
+                                        ok = false;
+                                } else {
+                                    ok = false;
+                                }
+                            }
+                        }
+                        for (u32 q = 0; q < loop_blocks.count; q++)
+                            loop_mark[loop_blocks[q]] = 0;
+                        if (ok) {
+                            cur_lane_group = pre_group;
+                            uniform_phi_mask[b] = phi_mask;
+                        }
+                    }
+                }
+            }
+            if (!cur_lane_group)
+                cur_lane_group = ++next_lane_group;
+        }
+        // Record branch conditions that dominate `b` (single-predecessor conditional edge).
+        if (!roots && m->blocks[b].pred_count == 1 && dom_fact_count < 32) {
+            IrBlock p = m->operands[m->blocks[b].preds];
+            if (p != b) {
+                const Inst& term = terminator_of(m, p);
+                if (term.opcode == IR_OP_CBR && m->operands[term.blocks] != m->operands[term.blocks + 1]) {
+                    IrVal cond = resolve(m, m->operands[term.args]);
+                    if (!is_const(m, cond))
+                        dom_facts[dom_fact_count++] = {cond, m->operands[term.blocks] == b, d.post[b],
+                                                       cur_lane_group};
+                }
+            }
+        }
         IrBlock moved_from = IR_NO_BLOCK;
         u32 epoch = ++m->epoch;
+        // Propagate active-lane wave epoch across unconditional edges and simple discard/barrier-free
+        // reconvergence diamonds (dom -> [arm] -> b), so identical wave queries share after guarded loads.
+        u32 cur_wave_epoch = 0;
+        if (!roots && b != 0) {
+            const Block& bb = m->blocks[b];
+            if (bb.pred_count == 1) {
+                IrBlock p = m->operands[bb.preds];
+                if (p != b && wave_epochs[p] && terminator_of(m, p).opcode == IR_OP_BR)
+                    cur_wave_epoch = wave_epochs[p];
+            } else if (bb.pred_count == 2) {
+                IrBlock p0 = m->operands[bb.preds], p1 = m->operands[bb.preds + 1];
+                IrBlock dom = d.idom[b];
+                if (dom != IR_NO_BLOCK && wave_epochs[dom] && terminator_of(m, dom).opcode == IR_OP_CBR) {
+                    auto simple_arm = [&](IrBlock arm) {
+                        return arm != dom && arm != b && m->blocks[arm].pred_count == 1 &&
+                               m->operands[m->blocks[arm].preds] == dom &&
+                               terminator_of(m, arm).opcode == IR_OP_BR && block_preserves_lanes(arm);
+                    };
+                    if ((p0 == dom && simple_arm(p1)) || (p1 == dom && simple_arm(p0)) ||
+                        (p0 != p1 && simple_arm(p0) && simple_arm(p1)))
+                        cur_wave_epoch = wave_epochs[dom];
+                }
+            }
+        }
+        if (!cur_wave_epoch)
+            cur_wave_epoch = ++m->epoch;
         for (u32 pass = 0; pass < 2; pass++) {
             Array<u32>* list = pass ? &m->blocks[b].body : &m->blocks[b].phis;
             for (u32 i = 0; i < list->count; i++) {
@@ -3939,20 +5133,120 @@ static void number_values(IrModule* m, const u8* roots = nullptr) {
                     changed |= r != args[a];
                     args[a] = r;
                 }
+                // Simplify lane-local operands under dominating branch conditions (e.g. selects and
+                // address arithmetic inside an `if (exec)` store block). Never cross-lane ops.
+                if (pass == 1 && dom_fact_count && is_lane_local_inst(*in)) {
+                    u32 scan_lo = dom_fact_count > 8 ? dom_fact_count - 8 : 0;
+                    for (u32 a = 0; a < in->arg_count; a++) {
+                        IrVal v = args[a];
+                        if (is_const(m, v))
+                            continue;
+                        IrType vt = ir_type(m, v);
+                        const Inst* vd = def_of(m, v);
+                        for (u32 f = dom_fact_count; f-- > scan_lo;) {
+                            const DomFact& df = dom_facts[f];
+                            if (vd && vd->opcode == IR_OP_SELECT) {
+                                bool sv = false;
+                                if (predicate_fact(m, df.cond, df.value,
+                                                   resolve(m, m->operands[vd->args]), &sv, 3)) {
+                                    args[a] = resolve(m, m->operands[vd->args + (sv ? 1 : 2)]);
+                                    changed = true;
+                                    break;
+                                }
+                            }
+                            if (is_int(vt)) {
+                                u64 k = 0;
+                                if (eval_under_cond(m, v, df.cond, df.value, 6, &k)) {
+                                    args[a] = get_const(m, vt, k);
+                                    changed = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
                 NumberKind kind = number_kind(*in);
                 if (kind == NUMBER_NEVER) {
-                    if (in->opcode == IR_OP_DXOP && in->aux == DXOP_WaveActiveBallot)
-                        in->epoch = epoch;
-                    else if (in->opcode == IR_OP_DXOP && in->aux == DXOP_WaveActiveBit) {
-                        if (IrVal source = first_lane_source(m, *in, epoch)) {
-                            in->aux = DXOP_WaveReadLaneFirst;
-                            args[0] = ir_const_i32(m, in->aux);
-                            args[1] = source;
-                            in->arg_count = 2;
-                        }
-                    } else if (has_side_effects(*in))
+                    if (in->opcode == IR_OP_DXOP && (in->aux == DXOP_Discard || in->aux == DXOP_Barrier))
+                        cur_wave_epoch = ++m->epoch;
+                    if (in->opcode == IR_OP_DXOP && in->aux == DXOP_Discard)
+                        cur_lane_group = 0;
+                    if (has_side_effects(*in))
                         epoch = ++m->epoch;
                     continue;
+                }
+                if (kind == NUMBER_WAVE && in->opcode == IR_OP_DXOP && in->aux == DXOP_WaveActiveBit) {
+                    if (IrVal source = first_lane_source(m, *in, cur_wave_epoch)) {
+                        in->aux = DXOP_WaveReadLaneFirst;
+                        args[0] = ir_const_i32(m, in->aux);
+                        args[1] = source;
+                        in->arg_count = 2;
+                    } else if (!roots && cur_lane_group && m->lanes && in->overload == IR_I32 &&
+                               is_const(m, args[2]) && const_bits(m, args[2]) == 1) {
+                        // WaveActiveBitOr(lane == K ? val : 0) when lane K is proven active by a
+                        // dominating WaveAnyTrue(p) whose predicate p can only hold on lane K.
+                        const Inst* sel = def_of(m, args[1]);
+                        if (sel && sel->opcode == IR_OP_SELECT) {
+                            IrVal sc = resolve(m, m->operands[sel->args]);
+                            IrVal st = resolve(m, m->operands[sel->args + 1]);
+                            IrVal sf = resolve(m, m->operands[sel->args + 2]);
+                            const Inst* cmp = def_of(m, sc);
+                            if (cmp && cmp->opcode == IR_OP_ICMP &&
+                                (cmp->sub == IR_ICMP_EQ || cmp->sub == IR_ICMP_NE)) {
+                                IrVal zero_arm = cmp->sub == IR_ICMP_EQ ? sf : st;
+                                IrVal val_arm = cmp->sub == IR_ICMP_EQ ? st : sf;
+                                IrVal c0 = resolve(m, m->operands[cmp->args]);
+                                IrVal c1 = resolve(m, m->operands[cmp->args + 1]);
+                                const Inst* d0 = def_of(m, c0);
+                                const Inst* d1 = def_of(m, c1);
+                                u32 lane_k = ~0u;
+                                if (is_const(m, zero_arm) && const_bits(m, zero_arm) == 0) {
+                                    if (d0 && d0->opcode == IR_OP_DXOP && d0->aux == DXOP_WaveGetLaneIndex &&
+                                        is_const(m, c1))
+                                        lane_k = (u32)const_bits(m, c1);
+                                    else if (d1 && d1->opcode == IR_OP_DXOP &&
+                                             d1->aux == DXOP_WaveGetLaneIndex && is_const(m, c0))
+                                        lane_k = (u32)const_bits(m, c0);
+                                }
+                                if (lane_k < m->lanes) {
+                                    bool lane_active = false;
+                                    for (u32 f = dom_fact_count; f-- > 0;) {
+                                        const DomFact& df = dom_facts[f];
+                                        if (!df.value || df.lane_group != cur_lane_group)
+                                            continue;
+                                        const Inst* wat = def_of(m, df.cond);
+                                        u32 pk = ~0u;
+                                        if (wat && wat->opcode == IR_OP_DXOP && wat->aux == DXOP_WaveAnyTrue &&
+                                            single_lane_pred(m, m->operands[wat->args + 1], &pk, 6) &&
+                                            pk == lane_k) {
+                                            lane_active = true;
+                                            break;
+                                        }
+                                    }
+                                    if (lane_active) {
+                                        const Inst* vd = def_of(m, val_arm);
+                                        if (vd && vd->opcode == IR_OP_DXOP && vd->aux == DXOP_WaveGetLaneIndex) {
+                                            forward_value(m, in->value, ir_const_i32(m, lane_k));
+                                            in->flags |= INST_DEAD;
+                                            continue;
+                                        }
+                                        if (lane_k == 0) {
+                                            in->aux = DXOP_WaveReadLaneFirst;
+                                            args[0] = ir_const_i32(m, in->aux);
+                                            args[1] = val_arm;
+                                            in->arg_count = 2;
+                                        } else {
+                                            in->aux = DXOP_WaveReadLaneAt;
+                                            args[0] = ir_const_i32(m, in->aux);
+                                            args[1] = val_arm;
+                                            args[2] = ir_const_i32(m, lane_k);
+                                            in->arg_count = 3;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 if (kind == NUMBER_PHI) {
                     // A phi observes its input only on that edge. Avoid keeping both
@@ -3977,7 +5271,14 @@ static void number_values(IrModule* m, const u8* roots = nullptr) {
                     }
                     in = &m->insts[index];
                 }
-                if (changed) {
+                bool refold = changed || in->opcode == IR_OP_EXTRACT;
+                if (!refold && in->opcode == IR_OP_SELECT && in->type == IR_I32) {
+                    const Inst* dt = def_of(m, args[1]);
+                    const Inst* df = def_of(m, args[2]);
+                    refold = (dt && dt->opcode == IR_OP_DXOP && dt->aux == DXOP_FirstbitLo) ||
+                             (df && df->opcode == IR_OP_DXOP && df->aux == DXOP_FirstbitLo);
+                }
+                if (refold) {
                     IrVal simple = IR_NONE;
                     switch (in->opcode) {
                     case IR_OP_BINOP:
@@ -4020,7 +5321,7 @@ static void number_values(IrModule* m, const u8* roots = nullptr) {
                         args[1] = tmp;
                     }
                 }
-                in->epoch = epoch;
+                in->epoch = kind == NUMBER_WAVE ? cur_wave_epoch : epoch;
                 args = m->operands.data + in->args;
                 u32 h = inst_hash(m, *in, args, kind);
                 IrVal found = IR_NONE;
@@ -4066,6 +5367,9 @@ static void number_values(IrModule* m, const u8* roots = nullptr) {
                 table_insert_raw(m->numbered, h, index);
             }
         }
+        wave_epochs[b] = cur_wave_epoch;
+        if (!roots)
+            lane_group[b] = cur_lane_group;
         // A binary fork has only one sibling. Compact its already visited list once.
         if (moved_from != IR_NO_BLOCK) {
             auto& body = m->blocks[moved_from].body;
@@ -4076,6 +5380,11 @@ static void number_values(IrModule* m, const u8* roots = nullptr) {
             body.count = kept;
         }
     }
+    wave_epochs.release();
+    lane_group.release();
+    uniform_phi_mask.release();
+    loop_mark.release();
+    loop_blocks.release();
 }
 
 // A root handle made by binding_handle(): bound range [i,i], constant index i, uniform.
@@ -4282,9 +5591,43 @@ static bool can_speculate(const Inst& in) {
 static bool thread_known_branches(IrModule* m) {
     const Dominators& d = m->dom;
     bool changed = false;
-    for (IrBlock j = 1; j < m->blocks.count; j++) {
+    auto merge_single_pred = [&](IrBlock target) {
+        if (!target || m->blocks[target].removed || m->blocks[target].pred_count != 1)
+            return;
+        IrBlock p = m->operands[m->blocks[target].preds];
+        if (p == target || m->blocks[p].removed || !m->blocks[p].body.count)
+            return;
+        Inst& pt = m->insts[m->blocks[p].body.last()];
+        if (pt.opcode != IR_OP_BR || m->operands[pt.blocks] != target)
+            return;
+        Block& pb = m->blocks[p];
+        Block& tb = m->blocks[target];
+        for (u32 k = 0; k < tb.phis.count; k++) {
+            Inst& phi = m->insts[tb.phis[k]];
+            forward_value(m, phi.value, m->operands[phi.args]);
+            phi.flags |= INST_DEAD;
+        }
+        tb.phis.clear();
+        pt.flags |= INST_DEAD;
+        pb.body.pop();
+        for (u32 i = 0; i < tb.body.count; i++) {
+            m->insts[tb.body[i]].block = p;
+            pb.body.push(tb.body[i]);
+        }
+        const Inst& bt = m->insts[pb.body.last()];
+        for (u32 s = 0; s < bt.block_count; s++) {
+            Block& sb = m->blocks[m->operands[bt.blocks + s]];
+            for (u32 q = 0; q < sb.pred_count; q++)
+                if (m->operands[sb.preds + q] == target)
+                    m->operands[sb.preds + q] = p;
+        }
+        tb.body.clear();
+        tb.removed = true;
+    };
+    for (u32 o = 1; o < d.order.count; o++) {
+        IrBlock j = d.order[o];
         Block& jb = m->blocks[j];
-        if (jb.removed || jb.phis.count || !jb.body.count || d.rpo_index[j] == ~0u)
+        if (jb.removed || jb.phis.count || !jb.body.count)
             continue;
         const Inst& t = m->insts[jb.body.last()];
         if (t.opcode != IR_OP_CBR)
@@ -4355,7 +5698,8 @@ static bool thread_known_branches(IrModule* m) {
             changed = true;
         }
         // A block left without predecessors goes now, so that its targets see their real predecessors (a
-        // run of guards threads one after the other).
+        // run of guards threads one after the other). Merging single-predecessor chains inline keeps the
+        // distance to the decider O(1) across arbitrarily long runs of guarded stores.
         Block& left = m->blocks[j];
         if (left.pred_count == 0) {
             remove_pred_entry(m, x, find_pred(m, x, j));
@@ -4363,6 +5707,8 @@ static bool thread_known_branches(IrModule* m) {
             m->insts[left.body.last()].flags |= INST_DEAD; // the branch (dead instructions may precede it)
             left.body.clear();
             left.removed = true;
+            merge_single_pred(x);
+            merge_single_pred(y);
         }
     }
     return changed;
@@ -4719,15 +6065,22 @@ static bool fold_constant_loops(IrModule* m) {
 // The cleanup above, after numbering (conditions resolved and folded, dominators current). Returns whether
 // anything but block merging changed, which can make phis trivial and instructions foldable.
 static bool simplify_cfg(IrModule* m) {
-    bool changed = thread_known_branches(m);
-    changed |= fold_wave_masked_diamonds(m);
-    changed |= fold_constant_branches(m);
+    bool changed = fold_constant_branches(m);
     if (changed) {
+        mark_reachable(m, m->marks);
+        remove_unreachable(m, m->marks.data);
+        merge_block_chains(m);
+        compute_dominators(m, m->dom);
+    }
+    bool step = thread_known_branches(m);
+    step |= fold_wave_masked_diamonds(m);
+    step |= fold_constant_branches(m);
+    if (step) {
         mark_reachable(m, m->marks);
         remove_unreachable(m, m->marks.data);
     }
     merge_block_chains(m);
-    return changed;
+    return changed || step;
 }
 
 // --- loop-invariant code motion -------------------------------------------------------------------------
@@ -5195,12 +6548,20 @@ static void drop_unseen_zero_signs(IrModule* m) {
             return tests_zero(m->operands[d->args], v) || tests_zero(m->operands[d->args + 1], v);
         return tests_zero(c, v);
     };
-    // A constant that hides the sign of a zero added to it or taken from it: +0, or one that no float mode
-    // takes for a zero.
-    auto hides = [&](IrVal v) {
+    // Whether `v` hides the sign of a zero added to it (never -0.0 and never -subnormal under FTZ,
+    // and invariant under every rewrite below because F32Range unions select arms conservatively).
+    auto hides = [&](IrVal v) { return ir_f32_hides_neg_zero(m, v); };
+    // Whether `(+-0.0) - v` hides the sign of zero on the LHS: `v` is never +0.0 and never +subnormal.
+    auto hides_sub_lhs = [&](IrVal v) {
         v = resolve(m, v);
-        return is_const(m, v) && ir_type(m, v) == IR_F32 &&
-               (!const_bits(m, v) || (const_bits(m, v) & 0x7F800000));
+        if (ir_type(m, v) != IR_F32)
+            return false;
+        if (is_const(m, v)) {
+            u32 bits = (u32)const_bits(m, v);
+            return (bits >> 31) != 0 || (bits & 0x7F800000u) != 0;
+        }
+        F32Range rng = ir_f32_range(m, v, 8);
+        return rng.lo >= k_f32_min_normal || rng.hi <= -k_f32_min_normal;
     };
     for (u32 b = 0; b < m->blocks.count; b++) {
         const Array<u32>& body = m->blocks[b].body;
@@ -5235,45 +6596,252 @@ static void drop_unseen_zero_signs(IrModule* m) {
         }
         for (u32 a = 0; a < in.arg_count; a++) {
             u32 use = SEEN;
-            if (in.opcode == IR_OP_FCMP)
+            if (in.opcode == IR_OP_FCMP ||
+                (in.opcode == IR_OP_CAST && (in.sub == IR_FPTOUI || in.sub == IR_FPTOSI)))
                 use = 0;
             else if (in.opcode == IR_OP_PHI ||
                      (in.opcode == IR_OP_CAST &&
                       (in.sub == IR_BITCAST || in.sub == IR_FPEXT || in.sub == IR_FPTRUNC)))
                 use = seen;
-            else if (in.opcode == IR_OP_BINOP && (in.sub == IR_FADD || in.sub == IR_FSUB))
-                use = (in.sub == IR_FADD || a) && hides(args[!a]) ? 0 : seen;
+            else if (in.opcode == IR_OP_BINOP && in.sub == IR_FADD)
+                use = hides(args[!a]) ? 0 : seen;
+            else if (in.opcode == IR_OP_BINOP && in.sub == IR_FSUB)
+                use = (a ? hides(args[0]) : hides_sub_lhs(args[1])) ? 0 : seen;
             else if (in.opcode == IR_OP_BINOP && in.sub == IR_FMUL)
-                use = seen || (how & (SEEN_FACTOR << a)) ? SEEN : 0;
+                use = resolve(m, args[0]) == resolve(m, args[1])
+                          ? 0
+                          : (seen || (how & (SEEN_FACTOR << a)) ? SEEN : 0);
             else if (in.opcode == IR_OP_BINOP && in.sub == IR_AND) {
                 IrVal mask = resolve(m, args[!a]);
                 use = in.type == IR_I32 && is_const(m, mask) && !(const_bits(m, mask) >> 31) ? 0 : SEEN;
             } else if (in.opcode == IR_OP_BINOP && in.sub == IR_FDIV && !a)
                 use = seen;
             else if (in.opcode == IR_OP_DXOP &&
-                     (in.aux == DXOP_FAbs || in.aux == DXOP_Exp || in.aux == DXOP_Log))
+                     (in.aux == DXOP_FAbs || in.aux == DXOP_Exp || in.aux == DXOP_Log || in.aux == DXOP_Cos ||
+                      in.aux == DXOP_Frc || in.aux == DXOP_Sample || in.aux == DXOP_SampleBias ||
+                      in.aux == DXOP_SampleLevel || in.aux == DXOP_SampleGrad || in.aux == DXOP_SampleCmp ||
+                      in.aux == DXOP_SampleCmpLevelZero || in.aux == DXOP_TextureGather ||
+                      in.aux == DXOP_TextureGatherCmp))
                 use = 0;
-            else if (in.opcode == IR_OP_DXOP && in.aux == DXOP_FMad)
-                use = a < 3 && hides(args[3]) ? 0 : seen;
-            else if (in.opcode == IR_OP_DXOP &&
-                     (in.aux == DXOP_FMin || in.aux == DXOP_FMax || in.aux == DXOP_Saturate ||
-                      in.aux == DXOP_Sqrt || in.aux == DXOP_Round_ne || in.aux == DXOP_Round_ni ||
-                      in.aux == DXOP_Round_pi || in.aux == DXOP_Round_z))
+            else if (in.opcode == IR_OP_DXOP && (in.aux == DXOP_FMad || in.aux == DXOP_Fma)) {
+                IrVal m0 = resolve(m, args[1]), m1 = resolve(m, args[2]);
+                if (a == 1 || a == 2)
+                    use = (m0 == m1 || hides(args[3])) ? 0 : seen;
+                else if (a == 3) {
+                    F32Range ra = ir_f32_range(m, m0, 8);
+                    F32Range rb = (m0 == m1) ? ra : ir_f32_range(m, m1, 8);
+                    use = f32_range_mul(ra, rb, m0 == m1).hides_nz ? 0 : seen;
+                } else
+                    use = seen;
+            }
+            else if (in.opcode == IR_OP_DXOP && in.aux == DXOP_FMax) {
+                F32Range other = a >= 1 && a <= 2 ? ir_f32_range(m, args[3 - a], 8) : f32_range_unknown();
+                use = (other.never_nan && other.lo >= k_f32_min_normal) ? 0 : seen;
+            } else if (in.opcode == IR_OP_DXOP && in.aux == DXOP_FMin) {
+                F32Range other = a >= 1 && a <= 2 ? ir_f32_range(m, args[3 - a], 8) : f32_range_unknown();
+                use = (other.never_nan && other.hi <= -k_f32_min_normal) ? 0 : seen;
+            } else if (in.opcode == IR_OP_DXOP &&
+                       (in.aux == DXOP_Saturate || in.aux == DXOP_Sqrt || in.aux == DXOP_Sin ||
+                        in.aux == DXOP_Round_ne || in.aux == DXOP_Round_ni || in.aux == DXOP_Round_pi ||
+                        in.aux == DXOP_Round_z))
                 use = seen;
             mark(args[a], use);
         }
     }
+    auto is_f32_arith = [&](IrVal v) {
+        const Inst* d = def_of(m, v);
+        if (!d || d->type != IR_F32)
+            return false;
+        if (d->opcode == IR_OP_BINOP)
+            return d->sub >= IR_FADD;
+        if (d->opcode == IR_OP_DXOP)
+            return d->aux == DXOP_FMad || d->aux == DXOP_Fma || d->aux == DXOP_Saturate ||
+                   d->aux == DXOP_Sqrt || d->aux == DXOP_Rsqrt || d->aux == DXOP_Exp || d->aux == DXOP_Log ||
+                   d->aux == DXOP_Sin || d->aux == DXOP_Cos;
+        return false;
+    };
+    constexpr u32 k_fin = IR_F32_NEVER_NAN | IR_F32_NEVER_INF;
     for (u32 b = 0; b < m->blocks.count; b++) {
         const Array<u32>& body = m->blocks[b].body;
         for (u32 i = 0; i < body.count; i++) {
             Inst& in = m->insts[body[i]];
-            if ((in.flags & INST_DEAD) || in.opcode != IR_OP_SELECT || marks[in.value] != REACHED ||
-                !settles_zero_sign(m, in))
+            if (in.flags & INST_DEAD)
                 continue;
-            forward_value(m, in.value, resolve(m, m->operands[in.args + 2]));
-            in.flags |= INST_DEAD;
+            bool zsign_unseen = marks[in.value] == REACHED;
+            // Drop `fadd(arith, +0.0)` emitted for mul_legacy(|k| >= 1.0) when zero sign is unobserved.
+            // Because `arith` is a float op in the same FP mode, NaNs are already quieted and FTZ
+            // denormals are already flushed.
+            if (zsign_unseen && in.opcode == IR_OP_BINOP && in.sub == IR_FADD && in.type == IR_F32) {
+                IrVal a0 = resolve(m, m->operands[in.args]);
+                IrVal a1 = resolve(m, m->operands[in.args + 1]);
+                if (is_const(m, a1) && const_bits(m, a1) == 0 && is_f32_arith(a0)) {
+                    forward_value(m, in.value, a0);
+                    in.flags |= INST_DEAD;
+                    continue;
+                }
+                if (is_const(m, a0) && const_bits(m, a0) == 0 && is_f32_arith(a1)) {
+                    forward_value(m, in.value, a1);
+                    in.flags |= INST_DEAD;
+                    continue;
+                }
+            }
+            if (in.opcode != IR_OP_SELECT)
+                continue;
+            if (zsign_unseen && settles_zero_sign(m, in)) {
+                forward_value(m, in.value, resolve(m, m->operands[in.args + 2]));
+                in.flags |= INST_DEAD;
+                continue;
+            }
+            if (in.type != IR_F32)
+                continue;
+            IrVal arm1 = resolve(m, m->operands[in.args + 1]);
+            if (!is_const(m, arm1) || (const_bits(m, arm1) & 0x7FFFFFFFu))
+                continue;
+            IrVal arm2 = resolve(m, m->operands[in.args + 2]);
+            const Inst* prod = def_of(m, arm2);
+            if (!prod || prod->opcode != IR_OP_BINOP || prod->sub != IR_FMUL)
+                continue;
+            IrVal fa = resolve(m, m->operands[prod->args]);
+            IrVal fb = resolve(m, m->operands[prod->args + 1]);
+            IrVal cond = resolve(m, m->operands[in.args]);
+            IrVal tz_a = IR_NONE, tz_b = IR_NONE;
+            const Inst* cd = def_of(m, cond);
+            if (cd && cd->opcode == IR_OP_BINOP && cd->sub == IR_OR) {
+                IrVal c0 = resolve(m, m->operands[cd->args]);
+                IrVal c1 = resolve(m, m->operands[cd->args + 1]);
+                if (tests_zero(c0, fa) && tests_zero(c1, fb)) {
+                    tz_a = c0;
+                    tz_b = c1;
+                } else if (tests_zero(c0, fb) && tests_zero(c1, fa)) {
+                    tz_a = c1;
+                    tz_b = c0;
+                } else
+                    continue;
+            } else if (!tests_zero(cond, fa) && !tests_zero(cond, fb))
+                continue;
+            u32 pa = ir_f32_props(m, fa), pb = ir_f32_props(m, fb);
+            bool fa_fin = (pa & k_fin) == k_fin;
+            bool fb_fin = (pb & k_fin) == k_fin;
+            bool fa_nnz = (pa & IR_F32_NORMAL_NZ) != 0;
+            bool fb_nnz = (pb & IR_F32_NORMAL_NZ) != 0;
+            // Even when zero sign is observed, two normal-nonzero finite factors can never trigger the
+            // zero guard, and a single normal-nonzero factor eliminates its own zero test from the OR.
+            if (fa_nnz && fb_nnz) {
+                forward_value(m, in.value, arm2);
+                in.flags |= INST_DEAD;
+                continue;
+            }
+            if (!zsign_unseen) {
+                if (tz_a != IR_NONE) {
+                    if (fa_nnz)
+                        m->operands[in.args] = tz_b;
+                    else if (fb_nnz)
+                        m->operands[in.args] = tz_a;
+                }
+                continue;
+            }
+            // With both factors finite, or with either factor normal finite non-zero (|x| >= 2^-126,
+            // non-zero even under FTZ), a*b matches mul_legacy for every 32-bit float input except
+            // possibly the sign of a zero result, which is unobserved here (marks == REACHED).
+            // With one finite (possibly-zero) factor `a`, testing `a == 0` still preserves 0*Inf/NaN -> +0.
+            if ((fa_fin && fb_fin) || fa_nnz || fb_nnz) {
+                forward_value(m, in.value, arm2);
+                in.flags |= INST_DEAD;
+            } else if (tz_a != IR_NONE) {
+                if (fa_fin)
+                    m->operands[in.args] = tz_a;
+                else if (fb_fin)
+                    m->operands[in.args] = tz_b;
+            }
         }
     }
+}
+
+// Rewrites `(a == 0.0) || (b == 0.0)` on f32 values to `FMin(FAbs(a), FAbs(b)) == 0.0`.
+// Bit-exact for every IEEE-754 pair (including NaN, Inf, +-0, and both FTZ and denorm-preserve modes)
+// because DXIL FMin is minNum (skips NaN, so min(|0|, |NaN|) == +0.0 and min(|NaN|, |nz|) == |nz| > 0).
+// Eliminates one v_cmp_eq_f32, the s_nor_b64/b32, the SALU-to-VALU stall, and 4-6 SGPRs per mul_legacy.
+static void compact_legacy_mul_guards(IrModule* m) {
+    auto zero_test_operand = [&](IrVal c) -> IrVal {
+        const Inst* d = def_of(m, resolve(m, c));
+        if (!d || d->opcode != IR_OP_FCMP || d->sub != IR_FCMP_OEQ)
+            return IR_NONE;
+        IrVal a = resolve(m, m->operands[d->args]);
+        IrVal b = resolve(m, m->operands[d->args + 1]);
+        if (ir_type(m, a) != IR_F32)
+            return IR_NONE;
+        if (is_const(m, b) && !(const_bits(m, b) & 0x7FFFFFFFu) && !is_const(m, a))
+            return a;
+        if (is_const(m, a) && !(const_bits(m, a) & 0x7FFFFFFFu) && !is_const(m, b))
+            return b;
+        return IR_NONE;
+    };
+    IrVal k_fabs = IR_NONE, k_fmin = IR_NONE, k_zero = IR_NONE;
+    Array<u32> new_body{};
+    for (IrBlock b = 0; b < m->blocks.count; b++) {
+        u32 n = m->blocks[b].body.count;
+        bool any = false;
+        for (u32 i = 0; i < n; i++) {
+            const Inst& in = m->insts[m->blocks[b].body[i]];
+            if ((in.flags & INST_DEAD) || in.opcode != IR_OP_BINOP || in.sub != IR_OR || in.type != IR_I1)
+                continue;
+            IrVal fa = zero_test_operand(m->operands[in.args]);
+            IrVal fb = zero_test_operand(m->operands[in.args + 1]);
+            if (fa != IR_NONE && fb != IR_NONE && fa != fb) {
+                any = true;
+                break;
+            }
+        }
+        if (!any)
+            continue;
+        if (k_fabs == IR_NONE) {
+            k_fabs = ir_const_i32(m, DXOP_FAbs);
+            k_fmin = ir_const_i32(m, DXOP_FMin);
+            k_zero = ir_const_f32(m, 0);
+        }
+        new_body.clear();
+        auto emit_in = [&](IrOpcode op, IrType type, u8 sub, u32 aux, IrType overload, const IrVal* args,
+                           u32 count) -> IrVal {
+            Inst ni = {.opcode = op, .type = type, .sub = sub, .overload = overload, .block = b,
+                       .aux = aux, .arg_count = count};
+            u32 nidx = append_inst(m, ni, args);
+            IrVal nv = new_value(m, IR_VALUE_INST, type, 0, nidx);
+            m->insts[nidx].value = nv;
+            new_body.push(nidx);
+            return nv;
+        };
+        auto abs_val = [&](IrVal v) -> IrVal {
+            const Inst* d = def_of(m, v);
+            if (d && d->opcode == IR_OP_DXOP && d->aux == DXOP_FAbs)
+                return v;
+            IrVal args[2] = {k_fabs, v};
+            return emit_in(IR_OP_DXOP, IR_F32, 0, DXOP_FAbs, IR_F32, args, 2);
+        };
+        for (u32 i = 0; i < n; i++) {
+            u32 idx = m->blocks[b].body[i];
+            const Inst& in = m->insts[idx];
+            if (!(in.flags & INST_DEAD) && in.opcode == IR_OP_BINOP && in.sub == IR_OR && in.type == IR_I1) {
+                IrVal fa = zero_test_operand(m->operands[in.args]);
+                IrVal fb = zero_test_operand(m->operands[in.args + 1]);
+                if (fa != IR_NONE && fb != IR_NONE && fa != fb) {
+                    IrVal old_val = in.value;
+                    IrVal aa = abs_val(fa);
+                    IrVal ab = abs_val(fb);
+                    IrVal min_args[3] = {k_fmin, aa, ab};
+                    IrVal mn = emit_in(IR_OP_DXOP, IR_F32, 0, DXOP_FMin, IR_F32, min_args, 3);
+                    IrVal cmp_args[2] = {mn, k_zero};
+                    IrVal cmp = emit_in(IR_OP_FCMP, IR_I1, IR_FCMP_OEQ, 0, IR_VOID, cmp_args, 2);
+                    forward_value(m, old_val, cmp);
+                    m->insts[idx].flags |= INST_DEAD;
+                    continue;
+                }
+            }
+            new_body.push(idx);
+        }
+        m->blocks[b].body.clear();
+        memcpy(m->blocks[b].body.grow(new_body.count), new_body.data, new_body.count * sizeof(u32));
+    }
+    new_body.release();
 }
 
 // Scalar control often observes an elected lane's word only through a
@@ -5967,6 +7535,7 @@ void ir_optimize(IrModule* m) {
     promote_private_lds(m);
     prune_masked_values(m);
     drop_unseen_zero_signs(m);
+    compact_legacy_mul_guards(m);
     remove_trivial_phis(m); // a pruned select can leave phis of one value: AMD's compiler crashes on some
     sweep_and_compact(m);
     coalesce_float_choices(m);

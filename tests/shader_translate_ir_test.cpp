@@ -2166,9 +2166,9 @@ static void test_flat_choice(IrModule* ir, IrShaderDesc* desc, TranslatedShader*
     chosen.release();
 }
 
-// Strict legacy multiply: inspect def-use edges, not just opcode counts. Only an
-// ordered comparison of each actual multiply input against +0 (not unordered)
-// may choose the literal positive-zero result; otherwise return that multiply.
+// Strict legacy multiply: inspect def-use edges, not just opcode counts. Accepts either
+// `or(fcmp oeq a, +0, fcmp oeq b, +0)` or its single-compare compacted form
+// `fcmp oeq FMin(FAbs(a), FAbs(b)), +0` (never unordered `fcmp ueq`) selecting literal +0 over `fmul(a, b)`.
 static bool has_exact_zero_wins_mul(const IrModule* m) {
     auto def = [&](IrVal v, IrInstView* out) {
         if (v == IR_NONE)
@@ -2188,28 +2188,43 @@ static bool has_exact_zero_wins_mul(const IrModule* m) {
         u64 bits = ~u64(0);
         return ir_type(m, x) == IR_F32 && ir_const_value(m, x, &bits) && bits == 0;
     };
+    auto match_pair = [](IrVal x0, IrVal x1, const IrInstView& mul) {
+        return x0 != IR_NONE && x1 != IR_NONE &&
+               ((x0 == mul.args[0] && x1 == mul.args[1]) || (x0 == mul.args[1] && x1 == mul.args[0]));
+    };
     for (u32 b = 0; b < ir_block_count(m); ++b) {
         for (u32 i = 0; i < ir_inst_count(m, b); ++i) {
             IrInstView s = ir_inst(m, b, i), pred{}, mul{}, c[2]{};
             if (s.opcode != IR_OP_SELECT || s.type != IR_F32 || s.arg_count != 3 ||
                 !positive_zero(s.args[1]) || !def(s.args[0], &pred) || !def(s.args[2], &mul) ||
-                pred.opcode != IR_OP_BINOP || pred.sub != IR_OR || pred.type != IR_I1 ||
-                mul.opcode != IR_OP_BINOP || mul.sub != IR_FMUL || pred.arg_count != 2 || mul.arg_count != 2)
+                mul.opcode != IR_OP_BINOP || mul.sub != IR_FMUL || mul.arg_count != 2)
                 continue;
-            IrVal inputs[2] = {};
-            for (u32 n = 0; n < 2; ++n) {
-                if (!def(pred.args[n], &c[n]) || c[n].opcode != IR_OP_FCMP || c[n].sub != IR_FCMP_OEQ ||
-                    c[n].arg_count != 2)
-                    break;
-                if (positive_zero(c[n].args[1]))
-                    inputs[n] = c[n].args[0];
-                else if (positive_zero(c[n].args[0]))
-                    inputs[n] = c[n].args[1];
+            if (pred.opcode == IR_OP_BINOP && pred.sub == IR_OR && pred.type == IR_I1 &&
+                pred.arg_count == 2) {
+                IrVal inputs[2] = {};
+                for (u32 n = 0; n < 2; ++n) {
+                    if (!def(pred.args[n], &c[n]) || c[n].opcode != IR_OP_FCMP ||
+                        c[n].sub != IR_FCMP_OEQ || c[n].arg_count != 2)
+                        break;
+                    if (positive_zero(c[n].args[1]))
+                        inputs[n] = c[n].args[0];
+                    else if (positive_zero(c[n].args[0]))
+                        inputs[n] = c[n].args[1];
+                }
+                if (match_pair(inputs[0], inputs[1], mul))
+                    return true;
+            } else if (pred.opcode == IR_OP_FCMP && pred.sub == IR_FCMP_OEQ && pred.arg_count == 2) {
+                IrVal lhs = positive_zero(pred.args[1])   ? pred.args[0]
+                            : positive_zero(pred.args[0]) ? pred.args[1]
+                                                          : IR_NONE;
+                IrInstView fmin{}, a0{}, a1{};
+                if (lhs != IR_NONE && def(lhs, &fmin) && fmin.opcode == IR_OP_DXOP &&
+                    fmin.aux == DXOP_FMin && fmin.arg_count == 3 && def(fmin.args[1], &a0) &&
+                    def(fmin.args[2], &a1) && a0.opcode == IR_OP_DXOP && a0.aux == DXOP_FAbs &&
+                    a1.opcode == IR_OP_DXOP && a1.aux == DXOP_FAbs && a0.arg_count == 2 &&
+                    a1.arg_count == 2 && match_pair(a0.args[1], a1.args[1], mul))
+                    return true;
             }
-            if (inputs[0] != IR_NONE && inputs[1] != IR_NONE &&
-                ((inputs[0] == mul.args[0] && inputs[1] == mul.args[1]) ||
-                 (inputs[0] == mul.args[1] && inputs[1] == mul.args[0])))
-                return true;
         }
     }
     return false;
@@ -2376,8 +2391,8 @@ void test_shader_translate_ir() {
         END,
     };
     CHECK(translate_with(ir, k_mul_legacy_two, sizeof(k_mul_legacy_two), w32_2, true, &desc, &out, &dump));
-    CHECK(count(dump, "fmul") == 1 && count(dump, "fcmp oeq") == 2 && count(dump, "select") == 1 &&
-          count(dump, "or i1") == 1 && has_exact_zero_wins_mul(ir));
+    CHECK(count(dump, "fmul") == 1 && count(dump, "fcmp oeq") == 1 && count(dump, "select") == 1 &&
+          count(dump, "or i1") == 0 && has_exact_zero_wins_mul(ir));
 
     // 7. uitofp(v0) * 0.5 retains NEVER_INF | NONNEG, so multiplying by uitofp(v1) collapses to plain fmul.
     static const u32 k_mul_legacy_scaled_u32[] = {
@@ -2463,6 +2478,63 @@ void test_shader_translate_ir() {
     pixel.resource_heap_sgpr = pixel.sampler_heap_sgpr = NO_HEAP_SGPR;
     CHECK(translate_with(ir, k_flbit_mask, sizeof(k_flbit_mask), pixel, false, &desc, &out, &dump));
     CHECK(count(dump, "waveActiveBallot") == 1);
+
+    // Pixel entry-time WQM fold: every launched host quad has at least one non-helper lane at entry, so
+    // s_wqm_b64 exec, exec (and s_wqm_b32 exec_lo, exec_lo) on the unmodified prologue mask folds to all
+    // lanes on (no quadOp/isHelperLane) regardless of helper_lane_waves; a masked s_wqm must still emit
+    // quadOp.
+    ShaderInfo pixel64 = pixel;
+    pixel64.wave_size = 64;
+    static const u32 k_ps_entry_wqm64[] = {
+        0xbefe0a7e,             // s_wqm_b64 exec, exec
+        0x4a040081,             // v_add_nc_u32 v2, 1, v0
+        0x7e040b02,             // v_cvt_f32_i32 v2, v2
+        0xf800180f, 0x02020202, // exp mrt0, v2, v2, v2, v2 done vm
+        END,
+    };
+    static const u32 k_ps_entry_wqm32[] = {
+        0xbefe097e,             // s_wqm_b32 exec_lo, exec_lo
+        0x4a040081,             // v_add_nc_u32 v2, 1, v0
+        0x7e040b02,             // v_cvt_f32_i32 v2, v2
+        0xf800180f, 0x02020202, // exp mrt0, v2, v2, v2, v2 done vm
+        END,
+    };
+    for (int helpers = 0; helpers < 2; helpers++) {
+        ShaderTarget tgt = {32, 32};
+        tgt.helper_lane_waves = helpers != 0;
+        CHECK(translate_with(ir, k_ps_entry_wqm64, sizeof(k_ps_entry_wqm64), pixel64, false, &desc, &out,
+                             &dump, false, tgt));
+        CHECK(count(dump, "quadOp") == 0);
+        CHECK(count(dump, "isHelperLane") == 0);
+        CHECK(translate_with(ir, k_ps_entry_wqm32, sizeof(k_ps_entry_wqm32), pixel, false, &desc, &out,
+                             &dump, false, tgt));
+        CHECK(count(dump, "quadOp") == 0);
+        CHECK(count(dump, "isHelperLane") == 0);
+    }
+    // Pixel lane analysis soundness: pixel shaders have wave_threads == 0, so whole_waves must be
+    // false (START_VERSION, never ALL_VERSION), keeping helper-lane values before s_wqm intact.
+    {
+        static const u32 k_ps_helper_write_before_wqm[] = {
+            0x7e040281,             // v_mov_b32_e32 v2, 1  (under initial pixel EXEC: active lanes only)
+            0xbefe0a7e,             // s_wqm_b64 exec, exec
+            0x7e040b02,             // v_cvt_f32_i32 v2, v2 (helper lanes must see pre-entry v2, not 1)
+            0xf800180f, 0x02020202, // exp mrt0, v2, v2, v2, v2 done vm
+            END,
+        };
+        ShaderTarget tgt = {32, 32};
+        CHECK(translate_with(ir, k_ps_helper_write_before_wqm, sizeof(k_ps_helper_write_before_wqm),
+                             pixel64, false, &desc, &out, &dump, false, tgt));
+        CHECK(count(dump, "isHelperLane") >= 1);
+    }
+    static const u32 k_ps_cmp_wqm[] = {
+        0x7d880485,             // v_cmp_gt_u32_e32 vcc_lo, 5, v2
+        0xbefe0a6a,             // s_wqm_b64 exec, vcc
+        0x7e040b02,             // v_cvt_f32_i32 v2, v2
+        0xf800180f, 0x02020202, // exp mrt0, v2, v2, v2, v2 done vm
+        END,
+    };
+    CHECK(translate_with(ir, k_ps_cmp_wqm, sizeof(k_ps_cmp_wqm), pixel64, false, &desc, &out, &dump));
+    CHECK(count(dump, "quadOp") >= 2);
 
     // Compute, vertex and pixel programs so far: mesh programs take the HLSL path.
     ShaderInfo info = wave64_info();

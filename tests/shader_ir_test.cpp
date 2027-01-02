@@ -2092,6 +2092,191 @@ static void test_zero_signs() {
     }
 }
 
+static void test_f32_abs_bound() {
+    IrModule* m = g_m;
+    ir_reset(m);
+    IrBlock entry = ir_block(m);
+    ir_seal(m, entry);
+    ir_set_block(m, entry);
+    IrArray lds = ir_array(m, IR_ARRAY_GROUPSHARED, 4);
+    IrVal l0 = ir_cast(m, IR_BITCAST, IR_F32, ir_load(m, lds, ir_const_i32(m, 0)));
+    IrVal l1 = ir_cast(m, IR_BITCAST, IR_F32, ir_load(m, lds, ir_const_i32(m, 1)));
+    IrVal l2 = ir_cast(m, IR_BITCAST, IR_F32, ir_load(m, lds, ir_const_i32(m, 2)));
+    IrVal s0 = ir_dxop(m, DXOP_Saturate, IR_F32, &l0, 1);
+    IrVal s1 = ir_dxop(m, DXOP_Saturate, IR_F32, &l1, 1);
+    IrVal s2 = ir_dxop(m, DXOP_Saturate, IR_F32, &l2, 1);
+    IrVal prod_sat = ir_binop(m, IR_FMUL, s0, s1);
+    IrVal sin_sat = ir_dxop(m, DXOP_Sin, IR_F32, &s2, 1);
+    IrVal sum_sat = ir_binop(m, IR_FADD, prod_sat, sin_sat);
+    constexpr u32 k_fin = IR_F32_NEVER_NAN | IR_F32_NEVER_INF;
+    CHECK((ir_f32_props(m, sum_sat) & k_fin) == k_fin);
+
+    // sin(unknown load) is bounded when non-NaN, but sin(Inf) is NaN so it must not gain NEVER_NAN.
+    IrVal sin_unk = ir_dxop(m, DXOP_Sin, IR_F32, &l2, 1);
+    IrVal sum_unk = ir_binop(m, IR_FADD, prod_sat, sin_unk);
+    CHECK((ir_f32_props(m, sum_unk) & IR_F32_NEVER_INF) != 0);
+    CHECK((ir_f32_props(m, sum_unk) & IR_F32_NEVER_NAN) == 0);
+
+    IrVal prod_unk = ir_binop(m, IR_FMUL, s0, l1);
+    CHECK((ir_f32_props(m, prod_unk) & IR_F32_NEVER_INF) == 0);
+
+    IrVal big = ir_const_f32(m, 0x7F61B268u); // ~3.0e38f
+    IrVal over = ir_binop(m, IR_FADD, ir_binop(m, IR_FMUL, s0, big), big);
+    CHECK((ir_f32_props(m, over) & IR_F32_NEVER_INF) == 0);
+    ir_ret(m);
+}
+
+static void test_legacy_guard_unseen_zero() {
+    IrModule* m = g_m;
+    auto count_ops = [&](u32* fcmps, u32* selects) {
+        *fcmps = *selects = 0;
+        for (IrBlock b = 0; b < ir_block_count(m); b++) {
+            for (u32 i = 0; i < ir_inst_count(m, b); i++) {
+                IrInstView in = ir_inst(m, b, i);
+                if (in.opcode == IR_OP_FCMP)
+                    (*fcmps)++;
+                if (in.opcode == IR_OP_SELECT)
+                    (*selects)++;
+            }
+        }
+    };
+    auto build_case = [&](bool b_sat, u32 use) {
+        ir_reset(m);
+        IrBlock entry = ir_block(m);
+        ir_seal(m, entry);
+        ir_set_block(m, entry);
+        IrArray lds = ir_array(m, IR_ARRAY_GROUPSHARED, 4);
+        IrVal l0 = ir_cast(m, IR_BITCAST, IR_F32, ir_load(m, lds, ir_const_i32(m, 0)));
+        IrVal l1 = ir_cast(m, IR_BITCAST, IR_F32, ir_load(m, lds, ir_const_i32(m, 1)));
+        IrVal u2 = ir_cast(m, IR_UITOFP, IR_F32, ir_load(m, lds, ir_const_i32(m, 2)));
+        IrVal a = ir_dxop(m, DXOP_Saturate, IR_F32, &l0, 1);
+        IrVal b = b_sat ? ir_dxop(m, DXOP_Saturate, IR_F32, &l1, 1) : l1;
+        IrVal zero = ir_const_f32(m, 0), one = ir_const_f32(m, 0x3F800000u);
+        IrVal cond = ir_binop(m, IR_OR, ir_fcmp(m, IR_FCMP_OEQ, a, zero), ir_fcmp(m, IR_FCMP_OEQ, b, zero));
+        IrVal prod = ir_binop(m, IR_FMUL, a, b);
+        IrVal sel = ir_select(m, cond, zero, prod);
+        IrVal out = sel;
+        if (use == 0) // only fcmp observes result: zero sign unseen
+            out = ir_select(m, ir_fcmp(m, IR_FCMP_OLT, sel, one), one, l0);
+        else if (use == 1) // added to NEVER_NEG_ZERO (uitofp): zero sign unseen
+            out = ir_binop(m, IR_FADD, sel, u2);
+        // use == 2: stored raw: zero sign visible
+        ir_store(m, lds, ir_const_i32(m, 3), ir_cast(m, IR_BITCAST, IR_I32, out));
+        ir_ret(m);
+        ir_optimize(m);
+        CHECK(!ir_error(m));
+    };
+    u32 fcmps = 0, selects = 0;
+    // One finite factor, zero sign unseen via fcmp: 1 guard fcmp oeq remains (plus the OLT).
+    build_case(false, 0);
+    count_ops(&fcmps, &selects);
+    CHECK(fcmps == 2 && selects == 2);
+    // One finite factor, stored raw: guard stays (compacted to single FMin(FAbs(a), FAbs(b)) == 0).
+    build_case(false, 2);
+    count_ops(&fcmps, &selects);
+    CHECK(fcmps == 1 && selects == 1);
+    // Both finite factors, zero sign unseen via fcmp: guard select and both oeq fcmps removed.
+    build_case(true, 0);
+    count_ops(&fcmps, &selects);
+    CHECK(fcmps == 1 && selects == 1);
+    // Added to dynamic NEVER_NEG_ZERO (uitofp): treated as unseen, both finite -> guard removed.
+    build_case(true, 1);
+    count_ops(&fcmps, &selects);
+    CHECK(fcmps == 0 && selects == 0);
+    // One finite factor, added to uitofp: only 1 guard fcmp remains.
+    build_case(false, 1);
+    count_ops(&fcmps, &selects);
+    CHECK(fcmps == 1 && selects == 1);
+
+    // Soundness regression 1: negative subnormal constant flushes to -0.0 under FTZ, so it must NOT
+    // hide zero-sign of a mul_legacy added to it.
+    {
+        ir_reset(m);
+        IrBlock entry = ir_block(m);
+        ir_seal(m, entry);
+        ir_set_block(m, entry);
+        IrArray lds = ir_array(m, IR_ARRAY_GROUPSHARED, 4);
+        IrVal l0 = ir_cast(m, IR_BITCAST, IR_F32, ir_load(m, lds, ir_const_i32(m, 0)));
+        IrVal a = ir_dxop(m, DXOP_Saturate, IR_F32, &l0, 1);
+        IrVal zero = ir_const_f32(m, 0), neg_half = ir_const_f32(m, 0xBF000000u);
+        IrVal sel = ir_select(m, ir_fcmp(m, IR_FCMP_OEQ, a, zero), zero, ir_binop(m, IR_FMUL, a, neg_half));
+        IrVal neg_sub = ir_const_f32(m, 0x80000001u); // -1.4e-45 (flushes to -0.0 under FTZ)
+        IrVal out = ir_binop(m, IR_FADD, sel, neg_sub);
+        ir_store(m, lds, ir_const_i32(m, 3), ir_cast(m, IR_BITCAST, IR_I32, out));
+        ir_ret(m);
+        ir_optimize(m);
+        CHECK(!ir_error(m));
+        count_ops(&fcmps, &selects);
+        CHECK(fcmps == 1 && selects == 1);
+        CHECK(!ir_f32_hides_neg_zero(m, neg_sub));
+    }
+
+    // Soundness regression 2: two guarded mul_legacy results added together and observed must NOT
+    // treat each other as hiding -0.0 simultaneously (or (-0)+(-0) would become -0 instead of +0).
+    {
+        ir_reset(m);
+        IrBlock entry = ir_block(m);
+        ir_seal(m, entry);
+        ir_set_block(m, entry);
+        IrArray lds = ir_array(m, IR_ARRAY_GROUPSHARED, 4);
+        IrVal l0 = ir_cast(m, IR_BITCAST, IR_F32, ir_load(m, lds, ir_const_i32(m, 0)));
+        IrVal l1 = ir_cast(m, IR_BITCAST, IR_F32, ir_load(m, lds, ir_const_i32(m, 1)));
+        IrVal zero = ir_const_f32(m, 0), neg_half = ir_const_f32(m, 0xBF000000u);
+        IrVal s0 = ir_select(m, ir_fcmp(m, IR_FCMP_OEQ, l0, zero), zero, ir_binop(m, IR_FMUL, l0, neg_half));
+        IrVal s1 = ir_select(m, ir_fcmp(m, IR_FCMP_OEQ, l1, zero), zero, ir_binop(m, IR_FMUL, l1, neg_half));
+        IrVal out = ir_binop(m, IR_FADD, s0, s1);
+        ir_store(m, lds, ir_const_i32(m, 3), ir_cast(m, IR_BITCAST, IR_I32, out));
+        ir_ret(m);
+        ir_optimize(m);
+        CHECK(!ir_error(m));
+        count_ops(&fcmps, &selects);
+        CHECK(fcmps == 2 && selects == 2);
+    }
+
+    // Normal finite non-zero factor (e.g. 0.5) * unknown factor: guard removed when zero-sign unseen
+    // (including when squared or subtracted by a normal constant), kept when stored raw.
+    for (u32 mode = 0; mode < 3; mode++) {
+        ir_reset(m);
+        IrBlock entry = ir_block(m);
+        ir_seal(m, entry);
+        ir_set_block(m, entry);
+        IrArray lds = ir_array(m, IR_ARRAY_GROUPSHARED, 4);
+        IrVal x = ir_cast(m, IR_BITCAST, IR_F32, ir_load(m, lds, ir_const_i32(m, 0)));
+        IrVal zero = ir_const_f32(m, 0), k = ir_const_f32(m, 0xBF000000u); // -0.5 (normal finite non-zero)
+        IrVal sel = ir_select(m, ir_fcmp(m, IR_FCMP_OEQ, x, zero), zero, ir_binop(m, IR_FMUL, x, k));
+        IrVal out = sel;
+        if (mode == 0)
+            out = ir_binop(m, IR_FMUL, sel, sel); // squaring hides zero sign
+        else if (mode == 1)
+            out = ir_binop(m, IR_FSUB, sel, ir_const_f32(m, 0x3F800000u)); // sel - 1.0 hides zero sign
+        ir_store(m, lds, ir_const_i32(m, 3), ir_cast(m, IR_BITCAST, IR_I32, out));
+        ir_ret(m);
+        ir_optimize(m);
+        CHECK(!ir_error(m));
+        count_ops(&fcmps, &selects);
+        CHECK(fcmps == (mode == 2 ? 1u : 0u) && selects == (mode == 2 ? 1u : 0u));
+    }
+
+    // Clamped unknown value FMin(FMax(x, 1e-4), 1.0) is proven normal finite non-zero.
+    {
+        ir_reset(m);
+        IrBlock entry = ir_block(m);
+        ir_seal(m, entry);
+        ir_set_block(m, entry);
+        IrArray lds = ir_array(m, IR_ARRAY_GROUPSHARED, 4);
+        IrVal x = ir_cast(m, IR_BITCAST, IR_F32, ir_load(m, lds, ir_const_i32(m, 0)));
+        IrVal mx_args[] = {x, ir_const_f32(m, 0x38D1B717u)}; // 1e-4f
+        IrVal mx = ir_dxop(m, DXOP_FMax, IR_F32, mx_args, 2);
+        IrVal mn_args[] = {mx, ir_const_f32(m, 0x3F800000u)}; // 1.0f
+        IrVal clamped = ir_dxop(m, DXOP_FMin, IR_F32, mn_args, 2);
+        CHECK((ir_f32_props(m, clamped) & IR_F32_NORMAL_NZ) != 0);
+        IrVal inv = ir_binop(m, IR_FDIV, ir_const_f32(m, 0x3F800000u), mx);
+        CHECK((ir_f32_props(m, inv) & (IR_F32_NEVER_NAN | IR_F32_NEVER_INF)) ==
+              (IR_F32_NEVER_NAN | IR_F32_NEVER_INF));
+        ir_ret(m);
+    }
+}
+
 static void test_random_programs() {
     IrModule* m = g_m;
     Rng r = {0x5EED1234ABCDull};
@@ -3154,6 +3339,244 @@ static void test_float_choice_bits() {
     printf("  shader IR: %u masked loop, mixed-type and float bit-pattern cases passed\n", checked);
 }
 
+static void test_phase2_ir_opts() {
+    IrModule* m = g_m;
+    auto count_dxop = [&](u32 aux) {
+        u32 n = 0;
+        for (u32 b = 0; b < ir_block_count(m); b++)
+            for (u32 i = 0; i < ir_inst_count(m, b); i++) {
+                IrInstView in = ir_inst(m, b, i);
+                if (in.opcode == IR_OP_DXOP && in.aux == aux)
+                    n++;
+            }
+        return n;
+    };
+    auto count_op = [&](IrOpcode op) {
+        u32 n = 0;
+        for (u32 b = 0; b < ir_block_count(m); b++)
+            for (u32 i = 0; i < ir_inst_count(m, b); i++)
+                if (ir_inst(m, b, i).opcode == op)
+                    n++;
+        return n;
+    };
+
+    // 1. Dominator branch facts fold lane-local selects, but NEVER cross-lane wave ops.
+    {
+        begin(m);
+        ir_set_wave_lanes(m, 32);
+        IrArray lds = ir_array(m, IR_ARRAY_GROUPSHARED, 4);
+        IrVal tid = thread_id(m, 0);
+        IrVal cond = ir_icmp(m, IR_ICMP_NE, tid, i32c(0));
+        IrVal sel = ir_select(m, cond, i32c(11), i32c(22));
+        IrBlock then_b = ir_block(m), join_b = ir_block(m);
+        ir_cbr(m, cond, then_b, join_b);
+        ir_set_block(m, then_b);
+        ir_seal(m, then_b);
+        // Lane-local use of `sel`: folds to 11.
+        ir_store(m, lds, i32c(0), sel);
+        // Cross-lane read of `sel` from lane 0: must NOT fold `sel` to 11 under lane-local DomFact.
+        IrVal lane0_args[2] = {sel, i32c(0)};
+        IrVal read0 = ir_dxop(m, DXOP_WaveReadLaneAt, IR_I32, lane0_args, 2);
+        ir_store(m, lds, i32c(1), read0);
+        ir_br(m, join_b);
+        ir_set_block(m, join_b);
+        ir_seal(m, join_b);
+        ir_ret(m);
+        ir_optimize(m);
+        CHECK(!ir_error(m));
+        // Store 0 must store constant 11 directly; WaveReadLaneAt must still take non-constant `sel`.
+        bool stored_11 = false, wave_nonconst = false;
+        for (u32 b = 0; b < ir_block_count(m); b++)
+            for (u32 i = 0; i < ir_inst_count(m, b); i++) {
+                IrInstView in = ir_inst(m, b, i);
+                u64 bits = 0;
+                if (in.opcode == IR_OP_STORE && ir_const_value(m, in.args[1], &bits) && bits == 11)
+                    stored_11 = true;
+                if (in.opcode == IR_OP_DXOP && in.aux == DXOP_WaveReadLaneAt &&
+                    !ir_const_value(m, in.args[1], &bits))
+                    wave_nonconst = true;
+            }
+        CHECK(stored_11);
+        CHECK(wave_nonconst);
+    }
+
+    // 2. Reconvergence-safe NUMBER_WAVE GVN: shares across a clean diamond, never across Discard/Barrier.
+    for (int mode = 0; mode < 3; mode++) {
+        begin(m);
+        ir_set_wave_lanes(m, 32);
+        IrArray lds = ir_array(m, IR_ARRAY_GROUPSHARED, 4);
+        IrVal tid = thread_id(m, 0);
+        IrVal pred = ir_icmp(m, IR_ICMP_ULT, tid, i32c(16));
+        IrVal w0 = ir_dxop(m, DXOP_WaveAnyTrue, IR_VOID, &pred, 1);
+        IrBlock arm = ir_block(m), join = ir_block(m);
+        ir_cbr(m, pred, arm, join);
+        ir_set_block(m, arm);
+        ir_seal(m, arm);
+        if (mode == 1)
+            ir_dxop(m, DXOP_Discard, IR_VOID, &pred, 1);
+        else if (mode == 2) {
+            IrVal flags = i32c(8);
+            ir_dxop(m, DXOP_Barrier, IR_VOID, &flags, 1);
+        } else {
+            ir_store(m, lds, i32c(0), tid);
+        }
+        ir_br(m, join);
+        ir_set_block(m, join);
+        ir_seal(m, join);
+        IrVal w1 = ir_dxop(m, DXOP_WaveAnyTrue, IR_VOID, &pred, 1);
+        ir_store(m, lds, i32c(1),
+                 ir_binop(m, IR_ADD, ir_select(m, w0, i32c(1), i32c(0)),
+                          ir_select(m, w1, i32c(2), i32c(0))));
+        ir_ret(m);
+        ir_optimize(m);
+        CHECK(!ir_error(m));
+        CHECK(count_dxop(DXOP_WaveAnyTrue) == (mode == 0 ? 1u : 2u));
+    }
+
+    // 3. Single-lane predicate + proven-active lane broadcast inside a uniform loop (and negative cases).
+    // mode 0: lane 0 in uniform loop -> WaveReadLaneFirst (0 WaveActiveBit, 0 WaveActiveBallot)
+    // mode 1: lane 5 in uniform loop -> WaveReadLaneAt(..., 5)
+    // mode 2: Discard before WaveActiveBit -> must keep WaveActiveBit
+    // mode 3: Divergent loop exit -> must keep WaveActiveBit
+    // mode 4: Multi-lane predicate ((lane & 1) == 0) -> must keep WaveActiveBit
+    for (int mode = 0; mode < 5; mode++) {
+        begin(m);
+        ir_set_wave_lanes(m, 32);
+        IrArray lds = ir_array(m, IR_ARRAY_GROUPSHARED, 4);
+        IrVal lane = ir_dxop(m, DXOP_WaveGetLaneIndex, IR_VOID, nullptr, 0);
+        IrVal zero = i32c(0);
+        IrVal gid = ir_dxop(m, DXOP_GroupId, IR_I32, &zero, 1);
+        IrVal idx = ir_binop(m, IR_ADD, lane, ir_binop(m, IR_MUL, gid, i32c(64)));
+        u32 target_lane = mode == 1 ? 5u : 0u;
+        IrVal single = mode == 4 ? ir_icmp(m, IR_ICMP_EQ, ir_binop(m, IR_AND, lane, i32c(1)), i32c(0))
+                                 : ir_icmp(m, IR_ICMP_EQ, idx, i32c(target_lane));
+        IrVal any = ir_dxop(m, DXOP_WaveAnyTrue, IR_VOID, &single, 1);
+        IrBlock pre = ir_block(m), hdr = ir_block(m), exit_b = ir_block(m);
+        ir_cbr(m, any, pre, exit_b);
+        ir_set_block(m, pre);
+        ir_seal(m, pre);
+        IrVar iv = ir_var(m, IR_I32);
+        IrVar acc = ir_var(m, IR_I32);
+        ir_var_write(m, iv, i32c(0));
+        ir_var_write(m, acc, i32c(0));
+        ir_br(m, hdr);
+        ir_set_block(m, hdr);
+        IrVal cur_i = ir_var_read(m, iv);
+        IrVal cur_acc = ir_var_read(m, acc);
+        IrVal val = ir_binop(m, IR_ADD, ir_load(m, lds, i32c(0)), cur_acc);
+        if (mode == 2)
+            ir_dxop(m, DXOP_Discard, IR_VOID, &single, 1);
+        IrVal elected;
+        if (mode == 0) {
+            IrVal bal = ir_extract(m, ir_dxop(m, DXOP_WaveActiveBallot, IR_VOID, &single, 1), 0);
+            IrVal fb = ir_dxop(m, DXOP_FirstbitLo, IR_I32, &bal, 1);
+            elected = ir_select(m, ir_icmp(m, IR_ICMP_NE, bal, i32c(0)), fb, i32c(0));
+        } else {
+            elected = i32c(target_lane);
+        }
+        IrVal masked = ir_select(m, ir_icmp(m, IR_ICMP_EQ, lane, elected), val, i32c(0));
+        IrVal bargs[2] = {masked, i32c(1)};
+        IrVal bc = ir_dxop(m, DXOP_WaveActiveBit, IR_I32, bargs, 2);
+        ir_var_write(m, acc, bc);
+        IrVal next_i = ir_binop(m, IR_ADD, cur_i, i32c(1));
+        ir_var_write(m, iv, next_i);
+        IrVal cont = mode == 3 ? ir_icmp(m, IR_ICMP_ULT, next_i, lane)
+                               : ir_icmp(m, IR_ICMP_ULT, next_i, i32c(8));
+        ir_cbr(m, cont, hdr, exit_b);
+        ir_seal(m, hdr);
+        ir_set_block(m, exit_b);
+        ir_seal(m, exit_b);
+        ir_store(m, lds, i32c(1), ir_var_read(m, acc));
+        ir_ret(m);
+        ir_optimize(m);
+        CHECK(!ir_error(m));
+        if (mode == 0) {
+            CHECK(count_dxop(DXOP_WaveActiveBit) == 0);
+            CHECK(count_dxop(DXOP_WaveActiveBallot) == 0);
+            CHECK(count_dxop(DXOP_WaveReadLaneFirst) == 1);
+        } else if (mode == 1) {
+            CHECK(count_dxop(DXOP_WaveActiveBit) == 0);
+            CHECK(count_dxop(DXOP_WaveReadLaneAt) == 1);
+        } else {
+            CHECK(count_dxop(DXOP_WaveActiveBit) == 1);
+        }
+    }
+
+    // 4. F32Range simplify_fcmp: uitofp(x & 0xFFFF) < 2^32 folds, while full u32 uitofp(x) >= 2^32
+    // MUST NOT fold to false because (float)0xFFFFFFFFu rounds up to 4294967296.0f.
+    {
+        begin(m);
+        IrArray lds = ir_array(m, IR_ARRAY_GROUPSHARED, 4);
+        IrVal raw = ir_load(m, lds, i32c(0));
+        IrVal small = ir_binop(m, IR_AND, raw, i32c(0xFFFFu));
+        IrVal f_small = ir_cast(m, IR_UITOFP, IR_F32, small);
+        IrVal f_full = ir_cast(m, IR_UITOFP, IR_F32, raw);
+        IrVal two32 = ir_const_f32(m, 0x4F800000u); // 4294967296.0f
+        IrVal c_small = ir_fcmp(m, IR_FCMP_OGE, f_small, two32);
+        IrVal c_full = ir_fcmp(m, IR_FCMP_OGE, f_full, two32);
+        ir_store(m, lds, i32c(1), ir_select(m, c_small, i32c(1), i32c(0)));
+        ir_store(m, lds, i32c(2), ir_select(m, c_full, i32c(1), i32c(0)));
+        ir_ret(m);
+        ir_optimize(m);
+        CHECK(!ir_error(m));
+        CHECK(count_op(IR_OP_FCMP) == 1); // c_small folded away, c_full kept
+    }
+
+    // 5. NORMAL_NZ mul_legacy drops guard even when stored raw, and ir_simplify_under / and(a, !(a & b)).
+    {
+        begin(m);
+        IrArray lds = ir_array(m, IR_ARRAY_GROUPSHARED, 4);
+        IrVal l0 = ir_cast(m, IR_BITCAST, IR_F32, ir_load(m, lds, i32c(0)));
+        IrVal l1 = ir_cast(m, IR_BITCAST, IR_F32, ir_load(m, lds, i32c(1)));
+        IrVal one = ir_const_f32(m, 0x3F800000u), zero = ir_const_f32(m, 0);
+        IrVal s0 = ir_dxop(m, DXOP_Saturate, IR_F32, &l0, 1);
+        IrVal s1 = ir_dxop(m, DXOP_Saturate, IR_F32, &l1, 1);
+        IrVal a = ir_binop(m, IR_FADD, s0, one); // [1.0, 2.0] -> NORMAL_NZ
+        IrVal b = ir_binop(m, IR_FADD, s1, one); // [1.0, 2.0] -> NORMAL_NZ
+        IrVal cond = ir_binop(m, IR_OR, ir_fcmp(m, IR_FCMP_OEQ, a, zero), ir_fcmp(m, IR_FCMP_OEQ, b, zero));
+        IrVal sel = ir_select(m, cond, zero, ir_binop(m, IR_FMUL, a, b));
+        ir_store(m, lds, i32c(2), ir_cast(m, IR_BITCAST, IR_I32, sel));
+        IrVal p = ir_icmp(m, IR_ICMP_NE, ir_load(m, lds, i32c(0)), i32c(0));
+        IrVal q = ir_icmp(m, IR_ICMP_NE, ir_load(m, lds, i32c(1)), i32c(0));
+        CHECK(ir_simplify_under(m, ir_binop(m, IR_AND, p, q), p, true) == q);
+        IrVal neg_pq = ir_binop(m, IR_XOR, ir_binop(m, IR_AND, p, q), ir_const_bool(m, true));
+        IrVal pruned = ir_binop(m, IR_AND, p, neg_pq);
+        ir_store(m, lds, i32c(3), ir_select(m, pruned, i32c(1), i32c(0)));
+        ir_ret(m);
+        ir_optimize(m);
+        CHECK(!ir_error(m));
+        CHECK(count_op(IR_OP_FCMP) == 0);
+        CHECK(count_dxop(DXOP_FMin) == 0);
+    }
+
+    // 6. WaveActiveBallot(false) folds through extractvalue even when pred simplifies to false in
+    // ir_optimize (e.g. via a trivial PHI after building the extract).
+    {
+        begin(m);
+        ir_set_wave_lanes(m, 32);
+        IrArray lds = ir_array(m, IR_ARRAY_GROUPSHARED, 2);
+        IrVar pv = ir_var(m, IR_I1);
+        ir_var_write(m, pv, ir_const_bool(m, false));
+        IrBlock loop = ir_block(m), exit_b = ir_block(m);
+        ir_br(m, loop);
+        ir_set_block(m, loop);
+        IrVal p = ir_var_read(m, pv);
+        IrVal b0 = ir_extract(m, ir_dxop(m, DXOP_WaveActiveBallot, IR_VOID, &p, 1), 0);
+        ir_store(m, lds, i32c(1), b0);
+        ir_var_write(m, pv, ir_const_bool(m, false));
+        IrVal cond = ir_icmp(m, IR_ICMP_NE, ir_load(m, lds, i32c(0)), i32c(0));
+        ir_cbr(m, cond, loop, exit_b);
+        ir_seal(m, loop);
+        ir_set_block(m, exit_b);
+        ir_seal(m, exit_b);
+        ir_ret(m);
+        ir_optimize(m);
+        CHECK(!ir_error(m));
+        CHECK(count_dxop(DXOP_WaveActiveBallot) == 0);
+    }
+    ir_set_wave_lanes(m, 0);
+}
+
 void test_shader_ir() {
     g_m = ir_create();
     test_op_table();
@@ -3175,6 +3598,9 @@ void test_shader_ir() {
     test_masked_back_edge();
     test_float_choice_bits();
     test_zero_signs();
+    test_f32_abs_bound();
+    test_legacy_guard_unseen_zero();
+    test_phase2_ir_opts();
     test_random_programs();
     test_late_switch();
     test_cfg_cleanup();

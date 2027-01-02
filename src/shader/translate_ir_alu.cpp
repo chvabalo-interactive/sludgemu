@@ -537,6 +537,12 @@ static bool emit_scalar_op(IrTranslator& x, const RdnaInst& in) {
         // Reduce each row and then combine the two rows. Both shuffles execute in the
         // original quad, with the same four input lanes as X | Y | diagonal | self.
         auto quad_any = [&](IrVal mask) {
+            // Every launched host quad has at least one non-helper lane at entry (D3D rule).
+            // entry_live_exec is the entry-time SSA value of sel(IsHelperLane(), 0, ~0), so
+            // quad_any(entry_live_exec) is true in every executing lane regardless of later
+            // discards or helper_lane_waves.
+            if (x.entry_live_exec != IR_NONE && mask == x.entry_live_exec)
+                return x.mask_of(x.kbool(true));
             IrVal q = x.bool32(x.nonzero(mask));
             IrVal row = x.bor(q, x.dx(DXOP_QuadOp, IR_I32, q, x.k(0)));
             // A diagonal value may travel through another lane only when the
@@ -1398,7 +1404,6 @@ static IrVal uitofp(IrTranslator& x, IrVal v) {
 }
 
 static constexpr u32 k_f32_fin = IR_F32_NEVER_NAN | IR_F32_NEVER_INF;
-static constexpr u32 k_f32_fin_nz = k_f32_fin | IR_F32_NEVER_ZERO;
 
 // mul_legacy: zero if either operand is, whatever the other (infinity, NaN).
 static IrVal mul_legacy(IrTranslator& x, IrVal a, IrVal b) {
@@ -1447,12 +1452,11 @@ static IrVal mul_legacy(IrTranslator& x, IrVal a, IrVal b) {
     }
     u32 pa = ir_f32_props(x.m, a), pb = ir_f32_props(x.m, b);
     constexpr u32 k_fin_nn = k_f32_fin | IR_F32_NONNEG;
-    constexpr u32 k_fin_pos = k_fin_nn | IR_F32_NEVER_ZERO;
+    constexpr u32 k_pos_norm = IR_F32_NORMAL_NZ | IR_F32_NONNEG;
     if (((pa & k_fin_nn) == k_fin_nn && (pb & k_fin_nn) == k_fin_nn) ||
-        ((pa & k_fin_pos) == k_fin_pos && (pb & IR_F32_NEVER_NEG_ZERO)) ||
-        ((pb & k_fin_pos) == k_fin_pos && (pa & IR_F32_NEVER_NEG_ZERO)) ||
-        ((pa & k_f32_fin_nz) == k_f32_fin_nz && (pb & IR_F32_NEVER_ZERO)) ||
-        ((pb & k_f32_fin_nz) == k_f32_fin_nz && (pa & IR_F32_NEVER_ZERO)))
+        ((pa & k_pos_norm) == k_pos_norm && ir_f32_hides_neg_zero(x.m, b)) ||
+        ((pb & k_pos_norm) == k_pos_norm && ir_f32_hides_neg_zero(x.m, a)) ||
+        ((pa & IR_F32_NORMAL_NZ) && (pb & IR_F32_NORMAL_NZ)))
         return x.fmul(a, b);
     // Finite constant with |k| >= 1.0f cannot produce 0 * Inf/NaN and cannot underflow a non-zero operand
     // to -0.0; adding +0.0f turns -0.0 into +0.0 bit-exactly without fcmp/select.
@@ -1466,9 +1470,9 @@ static IrVal mul_legacy(IrTranslator& x, IrVal a, IrVal b) {
         return x.fadd(x.fmul(a, b), x.kf(0.0f));
     IrVal zero = x.kf(0.0f);
     IrVal is_z;
-    if ((pa & IR_F32_NEVER_ZERO) || ((pb & k_fin_nn) == k_fin_nn && (pa & IR_F32_NEVER_NEG_ZERO)))
+    if ((pa & IR_F32_NORMAL_NZ) || ((pb & k_fin_nn) == k_fin_nn && ir_f32_hides_neg_zero(x.m, a)))
         is_z = x.fcmp(IR_FCMP_OEQ, b, zero);
-    else if ((pb & IR_F32_NEVER_ZERO) || ((pa & k_fin_nn) == k_fin_nn && (pb & IR_F32_NEVER_NEG_ZERO)))
+    else if ((pb & IR_F32_NORMAL_NZ) || ((pa & k_fin_nn) == k_fin_nn && ir_f32_hides_neg_zero(x.m, b)))
         is_z = x.fcmp(IR_FCMP_OEQ, a, zero);
     else // Exact ordered zero tests can be value-numbered once per operand, even for different products.
         is_z = x.bor(x.fcmp(IR_FCMP_OEQ, a, zero), x.fcmp(IR_FCMP_OEQ, b, zero));
@@ -1476,13 +1480,13 @@ static IrVal mul_legacy(IrTranslator& x, IrVal a, IrVal b) {
 }
 
 // mad_legacy: mul_legacy(a, b) + c. When mul_legacy(a, b) can only differ from fmul(a, b) in the sign of
-// zero (both operands finite, or one finite non-zero) and c is never -0.0, (+0.0) + c === (-0.0) + c in
-// IEEE round-to-nearest-even, so plain fadd(fmul(a, b), c) is bit-exact and fuses on the host GPU.
+// zero (both operands finite, or one normal finite non-zero) and c is never -0.0 or -subnormal,
+// (+0.0) + c === (-0.0) + c in IEEE round-to-nearest-even, so plain fadd(fmul(a, b), c) is bit-exact.
 static IrVal mad_legacy(IrTranslator& x, IrVal a, IrVal b, IrVal c) {
-    u32 pa = ir_f32_props(x.m, a), pb = ir_f32_props(x.m, b), pc = ir_f32_props(x.m, c);
-    if ((pc & IR_F32_NEVER_NEG_ZERO) &&
+    u32 pa = ir_f32_props(x.m, a), pb = ir_f32_props(x.m, b);
+    if (ir_f32_hides_neg_zero(x.m, c) &&
         (((pa & k_f32_fin) == k_f32_fin && (pb & k_f32_fin) == k_f32_fin) ||
-         (pa & k_f32_fin_nz) == k_f32_fin_nz || (pb & k_f32_fin_nz) == k_f32_fin_nz))
+         (pa & IR_F32_NORMAL_NZ) || (pb & IR_F32_NORMAL_NZ)))
         return x.fadd(x.fmul(a, b), c);
     return x.fadd(mul_legacy(x, a, b), c);
 }
@@ -2111,12 +2115,14 @@ static bool emit_vector(IrTranslator& x, const RdnaInst& in) {
     case OP_V_MOVRELSD_B32:
     case OP_V_MOVRELSD_2_B32:
         return emit_relative_move(x, in);
-    case OP_V_CNDMASK_B32:
+    case OP_V_CNDMASK_B32: {
+        IrVal c = ir_simplify_under(x.m, lane_bit(x, in, 2), lanes_enabled(x), true);
         if (in.enc == ENC_VOP3 && (in.src[0].abs || in.src[0].neg || in.src[1].abs || in.src[1].neg))
-            vwrite(x, in, x.sel(lane_bit(x, in, 2), x.as_u(f(x, in, 1)), x.as_u(f(x, in, 0))));
+            vwrite(x, in, x.sel(c, x.as_u(f(x, in, 1)), x.as_u(f(x, in, 0))));
         else
-            vwrite(x, in, x.sel(lane_bit(x, in, 2), u(x, in, 1), u(x, in, 0)));
+            vwrite(x, in, x.sel(c, u(x, in, 1), u(x, in, 0)));
         return true;
+    }
     case OP_V_READFIRSTLANE_B32: {
         t.exec_bits = t.exact; // data, also when written to EXEC
         IrVal value;
@@ -2738,7 +2744,8 @@ static bool emit_vector(IrTranslator& x, const RdnaInst& in) {
         bool rev = in.op == OP_V_SUBREV_CO_U32 || in.op == OP_V_SUBREV_CO_CI_U32;
         IrVal a = x.zext(u(x, in, rev ? 1 : 0), IR_I64);
         IrVal b = x.zext(u(x, in, rev ? 0 : 1), IR_I64);
-        IrVal c = carry_in ? x.zext(lane_bit(x, in, 2), IR_I64) : x.k64(0);
+        IrVal c = carry_in ? x.zext(ir_simplify_under(x.m, lane_bit(x, in, 2), lanes_enabled(x), true), IR_I64)
+                           : x.k64(0);
         IrVal w = sub || rev ? x.sub(x.sub(a, b), c) : x.add(x.add(a, b), c);
         // Lanes DPP leaves unwritten produce no carry either.
         IrVal carry = x.mask_of(x.land(lanes_enabled(x), x.nonzero(ir_binop(x.m, IR_LSHR, w, x.k64(32)))));

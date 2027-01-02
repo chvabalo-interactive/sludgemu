@@ -809,8 +809,10 @@ static bool forward(const Translator& t, LaneAnalysis& a) {
     const Program& p = t.program;
     u32 held_slots = active_held_slots(t);
     ExecState start = {};
-    bool whole_waves =
-        (t.exact && t.wave_threads % (t.wave32 ? 32u : 64u) == 0) || t.info->stage == SHADER_VERTEX;
+    // Pixel shaders start with helper lanes off (not whole waves), even though wave_threads is 0.
+    bool whole_waves = (t.exact && t.info->stage != SHADER_PIXEL &&
+                        t.wave_threads % (t.wave32 ? 32u : 64u) == 0) ||
+                       t.info->stage == SHADER_VERTEX;
     start.chain.version[0] = whole_waves ? ALL_VERSION : START_VERSION;
     start.chain.depth = 1;
     start.chain.nonempty = whole_waves;

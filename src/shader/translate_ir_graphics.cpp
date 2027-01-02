@@ -754,8 +754,10 @@ void ti_graphics_prologue(IrTranslator& x) {
     }
     // EXEC starts with the lanes that run; in pixel shaders, helper lanes are off until WQM.
     IrVal exec = x.k(0xFFFFFFFFu);
-    if (pixel)
+    if (pixel) {
         exec = x.sel(ir_dxop(x.m, DXOP_IsHelperLane, IR_I1, nullptr, 0), x.k(0), x.k(0xFFFFFFFFu));
+        x.entry_live_exec = exec;
+    }
     ir_var_write(x.m, x.sgpr_var[SRC_EXEC_LO], exec);
     ir_var_write(x.m, x.sgpr_var[SRC_EXEC_HI], exec);
     // Input VGPRs: the vertex and instance index, or the pixel's position, facing and coverage (the

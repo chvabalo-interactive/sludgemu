@@ -212,8 +212,12 @@ enum IrF32Prop : u32 {
     IR_F32_NEVER_NEG_ZERO = 1u << 2, // bit pattern is never 0x80000000
     IR_F32_NEVER_ZERO = 1u << 3,     // bit pattern is neither +0.0 nor -0.0
     IR_F32_NONNEG = 1u << 4,         // sign bit 0 whenever non-NaN (implies IR_F32_NEVER_NEG_ZERO)
+    IR_F32_NORMAL_NZ = 1u << 5,      // finite, never NaN, |v| >= 2^-126 (nonzero under FTZ and denorm)
 };
 u32 ir_f32_props(const IrModule* m, IrVal v);
+// True when `v` is neither -0.0 nor a negative subnormal (which flushes to -0.0 under FTZ), so
+// (+0.0) + v === (-0.0) + v in every float mode. Independent of zero-sign selects dropped by ir_optimize.
+bool ir_f32_hides_neg_zero(const IrModule* m, IrVal v);
 // Examine a float select, including an i32 register select bitcast to f32.
 // Arms retain their original scalar type; no IR is emitted on a failed match.
 bool ir_f32_select_bits(const IrModule* m, IrVal v, IrVal* condition, IrVal* yes, IrVal* no);
@@ -255,6 +259,9 @@ IrVal ir_binop(IrModule* m, IrBinOp op, IrVal a, IrVal b);
 IrVal ir_icmp(IrModule* m, IrPred pred, IrVal a, IrVal b);
 IrVal ir_fcmp(IrModule* m, IrPred pred, IrVal a, IrVal b);
 IrVal ir_select(IrModule* m, IrVal cond, IrVal if_true, IrVal if_false);
+// Simplifies a pure lane-local i1 expression assuming `fact == val` (e.g., dropping redundant EXEC terms
+// from mask predicates under active EXEC). Never touches memory, wave, quad, or derivative operations.
+IrVal ir_simplify_under(IrModule* m, IrVal v, IrVal fact, bool val);
 IrVal ir_cast(IrModule* m, IrCastOp op, IrType to, IrVal v);
 IrVal ir_extract(IrModule* m, IrVal aggregate, u32 index);
 
